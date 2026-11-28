@@ -1,6 +1,6 @@
 # The D gate's retry runs on Sonnet and says so (#533)
 
-Decision sheet v3, 2026-11-28 (lines S6–S18). Every statement below cites the sheet line it comes from, or says it
+Decision sheet v4, 2026-11-28 (lines S6–S20; S19–S20 are the owner's answers to the build's plan review). Every statement below cites the sheet line it comes from, or says it
 describes today's code (lines S1–S5). The code named here is `main` after #842 (#841) merges, which this build waits for
 [S15]. The acceptance table covers more cases than S13 lists; each extra row cites its line.
 
@@ -26,7 +26,8 @@ Today's code [S1–S5]:
   - A deferral on the retry (`ThrottleDeferred` or `ProviderAuthDeferred`) quietly defers the whole tick. No row is written, every candidate stays queued, and the first reply is discarded [S17].
   - A retry whose reply is still malformed promotes every candidate [S17].
   - When both attempts are unsure, the decision is forced to filter with the existing reason [S4]. With the shipped defaults that reason is now accurate. It is not when the generative tier names the gate's own model, or when the provider kind ignores the tier (`ollama`, `fake`) [S16, S18].
-  - Both deferral and malformed handling are revisited with #829 [S17].
+  - A rate-limited retry is handled by today's rule for a rate-limited D call: every queued candidate goes to draft space and leaves the queue. The row is `"sonnet"` with `rate_limit` and the retry's model [S19].
+  - Deferral, malformed and rate-limit handling of the retry are revisited with #829 [S17, S19].
 
 ### The log [S7, S10, S16]
 
@@ -48,6 +49,7 @@ Today's code [S1–S5]:
 - **What moves inside the slot.** Every compose path is inside it, the promote-all after three failures included. That path runs outside any slot today [S16].
 - **A busy slot.** The tick returns before any D call, with every candidate still queued and nothing logged: no `initiate_d_calls.jsonl` row and no audit or draft write [S8, S18].
 - **Before the slot, as today:** `run_calibration_closer_tick` and `run_resonance_tick` still run first, as today [S16].
+- **Chat still pauses composing.** Inside the slot, after D and before any composing (the compose loop and the 3-failure promote-all), the tick checks whether chat became active. If it did, the tick stops with the promoted candidates left queued for the next tick, as a busy compose slot does today; the D row is still written [S20].
 - **Drift history.** Rows of retried ticks enter `detect_drift`'s history like any decided row. Mixed first-attempt and retry models there are accepted [S16].
 
 ### The docstrings [S12, S16]
@@ -66,6 +68,8 @@ Today's code [S1–S5]:
 | S17 | A `ThrottleDeferred` from the retry writes no row and keeps every candidate queued. | yes |
 | S7, S16 | An older-format row without `model` reads back with `model` None. | yes |
 | S8, S11 | With the slot denied, neither fake is called, every candidate stays queued, nothing is logged and nothing is composed. With the slot granted, the slot is taken exactly once per tick, including a tick that composes and a 3-failure promote-all tick. | yes |
+| S19 | A retry that is rate-limited writes a `"sonnet"` row with `rate_limit` and the retry fake's `model`, and every candidate goes to draft space. | yes |
+| S20 | A chat that starts during the D call stops composing: nothing is composed, the promoted candidates stay queued, and the D row is written. | yes |
 | S14, S16 | Live check on a temp `KINDLED_HOME` through `scripts/clean_shell.sh`: the first call is stubbed to an unsure reply and the retry is the real generative-tier call. One call on the background-writing model. The retry's reply parses. The row also records `"sonnet"` and the real model id, a builder check. | yes, before ready |
 
 ## Wiring
