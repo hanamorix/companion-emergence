@@ -1,6 +1,6 @@
 # The file guards recognise a protected folder after it is moved (#704)
 
-This spec is derived from the decision sheet: lines S3–S24 (v3 approved; S21–S24 are the owner's answers to the build's plan review). Each statement cites the sheet line it comes
+This spec is derived from the decision sheet: lines S3–S25 (v3 approved; S21–S25 are the owner's answers to the build's plan review). Each statement cites the sheet line it comes
 from, or says it describes today's code (S1, S2). Lines marked *builder's choice* are left open on purpose.
 
 ## The problem
@@ -65,7 +65,8 @@ wherever they are. `read_file` and `list_directory` call it.
     never blocks the event loop [S5, S19, S20]. Every other caller calls the guard inline as today, including the
     async `/persona/config/notes` and approve-write handlers. A check takes the lock only when it finds a newly seen
     folder, so this is rare. In that case, while another process holds the lock, the whole bridge event loop can
-    pause for up to the 0.5 s wait. This is accepted [S20, S24].
+    pause for up to about 1 s per write-card approval or folder listing, because each runs the guard twice and each
+    run can wait 0.5 s once. This is accepted [S20, S24, S25].
     *Builder's choice:* the hook point (the `build_app` lifespan is the natural one).
 - **Kept, never replaced** [S6]. A new identity at a path is added beside the old ones, so moving `~/.ssh` away and
   creating a fresh `~/.ssh` keeps the moved folder protected.
@@ -128,6 +129,10 @@ wherever they are. `read_file` and `list_directory` call it.
 - A volume whose device number changes between boots: the old entry stops matching, and a new one is added [S18].
   The file's growth stays at a few entries per path (S6) only while device numbers are stable. A stale pair that
   later matches an unrelated folder makes that folder refused, which fails closed like inode reuse [S3, S6].
+- A `KINDLED_HOME` pointed at a general-purpose folder (for example `~`) makes that folder's own `files/` refused for
+  writes (S23).
+- Identities carried to another machine by a restore or machine move of `KINDLED_HOME` can match unrelated folders
+  there, which are then refused (the same class as inode reuse; #850).
 - Inode reuse on Linux (ext4, XFS): a deleted protected folder's inode number can be given to a later, unrelated
   folder, which the guards then refuse for good, with no user reset. #704 keeps failing closed [S22].
 
@@ -151,7 +156,7 @@ wherever they are. `read_file` and `list_directory` call it.
 | S21 | After the move, a symlink (and, separately, a dangling link) put at `~/.ssh` leaves the moved folder refused at propose, at commit and by the read guard. So does a link swapped in for a folder above a protected path (`~/.config` for `~/.config/gh`). | yes |
 | S23 | A write card targeting `<KINDLED_HOME>/files/protected_identities.json` is refused at propose. | yes |
 | S7, S19 | With `write_guard._is_windows` patched to true, the Windows commit path (`_open_by_path`) refuses a write into a moved, remembered `~/.ssh`. | yes |
-| S16, S19 | A home reached through a symlink: an entry written by the write guard and one written by the read guard for the same folder have one key. This persona's own folder, remembered by the write guard, is never refused by the read guard. | yes |
+| S16, S19 | A home reached through a symlink: an entry written by the write guard and one written by the read guard for the same folder share the resolved key, and a folder remembered under one spelling of HOME and moved is refused when checked under the other. This persona's own folder, remembered by the write guard, is never refused by the read guard. | yes |
 | S17 | A check whose folders are all already remembered does not take the lock and does not write the file. | yes |
 | S5 | Bridge start remembers the protected folders: after the bridge starts, the file holds `~/.ssh`'s identity. | yes |
 | S8, S10, S17 | An unreadable identities file is read by the check as empty. The remember step sets it aside and starts fresh. A write into a folder that is not protected still succeeds, and one into `~/.ssh` at its usual path is still refused. A write failure in the remember step does not change either guard's answer. | yes |
