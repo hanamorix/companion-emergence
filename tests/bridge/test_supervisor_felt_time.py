@@ -436,20 +436,37 @@ class _QueuedChangeEngine:
         return False
 
 
+def _run_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: object, *, reply_starts: bool, last_heartbeat_at: float | None = None
+):
+    """One heartbeat pass through `_heartbeat_and_felt_time` with the heartbeat tick stubbed.
+
+    With `reply_starts` the stub starts a reply (the reply begins during the pass, so it is not in flight at the start check
+    but is when the felt-time part reaches its wait). Returns what the pass returned; a pass whose felt-time part raised is
+    a failed test, not a quiet `FELT_TIME_FAILED`."""
+    import time as _time
+    from unittest.mock import MagicMock
+
+    import brain.bridge.supervisor as sup_mod
+    from brain.bridge import cli_throttle
+
+    def _stub_heartbeat_tick(*args, **kwargs):  # noqa: ANN002, ANN003
+        if reply_starts:
+            cli_throttle.note_user_message()
+        return None
+
+    monkeypatch.setattr("brain.emotion.engine.engine_for", lambda persona_dir: engine)
+    monkeypatch.setattr(sup_mod, "_run_heartbeat_tick", _stub_heartbeat_tick)
+    started = _time.monotonic() - 900.0 if last_heartbeat_at is None else last_heartbeat_at
+    result = sup_mod._heartbeat_and_felt_time(tmp_path, MagicMock(), MagicMock(), started, 900.0)
+    assert result is not sup_mod._HeartbeatRan.FELT_TIME_FAILED, "the felt-time part raised"
+    return result
+
+
 def _run_tick_with_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: object) -> dict:
     import json as _json
 
-    from brain.bridge.supervisor import _run_felt_time_tick
-
-    monkeypatch.setattr("brain.emotion.engine.engine_for", lambda persona_dir: engine)
-    _run_felt_time_tick(
-        tmp_path,
-        wall_clock_s_since_last=900.0,
-        heartbeats_since_last=1,
-        chat_turns_since_last=0,
-        reflex_firings_since_last=0,
-        heartbeat_interval_s=900.0,
-    )
+    _run_pass(tmp_path, monkeypatch, engine, reply_starts=False)
     return _json.loads((tmp_path / "felt_time_state.json").read_text())
 
 
@@ -469,14 +486,13 @@ def test_the_energy_step_applies_the_engines_queued_changes_before_it_reads_the_
 def _tick_parked_behind_a_reply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: object
 ) -> tuple[threading.Thread, dict]:
-    """Start the energy step on its own thread while a reply is in flight, and return once it is parked in the reply wait.
+    """Start a heartbeat pass on its own thread during which a reply starts, and return once it is parked in the reply wait.
 
-    The wait is the real `cli_throttle.wait_for_no_reply_in_flight`, wrapped so the test knows when the step reached it
+    The wait is the real `cli_throttle.wait_for_no_reply_in_flight`, wrapped so the test knows when the pass reached it
     (no sleeps). The caller ends the reply with `note_reply_end` and joins the thread."""
     import json as _json
 
     from brain.bridge import cli_throttle
-    from brain.bridge.supervisor import _run_felt_time_tick
 
     parked = threading.Event()
     real_wait = cli_throttle.wait_for_no_reply_in_flight
@@ -485,26 +501,17 @@ def _tick_parked_behind_a_reply(
         parked.set()
         real_wait()
 
-    monkeypatch.setattr("brain.emotion.engine.engine_for", lambda persona_dir: engine)
     monkeypatch.setattr(cli_throttle, "wait_for_no_reply_in_flight", _spy)
     result: dict = {}
 
     def _run() -> None:
         try:
-            _run_felt_time_tick(
-                tmp_path,
-                wall_clock_s_since_last=900.0,
-                heartbeats_since_last=1,
-                chat_turns_since_last=0,
-                reflex_firings_since_last=0,
-                heartbeat_interval_s=900.0,
-            )
+            _run_pass(tmp_path, monkeypatch, engine, reply_starts=True)
             result["saved"] = _json.loads((tmp_path / "felt_time_state.json").read_text())
         except BaseException as exc:  # noqa: BLE001 - handed to the test thread
             result["error"] = exc
 
     cli_throttle.reset()
-    cli_throttle.note_user_message()
     thread = threading.Thread(target=_run, name="energy-step-under-test", daemon=True)
     thread.start()
     if not parked.wait(timeout=10):
@@ -552,6 +559,54 @@ def test_the_energy_step_waiting_behind_a_reply_ends_when_the_reply_ends_not_at_
         cli_throttle.reset()
     assert "error" not in result, result.get("error")
     assert engine.calls[:2] == ["note_active", "read"]
+
+
+def test_a_chat_turn_logged_while_the_pass_waits_for_a_reply_is_counted_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#650 N1 follow-up (Q4): the chat count is taken after the wait, so a turn logged during it is counted by this pass,
+    not lost, and not counted again by the next pass (whose window starts when this one ends)."""
+    import time as _time
+    from datetime import UTC, datetime, timedelta
+
+    import brain.bridge.supervisor as sup_mod
+    from brain.bridge import cli_throttle
+    from brain.ingest.buffer import ingest_turn
+
+    counts: list[int] = []
+    real_tick = sup_mod._run_felt_time_tick
+
+    def _spy_tick(persona_dir, **kwargs):  # noqa: ANN001, ANN003
+        counts.append(kwargs["chat_turns_since_last"])
+        return real_tick(persona_dir, **kwargs)
+
+    real_wait = cli_throttle.wait_for_no_reply_in_flight
+
+    def _log_a_turn_then_end_the_reply_then_wait() -> None:
+        # The turn is stamped a few seconds back so it stays clear of clock granularity: after this pass's window starts
+        # (about 900 s ago), before the next pass's (the end of this pass).
+        ingest_turn(
+            tmp_path,
+            {
+                "session_id": "sess_during_wait",
+                "speaker": "user",
+                "text": "a turn logged during the wait",
+                "ts": (datetime.now(UTC) - timedelta(seconds=5)).isoformat(),
+            },
+        )
+        cli_throttle.note_reply_end()
+        real_wait()
+
+    cli_throttle.reset()
+    monkeypatch.setattr(sup_mod, "_run_felt_time_tick", _spy_tick)
+    monkeypatch.setattr(cli_throttle, "wait_for_no_reply_in_flight", _log_a_turn_then_end_the_reply_then_wait)
+    try:
+        _run_pass(tmp_path, monkeypatch, _NoFeelingsEngine(), reply_starts=True)
+        next_window_start = _time.monotonic()  # what the caller records when a pass that ran returns
+        _run_pass(tmp_path, monkeypatch, _NoFeelingsEngine(), reply_starts=False, last_heartbeat_at=next_window_start)
+    finally:
+        cli_throttle.reset()
+    assert counts == [1, 0], "the turn logged during the wait is counted by this pass once and by the next not at all"
 
 
 def test_derive_intensity_drivers_chat_activity_uses_rolling_baseline(tmp_path: Path) -> None:

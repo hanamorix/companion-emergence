@@ -524,7 +524,7 @@ def run_folded(
         # session-cleanup loop or cascade into bridge shutdown.
         # INTENTIONALLY STILL MONOTONIC (defer #21 residual — NOT an oversight):
         # _heartbeat_and_felt_time consumes last_heartbeat_at to compute the
-        # felt-time wall_s elapsed-since-last (line ~701), whose monotonic basis
+        # felt-time wall_s elapsed-since-last (taken after the energy step's reply wait, so it includes it), whose monotonic basis
         # is a deliberately-conservative bias (it underweights activity across a
         # system sleep rather than overweighting it — see that function's
         # docstring). The 15-min interval also fires within a typical session, so
@@ -1749,9 +1749,9 @@ def _maybe_run_kindled_link_tick(persona_dir, *, provider, now=None):
 def _apply_queued_emotion_changes(persona_dir: Path) -> None:
     """Apply the emotion engine's queued changes and close any finished day (`note_active`), unless a chat reply is in flight
     (the reply path drains after it is sent). Used at the end of every supervisor pass, which skips while a reply is in flight
-    and never waits, and by the energy step (#650, L2 item 10: pass 2's feeling changes are only queued until this runs, so the
-    step applies them before it reads the engine), which first waits for no reply in flight; the guard here then only covers a
-    reply that starts in the instant between that wait and this call.
+    and never waits, and by the heartbeat's felt-time part just before the energy step (#650, L2 item 10: pass 2's feeling
+    changes are only queued until this runs, so they are applied before the step reads the engine), which first waits for no
+    reply in flight; the guard here then only covers a reply that starts in the instant between that wait and this call.
     `note_active` catches and logs its own failures and never raises."""
     if not cli_throttle.reply_in_flight():
         emotion_engine.engine_for(persona_dir).note_active(datetime.now(UTC))
@@ -1786,7 +1786,7 @@ def _heartbeat_and_felt_time(
     felt-time — while a chat reply is being generated, checked once here;
     once a pass has started (this check passed) it always runs to
     completion even if a reply starts mid-pass (the heartbeat engine
-    itself never re-checks this once inside `run_tick`); the energy step then waits for that reply to end before it
+    itself never re-checks this once inside `run_tick`); the felt-time part then waits for that reply to end before it
     applies the engine's queued changes. This is the ONLY
     caller of `run_tick` that carries this check — `nell heartbeat` (a
     separate process, cli.py) and the shutdown close tick (server.py) are
@@ -1810,6 +1810,17 @@ def _heartbeat_and_felt_time(
     except Exception:
         logger.exception("supervisor heartbeat tick raised")
     try:
+        # The engine only queues pass 2's feeling changes (and showings, self-model deltas); they reach the energy step's
+        # `read()` once applied, so apply them first. The apply is skipped while a reply is in flight (that reply's own drain
+        # applies after it is sent), so first wait on the reply-ended listener (no timer) until none is: this runs on the
+        # supervisor thread, never the reply path, and the heartbeat runs longer by the rest of that reply (#650 N1, S84/S85).
+        # The wait comes BEFORE the clock reads and the chat count below, so the count window ends after the wait: a turn
+        # logged during it is counted by this pass, and the next window starts when this pass returns (#650 N1, Q4).
+        cli_throttle.wait_for_no_reply_in_flight()
+        # Accepted edge (principles P4, step 8 Q3): a reply that starts in the instant between the wait returning and the
+        # guard inside this call makes the apply skip once. Nothing is lost: that reply's own drain applies the change after
+        # it is sent, and the guard has to stay for the end-of-pass caller, which never waits.
+        _apply_queued_emotion_changes(persona_dir)
         mono_now = time.monotonic()
         wall_now = datetime.now(UTC)
         wall_s = mono_now - last_heartbeat_at
@@ -1861,12 +1872,6 @@ def _run_felt_time_tick(
     drivers = _derive_intensity_drivers(persona_dir, chat_turns_since_last, wall_clock_s_since_last)
     from brain.body.energy_inputs import gather_energy_inputs
 
-    # The engine only queues pass 2's feeling changes (and showings, self-model deltas); they reach `read()` once applied, so
-    # apply them before the energy step reads it. The apply is skipped while a reply is in flight (that reply's own drain
-    # applies after it is sent), so first wait on the reply-ended listener (no timer) until none is: this runs on the
-    # supervisor thread, never the reply path, and the heartbeat runs longer by the rest of that reply (#650 N1, S84/S85).
-    cli_throttle.wait_for_no_reply_in_flight()
-    _apply_queued_emotion_changes(persona_dir)
     ft = FeltTime(persona_dir=persona_dir)
     now = datetime.now(UTC)
     # The body energy step's inputs (#650, spec 2.4), gathered here and stepped inside `tick`. The interval starts at the
