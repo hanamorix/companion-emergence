@@ -2045,6 +2045,12 @@ class ClaudeCliSession:
                 self._discard()
             if self._live is None:
                 self._live = self._spawn()
+            # #799: one model start per prompt, counted right before the prompt is written (the /clear above starts none).
+            # `_PerCallSession.generate` is not counted: it calls the provider's `generate`, which counts.
+            count_model_start(
+                _argv_model(self._live.cmd) or "",
+                persona_dir if persona_dir is not None else getattr(self._provider, "_usage_persona_dir", None),
+            )
             frame = self._ask(prompt)
             assert self._live is not None
             model = _argv_model(self._live.cmd)  # the model this process was started with
