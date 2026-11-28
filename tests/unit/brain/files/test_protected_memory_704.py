@@ -481,6 +481,7 @@ def test_c22_a_folder_remembered_under_one_home_spelling_is_refused_under_the_ot
     assert not g.ok and "protected location" in g.error
 
 
+@pytest.mark.no_base_failure(reason="Windows-only (real junctions); the base-code check runs on Linux. C9's junction seam test bites there")
 @pytest.mark.skipif(sys.platform != "win32", reason="real NTFS junctions")
 def test_c23_a_real_junction_at_the_old_path_does_not_hide_the_moved_folder(env):
     import subprocess
