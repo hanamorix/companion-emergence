@@ -272,6 +272,7 @@ def test_c12_bad_content_reads_as_empty_and_is_set_aside(env, bad):
     assert _keys(env["home"] / ".ssh") <= set(_identities_file(env))
 
 
+@pytest.mark.no_base_failure(reason="macOS-only (/etc is a symlink there); the base-code check runs on Linux. It bites on macOS, and C8's symlink test bites everywhere")
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS /etc is a symlink to /private/etc")
 def test_c17_macos_etc_is_a_link_and_private_etc_is_a_folder():
     pm = _pm()
