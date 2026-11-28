@@ -6,6 +6,8 @@
   "ATTUNEMENT_MATURITY_FORMING_MIN": "3",
   "ATTUNEMENT_MATURITY_KNOWN_MIN": "10",
   "ATTUNEMENT_SCHEMA_VERSION": "'0.0.29'",
+  "BACKGROUND_CALLS_KEEP_DAYS": "30",
+  "BACKGROUND_CALLS_LOCK_WAIT_S": "2.0",
   "BODY_ENERGY_BASELINE": "6.5",
   "BODY_ENERGY_CALM_FEELINGS": "('peace', 'calm', 'contentment', 'groundedness')",
   "BODY_ENERGY_DRAIN_FEELINGS": "('grief', 'memory_grief', 'shame', 'guilt', 'loneliness', 'jealousy', 'touch_hunger', 'rest_need')",

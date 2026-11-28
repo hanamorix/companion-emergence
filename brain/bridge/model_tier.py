@@ -514,7 +514,13 @@ def build_tier_provider(persona_dir: Path, tier: str) -> Any:
     """
     from brain.bridge.provider import get_provider
 
-    return get_provider(_provider_kind(persona_dir), tier=tier)
+    provider = get_provider(_provider_kind(persona_dir), tier=tier)
+    try:
+        # #799: the background-call counter records this persona for the provider's calls (a passed persona_dir wins).
+        provider._usage_persona_dir = persona_dir
+    except AttributeError:  # a slotted or frozen provider (a test double) is left as it is
+        pass
+    return provider
 
 
 def model_label_for_provider(provider: Any, tier: str) -> str:

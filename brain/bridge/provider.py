@@ -40,6 +40,7 @@ import httpx
 
 from brain import tunables
 from brain.bridge import cli_throttle, model_error, provider_auth, shutdown_progress
+from brain.bridge.call_counter import count_model_start
 from brain.bridge.chat import (
     ChatMessage,
     ChatResponse,
@@ -1127,6 +1128,8 @@ class ClaudeCliProvider(LLMProvider):
             if sp_path is not None:
                 cmd.extend(["--system-prompt-file", sp_path])
 
+            # #799: count the model start (it never raises or blocks), right before it happens.
+            count_model_start(model, persona_dir if persona_dir is not None else getattr(self, "_usage_persona_dir", None))
             try:
                 try:
                     result = subprocess.run(
@@ -3155,6 +3158,7 @@ class OllamaProvider(LLMProvider):
         if system:
             messages.append(ChatMessage(role="system", content=system))
         messages.append(ChatMessage(role="user", content=prompt))
+        count_model_start(self._model, getattr(self, "_usage_persona_dir", None))  # #799: right before the model starts
         response = self.chat(messages)
         return response.content
 

@@ -572,3 +572,9 @@ BODY_ENERGY_CALM_FEELINGS: tuple[str, ...] = ("peace", "calm", "contentment", "g
 BODY_ENERGY_LENGTH_WINDOW_DAYS: int = 30
 # The stats line lists the user's busiest stretches per day, at most this many.
 BODY_STATS_BUSIEST_COUNT: int = 3
+
+# The background-call counter (#799 step 1, `brain.bridge.call_counter`): how many local days of counts the file keeps
+# (today and the 29 before it), and how long a count waits for the file's lock before the call goes ahead uncounted.
+# Read at call time.
+BACKGROUND_CALLS_KEEP_DAYS: int = 30
+BACKGROUND_CALLS_LOCK_WAIT_S: float = 2.0
