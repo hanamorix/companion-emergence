@@ -29,6 +29,7 @@ from brain.utils.llm_output import loads_json_object_ex
 
 log = logging.getLogger(__name__)
 
+
 def _now_iso() -> str:
     from datetime import UTC, datetime
 
