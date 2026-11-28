@@ -37,7 +37,7 @@ def _decisions(*items: tuple[int, str, str]) -> str:
     )
 
 
-def _tick(tmp_path, monkeypatch, gate: _Fake, retry: _Fake, n: int = 2):
+def _tick(tmp_path, monkeypatch, gate: _Fake, retry: _Fake, n: int = 2, slot_held: list | None = None):
     """Queue n candidates and run one real review tick; return (persona, candidate ids, composed ids)."""
     from brain.bridge.model_tier import TIER_BACKGROUND_GENERATIVE, TIER_BACKGROUND_HOUSEKEEPING
     from brain.initiate.emit import emit_initiate_candidate, read_candidates
@@ -53,9 +53,15 @@ def _tick(tmp_path, monkeypatch, gate: _Fake, retry: _Fake, n: int = 2):
     composed: list[str] = []
     fakes = {TIER_BACKGROUND_HOUSEKEEPING: gate, TIER_BACKGROUND_GENERATIVE: retry}
     monkeypatch.setattr("brain.bridge.model_tier.build_tier_provider", lambda _pd, tier: fakes[tier])
-    monkeypatch.setattr(
-        "brain.initiate.review._process_one_candidate", lambda _pd, candidate, **_k: composed.append(candidate.candidate_id)
-    )
+
+    def compose(_pd, candidate, **_k):
+        from brain.bridge import cli_throttle
+
+        if slot_held is not None:
+            slot_held.append(cli_throttle._inflight_background > 0)
+        composed.append(candidate.candidate_id)
+
+    monkeypatch.setattr("brain.initiate.review._process_one_candidate", compose)
     run_initiate_review_tick(persona, provider=object(), voice_template="", cap_per_tick=3, now=_NOW)
     return persona, ids, composed
 
@@ -193,8 +199,9 @@ def _count_slots(monkeypatch) -> list[int]:
 def test_r7_the_gate_and_the_retry_run_inside_the_ticks_one_slot(tmp_path, monkeypatch) -> None:
     entered = _count_slots(monkeypatch)
     gate, retry = _SlotFake("gate-haiku", _UNSURE), _SlotFake("retry-sonnet", _decisions((1, "promote", "high")))
-    _persona, ids, composed = _tick(tmp_path, monkeypatch, gate, retry)
-    assert gate.slot_held == [True] and retry.slot_held == [True]
+    held: list[bool] = []
+    _persona, ids, composed = _tick(tmp_path, monkeypatch, gate, retry, slot_held=held)
+    assert gate.slot_held == [True] and retry.slot_held == [True] and held == [True, True]
     assert composed == [ids[0], ids[1]] and len(entered) == 1  # one slot for the whole tick, compose included
 
 
@@ -230,8 +237,11 @@ def _seed_failures(persona, n: int) -> None:
 def test_r7_the_three_failure_promote_all_composes_inside_the_one_slot(tmp_path, monkeypatch) -> None:
     entered = _count_slots(monkeypatch)
     _seed_failures(tmp_path / "persona", 2)
-    _persona, ids, composed = _tick(tmp_path, monkeypatch, _Fake("gate-haiku", RuntimeError("boom")), _Fake("retry-sonnet", "x"))
-    assert composed == ids and len(entered) == 1
+    held: list[bool] = []
+    _persona, ids, composed = _tick(
+        tmp_path, monkeypatch, _Fake("gate-haiku", RuntimeError("boom")), _Fake("retry-sonnet", "x"), slot_held=held
+    )
+    assert composed == ids and len(entered) == 1 and held == [True, True]  # composed while the slot is held
 
 
 @pytest.mark.no_base_failure(reason="#533 regression guard: the empty-queue return and the two earlier ticks already came first; the new slot must not move them")
@@ -281,6 +291,17 @@ def _r13(tmp_path, monkeypatch, path) -> None:
 
 def test_r13_chat_that_starts_during_d_stops_the_three_failure_promote_all(tmp_path, monkeypatch) -> None:
     _r13(tmp_path, monkeypatch, "three_failure_promote_all")
+
+
+def test_r13_the_pause_comes_after_the_filter_demotes(tmp_path, monkeypatch) -> None:
+    """S20 stops composing only: a filter decision made in the same tick still goes to draft space."""
+    from brain.initiate.emit import read_candidates
+
+    gate = _ChatStartsFake("gate-haiku", _decisions((1, "filter", "high"), (2, "promote", "high")))
+    persona, ids, composed = _tick(tmp_path, monkeypatch, gate, _Fake("retry-sonnet", "x"))
+    assert composed == []
+    assert ids[0] in (persona / "draft_space.md").read_text(encoding="utf-8")
+    assert [c.candidate_id for c in read_candidates(persona)] == [ids[1]]
 
 
 @pytest.mark.no_base_failure(reason="#533 regression guard: before #533 the compose loop's own slot already yielded to chat; the one slot must keep that")
