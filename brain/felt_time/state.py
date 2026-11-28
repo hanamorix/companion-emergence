@@ -111,10 +111,13 @@ def persist(state: FeltTimeState, persona_dir: Path) -> None:
 
 
 def _finite_number(value: object) -> float | None:
-    """The value as a float when it is a real finite number (not a bool, a string, null, NaN or infinity), else None."""
+    """The value as a float when it is a real finite number (not a bool, a string, null, NaN, infinity or an int too big for a float), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:  # a JSON int like 10**400: the field takes its default, the rest of the file is kept
+        return None
     return number if math.isfinite(number) else None
 
 

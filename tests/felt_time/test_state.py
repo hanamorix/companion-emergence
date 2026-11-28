@@ -255,7 +255,7 @@ def test_an_old_file_without_the_energy_fields_loads_the_defaults(tmp_path):
     assert (loaded.energy_level, loaded.energy_long_avg, loaded.energy_long_weight, loaded.energy_feelings) == (6.5, 0.0, 0.0, None)
 
 
-@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), [7.5], {"a": 1}])
+@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), 10**400, [7.5], {"a": 1}])
 def test_an_unsound_energy_field_loads_as_its_default_and_does_not_raise(tmp_path, bad):
     _write_state_file(
         tmp_path,
@@ -270,6 +270,29 @@ def test_an_unsound_energy_field_loads_as_its_default_and_does_not_raise(tmp_pat
     assert (loaded.energy_level, loaded.energy_long_avg, loaded.energy_long_weight) == (6.5, 0.0, 0.0)
 
 
+@pytest.mark.parametrize("field", ["energy_level", "energy_long_avg", "energy_long_weight"])
+def test_an_oversized_energy_value_defaults_only_that_field_and_keeps_the_rest(tmp_path, field):
+    data = {
+        "lived_age_hours": 7.0,
+        "last_tick_ts": "2026-05-17T22:00:00+00:00",
+        "energy_level": 3.0,
+        "energy_long_avg": 4.0,
+        "energy_long_weight": 5.0,
+        "energy_feelings": {"joy": 2.0},
+        field: 10**400,
+    }
+    _write_state_file(tmp_path, data)
+    loaded, recovered = load_or_recover(tmp_path)
+    assert recovered is False
+    assert loaded.lived_age_hours == 7.0
+    assert loaded.last_tick_ts == "2026-05-17T22:00:00+00:00"
+    assert loaded.energy_feelings == {"joy": 2.0}
+    defaults = {"energy_level": 6.5, "energy_long_avg": 0.0, "energy_long_weight": 0.0}
+    for name, default in defaults.items():
+        expected = default if name == field else data[name]
+        assert getattr(loaded, name) == expected
+
+
 def test_a_negative_long_average_weight_loads_as_no_long_average(tmp_path):
     _write_state_file(tmp_path, {"last_tick_ts": "2026-05-17T22:00:00+00:00", "energy_long_avg": 5.0, "energy_long_weight": -1.0})
     loaded, _ = load_or_recover(tmp_path)
@@ -278,7 +301,7 @@ def test_a_negative_long_average_weight_loads_as_no_long_average(tmp_path):
 
 @pytest.mark.parametrize(
     "bad",
-    ["joy", [1.0], {"joy": "3"}, {"joy": None}, {"joy": float("nan")}, {"joy": True}, {"joy": 2.0, "grief": "x"}],
+    ["joy", [1.0], {"joy": "3"}, {"joy": None}, {"joy": float("nan")}, {"joy": 10**400}, {"joy": True}, {"joy": 2.0, "grief": "x"}],
 )
 def test_an_unsound_saved_feelings_map_loads_as_absent(tmp_path, bad):
     _write_state_file(tmp_path, {"last_tick_ts": "2026-05-17T22:00:00+00:00", "energy_feelings": bad})
@@ -316,7 +339,7 @@ def test_read_energy_level_is_the_baseline_for_an_unreadable_file_or_an_absent_f
     assert read_energy_level(tmp_path) == 6.5
 
 
-@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), [7.5]])
+@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), 10**400, [7.5]])
 def test_read_energy_level_is_the_baseline_for_an_unsound_field(tmp_path, bad):
     from brain.felt_time.state import read_energy_level
 
