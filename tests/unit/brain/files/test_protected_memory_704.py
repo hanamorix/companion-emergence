@@ -499,7 +499,7 @@ def test_c23_a_real_junction_at_the_old_path_does_not_hide_the_moved_folder(env)
     assert _pm().folder_identity(home / ".ssh") is None
 
 
-def test_c24_a_home_that_cannot_be_resolved_leaves_the_write_guard_as_today(env, monkeypatch, caplog):
+def test_a_data_home_that_cannot_be_resolved_leaves_the_write_guard_as_today(env, monkeypatch, caplog):
     from brain.utils import log_throttle
 
     pm = _pm()
@@ -513,6 +513,21 @@ def test_c24_a_home_that_cannot_be_resolved_leaves_the_write_guard_as_today(env,
         assert not _check(env["home"] / ".ssh" / "rc", env["persona"]).ok
         assert _check(env["home"] / "Notes" / "x", env["persona"]).ok
     assert len(_pm_warnings(caplog)) == 1  # the swallowed error is logged, at most hourly
+
+
+def test_a_broken_identities_folder_leaves_both_guards_as_today_and_logs_once(env, monkeypatch, caplog):
+    from brain.tools.impls.read_file import read_file
+    from brain.utils import log_throttle
+
+    (env["kh"] / "files").write_text("not a folder", encoding="utf-8")  # remembering can't create its folder
+    (env["home"] / "R" / "plain.txt").write_text("hello", encoding="utf-8")
+    monkeypatch.setattr(log_throttle, "_last", {})
+    with caplog.at_level(logging.WARNING, logger="brain.files.protected_memory"):
+        assert not _check(env["home"] / ".ssh" / "rc", env["persona"]).ok
+        assert _check(env["home"] / "Notes" / "x", env["persona"]).ok
+        assert read_file(path=str(env["home"] / "R" / "plain.txt"), persona_dir=env["persona"]).get("content") == "hello"
+        assert "content" not in read_file(path=str(env["home"] / ".ssh" / "config"), persona_dir=env["persona"])
+    assert len(_pm_warnings(caplog)) == 1  # both guards' wrappers log, and the warning is hourly
 
 
 def test_c10_nothing_new_takes_no_lock_and_writes_nothing(env, monkeypatch):
