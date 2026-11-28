@@ -524,7 +524,7 @@ def run_folded(
         # session-cleanup loop or cascade into bridge shutdown.
         # INTENTIONALLY STILL MONOTONIC (defer #21 residual — NOT an oversight):
         # _heartbeat_and_felt_time consumes last_heartbeat_at to compute the
-        # felt-time wall_s elapsed-since-last (taken after the energy step's reply wait, so it includes it), whose monotonic basis
+        # felt-time wall_s elapsed-since-last (taken after the felt-time part's reply wait, so it includes it), whose monotonic basis
         # is a deliberately-conservative bias (it underweights activity across a
         # system sleep rather than overweighting it — see that function's
         # docstring). The 15-min interval also fires within a typical session, so

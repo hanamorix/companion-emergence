@@ -582,7 +582,13 @@ def test_a_chat_turn_logged_while_the_pass_waits_for_a_reply_is_counted_once(
 
     real_wait = cli_throttle.wait_for_no_reply_in_flight
 
+    waits: list[int] = []
+
     def _log_a_turn_then_end_the_reply_then_wait() -> None:
+        waits.append(1)
+        if len(waits) > 1:  # only the first pass has a reply to wait for; the second wait returns at once
+            real_wait()
+            return
         # The turn is stamped a few seconds back so it stays clear of clock granularity: after this pass's window starts
         # (about 900 s ago), before the next pass's (the end of this pass).
         ingest_turn(
