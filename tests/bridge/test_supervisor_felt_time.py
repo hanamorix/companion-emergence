@@ -466,21 +466,90 @@ def test_the_energy_step_applies_the_engines_queued_changes_before_it_reads_the_
     assert saved["energy_feelings"] == {"joy": 4.0}, "the queued change reached the step's saved feelings"
 
 
-@pytest.mark.no_base_failure(reason="the base never applied queued changes in the energy step, so it passes there; this pins the reply-in-flight rule of the new apply (the control is the test above)")
-def test_the_energy_step_does_not_apply_queued_changes_while_a_reply_is_in_flight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _tick_parked_behind_a_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: object
+) -> tuple[threading.Thread, dict]:
+    """Start the energy step on its own thread while a reply is in flight, and return once it is parked in the reply wait.
+
+    The wait is the real `cli_throttle.wait_for_no_reply_in_flight`, wrapped so the test knows when the step reached it
+    (no sleeps). The caller ends the reply with `note_reply_end` and joins the thread."""
+    import json as _json
+
     from brain.bridge import cli_throttle
+    from brain.bridge.supervisor import _run_felt_time_tick
+
+    parked = threading.Event()
+    real_wait = cli_throttle.wait_for_no_reply_in_flight
+
+    def _spy() -> None:
+        parked.set()
+        real_wait()
+
+    monkeypatch.setattr("brain.emotion.engine.engine_for", lambda persona_dir: engine)
+    monkeypatch.setattr(cli_throttle, "wait_for_no_reply_in_flight", _spy)
+    result: dict = {}
+
+    def _run() -> None:
+        try:
+            _run_felt_time_tick(
+                tmp_path,
+                wall_clock_s_since_last=900.0,
+                heartbeats_since_last=1,
+                chat_turns_since_last=0,
+                reflex_firings_since_last=0,
+                heartbeat_interval_s=900.0,
+            )
+            result["saved"] = _json.loads((tmp_path / "felt_time_state.json").read_text())
+        except BaseException as exc:  # noqa: BLE001 - handed to the test thread
+            result["error"] = exc
 
     cli_throttle.reset()
     cli_throttle.note_user_message()
+    thread = threading.Thread(target=_run, name="energy-step-under-test", daemon=True)
+    thread.start()
+    assert parked.wait(timeout=10), "the energy step never reached the reply wait"
+    return thread, result
+
+
+def test_the_energy_step_waits_for_a_reply_in_flight_then_applies_the_queued_changes_and_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#650 N1 (S84/S85): a reply in flight does not skip the apply; the step waits until it ends, then applies, then reads."""
+    from brain.bridge import cli_throttle
+
+    engine = _QueuedChangeEngine()
+    thread, result = _tick_parked_behind_a_reply(tmp_path, monkeypatch, engine)
     try:
-        engine = _QueuedChangeEngine()
-        _run_tick_with_engine(tmp_path, monkeypatch, engine)
-    finally:
+        assert thread.is_alive() and engine.calls == [], "the step must not apply or read while the reply is in flight"
         cli_throttle.note_reply_end()
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "the step did not finish after the reply ended"
+    finally:
         cli_throttle.reset()
-    assert "note_active" not in engine.calls and engine.calls[0] == "read"
+    assert "error" not in result, result.get("error")
+    assert engine.calls[:2] == ["note_active", "read"]
+    assert result["saved"]["energy_feelings"] == {"joy": 4.0}, "the change queued behind the reply reached the step's saved feelings"
+
+
+def test_a_stop_requested_while_the_energy_step_waits_does_not_strand_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply-ended listener does not wake on a stop (cli_throttle.request_shutdown only wakes the slot wait): the step
+    ends when the reply does, and the stop already waits for that reply (a counted "chat reply" task)."""
+    from brain.bridge import cli_throttle
+
+    engine = _QueuedChangeEngine()
+    thread, result = _tick_parked_behind_a_reply(tmp_path, monkeypatch, engine)
+    try:
+        cli_throttle.request_shutdown()
+        assert thread.is_alive() and engine.calls == [], "a stop alone must not release or run the step"
+        cli_throttle.note_reply_end()
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "the step did not finish after the reply ended"
+    finally:
+        cli_throttle.reset()
+    assert "error" not in result, result.get("error")
+    assert engine.calls[:2] == ["note_active", "read"]
 
 
 def test_derive_intensity_drivers_chat_activity_uses_rolling_baseline(tmp_path: Path) -> None:
