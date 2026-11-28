@@ -1,6 +1,6 @@
 # The file guards recognise a protected folder after it is moved (#704)
 
-This spec is derived from the decision sheet: lines S3–S20, approved in v3. Each statement cites the sheet line it comes
+This spec is derived from the decision sheet: lines S3–S24 (v3 approved; S21–S24 are the owner's answers to the build's plan review). Each statement cites the sheet line it comes
 from, or says it describes today's code (S1, S2). Lines marked *builder's choice* are left open on purpose.
 
 ## The problem
@@ -44,21 +44,28 @@ wherever they are. `read_file` and `list_directory` call it.
   - a Windows junction counts as a link and is skipped like a symlink (`os.path.isjunction`) [S12, S19];
   - on macOS `/etc` is a symlink to `/private/etc`, so `/etc` is skipped and `/private/etc`, also on the list, is
     remembered [S12].
-- **Which folders.** The write guard uses its own list: the `_HOME_DENY` folders, the `_ABS_DENY` roots and the
-  persona folder [S3]. The read guard uses its own list: `_HOME_DENY_DIRS`, `claude-config`, `CLAUDE_CONFIG_DIR`, this
+- **Which folders.** The write guard uses its own list: the `_HOME_DENY` folders, the `_ABS_DENY` roots, the
+  persona folder [S3], and now `<KINDLED_HOME>/files`, which holds the identities file, so no write card can touch it
+  [S23]. The read guard uses its own list: `_HOME_DENY_DIRS`, `claude-config`, `CLAUDE_CONFIG_DIR`, this
   persona's `kindled_link`, and every other persona's folder [S16].
 - **Where.** One file shared by both guards, `<KINDLED_HOME>/files/protected_identities.json`, resolved through
   `brain.paths.get_home()`. It maps each protected path, as a string, to the list of every identity ever seen there
-  [S4, S16]. A key is always spelled `os.path.normcase(os.path.realpath(path))`, both when it is written and when a
-  guard matches its list against the file. A remembered path is a real folder, never a link, so this spelling
-  resolves only the folders above it, and a moved path keeps the same key [S19].
+  [S4, S16]. Each identity is stored under **two keys** [S21]:
+  - the path as the guard spells it, with no links followed: `os.path.normcase(os.path.abspath(path))`;
+  - the resolved path: `os.path.normcase(os.path.realpath(path))`.
+
+  A guard's key set is both spellings of every path on its list. The unresolved key never moves, even when a link is
+  later put at the old path or swapped in for a folder above it. The resolved key still matches when the same home is
+  spelled differently, for example through a symlink.
 - **When** [S5, S16]:
   - every time a guard checks a path: `check_write_target` and `dir_fd_denied` for the write guard,
     `is_read_denied` and `denied_stats` for the read guard. Each time, the guard stats its own protected paths
     directly, as the What bullet says. It never records what a path comparison walks up to;
   - once at bridge start, for that bridge's persona: both guards' folder lists, in a worker thread so the lock wait
-    never blocks the event loop [S5, S19, S20]. Every other caller, including the async `/persona/config/notes`
-    handler, calls the guard inline as today. A contended lock can hold that one request up to the 0.5 s wait [S20].
+    never blocks the event loop [S5, S19, S20]. Every other caller calls the guard inline as today, including the
+    async `/persona/config/notes` and approve-write handlers. A check takes the lock only when it finds a newly seen
+    folder, so this is rare. In that case, while another process holds the lock, the whole bridge event loop can
+    pause for up to the 0.5 s wait. This is accepted [S20, S24].
     *Builder's choice:* the hook point (the `build_app` lifespan is the natural one).
 - **Kept, never replaced** [S6]. A new identity at a path is added beside the old ones, so moving `~/.ssh` away and
   creating a fresh `~/.ssh` keeps the moved folder protected.
@@ -91,9 +98,9 @@ wherever they are. `read_file` and `list_directory` call it.
 
 ### What is refused [S3, S7, S15, S16]
 
-- **Which entries a guard compares.** Each guard compares only the entries whose key (spelled as above) is on its
-  own current list. The read guard also takes any entry whose key lies under `<KINDLED_HOME>/personas/`, so a moved
-  other persona stays protected [S16, S19]. It always drops any identity equal to this persona's own folder's current
+- **Which entries a guard compares.** Each guard compares only the entries whose key is in its key set (both
+  spellings, as above). The read guard also takes any entry whose key lies under either spelling of
+  `<KINDLED_HOME>/personas/`, so a moved other persona stays protected [S16, S21]. It always drops any identity equal to this persona's own folder's current
   identity, matched with `samestat` as `_denied_paths` does today. So this persona's own folder is never refused by
   the read guard, however its key is spelled [S16, S19].
 - **Write guard, by path.** `_denied`, which `check_write_target` uses at propose and at the start of a commit, and
@@ -121,8 +128,13 @@ wherever they are. `read_file` and `list_directory` call it.
 - A volume whose device number changes between boots: the old entry stops matching, and a new one is added [S18].
   The file's growth stays at a few entries per path (S6) only while device numbers are stable. A stale pair that
   later matches an unrelated folder makes that folder refused, which fails closed like inode reuse [S3, S6].
+- Inode reuse on Linux (ext4, XFS): a deleted protected folder's inode number can be given to a later, unrelated
+  folder, which the guards then refuse for good, with no user reset. #704 keeps failing closed [S22].
 
 ## Deferred
+
+- **Inode reuse on Linux** (S22): #850 looks for a fix, starting with pruning a persona's entries when the brain
+  deletes that persona.
 
 - **Moved protected files** (S12): #847 records that a protected single file moved
   out of its usual path is not recognised by either guard.
@@ -136,6 +148,8 @@ wherever they are. `read_file` and `list_directory` call it.
 | S16 | Another persona's folder, remembered and then moved out of `personas/`, is still refused by the read guard. This persona's own folder is never refused by the read guard. | yes |
 | S6, S10 | After the move, a fresh `~/.ssh` is created and checked. The moved folder is still refused. | yes |
 | S12, S18 | A symlinked `~/.ssh` pointing at the notes folder makes no entry in the file, and the guard's answer is today's: the notes folder is refused while the link exists and writable once the link is gone. A missing protected path records nothing, and its existing parent (`$HOME`) is never recorded. A protected file (`~/.zshrc`) is never recorded. | yes |
+| S21 | After the move, a symlink (and, separately, a dangling link) put at `~/.ssh` leaves the moved folder refused at propose, at commit and by the read guard. So does a link swapped in for a folder above a protected path (`~/.config` for `~/.config/gh`). | yes |
+| S23 | A write card targeting `<KINDLED_HOME>/files/protected_identities.json` is refused at propose. | yes |
 | S7, S19 | With `write_guard._is_windows` patched to true, the Windows commit path (`_open_by_path`) refuses a write into a moved, remembered `~/.ssh`. | yes |
 | S16, S19 | A home reached through a symlink: an entry written by the write guard and one written by the read guard for the same folder have one key. This persona's own folder, remembered by the write guard, is never refused by the read guard. | yes |
 | S17 | A check whose folders are all already remembered does not take the lock and does not write the file. | yes |
@@ -159,9 +173,9 @@ No new organ.
 
 | Invariant | Holds? | Where |
 |---|---|---|
-| I1, the user surface | holds | no setting; the protected lists are today's (S1, inherited, used as they are: derived); the lock wait is an internal constant (S13) |
+| I1, the user surface | holds | no setting. The protected lists are today's (S1, inherited, used as they are: derived), plus one internal folder, `<KINDLED_HOME>/files` (S23). The lock wait is an internal constant (S13) |
 | I5, older brain reads state | holds | a new file, which an older brain ignores |
-| I14, macOS, Windows and Linux | holds | `os.lstat` gives `st_dev`/`st_ino` on all three (the NTFS file index on Windows); inode 0 and junctions are skipped (S18, S19); the remembered comparison sits in `_denied`, which the Windows commit also uses (S19); keys are spelled with `normcase(realpath())` (S19); `locked_within` polls the non-blocking lock on POSIX and Windows; `dir_fd_denied` stays POSIX as today; the file is UTF-8 through `json_io`. A device number that changes between boots is not covered (S18) |
+| I14, macOS, Windows and Linux | holds | `os.lstat` gives `st_dev`/`st_ino` on all three (the NTFS file index on Windows); inode 0 and junctions are skipped (S18, S19); the remembered comparison sits in `_denied`, which the Windows commit also uses (S19); keys are stored in both spellings (S21); `locked_within` polls the non-blocking lock on POSIX and Windows; `dir_fd_denied` stays POSIX as today; the file is UTF-8 through `json_io`. A device number that changes between boots is not covered (S18) |
 | I16, a canary for an invariant | holds | the S3/S7 and S15/S16 tests run the real move through every guard check |
 | the others | n.a. | no organ, memory store, cadence, prompt or overlay change |
 
