@@ -293,6 +293,7 @@ def test_r13_chat_that_starts_during_d_stops_the_three_failure_promote_all(tmp_p
     _r13(tmp_path, monkeypatch, "three_failure_promote_all")
 
 
+@pytest.mark.no_base_failure(reason="#533 regression guard: before #533 the compose slot was taken after the filter demotes, so they ran during a chat; the moved slot must keep that")
 def test_r13_the_pause_comes_after_the_filter_demotes(tmp_path, monkeypatch) -> None:
     """S20 stops composing only: a filter decision made in the same tick still goes to draft space."""
     from brain.initiate.emit import read_candidates
