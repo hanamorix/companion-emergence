@@ -411,7 +411,64 @@ def test_read_energy_level_is_the_baseline_for_an_unsound_field(tmp_path, bad):
     assert read_energy_level(tmp_path) == 6.5
 
 
-def test_read_energy_level_is_a_light_read_that_never_rewrites_the_file(tmp_path, monkeypatch):
+def _write_backup(persona_dir, n, data):
+    (persona_dir / f"felt_time_state.json.bak{n}").write_text(json.dumps(data))
+
+
+_GOOD_BACKUP = {"lived_age_hours": 5.0, "energy_level": 3.0}
+
+
+@pytest.mark.parametrize(
+    "main_text",
+    [None, "not json", "[1, 2]", json.dumps({"lived_age_hours": "9", "energy_level": 8.0}), json.dumps({"anchors": [1]})],
+    ids=["missing", "unparseable", "wrong-top-level", "wrong-typed-lived-age", "wrong-shaped-anchors"],
+)
+def test_read_energy_level_comes_from_the_same_copy_as_load_or_recover(tmp_path, main_text):
+    from brain.felt_time.state import read_energy_level
+
+    if main_text is not None:
+        (tmp_path / "felt_time_state.json").write_text(main_text)
+    _write_backup(tmp_path, 1, _GOOD_BACKUP)
+    loaded, recovered = load_or_recover(tmp_path)
+    assert (loaded.lived_age_hours, loaded.energy_level, recovered) == (5.0, 3.0, True)
+    assert read_energy_level(tmp_path) == loaded.energy_level == 3.0
+
+
+def test_read_energy_level_walks_past_a_corrupt_backup_to_the_next_good_one(tmp_path):
+    from brain.felt_time.state import read_energy_level
+
+    (tmp_path / "felt_time_state.json").write_text("not json")
+    _write_backup(tmp_path, 1, {"lived_age_hours": -4.0, "energy_level": 9.0})
+    _write_backup(tmp_path, 2, {"lived_age_hours": 6.0, "energy_level": 2.5})
+    loaded, _ = load_or_recover(tmp_path)
+    assert (loaded.lived_age_hours, loaded.energy_level) == (6.0, 2.5)
+    assert read_energy_level(tmp_path) == 2.5
+
+
+@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), 10**400, [7.5]])
+@pytest.mark.parametrize("field", ["energy_level", "energy_long_avg", "energy_long_weight", "energy_feelings"])
+@pytest.mark.no_base_failure(reason="the old reader also kept main; this pins that the walk's validator does not treat energy values as corrupt")
+def test_a_bad_energy_value_in_main_keeps_main_and_never_walks_to_a_backup(tmp_path, bad, field):
+    from brain.felt_time.state import read_energy_level
+
+    _write_state_file(tmp_path, {"lived_age_hours": 7.0, "energy_level": 8.0, field: bad})
+    _write_backup(tmp_path, 1, _GOOD_BACKUP)
+    loaded, recovered = load_or_recover(tmp_path)
+    assert (loaded.lived_age_hours, recovered) == (7.0, False)
+    expected = 6.5 if field == "energy_level" else 8.0
+    assert read_energy_level(tmp_path) == loaded.energy_level == expected
+
+
+def test_read_energy_level_is_the_baseline_when_no_copy_is_valid(tmp_path):
+    from brain.felt_time.state import read_energy_level
+
+    _write_state_file(tmp_path, {"lived_age_hours": "x", "energy_level": 3.0})
+    _write_backup(tmp_path, 1, {"lived_age_hours": -1.0, "energy_level": 4.0})
+    (tmp_path / "felt_time_state.json.bak2").write_text("not json")
+    assert read_energy_level(tmp_path) == 6.5
+
+
+def test_read_energy_level_never_rewrites_the_file_or_its_backups(tmp_path, monkeypatch):
     from brain.felt_time import state as state_module
     from brain.felt_time.state import read_energy_level
 
@@ -422,9 +479,10 @@ def test_read_energy_level_is_a_light_read_that_never_rewrites_the_file(tmp_path
     monkeypatch.setattr(state_module, "_newest_log_ts", boom)
     path = tmp_path / "felt_time_state.json"
     path.write_text("not json")
-    before = (path.read_bytes(), sorted(p.name for p in tmp_path.iterdir()))
-    assert read_energy_level(tmp_path) == 6.5
-    assert (path.read_bytes(), sorted(p.name for p in tmp_path.iterdir())) == before
+    _write_backup(tmp_path, 1, _GOOD_BACKUP)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    assert read_energy_level(tmp_path) == 3.0
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
 def test_the_baseline_default_is_read_at_call_time(monkeypatch):
