@@ -234,6 +234,7 @@ def test_r7_the_three_failure_promote_all_composes_inside_the_one_slot(tmp_path,
     assert composed == ids and len(entered) == 1
 
 
+@pytest.mark.no_base_failure(reason="#533 regression guard: the empty-queue return and the two earlier ticks already came first; the new slot must not move them")
 def test_r8_an_empty_queue_takes_no_slot_and_the_two_earlier_ticks_still_run_first(tmp_path, monkeypatch) -> None:
     from brain.bridge import cli_throttle
     from brain.initiate.review import run_initiate_review_tick
@@ -264,8 +265,7 @@ class _ChatStartsFake(_Fake):
         return super().generate(prompt, system=system)
 
 
-@pytest.mark.parametrize("path", ["compose_loop", "three_failure_promote_all"])
-def test_r13_chat_that_starts_during_d_stops_all_composing(tmp_path, monkeypatch, path) -> None:
+def _r13(tmp_path, monkeypatch, path) -> None:
     from brain.initiate.emit import read_candidates
 
     if path == "compose_loop":
@@ -277,6 +277,15 @@ def test_r13_chat_that_starts_during_d_stops_all_composing(tmp_path, monkeypatch
     assert composed == []
     assert [c.candidate_id for c in read_candidates(persona)] == ids  # promoted candidates stay queued
     assert len(_d_rows(persona)) == (1 if path == "compose_loop" else 3)  # the tick's own D row is written
+
+
+def test_r13_chat_that_starts_during_d_stops_the_three_failure_promote_all(tmp_path, monkeypatch) -> None:
+    _r13(tmp_path, monkeypatch, "three_failure_promote_all")
+
+
+@pytest.mark.no_base_failure(reason="#533 regression guard: before #533 the compose loop's own slot already yielded to chat; the one slot must keep that")
+def test_r13_chat_that_starts_during_d_stops_the_compose_loop(tmp_path, monkeypatch) -> None:
+    _r13(tmp_path, monkeypatch, "compose_loop")
 
 
 def test_r9_the_docstrings_say_what_the_retry_runs_on() -> None:
