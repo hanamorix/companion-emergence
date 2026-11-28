@@ -224,7 +224,6 @@ def test_c7_a_fresh_ssh_keeps_the_moved_one_protected(env):
 
 
 @POSIX
-@pytest.mark.no_base_failure(reason="#704: the answer while the link exists is today's; the new half is that nothing is recorded")
 def test_c8_a_symlinked_ssh_is_never_remembered(env):
     (env["home"] / ".ssh" / "config").unlink()
     (env["home"] / ".ssh").rmdir()
