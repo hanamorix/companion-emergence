@@ -29,9 +29,6 @@ from brain.utils.llm_output import loads_json_object_ex
 
 log = logging.getLogger(__name__)
 
-_DETECTOR_TIMEOUT_SECONDS = 60
-
-
 def _now_iso() -> str:
     from datetime import UTC, datetime
 
@@ -102,10 +99,7 @@ def _call_haiku(
     from brain.bridge.model_tier import TIER_ATTUNEMENT_DETECTOR
     from brain.bridge.provider import ClaudeCliProvider
 
-    provider = ClaudeCliProvider(
-        TIER_ATTUNEMENT_DETECTOR,
-        timeout_seconds=_DETECTOR_TIMEOUT_SECONDS,
-    )
+    provider = ClaudeCliProvider(TIER_ATTUNEMENT_DETECTOR)
     from brain.bridge.cli_throttle import ThrottleDeferred
 
     pd: Path | None = Path(persona_dir) if isinstance(persona_dir, str) else persona_dir

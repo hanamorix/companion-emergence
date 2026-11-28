@@ -928,6 +928,14 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
         scope=("brain/chat/prompt.py",),
     ),
+    # --- the attunement detector sets no timeout of its own (#650 bug round step 7, S79) -----------------------------------
+    Removed(
+        names=("_DETECTOR_TIMEOUT_SECONDS",),
+        why="the detector's own 60 s limit for its live call and backfill: the detector now takes ClaudeCliProvider's default limit like every other Claude call, so no second copy of a limit lives in detector.py",
+        ref="#650 bug round step 7, S79 (draft PR #655)",
+        kind="code",
+        scope=("brain/attunement/detector.py",),
+    ),
 )
 
 
