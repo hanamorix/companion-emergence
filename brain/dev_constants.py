@@ -519,3 +519,9 @@ FEELS_HIGH_FLOOR: float = 1.0
 # `engine.feels_high` per feeling, the old path compares to its fixed levels). Today's value, unchanged by S52 and S53 (they
 # replaced the feeling levels, not this count). Read at call time in `brain.body.state`.
 BODY_ENERGY_HIGH_COUNT: int = 6
+
+# The background-call counter (#799 step 1, `brain.bridge.call_counter`): how many local days of counts the file keeps
+# (today and the 29 before it), and how long a count waits for the file's lock before the call goes ahead uncounted.
+# Read at call time.
+BACKGROUND_CALLS_KEEP_DAYS: int = 30
+BACKGROUND_CALLS_LOCK_WAIT_S: float = 2.0
