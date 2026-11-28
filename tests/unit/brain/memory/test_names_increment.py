@@ -8,8 +8,9 @@ invented names only; no model, no network.
 from __future__ import annotations
 
 import ast
+import gc
+import math
 import random
-import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -137,93 +138,103 @@ def _large(shape: str, n_names: int, n_words: int) -> tuple[list[str], str]:
     return names, " ".join(["zed"] * n_words)
 
 
-_ROUNDS = 9
-# How often a failing ratio is measured before the test fails (#780). A real regression is slow on every measure; a burst of
-# host trouble (memory pressure, the worker descheduled) that inflates one pair in a full parallel run is not repeated.
-_MEASURES = 3
-
-
-_IS_WINDOWS = sys.platform == "win32"  # the platform seam the clock choice reads (#662: never patch sys.platform)
+_ROUNDS = 5
+# Each sample times a batch of matches long enough that the clock's resolution does not matter: Windows's process CPU time
+# moves in ticks of about 15.6 ms, so a single few-ms match there reads as 0.0. A batch of at least 50 ms is three ticks.
+_MIN_SAMPLE_S = 0.05
 
 
 def _cpu() -> float:
-    """This process's CPU time, so waiting (descheduled, a page fault served from disk) is not counted (#780).
-
-    On Windows the wall clock instead: its process CPU time only moves in timer ticks of about 15.6 ms, so a match of a few
-    ms reads as 0.0 and every ratio fails. The re-measure (``_holds``) still covers a burst there."""
-    if _IS_WINDOWS:
-        return time.perf_counter()
+    """This process's CPU time, on every OS, so waiting (descheduled, a page fault served from disk) is not counted (#780)."""
     return time.process_time()
 
 
-def _holds(
-    measure: Callable[[], tuple[float, float]], ok: Callable[[float, float], bool], what: str
-) -> tuple[float, float]:
-    """Measure a pair until ``ok`` holds, at most ``_MEASURES`` times; fail with ``what`` and the last pair otherwise."""
-    for _ in range(_MEASURES):
-        pair = measure()
-        if ok(*pair):
-            return pair
-    raise AssertionError(f"{what}: {pair[1]:.4f} s against {pair[0]:.4f} s on each of {_MEASURES} measures")
+def _reps_for(run: Callable[[], object]) -> int:
+    """How many runs make one sample of at least ``_MIN_SAMPLE_S``, sized from the fastest of three single runs on the wall
+    clock (fine-grained everywhere; only the batch length is set from it, never a timing that is compared)."""
+    one = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        run()
+        one = min(one, time.perf_counter() - t0)
+    return max(1, math.ceil(_MIN_SAMPLE_S / max(one, 1e-6)))
+
+
+def _batch(runs: Callable[[], object], reps: int) -> float:
+    """CPU time of ``reps`` runs, per run, with the garbage collector off, as ``timeit`` times.
+
+    The cause of #780's 16x cold-build reading: in a full parallel run the doubled list's build allocates enough to set
+    off a full (oldest-generation) collection, which the base sample never does, and a full collection scans the
+    worker's whole heap, everything the earlier tests on that worker left alive. Measured 2026-11-28 in the full suite:
+    a doubled sample of about 1000 ms CPU was about 600 ms of collection (no collection: 295-450 ms against a 53-98 ms
+    base, 4x-6x, as on an idle machine). That cost belongs to the heap, not to the matcher."""
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        t0 = _cpu()
+        for _ in range(reps):
+            runs()
+        return (_cpu() - t0) / reps
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def _warm_pair(a: tuple[kn.KnownNames, str], b: tuple[kn.KnownNames, str]) -> tuple[float, float]:
-    """Best warm match time of ``a`` and of ``b``, timed alternately in one loop.
+    """Best warm per-match time of ``a`` and of ``b``, each sample a batch, timed alternately in one loop.
 
-    The minimum of several runs: a busy host slows runs, it does not speed one up. Alternating, not timing ``a`` and
-    then ``b``, so a burst of host load lands on both samples instead of inflating only the one timed during it."""
-    kn.match_known_names(a[1], a[0])
-    kn.match_known_names(b[1], b[0])
+    The minimum of several samples: a busy host slows a sample, it does not speed one up. Alternating, not timing ``a`` and
+    then ``b``, so a burst of host load lands on both instead of inflating only the one timed during it. Both use the
+    batch size of the smaller sample ``a``, so ``b``'s batch is longer still."""
+    run_a = lambda: kn.match_known_names(a[1], a[0])  # noqa: E731
+    run_b = lambda: kn.match_known_names(b[1], b[0])  # noqa: E731
+    run_a()
+    run_b()
+    reps = _reps_for(run_a)
     best_a = best_b = float("inf")
     for _ in range(_ROUNDS):
-        t0 = _cpu()
-        kn.match_known_names(a[1], a[0])
-        best_a = min(best_a, _cpu() - t0)
-        t0 = _cpu()
-        kn.match_known_names(b[1], b[0])
-        best_b = min(best_b, _cpu() - t0)
+        best_a = min(best_a, _batch(run_a, reps))
+        best_b = min(best_b, _batch(run_b, reps))
     return best_a, best_b
 
 
 def _cold_pair(names_a: list[str], names_b: list[str], text: str) -> tuple[float, float]:
-    """Best time of the first match against a freshly built list (it builds the automaton), for two lists, alternately."""
+    """Best per-match time of the first match against a freshly built list (it builds the automaton), for two lists,
+    alternately, each sample a batch of fresh lists."""
+    reps = _reps_for(lambda: kn.match_known_names(text, kn.KnownNames.from_names(names_a)))
     best = [float("inf"), float("inf")]
     for _ in range(_ROUNDS):
         for i, names in enumerate((names_a, names_b)):
-            known = kn.KnownNames.from_names(names)
-            t0 = _cpu()
-            kn.match_known_names(text, known)
-            best[i] = min(best[i], _cpu() - t0)
+            fresh = iter([kn.KnownNames.from_names(names) for _ in range(reps)])
+            best[i] = min(best[i], _batch(lambda: kn.match_known_names(text, next(fresh)), reps))  # noqa: B023
     return best[0], best[1]
 
 
 @pytest.mark.no_base_failure(reason="#780 test infrastructure: checks this file's own clock choice, not brain code")
-def test_windows_times_on_the_wall_clock_because_its_cpu_clock_ticks_in_15_ms(monkeypatch) -> None:
-    this = sys.modules[__name__]
-    monkeypatch.setattr(this, "_IS_WINDOWS", True)
+def test_samples_use_cpu_time_on_every_os(monkeypatch) -> None:
     monkeypatch.setattr(time, "perf_counter", lambda: 123.0)
-    monkeypatch.setattr(time, "process_time", lambda: 0.0)
-    assert _cpu() == 123.0
-    monkeypatch.setattr(this, "_IS_WINDOWS", False)
-    assert _cpu() == 0.0
+    monkeypatch.setattr(time, "process_time", lambda: 7.0)
+    assert _cpu() == 7.0
 
 
-@pytest.mark.no_base_failure(reason="#780 test infrastructure: checks this file's own re-measure helper, not brain code")
-def test_a_ratio_is_re_measured_before_it_fails() -> None:
-    pairs = iter([(1.0, 20.0), (1.0, 2.0)])  # a burst on the first pair only
-    assert _holds(lambda: next(pairs), lambda a, b: b < 10 * a, "a burst") == (1.0, 2.0)
-    calls: list[int] = []
-
-    def always_slow() -> tuple[float, float]:
-        calls.append(1)
-        return 1.0, 20.0
-
-    with pytest.raises(AssertionError, match="a regression"):
-        _holds(always_slow, lambda a, b: b < 10 * a, "a regression")
-    assert len(calls) == _MEASURES  # a real regression is slow on every measure
+@pytest.mark.no_base_failure(reason="#780 test infrastructure: checks this file's own sampling, not brain code")
+def test_a_sample_runs_with_the_garbage_collector_off_and_restores_it() -> None:
+    seen: list[bool] = []
+    _batch(lambda: seen.append(gc.isenabled()), 3)
+    assert seen == [False, False, False]
+    assert gc.isenabled()
 
 
-@pytest.mark.slow(reason='9.1 s of CPU in its call phase on a 4-core dev VM, 9.2 s wall (serial run for #540, J12)')
+@pytest.mark.no_base_failure(reason="#780 test infrastructure: checks this file's own batch sizing, not brain code")
+def test_a_sample_is_long_enough_for_a_15_ms_clock(monkeypatch) -> None:
+    clock = iter([0.0, 0.002] * 3)  # a 2 ms run, three times
+    monkeypatch.setattr(time, "perf_counter", lambda: next(clock))
+    reps = _reps_for(lambda: None)
+    assert reps * 0.002 >= _MIN_SAMPLE_S >= 3 * 0.0156  # the batch spans at least three Windows clock ticks
+
+
+@pytest.mark.slow(reason='6.7 s in its call phase on an 11-core Mac with batched CPU-time samples, 2026-11-28 (#780; was 9.1 s on a 4-core VM, #540 J12)')
 @pytest.mark.parametrize("shape", ["random", "repeated"])
 def test_matcher_scales_with_the_message_not_the_list(shape: str) -> None:
     # Only ratios, and each pair of timings is taken alternately in one loop: absolute wall-clock bounds fail on a busy
@@ -236,22 +247,21 @@ def test_matcher_scales_with_the_message_not_the_list(shape: str) -> None:
     names2, _ = _large(shape, 798, 6000)
     # Building the automaton is linear in the name text, and doubling the list quadruples that text (a name has k words
     # for k up to n): 4x-6x measured, 16x for a quadratic build. Compared with a 10x bound plus a small floor.
-    _holds(lambda: _cold_pair(names, names2, text), lambda cold, cold2: cold2 < 10 * cold + 0.02, "building the doubled list")
+    cold, cold2 = _cold_pair(names, names2, text)
+    assert cold2 < 10 * cold + 0.02, f"building the doubled list: {cold2:.4f} s against {cold:.4f} s"
     known2 = kn.KnownNames.from_names(names2)
     # The additive floor (a warm match takes a few ms) dominates at this size: only a regression costing well above
     # about 10 ms is caught, which the base matcher (seconds) is.
-    _holds(
-        lambda: _warm_pair((known, text), (known2, text)),
-        lambda base, doubled_list: doubled_list < 1.5 * base + 0.005,
-        "doubling the list",
-    )
-    # The message grows 8x: linear is 8x, a quadratic matcher 64x. Load slows the larger run more than the smaller one, so
-    # the gap has to be wide: at 4x growth a busy macOS runner measured 14.5x for the linear matcher (#780), past a 10x
-    # bound, while a quadratic one under load can come in near 10x. Measured 2026-11-20 on an 11-core Mac: linear
-    # 7.9x-8.5x idle and up to 24x with every core busy; a quadratic matcher at least 60x idle and 113x under load. The
-    # bound sits at 40x, between the two.
+    base, doubled_list = _warm_pair((known, text), (known2, text))
+    assert doubled_list < 1.5 * base + 0.005, f"doubling the list: {doubled_list:.4f} s against {base:.4f} s"
+    # The message grows 8x: linear is 8x and a purely quadratic matcher 64x; one whose quadratic part costs a seventh of its
+    # linear part at 6000 words reads about 15x, a quarter about 20x. Measured 2026-11-28 on one 11-core Mac with batched
+    # CPU-time samples and the collector off (#780): linear 7.7x-10.9x across three full parallel runs; a quadratic with a
+    # third of its linear cost 24.8x. The bound sits at 20x, 1.8x above the worst linear reading. One machine's numbers:
+    # the Linux and Windows CI legs are the only other measure, and Windows has no measured margin yet.
     _, text8 = _large(shape, 399, 48000)
-    _holds(lambda: _warm_pair((known, text), (known, text8)), lambda base, grown: grown < 40 * base, "growing the paste 8x")
+    base, grown = _warm_pair((known, text), (known, text8))
+    assert grown < 20 * base, f"growing the paste 8x: {grown:.4f} s against {base:.4f} s ({grown / base:.1f}x)"
 
 
 # --------------------------------------------------------------------------
