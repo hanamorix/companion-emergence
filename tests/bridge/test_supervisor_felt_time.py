@@ -507,7 +507,9 @@ def _tick_parked_behind_a_reply(
     cli_throttle.note_user_message()
     thread = threading.Thread(target=_run, name="energy-step-under-test", daemon=True)
     thread.start()
-    assert parked.wait(timeout=10), "the energy step never reached the reply wait"
+    if not parked.wait(timeout=10):
+        cli_throttle.reset()  # frees the reply count so a thread parked late is not left waiting
+        pytest.fail("the energy step never reached the reply wait")
     return thread, result
 
 
@@ -531,7 +533,7 @@ def test_the_energy_step_waits_for_a_reply_in_flight_then_applies_the_queued_cha
     assert result["saved"]["energy_feelings"] == {"joy": 4.0}, "the change queued behind the reply reached the step's saved feelings"
 
 
-def test_a_stop_requested_while_the_energy_step_waits_does_not_strand_it(
+def test_the_energy_step_waiting_behind_a_reply_ends_when_the_reply_ends_not_at_a_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The reply-ended listener does not wake on a stop (cli_throttle.request_shutdown only wakes the slot wait): the step
