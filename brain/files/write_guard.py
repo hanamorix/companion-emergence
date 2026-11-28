@@ -110,8 +110,16 @@ def _protected(persona_dir: Path) -> list[Path]:
     home = Path.home()
     # her own substrate is in it too: never writable through this tool; and the remembered protected-folder
     # identities, which a write card could otherwise damage into forgetting them (#704, S23)
-    return [*(home / rel for rel in _HOME_DENY), *(Path(ab) for ab in _ABS_DENY), persona_dir,
-            protected_memory.identities_path().parent]
+    return [*(home / rel for rel in _HOME_DENY), *(Path(ab) for ab in _ABS_DENY), persona_dir, *_identities_folder()]
+
+
+def _identities_folder() -> list[Path]:
+    """<KINDLED_HOME>/files, or nothing if the data home can't be resolved: the guard must not raise over it (#704)."""
+    try:
+        return [protected_memory.identities_path().parent]
+    except Exception as exc:  # noqa: BLE001
+        protected_memory._warn("could not resolve the protected-identities folder (%s)", exc)
+        return []
 
 
 def _remembered(persona_dir: Path) -> set[tuple[int, int]]:
@@ -119,7 +127,8 @@ def _remembered(persona_dir: Path) -> set[tuple[int, int]]:
     try:
         data, ks = protected_memory.remember(_protected(persona_dir))
         return protected_memory.identities_for(data, ks)
-    except Exception:  # noqa: BLE001 - the guard decides as today
+    except Exception as exc:  # noqa: BLE001 - the guard decides as today, and says so at most hourly
+        protected_memory._warn("write guard could not use the remembered identities (%s)", exc)
         return set()
 
 

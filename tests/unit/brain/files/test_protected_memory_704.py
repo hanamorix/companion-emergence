@@ -1,7 +1,8 @@
 """#704: the file guards recognise a protected folder after it is moved.
 
-Criteria C1-C24 of docs/guarded-change/704-remember-protected-folders/1.5-criteria.md (C11 is in
-tests/bridge/test_protected_memory_lifespan_704.py; C16 is the full gate; C18 is advisory timing). Temp HOME and
+Criteria C1-C24 of #704's guarded-change run (its criteria file is private to the maintainer's checkout, not committed;
+the design they check is docs/source-spec/2026-11-28-704-remember-protected-folders-spec.md). C11 is in
+tests/bridge/test_protected_memory_lifespan_704.py; C16 is the full gate; C18 is advisory timing. Temp HOME and
 KINDLED_HOME, real renames and links, the guards' real entry points; no mocked state files. "Remember disabled" makes
 the remember step a no-op with an empty file, and each core row shows the move getting through then.
 """
@@ -184,6 +185,8 @@ def test_c6_this_personas_own_folder_is_never_refused_by_the_read_guard(env, mon
     from brain.tools.impls.read_file import read_file
 
     persona = env["persona"]
+    if linked_home and sys.platform == "win32":
+        pytest.skip("symlinks need a privilege on Windows")
     if linked_home:  # KINDLED_HOME reached through a symlink: the write guard keys the own folder by that spelling
         link = env["tmp"] / "kh-link"
         link.symlink_to(env["kh"], target_is_directory=True)
@@ -311,7 +314,7 @@ def test_c12_an_io_fault_on_the_reread_leaves_the_file_and_logs(env, monkeypatch
         return real(p, **kw)
 
     monkeypatch.setattr(pm, "read_json_result", faulty)
-    log_throttle._last.clear()
+    monkeypatch.setattr(log_throttle, "_last", {})
     with caplog.at_level(logging.WARNING, logger="brain.files.protected_memory"):
         assert _check(env["home"] / "Notes" / "x", env["persona"]).ok
         assert not _check(env["home"] / ".ssh" / "rc", env["persona"]).ok
@@ -331,7 +334,7 @@ def test_c13_a_write_failure_changes_no_answer_and_logs_once_an_hour(env, monkey
     real_ct = pm.count_throttled
     monkeypatch.setattr(pm, "write_json", boom)
     monkeypatch.setattr(pm, "count_throttled", lambda *a, **k: (seen.append(k), real_ct(*a, **k))[1])
-    log_throttle._last.clear()
+    monkeypatch.setattr(log_throttle, "_last", {})
     moved = env["home"] / "R" / "m"
     with caplog.at_level(logging.WARNING, logger="brain.files.protected_memory"):
         for _ in range(2):
@@ -344,7 +347,7 @@ def test_c13_a_write_failure_changes_no_answer_and_logs_once_an_hour(env, monkey
 
 
 @pytest.mark.parametrize("holder", ["thread", "process"])
-def test_c14_a_held_lock_gives_up_after_the_wait_and_still_refuses(env, request, caplog, holder):
+def test_c14_a_held_lock_gives_up_after_the_wait_and_still_refuses(env, request, caplog, monkeypatch, holder):
     import time
 
     from brain.utils import log_throttle
@@ -352,7 +355,7 @@ def test_c14_a_held_lock_gives_up_after_the_wait_and_still_refuses(env, request,
     moved = _see_and_move_ssh(env, env["home"] / "Notes" / "m")
     (env["home"] / ".aws").mkdir()  # something new to remember
     hold = request.getfixturevalue("held_lock" if holder == "thread" else "wedged_lock")
-    log_throttle._last.clear()
+    monkeypatch.setattr(log_throttle, "_last", {})
     with caplog.at_level(logging.WARNING, logger="brain.files.protected_memory"), hold(
         env["kh"] / "files" / "protected_identities.json"
     ):
@@ -360,7 +363,8 @@ def test_c14_a_held_lock_gives_up_after_the_wait_and_still_refuses(env, request,
         g = _check(moved / "rc", env["persona"])
         elapsed = time.monotonic() - t0
     assert not g.ok and "protected location" in g.error
-    assert elapsed < 1.5, elapsed
+    assert 0.45 <= elapsed < 1.5, elapsed  # it waited the 0.5 s, then gave up
+    assert not _keys(env["home"] / ".aws") & set(_identities_file(env))  # remembering was skipped
     assert not _pm_warnings(caplog)  # a busy lock is expected contention, not a failure to log
 
 
@@ -422,7 +426,7 @@ def test_c24_one_path_that_raises_does_not_stop_the_others(env, monkeypatch, cap
         return real(p)
 
     monkeypatch.setattr(pm, "_realpath", realpath)
-    log_throttle._last.clear()
+    monkeypatch.setattr(log_throttle, "_last", {})
     with caplog.at_level(logging.WARNING, logger="brain.files.protected_memory"):
         assert _check(env["home"] / "Notes" / "x", env["persona"]).ok
     assert _keys(env["home"] / ".ssh") <= set(_identities_file(env))
@@ -493,6 +497,22 @@ def test_c23_a_real_junction_at_the_old_path_does_not_hide_the_moved_folder(env)
     subprocess.run(["cmd", "/c", "mklink", "/J", str(home / ".ssh"), str(decoy)], check=True, capture_output=True)
     assert not _check(moved / "rc", env["persona"]).ok
     assert _pm().folder_identity(home / ".ssh") is None
+
+
+def test_c24_a_home_that_cannot_be_resolved_leaves_the_write_guard_as_today(env, monkeypatch, caplog):
+    from brain.utils import log_throttle
+
+    pm = _pm()
+
+    def broken():
+        raise RuntimeError("symlink loop")
+
+    monkeypatch.setattr(pm, "identities_path", broken)
+    monkeypatch.setattr(log_throttle, "_last", {})
+    with caplog.at_level(logging.WARNING, logger="brain.files.protected_memory"):
+        assert not _check(env["home"] / ".ssh" / "rc", env["persona"]).ok
+        assert _check(env["home"] / "Notes" / "x", env["persona"]).ok
+    assert len(_pm_warnings(caplog)) == 1  # the swallowed error is logged, at most hourly
 
 
 def test_c10_nothing_new_takes_no_lock_and_writes_nothing(env, monkeypatch):

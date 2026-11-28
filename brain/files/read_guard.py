@@ -124,7 +124,8 @@ def _remembered_read(paths: list[Path], persona_dir: Path) -> list[protected_mem
         if own is not None:
             idents.discard((own.st_dev, own.st_ino))
         return [protected_memory._Identity(d, i) for d, i in idents]
-    except Exception:  # noqa: BLE001 - the guard decides as today
+    except Exception as exc:  # noqa: BLE001 - the guard decides as today, and says so at most hourly
+        protected_memory._warn("read guard could not use the remembered identities (%s)", exc)
         return []
 
 
