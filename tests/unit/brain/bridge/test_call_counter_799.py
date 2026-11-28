@@ -412,10 +412,12 @@ def test_nell_usage_prints_two_weeks_of_counts_and_hours_on_request(brain_caller
     out = capsys.readouterr().out
     assert "2026-11-28" in out and "2026-11-15" in out and "2026-11-14" not in out
     assert "_t799.job" in out and "haiku" in out and "wren" in out
-    assert call_counter.today_total(_AT) == 2 and " 2" in out
+    assert call_counter.today_total(_AT) == 2
+    assert "2026-11-28  total 2" in out and "  wren  _t799.job  haiku  2" in out
+    assert "2026-11-15  total 1" in out
     assert cli.main(["usage", "--hours"]) == 0
     hours_out = capsys.readouterr().out
-    assert "09:00" in hours_out and "23:00" in hours_out
+    assert "  09:00  2" in hours_out and "  23:00  0" in hours_out
 
 
 # --- the provider canary (I16, C15) ---------------------------------------------------------------------------------
@@ -460,3 +462,8 @@ def test_the_maturity_manifest_lists_the_counter_as_tooling() -> None:
     manifest = (Path(__file__).resolve().parents[4] / "docs" / "maturity-manifest.md").read_text(encoding="utf-8")
     tooling = manifest.split("## TOOLING", 1)[1].split("\n## ", 1)[0]
     assert "brain/bridge/call_counter.py" in tooling
+
+
+def test_a_persona_folder_given_as_text_is_still_counted_by_its_name(brain_callers, at, tmp_path) -> None:
+    brain_callers.job("haiku", str(tmp_path / "wren"))
+    assert "wren" in _personas()

@@ -114,12 +114,12 @@ def _write(path: Path, data: dict) -> None:
     write_json(path, data, fsync=False)
 
 
-def count_model_start(model: str, persona_dir: Path | None) -> None:
+def count_model_start(model: str, persona_dir: Path | str | None) -> None:
     """Count one background model start. Never raises: any error, a lock wait that runs out included, is logged at most
     once an hour and the call goes ahead uncounted (spec S22, S30)."""
     try:
         now = _now()
-        persona = persona_dir.name if persona_dir is not None else UNKNOWN
+        persona = Path(persona_dir).name if persona_dir is not None else UNKNOWN  # a str folder counts too
         label = _caller_label()
         path = counts_path()
         path.parent.mkdir(parents=True, exist_ok=True)
