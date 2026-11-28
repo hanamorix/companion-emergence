@@ -408,125 +408,9 @@ def run_initiate_review_tick(
         voice_template = voice_template_path.read_text(encoding="utf-8")
     tick_id = f"t_{now.strftime('%Y%m%dT%H%M%S')}_{secrets.token_hex(2)}"
 
-    # #154: the D-reflection gate is a classification/decision pass and must run on
-    # Haiku, independent of `provider` (which feeds the compose pipeline below and
-    # must stay on the persona's chat-quality model). Built fully internally, from
-    # `persona_dir` (already this function's own first parameter) — no new parameter
-    # is added anywhere in this chain (see the four-round history in this project's
-    # guarded-change decisions log for why that matters here specifically).
-    from brain.bridge.model_tier import TIER_BACKGROUND_HOUSEKEEPING, build_tier_provider
-
-    gate_provider = build_tier_provider(persona_dir, TIER_BACKGROUND_HOUSEKEEPING)
-
-    deps = ReflectionDeps(
-        companion_name=companion_name,
-        user_name=user_name,
-        voice_template_path=voice_template_path,
-        outbound_recall_block=outbound_block,
-        haiku_call=_make_haiku_call(gate_provider),
-        sonnet_call=_make_sonnet_call(gate_provider),
-        now=now,
-        tick_id=tick_id,
-        persona_dir=persona_dir,
-    )
-
-    from brain.bridge.cli_throttle import ThrottleDeferred
-
-    try:
-        result, dcall = reflection_run(candidates, deps=deps)
-    except ThrottleDeferred as exc:
-        # e.g. the provider's login is expired (ProviderAuthDeferred): a quiet defer,
-        # not a failure. Nothing is recorded and every candidate stays queued, so the
-        # 3-failure promote-all below is not reached; the cadence retries next tick.
-        logger.info("initiate review: D-reflection deferred: %s", exc)
-        return
-    append_d_call_row(persona_dir, dcall)
-
-    if not result.decisions and dcall.failure_type is not None:
-        # Failure-mode dispatch per spec §E.
-        if dcall.failure_type in ("timeout", "provider_error"):
-            # Walk d_call history newest-first to count consecutive failures.
-            # append_d_call_row was already called above, so the current dcall
-            # is included in read_recent_d_calls.  If we see 3 in a row,
-            # fall through to promote-all so candidates aren't stranded.
-            recent = list(read_recent_d_calls(persona_dir, window_hours=1, now=now))
-            consecutive_failures = 0
-            for r in reversed(recent):
-                if r.failure_type in ("timeout", "provider_error"):
-                    consecutive_failures += 1
-                    if consecutive_failures >= 3:
-                        break
-                else:
-                    break
-            if consecutive_failures >= 3:
-                for c in candidates:
-                    _process_one_candidate(
-                        persona_dir,
-                        c,
-                        provider=provider,
-                        voice_template=voice_template,
-                        now=now,
-                        user_name=user_name,
-                        companion_name=companion_name,
-                        user_presence=user_presence,
-                    )
-                return
-            # Fewer than 3 consecutive failures — passthrough retry.
-            return
-        if dcall.failure_type == "rate_limit":
-            # Demote all to draft_space, remove from queue.
-            from brain.initiate.reflection import DDecision
-
-            for c in candidates:
-                synthetic = DDecision(
-                    candidate_index=0,
-                    decision="filter",
-                    reason="rate_limit — D could not review this tick",
-                    confidence="high",
-                )
-                demote_to_draft_space(persona_dir, candidate=c, decision=synthetic, now=now)
-                remove_candidate(persona_dir, c.candidate_id)
-            return
-        if dcall.failure_type == "malformed_json":
-            # Promote all — fall through to composition loop below.
-            promote_ids = {c.candidate_id for c in candidates}
-        else:
-            # Unknown failure type — promote all as safe default.
-            promote_ids = {c.candidate_id for c in candidates}
-    else:
-        # Build the set of promoted candidate IDs from D's decisions. candidate_index is the number the
-        # candidate was shown under in D's user message ("[1]", "[2]", ...), counting from 1 (#841).
-        promote_ids: set[str] = set()
-        decided_indices: set[int] = set()  # 0-based positions a decision was applied to
-        for d in result.decisions:
-            if not 1 <= d.candidate_index <= len(candidates):
-                logger.warning(
-                    "D returned out-of-range candidate_index=%d (queue len=%d); skipping decision",
-                    d.candidate_index,
-                    len(candidates),
-                )
-                continue
-            idx = d.candidate_index - 1
-            if idx in decided_indices:
-                # The first decision for a candidate counts; one candidate gets one outcome (#841).
-                logger.warning(
-                    "D returned a second decision for candidate_index=%d; keeping the first", d.candidate_index
-                )
-                continue
-            decided_indices.add(idx)
-            c = candidates[idx]
-            if d.decision == "filter":
-                demote_to_draft_space(persona_dir, candidate=c, decision=d, now=now)
-                remove_candidate(persona_dir, c.candidate_id)
-            else:
-                promote_ids.add(c.candidate_id)
-        # Any candidate not covered by a D decision is promoted (safe default).
-        for i, c in enumerate(candidates):
-            if i not in decided_indices:
-                promote_ids.add(c.candidate_id)
-
-    # --- Three-prompt composition loop (promoted candidates only) -----------
-    # Yield to active chat before any LLM composition work.
+    # #533 (S8, S11): one background slot for the whole tick, taken before the gate's providers are built and held
+    # through every compose path (the 3-failure promote-all included), so the gate's own calls take a slot too. The
+    # compose loop no longer takes its own: the slot is not re-entrant. A busy slot: no D call, nothing written.
     from brain.bridge import (
         cli_throttle,  # local import: avoids a circular dependency on brain.bridge
     )
@@ -535,6 +419,138 @@ def run_initiate_review_tick(
         if not slot:
             return  # deferred — cadence re-fires next tick
 
+        # #154: the D-reflection gate is a classification/decision pass and must run on
+        # Haiku, independent of `provider` (which feeds the compose pipeline below and
+        # must stay on the persona's chat-quality model). Built fully internally, from
+        # `persona_dir` (already this function's own first parameter) — no new parameter
+        # is added anywhere in this chain (see the four-round history in this project's
+        # guarded-change decisions log for why that matters here specifically).
+        from brain.bridge.model_tier import (
+            TIER_BACKGROUND_GENERATIVE,
+            TIER_BACKGROUND_HOUSEKEEPING,
+            build_tier_provider,
+        )
+
+        gate_provider = build_tier_provider(persona_dir, TIER_BACKGROUND_HOUSEKEEPING)
+        # #533 (S6, S9): the retry escalates to the persona's background-writing model, Sonnet by default
+        retry_provider = build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE)
+
+        deps = ReflectionDeps(
+            companion_name=companion_name,
+            user_name=user_name,
+            voice_template_path=voice_template_path,
+            outbound_recall_block=outbound_block,
+            haiku_call=_make_haiku_call(gate_provider),
+            sonnet_call=_make_sonnet_call(retry_provider),
+            now=now,
+            tick_id=tick_id,
+            persona_dir=persona_dir,
+            gate_model=_label(gate_provider, TIER_BACKGROUND_HOUSEKEEPING),
+            retry_model=_label(retry_provider, TIER_BACKGROUND_GENERATIVE),
+        )
+
+        from brain.bridge.cli_throttle import ThrottleDeferred
+
+        try:
+            result, dcall = reflection_run(candidates, deps=deps)
+        except ThrottleDeferred as exc:
+            # e.g. the provider's login is expired (ProviderAuthDeferred): a quiet defer,
+            # not a failure. Nothing is recorded and every candidate stays queued, so the
+            # 3-failure promote-all below is not reached; the cadence retries next tick.
+            logger.info("initiate review: D-reflection deferred: %s", exc)
+            return
+        append_d_call_row(persona_dir, dcall)
+
+        if not result.decisions and dcall.failure_type is not None:
+            # Failure-mode dispatch per spec §E.
+            if dcall.failure_type in ("timeout", "provider_error"):
+                # Walk d_call history newest-first to count consecutive failures.
+                # append_d_call_row was already called above, so the current dcall
+                # is included in read_recent_d_calls.  If we see 3 in a row,
+                # fall through to promote-all so candidates aren't stranded.
+                recent = list(read_recent_d_calls(persona_dir, window_hours=1, now=now))
+                consecutive_failures = 0
+                for r in reversed(recent):
+                    if r.failure_type in ("timeout", "provider_error"):
+                        consecutive_failures += 1
+                        if consecutive_failures >= 3:
+                            break
+                    else:
+                        break
+                if consecutive_failures >= 3:
+                    if cli_throttle.should_yield():  # #533 S20: chat began during D; compose nothing this tick
+                        return
+                    for c in candidates:
+                        _process_one_candidate(
+                            persona_dir,
+                            c,
+                            provider=provider,
+                            voice_template=voice_template,
+                            now=now,
+                            user_name=user_name,
+                            companion_name=companion_name,
+                            user_presence=user_presence,
+                        )
+                    return
+                # Fewer than 3 consecutive failures — passthrough retry.
+                return
+            if dcall.failure_type == "rate_limit":
+                # Demote all to draft_space, remove from queue.
+                from brain.initiate.reflection import DDecision
+
+                for c in candidates:
+                    synthetic = DDecision(
+                        candidate_index=0,
+                        decision="filter",
+                        reason="rate_limit — D could not review this tick",
+                        confidence="high",
+                    )
+                    demote_to_draft_space(persona_dir, candidate=c, decision=synthetic, now=now)
+                    remove_candidate(persona_dir, c.candidate_id)
+                return
+            if dcall.failure_type == "malformed_json":
+                # Promote all — fall through to composition loop below.
+                promote_ids = {c.candidate_id for c in candidates}
+            else:
+                # Unknown failure type — promote all as safe default.
+                promote_ids = {c.candidate_id for c in candidates}
+        else:
+            # Build the set of promoted candidate IDs from D's decisions. candidate_index is the number the
+            # candidate was shown under in D's user message ("[1]", "[2]", ...), counting from 1 (#841).
+            promote_ids: set[str] = set()
+            decided_indices: set[int] = set()  # 0-based positions a decision was applied to
+            for d in result.decisions:
+                if not 1 <= d.candidate_index <= len(candidates):
+                    logger.warning(
+                        "D returned out-of-range candidate_index=%d (queue len=%d); skipping decision",
+                        d.candidate_index,
+                        len(candidates),
+                    )
+                    continue
+                idx = d.candidate_index - 1
+                if idx in decided_indices:
+                    # The first decision for a candidate counts; one candidate gets one outcome (#841).
+                    logger.warning(
+                        "D returned a second decision for candidate_index=%d; keeping the first", d.candidate_index
+                    )
+                    continue
+                decided_indices.add(idx)
+                c = candidates[idx]
+                if d.decision == "filter":
+                    demote_to_draft_space(persona_dir, candidate=c, decision=d, now=now)
+                    remove_candidate(persona_dir, c.candidate_id)
+                else:
+                    promote_ids.add(c.candidate_id)
+            # Any candidate not covered by a D decision is promoted (safe default).
+            for i, c in enumerate(candidates):
+                if i not in decided_indices:
+                    promote_ids.add(c.candidate_id)
+
+        # --- Three-prompt composition loop (promoted candidates only) -------
+        # Yield to active chat before any LLM composition work (471f519e): a chat that began during D stops composing,
+        # and the promoted candidates stay queued for the next tick, as a busy slot did before #533 (S20).
+        if cli_throttle.should_yield():
+            return
         for i, candidate in enumerate(candidates):
             if candidate.candidate_id not in promote_ids:
                 continue
@@ -619,6 +635,17 @@ def _is_rate_limit_text(msg: str) -> bool:
     return _RATE_LIMIT_RE.search(msg) is not None
 
 
+def _label(provider: Any, tier: str) -> str | None:
+    """The model a provider would run, for the D row's `model` (#533, S10): best effort, None when not a string."""
+    from brain.bridge.model_tier import model_label_for_provider
+
+    try:
+        label = model_label_for_provider(provider, tier)
+    except Exception:  # noqa: BLE001 - a label must never break the tick
+        return None
+    return label if isinstance(label, str) else None
+
+
 def _make_haiku_call(provider: Any):
     """Return an LLMCall wrapper around `provider` using the Haiku model tier.
 
@@ -661,12 +688,11 @@ def _make_haiku_call(provider: Any):
 
 
 def _make_sonnet_call(provider: Any):
-    """Return an LLMCall wrapper identical to _make_haiku_call.
+    """Return the LLMCall wrapper for D's retry around `provider`, the generative tier's provider (#533).
 
-    In v0.0.9 the provider is a single object (ClaudeCliProvider configured
-    with one model). The model-tier distinction matters for the DCallRow audit
-    trail but not for the actual call — the supervisor's provider handles
-    routing. Both wrappers call provider.generate() identically; future
-    versions may inject separate provider instances per tier.
+    `run_initiate_review_tick` builds that provider with
+    ``build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE)``: the persona's
+    background-writing model, Sonnet by default. The wrapping itself (latency,
+    exception mapping, a quiet re-raise of ThrottleDeferred) is _make_haiku_call's.
     """
     return _make_haiku_call(provider)
