@@ -76,6 +76,14 @@ These run but aren't fully closed loops. Labelled here so the half-wired state i
 
 ---
 
+## TOOLING (operator-only; not organs, so I2/I3 do not apply)
+
+| Tool | What it does | Status |
+|---|---|---|
+| Background-call counter (`brain/bridge/call_counter.py`, #799 step 1) | counts every model start in the providers' `generate()` by caller label, persona and model into `<KINDLED_HOME>/usage/background_calls.json` (30 local days, hourly totals); read by `nell usage` and `/health` `background_calls_today`. Takes no part in the persona's emotional or memory loops. | **LIVE** — counts only; step 2's ceiling is deferred (spec `docs/source-spec/2026-11-28-799-background-call-counter-spec.md`) |
+
+---
+
 ## Coverage gaps (known, accepted this release)
 
 - **Wire-back audit, 2026-09-10 (v0.0.42).** `organ_wireback_audit.py`: (1) **5 `Memory.create_new` without `emotions=`** — all reviewed, all intentionally inert bookkeeping memories, not gaps: `chat/extractor.py:320` monologue trace (emotion arrives via the vocab-filtered `emotion_delta` apply path, not the constructor), `chat/extractor.py:538` soul-candidate placeholder (exists only so the reviewer has a memory_id), `engines/heartbeat.py:983` heartbeat narrative, `files/commit.py:24` file-write consent receipt, `self_model/resolve.py:151` resolved-gap record. (2) **16 write-only jsonl** — all audit-tier instrumentation by design (`chat_usage`, `file_access`, `cache_debug`, `write_audit`, `notes_audit`, `say_vs_do`, `dedup_sweep_report`, `consolidation_archive`, `stream_timeouts`, `weather_shifts` (its writer, never called, was removed in #785), `reflex_audit`, `gate_rejections`, `reflection_rejections`, `attunement_errors`, `self_model_articulate_errors`; `.000.jsonl` is a rotation artefact). None has a reader and none is meant to — the standing defer is the bounded-tail retention policy (CLAUDE.local.md active defers). (3) **3 unclassified** — resolved: `learned_patterns.jsonl` IS read (`attunement/feed_source.py`, `crystallise.py`, `ambient.py` via `read_learned_patterns`); `pending_candidates.jsonl` IS read (`soul/review.py::review_pending_candidates`); `attunement_rejections.jsonl` is write-only audit by design (`attunement/store.py:161`). The heuristic misses readers that go through a module-level constant — not a rot signal.
