@@ -55,7 +55,14 @@ from pydantic import BaseModel, Field, StrictBool
 
 from brain import __version__ as _brain_version
 from brain import tunables
-from brain.bridge import cli_throttle, events, model_error, provider_auth, shutdown_progress
+from brain.bridge import (
+    call_counter,
+    cli_throttle,
+    events,
+    model_error,
+    provider_auth,
+    shutdown_progress,
+)
 from brain.bridge.chat import (
     ChatMessage,
     ChatResponse,
@@ -1810,6 +1817,8 @@ def build_app(
             # #246: the brain's CLI login state — "expired" means background LLM
             # calls are backed off and the app should offer re-authorisation.
             "provider_auth": provider_auth.state(),
+            # #799: today's home-wide count of background model calls (0 with no file or a bad one; never raises).
+            "background_calls_today": call_counter.today_total(),
             "overlay": None if running is None else {
                 "commit": running["commit"], "brain_version": running["brain_version"],
                 "bundle_match": running["bundle_match"]},
