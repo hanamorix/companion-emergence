@@ -363,6 +363,14 @@ SETTINGS_FILE_LOCK_POLL_S: float = 0.02
 # the wait must stay a few seconds at most.
 SELF_MODEL_LOCK_WAIT_S: float = SETTINGS_FILE_LOCK_WAIT_S
 
+# --- protected-folder identities lock wait (#704) ---------------------------
+# How long a file-guard check waits for <KINDLED_HOME>/files/protected_identities.json's lock before it skips
+# remembering a newly seen protected folder (`brain.files.protected_memory.remember`). A fixed 0.5 s, the owner's
+# choice (sheet S13): the guard runs on every write proposal, commit and file read, and inline in two async bridge
+# handlers, so a contended check may pause the bridge (S24, S25). Skipping only delays remembering to the next check;
+# the check itself still decides with the identities it read.
+PROTECTED_IDENTITIES_LOCK_WAIT_S: float = 0.5
+
 # --- embedding backfill scan cap (moved here, #531) --------------------------
 # Bounds how many candidate rows are even *examined* (read from `memories`)
 # in one tick: cheap (an indexed WHERE-clause row), independent of

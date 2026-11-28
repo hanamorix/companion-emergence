@@ -12,6 +12,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from brain.files import protected_memory
 from brain.files.path_identity import stat_or_none, under_any, unusable
 
 _MAX_WRITE_BYTES = 1 * 1024 * 1024          # 1 MB per proposal
@@ -107,12 +108,31 @@ def is_within_authorized(resolved: Path, folder: Path | None) -> bool:
 
 def _protected(persona_dir: Path) -> list[Path]:
     home = Path.home()
-    # her own substrate is in it too: never writable through this tool
-    return [*(home / rel for rel in _HOME_DENY), *(Path(ab) for ab in _ABS_DENY), persona_dir]
+    # her own substrate is in it too: never writable through this tool; and the remembered protected-folder
+    # identities, which a write card could otherwise damage into forgetting them (#704, S23)
+    return [*(home / rel for rel in _HOME_DENY), *(Path(ab) for ab in _ABS_DENY), persona_dir,
+            protected_memory.identities_path().parent]
+
+
+def _remembered(persona_dir: Path) -> set[tuple[int, int]]:
+    """Identities of the protected folders seen at their usual places, kept after a move (#704). Never raises."""
+    try:
+        data, ks = protected_memory.remember(_protected(persona_dir))
+        return protected_memory.identities_for(data, ks)
+    except Exception:  # noqa: BLE001 - the guard decides as today
+        return set()
+
+
+def protected_folders(persona_dir: Path) -> list[Path]:
+    """This guard's protected locations, for remembering at bridge start (#704)."""
+    return _protected(persona_dir)
 
 
 def _denied(resolved: Path, persona_dir: Path) -> bool:
-    return any(_is_within(resolved, p) for p in _protected(persona_dir))
+    remembered = _remembered(persona_dir)  # always first: remembering never depends on a short-circuit
+    if any(_is_within(resolved, p) for p in _protected(persona_dir)):
+        return True
+    return under_any(resolved, [protected_memory._Identity(d, i) for d, i in remembered])
 
 
 _DIR_OPEN = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
@@ -150,7 +170,10 @@ def dir_fd_denied(dir_fd: int, persona_dir: Path) -> bool:
     """
     chain = _fd_chain(dir_fd)
     protected = [st for st in (stat_or_none(p) for p in _protected(persona_dir)) if st is not None]
-    return any(os.path.samestat(c, st) for c in chain for st in protected)
+    remembered = _remembered(persona_dir)  # after the chain walk too (#704): a folder moved here meanwhile still counts
+    return any(os.path.samestat(c, st) for c in chain for st in protected) or any(
+        (c.st_dev, c.st_ino) in remembered for c in chain
+    )
 
 def check_write_target(raw_path: str, *, op: str, persona_dir: Path) -> GuardResult:
     try:

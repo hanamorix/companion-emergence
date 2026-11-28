@@ -218,6 +218,17 @@ def _word_chunks(text: str) -> list[str]:
     return re.findall(r"\S+|\s+", text)
 
 
+def _remember_protected(persona_dir: Path) -> None:
+    """Bridge start (#704, S5): remember both file guards' protected folders once, so one seen here and moved before any
+    guard check is still known. Runs in a worker thread (S20). Never raises."""
+    try:
+        from brain.files import protected_memory, read_guard, write_guard
+
+        protected_memory.remember([*write_guard.protected_folders(persona_dir), *read_guard.protected_folders(persona_dir)])
+    except Exception:  # noqa: BLE001 - a start step must not stop the bridge
+        logger.warning("bridge start: could not remember the protected folders", exc_info=True)
+
+
 async def _idle_watcher(state: BridgeAppState, idle_shutdown_seconds: float) -> None:
     """Background task that triggers graceful shutdown after idle threshold.
 
@@ -1587,6 +1598,9 @@ def build_app(
             app.state.bridge.supervisor_thread = sup_thread
             if hooks is not None:
                 hooks["start_tasks"](persona_dir)
+
+        # #704: remember the protected folders once at start, off the event loop (the lock wait must not block it)
+        await asyncio.to_thread(_remember_protected, persona_dir)
 
         # Idle-shutdown watcher (only if requested)
         idle_task = None

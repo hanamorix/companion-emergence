@@ -47,8 +47,9 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # in cli.py and emergence_kit.py, and both shutil.move moves) with the four renames of the one shared install in
 # brain/migrator/install_swap.py (the first-install rename, the move aside, the rename in, and the put-back after a failed
 # rename in): 20 - 5 + 4. Plus one for the works merge, which renames the old data/works.db (and any sidecars) aside as
-# works.db.migrated (#606).
-EXPECTED_MARKERS = 20
+# works.db.migrated (#606). Plus one for the protected-folder identities file, whose remember step moves a corrupt copy
+# aside before starting fresh (#704, S8).
+EXPECTED_MARKERS = 21
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:
