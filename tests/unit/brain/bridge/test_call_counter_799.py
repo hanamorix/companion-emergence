@@ -516,6 +516,19 @@ def test_the_count_comes_before_the_prompt_is_written_and_names_the_process_mode
 
 
 @_needs_fake_cli
+def test_a_clear_that_fails_and_a_fresh_process_still_count_each_prompt_once(brain_callers, at, tmp_path, monkeypatch) -> None:
+    from brain.bridge.provider import ClaudeCliProvider
+    from tests.fake_claude_session import install
+
+    fake = install(tmp_path, monkeypatch, mode="echo,swallow_clear")
+    with ClaudeCliProvider(timeout_seconds=10).open_session("SYS") as session:
+        for n in (1, 2, 3):
+            brain_callers.via(session, f"item {n}")
+    assert len(fake.events("spawn")) == 3  # every later prompt went to a fresh process after the unconfirmed clear
+    assert _total() == 3
+
+
+@_needs_fake_cli
 def test_a_prompt_answered_with_an_error_frame_is_still_counted_once(brain_callers, at, tmp_path, monkeypatch) -> None:
     from brain.bridge.provider import ClaudeCliProvider
     from tests.fake_claude_session import install
