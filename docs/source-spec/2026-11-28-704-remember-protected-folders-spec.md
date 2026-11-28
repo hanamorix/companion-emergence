@@ -124,7 +124,7 @@ wherever they are. `read_file` and `list_directory` call it.
 
 ## Deferred
 
-- **Moved protected files** (S12): a follow-up issue, filed with this PR, records that a protected single file moved
+- **Moved protected files** (S12): #847 records that a protected single file moved
   out of its usual path is not recognised by either guard.
 
 ## Acceptance
