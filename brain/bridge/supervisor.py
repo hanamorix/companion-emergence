@@ -1991,7 +1991,8 @@ def _derive_intensity_drivers(
     once `weather_shift.update_baseline` per-channel baselines are proven stable.
     """
     # Body strain from the saved energy level (read before this heartbeat's step: `ft.tick` runs after this).
-    # `read_energy_level` never raises and gives the 6.5 baseline when the file or the field is missing.
+    # `read_energy_level` never raises; it reads the same copy `load_or_recover` would (a backup when the main file is
+    # corrupt) and gives the 6.5 baseline when no copy is valid or the field is missing.
     from brain.felt_time.state import read_energy_level
 
     body_strain = max(0.0, min(1.0, 1.0 - read_energy_level(persona_dir) / 10.0))
