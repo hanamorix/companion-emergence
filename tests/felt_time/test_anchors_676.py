@@ -11,6 +11,12 @@ from pathlib import Path
 
 import pytest
 
+# A negative case: main reads none of the real moment logs, so it takes no row at all and
+# passes these for the wrong reason. Each carries a named mutant instead (the build's mutant record).
+_NEGATIVE_ON_BASE = (
+    "negative case: main reads none of the real moment logs, so it passes for the wrong reason; a named mutant of the rule makes it fail (#676 criteria)"
+)
+
 
 def _growth(persona_dir: Path, type_: str, name: str, when: datetime) -> None:
     """One row written by the real growth writer."""
@@ -89,6 +95,7 @@ def test_a_crystallised_soul_row_becomes_the_soul_anchor_labelled_by_candidate_t
     assert got[0].source_ref == "soul_audit.jsonl:1"
 
 
+@pytest.mark.no_base_failure(reason=_NEGATIVE_ON_BASE)
 @pytest.mark.parametrize(
     "case",
     [
@@ -502,6 +509,7 @@ def test_an_unopenable_store_warns_and_the_label_fills_once_it_recovers(tmp_path
     assert ft.get_state().pressure.heartbeats == after_take.heartbeats + 1
 
 
+@pytest.mark.no_base_failure(reason=_NEGATIVE_ON_BASE)
 def test_only_the_newest_dream_row_is_ever_looked_up(tmp_path):
     """C4d (D23): a dream is relabelled only while it is the newest row. Here the stored dream
     anchor (unlabelled) is newer than every row left in the log, e.g. after the active file
@@ -597,6 +605,7 @@ def test_a_rebuild_keeps_the_last_twenty_arc_events_written_and_the_next_tick_fo
     assert ft.get_state().anchors["arc"].label == "seeded late"
 
 
+@pytest.mark.no_base_failure(reason=_NEGATIVE_ON_BASE)
 def test_a_growth_log_of_prunings_alone_cold_starts(tmp_path):
     """C11b (D15): the trigger counts rows under each source's rules. Mutant: drop the
     `_added` filter in the trigger."""
