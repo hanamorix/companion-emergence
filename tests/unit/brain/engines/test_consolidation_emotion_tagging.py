@@ -311,14 +311,18 @@ def test_a_provider_builds_the_tagger_and_its_reply_tags_the_row(persona):
 # --- failures -----------------------------------------------------------------------------------------------------------
 
 
+# The failure kind is handled by one `except Exception` in `_tag_feelingless_soft`, shared by the three gate paths, so the
+# kinds are not crossed with the paths: every path runs with a plain error (each settles its item in its own place), and the
+# deferred call, the one exception class the gate treats specially elsewhere, runs on the promote path.
 _FAILURES = [
-    pytest.param(lambda: _Tagger(error=ThrottleDeferred("not now")), id="deferred-call"),
-    pytest.param(lambda: _Tagger(error=RuntimeError("boom")), id="tagger-error"),
+    pytest.param(lambda: _Tagger(error=RuntimeError("boom")), "promote", id="tagger-error-promote"),
+    pytest.param(lambda: _Tagger(error=RuntimeError("boom")), "merge", id="tagger-error-merge"),
+    pytest.param(lambda: _Tagger(error=RuntimeError("boom")), "recall", id="tagger-error-recall"),
+    pytest.param(lambda: _Tagger(error=ThrottleDeferred("not now")), "promote", id="deferred-call-promote"),
 ]
 
 
-@pytest.mark.parametrize("make_tagger", _FAILURES)
-@pytest.mark.parametrize("path", ["promote", "merge", "recall"])
+@pytest.mark.parametrize(("make_tagger", "path"), _FAILURES)
 def test_a_tagging_failure_leaves_the_row_untagged_logs_and_settles_the_item_once(persona, caplog, make_tagger, path):
     tmp, store, _heb, _queue = persona
     tagger = make_tagger()
