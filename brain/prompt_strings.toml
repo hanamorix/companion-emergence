@@ -93,7 +93,7 @@ CRITICAL RULES:
    keys like "tone:warm-when-dog".
 
 6. If you named a learned pattern in your reply, list its id in
-   addressed_pattern_ids — only if its phrasing genuinely appears
+   addressed_pattern_ids: only if its phrasing genuinely appears
    in your reply. If you addressed no patterns, return an empty list.
 
 Your output is consumed by code that re-validates every quote against
