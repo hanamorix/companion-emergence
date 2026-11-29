@@ -46,6 +46,8 @@ class DCallRow:
     failure_type: FailureType | None = None
     retry_count: int = 0
     tick_note: str | None = None
+    # #533: the label of the provider that made the call this row records (best effort, null when unknown); additive (I5)
+    model: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -62,6 +64,7 @@ class DCallRow:
             "failure_type": self.failure_type,
             "retry_count": self.retry_count,
             "tick_note": self.tick_note,
+            "model": self.model,
         }
         return d
 
@@ -84,6 +87,7 @@ class DCallRow:
             failure_type=d.get("failure_type"),
             retry_count=d.get("retry_count", 0),
             tick_note=d.get("tick_note"),
+            model=d.get("model"),
         )
 
     @classmethod

@@ -14,7 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from brain.bridge.model_tier import TIER_BACKGROUND_HOUSEKEEPING
+from brain.bridge.model_tier import TIER_BACKGROUND_GENERATIVE, TIER_BACKGROUND_HOUSEKEEPING
 from brain.initiate.emit import emit_initiate_candidate
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import EmotionalSnapshot, SemanticContext
@@ -67,11 +67,13 @@ def test_gate_provider_is_built_internally_from_persona_dir_not_the_provider_par
     monkeypatch.setattr("brain.initiate.review.reflection_run", _promote_all_reflection_run)
 
     sentinel_gate_provider = object()
+    sentinel_retry_provider = object()  # #533: the retry's own provider, on the generative tier
+    sentinels = {TIER_BACKGROUND_HOUSEKEEPING: sentinel_gate_provider, TIER_BACKGROUND_GENERATIVE: sentinel_retry_provider}
     captured_build_calls: list[tuple[Path, str]] = []
 
     def _fake_build_tier_provider(persona_dir, tier):
         captured_build_calls.append((persona_dir, tier))
-        return sentinel_gate_provider
+        return sentinels[tier]
 
     # `run_initiate_review_tick`'s body does a lazy, function-local
     # `from brain.bridge.model_tier import build_tier_provider` (a deliberate
@@ -122,12 +124,12 @@ def test_gate_provider_is_built_internally_from_persona_dir_not_the_provider_par
         cap_per_tick=3,
     )
 
-    # The gate provider was built internally, using persona_dir + the housekeeping
-    # tier — no new parameter was involved.
-    assert captured_build_calls == [(tmp_path, TIER_BACKGROUND_HOUSEKEEPING)]
-    # Both closures wrap the LOCALLY-BUILT provider, never the compose-pipeline one.
+    # Both D providers were built internally, from persona_dir — the housekeeping tier for the first call and, since
+    # #533 (S6, S9), the generative tier for the retry — with no new parameter involved.
+    assert captured_build_calls == [(tmp_path, TIER_BACKGROUND_HOUSEKEEPING), (tmp_path, TIER_BACKGROUND_GENERATIVE)]
+    # Each closure wraps its own LOCALLY-BUILT provider, never the compose-pipeline one.
     assert captured_haiku_call_args == [sentinel_gate_provider]
-    assert captured_sonnet_call_args == [sentinel_gate_provider]
+    assert captured_sonnet_call_args == [sentinel_retry_provider]
     assert compose_provider not in captured_haiku_call_args
     assert compose_provider not in captured_sonnet_call_args
     # The compose pipeline still received the ORIGINAL `provider` argument,
