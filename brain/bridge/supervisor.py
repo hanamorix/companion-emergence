@@ -2695,13 +2695,13 @@ def _run_narrative_memory_pass(
     from brain.forgetting.policy import is_exempt as forgetting_is_exempt
     from brain.forgetting.salience import score as forgetting_salience
 
-    # Map felt-time anchor type -> JSONL filename (matches
-    # brain.felt_time.anchors._SOURCES for dream / growth / soul).
-    anchor_sources: dict[str, tuple[str, str]] = {
-        "dream": ("dreams.log.jsonl", "summary"),
-        "growth": ("growth.log.jsonl", "title"),
-        "soul": ("soul.log.jsonl", "moment_label"),
-    }
+    # Felt-time anchor type -> (JSONL filename, label key) for the arc seed sweep. Empty on
+    # purpose (#676 D9): narrative arcs and grief from dream, growth and soul moments wait for
+    # the second spec (#825), which first stamps each moment with the lived age felt time saw
+    # it at and reconnects this sweep to brain.felt_time.anchors._SOURCES (the one source
+    # map). Kept as an empty mapping, not deleted, because _adapt_anchors reads it: the sweep
+    # yields nothing, and the rest of the pass (membership, staleness of existing arcs) runs.
+    anchor_sources: dict[str, tuple[str, str]] = {}
 
     class _AnchorAdapter:
         """Narrative-memory `_AnchorLike` view over a felt-time Anchor.
