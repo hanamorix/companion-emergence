@@ -660,10 +660,14 @@ def test_cs2_b_a_non_ascii_source_is_scanned_as_utf8(tmp_path: Path) -> None:
     assert errors == []
 
 
-def test_cs2_g_the_call_node_oracle_one_over_fails_and_at_the_ceiling_passes(
+def test_cs2_g_the_call_node_oracle_passes_at_its_own_counts_and_one_added_call_fails(
     tmp_path: Path,
 ) -> None:
-    """A copy of a real file with one more json call than its combined ceiling fails; at the ceiling it passes.
+    """A copy of a real file passes against an allowlist of its own counts, and one added json call fails it.
+
+    The added call is a `not-file-io` site. If the file already lists that kind, the failure is "over the
+    ceiling"; if it doesn't, the failure is "not in the allowlist". The assertion accepts either, so the test
+    checks that the extra call is caught, not which of the two checks catches it.
 
     The file is the first one the real allowlist still holds a direct read or write for, so a migration that
     removes a file's last call moves the test to another file instead of leaving it with nothing to count.
