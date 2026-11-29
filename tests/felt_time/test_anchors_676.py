@@ -528,6 +528,36 @@ def test_only_the_newest_dream_row_is_ever_looked_up(tmp_path):
     assert ft.get_state().anchors["dream"] == newer
 
 
+def test_a_label_fill_for_a_dream_stamped_after_the_last_tick_does_not_restart_again(tmp_path):
+    """C3b, C8d (D12, D23): a dream stamped after the previous tick but read by this one
+    restarts the stretch here, unlabelled (its memory not yet committed). On the next tick it
+    is still stamped after that tick's own now_iso, which is now the last tick, so a fill
+    counted as a taken row would pass the D12 filter; the fill is not a new moment and must
+    not restart the stretch again. Mutant: count the fill as a taken row."""
+    from brain.felt_time import FeltTime
+
+    _saved(tmp_path, anchors={"growth": _old_growth_anchor()}, last_tick="2026-10-01T10:00:00+00:00")
+    # Stamped after the 10:15 tick's now_iso, read by it (the now_iso-to-read window).
+    _dream_row(tmp_path, "2026-10-01T10:15:00.300000Z", dream_id="m-late")
+    ft = FeltTime(persona_dir=tmp_path)
+    ft.tick(_ctx("2026-10-01T10:15:00+00:00"))
+    assert ft.get_state().anchors["dream"].label == ""
+    assert ft.get_state().pressure.heartbeats == 0  # restarted on the taking tick
+
+    from brain.memory.store import Memory, MemoryStore
+
+    store = MemoryStore(tmp_path / "memories.db")
+    try:
+        mem = Memory.create_new(content="DREAM: a late train", memory_type="dream", domain="us")
+        mem.id = "m-late"
+        store.create(mem)
+    finally:
+        store.close()
+    ft.tick(_ctx("2026-10-01T10:30:00+00:00"))
+    assert ft.get_state().anchors["dream"].label == "a late train"
+    assert ft.get_state().pressure.heartbeats == 1  # accumulating: the fill restarted nothing
+
+
 def test_a_faded_dream_memory_labels_the_dream_with_what_get_returns(tmp_path):
     """C3c (D20): forgetting fades a memory to a summary; the label is whatever `get` returns."""
     from brain.felt_time import FeltTime
@@ -829,7 +859,6 @@ _OLD_STATE_FILE = {
 }
 
 
-@pytest.mark.no_base_failure(reason="pins the unchanged persisted shape (C14, I5): this PR adds no state field")
 def test_the_persisted_shape_is_unchanged_and_an_old_file_loads_and_ticks(tmp_path):
     """C14 (D7, D8, I5): FeltTimeState and Anchor keep OLD's field sets, and a file an OLD
     brain wrote loads cleanly and ticks. Mutant: add a field."""
@@ -871,6 +900,27 @@ def test_an_anchor_change_logs_one_info_line_with_no_labels_or_ids(tmp_path, cap
         ft.tick(_ctx("2026-10-01T10:15:00+00:00"))
     msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert msgs == ["felt_time: anchor dream updated (restart=True, label=empty, skipped_rows=1)"]
+
+
+def test_a_lookup_that_finds_no_memory_is_counted_at_info(tmp_path, caplog, monkeypatch):
+    """Plan concurrency note (stage-6 review): a retried lookup that opens the store and finds
+    nothing is visible, as a throttled INFO count with no label or id."""
+    import logging
+
+    import brain.utils.log_throttle as throttle
+    from brain.felt_time import FeltTime
+
+    monkeypatch.setattr(throttle, "_last", {})  # earlier tests in this process used the key
+
+    _saved(tmp_path, anchors={"growth": _old_growth_anchor()})
+    _dream_memory(tmp_path)
+    _dream_row(tmp_path, "2026-10-01T10:05:00Z", dream_id="m-secret-id")
+    ft = FeltTime(persona_dir=tmp_path)
+    with caplog.at_level(logging.INFO, logger="brain.felt_time"):
+        ft.tick(_ctx("2026-10-01T10:15:00+00:00"))
+    msgs = [r.getMessage() for r in caplog.records if "not found yet" in r.getMessage()]
+    assert len(msgs) == 1 and "m-secret-id" not in msgs[0]
+    assert msgs[0].startswith("felt_time: dream memory not found yet; looked up again while it is the newest dream")
 
 
 def test_parse_ts_reads_z_and_offset_stamps_as_the_same_utc_instant():

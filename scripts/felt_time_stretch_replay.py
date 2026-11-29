@@ -56,16 +56,28 @@ def _rows(path: Path) -> list[dict]:
     return out
 
 
+def _stdlib_aware(text: object) -> bool:
+    """A timestamp that parses with an offset, by stdlib alone: the cross-check must not share felt time's parser."""
+    if not isinstance(text, str) or not text:
+        return False
+    try:
+        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return False
+    return dt.utcoffset() is not None
+
+
 def independent_counts(persona_dir: Path) -> dict[str, int]:
-    """The three sources' counting rules written out again, for the cross-check (#676 D2, D3, D5, D10)."""
-    dream = sum(1 for r in _rows(persona_dir / "dreams.log.jsonl") if _parse_ts(r.get("timestamp")))
+    """The three sources' counting rules written out again, with their own time check, for the
+    cross-check (#676 D2, D3, D5, D10)."""
+    dream = sum(1 for r in _rows(persona_dir / "dreams.log.jsonl") if _stdlib_aware(r.get("timestamp")))
     growth = sum(
         1
         for r in _rows(persona_dir / "emotion_growth.log.jsonl")
         if isinstance(r.get("type"), str)
         and r["type"].endswith("_added")
         and r.get("name")
-        and _parse_ts(r.get("timestamp"))
+        and _stdlib_aware(r.get("timestamp"))
     )
     soul = sum(
         1
@@ -74,7 +86,7 @@ def independent_counts(persona_dir: Path) -> dict[str, int]:
         and r["crystallization_id"]
         and r.get("dry_run") is False
         and r.get("candidate_text")
-        and _parse_ts(r.get("ts"))
+        and _stdlib_aware(r.get("ts"))
     )
     return {"dream": dream, "growth": growth, "soul": soul}
 
@@ -168,6 +180,10 @@ def report(persona_dir: Path, *, now: datetime | None = None) -> dict:
         "tag_share_estimate": tag_share(restarts, chat, heartbeats, scale),
         "tag_window_days": round((chat[-1][0] - chat[0][0]).total_seconds() / 86400.0, 1) if len(chat) >= 2 else 0.0,
         "heartbeat_scale_estimate": round(scale, 3),
+        "notes": (
+            "dream, growth and soul restarts only; arc events are not counted (with narrative arcs off, #676 D9,"
+            " no new arc opens, and an existing arc's close is rare); restarts assume a 15-minute tick"
+        ),
     }
 
 

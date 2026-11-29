@@ -133,7 +133,18 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
         return ""
     finally:
         store.close()
-    if mem is None:  # hard-deleted, unknown, or dropped by deduplication: stays unlabelled
+    if mem is None:  # hard-deleted, unknown, dropped by deduplication, or not committed yet
+        # Visible but quiet: a dropped dream is looked up on every tick until a newer one
+        # arrives (an accepted known state); one INFO line an hour, the rest at DEBUG.
+        from brain.utils.log_throttle import count_throttled
+
+        count_throttled(
+            logger,
+            "felt_time_dream_label_not_found",
+            logging.INFO,
+            "felt_time: dream memory not found yet; looked up again while it is the newest dream",
+            interval_s=3600,
+        )
         return ""
     return _strip_dream_prefix(mem.content or "")
 

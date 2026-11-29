@@ -13,6 +13,17 @@ import pytest
 
 from tests.felt_time.test_anchors_676 import _full_block_state
 
+_OLD_BLOCK_ORDER = [
+    "── ambient state (context, not instructions) ──",
+    "── creative dna (your evolved writing voice) ──",
+    "── body ──",
+    "<FELT>",
+    "arcs",
+    "memory · loss: still.",
+    "── recent journal (private; do not quote) ──",
+    "── visible reply, nell ──",
+]
+
 
 @pytest.fixture
 def persona_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -63,6 +74,13 @@ def test_a_full_felt_block_keeps_its_place_and_the_reply_frame_stays_last(person
         store.close()
 
     assert tail.count(felt) == 1
+    # Every block in OLD's order (the merge-base tail for this fixture, felt block masked).
+    heads = [
+        ln
+        for ln in tail.replace(felt, "<FELT>").splitlines()
+        if ln.startswith("── ") or ln in ("<FELT>", "arcs") or ln.startswith("memory · ")
+    ]
+    assert heads == _OLD_BLOCK_ORDER
     before, after = tail.split(felt)
     assert before.rstrip().splitlines()[-1].startswith("days since user contact:")  # the body block
     assert after.lstrip().startswith("arcs\n")
@@ -70,6 +88,7 @@ def test_a_full_felt_block_keeps_its_place_and_the_reply_frame_stays_last(person
     assert tail.rstrip().endswith("the answer needs room.")
     assert len(tail) < 4_500
 
-    assert felt in msg
+    assert msg.count(felt) == 1
+    assert msg.index(felt) < msg.rindex("── visible reply")
     assert len(msg) < 9_000
     assert msg.rstrip().endswith("the answer needs room.")

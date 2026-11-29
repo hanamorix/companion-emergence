@@ -50,3 +50,13 @@ def test_the_replay_counts_rows_twice_and_reports_stretches_from_known_rows(tmp_
     assert out["heartbeat_scale_estimate"] == 1.0
     assert out["tag_share_estimate"] == {"quiet": 1.0, "steady": 0.0, "dense": 0.0}
     assert {f.name: f.read_bytes() for f in tmp_path.iterdir()} == before
+    assert "arc" in out["notes"] and "not counted" in out["notes"]
+
+
+def test_the_independent_count_does_not_use_the_parser_under_test(tmp_path, monkeypatch):
+    """The cross-check must not share felt time's parser (stage-6 review): with that parser
+    broken, the independent count still finds the rows."""
+    mod = _load()
+    _write(tmp_path, "emotion_growth.log.jsonl", [{"timestamp": "2026-09-01T08:00:00Z", "type": "emotion_added", "name": "x"}])
+    monkeypatch.setattr(mod, "_parse_ts", lambda _t: None)
+    assert mod.independent_counts(tmp_path)["growth"] == 1

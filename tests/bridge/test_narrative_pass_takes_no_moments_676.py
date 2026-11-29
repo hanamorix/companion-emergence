@@ -113,3 +113,16 @@ def test_the_pass_still_closes_a_stale_open_arc(tmp_path):
 
     state = load_or_recover(tmp_path)
     assert "arc_1" not in state.open
+
+
+def test_the_empty_moment_sweep_does_not_parse_the_moment_logs(tmp_path, monkeypatch):
+    """C6 follow-on (stage-6 review): with no moment source mapped, the sweep returns nothing
+    without reading the logs (soul_audit.jsonl only rotates yearly), and the pass still runs."""
+    import brain.felt_time.anchors as anchors_mod
+    from brain.bridge.supervisor import _run_narrative_memory_pass
+
+    _persona_with_real_moments(tmp_path)
+    calls: list = []
+    monkeypatch.setattr(anchors_mod, "scan_since", lambda *a, **k: calls.append(a) or [])
+    _run_narrative_memory_pass(tmp_path, provider=MagicMock(), event_bus=MagicMock())
+    assert calls == []

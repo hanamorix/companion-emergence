@@ -2752,6 +2752,8 @@ def _run_narrative_memory_pass(
         per-entry seed_memory_ids + lived_age_hours alongside the matched
         anchor. Covers dream / growth / soul.
         """
+        if not anchor_sources:  # #676 D9: no moment source mapped, so skip reading the logs at all
+            return []
         felt_anchors = anchors_scan_since(persona_dir, last_pass_ts)
         # Index felt anchors by (filename, idx_1based) for fast match.
         wanted: dict[tuple[str, int], object] = {}
