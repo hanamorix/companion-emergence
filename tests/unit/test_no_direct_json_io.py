@@ -663,17 +663,23 @@ def test_cs2_b_a_non_ascii_source_is_scanned_as_utf8(tmp_path: Path) -> None:
 def test_cs2_g_the_call_node_oracle_one_over_fails_and_at_the_ceiling_passes(
     tmp_path: Path,
 ) -> None:
-    """A copy of a real file with one more json call than its combined ceiling fails; at the ceiling it passes."""
-    real = (REPO / "brain" / "felt_time" / "state.py").read_text(encoding="utf-8")  # held: still has a direct json call
-    observed_real = scan_source(real, "brain/felt_time/state.py")
+    """A copy of a real file with one more json call than its combined ceiling fails; at the ceiling it passes.
+
+    The file is the first one the real allowlist still holds a direct read or write for, so a migration that
+    removes a file's last call moves the test to another file instead of leaving it with nothing to count.
+    """
+    allow = parse_allowlist(ALLOWLIST.read_text(encoding="utf-8"))
+    held = sorted(path for path, kind in allow if kind in ("read", "write"))
+    assert held, "the allowlist holds no direct read or write, so this oracle has no real file to copy"
+    rel = held[0]
+    real = (REPO / rel).read_text(encoding="utf-8")
+    observed_real = scan_source(real, rel)
     total = sum(v for k, v in observed_real.items() if k in ("read", "write", "not-file-io"))
-    allow_text = "".join(
-        f"brain/felt_time/state.py::{k}::{v}   # G3\n" for k, v in observed_real.items()
-    )
-    errors, _ = _compare(tmp_path, {"brain/felt_time/state.py": real}, allow_text)
+    allow_text = "".join(f"{rel}::{k}::{v}   # G3\n" for k, v in observed_real.items())
+    errors, _ = _compare(tmp_path, {rel: real}, allow_text)
     assert errors == [] and total >= 1
     bumped = real + "\n\ndef _extra(blob):\n    import json\n    return json.loads(blob)\n"
-    errors, _ = _compare(tmp_path, {"brain/felt_time/state.py": bumped}, allow_text)
+    errors, _ = _compare(tmp_path, {rel: bumped}, allow_text)
     assert errors and "not-file-io" in errors[0]
 
 
@@ -696,8 +702,8 @@ def test_cs4_json_io_has_no_second_atomic_writer_or_backup_rotation() -> None:
             if isinstance(node, ast.Call):
                 dotted = ast.unparse(node.func)
                 assert dotted not in forbidden, f"{fn.name}: {dotted}"
-                if dotted == "os.fsync":  # only the append path syncs a file itself
-                    assert fn.name == "append_jsonl", f"{fn.name}: a second atomic writer"
+                if dotted == "os.fsync":  # only the one append path (behind append_jsonl and append_text, #781) syncs a file itself
+                    assert fn.name == "_append_payload", f"{fn.name}: a second atomic writer"
     assert ".bak{i + 1}" not in src, "a backup rotation loop"
     assert "save_with_backup_text(" in src
 
@@ -810,6 +816,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/cli.py",
         "brain/health/log_rotation.py",
         "brain/ingest/buffer.py",
+        "brain/initiate/reflection.py",  # #841: d_reason's string escape (owner decision 2026-11-28)
         "brain/migrator/og.py",
         "brain/update/overlay_hook.py",
     }, marked
