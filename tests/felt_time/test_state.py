@@ -445,10 +445,23 @@ def test_read_energy_level_walks_past_a_corrupt_backup_to_the_next_good_one(tmp_
     assert read_energy_level(tmp_path) == 2.5
 
 
-@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), 10**400, [7.5]])
-@pytest.mark.parametrize("field", ["energy_level", "energy_long_avg", "energy_long_weight", "energy_feelings"])
+# Every energy number goes through one reader (_finite_number), whose seven bad kinds are pinned on energy_level above. Each
+# field has its own call site and its own exclusion from the walk's validator, so each field gets one bad value here, plus
+# the oversized int on the level and on a value inside the feelings map (the two paths that reach the OverflowError branch).
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("energy_level", "7.5"),
+        ("energy_level", 10**400),
+        ("energy_long_avg", float("nan")),
+        ("energy_long_weight", float("inf")),
+        ("energy_feelings", [7.5]),
+        ("energy_feelings", {"calm": 10**400}),
+    ],
+    ids=["level-string", "level-oversized", "avg-nan", "weight-inf", "feelings-not-a-map", "feelings-oversized-value"],
+)
 @pytest.mark.no_base_failure(reason="the old reader also kept main; this pins that the walk's validator does not treat energy values as corrupt")
-def test_a_bad_energy_value_in_main_keeps_main_and_never_walks_to_a_backup(tmp_path, bad, field):
+def test_a_bad_energy_value_in_main_keeps_main_and_never_walks_to_a_backup(tmp_path, field, bad):
     from brain.felt_time.state import read_energy_level
 
     _write_state_file(tmp_path, {"lived_age_hours": 7.0, "energy_level": 8.0, field: bad})
