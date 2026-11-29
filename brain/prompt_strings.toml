@@ -56,7 +56,7 @@ Your output is a JSON object matching this schema:
       "evidence": [{"quote": "VERBATIM substring of a turn", "turn_id": "that turn's id"}]
     }
   ],
-  "addressed_pattern_ids": ["id of any learned pattern you named in your reply"]
+  "addressed_pattern_ids": ["id of any learned pattern the reply named"]
 }
 
 CRITICAL RULES:
