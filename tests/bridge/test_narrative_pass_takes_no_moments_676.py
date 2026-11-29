@@ -122,7 +122,18 @@ def test_the_empty_moment_sweep_does_not_parse_the_moment_logs(tmp_path, monkeyp
     from brain.bridge.supervisor import _run_narrative_memory_pass
 
     _persona_with_real_moments(tmp_path)
+    import brain.bridge.supervisor as sup
+
     calls: list = []
+    swept: list = []
     monkeypatch.setattr(anchors_mod, "scan_since", lambda *a, **k: calls.append(a) or [])
+    real_run_pass = sup.narrative_memory_run_pass
+
+    def spy(*args, **kwargs):
+        swept.append(kwargs["anchor_sweep"](tmp_path, None))
+        return real_run_pass(*args, **kwargs)
+
+    monkeypatch.setattr(sup, "narrative_memory_run_pass", spy)
     _run_narrative_memory_pass(tmp_path, provider=MagicMock(), event_bus=MagicMock())
+    assert swept == [[]], "the pass must reach the sweep, or the empty call list proves nothing"
     assert calls == []

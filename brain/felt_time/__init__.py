@@ -120,16 +120,21 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
     if not db_path.exists():
         return ""
     from brain.memory.store import MemoryStore
+    from brain.utils.log_throttle import warn_throttled
 
     try:
         store = MemoryStore(str(db_path), integrity_check=False)
     except Exception as exc:  # noqa: BLE001 - D6: unopenable counts unlabelled; retried next tick
-        logger.warning("felt_time: memories.db could not be opened for a dream label: %.200s", exc)
+        # Retried every tick while the dream is the newest, so throttled (#367): one WARNING an hour.
+        warn_throttled(
+            logger, "felt_time_dream_store_open", "felt_time: memories.db could not be opened for a dream label: %.200s",
+            exc, exc_info=False,
+        )
         return ""
     try:
         mem = store.get(dream_id, bump=False)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("felt_time: dream label lookup failed: %.200s", exc)
+        warn_throttled(logger, "felt_time_dream_lookup", "felt_time: dream label lookup failed: %.200s", exc, exc_info=False)
         return ""
     finally:
         store.close()

@@ -485,8 +485,10 @@ def test_an_unopenable_store_warns_and_the_label_fills_once_it_recovers(tmp_path
     import logging
 
     import brain.memory.store as store_mod
+    import brain.utils.log_throttle as throttle
     from brain.felt_time import FeltTime
 
+    monkeypatch.setattr(throttle, "_last", {})  # the warning is throttled; an earlier test may have used the key
     _saved(tmp_path, anchors={"growth": _old_growth_anchor()})
     mid = _dream_memory(tmp_path)
     _dream_row(tmp_path, "2026-10-01T10:05:00Z", dream_id=mid)
@@ -921,6 +923,32 @@ def test_a_lookup_that_finds_no_memory_is_counted_at_info(tmp_path, caplog, monk
     msgs = [r.getMessage() for r in caplog.records if "not found yet" in r.getMessage()]
     assert len(msgs) == 1 and "m-secret-id" not in msgs[0]
     assert msgs[0].startswith("felt_time: dream memory not found yet; looked up again while it is the newest dream")
+
+
+def test_an_unopenable_store_warns_once_per_interval_not_every_tick(tmp_path, caplog, monkeypatch):
+    """Stage-6 round 2 (N2, #367): while memories.db stays unopenable and the dream is the newest,
+    the lookup runs every tick; it warns once, then only at DEBUG until the throttle interval
+    (log_throttle.INTERVAL_S) is up."""
+    import logging
+
+    import brain.memory.store as store_mod
+    import brain.utils.log_throttle as throttle
+    from brain.felt_time import FeltTime
+
+    monkeypatch.setattr(throttle, "_last", {})
+    _saved(tmp_path, anchors={"growth": _old_growth_anchor()})
+    _dream_row(tmp_path, "2026-10-01T10:05:00Z", dream_id=_dream_memory(tmp_path))
+
+    def locked(*_a, **_k):
+        raise store_mod.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store_mod.MemoryStore, "__init__", locked)
+    ft = FeltTime(persona_dir=tmp_path)
+    with caplog.at_level(logging.DEBUG, logger="brain.felt_time"):
+        for minute in ("15", "30", "45"):
+            ft.tick(_ctx(f"2026-10-01T10:{minute}:00+00:00"))
+    opens = [r for r in caplog.records if "could not be opened" in r.getMessage()]
+    assert [r.levelno for r in opens] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
 
 
 def test_parse_ts_reads_z_and_offset_stamps_as_the_same_utc_instant():

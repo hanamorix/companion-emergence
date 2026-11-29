@@ -121,5 +121,9 @@ Every test runs in a temp `KINDLED_HOME` and drives the real writers. The live p
 - **Known states, accepted (guarded-change stage 3):**
   - dream and soul labels are stored in full in `felt_time_state.json` (and its backups) and returned in full by `felt_time_now`; only the prompt cuts at 40;
   - a newest dream that deduplication dropped, or whose consolidation is deferred until a newer dream arrives, stays unlabelled. While it is the newest, it is looked up on each tick.
+- **Known states, accepted at the build's code review (guarded-change stage 7):**
+  - a dream memory whose text was dated by a write-back (`YYYY-MM-DD: DREAM: …`) before its label is looked up keeps the date and the `DREAM: ` behind it: D24 drops a *leading* `DREAM: ` and D20 uses a faded or rewritten text as returned. The write-back runs on re-appraisal of a remembered memory, so it can only land in the one heartbeat before the lookup; the normal path (D26) reads the summary undated;
+  - a missing `memories.db` gives an empty dream label without a warning. It counts as unopenable for the label (D6); the warning is read as the open failing (a persona with dreams always has a store);
+  - the felt tick's INFO line reports `restart=` for the tick as a whole, not per moment type.
 
 - **Narrative arcs and grief from dream, growth and soul moments** need the second spec. It builds the per-moment lived-age stamp together with its reader and reconnects narrative memory to `_SOURCES` [D1, D8, D9]; what it does with moments from before it ships, and with soul's repeated labels, is the second spec's decision.
