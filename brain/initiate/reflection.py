@@ -6,8 +6,8 @@ Once per non-empty heartbeat tick, D reads queued candidates and decides
 which (if any) deserve to flow to the three-prompt composition pipeline.
 Filtered candidates demote to draft_space.md.
 
-Model tier: Haiku 4.5 by default; escalates to Sonnet 4.6 on
-low-confidence/parse-fail. Failure modes are dispatched by type per spec §E.
+Model tier: the housekeeping model (Haiku by default); escalates to the
+background-writing model (Sonnet by default) on low-confidence/parse-fail (#533). Failure modes are dispatched by type per spec §E.
 
 No daily cap limits D's model calls: D keeps no count of its own, and
 background model calls have no shared daily budget (#799).
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Literal
 
 from brain import prompt_strings
+from brain.health.json_io import append_text
 from brain.health.parse_failures import record_parse_failure
 from brain.initiate.d_call_schema import DCallRow, make_d_call_id
 from brain.initiate.schemas import InitiateCandidate
@@ -233,6 +234,9 @@ class ReflectionDeps:
     tick_id: str
     # #364: where a malformed D reply is kept. None = log line only.
     persona_dir: Path | None = None
+    # #533: the model labels of the first call's and the retry's providers, written on each row as `model`
+    gate_model: str | None = None
+    retry_model: str | None = None
 
 
 def _render_candidate_summary(c: InitiateCandidate, *, now: datetime) -> str:
@@ -262,10 +266,11 @@ def run(
     """Execute one D-reflection tick over the given candidates.
 
     Escalation rules:
-      - If Haiku's response fails to parse OR contains ANY decision with
-        confidence "low", re-call on Sonnet. Sonnet's result is the one
-        written; Haiku's attempt is recorded in retry_count.
-      - If Sonnet's response ALSO contains a low-confidence decision,
+      - If the first (housekeeping-model) response fails to parse OR contains ANY
+        decision with confidence "low", retry once on the background-writing model
+        (deps.sonnet_call, Sonnet by default, #533). The retry's result is the one
+        written; the first attempt is recorded in retry_count.
+      - If the retry's response ALSO contains a low-confidence decision,
         force that candidate's decision to "filter" with an ambivalence
         reason (conservative default at the edge of D's judgment).
       - On DTimeoutError / DProviderError / DRateLimitError raised by an
@@ -286,7 +291,7 @@ def run(
     )
 
     def _empty_call_row(
-        *, failure_type: str, latency_ms: int = 0, model_tier: str = "haiku"
+        *, failure_type: str, model: str | None, latency_ms: int = 0, model_tier: str = "haiku"
     ) -> DCallRow:
         return DCallRow(
             d_call_id=make_d_call_id(deps.now),
@@ -302,6 +307,7 @@ def run(
             failure_type=failure_type,  # type: ignore[arg-type]
             retry_count=0,
             tick_note=None,
+            model=model,
         )
 
     # First attempt on Haiku.
@@ -309,15 +315,15 @@ def run(
         raw_h, latency_h, tin_h, tout_h = deps.haiku_call(system=system, user=user)
     except DTimeoutError:
         return DReflectionResult(decisions=[], tick_note=None), _empty_call_row(
-            failure_type="timeout"
+            failure_type="timeout", model=deps.gate_model
         )
     except DRateLimitError:
         return DReflectionResult(decisions=[], tick_note=None), _empty_call_row(
-            failure_type="rate_limit"
+            failure_type="rate_limit", model=deps.gate_model
         )
     except DProviderError:
         return DReflectionResult(decisions=[], tick_note=None), _empty_call_row(
-            failure_type="provider_error"
+            failure_type="provider_error", model=deps.gate_model
         )
 
     haiku_result: DReflectionResult | None
@@ -346,6 +352,7 @@ def run(
             failure_type=None,
             retry_count=0,
             tick_note=haiku_result.tick_note,
+            model=deps.gate_model,
         )
         return haiku_result, d_call
 
@@ -355,18 +362,21 @@ def run(
     except DTimeoutError:
         return DReflectionResult(decisions=[], tick_note=None), _empty_call_row(
             failure_type="timeout",
+            model=deps.retry_model,
             latency_ms=latency_h,
             model_tier="sonnet",
         )
     except DRateLimitError:
         return DReflectionResult(decisions=[], tick_note=None), _empty_call_row(
             failure_type="rate_limit",
+            model=deps.retry_model,
             latency_ms=latency_h,
             model_tier="sonnet",
         )
     except DProviderError:
         return DReflectionResult(decisions=[], tick_note=None), _empty_call_row(
             failure_type="provider_error",
+            model=deps.retry_model,
             latency_ms=latency_h,
             model_tier="sonnet",
         )
@@ -390,6 +400,7 @@ def run(
             failure_type="malformed_json",
             retry_count=1,
             tick_note=None,
+            model=deps.retry_model,
         )
 
     forced: list[DDecision] = []
@@ -424,6 +435,7 @@ def run(
         failure_type="both_low_confidence" if both_low else None,
         retry_count=1,
         tick_note=final_result.tick_note,
+        model=deps.retry_model,
     )
     return final_result, d_call
 
@@ -459,7 +471,6 @@ def demote_to_draft_space(
     persona_dir.mkdir(parents=True, exist_ok=True)
     draft_path = persona_dir / "draft_space.md"
     try:
-        with draft_path.open("a", encoding="utf-8") as f:
-            f.write("\n" + frontmatter + body_excerpt + "\n")
+        append_text(draft_path, "\n" + frontmatter + body_excerpt + "\n")  # locked and fsynced (#781)
     except OSError as exc:
         logger.warning("draft-space demote failed for %s: %s", draft_path, exc)

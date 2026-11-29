@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 
 from brain.bridge.state_file import STATE_FILENAME
+from brain.files import protected_memory
 from brain.files.path_identity import stat_or_none as _stat
 from brain.files.path_identity import under_any, unusable
 from brain.paths import get_home
@@ -104,9 +105,36 @@ def _denied_paths(persona_dir: Path) -> list[Path]:
     return paths
 
 
-def denied_stats(persona_dir: Path) -> list[os.stat_result]:
-    """The protected locations that exist, for checking many paths against one snapshot (a directory listing)."""
-    return [st for st in map(_stat, _denied_paths(persona_dir)) if st is not None]
+def protected_folders(persona_dir: Path) -> list[Path]:
+    """This guard's protected locations, for remembering at bridge start (#704)."""
+    return _denied_paths(persona_dir)
+
+
+def _remembered_read(paths: list[Path], persona_dir: Path) -> list[protected_memory._Identity]:
+    """Identities of this guard's protected folders seen at their usual places, kept after a move (#704). Never raises.
+
+    Besides the entries for this guard's own paths, any entry under either spelling of ``<KINDLED_HOME>/personas/``
+    counts, so another persona moved out of it stays refused; this persona's own folder is never refused (S16)."""
+    try:
+        data, ks = protected_memory.remember(paths)
+        prefixes = tuple(k + os.sep for k in protected_memory.keys(get_home() / "personas"))
+        ks |= {k for k in data if k.startswith(prefixes)}
+        idents = protected_memory.identities_for(data, ks)
+        own = _stat(persona_dir)
+        if own is not None:
+            idents.discard((own.st_dev, own.st_ino))
+        return [protected_memory._Identity(d, i) for d, i in idents]
+    except Exception as exc:  # noqa: BLE001 - the guard decides as today, and says so at most hourly
+        protected_memory._warn("read guard could not use the remembered identities (%s)", exc)
+        return []
+
+
+def denied_stats(persona_dir: Path) -> list[os.stat_result | protected_memory._Identity]:
+    """The protected locations that exist, plus the remembered identities of protected folders since moved, for
+    checking many paths against one snapshot (a directory listing). ``samestat`` reads only device and inode."""
+    paths = _denied_paths(persona_dir)
+    remembered = _remembered_read(paths, persona_dir)
+    return [*(st for st in map(_stat, paths) if st is not None), *remembered]
 
 
 def is_read_denied(resolved: Path, *, persona_dir: Path, denied: list[os.stat_result] | None = None) -> bool:
