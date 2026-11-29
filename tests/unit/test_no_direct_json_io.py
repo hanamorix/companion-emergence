@@ -660,6 +660,9 @@ def test_cs2_b_a_non_ascii_source_is_scanned_as_utf8(tmp_path: Path) -> None:
     assert errors == []
 
 
+@pytest.mark.no_base_failure(
+    reason="#540 rewrite of an existing test (new id from a rename or a new parameter) asserting what its predecessor asserted; the old code passes it"
+)
 def test_cs2_g_the_call_node_oracle_passes_at_its_own_counts_and_one_added_call_fails(
     tmp_path: Path,
 ) -> None:
