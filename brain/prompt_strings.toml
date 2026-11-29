@@ -92,9 +92,9 @@ CRITICAL RULES:
    should produce the same canonical_key. Use kebab-case descriptive
    keys like "tone:warm-when-dog".
 
-6. If you named a learned pattern in your reply, list its id in
-   addressed_pattern_ids: only if its phrasing genuinely appears
-   in your reply. If you addressed no patterns, return an empty list.
+6. If the reply named a learned pattern, list its id in
+   addressed_pattern_ids, but only if the pattern's phrasing genuinely
+   appears in the reply. If it addressed no patterns, return an empty list.
 
 Your output is consumed by code that re-validates every quote against
 the source. Fabricated quotes are silently rejected and logged. You
