@@ -168,9 +168,10 @@ def test_c4_a_moved_link_target_is_refused_by_read_file_and_hidden_by_list_direc
 
 
 def _identities_file(env) -> dict:
+    """The live identities file (a test may point KINDLED_HOME elsewhere), parsed; {} if not written yet."""
     import json
 
-    path = env["kh"] / "files" / "protected_identities.json"
+    path = _pm().identities_path()
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
@@ -250,6 +251,14 @@ def _broad_link(env, monkeypatch, case) -> Path:
         (support / "kindled").mkdir(parents=True)
         monkeypatch.setenv("KINDLED_HOME", str(support / "kindled"))
         ssh.symlink_to(support, target_is_directory=True)
+    elif case == "above_spelled_kindled_home":  # S16 "as spelled": KINDLED_HOME is given through a link
+        (tmp / "a" / "b").mkdir(parents=True)
+        (tmp / "x" / "kindled").mkdir(parents=True)
+        (tmp / "a" / "b" / "kindled").symlink_to(tmp / "x" / "kindled", target_is_directory=True)
+        monkeypatch.setenv("KINDLED_HOME", str(tmp / "a" / "b" / "kindled"))
+        ssh.symlink_to(tmp / "a" / "b", target_is_directory=True)
+    elif case == "kindled_home":  # S16: the data folder itself
+        ssh.symlink_to(env["kh"], target_is_directory=True)
     elif case == "mount_point":  # S15
         (home / "dotfiles" / "y").mkdir()
         ssh.symlink_to(home / "dotfiles" / "y", target_is_directory=True)
@@ -261,7 +270,11 @@ def _broad_link(env, monkeypatch, case) -> Path:
 
 @POSIX
 @pytest.mark.parametrize(
-    "case", ["home", "above_home", "above_linked_home", "above_spelled_home", "root", "mount_point", "above_kindled_home"]
+    "case",
+    [
+        "home", "above_home", "above_linked_home", "above_spelled_home", "root", "mount_point", "above_kindled_home",
+        "above_spelled_kindled_home", "kindled_home",
+    ],
 )
 def test_c6_a_broad_link_target_is_not_remembered(env, monkeypatch, case):
     keys = _spy_throttle(monkeypatch)

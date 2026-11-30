@@ -20,7 +20,7 @@ from typing import NamedTuple
 from brain import dev_constants
 from brain.health.attempt_heal import _filename_safe_timestamp
 from brain.health.json_io import Recovery, read_json_result, write_json
-from brain.paths import get_home
+from brain.paths import get_home, home_for_env
 from brain.utils.file_lock import LockTimeoutError, locked_within
 from brain.utils.file_ops import replace_file
 from brain.utils.log_throttle import count_throttled
@@ -106,7 +106,8 @@ def _is_broad(p: Path, end: os.stat_result) -> bool:
     if r == Path(r.anchor) or _ismount(r):
         return True
     walk: list[Path] = []
-    for base in (Path.home(), get_home()):
+    # the data folder as spelled (get_home() is already resolved; the realpath below gives the resolved form)
+    for base in (Path.home(), home_for_env(os.environ, current=True) or get_home()):
         real = Path(_realpath(base))
         walk += [base, *base.parents, real, *real.parents]
     for a in walk:
