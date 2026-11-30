@@ -35,15 +35,17 @@ wherever they are. `read_file` and `list_directory` call it.
 
 - **What.** The guards remember the identity, `(st_dev, st_ino)`, of each protected **folder** they find at its usual
   place [S3]. Only real folders count [S12]:
-  - the path exists, is a directory, and is not a symlink, checked without following links;
+  - the path exists, is a directory, and is not a symlink, checked without following links. Amended by #855: a
+    symlink or junction at a protected path now gives the identity of the real folder it points to, unless that
+    folder is too broad (`docs/source-spec/2026-11-30-855-symlinked-protected-folders-spec.md`);
   - single protected files (`~/.zshrc`, `~/.netrc`, the read guard's file list, the bridge state file) are never
     remembered;
   - a path that doesn't exist is skipped. Each protected path is stat'd itself, never the nearest existing folder above
     a missing one [S18];
   - an identity with inode 0, as some network and Windows filesystems report, is skipped [S18];
-  - a Windows junction counts as a link and is skipped like a symlink (`os.path.isjunction`) [S12, S19];
-  - on macOS `/etc` is a symlink to `/private/etc`, so `/etc` is skipped and `/private/etc`, also on the list, is
-    remembered [S12].
+  - a Windows junction counts as a link (`os.path.isjunction`) [S12, S19]; since #855 it is followed like a symlink;
+  - on macOS `/etc` is a symlink to `/private/etc`; `/private/etc`, also on the list, is remembered [S12], and since
+    #855 so is `/etc`, with `/private/etc`'s identity.
 - **Which folders.** The write guard uses its own list: the `_HOME_DENY` folders, the `_ABS_DENY` roots, the
   persona folder [S3], and now `<KINDLED_HOME>/files`, which holds the identities file, so no write card can touch it
   [S23]. The read guard uses its own list: `_HOME_DENY_DIRS`, `claude-config`, `CLAUDE_CONFIG_DIR`, this
@@ -124,6 +126,9 @@ wherever they are. `read_file` and `list_directory` call it.
 
 ### Not covered [S12, S18]
 
+- (#855) A symlink or junction at a protected path is now followed, and the real folder it points to is remembered
+  like any protected folder, unless it is the home folder, a folder above it, a filesystem root or a mount point.
+  See the #855 spec.
 - A protected **file** moved away (a shell rc file, `~/.netrc`, a history file) stays open [S12].
 - A folder moved before any guard check or bridge start has seen it at its usual place [S18].
 - A volume whose device number changes between boots: the old entry stops matching, and a new one is added [S18].
@@ -152,8 +157,8 @@ wherever they are. `read_file` and `list_directory` call it.
 | S15, S16 | With `~/.ssh` remembered and then moved into a readable folder, `read_file` refuses a file inside it, and `list_directory` refuses its children. Without the remember step, both let it through. | yes |
 | S16 | Another persona's folder, remembered and then moved out of `personas/`, is still refused by the read guard. This persona's own folder is never refused by the read guard. | yes |
 | S6, S10 | After the move, a fresh `~/.ssh` is created and checked. The moved folder is still refused. | yes |
-| S12, S18 | A symlinked `~/.ssh` pointing at the notes folder makes no entry in the file, and the guard's answer is today's: the notes folder is refused while the link exists and writable once the link is gone. A missing protected path records nothing, and its existing parent (`$HOME`) is never recorded. A protected file (`~/.zshrc`) is never recorded. | yes |
-| S21 | After the move, a symlink (and, separately, a dangling link) put at `~/.ssh` leaves the moved folder refused at propose, at commit and by the read guard. So does a link swapped in for a folder above a protected path (`~/.config` for `~/.config/gh`). | yes |
+| S12, S18 | (Amended by #855: a symlinked `~/.ssh` now has its target remembered, so the notes folder it points to stays refused after the link is gone; see the #855 spec.) A missing protected path records nothing, and its existing parent (`$HOME`) is never recorded. A protected file (`~/.zshrc`) is never recorded. | yes |
+| S21 | After the move, a symlink (and, separately, a dangling link) put at `~/.ssh` leaves the moved folder refused at propose, at commit and by the read guard. So does a link swapped in for a folder above a protected path (`~/.config` for `~/.config/gh`). Since #855 the link's own target is remembered too. | yes |
 | S23 | A write card targeting `<KINDLED_HOME>/files/protected_identities.json` is refused at propose. | yes |
 | S7, S19 | With `write_guard._is_windows` patched to true, the Windows commit path (`_open_by_path`) refuses a write into a moved, remembered `~/.ssh`. | yes |
 | S16, S19 | A home reached through a symlink: an entry written by the write guard and one written by the read guard for the same folder share the resolved key, and a folder remembered under one spelling of HOME and moved is refused when checked under the other. This persona's own folder, remembered by the write guard, is never refused by the read guard. | yes |
@@ -180,7 +185,7 @@ No new organ.
 |---|---|---|
 | I1, the user surface | holds | no setting. The protected lists are today's (S1, inherited, used as they are: derived), plus one internal folder, `<KINDLED_HOME>/files` (S23). The lock wait is an internal constant (S13) |
 | I5, older brain reads state | holds | a new file, which an older brain ignores |
-| I14, macOS, Windows and Linux | holds | `os.lstat` gives `st_dev`/`st_ino` on all three (the NTFS file index on Windows); inode 0 and junctions are skipped (S18, S19); the remembered comparison sits in `_denied`, which the Windows commit also uses (S19); keys are stored in both spellings (S21); `locked_within` polls the non-blocking lock on POSIX and Windows; `dir_fd_denied` stays POSIX as today; the file is UTF-8 through `json_io`. A device number that changes between boots is not covered (S18) |
+| I14, macOS, Windows and Linux | holds | `os.lstat` gives `st_dev`/`st_ino` on all three (the NTFS file index on Windows); inode 0 is skipped (S18), and junctions were skipped (S19) until #855, which follows them like symlinks; the remembered comparison sits in `_denied`, which the Windows commit also uses (S19); keys are stored in both spellings (S21); `locked_within` polls the non-blocking lock on POSIX and Windows; `dir_fd_denied` stays POSIX as today; the file is UTF-8 through `json_io`. A device number that changes between boots is not covered (S18) |
 | I16, a canary for an invariant | holds | the S3/S7 and S15/S16 tests run the real move through every guard check |
 | the others | n.a. | no organ, memory store, cadence, prompt or overlay change |
 

@@ -52,21 +52,68 @@ def key_set(paths: Iterable[Path]) -> set[str]:
 
 
 # Seams for tests (a test must not patch the stdlib globally, #662): a fake inode 0, a fake junction, a path that
-# can't be resolved.
+# can't be resolved, a link's end, a mount point.
 _lstat = os.lstat
 _isjunction = os.path.isjunction
 _realpath = os.path.realpath
+_stat = os.stat
+_ismount = os.path.ismount
+
+_BROAD_KEY = "protected_identities_broad_link"
 
 
 def folder_identity(p: Path) -> tuple[int, int] | None:
-    """``(st_dev, st_ino)`` of `p` if it is a real folder (not a link, a junction or a file), else None (S12, S18)."""
+    """``(st_dev, st_ino)`` of the folder `p` names, else None.
+
+    A real folder at `p` gives its own identity (#704). A symlink or junction at `p` gives the identity of the real
+    folder at its end, so moving that folder is caught too (#855 S4, S5), unless the end is too broad to protect for
+    good (S6). A file, a missing path or inode 0 gives None (#704 S12, S18)."""
     try:
         st = _lstat(p)
     except (OSError, ValueError):
         return None
-    if not stat.S_ISDIR(st.st_mode) or _isjunction(p) or st.st_ino == 0:
+    if stat.S_ISLNK(st.st_mode) or _isjunction(p):
+        return _link_end(p)
+    if not stat.S_ISDIR(st.st_mode) or st.st_ino == 0:
         return None
     return st.st_dev, st.st_ino
+
+
+def _link_end(p: Path) -> tuple[int, int] | None:
+    """The identity of the real folder a link at `p` ends at, following every link in a chain (S7). Never raises: a
+    raise here would make `remember` drop `p`'s keys, and with them identities remembered earlier (fail open)."""
+    try:
+        try:
+            end = _stat(p)
+        except (OSError, ValueError):  # dangling, a loop, no permission
+            return None
+        if not stat.S_ISDIR(end.st_mode) or end.st_ino == 0:
+            return None
+        if _is_broad(p, end):
+            _warn("not remembering %s: it is a link to %s, too broad to protect for good", p, _realpath(p), key=_BROAD_KEY)
+            return None
+        return end.st_dev, end.st_ino
+    except Exception as exc:  # noqa: BLE001
+        _warn("could not follow the link at %s (%s): skipped", p, exc)
+        return None
+
+
+def _is_broad(p: Path, end: os.stat_result) -> bool:
+    """True if the link's end is a filesystem root, a mount point, the home folder, or a folder above the home as it
+    is spelled or as it resolves (S6, S8, S14, S15)."""
+    r = Path(_realpath(p))
+    if r == Path(r.anchor) or _ismount(r):
+        return True
+    home = Path.home()
+    real_home = Path(_realpath(home))
+    for a in (home, *home.parents, real_home, *real_home.parents):
+        try:
+            s = _stat(a)
+        except (OSError, ValueError):  # no target can match a folder that can't be statted
+            continue
+        if os.path.samestat(s, end):
+            return True
+    return False
 
 
 def _pair(x: object) -> bool:
@@ -140,9 +187,10 @@ def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
     return merged, ks
 
 
-def _warn(msg: str, *args: object) -> None:
-    """At most one WARNING an hour (S14), with the running count."""
-    count_throttled(logger, "protected_identities", logging.WARNING, msg, *args, interval_s=3600)
+def _warn(msg: str, *args: object, key: str = "protected_identities") -> None:
+    """At most one WARNING an hour per key (#704 S14), with the running count. A skipped broad link has its own key, so
+    it never takes the hour's slot of a file failure, or the reverse (#855 S8)."""
+    count_throttled(logger, key, logging.WARNING, msg, *args, interval_s=3600)
 
 
 def identities_for(data: Identities, ks: set[str]) -> set[tuple[int, int]]:
