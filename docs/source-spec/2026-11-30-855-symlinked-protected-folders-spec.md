@@ -56,12 +56,17 @@ A link's end is not remembered when it is the home folder, a folder above the ho
 filesystem root [S6]:
 
 - home and its ancestors: the end's stat is compared with `os.path.samestat` against the stat of
-  `Path.home()` and of each of its parents up to the root, all taken through the same `_stat` seam as
-  the end; any match is a skip [S8]. A parent that can't be statted is passed over, since no target can
+  `Path.home()` and of each of its parents up to the root, and against the stat of the home's
+  resolved path (`_realpath(Path.home())`) and each of its parents, all taken through the same `_stat`
+  seam as the end; any match is a skip [S8, S14]. The resolved walk catches a home reached through a
+  link (Fedora Silverblue's `/home -> var/home`, a Windows `C:\Users` junction to another drive),
+  whose real ancestors the spelled walk misses [S14]. A parent that can't be statted is passed over, since no target can
   be matched against it [DERIVED from S6].
-- a filesystem root: `Path(_realpath(p))` (the module's existing `_realpath` seam) equals its own `anchor` (`/` on POSIX, a drive root
-  such as `C:\` on Windows) [S8]. This catches a root on another drive or volume, which the ancestor
-  walk does not.
+- a filesystem root: `Path(_realpath(p))` (the module's existing `_realpath` seam) equals its own
+  `anchor` (`/` on POSIX, a drive root such as `C:\` on Windows) [S8], or the link's end is a mount
+  point, `os.path.ismount` of `_realpath(p)` through a new `_ismount` seam [S15]. The mount-point test
+  catches another disk mounted in a folder (`/Volumes/Data`, `/mnt/storage`, a Windows volume mounted in a
+  folder), which neither the anchor test nor the ancestor walk does [S15].
 
 A skip logs through #704's hourly-throttled warning helper, `count_throttled` as `protected_memory._warn` calls it, under its own throttle key `protected_identities_broad_link`, so a persistent broad link never takes the hourly slot of #704's file-failure warnings (key `protected_identities`) or the reverse [S6, S8]. `_warn` gains a keyword-only `key=` argument for this (its message arguments stay positional), defaulting to today's key [DERIVED from S8]. While the link is in place, the target is still refused by the
 path check described under "Today, kept unchanged" [S2, S6].
@@ -103,7 +108,8 @@ On a temp `HOME` and a temp `KINDLED_HOME`, in a new file beside #704's
    read inside it is refused by `is_read_denied`. The same test fails on main.
 2. Re-pointing: the link is pointed at a second real folder and checked again; both targets are
    remembered, and each is refused after being moved.
-3. Broad targets: a link to the temp home, to a folder above it, and to a root (through the `_stat` and
+3. Broad targets: a link to the temp home, to a folder above it, to a real folder above a home that is
+   spelled through a link, to a root, and to a mount point (through the `_stat` and
    `_realpath` seams, so no real root is touched) is not remembered; while the link is in place a path under its target is
    still refused; the skips go through `_warn`, so one WARNING record is emitted for the three (its hourly throttle holds the rest). The test resets `log_throttle`'s module state for both keys first, so the count does not depend on test order.
 4. Link ends: a dangling link, a link loop and a link to a file give no identity; a chain of two links ending at a real folder is remembered.
@@ -136,7 +142,7 @@ judged again against `scripts/new_tests_fail_on_base.py` [S13].
 | S5 | Test 5 passes on macOS, Linux and Windows CI. |
 | S6 | Test 3: no identity stored for any broad target; one WARNING record emitted. |
 | S7 | Test 4: no identity for a dangling link, a loop or a link to a file; a chain of two links to a real folder is remembered. |
-| S8 | Test 3 covers the home and a parent of the home by identity and a root by anchor; the skip's record carries the key `protected_identities_broad_link`, and a #704 file-failure warning in the same hour is still emitted. |
+| S8, S14, S15 | Test 3 covers the home and a parent of the home by identity, a real parent of a home spelled through a link, a root by anchor, and a mount point through the `_ismount` seam; the skip's record carries the key `protected_identities_broad_link`, and a #704 file-failure warning in the same hour is still emitted. |
 | S9 | Test 2. |
 | S10 | The code change is in `brain/files/protected_memory.py` only; neither guard module changes; the stored file's shape is unchanged (#704's file-reading tests pass). |
 | S11 | The test file exists with tests 1-6. |
