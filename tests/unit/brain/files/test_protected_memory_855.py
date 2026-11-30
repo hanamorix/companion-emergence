@@ -237,6 +237,19 @@ def _broad_link(env, monkeypatch, case) -> Path:
         monkeypatch.setattr(pm, "_realpath", lambda q: Path(q).anchor if Path(q) == ssh else real(q))
         # "/" is also a mount point; turn that test off here, so this case checks the anchor rule on its own
         monkeypatch.setattr(pm, "_ismount", lambda q: False, raising=False)
+    elif case == "above_spelled_home":  # S8: the spelled walk on its own; the folder is above the home only as spelled
+        (tmp / "hl").mkdir()
+        (tmp / "data" / "you").mkdir(parents=True)
+        spelled = tmp / "hl" / "you"
+        spelled.symlink_to(tmp / "data" / "you", target_is_directory=True)
+        monkeypatch.setattr(Path, "home", lambda: spelled)
+        (spelled / ".ssh").symlink_to(tmp / "hl", target_is_directory=True)
+        return spelled
+    elif case == "above_kindled_home":  # S16: a folder holding the brain's data folder
+        support = home / "Library" / "Support"
+        (support / "kindled").mkdir(parents=True)
+        monkeypatch.setenv("KINDLED_HOME", str(support / "kindled"))
+        ssh.symlink_to(support, target_is_directory=True)
     elif case == "mount_point":  # S15
         (home / "dotfiles" / "y").mkdir()
         ssh.symlink_to(home / "dotfiles" / "y", target_is_directory=True)
@@ -247,7 +260,9 @@ def _broad_link(env, monkeypatch, case) -> Path:
 
 
 @POSIX
-@pytest.mark.parametrize("case", ["home", "above_home", "above_linked_home", "root", "mount_point"])
+@pytest.mark.parametrize(
+    "case", ["home", "above_home", "above_linked_home", "above_spelled_home", "root", "mount_point", "above_kindled_home"]
+)
 def test_c6_a_broad_link_target_is_not_remembered(env, monkeypatch, case):
     keys = _spy_throttle(monkeypatch)
     home = _broad_link(env, monkeypatch, case)
@@ -302,6 +317,21 @@ def test_c7_a_link_that_ends_at_no_folder_gives_nothing(env, end):
     assert _pm().folder_identity(ssh) is None
     _check(home / "Notes" / "x", env["persona"])
     assert os.path.normcase(os.path.abspath(ssh)) not in _identities_file(env)
+
+
+@POSIX
+@pytest.mark.no_base_failure(reason="#855 regression guard: today a link never gives an identity; an inode-0 end must not either")
+def test_c7_a_link_ending_at_inode_zero_gives_nothing(env, monkeypatch):
+    pm, ssh = _pm(), env["home"] / ".ssh"
+    ssh.symlink_to(env["home"] / "dotfiles" / "ssh", target_is_directory=True)
+    real = getattr(pm, "_stat", os.stat)
+
+    def stat(p, *a, **k):
+        st = real(p, *a, **k)
+        return os.stat_result((st.st_mode, 0, *tuple(st)[2:])) if Path(p) == ssh else st
+
+    monkeypatch.setattr(pm, "_stat", stat, raising=False)
+    assert pm.folder_identity(ssh) is None
 
 
 @POSIX

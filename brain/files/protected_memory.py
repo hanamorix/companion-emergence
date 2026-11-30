@@ -2,7 +2,7 @@
 
 Both file guards find their protected locations by path. A protected folder renamed away (``mv ~/.ssh ~/Notes/m``)
 matches nothing at its new path. So each guard check remembers the ``(st_dev, st_ino)`` of every protected real folder
-it finds at its usual place, in ``<KINDLED_HOME>/files/protected_identities.json``, and refuses anything inside a folder
+it finds at its usual place (and, when the protected path is a link or junction, of the real folder it points to, #855), in ``<KINDLED_HOME>/files/protected_identities.json``, and refuses anything inside a folder
 with a remembered identity. Spec: docs/source-spec/2026-11-28-704-remember-protected-folders-spec.md.
 
 Stdlib plus the brain's file helpers; it imports neither guard.
@@ -99,14 +99,17 @@ def _link_end(p: Path) -> tuple[int, int] | None:
 
 
 def _is_broad(p: Path, end: os.stat_result) -> bool:
-    """True if the link's end is a filesystem root, a mount point, the home folder, or a folder above the home as it
-    is spelled or as it resolves (S6, S8, S14, S15)."""
+    """True if the link's end is a filesystem root, a mount point, or the home folder or the brain's data folder
+    (KINDLED_HOME) or a folder above either, as it is spelled or as it resolves (S6, S8, S14, S15, S16). The data
+    folder counts so that no link can lock the persona out of reading its own folder for good (S16)."""
     r = Path(_realpath(p))
     if r == Path(r.anchor) or _ismount(r):
         return True
-    home = Path.home()
-    real_home = Path(_realpath(home))
-    for a in (home, *home.parents, real_home, *real_home.parents):
+    walk: list[Path] = []
+    for base in (Path.home(), get_home()):
+        real = Path(_realpath(base))
+        walk += [base, *base.parents, real, *real.parents]
+    for a in walk:
         try:
             s = _stat(a)
         except (OSError, ValueError):  # no target can match a folder that can't be statted
@@ -151,7 +154,8 @@ def _read_for_update(path: Path) -> Identities:
 
 
 def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
-    """Add the identities of the real folders among `paths`, and return what is known plus `paths`' key set."""
+    """Add the identities of the folders `paths` name (a real folder, or a link's real end, #855), and return what is
+    known plus `paths`' key set."""
     paths = list(paths)
     path = identities_path()
     # C10's cause: <KINDLED_HOME>/files is itself a protected folder (S23), and the first write creates it, so the next

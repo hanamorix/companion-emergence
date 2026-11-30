@@ -34,7 +34,7 @@ wherever they are. `read_file` and `list_directory` call it.
 ### What is remembered [S3, S4, S5, S6, S12, S16, S18]
 
 - **What.** The guards remember the identity, `(st_dev, st_ino)`, of each protected **folder** they find at its usual
-  place [S3]. Only real folders count [S12]:
+  place [S3]. Only real folders count [S12] (since #855, also the real folder a protected link points to):
   - the path exists, is a directory, and is not a symlink, checked without following links. Amended by #855: a
     symlink or junction at a protected path now gives the identity of the real folder it points to, unless that
     folder is too broad (`docs/source-spec/2026-11-30-855-symlinked-protected-folders-spec.md`);
