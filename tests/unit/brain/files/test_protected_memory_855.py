@@ -235,6 +235,8 @@ def _broad_link(env, monkeypatch, case) -> Path:
         ssh.symlink_to(home / "dotfiles" / "x", target_is_directory=True)
         real = pm._realpath
         monkeypatch.setattr(pm, "_realpath", lambda q: Path(q).anchor if Path(q) == ssh else real(q))
+        # "/" is also a mount point; turn that test off here, so this case checks the anchor rule on its own
+        monkeypatch.setattr(pm, "_ismount", lambda q: False, raising=False)
     elif case == "mount_point":  # S15
         (home / "dotfiles" / "y").mkdir()
         ssh.symlink_to(home / "dotfiles" / "y", target_is_directory=True)
@@ -350,7 +352,7 @@ def test_c11_a_fault_in_the_link_branch_raises_nothing_and_drops_no_key(env, mon
     _spy_throttle(monkeypatch)
     moved = _link_ssh_see_and_move(env, home / "Notes" / "old")
     ssh = home / ".ssh"
-    real = pm._stat
+    real = getattr(pm, "_stat", os.stat)  # on base code there is no seam: the test still reaches its real assertion
 
     def stat(p, *a, **k):
         if Path(p) == ssh:
