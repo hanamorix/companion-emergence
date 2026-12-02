@@ -204,6 +204,69 @@ launch without warnings.
 
 ---
 
+## The `nell` command on Linux and Windows
+
+> **Newer than v0.0.42.** This is on `main` and arrives in the next
+> release. In v0.0.42 the **install nell** button is macOS-only; on
+> Linux and Windows, run the bundled `nell` from the install folder.
+
+The Connection panel's **install nell** button (Terminal section)
+puts `nell` on your PATH on every platform:
+
+- **Linux `.deb`:** the same `~/.local/bin/nell` symlink as macOS. A
+  `nell` you installed yourself (a file or a symlink) is never
+  overwritten. On Debian and Ubuntu, `~/.local/bin` joins your PATH at
+  login only if it already existed, so sign out and back in if `nell`
+  is not found.
+- **Linux AppImage:** `~/.local/bin/nell` is a small script that runs
+  your AppImage file in a command-line mode, which hands off to the
+  bundled `nell`. The setup wizard creates it at the end of a fresh
+  install (or click the button later), and the app refreshes it on
+  every launch in case you moved the AppImage. An AppImage running
+  without FUSE (extract-and-run mode) gets no shortcut: the app says
+  why and what to do (install FUSE, `libfuse2` on Debian and Ubuntu,
+  or use the `.deb`).
+- **Windows:** the setup wizard (or the button) writes a small
+  `nell.cmd` in `%LOCALAPPDATA%\CompanionEmergence\bin` that calls the
+  bundled `nell.bat`, and adds that folder once to your user PATH (no
+  admin rights, no symlinks). Open a new Command Prompt or PowerShell
+  window afterwards. Arguments containing `&`, `^` or `%` don't pass
+  through cmd.exe unchanged, the same limit as `nell.bat`.
+- Uninstalling the app leaves the shortcut (and its Windows PATH entry)
+  behind. Delete `~/.local/bin/nell`, or on Windows the
+  `CompanionEmergence` folder and its PATH entry, if you want it gone.
+- The AppImage "portable home" mode (a `<file>.home` folder) makes the
+  app see that folder as `$HOME`, so the shortcut is written there.
+
+The background service on Linux is `systemd --user` and on Windows a
+per-user Task Scheduler task (no admin rights). Install it from the
+Connection panel, or with `nell service install --persona <name>`.
+
+---
+
+## Updating between releases
+
+To run what is on `main` (or any ref) without waiting for a tag:
+
+```bash
+bash scripts/update.sh --persona <name>              # from a source checkout
+bash scripts/update.sh --persona <name> --dry-run    # print the plan first
+```
+
+Needs `git` and `uv` on `PATH`. It stops the supervisor, applies the
+update to the install behind `nell` (a source checkout or the desktop
+app's bundled runtime, found via `nell paths install_root` or, on older
+installs, the `python3` beside `nell`), checks `nell --version`, and
+starts the supervisor again. Linux `.deb` installs ask for `sudo`
+before anything stops, and use it for the install steps only
+(AppImages are read-only: download the new one). macOS `.app` installs
+need `--allow-app-rewrite` (rewriting the bundle invalidates its
+signature). `update.sh` doesn't run on Windows (the bundled runtime has no
+bash). On `main`, the app's brain update and `nell update` cover Windows
+instead (#286), from the next release.
+
+---
+
 ## Verifying the binary
 
 If you want to confirm what you downloaded matches what we shipped,
