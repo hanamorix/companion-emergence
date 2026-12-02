@@ -29,7 +29,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from brain import dev_constants
 from brain.bridge.client import post_to_bridge
@@ -228,8 +228,9 @@ def lookup(persona_dir: Path, names: Sequence[str] | Literal["all"]) -> dict[str
 
 
 def _fields_valid(fields: Mapping[str, Any]) -> bool:
-    """True when every given entry field is what her file's schema takes: text for description and category, a finite number above 0
-    (null allowed for the half-life: "never fades") for the half-life and the clamp."""
+    """True when every given entry field is what her file's schema takes: text for the description, one of the vocabulary's own
+    categories (`vocabulary.EmotionCategory`) for the category, a finite number above 0 (null allowed for the half-life: "never
+    fades") for the half-life and the clamp."""
 
     def number(value: Any, *, null_ok: bool) -> bool:
         if value is None:
@@ -242,7 +243,8 @@ def _fields_valid(fields: Mapping[str, Any]) -> bool:
             return False
 
     return (
-        all(isinstance(fields[k], str) for k in ("description", "category") if k in fields)
+        ("description" not in fields or isinstance(fields["description"], str))
+        and ("category" not in fields or fields["category"] in get_args(vocabulary.EmotionCategory))
         and ("decay_half_life_days" not in fields or number(fields["decay_half_life_days"], null_ok=True))
         and ("intensity_clamp" not in fields or number(fields["intensity_clamp"], null_ok=False))
     )

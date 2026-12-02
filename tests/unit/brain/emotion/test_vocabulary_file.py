@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,33 @@ def test_add_of_a_name_already_in_the_file_is_used_under_the_file_spelling_and_w
     assert res == NameResult("quiet_dread_add", "Quiet Dread Add", "used", False)
     assert path.read_bytes() == before
     assert writes == []
+
+
+def test_add_of_a_name_whose_file_entry_the_registry_skips_is_used_and_says_why_once(tmp_path: Path, caplog, writes) -> None:
+    bad = _entry("Half Written Add")
+    del bad["description"]  # fails `_entry_to_emotion`, so the registry skips it
+    path = _write(tmp_path, [bad])
+    before = path.read_bytes()
+    with caplog.at_level(logging.DEBUG, logger=vocabulary_file.logger.name):
+        [first] = vocabulary_file.add(path, [("half_written_add", None)])
+        [second] = vocabulary_file.add(path, [("half_written_add", None)])
+    assert first == second == NameResult("half_written_add", "Half Written Add", "used", False)
+    assert path.read_bytes() == before and writes == []
+    assert vocabulary.get("half_written_add") is None
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING and "not registered" in r.getMessage()]
+    assert len(warned) == 1
+    assert "description" in warned[0].getMessage() and path.name in warned[0].getMessage()
+
+
+def test_add_of_a_numeric_name_finds_the_entry_the_registry_holds_under_str_of_it(tmp_path: Path) -> None:
+    numeric = _entry("placeholder")
+    numeric["name"] = 5
+    path = _write(tmp_path, [numeric])
+    vocabulary_file.reload(path)
+    assert vocabulary.get("5") is not None  # the registry registers str(name)
+    [res] = vocabulary_file.add(path, [("5", None)])
+    assert res == NameResult("5", "5", "used", False)
+    assert len(_read(path)) == 1
 
 
 def test_the_registry_is_changed_after_the_file_is_written_and_inside_the_file_lock(tmp_path: Path, monkeypatch) -> None:

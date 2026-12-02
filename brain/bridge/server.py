@@ -3106,7 +3106,8 @@ def build_app(
     # ── POST /vocabulary/lookup and /vocabulary/add: the bridge owns her vocabulary (#801 section 5) ──
     @app.post("/vocabulary/lookup", dependencies=[Depends(require_http_auth)])
     async def vocabulary_lookup_endpoint(req: VocabularyLookupReq) -> dict[str, Any]:
-        found = vocabulary_access.lookup_local(req.names)
+        # The owner's reload can wait on the vocabulary file's lock (up to seconds), so it runs off the event loop like the add route.
+        found = await tracked_to_thread("vocabulary lookup", vocabulary_access.lookup_local, req.names)
         return {"entries": [vocabulary_access.found_to_wire(raw, entry) for raw, entry in found.items()]}
 
     @app.post("/vocabulary/add", dependencies=[Depends(require_http_auth)])

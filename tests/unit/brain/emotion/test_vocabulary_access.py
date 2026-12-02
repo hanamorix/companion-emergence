@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -327,6 +328,25 @@ def test_the_owner_add_refuses_an_item_with_an_invalid_field_and_writes_nothing_
     assert [(r.raw, r.outcome) for r in results] == [("bad_one", "refused"), ("good_one", "used")]
     assert [e["name"] for e in json.loads((tmp_path / FILE).read_text(encoding="utf-8"))["emotions"]] == ["good_one"]
     assert vocabulary.get("bad_one") is None
+
+
+@pytest.mark.parametrize("category", ["x", "Complex", ""])
+def test_the_owner_add_refuses_a_category_the_vocabulary_does_not_define(tmp_path: Path, category: object) -> None:
+    vocabulary.set_bridge_owner(True)
+    [res] = vocabulary_access.check(tmp_path, [("odd_category", {"category": category})])
+    assert res.outcome == "refused"
+    assert list(tmp_path.iterdir()) == []
+    assert vocabulary.get("odd_category") is None
+
+
+def test_the_owner_add_takes_exactly_the_categories_the_vocabulary_defines(tmp_path: Path) -> None:
+    vocabulary.set_bridge_owner(True)
+    categories = list(get_args(vocabulary.EmotionCategory))
+    items = [("not_a_category", {"category": "x"})] + [(f"in_{c}", {"category": c}) for c in categories]
+    results = vocabulary_access.check(tmp_path, items)
+    assert [r.outcome for r in results] == ["refused"] + ["used"] * len(categories)
+    written = {e["name"]: e["category"] for e in json.loads((tmp_path / FILE).read_text(encoding="utf-8"))["emotions"]}
+    assert written == {f"in_{c}": c for c in categories}
 
 
 def test_the_owner_add_with_only_invalid_items_makes_no_file(tmp_path: Path) -> None:

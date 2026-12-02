@@ -49,6 +49,7 @@ from brain.emotion.vocabulary import Emotion
 from brain.health.adaptive import DEFAULT_BACKUP_COUNT, compute_treatment
 from brain.health.json_io import JsonFileError, JsonRead, Recovery, read_json_result, write_json
 from brain.utils import file_lock
+from brain.utils.log_throttle import warn_throttled
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
@@ -156,6 +157,14 @@ def backup_count(path: Path) -> int:
 # ------------------------------------------------------------------------------------------------
 
 
+def _entry_name(entry: Any) -> str | None:
+    """The name an entry of her file is registered and indexed under, before tidying: `str(name)` of a dict entry that has a "name"
+    key, else None. The one rule for both the registry (`_entry_to_emotion`) and the file index (`_entries_by_key`)."""
+    if not isinstance(entry, dict) or "name" not in entry:
+        return None
+    return str(entry["name"])
+
+
 def _entry_to_emotion(entry: dict) -> Emotion:
     """Build an Emotion from a file entry. Raises on a missing or invalid field."""
     if not isinstance(entry, dict):
@@ -164,7 +173,7 @@ def _entry_to_emotion(entry: dict) -> Emotion:
         if key not in entry:
             raise KeyError(f"missing required field {key!r}")
     return Emotion(
-        name=str(entry["name"]),
+        name=_entry_name(entry),  # type: ignore[arg-type]
         description=str(entry["description"]),
         category=str(entry["category"]),  # type: ignore[arg-type]
         decay_half_life_days=(
@@ -250,6 +259,24 @@ def _key_of(res: JsonRead) -> tuple[int, int, int] | None:
     if res.sig is None:
         raise ValueError("a vocabulary read with no stat key")  # RAISE reads give one; the caller treats this as an unreadable file
     return res.sig
+
+
+def _note_if_unregistrable(path: Path, key: str, entry: dict) -> None:
+    """An `add` met an entry of her file that the registry skips (it fails `_entry_to_emotion`): the file is the record, so the name
+    is still `used`, but `vocabulary.get` will not know it. Say so, once per interval per file and name, with the entry's problem."""
+    try:
+        _entry_to_emotion(entry)
+    except (KeyError, ValueError, TypeError) as exc:
+        warn_throttled(
+            logger,
+            f"vocabulary_file:unregistrable_entry:{path}:{key}",
+            "vocabulary: %s holds an entry %r that is not registered (%s: %s); an add of that name is answered `used` from the file",
+            path.name,
+            key,
+            type(exc).__name__,
+            exc,
+            exc_info=False,
+        )
 
 
 def _register_new(entry: dict) -> None:
@@ -355,11 +382,13 @@ def _note_written_key(path: Path, written: dict) -> None:
 
 
 def _entries_by_key(emotions: Iterable[Any]) -> dict[str, dict]:
-    """The first dict entry of each tidied name (entries that are not dicts, have no string name or tidy to nothing are not indexed)."""
+    """The first dict entry of each tidied name, the name being `_entry_name`'s (entries that are not dicts, have no name or tidy to
+    nothing are not indexed)."""
     index: dict[str, dict] = {}
     for entry in emotions:
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-            key = vocabulary.canonical_name(entry["name"])
+        name = _entry_name(entry)
+        if name is not None:
+            key = vocabulary.canonical_name(name)
             if key and key not in index:
                 index[key] = entry
     return index
@@ -382,7 +411,8 @@ def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> li
     """Add names to her vocabulary file: one result per `(raw_name, fields_or_None)` item, in order.
 
     A name the gate refuses, and a core feeling, is `refused`. A name whose tidied form is already in the FILE is `used` under the spelling there and
-    nothing is written for it (the registry is not consulted: the file is the record). Any other name is appended under its
+    nothing is written for it (the registry is not consulted: the file is the record; an entry the registry skips as invalid is still
+    `used`, with a throttled warning naming its problem, `_note_if_unregistrable`). Any other name is appended under its
     tidied form with the given fields over the defaults (placeholder description, `persona_extension`, the placeholder half-life,
     clamp 10.0) and registered. One locked write for the whole list.
     """
@@ -400,7 +430,9 @@ def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> li
         new_entries: list[dict] = []
         for i, raw, key, fields in accepted:
             if key in index:
-                results[i] = NameResult(raw, index[key]["name"], "used")
+                spelling = _entry_name(index[key])
+                _note_if_unregistrable(path, key, index[key])
+                results[i] = NameResult(raw, spelling, "used")
                 continue
             entry: dict[str, Any] = {
                 "description": PLACEHOLDER_DESCRIPTION,
@@ -458,15 +490,15 @@ def replace_fields(
                 results[raw] = NameResult(raw, None, "missing")
                 continue
             if only_if is not None and not only_if(entry):
-                results[raw] = NameResult(raw, entry["name"], "used")
+                results[raw] = NameResult(raw, _entry_name(entry), "used")
                 continue
             update = {k: v for k, v in fields.items() if k != "name"}
             if all(k in entry and entry[k] == v for k, v in update.items()):
-                results[raw] = NameResult(raw, entry["name"], "used")
+                results[raw] = NameResult(raw, _entry_name(entry), "used")
                 continue
             entry.update(update)
             touched.append(entry)
-            results[raw] = NameResult(raw, entry["name"], "used", True)
+            results[raw] = NameResult(raw, _entry_name(entry), "used", True)
         if not touched:
             return results, None
         return results, lambda: [_replace_registered(e) for e in touched]
