@@ -493,9 +493,12 @@ def test_the_rules_two_exponents_are_the_named_constants(monkeypatch):
     # Counter exponent 1 (k 4): drain' 0.15 is cancelled, costing the lift 0.15 / 4; the leftover 0.1625 counts at 1 / 4.
     monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_COUNTER_POWER", 1.0)
     assert UsedTo(k=4.0, positive=True).rule(0.2, 0.3) == pytest.approx(0.040625, abs=1e-12)
-    # The mirror reads the same two constants.
+    # The mirror reads the same two constants (the counter exponent is still 1 here): drain exponent 1 weakens a lift of 0.4
+    # to 0.1; and with both exponents at 1, k 4, lift 0.2 / drain 0.3: lift' 0.05 is cancelled (costing the drain 0.05 / 4),
+    # the leftover drain 0.2875 counts at 1 / 4.
     monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_DRAIN_POWER", 1.0)
     assert UsedTo(k=4.0, positive=False).rule(0.4, 0.0) == pytest.approx(0.1, abs=1e-12)
+    assert UsedTo(k=4.0, positive=False).rule(0.2, 0.3) == pytest.approx(-0.071875, abs=1e-12)
 
 
 def test_the_week_weight_is_620_5469_at_900_s():
