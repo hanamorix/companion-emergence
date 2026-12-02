@@ -447,7 +447,7 @@ def test_test_bodies_names_a_method_with_its_class_and_includes_async_tests():
 _GRID_FN = "tests/unit/test_x.py::test_grid"
 
 
-def _grid_rows(*, large_grid=None):
+def _grid_rows(*, large_grid=None, ids=None):
     rows = []
     for a in ("a1", "a2"):
         for b in ("b1", "b2", "b3"):
@@ -456,6 +456,7 @@ def _grid_rows(*, large_grid=None):
                     "nodeid": f"{_GRID_FN}[{a}-{b}]",
                     "params": {"a": a, "b": b},
                     "large_grid": list(large_grid or []),
+                    "large_grid_ids": [] if ids is None else [ids],
                     "problems": [],
                 }
             )
@@ -483,11 +484,22 @@ def test_build_report_flags_a_new_two_by_three_function_as_cross_product():
 
 
 def test_build_report_moves_a_large_grid_function_to_exempt_with_its_reason():
-    report = _report(_grid_rows(large_grid=["full matrix is the point"]))
+    report = _report(_grid_rows(large_grid=["full matrix is the point"], ids=12))
     assert report.flags == []
     assert [(f.function, f.rule, why) for f, why in report.exempt] == [
         (_GRID_FN, "cross-product", "full matrix is the point")
     ]
+    assert report.exempt[0][0].detail.endswith("; 6 of 12 ids")
+
+
+def test_build_report_flags_a_grid_over_its_grant():
+    report = _report(_grid_rows(large_grid=["matrix"], ids=4))
+    assert report.exempt == []
+    assert report.flags[0].detail.endswith("; large_grid grants 4 ids, it has 6")
+
+
+def test_build_report_does_not_exempt_a_reason_without_ids():
+    assert [f.rule for f in _report(_grid_rows(large_grid=["matrix"])).flags] == ["cross-product"]
 
 
 def test_build_report_never_flags_a_function_with_no_new_ids():
@@ -523,7 +535,15 @@ def test_exit_status_is_zero_without_enforce_even_with_a_scanner_flag():
 
 
 def test_exit_status_is_zero_with_enforce_when_the_only_scanner_flag_is_exempted():
-    rows = [{"nodeid": f"{_SCAN_FN}[a]", "params": {}, "large_grid": ["one id per schema file is the point"], "problems": []}]
+    rows = [
+        {
+            "nodeid": f"{_SCAN_FN}[a]",
+            "params": {},
+            "large_grid": ["one id per schema file is the point"],
+            "large_grid_ids": [1],
+            "problems": [],
+        }
+    ]
     report = _report(rows, scanners={_SCAN_FN})
     assert report.flags == [] and [f.rule for f, _ in report.exempt] == ["scanner"]
     assert rules.exit_status(report, enforce=True) == 0
@@ -542,6 +562,7 @@ def test_render_summary_has_totals_row_and_every_section_with_content():
             "nodeid": f"tests/unit/test_y.py::test_e[{a}-{b}]",
             "params": {"a": a, "b": b},
             "large_grid": ["whole matrix"],
+            "large_grid_ids": [6],
             "problems": [],
         }
         for a in "xy"
@@ -569,7 +590,7 @@ def test_render_summary_has_totals_row_and_every_section_with_content():
         "Likely duplicates",
     ):
         assert heading in text
-    assert "trim it, or add @pytest.mark.large_grid(reason=...)" in text
+    assert "trim it, or add @pytest.mark.large_grid(reason=..., ids=N)" in text
     assert "whole matrix" in text
     assert "a.py::t" in text and "0.95" in text
 

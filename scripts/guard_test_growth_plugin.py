@@ -34,6 +34,11 @@ def _groups(item, params: dict) -> list[list[str]]:
     return groups
 
 
+def _valid_ids(value) -> bool:
+    """A grant is a whole number of ids, at least one; ``True`` is an int in Python but not a count."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 def _row(item) -> dict:
     from tests.no_base_failure import marker_problems
 
@@ -44,11 +49,14 @@ def _row(item) -> dict:
     own = [m for m in getattr(item, "own_markers", []) if m.name == MARKER]
     if any(m not in function_marks for m in own):
         problems.append(f"{item.nodeid}: @pytest.mark.{MARKER} is on a pytest.param; mark the test function itself")
+    if any(not _valid_ids(m.kwargs.get("ids")) for m in function_marks):
+        problems.append(f"{item.nodeid}: @pytest.mark.{MARKER} needs ids=N, the number of ids it is granted for")
     return {
         "nodeid": item.nodeid,
         "params": params,
         "groups": _groups(item, params),
         "large_grid": [m.kwargs["reason"] for m in function_marks if isinstance(m.kwargs.get("reason"), str)],
+        "large_grid_ids": [m.kwargs["ids"] for m in function_marks if _valid_ids(m.kwargs.get("ids"))],
         "problems": problems,
     }
 

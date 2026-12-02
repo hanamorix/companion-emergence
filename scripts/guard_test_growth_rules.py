@@ -468,21 +468,32 @@ def build_report(
         if not found and is_single_axis_over_budget(len(new_rows), axis_sizes, budget):
             detail = f"{len(new_rows)} new ids against {budget} changed product lines"
             found.append(Flag(function, "single-axis", detail))
-        reason = next(
-            (r["large_grid"][0] for r in sorted(rows, key=lambda r: r["nodeid"]) if r.get("large_grid")),
+        # The grant needs both a reason and a valid ids; a mark missing either is a marker problem and exempts nothing.
+        grant = next(
+            (
+                (r["large_grid"][0], r["large_grid_ids"][0])
+                for r in sorted(rows, key=lambda r: r["nodeid"])
+                if r.get("large_grid") and r.get("large_grid_ids")
+            ),
             None,
         )
         for flag in found:
-            if reason is None:
+            if grant is None:
                 flags.append(flag)
-            else:
+                continue
+            reason, granted = grant
+            if len(rows) <= granted:
+                flag.detail += f"; {len(rows)} of {granted} ids"
                 exempt.append((flag, reason))
+            else:
+                flag.detail += f"; large_grid grants {granted} ids, it has {len(rows)}"
+                flags.append(flag)
     flags.sort(key=lambda f: (f.function, f.rule))
     exempt.sort(key=lambda e: (e[0].function, e[0].rule))
     return Report(counts, flags, exempt, problems, duplicates, budget)
 
 
-_TRIM = "trim it, or add @pytest.mark.large_grid(reason=...)"
+_TRIM = "trim it, or add @pytest.mark.large_grid(reason=..., ids=N)"
 
 
 def render_summary(report: Report) -> str:
