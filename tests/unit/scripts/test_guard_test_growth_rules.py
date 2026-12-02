@@ -776,13 +776,10 @@ _T = [f"tok{i}" for i in range(25)]
 _T2 = [*_T[:-1], "other"]
 
 
-def test_pair_renames_pairs_an_exact_rename():
+def test_pair_renames_pairs_a_rename_and_a_move_across_files():
     assert rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": _T}) == [
         ("a.py::test_old", "a.py::test_new", 1.0)
     ]
-
-
-def test_pair_renames_pairs_a_move_across_files():
     assert rules.pair_renames({"a.py::test_x": _T}, {"b.py::test_x": _T}) == [("a.py::test_x", "b.py::test_x", 1.0)]
 
 

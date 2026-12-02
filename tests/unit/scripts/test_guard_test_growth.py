@@ -4,6 +4,8 @@ Every repository is built and every ``main`` call is made in a module fixture, s
 return codes and output. The main repository's head commit adds a scanner test, a 2x3 grid and two near-identical
 tests. Smaller repositories cover a deleted, a renamed and an unparseable test file, a base collection that
 disagrees with pytest's count, a product-only change, and an external diff driver beside a ``*_test.py`` sibling.
+Since #856 they also cover a conftest-only change, a renamed grid, a base file that fails to collect, a base error
+or crash that names no file, and a product change that grows a grid.
 """
 
 from __future__ import annotations
@@ -121,6 +123,74 @@ _GHOST_CONFTEST = textwrap.dedent(
 )
 
 
+# A conftest-only change (#856): the fixture gains params, so the unchanged grid file's ids multiply. The pyproject
+# deselects a live test, so pytest prints "N/M tests collected" on both sides.
+_CFG_PYPROJECT = (
+    '[tool.pytest.ini_options]\ntestpaths = ["tests"]\naddopts = "-m \'not live\'"\nmarkers = ["live: a live test"]\n'
+)
+_CFG_GRID = 'import pytest\n\n\n@pytest.mark.parametrize("left", [1, 2])\ndef test_grid(left, cfg):\n    assert cfg\n'
+_CFG_LIVE = "import pytest\n\n\n@pytest.mark.live\ndef test_live():\n    assert True\n"
+_CFG_BASE = "import pytest\n\n\n@pytest.fixture\ndef cfg():\n    return 1\n"
+_CFG_HEAD = "import pytest\n\n\n@pytest.fixture(params=[1, 2, 3])\ndef cfg(request):\n    return request.param\n"
+
+
+# A test file that imports a product module the base lacks: it fails to collect at base, through no fault of its own.
+_DEP_TESTS = textwrap.dedent(
+    """\
+    import pytest
+
+    from brain.extra import ITEMS
+
+
+    @pytest.mark.parametrize("left", [1, 2])
+    @pytest.mark.parametrize("right", ITEMS)
+    def test_a_grid_of_items(left, right):
+        assert left + right > 0
+    """
+)
+
+
+# A 2x3 grid with a body long enough (20+ tokens) to be matched when only its name changes.
+_ROW_SUMS = textwrap.dedent(
+    """\
+    import pytest
+
+
+    @pytest.mark.parametrize("left", [1, 2])
+    @pytest.mark.parametrize("right", [1, 2, 3])
+    def {name}(left, right):
+        row = [left, right]
+        total = sum(row)
+        doubled = [value * 2 for value in row]
+        assert total == left + right
+        assert doubled[0] == left * 2
+        assert len(doubled) == 2
+    """
+)
+
+
+# A cross-product grid whose second axis is a product list: growing the list grows the grid without a test change.
+_ITEMS_TESTS = textwrap.dedent(
+    """\
+    import pytest
+
+    from brain.x import ITEMS
+
+
+    @pytest.mark.parametrize("item", ITEMS)
+    @pytest.mark.parametrize("mode", [1, 2])
+    def test_items(item, mode):
+        assert item * mode > 0
+    """
+)
+
+
+# A base conftest that turns a clean collection into exit 2 without an ERROR line naming any file.
+_EXIT_TWO_CONFTEST = "def pytest_sessionfinish(session):\n    session.exitstatus = 2\n"
+# A base conftest whose hook crashes: pytest reports an internal error (exit 3).
+_CRASH_CONFTEST = "def pytest_collection_finish(session):\n    raise RuntimeError('boom')\n"
+
+
 def _git(cwd: Path, *args: str) -> str:
     done = subprocess.run(
         ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args],
@@ -221,6 +291,42 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Outcome]:
         (repo / "tests" / "test_more.py").write_text(_POOL_NEW_TESTS, encoding="utf-8")
         results["pool"] = _invoke(patch, repo, base, _commit_head(repo))
 
+        repo, base = _base_repo(
+            root,
+            "conftest_only",
+            {
+                "pyproject.toml": _CFG_PYPROJECT,
+                "tests/test_grid.py": _CFG_GRID,
+                "tests/test_live.py": _CFG_LIVE,
+                "tests/conftest.py": _CFG_BASE,
+            },
+        )
+        (repo / "tests" / "conftest.py").write_text(_CFG_HEAD, encoding="utf-8")
+        results["conftest_only"] = _invoke(patch, repo, base, _commit_head(repo))
+
+        repo, base = _base_repo(root, "base_error", {"tests/test_dep.py": _DEP_TESTS})
+        (repo / "brain" / "extra.py").write_text("ITEMS = [1, 2, 3]\n", encoding="utf-8")
+        (repo / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n", encoding="utf-8")
+        results["base_error"] = _invoke(patch, repo, base, _commit_head(repo), "--enforce")
+
+        repo, base = _base_repo(root, "base_error_no_file", {"tests/test_old.py": _OLD_TESTS, "tests/conftest.py": _EXIT_TWO_CONFTEST})
+        (repo / "tests" / "conftest.py").write_text("", encoding="utf-8")
+        (repo / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n", encoding="utf-8")
+        results["base_error_no_file"] = _invoke(patch, repo, base, _commit_head(repo))
+
+        repo, base = _base_repo(root, "base_crash", {"tests/test_old.py": _OLD_TESTS, "tests/conftest.py": _CRASH_CONFTEST})
+        (repo / "tests" / "conftest.py").write_text("", encoding="utf-8")
+        (repo / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n", encoding="utf-8")
+        results["base_crash"] = _invoke(patch, repo, base, _commit_head(repo))
+
+        repo, base = _base_repo(root, "renamed_grid", {"tests/test_rows.py": _ROW_SUMS.format(name="test_sums_by_row")})
+        (repo / "tests" / "test_rows.py").write_text(_ROW_SUMS.format(name="test_row_sums"), encoding="utf-8")
+        results["renamed_grid"] = _invoke(patch, repo, base, _commit_head(repo), "--enforce")
+
+        repo, base = _base_repo(root, "product_only_grid", {"brain/x.py": "ITEMS = [1]\n", "tests/test_items.py": _ITEMS_TESTS})
+        (repo / "brain" / "x.py").write_text("ITEMS = [1, 2, 3]\n", encoding="utf-8")
+        results["product_only_grid"] = _invoke(patch, repo, base, _commit_head(repo), "--enforce")
+
         err = io.StringIO()
         with contextlib.redirect_stderr(err), pytest.raises(SystemExit) as stop:
             guard._product_diff(repo, "0" * 40, "HEAD")
@@ -287,18 +393,81 @@ def test_the_duplicate_pool_includes_star_test_py_files_in_the_folder(runs: dict
     assert "`tests/test_more.py::test_delta_totals_the_values` and `tests/totals_test.py::test_gamma_totals_the_values`" in out
 
 
+def test_a_conftest_only_change_is_counted_and_flagged(runs: dict[str, Outcome]) -> None:
+    out = runs["conftest_only"].out
+    assert runs["conftest_only"].code == 0, out
+    assert "| tests/test_grid.py | 1 → 1 | 2 → 6 | +6 | −2 |" in out
+    assert "`tests/test_grid.py::test_grid` [cross-product]" in out
+
+
+def test_a_file_that_fails_to_collect_at_base_is_not_compared(runs: dict[str, Outcome]) -> None:
+    out = runs["base_error"].out
+    assert runs["base_error"].code == 0, out
+    assert "### Not compared (failed to collect at base)" in out
+    assert "- `tests/test_dep.py`" in out
+    assert "[cross-product]" not in out
+
+
+def test_a_base_error_exit_that_names_no_file_cannot_be_judged(runs: dict[str, Outcome]) -> None:
+    out = runs["base_error_no_file"].out
+    assert runs["base_error_no_file"].code == 1, out
+    assert "can't judge" in out
+
+
+def test_a_base_collection_that_crashes_cannot_be_judged(runs: dict[str, Outcome]) -> None:
+    out = runs["base_crash"].out
+    assert runs["base_crash"].code == 1, out
+    assert "can't judge" in out and "exited 3" in out
+
+
+def test_a_renamed_grid_is_paired_and_not_flagged(runs: dict[str, Outcome]) -> None:
+    out = runs["renamed_grid"].out
+    assert runs["renamed_grid"].code == 0, out
+    assert "### Renamed or moved (matched by body)" in out
+    assert "`tests/test_rows.py::test_sums_by_row` → `tests/test_rows.py::test_row_sums`" in out
+    assert "Nothing was flagged." in out
+
+
+def test_renames_reads_a_vanished_body_at_its_old_path(tmp_path: Path) -> None:
+    base_tree, head_tree = tmp_path / "base", tmp_path / "head"
+    (base_tree / "tests").mkdir(parents=True)
+    (head_tree / "tests").mkdir(parents=True)
+    (base_tree / "tests" / "test_old.py").write_text(_ROW_SUMS.format(name="test_a"), encoding="utf-8")
+    (head_tree / "tests" / "test_new.py").write_text(_ROW_SUMS.format(name="test_b"), encoding="utf-8")
+    pairs = guard._renames(
+        base_tree,
+        head_tree,
+        {"tests/test_new.py::test_a[1-1]"},  # base ids are already on head paths
+        {"tests/test_new.py::test_b[1-1]"},
+        {"tests/test_new.py": "tests/test_old.py"},
+    )
+    assert pairs == [("tests/test_new.py::test_a", "tests/test_new.py::test_b", 1.0)]
+
+
+def test_product_only_growth_is_counted_and_not_flagged(runs: dict[str, Outcome]) -> None:
+    out = runs["product_only_grid"].out
+    assert runs["product_only_grid"].code == 0, out
+    assert "| tests/test_items.py | 1 → 1 | 2 → 6 | +4 | −0 |" in out
+    assert "No file under tests/ changed, so this growth is reported and not flagged." in out
+    assert "[cross-product]" not in out
+
+
 def test_a_failing_product_diff_is_a_git_error(runs: dict[str, Outcome]) -> None:
     assert runs["diff_error"].code == 2
     assert "git diff" in runs["diff_error"].out and "failed" in runs["diff_error"].out
 
 
+_NOTE = "No file under tests/ changed, so this growth is reported and not flagged."
+
+
 def test_the_one_line_outcomes_print_no_trailing_blank_line(runs: dict[str, Outcome]) -> None:
-    assert runs["product_only"].out.endswith("no test changes\n")
+    assert runs["product_only"].out.endswith(_NOTE + "\n")
+    assert not runs["product_only"].out.endswith("\n\n")
     assert not runs["broken"].out.endswith("\n\n")
 
 
-def test_no_test_changes_and_cant_judge_reach_the_step_summary(runs: dict[str, Outcome]) -> None:
+def test_the_product_only_note_and_cant_judge_reach_the_step_summary(runs: dict[str, Outcome]) -> None:
     assert runs["product_only"].code == 0
-    assert "no test changes" in runs["product_only"].summary
+    assert _NOTE in runs["product_only"].summary
     assert "can't judge" in runs["broken"].summary
     assert "| **Total** |" in runs["growth"].summary
