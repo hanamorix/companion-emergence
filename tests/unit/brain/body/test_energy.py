@@ -384,6 +384,8 @@ def test_the_week_weight_is_worked_out_from_the_heartbeat_length_and_the_constan
     assert energy.used_to_week_weight(450.0) == pytest.approx(1241.0191, abs=5e-5)
     # A week that does not divide into whole heartbeats rounds up: 1000 s is 604.8, so 605 heartbeats.
     assert energy.used_to_week_weight(1000.0) == pytest.approx(_closed_form(605, 1000.0, 30.0), rel=1e-9)
+    # 1900 s is 318.3: up to 319, not to the nearest 318.
+    assert energy.used_to_week_weight(1900.0) == pytest.approx(_closed_form(319, 1900.0, 30.0), rel=1e-9)
     monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_WAIT_DAYS", 1)
     assert energy.used_to_week_weight(900.0) == pytest.approx(_closed_form(96, 900.0, 30.0), rel=1e-9)
     monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_WAIT_DAYS", 7)
