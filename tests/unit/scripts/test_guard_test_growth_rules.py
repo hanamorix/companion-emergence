@@ -769,3 +769,50 @@ def test_build_report_lists_each_problem_once_per_function_and_only_for_new_func
     rows.append({"nodeid": old, "params": {}, "large_grid": [], "problems": [_no_reason(old)]})
     report = _report(rows, new_ids={r["nodeid"] for r in rows if r["nodeid"] != old})
     assert report.problems == [_no_reason(_GRID_FN), _on_param(_GRID_FN)]
+
+
+# Rename pairing (#856): a body of 25 tokens, and the same body with one token changed.
+_T = [f"tok{i}" for i in range(25)]
+_T2 = [*_T[:-1], "other"]
+
+
+def test_pair_renames_pairs_an_exact_rename():
+    assert rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": _T}) == [
+        ("a.py::test_old", "a.py::test_new", 1.0)
+    ]
+
+
+def test_pair_renames_pairs_a_move_across_files():
+    assert rules.pair_renames({"a.py::test_x": _T}, {"b.py::test_x": _T}) == [("a.py::test_x", "b.py::test_x", 1.0)]
+
+
+def test_pair_renames_leaves_a_tie_unpaired():
+    assert rules.pair_renames({"a.py::test_v": _T}, {"a.py::test_f1": _T2, "a.py::test_f2": _T2}) == []
+
+
+def test_pair_renames_needs_a_mutual_best_match():
+    pairs = rules.pair_renames({"a.py::test_v1": _T, "a.py::test_v2": _T2}, {"a.py::test_f": _T})
+    assert pairs == [("a.py::test_v1", "a.py::test_f", 1.0)]
+
+
+def test_pair_renames_skips_a_short_body():
+    short = _T[:10]
+    assert rules.pair_renames({"a.py::test_old": short}, {"a.py::test_new": short}) == []
+
+
+def test_pair_renames_skips_a_ratio_under_the_threshold():
+    changed = [*_T[:20], "w", "x", "y", "z", "q"]  # 20 of 25 tokens shared: ratio 0.8
+    assert rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": changed}) == []
+
+
+def test_remap_functions_keeps_the_class_and_the_param_suffix():
+    pairs = [("a.py::TestX::test_old", "b.py::TestX::test_new", 1.0)]
+    base = {"a.py::TestX::test_old[1-2]", "a.py::test_keep"}
+    assert rules.remap_functions(base, pairs) == {"b.py::TestX::test_new[1-2]", "a.py::test_keep"}
+
+
+def test_a_renamed_grid_that_grew_has_only_its_extra_ids_new():
+    base = {"a.py::test_old[1]", "a.py::test_old[2]"}
+    head = {"a.py::test_new[1]", "a.py::test_new[2]", "a.py::test_new[3]"}
+    pairs = rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": _T})
+    assert head - rules.remap_functions(base, pairs) == {"a.py::test_new[3]"}

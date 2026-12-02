@@ -478,6 +478,59 @@ def likely_duplicates(
     return sorted(found, key=lambda t: -t[2])
 
 
+def pair_renames(
+    vanished: dict[str, list[str]],
+    fresh: dict[str, list[str]],
+    *,
+    threshold: float = 0.9,
+    min_tokens: int = 20,
+) -> list[tuple[str, str, float]]:
+    """``(vanished, fresh, ratio)`` for each test that was renamed or moved, matched by body.
+
+    Keys are ``path::qualname``. A pair needs a ratio of at least ``threshold``, both bodies at least ``min_tokens``
+    long, and each to be the other's single best match: a tie leaves both unpaired, and there is no second choice.
+    """
+    ratios: dict[tuple[str, str], float] = {}
+    for v, v_tokens in vanished.items():
+        if len(v_tokens) < min_tokens:
+            continue
+        for f, f_tokens in fresh.items():
+            if len(f_tokens) < min_tokens:
+                continue
+            # Fresh first, as likely_duplicates puts the new body first; the quick ratios bound ratio() above.
+            sm = difflib.SequenceMatcher(None, f_tokens, v_tokens, autojunk=False)
+            if sm.real_quick_ratio() < threshold or sm.quick_ratio() < threshold:
+                continue
+            ratio = sm.ratio()
+            if ratio >= threshold:
+                ratios[(v, f)] = ratio
+
+    def unique_best(side: int, key: str) -> str | None:
+        scored = [(r, pair[1 - side]) for pair, r in ratios.items() if pair[side] == key]
+        if not scored:
+            return None
+        top = max(r for r, _ in scored)
+        winners = [other for r, other in scored if r == top]
+        return winners[0] if len(winners) == 1 else None
+
+    pairs = []
+    for v in sorted({v for v, _ in ratios}):
+        f = unique_best(0, v)
+        if f is not None and unique_best(1, f) == v:
+            pairs.append((v, f, ratios[(v, f)]))
+    return pairs
+
+
+def remap_functions(base_ids: set[str], pairs: list[tuple[str, str, float]]) -> set[str]:
+    """Base ids with each paired vanished function renamed to its fresh name, ``[...]`` suffix kept."""
+    renamed = {v: f for v, f, _ in pairs}
+    out: set[str] = set()
+    for node in base_ids:
+        function = function_of(node)
+        out.add(renamed[function] + node[len(function):] if function in renamed else node)
+    return out
+
+
 def is_single_axis_over_budget(new_ids: int, axis_sizes: dict[str, int], budget: int) -> bool:
     """Exactly one axis, at least two new ids, and more new ids than the budget (changed product lines)."""
     return len(axis_sizes) == 1 and new_ids >= 2 and new_ids > budget
