@@ -237,6 +237,11 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         "json_io (known, behaviour unchanged here; recorded in step17-decisions.md for Planning)",
     ),
     ("recovery/engine.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
+    ("self_model/reconcile.py", 'VOCABULARY_FILENAME: f"the file that holds your list of emotion names ({VOCABULARY_FILENAME})",'): (
+        2,
+        "the reconcile tool's text for a lock that stayed busy names the file for her (the name in a sentence only, nothing is opened through it here)",
+    ),
+    ("self_model/reconcile.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
 }
 
 

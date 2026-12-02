@@ -30,9 +30,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from brain import dev_constants
 from brain.bridge.cli_throttle import ShutdownDeferred
 from brain.bridge.provider_auth import ProviderAuthDeferred
+from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.self_model.gap import Gap
+from brain.self_model.state import (
+    STATE_FILENAME as SELF_MODEL_STATE_FILENAME,
+)
 from brain.self_model.state import SelfModelState, load_or_recover, locked, save
 from brain.utils.file_lock import LockTimeoutError
 
@@ -64,12 +69,20 @@ _CHANGE_UNFINISHED = "the step that applies your change to your emotions did not
 # that does not parse, gets the generic wording.
 _LOCK_MESSAGE = re.compile(r"could not lock (?P<path>.+) within (?P<rest>.*)", re.DOTALL)
 _LOCK_SECONDS = re.compile(r"(?P<seconds>[0-9]+(?:\.[0-9]+)?) s")
-_FILE_EMOTION_STATE = "the file that holds the current state of your emotions (emotion_state.json)"
-_FILE_VOCABULARY = "the file that holds your list of emotion names (emotion_vocabulary.json)"
-_FILE_SELF_MODEL = "the file that holds your self-model state (self_model_state.json)"
-# The files each text names (by file name): the rest of the files, and a message that does not parse, are "a file this ... needed".
-_REASON_FILES = {"emotion_state.json": _FILE_EMOTION_STATE, "emotion_vocabulary.json": _FILE_VOCABULARY}
-_BUSY_FILES = {"self_model_state.json": _FILE_SELF_MODEL}
+# The files each text names (by file name, read from the constants that own the names, at call time): the rest of the files, and
+# a message that does not parse, are "a file this ... needed".
+def _reason_files() -> dict[str, str]:
+    state_name = dev_constants.EMOTION_STATE_FILENAME
+    return {
+        state_name: f"the file that holds the current state of your emotions ({state_name})",
+        VOCABULARY_FILENAME: f"the file that holds your list of emotion names ({VOCABULARY_FILENAME})",
+    }
+
+
+def _busy_files() -> dict[str, str]:
+    return {SELF_MODEL_STATE_FILENAME: f"the file that holds your self-model state ({SELF_MODEL_STATE_FILENAME})"}
+
+
 _LOCK_STEP_RETRY = "Make the same call again in this reply, which usually works because the other use is short. "
 _LOCK_CHANGE_TAIL = (
     "If it fails again, leave it: this gap is already marked as acknowledged, and the same channel will not come up in a new "
@@ -100,7 +113,7 @@ def _lock_wait_phrase(seconds: str | None, who: str) -> str:
 def _lock_timeout_reason(stem: str, error: BaseException | None) -> str:
     """The reason for a lock that stayed busy during the step `stem` names: the file and the wait named when the error says them."""
     name, seconds = _parse_lock_timeout(error)
-    file = _REASON_FILES.get(name or "", "a file this step needed")
+    file = _reason_files().get(name or "", "a file this step needed")
     if stem == _NAMING_UNFINISHED:
         return (
             f"another part of the app was using {file} for {_lock_wait_phrase(seconds, 'this step')}, so it stopped there. "
@@ -115,7 +128,7 @@ def _lock_timeout_reason(stem: str, error: BaseException | None) -> str:
 def _busy_text(error: BaseException | None) -> str:
     """The text for a state lock that stayed busy: nothing was changed; the file and the wait named when the error says them."""
     name, seconds = _parse_lock_timeout(error)
-    file = _BUSY_FILES.get(name or "", "a file this call needed")
+    file = _busy_files().get(name or "", "a file this call needed")
     return (
         f"another part of the app was using {file} for {_lock_wait_phrase(seconds, 'this call')}, so nothing was changed. "
         f"{_LOCK_STEP_RETRY}{_LOCK_BUSY_TAIL}"
