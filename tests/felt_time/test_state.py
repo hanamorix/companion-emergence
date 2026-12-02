@@ -81,7 +81,7 @@ def test_load_or_recover_keeps_state_when_log_entry_is_newer_than_last_tick(tmp_
         tmp_path,
     )
     dreams_log = tmp_path / "dreams.log.jsonl"
-    dreams_log.write_text('{"ts": "2026-05-17T21:00:00+00:00", "summary": "the boat one"}\n')
+    dreams_log.write_text('{"timestamp": "2026-05-17T21:00:00+00:00", "dream_id": "m-1"}\n')
 
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is False
@@ -92,7 +92,7 @@ def test_load_or_recover_keeps_state_when_log_entry_is_newer_than_last_tick(tmp_
 def test_load_is_read_only_and_keeps_age_when_log_is_newer(tmp_path):
     persist(FeltTimeState(lived_age_hours=2.0, last_tick_ts="2026-05-17T20:00:00+00:00"), tmp_path)
     (tmp_path / "dreams.log.jsonl").write_text(
-        '{"ts": "2026-05-17T21:00:00+00:00", "summary": "x"}\n'
+        '{"timestamp": "2026-05-17T21:00:00+00:00", "dream_id": "m-1"}\n'
     )
     state_file = tmp_path / "felt_time_state.json"
     before = state_file.read_bytes()
@@ -104,7 +104,7 @@ def test_load_is_read_only_and_keeps_age_when_log_is_newer(tmp_path):
 def test_saved_state_with_no_last_tick_is_loaded_not_replayed(tmp_path):
     persist(FeltTimeState(lived_age_hours=2.0, last_tick_ts=None), tmp_path)
     (tmp_path / "dreams.log.jsonl").write_text(
-        '{"ts": "2026-05-17T21:00:00+00:00", "summary": "x"}\n'
+        '{"timestamp": "2026-05-17T21:00:00+00:00", "dream_id": "m-1"}\n'
     )
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is False
@@ -115,13 +115,13 @@ def test_saved_state_with_no_last_tick_is_loaded_not_replayed(tmp_path):
 @pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
 def test_missing_state_file_with_logs_replays(tmp_path):
     (tmp_path / "dreams.log.jsonl").write_text(
-        '{"ts": "2026-05-17T21:00:00+00:00", "summary": "from the log"}\n'
+        '{"timestamp": "2026-05-17T21:00:00+00:00", "dream_id": "m-1"}\n'
     )
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is True
     assert loaded.replayed is True
     assert loaded.lived_age_hours == 0.0
-    assert loaded.anchors["dream"].label == "from the log"
+    assert loaded.anchors == {}  # a rebuild stores only arc anchors; the next tick fills the rest (#676 D16)
 
 
 @pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
@@ -133,7 +133,7 @@ def test_read_paths_never_write_after_a_replay(tmp_path):
     from brain.felt_time.tool import felt_time_now
 
     (tmp_path / "dreams.log.jsonl").write_text(
-        '{"ts": "2026-05-17T21:00:00+00:00", "summary": "x"}\n'
+        '{"timestamp": "2026-05-17T21:00:00+00:00", "dream_id": "m-1"}\n'
     )
     before = sorted(p.name for p in tmp_path.iterdir())
 
@@ -281,7 +281,7 @@ def _corrupt(path):
 
 def _dream_log(tmp_path):
     (tmp_path / "dreams.log.jsonl").write_text(
-        '{"ts": "2026-05-17T21:00:00+00:00", "summary": "from the log"}\n'
+        '{"timestamp": "2026-05-17T21:00:00+00:00", "dream_id": "m-1"}\n'
     )
 
 
@@ -319,7 +319,7 @@ def test_corrupt_state_with_all_baks_bad_replays_from_logs(tmp_path):
     assert recovered is True
     assert loaded.replayed is True
     assert loaded.lived_age_hours == 0.0
-    assert loaded.anchors["dream"].label == "from the log"
+    assert loaded.anchors == {}  # a rebuild stores only arc anchors; the next tick fills the rest (#676 D16)
 
 
 @pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
@@ -357,7 +357,7 @@ def test_corrupt_state_with_no_baks_replays_from_logs(tmp_path):
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is True
     assert loaded.replayed is True
-    assert loaded.anchors["dream"].label == "from the log"
+    assert loaded.anchors == {}  # a rebuild stores only arc anchors; the next tick fills the rest (#676 D16)
 
 
 _WRONG_TYPED = [
@@ -552,7 +552,7 @@ def test_missing_state_with_all_baks_bad_replays_from_logs(tmp_path):
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is True and loaded.replayed is True
     assert loaded.lived_age_hours == 0.0
-    assert loaded.anchors["dream"].label == "from the log"
+    assert loaded.anchors == {}  # a rebuild stores only arc anchors; the next tick fills the rest (#676 D16)
 
 
 @pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
@@ -562,7 +562,7 @@ def test_brand_new_persona_without_backups_is_unchanged(tmp_path):
     _dream_log(tmp_path)  # logs but no state and no backups: replay, as before
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is True and loaded.replayed is True
-    assert loaded.anchors["dream"].label == "from the log"
+    assert loaded.anchors == {}  # a rebuild stores only arc anchors; the next tick fills the rest (#676 D16)
 
 
 @pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
@@ -587,11 +587,11 @@ def test_missing_state_walk_writes_nothing(tmp_path):
 def test_weather_shift_is_not_an_anchor_type():
     """#785: the weather-shift anchor never fired, so it is gone everywhere an anchor type is named."""
     from brain.felt_time.anchors import _SOURCES
-    from brain.felt_time.state import ANCHOR_TYPES, LOG_SOURCES
+    from brain.felt_time.state import ANCHOR_TYPES
     from brain.tools.schemas import SCHEMAS
 
     assert "weather_shift" not in ANCHOR_TYPES
-    assert "weather_shifts.log.jsonl" not in LOG_SOURCES
+    assert all(src.filename != "weather_shifts.log.jsonl" for src in _SOURCES.values())  # #676: the one source map
     assert "weather_shift" not in _SOURCES
     enum = SCHEMAS["pressure_since"]["parameters"]["properties"]["anchor_type"]["enum"]
     assert "weather_shift" not in enum
