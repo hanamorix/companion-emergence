@@ -176,4 +176,6 @@ def gather_energy_inputs(
         high=high,
         messages=_interval_messages(persona_dir, interval_start, now),
         persona_start_at=state.persona_start_at if state is not None else None,
+        # The daily +2 (spec 2.8): the engine's open day from this same state read, after the heartbeat's day-close drain.
+        engine_day=state.active_day if state is not None else None,
     )

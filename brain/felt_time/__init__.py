@@ -203,6 +203,8 @@ class FeltTime:
                 prev_feelings=self._state.energy_feelings,
                 inputs=ctx.energy,
                 now=datetime.fromisoformat(ctx.now_iso),
+                # The previous step's time, read above before `tick` overwrites it: the daily +2 compares it with the engine's day.
+                last_tick_ts=None if last_tick_ts is None else datetime.fromisoformat(last_tick_ts),
             )
             carry = result.carry
             if result.feelings is not None:

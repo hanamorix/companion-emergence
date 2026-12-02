@@ -111,10 +111,25 @@ def test_the_persona_start_is_read_from_the_state_file_and_none_closes_the_gate(
     monkeypatch.setattr(
         energy_inputs.engine_files,
         "read_state",
-        lambda persona_dir: SimpleNamespace(state=SimpleNamespace(persona_start_at=began)),
+        lambda persona_dir: SimpleNamespace(state=SimpleNamespace(persona_start_at=began, active_day=None)),
     )
     assert _gather(tmp_path).persona_start_at == began
     assert _gather(tmp_path).interval_start == START
+
+
+def test_the_engine_day_is_the_open_day_of_the_one_state_read_and_none_without_a_state(tmp_path, emotion_engine_stub, monkeypatch):
+    # The daily +2 (spec 2.8): the engine's `active_day` comes from the state read the gather already makes, no extra read.
+    reads = []
+
+    def read_with_day(persona_dir):
+        reads.append(persona_dir)
+        return SimpleNamespace(state=SimpleNamespace(persona_start_at=None, active_day="2026-11-26"))
+
+    monkeypatch.setattr(energy_inputs.engine_files, "read_state", read_with_day)
+    assert _gather(tmp_path).engine_day == "2026-11-26"
+    assert len(reads) == 1
+    monkeypatch.setattr(energy_inputs.engine_files, "read_state", lambda persona_dir: SimpleNamespace(state=None))
+    assert _gather(tmp_path).engine_day is None
 
 
 # ── the interval's messages ─────────────────────────────────────────────────────────────────────────────────────────

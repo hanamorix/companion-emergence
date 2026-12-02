@@ -844,7 +844,10 @@ def test_through_advance_energy_u_acts_once_the_carried_weight_reaches_the_week_
 # ── the long-average fold and the caught-up heartbeats (A17) ────────────────────────────────────────────────────────
 
 
-def _inputs(*, start=T0, short=None, long=None, high=(), messages=(), persona_start_at=None, heartbeat_s=900.0):
+def _inputs(
+    *, start=T0, short=None, long=None, high=(), messages=(), persona_start_at=None, heartbeat_s=900.0, engine_day=None
+):
+    extra = {} if engine_day is None else {"engine_day": engine_day}  # the field is the daily +2's (M5); None is its default
     return EnergyInputs(
         interval_start=start,
         heartbeat_s=heartbeat_s,
@@ -853,6 +856,7 @@ def _inputs(*, start=T0, short=None, long=None, high=(), messages=(), persona_st
         high=frozenset(high),
         messages=tuple(messages),
         persona_start_at=persona_start_at,
+        **extra,
     )
 
 
@@ -860,9 +864,12 @@ def _spy_beats(monkeypatch):
     calls = []
     real = energy._beat
 
-    def spy(carry, *, inputs, at, hours, messages, lh, dh, week_weight):
-        calls.append({"at": at, "hours": hours, "messages": messages, "lh": lh, "dh": dh})
-        return real(carry, inputs=inputs, at=at, hours=hours, messages=messages, lh=lh, dh=dh, week_weight=week_weight)
+    def spy(carry, *, inputs, at, hours, messages, lh, dh, week_weight, raise_due=False):
+        calls.append({"at": at, "hours": hours, "messages": messages, "lh": lh, "dh": dh, "raise_due": raise_due})
+        extra = {"raise_due": True} if raise_due else {}  # the current heartbeat's call passes it by keyword (M5)
+        return real(
+            carry, inputs=inputs, at=at, hours=hours, messages=messages, lh=lh, dh=dh, week_weight=week_weight, **extra
+        )
 
     monkeypatch.setattr(energy, "_beat", spy)
     return calls
@@ -1107,3 +1114,112 @@ def test_no_energy_code_reads_the_change_log_or_the_shift_and_difference():
         source = inspect.getsource(module)
         for banned in ("read_changes", ".shift", ".difference", "BODY_ENERGY_HIGH_COUNT"):
             assert banned not in source, (module.__name__, banned)
+
+
+# ── the daily +2 (spec 2.8, A29, M5) ────────────────────────────────────────────────────────────────────────────────
+
+BIG_BEAT = 1e6  # a heartbeat length so long that a gap under about 23 days has no caught-up heartbeats
+DAY = timedelta(days=1)
+
+
+def _day(t):
+    return engine_utils.day_of(t)  # the engine's own local-day conversion: no time zone is assumed in these tests
+
+
+def _identity_step(monkeypatch):
+    # The step with no drift and no message effect: it only holds the level, so the raise is seen alone.
+    monkeypatch.setattr(energy, "step_heartbeat", lambda level, **kwargs: energy.hold(level))
+
+
+def _raise_run(level, *, engine_day, last=T0 - DAY, long_avg=0.0, long_weight=0.0, persona_start_at=None, keyword=True):
+    inputs = _inputs(start=last, heartbeat_s=BIG_BEAT, persona_start_at=persona_start_at, engine_day=engine_day)
+    extra = {"last_tick_ts": last} if keyword else {}
+    return energy.advance_energy(
+        EnergyCarry(level, long_avg, long_weight), prev_feelings=None, inputs=inputs, now=T0, **extra
+    )
+
+
+def test_the_daily_raise_is_due_only_when_the_engine_day_is_after_the_last_tick_day_and_not_after_today():
+    last = T0 - 3 * DAY
+    due = energy.daily_raise_due
+    assert due(_day(last + DAY), last, T0) is True
+    assert due(_day(T0), last, T0) is True  # several days passed: still one close
+    assert due(_day(T0), T0 - DAY, T0) is True  # the engine's day is today and the last tick was on an earlier day
+    assert due(_day(last), last, T0) is False  # the engine's day is the last tick's day: no close since
+    assert due(_day(last - DAY), last, T0) is False
+    assert due(_day(T0 + DAY), last, T0) is False  # a clock set forward and corrected (#660): the engine's day is in the future
+    assert due(_day(T0), None, T0) is False  # no last tick
+    assert due(None, last, T0) is False  # no engine day, or an engine state that could not be read
+
+
+@pytest.mark.parametrize(
+    ("level", "want"), [(4.0, 6.0), (5.5, 6.5), (6.2, 6.5), (6.5, 6.5), (8.0, 8.0), (1.0, 3.0)]
+)
+def test_the_daily_raise_is_two_below_the_baseline_capped_at_it_and_nothing_at_or_above_it(monkeypatch, level, want):
+    _identity_step(monkeypatch)
+    assert _raise_run(level, engine_day=_day(T0)).carry.level == pytest.approx(want, abs=1e-12)
+
+
+def test_no_raise_without_a_close_since_the_last_step(monkeypatch):
+    _identity_step(monkeypatch)
+    last = T0 - DAY
+    assert _raise_run(4.0, engine_day=_day(last)).carry.level == 4.0  # the engine's day is the last tick's day
+    assert _raise_run(4.0, engine_day=_day(T0 + 2 * DAY)).carry.level == 4.0  # the engine's day is in the future
+    assert _raise_run(4.0, engine_day=None).carry.level == 4.0
+    assert _raise_run(4.0, engine_day=_day(T0), keyword=False).carry.level == 4.0  # felt time had no last_tick_ts: no close
+
+
+def test_the_raise_is_the_constant(monkeypatch):
+    _identity_step(monkeypatch)
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_DAILY_RAISE", 1.0)
+    assert _raise_run(4.0, engine_day=_day(T0)).carry.level == pytest.approx(5.0, abs=1e-12)
+
+
+def test_the_raise_is_flat_not_scaled_by_the_curve_or_u(monkeypatch):
+    _identity_step(monkeypatch)
+    old = T0 - timedelta(days=100)
+    used = _raise_run(4.0, engine_day=_day(T0), long_avg=8.0, long_weight=700.0, persona_start_at=old)
+    assert energy.used_to(8.0, 700.0, {}, True, energy.used_to_week_weight(BIG_BEAT)).u_rise == pytest.approx(8.0 / 6.5)  # U acts
+    assert used.carry.level == pytest.approx(6.0, abs=1e-12)  # and the raise is still exactly 2
+
+
+def test_the_raise_comes_after_the_hold_not_before_it():
+    # The real step: from the floor, a message heavy enough that the sum before the hold is under 1.0. Hold first (1.0), then +2.
+    unheld = 1.0 - 0.075 * 3.0 * 6.0 * energy.curve(1.0) + 0.1753 * energy.curve(1.0)  # M = 1 + 10 x 0.5 = 6, LF 3
+    assert unheld < 1.0
+    last = T0 - DAY
+    inputs = _inputs(
+        start=last,
+        heartbeat_s=BIG_BEAT,
+        short={"grief": 5.0},
+        messages=[EnergyMessage(weight=1.0, length_factor=3.0)],
+        engine_day=_day(T0),
+    )
+    result = energy.advance_energy(
+        EnergyCarry(1.0, 0.0, 0.0), prev_feelings={"grief": 0.0}, inputs=inputs, now=T0, last_tick_ts=last
+    )
+    assert result.carry.level == pytest.approx(3.0, abs=1e-12)
+
+
+def test_one_raise_for_a_close_after_a_long_gap_and_only_the_current_heartbeat_has_it(monkeypatch):
+    calls = _spy_beats(monkeypatch)
+    _identity_step(monkeypatch)
+    last = T0 - 3 * DAY
+    inputs = _inputs(start=last, heartbeat_s=900.0, engine_day=_day(T0))
+    result = energy.advance_energy(EnergyCarry(4.0, 0.0, 0.0), prev_feelings=None, inputs=inputs, now=T0, last_tick_ts=last)
+    assert len(calls) > 100  # about 287 caught-up heartbeats and the current one
+    assert [c["raise_due"] for c in calls[:-1]] == [False] * (len(calls) - 1)
+    assert calls[-1]["raise_due"] is True
+    assert result.carry.level == pytest.approx(6.0, abs=1e-12)  # one +2, not one per closed day
+
+
+def test_the_raised_level_is_what_the_long_average_folds(monkeypatch):
+    _identity_step(monkeypatch)
+    first = _raise_run(4.0, engine_day=_day(T0))
+    assert first.carry.level == 6.0 and first.carry.long_avg == 6.0  # weight 0: the first fold sets the average to the level
+    later = _raise_run(4.0, engine_day=_day(T0), long_avg=4.0, long_weight=5.0)
+    raised = energy._fold_beat(4.0, 5.0, 6.0, 24.0)
+    plain = energy._fold_beat(4.0, 5.0, 4.0, 24.0)
+    assert later.carry.long_avg == pytest.approx(raised.avg, abs=1e-12)
+    assert later.carry.long_avg > plain.avg
+    assert later.carry.long_weight == pytest.approx(raised.weight, abs=1e-12)

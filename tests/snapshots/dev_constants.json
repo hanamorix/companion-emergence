@@ -11,6 +11,7 @@
   "BODY_ENERGY_BASELINE": "6.5",
   "BODY_ENERGY_CALM_FEELINGS": "('peace', 'calm', 'contentment', 'groundedness')",
   "BODY_ENERGY_CURVE_END": "0.2",
+  "BODY_ENERGY_DAILY_RAISE": "2.0",
   "BODY_ENERGY_DRAIN_FEELINGS": "('grief', 'memory_grief', 'shame', 'guilt', 'loneliness', 'jealousy', 'touch_hunger', 'rest_need')",
   "BODY_ENERGY_DRIFT_STEP": "0.1753",
   "BODY_ENERGY_HER_MESSAGE_WEIGHT": "1.0",

@@ -19,6 +19,9 @@ the previous heartbeat, `feeling_movement`): feelings that rose shrink the cost 
 rise (spec 2.3 MSG). There is no per-heartbeat feelings term: the feelings act through the messages, and through the drift's
 mood factor F, which only changes how fast the drift pulls her back to the baseline from below (the high lifting feelings
 speed it, the high draining feelings slow it, never stop it; spec 2.3 DRIFT).
+
+Once per emotion-engine day close the current heartbeat also adds `BODY_ENERGY_DAILY_RAISE`, capped at the baseline (spec 2.8,
+`daily_raise_due`): after the heartbeat's hold, before the long-average fold, and never in a caught-up heartbeat.
 """
 
 from __future__ import annotations
@@ -50,7 +53,8 @@ class EnergyInputs:
     drift's mood factor reads it (spec 2.3 DRIFT). `messages` are the interval's messages, `persona_start_at` is the
     kindled's start for the 30-day gate (None closes it). `heartbeat_s` is the supervisor's own `heartbeat_interval_s`, the
     length of one heartbeat that closed time is counted in (spec 2.5) and that the used-to-energy week is worked out from
-    (spec 2.2).
+    (spec 2.2). `engine_day` is the emotion engine's open `active_day` as the heartbeat finds it after its day-close drain (None
+    when the engine's state is missing or unreadable); `daily_raise_due` compares it with the last tick's day (spec 2.8).
     """
 
     interval_start: datetime
@@ -60,6 +64,7 @@ class EnergyInputs:
     high: frozenset[str]
     messages: tuple[EnergyMessage, ...]
     persona_start_at: datetime | None
+    engine_day: str | None = None
 
 
 @dataclass(frozen=True)
@@ -300,6 +305,28 @@ def step_heartbeat(
     return hold(start + messages_effect + drift)
 
 
+def daily_raise_due(engine_day: str | None, last_tick_ts: datetime | None, now: datetime) -> bool:
+    """Whether an emotion-engine day close happened since the last step, so the daily +2 is due (spec 2.8).
+
+    True when the engine's open day is later than the local day of the last tick and not later than today's local day, both
+    through the engine's own `day_of`. No last tick, or no engine day (the engine's state missing or unreadable: the existing
+    engine skip), is no close. The heartbeat's felt-time part runs the day close right before the energy step, so after that
+    drain the engine's day has moved past the last tick's day exactly when a close ran since the last step, whoever ran it
+    (a reply's drain included); nothing is stored for it. `engine_day` is read lock-free from the engine's file, and
+    `engine_files.save_state` writes it atomically, so a torn read cannot happen.
+
+    Accepted edges (principles P4, spec 2.8): (i) an engine with no day yet (a fresh kindled, or the first run after an upgrade)
+    opens its day during the heartbeat's drain; if the last tick is on an earlier day this reads a close and adds one capped +2
+    although none happened (at most once per kindled). (ii) If the heartbeat's own day close fails, or is skipped because a
+    reply is in flight, while its energy step still saves, `last_tick_ts` moves to the new day and that day's +2 is lost.
+    (iii) A clock set forward and then corrected (#660): no +2 while the engine's day is in the future, and one +2 when the
+    clock reaches that day.
+    """
+    if engine_day is None or last_tick_ts is None:
+        return False
+    return engine_utils.day_of(last_tick_ts) < engine_day <= engine_utils.day_of(now)
+
+
 def _beat(
     carry: EnergyCarry,
     *,
@@ -310,17 +337,28 @@ def _beat(
     lh: float,
     dh: float,
     week_weight: float,
+    raise_due: bool = False,
 ) -> EnergyCarry:
     """Step one heartbeat at time `at`, then fold the new level into the long average (spec 1.8, 2.6).
 
     The average's weight is aged by `hours` (the time since the previous fold) and the level folded at weight 1, as
-    `_fold_beat` does. `week_weight` is the weight at which the "used to energy" multipliers start (spec 2.2).
+    `_fold_beat` does. `week_weight` is the weight at which the "used to energy" multipliers start (spec 2.2). `raise_due`
+    adds the daily +2 (spec 2.8) to the held level before the fold: only the current heartbeat has it.
     """
     gate_open = engine_utils.persona_past_long_window(inputs.persona_start_at, at)
     multipliers = used_to(carry.long_avg, carry.long_weight, inputs.long, gate_open, week_weight)
     level = step_heartbeat(
         carry.level, short=inputs.short, high=inputs.high, messages=messages, lh=lh, dh=dh, multipliers=multipliers
     )
+    # The daily +2 (spec 2.8, builder notes 13-16), one removable block: on the level the step just held (a sum of 0.7 holds to
+    # 1.0 and then rises to 3.0), capped at the baseline, a flat addition (not scaled by the curve or U), before the fold so the
+    # raised level is what the long average takes. At or above the baseline nothing happens: the cap never lowers her.
+    # An engine state that is missing or unreadable is no close and no +2, and the heartbeat still writes. The +2 and
+    # `last_tick_ts` are saved in one `persist` (atomic rename plus .bak), so a crash before the rename leaves both old and the
+    # next heartbeat applies the +2 once; a heartbeat that raises before `persist` writes neither. The accepted edges (i) to
+    # (iii) are on `daily_raise_due`.
+    if raise_due and level < dev_constants.BODY_ENERGY_BASELINE:
+        level = min(level + dev_constants.BODY_ENERGY_DAILY_RAISE, dev_constants.BODY_ENERGY_BASELINE)
     average = _fold_beat(carry.long_avg, carry.long_weight, level, hours)
     return EnergyCarry(level=level, long_avg=average.avg, long_weight=average.weight)
 
@@ -331,6 +369,7 @@ def advance_energy(
     prev_feelings: Mapping[str, float] | None,
     inputs: EnergyInputs,
     now: datetime,
+    last_tick_ts: datetime | None = None,
 ) -> EnergyResult:
     """The caught-up heartbeats, then the current one (spec 2.5).
 
@@ -341,6 +380,10 @@ def advance_energy(
     its own time for the 30-day gate and folds the long average aged by one heartbeat length. The current heartbeat has the
     interval's messages and the feelings' rises since the saved values, and ages the average by the time since the last
     caught-up heartbeat. The used-to-energy week weight is worked out once here from the heartbeat length.
+
+    `last_tick_ts` is felt time's saved time of the previous step (None when it has none, which is no close). When a day close
+    ran since it (`daily_raise_due`) the current heartbeat, and only it, adds the daily +2 (spec 2.8): one +2 however many days
+    passed, after the heartbeat's hold and before its fold.
     """
     beat = inputs.heartbeat_s
     elapsed = (now - inputs.interval_start).total_seconds()
@@ -364,6 +407,7 @@ def advance_energy(
         lh=lh,
         dh=dh,
         week_weight=week_weight,
+        raise_due=daily_raise_due(inputs.engine_day, last_tick_ts, now),
     )
     feelings: dict[str, float] | None = None
     # Accepted edge (spec 1.10, S122, principles P4): while the engine's `read()` answers `{}` (recovery pending) the step runs

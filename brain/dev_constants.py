@@ -565,6 +565,10 @@ BODY_ENERGY_USER_MESSAGE_WEIGHT: float = 0.5
 # The drift toward the baseline, per heartbeat before the curve; it is calibrated for the supervisor's default 900 s
 # heartbeat: from level 1 with nothing else acting, 48 steps (12 hours) reach the baseline.
 BODY_ENERGY_DRIFT_STEP: float = 0.1753
+# What one emotion-engine day close adds to the level, capped at the baseline (below the baseline she rises by this much but
+# not past it; at or above it nothing happens). A flat addition, applied once by the heartbeat's energy step. A candidate to
+# get her off the floor, decided after the Testing run (S104, S109).
+BODY_ENERGY_DAILY_RAISE: float = 2.0
 # Days of heartbeats the energy's long average must hold before the "used to energy" multipliers act (the week weight is
 # worked out from this, the heartbeat interval and the long half-life, not stored).
 BODY_ENERGY_USED_TO_WAIT_DAYS: int = 7

@@ -12,6 +12,7 @@ import pytest
 import brain.felt_time as felt_time_module
 from brain.body import energy
 from brain.body.energy import EnergyInputs, EnergyMessage
+from brain.emotion import engine_utils
 from brain.felt_time import FeltTime, TickContext
 from brain.felt_time.lived_age import IntensityDrivers
 from brain.felt_time.state import FeltTimeState, load_or_recover, persist
@@ -20,15 +21,17 @@ T0 = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
 HER = EnergyMessage(weight=1.0, length_factor=1.0)
 
 
-def _inputs(start, *, short=None, messages=(), high=()):
+def _inputs(start, *, short=None, messages=(), high=(), heartbeat_s=900.0, engine_day=None):
+    extra = {} if engine_day is None else {"engine_day": engine_day}  # the daily +2's field (M5); None is its default
     return EnergyInputs(
         interval_start=start,
-        heartbeat_s=900.0,
+        heartbeat_s=heartbeat_s,
         short=short or {},
         long={},
         high=frozenset(high),
         messages=tuple(messages),
         persona_start_at=None,
+        **extra,
     )
 
 
@@ -205,3 +208,79 @@ def test_the_replay_branch_is_not_changed_by_the_step():
     import inspect
 
     assert "energy" not in inspect.getsource(felt_time_module._replay_from_logs)
+
+
+# ── the daily +2 inside the tick (spec 2.8, A29, M5) ────────────────────────────────────────────────────────────────
+
+BIG_BEAT = 10**6  # no caught-up heartbeats for a gap under about 23 days, so one tick is one step
+
+
+def _day(t: datetime) -> str:
+    return engine_utils.day_of(t)  # the engine's own conversion: no time zone is assumed
+
+
+def _drift_only(level: float) -> float:
+    return energy.step_heartbeat(level, short={}, high=frozenset(), messages=(), lh=0.0, dh=0.0, multipliers=energy.UsedTo())
+
+
+def _seeded(persona_dir: Path, *, level: float, last: datetime | None) -> FeltTime:
+    persona_dir.mkdir(parents=True, exist_ok=True)
+    last_iso = None if last is None else last.isoformat()
+    persist(replace(FeltTimeState.cold_start(), energy_level=level, last_tick_ts=last_iso), persona_dir)
+    return FeltTime(persona_dir=persona_dir)
+
+
+def _tick(ft: FeltTime, now: datetime, engine_day: str | None) -> None:
+    start = ft.interval_start(now, 900.0)
+    ft.tick(_ctx(now, _inputs(start, heartbeat_s=BIG_BEAT, engine_day=engine_day)))
+
+
+def test_a_close_since_the_last_tick_raises_the_level_by_two_in_the_ticks_single_write(tmp_path, monkeypatch):
+    writes = []
+    real = felt_time_module.persist
+    monkeypatch.setattr(felt_time_module, "persist", lambda state, persona_dir: (writes.append(state), real(state, persona_dir))[1])
+    ft = _seeded(tmp_path, level=3.0, last=T0 - timedelta(days=1))
+    _tick(ft, T0, _day(T0))
+    expected = min(_drift_only(3.0) + 2.0, 6.5)
+    assert expected == pytest.approx(_drift_only(3.0) + 2.0)  # room under the cap: the raise shows
+    assert len(writes) == 1 and writes[0].energy_level == pytest.approx(expected, abs=1e-12)
+    assert _saved(tmp_path)["energy_level"] == pytest.approx(expected, abs=1e-12)
+    assert _saved(tmp_path)["last_tick_ts"] == T0.isoformat()  # the raise and last_tick_ts are saved together
+
+
+def test_a_later_tick_on_the_same_engine_day_adds_nothing(tmp_path):
+    ft = _seeded(tmp_path, level=3.0, last=T0 - timedelta(days=1))
+    first_day = _day(T0)
+    _tick(ft, T0, first_day)
+    after_first = ft.get_state().energy_level
+    _tick(ft, T0 + timedelta(seconds=900), first_day)  # the close was already counted: the engine day is the last tick's day
+    assert ft.get_state().energy_level == pytest.approx(_drift_only(after_first), abs=1e-12)
+    # A close that another caller (a reply's drain) ran before this heartbeat is seen the same way: only `active_day` matters.
+    assert ft.get_state().energy_level < after_first + 0.5
+
+
+def test_each_closed_day_gives_one_raise_on_the_tick_that_sees_it_and_nothing_is_stored_for_it(tmp_path):
+    ft = _seeded(tmp_path, level=1.5, last=T0 - timedelta(days=1))
+    _tick(ft, T0, _day(T0))
+    level_one = ft.get_state().energy_level
+    assert level_one == pytest.approx(_drift_only(1.5) + 2.0, abs=1e-12)
+    keys_after_one = set(_saved(tmp_path))
+    next_day = T0 + timedelta(days=1)
+    assert _drift_only(level_one) + 2.0 < 6.5  # the second raise has room
+    _tick(ft, next_day, _day(next_day))
+    assert ft.get_state().energy_level == pytest.approx(_drift_only(level_one) + 2.0, abs=1e-12)
+    assert set(_saved(tmp_path)) == keys_after_one  # no "raised today" flag or any other new field
+    assert not [key for key in keys_after_one if "raise" in key or "close" in key or key.endswith("_day")]
+
+
+def test_no_raise_without_inputs_a_last_tick_or_an_engine_day(tmp_path):
+    # Each of these gets the plain drift step and nothing more.
+    ft = _seeded(tmp_path / "no_inputs", level=3.0, last=T0 - timedelta(days=1))
+    ft.tick(_ctx(T0, None))
+    assert ft.get_state().energy_level == 3.0
+    ft = _seeded(tmp_path / "no_last_tick", level=3.0, last=None)
+    _tick(ft, T0, _day(T0))
+    assert ft.get_state().energy_level == pytest.approx(_drift_only(3.0), abs=1e-12)
+    ft = _seeded(tmp_path / "no_engine_day", level=3.0, last=T0 - timedelta(days=1))
+    _tick(ft, T0, None)
+    assert ft.get_state().energy_level == pytest.approx(_drift_only(3.0), abs=1e-12)
