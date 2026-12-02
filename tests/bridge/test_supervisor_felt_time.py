@@ -712,7 +712,8 @@ def test_the_energy_step_waits_for_pass_2_to_drain_then_applies_that_replys_chan
 def test_past_the_bound_the_energy_step_applies_what_has_landed_and_goes_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_clean: None
 ) -> None:
-    """A27b: a queue that never drains does not hold the heartbeat past `BODY_ENERGY_PASS2_WAIT_S`."""
+    """A27b: a queue that never drains does not hold the heartbeat past `BODY_ENERGY_PASS2_WAIT_S`. The bound is patched to
+    0.05 s and really runs out: the bound is the behaviour under test, so no clock is injected (0.05 s)."""
     from brain import dev_constants
     from brain.chat import pass2_queue
 

@@ -130,6 +130,7 @@ def test_a_release_by_another_job_with_the_queue_still_full_keeps_waiting_and_th
 
 
 def test_the_wait_returns_false_at_the_bound_and_leaves_the_queue_alone(persona_dir: Path) -> None:
+    """A real 0.05 s bound runs out: the bound is the behaviour under test, so the clock is not injected here (0.05 s)."""
     _enqueue_probe(persona_dir)
     assert pass2_queue.wait_until_drained(persona_dir, 0.05) is False
     assert pass2_queue.queue_length(persona_dir) == 1

@@ -69,6 +69,7 @@ def test_the_wait_blocks_until_a_release_then_returns_true() -> None:
 
 
 def test_the_wait_returns_false_when_the_timeout_passes_with_no_release() -> None:
+    """A real 0.05 s timeout runs out: the timeout is the behaviour under test, so no clock is injected (0.05 s)."""
     seen = cli_throttle.background_release_count()
     assert cli_throttle.wait_for_background_release(seen, 0.05) is False
 
