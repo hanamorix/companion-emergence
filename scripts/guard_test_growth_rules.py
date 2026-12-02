@@ -254,29 +254,40 @@ def _parametrize_values(dec: ast.expr) -> ast.expr | None:
 _LITERALS = (ast.List, ast.Tuple, ast.Set)
 
 
+def _roots(expr: ast.expr) -> list[ast.expr]:
+    """A literal list, tuple or set contributes only its ``*unpacked`` elements; anything else is itself."""
+    if isinstance(expr, _LITERALS):
+        return [e.value for e in expr.elts if isinstance(e, ast.Starred)]
+    return [expr]
+
+
 def _resolved(
     values: ast.expr, assigns: dict[str, ast.expr], funcs: dict[str, ast.AST]
-) -> list[ast.AST]:
-    """The values expression plus, one level down, each module-level name's value and same-file callee's body.
+) -> list[tuple[ast.AST, dict[str, ast.expr]]]:
+    """The values expression and everything it reaches in the same file, each with the names to read it under.
 
-    A literal list, tuple or set is written-out data, whether inline or bound to a name: only its ``*unpacked``
-    elements are looked at, since ``[*Path().glob(...)]`` grows by one id per file like a bare ``glob``.
+    Names bound in scope (``assigns``) and same-file functions called by bare name are followed to any depth; a
+    visited set ends a cycle. A followed function's own top-level assignments shadow the enclosing scope's, so
+    ``found = sorted(ROOT.rglob(...)); return found`` is seen. A literal list, tuple or set is written-out data,
+    whether inline or bound to a name: only its ``*unpacked`` elements are looked at, since
+    ``[*Path().glob(...)]`` grows by one id per file like a bare ``glob``.
     """
-
-    def roots(expr: ast.expr) -> list[ast.expr]:
-        if isinstance(expr, _LITERALS):
-            return [e.value for e in expr.elts if isinstance(e, ast.Starred)]
-        return [expr]
-
-    top = roots(values)
-    nodes: list[ast.AST] = list(top)
-    for root in top:
-        for sub in ast.walk(root):
-            if isinstance(sub, ast.Name) and sub.id in assigns:
-                nodes.extend(roots(assigns[sub.id]))
+    out: list[tuple[ast.AST, dict[str, ast.expr]]] = []
+    seen: set[int] = set()
+    work: list[tuple[ast.AST, dict[str, ast.expr]]] = [(root, assigns) for root in _roots(values)]
+    while work:
+        node, scope = work.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        out.append((node, scope))
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and sub.id in scope:
+                work.extend((root, scope) for root in _roots(scope[sub.id]))
             if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in funcs:
-                nodes.append(funcs[sub.func.id])
-    return nodes
+                callee = funcs[sub.func.id]
+                work.append((callee, {**assigns, **_scope(callee.body)[0]}))
+    return out
 
 
 def _scope(body: list[ast.stmt]) -> tuple[dict[str, ast.expr], dict[str, ast.AST]]:
@@ -296,11 +307,73 @@ def _scope(body: list[ast.stmt]) -> tuple[dict[str, ast.expr], dict[str, ast.AST
     return assigns, funcs
 
 
+def _call_arg(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
+    """The call's positional argument at ``index``, else its ``keyword`` argument, else None."""
+    if len(call.args) > index:
+        return call.args[index]
+    return next((kw.value for kw in call.keywords if kw.arg == keyword), None)
+
+
+def _literal_argnames(expr: ast.expr | None) -> list[str] | None:
+    """Argnames written as a literal: ``"a,b"``, or a list or tuple of strings. Anything else is None."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [name.strip() for name in expr.value.split(",") if name.strip()]
+    if isinstance(expr, (ast.List, ast.Tuple)) and all(
+        isinstance(e, ast.Constant) and isinstance(e.value, str) for e in expr.elts
+    ):
+        return [e.value.strip() for e in expr.elts]
+    return None
+
+
+def _scanning_args(
+    tree: ast.Module, assigns: dict[str, ast.expr], funcs: dict[str, ast.AST], os_names: frozenset[str]
+) -> set[str]:
+    """Argnames whose values scan: from the module-level ``pytest_generate_tests`` hook, and fixture names.
+
+    A fixture counts when it is defined at module or class level with ``@pytest.fixture(params=...)`` and its
+    params scan.
+    """
+    out: set[str] = set()
+
+    def scans(values: ast.expr, scope: dict[str, ast.expr]) -> bool:
+        return any(_is_scan(n, s, os_names) for n, s in _resolved(values, scope, funcs))
+
+    def fixtures(body: list[ast.stmt], scope: dict[str, ast.expr]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.ClassDef):
+                fixtures(stmt.body, {**scope, **_scope(stmt.body)[0]})
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    if isinstance(dec, ast.Call) and _call_name(dec.func) == "fixture":
+                        params = next((kw.value for kw in dec.keywords if kw.arg == "params"), None)
+                        if params is not None and scans(params, scope):
+                            out.add(stmt.name)
+
+    fixtures(tree.body, assigns)
+    for stmt in tree.body:
+        if not (isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "pytest_generate_tests"):
+            continue
+        scope = {**assigns, **_scope(stmt.body)[0]}
+        for call in ast.walk(stmt):
+            if not (isinstance(call, ast.Call) and _call_name(call.func) == "parametrize"):
+                continue
+            names = _literal_argnames(_call_arg(call, 0, "argnames"))
+            values = _call_arg(call, 1, "argvalues")
+            if names and values is not None and scans(values, scope):
+                out.update(names)
+    return out
+
+
 def scanner_tests(source: str) -> set[str]:
-    """Qualnames (``func`` or ``Class::func``) of tests whose parametrize values scan the filesystem."""
+    """Qualnames (``func`` or ``Class::func``) of tests whose parametrize values scan the filesystem.
+
+    A test also counts when it takes an argument that the file's ``pytest_generate_tests`` hook parametrizes with
+    scanned values.
+    """
     tree = ast.parse(source)
     module_assigns, module_funcs = _scope(tree.body)
     os_names = _os_names(tree)
+    scanning_args = _scanning_args(tree, module_assigns, module_funcs, os_names)
     found: set[str] = set()
 
     def visit(body: list[ast.stmt], prefix: str, assigns: dict, funcs: dict) -> None:
@@ -315,10 +388,12 @@ def scanner_tests(source: str) -> set[str]:
                     {**module_funcs, **class_funcs},
                 )
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("test") and {a.arg for a in node.args.args} & scanning_args:
+                    found.add(f"{prefix}{node.name}")
                 for dec in node.decorator_list:
                     values = _parametrize_values(dec)
                     if values is not None and any(
-                        _is_scan(n, assigns, os_names) for n in _resolved(values, assigns, funcs)
+                        _is_scan(n, scope, os_names) for n, scope in _resolved(values, assigns, funcs)
                     ):
                         found.add(f"{prefix}{node.name}")
 

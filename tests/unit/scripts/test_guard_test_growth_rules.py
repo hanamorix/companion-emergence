@@ -6,7 +6,9 @@ import importlib.util
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[3]
+import pytest
+
+REPO =Path(__file__).resolve().parents[3]
 _spec = importlib.util.spec_from_file_location(
     "guard_test_growth_rules", REPO / "scripts" / "guard_test_growth_rules.py"
 )
@@ -256,6 +258,123 @@ def test_scanner_tests_resolves_a_same_file_function_call():
         "    pass\n"
     )
     assert rules.scanner_tests(src) == {"test_a"}
+
+
+def test_scanner_tests_follows_helpers_three_levels_deep():
+    src = (
+        "def c():\n"
+        "    return Path('.').glob('*.py')\n"
+        "def b():\n"
+        "    return sorted(c())\n"
+        "def a():\n"
+        "    return list(b())\n"
+        "@pytest.mark.parametrize('p', a())\n"
+        "def test_x(p):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_x"}
+
+
+def test_scanner_tests_follows_a_name_bound_inside_a_helper():
+    src = (
+        "def files():\n"
+        "    cmd = ['git', 'ls-files', '*.json']\n"
+        "    return subprocess.run(cmd, capture_output=True, text=True).stdout.split()\n"
+        "@pytest.mark.parametrize('p', files())\n"
+        "def test_x(p):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_x"}
+
+
+@pytest.mark.no_base_failure(
+    reason="pins that the any-depth resolver ends on a cycle; the base resolver followed one level, so it never looped"
+)
+def test_scanner_tests_ends_on_a_helper_cycle():
+    src = (
+        "def a():\n"
+        "    return b()\n"
+        "def b():\n"
+        "    return a()\n"
+        "@pytest.mark.parametrize('p', a())\n"
+        "def test_x(p):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == set()
+
+
+def test_generate_tests_hook_marks_the_tests_taking_its_argnames():
+    src = (
+        "ROOT = Path('.')\n"
+        "def pytest_generate_tests(metafunc):\n"
+        "    files = sorted(ROOT.rglob('*.json'))\n"
+        "    if 'path' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('path', files)\n"
+        "def test_a(path):\n"
+        "    pass\n"
+        "def test_b(other):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_a"}
+
+
+def test_generate_tests_hook_reads_list_and_comma_argnames():
+    for argnames in ("'path,kind'", "['path', 'kind']", "('path', 'kind')"):
+        src = (
+            "def pytest_generate_tests(metafunc):\n"
+            f"    metafunc.parametrize({argnames}, [(p, p.suffix) for p in Path('.').glob('*')])\n"
+            "def test_a(kind):\n"
+            "    pass\n"
+        )
+        assert rules.scanner_tests(src) == {"test_a"}, argnames
+
+
+@pytest.mark.no_base_failure(reason="pins an accepted limit of the new hook rule; the base code read no hook at all")
+def test_generate_tests_hook_with_non_literal_argnames_marks_nothing():
+    src = (
+        "NAMES = 'path'\n"
+        "def pytest_generate_tests(metafunc):\n"
+        "    metafunc.parametrize(NAMES, sorted(Path('.').glob('*')))\n"
+        "def test_a(path):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == set()
+
+
+@pytest.mark.no_base_failure(reason="pins that the new hook rule ignores written-out values; the base code read no hook")
+def test_generate_tests_hook_with_literal_values_marks_nothing():
+    src = (
+        "def pytest_generate_tests(metafunc):\n"
+        "    metafunc.parametrize('path', [1, 2])\n"
+        "def test_a(path):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == set()
+
+
+def test_a_scanning_fixture_param_marks_the_tests_taking_it():
+    src = (
+        "@pytest.fixture(params=sorted(Path('.').glob('*')))\n"
+        "def item(request):\n"
+        "    return request.param\n"
+        "def test_a(item):\n"
+        "    pass\n"
+        "def test_b():\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_a"}
+
+
+def test_a_class_method_taking_a_scanning_fixture_is_named_with_its_class():
+    src = (
+        "class TestX:\n"
+        "    @pytest.fixture(params=os.listdir('.'))\n"
+        "    def item(self, request):\n"
+        "        return request.param\n"
+        "    def test_a(self, item):\n"
+        "        pass\n"
+    )
+    assert rules.scanner_tests(src) == {"TestX::test_a"}
 
 
 def test_scanner_tests_does_not_follow_an_imported_function():
