@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 from brain import dev_constants
+from brain.body import energy as energy_module
 from brain.body import energy_inputs
+from brain.body.energy import EnergyCarry, advance_energy
 from brain.body.energy_inputs import gather_energy_inputs
 from brain.emotion.engine import Reading
 from brain.ingest.buffer import append_archive, ingest_turn
@@ -61,6 +63,31 @@ def test_feelings_come_from_one_read_and_high_from_feels_high(tmp_path, emotion_
     assert inputs.short == {"joy": 6.0, "peace": 4.0}
     assert inputs.long == {"joy": 3.0, "peace": 4.0}
     assert inputs.high == frozenset({"joy"})  # only lift and drain names are asked; peace and anger are not
+
+
+@pytest.mark.no_base_failure(reason="the gather already asks feels_high once per lift and drain name on base; this pins that the mood factor adds no call")
+def test_feels_high_is_asked_once_per_lift_and_drain_name_and_never_when_nothing_is_readable(tmp_path, emotion_engine_stub):
+    emotion_engine_stub.readings = {
+        "joy": Reading(short=6.0, long=3.0, difference=3.0, shift=0),
+        "peace": Reading(short=4.0, long=4.0, difference=0.0, shift=0),
+    }
+    asked = []
+    emotion_engine_stub.feels_high = lambda name: (asked.append(name), False)[1]
+    _gather(tmp_path)
+    assert asked == list(dev_constants.BODY_ENERGY_LIFT_FEELINGS + dev_constants.BODY_ENERGY_DRAIN_FEELINGS)  # no calm name
+    asked.clear()
+    emotion_engine_stub.readings = {}
+    _gather(tmp_path)
+    assert asked == []
+
+
+@pytest.mark.parametrize(("flagged", "factor"), [(False, 1.0), (True, 1.8)])
+def test_the_engines_high_flag_alone_sets_the_mood_factor_through_the_gather(tmp_path, emotion_engine_stub, flagged, factor):
+    emotion_engine_stub.readings = {"joy": Reading(short=8.0, long=3.0, difference=5.0, shift=0)}
+    emotion_engine_stub.high = {"joy"} if flagged else set()
+    inputs = _gather(tmp_path)
+    result = advance_energy(EnergyCarry(4.0, 0.0, 0.0), prev_feelings={"joy": 8.0}, inputs=inputs, now=NOW)
+    assert result.carry.level == pytest.approx(4.0 + 0.1753 * factor * energy_module.curve(4.0), abs=1e-12)  # same value, flag flips F
 
 
 def test_the_heartbeat_length_is_handed_through_unchanged(tmp_path, emotion_engine_stub):

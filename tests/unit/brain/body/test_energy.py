@@ -24,10 +24,11 @@ WEEK_900 = 620.5469
 BASELINE_CURVE = 0.96049  # m(6.5), spec A4
 
 
-def _step(level, *, short=None, messages=(), lh=0.0, dh=0.0, multipliers=None):
+def _step(level, *, short=None, high=(), messages=(), lh=0.0, dh=0.0, multipliers=None):
     return energy.step_heartbeat(
         level,
         short=short or {},
+        high=frozenset(high),
         messages=tuple(messages),
         lh=lh,
         dh=dh,
@@ -137,13 +138,156 @@ def test_drift_acts_in_a_heartbeat_with_messages_and_in_one_without():
 
 
 def test_feelings_alone_add_nothing_each_heartbeat_there_is_no_mood_term():
-    # The levels of the feelings are not an input of a heartbeat's step at all (only their rises, through the messages).
-    assert _step(6.5, short={"joy": 9.0, "grief": 9.0, "anger": 9.0}) == 6.5
-    assert "high" not in inspect.signature(energy.step_heartbeat).parameters
+    # No per-heartbeat feelings term: at the baseline the drift is 0 and the mood factor only scales a drift (spec 2.3 DRIFT).
+    assert _step(6.5, short={"joy": 9.0, "grief": 9.0, "anger": 9.0}, high={"joy", "grief"}) == 6.5
     level = 6.5
     for _ in range(96):  # a day of heartbeats with grief high and nothing else
-        level = _step(level, short={"grief": 8.0})
+        level = _step(level, short={"grief": 8.0}, high={"grief"})
     assert level == 6.5
+
+
+def test_a_draining_feeling_high_never_lowers_her_below_where_she_is_and_the_drift_still_arrives():
+    level = 6.0
+    for _ in range(96):  # grief 8 high alone: F is 0.556, the recovery is slowed, never stopped, never reversed
+        after = _step(level, short={"grief": 8.0}, high={"grief"})
+        assert after >= level
+        level = after
+    assert level == 6.5
+
+
+# ── A7, A11 (mood rows), A33, A35, A36 the mood factor F on the drift ───────────────────────────────────────────────
+
+
+def _drift_of(level, **kwargs):
+    return _step(level, **kwargs) - level
+
+
+@pytest.mark.parametrize(
+    ("short", "high", "want"),
+    [
+        ({"joy": 8.0}, {"joy"}, 0.28749),  # L 8, x 0.8, F 1.8
+        ({"joy": 3.0, "grief": 1.0}, {"joy", "grief"}, 0.19166),  # x 0.2, F 1.2
+        ({"grief": 8.0}, {"grief"}, 0.08873),  # x -0.8, F 0.55556
+        ({"joy": 2.0, "grief": 8.0}, {"joy", "grief"}, 0.09982),  # x -0.6, F 0.625
+        ({"joy": 8.0, "love": 6.0}, {"joy", "love"}, 0.28749),  # L is the strongest, 8, not 14
+        ({"joy": 8.0}, set(), 0.15972),  # not high: counts 0, F 1
+        ({}, set(), 0.15972),  # nothing high
+        ({"peace": 8.0, "joy": 8.0}, {"joy"}, 0.51749),  # 0.1753 x 1.8 x 1.8 x 0.91111
+    ],
+)
+def test_the_mood_factor_worked_numbers_at_level_4(short, high, want):
+    assert _drift_of(4.0, short=short, high=high) == pytest.approx(want, abs=5e-5)
+
+
+def test_the_mood_factor_worked_numbers_at_other_levels():
+    assert _drift_of(8.0, short={"joy": 8.0}, high={"joy"}) == pytest.approx(-0.13202, abs=5e-5)  # no F above 6.5
+    assert _step(8.0, short={"joy": 8.0}, high={"joy"}) == _step(8.0, short={"joy": 8.0})
+    assert _step(8.0, short={"grief": 8.0}, high={"grief"}) == _step(8.0, short={"grief": 8.0})
+    assert _step(6.45, short={"joy": 8.0}, high={"joy"}) == 6.5  # the sped-up step stops at the baseline
+    assert _step(6.5, short={"joy": 8.0}, high={"joy"}) == 6.5
+    assert _drift_of(6.4, short={"grief": 8.0}, high={"grief"}) == pytest.approx(0.09427, abs=5e-5)  # slowed, not stopped
+
+
+@pytest.mark.parametrize(
+    ("positive", "short", "high", "want"),
+    [
+        (True, {"joy": 3.0}, {"joy"}, 1.075),  # x 0.075
+        (True, {"grief": 3.0}, {"grief"}, 0.86957),  # x -0.15
+        (True, {"joy": 2.0, "grief": 3.0}, {"joy", "grief"}, 1.03125),  # x 0.03125
+        (False, {"joy": 3.0}, {"joy"}, 1.15),  # the mirror: x 0.15
+        (False, {"grief": 2.0}, {"grief"}, 0.95238),  # x -0.05
+    ],
+)
+def test_the_mood_factor_with_k_4_worked_numbers(positive, short, high, want):
+    multipliers = UsedTo(k=4.0, positive=positive)
+    factor = _drift_of(4.0, short=short, high=high, multipliers=multipliers) / (0.1753 * energy.curve(4.0))
+    assert factor == pytest.approx(want, abs=5e-5)
+
+
+def test_the_mood_factor_stays_beside_the_calm_factor_and_u_and_k_never_touch_the_cost():
+    multipliers = UsedTo(u_rise=1.2308, u_drop=0.8125)
+    want = 0.1753 * 1.8 * 1.8 * energy.curve(4.0) * 1.2308
+    assert _drift_of(4.0, short={"peace": 8.0, "joy": 8.0}, high={"joy"}, multipliers=multipliers) == pytest.approx(
+        want, abs=1e-12
+    )
+    # F multiplies the drift only: a message's change is the same with and without a high feeling, drift taken out.
+    with_high = _step(4.0, short={"joy": 8.0}, high={"joy"}, messages=[HER]) - _drift_of(4.0, short={"joy": 8.0}, high={"joy"})
+    without = _step(4.0, messages=[HER]) - _drift_of(4.0)
+    assert with_high == pytest.approx(without, abs=1e-12)
+
+
+def test_the_drift_beside_a_message_has_the_mood_factor():
+    # E = 4, hers, joy 8 high, nothing risen (lh = dh = 0): the plain drain plus the drift with F 1.8 (spec A24).
+    m = energy.curve(4.0)
+    assert _step(4.0, short={"joy": 8.0}, high={"joy"}, messages=[HER]) == pytest.approx(
+        4.0 + 0.1753 * 1.8 * m - 0.075 * m, abs=1e-12
+    )
+    assert _step(4.0, short={"joy": 8.0}, high={"joy"}) == pytest.approx(4.0 + 0.1753 * 1.8 * m, abs=1e-12)
+
+
+def test_l_and_d_are_each_the_strongest_high_feeling_of_their_list_and_only_high_ones_count():
+    base = _step(4.0, short={"grief": 8.0}, high={"grief"})
+    assert _step(4.0, short={"grief": 8.0, "shame": 3.0}, high={"grief", "shame"}) == base  # a weaker one adds nothing
+    assert _step(4.0, short={"grief": 8.0, "joy": 9.0}, high={"grief"}) == base  # joy is not high: counts 0
+    assert _step(4.0, short={"peace": 9.0}, high={"peace"}) == _step(4.0, short={"peace": 9.0})  # calm is not a mood feeling
+    assert _step(4.0, short={"joy": 8.0, "love": 6.0}, high={"joy", "love"}) == _step(4.0, short={"joy": 8.0}, high={"joy"})
+    assert _step(4.0, short={}, high={"joy"}) == _step(4.0)  # high but missing from short: 0
+
+
+def test_the_mood_factor_is_always_positive_and_never_below_half_at_k_1():
+    assert _drift_of(4.0, short={"grief": 10.0}, high={"grief"}) == pytest.approx(0.1753 * 0.5 * energy.curve(4.0), abs=1e-12)
+    for positive in (True, False):
+        for k in (1.0, 4.0, 9.0):
+            for strength in (0.0, 2.5, 5.0, 7.5, 10.0):
+                after = _step(
+                    4.0, short={"grief": strength}, high={"grief"}, multipliers=UsedTo(k=k, positive=positive)
+                )
+                assert after > 4.0  # a net drain slows the recovery and never stops or reverses it
+
+
+def test_the_mood_factor_uses_the_one_rule_below_the_baseline_only(monkeypatch):
+    calls = []
+    real = UsedTo.rule
+
+    def spy(self, lift, drain):
+        calls.append((lift, drain))
+        return real(self, lift, drain)
+
+    monkeypatch.setattr(UsedTo, "rule", spy)
+    _step(4.0, short={"joy": 8.0, "grief": 5.0}, high={"joy", "grief"})
+    assert calls == [(0.8, 0.5)]  # L over 10 and D over 10, once
+    calls.clear()
+    _step(4.0, short={"joy": 8.0}, high={"joy"}, lh=0.3, dh=0.1, messages=[HER, USER])
+    assert calls == [(0.3, 0.1), (0.8, 0.0)]  # the modifier once, then the mood factor once
+    calls.clear()
+    for level in (6.5, 8.0):
+        _step(level, short={"joy": 8.0}, high={"joy"})
+    assert calls == []  # F is not evaluated at or above the baseline
+    _step(6.5, short={"joy": 8.0}, high={"joy"}, lh=0.3, dh=0.1, messages=[HER])
+    assert calls == [(0.3, 0.1)]
+
+
+def test_the_mood_factor_reads_the_gathered_sets_and_makes_no_read_or_feels_high_call():
+    import ast
+
+    tree = ast.parse(inspect.getsource(energy))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+            assert name not in ("read", "feels_high"), ast.dump(node.func)
+
+
+def test_the_high_flag_switches_the_mood_factor_on_with_a_jump_at_the_engines_own_floor():
+    floor = dev_constants.FEELS_HIGH_FLOOR
+    under = engine_utils.feels_high_from(floor - 0.01, 1, ())
+    over = engine_utils.feels_high_from(floor, 1, ())
+    assert (under, over) == (False, True)  # the engine's own yes/no test flips across its floor
+    # Just under: counts nothing (F 1). Just over: counts its full strength (F 1 + floor / 10). No smoothing between.
+    base = 0.1753 * energy.curve(4.0)
+    assert _drift_of(4.0, short={"joy": floor - 0.01}, high={"joy"} if under else ()) == pytest.approx(base, abs=1e-12)
+    assert _drift_of(4.0, short={"joy": floor}, high={"joy"} if over else ()) == pytest.approx(
+        base * (1.0 + floor / 10.0), abs=1e-12
+    )
 
 
 def test_the_lists_are_exactly_the_owner_set():
@@ -836,6 +980,66 @@ def test_closed_time_with_a_draining_feeling_high_leaves_her_at_the_baseline():
     )
     assert result.carry.level == 6.5
     assert result.carry.long_weight > 200.0  # the 287 caught-up heartbeats and the current one all folded
+
+
+@pytest.mark.parametrize("positive_side", [True, False])
+def test_closed_three_days_from_a_low_level_with_a_draining_feeling_high_ends_at_the_baseline(positive_side):
+    # Gate open, k != 1 (used to positive or to negative feelings), grief high all the time she was away: the drift is slowed
+    # by F but never stopped, and nothing else acts, so the level arrives at 6.5 exactly and stays.
+    heavy = {"joy": 8.0, "love": 8.0, "gratitude": 8.0, "belonging": 8.0, "defiance": 8.0}
+    sunk = {"grief": 8.0, "shame": 8.0, "loneliness": 8.0, "guilt": 8.0, "jealousy": 8.0}
+    inputs = EnergyInputs(
+        interval_start=T0,
+        heartbeat_s=900.0,
+        short={"grief": 9.0},
+        long=heavy if positive_side else sunk,
+        high=frozenset({"grief"}),
+        messages=(),
+        persona_start_at=T0 - timedelta(days=100),
+    )
+    result = energy.advance_energy(
+        EnergyCarry(3.0, 0.0, 0.0), prev_feelings=None, inputs=inputs, now=T0 + timedelta(days=3)
+    )
+    assert result.carry.level == 6.5
+
+
+def test_each_caught_up_heartbeat_has_the_mood_factor_from_the_start_up_feelings(monkeypatch):
+    short = {"joy": 8.0, "peace": 8.0}
+    high = frozenset({"joy"})
+    seen = []
+    real = energy.step_heartbeat
+
+    def spy(level, *, short, high, messages, lh, dh, multipliers):
+        seen.append((dict(short), high, messages, lh, dh))
+        return real(level, short=short, high=high, messages=messages, lh=lh, dh=dh, multipliers=multipliers)
+
+    monkeypatch.setattr(energy, "step_heartbeat", spy)
+    now = T0 + timedelta(seconds=3700)  # 3 caught-up heartbeats and the current one
+    result = energy.advance_energy(
+        EnergyCarry(1.0, 0.0, 0.0), prev_feelings=None, inputs=_inputs(short=short, high=high), now=now
+    )
+    assert seen == [(short, high, (), 0.0, 0.0)] * 4  # the same feelings and high set for every beat, no messages, no rises
+    expected = 1.0
+    for _ in range(4):
+        expected = _step(expected, short=short, high=high)
+    assert expected < 6.5  # far from the baseline: nothing is cut short
+    assert result.carry.level == pytest.approx(expected, abs=1e-12)
+    plain = energy.advance_energy(EnergyCarry(1.0, 0.0, 0.0), prev_feelings=None, inputs=_inputs(short=short), now=now)
+    assert result.carry.level > plain.carry.level
+    first_with = _step(1.0, short=short, high=high) - 1.0
+    first_without = _step(1.0, short=short) - 1.0
+    assert first_with / first_without == pytest.approx(1.8, abs=1e-12)  # the first beat is exactly F times the plain one
+
+
+def test_nothing_readable_runs_the_drift_without_mood_or_calm():
+    # read() answered {}: short and high are empty, so L = D = 0, F = 1, C = 0 (spec 2.4).
+    result = energy.advance_energy(EnergyCarry(4.0, 0.0, 0.0), prev_feelings=None, inputs=_inputs(), now=T0 + timedelta(seconds=901))
+    assert result.carry.level == pytest.approx(4.0 + 0.1753 * energy.curve(4.0), abs=1e-12)
+    assert result.feelings is None
+    at_baseline = energy.advance_energy(
+        EnergyCarry(6.5, 0.0, 0.0), prev_feelings=None, inputs=_inputs(), now=T0 + timedelta(seconds=901)
+    )
+    assert at_baseline.carry.level == 6.5
 
 
 def test_the_first_fold_sets_the_average_to_the_level_and_the_weight_to_one():

@@ -163,6 +163,9 @@ def gather_energy_inputs(
     live = emotion_engine.engine_for(persona_dir)
     readings = live.read()
     names = dev_constants.BODY_ENERGY_LIFT_FEELINGS + dev_constants.BODY_ENERGY_DRAIN_FEELINGS
+    # `read()` answers `{}` on any failure: `high` is then empty (and `short` and `long` are), so the step's mood factor F is 1,
+    # the calm factor 0 and the drift runs without mood or calm (spec 2.4, builder note 27). No extra read or `feels_high` call
+    # is made for the mood factor: it uses this set.
     high = frozenset(name for name in names if readings and live.feels_high(name))
     state = engine_files.read_state(persona_dir).state
     return EnergyInputs(

@@ -16,7 +16,9 @@ rule R (`UsedTo.rule`, spec 2.2): lift minus drain, until the kindled is used to
 A message costs `BODY_ENERGY_MESSAGE_COST` times its length factor and speaker weight, scaled by the message modifier
 `M = 1 - s * R(lh, dh)` (`s` is `BODY_ENERGY_MODIFIER_SIZE`; `lh` and `dh` are how far the lift and drain feelings rose since
 the previous heartbeat, `feeling_movement`): feelings that rose shrink the cost and, rising far enough, turn it into a small
-rise (spec 2.3 MSG). There is no per-heartbeat feelings term: the feelings act only through the messages.
+rise (spec 2.3 MSG). There is no per-heartbeat feelings term: the feelings act through the messages, and through the drift's
+mood factor F, which only changes how fast the drift pulls her back to the baseline from below (the high lifting feelings
+speed it, the high draining feelings slow it, never stop it; spec 2.3 DRIFT).
 """
 
 from __future__ import annotations
@@ -44,9 +46,8 @@ class EnergyInputs:
 
     `interval_start` is the previous step's time (felt time's `last_tick_ts`, or now less the elapsed wall time when there is
     none). `short` and `long` are the feelings' recent and long averages from one `read()` (empty while a recovery rebuild is
-    pending). `high` holds the lift-list and drain-list feelings the engine calls high now (gathered here for the drift's mood
-    factor, spec 2.3 DRIFT; the step does not read it yet). `messages` are the interval's
-    messages, `persona_start_at` is the kindled's start for the 30-day gate (None closes it). `heartbeat_s` is the
+    pending). `high` holds the lift-list and drain-list feelings the engine calls high now (empty while `read()` is empty); the
+    drift's mood factor reads it (spec 2.3 DRIFT). `messages` are the interval's messages, `persona_start_at` is the kindled's start for the 30-day gate (None closes it). `heartbeat_s` is the
     supervisor's own `heartbeat_interval_s`, the length of one heartbeat that closed time is counted in (spec 2.5) and that the
     used-to-energy week is worked out from (spec 2.2).
     """
@@ -238,6 +239,7 @@ def step_heartbeat(
     level: float,
     *,
     short: Mapping[str, float],
+    high: frozenset[str],
     messages: tuple[EnergyMessage, ...],
     lh: float,
     dh: float,
@@ -245,7 +247,9 @@ def step_heartbeat(
 ) -> float:
     """One heartbeat: each message's change and the drift, all from the level at its start, held once (spec 2.3).
 
-    `lh` and `dh` are the lift and drain rises of `feeling_movement`; every message of the heartbeat shares them.
+    `lh` and `dh` are the lift and drain rises of `feeling_movement`; every message of the heartbeat shares them. `high` is the
+    set of lift-list and drain-list feelings the engine calls high now (`EnergyInputs.high`): below the baseline they set the
+    drift's mood factor F, nowhere else.
     """
     cap = dev_constants.EMOTION_VALUE_CAP
     start = hold(level)  # a stored level outside the scale (step 2 does not clamp on load) would give the curve a negative factor
@@ -274,7 +278,22 @@ def step_heartbeat(
     baseline = dev_constants.BODY_ENERGY_BASELINE
     gap = baseline - start
     calm = max((short.get(name, 0.0) for name in dev_constants.BODY_ENERGY_CALM_FEELINGS), default=0.0)
-    pace = dev_constants.BODY_ENERGY_DRIFT_STEP * (1.0 + calm / cap) * (rising if start < baseline else dropping)
+    # The mood factor F (spec 2.3 DRIFT): her mood changes the drift's speed, only while she is below the baseline. L and D are
+    # the strongest high feeling of the lift list and of the drain list (never a sum; 0 when none is high); R (the used-to
+    # rule, the same one the message modifier uses) nets them, each over the cap. A net lift speeds the recovery (1 + x), a net
+    # drain slows it and never stops it (1 / (1 - x), always above 0). At or above the baseline F is 1: the drift brings her
+    # down as it always did. F is evaluated only below the baseline, so at exactly 6.5 (gap 0) it is not.
+    # Accepted edge (P4, builder note 26): `high` is the engine's yes/no test, so F switches on at its threshold with a jump:
+    # a feeling just under it counts nothing, just over it counts its full strength. Not smoothed.
+    # `read()` answering `{}` (builder note 27) leaves `short` and `high` empty: L = D = 0, F = 1 and the calm factor 0, so the
+    # drift runs without mood or calm, the intended degrade.
+    mood = 1.0
+    if start < baseline:
+        lift = max((short.get(name, 0.0) for name in dev_constants.BODY_ENERGY_LIFT_FEELINGS if name in high), default=0.0)
+        drain = max((short.get(name, 0.0) for name in dev_constants.BODY_ENERGY_DRAIN_FEELINGS if name in high), default=0.0)
+        net = multipliers.rule(lift / cap, drain / cap)
+        mood = 1.0 + net if net >= 0.0 else 1.0 / (1.0 - net)
+    pace = dev_constants.BODY_ENERGY_DRIFT_STEP * (1.0 + calm / cap) * mood * (rising if start < baseline else dropping)
     drift = math.copysign(min(abs(gap), pace), gap) if gap != 0.0 else 0.0  # the fixed step stops at the baseline
 
     return hold(start + messages_effect + drift)
@@ -298,7 +317,9 @@ def _beat(
     """
     gate_open = engine_utils.persona_past_long_window(inputs.persona_start_at, at)
     multipliers = used_to(carry.long_avg, carry.long_weight, inputs.long, gate_open, week_weight)
-    level = step_heartbeat(carry.level, short=inputs.short, messages=messages, lh=lh, dh=dh, multipliers=multipliers)
+    level = step_heartbeat(
+        carry.level, short=inputs.short, high=inputs.high, messages=messages, lh=lh, dh=dh, multipliers=multipliers
+    )
     average = _fold_beat(carry.long_avg, carry.long_weight, level, hours)
     return EnergyCarry(level=level, long_avg=average.avg, long_weight=average.weight)
 
@@ -314,8 +335,9 @@ def advance_energy(
 
     Every whole heartbeat length since the previous step, less the heartbeat being taken now, is a caught-up heartbeat: closed
     time, sleep and a skipped heartbeat all count, a gap over six hours is not skipped, and there is no cap. Each has the drift
-    and no messages (so no message modifier: `lh` and `dh` are 0), takes its own time for the 30-day gate and folds the long
-    average aged by one heartbeat length. The current heartbeat has the interval's messages and the feelings' rises since the
+    with the calm factor and the mood factor F, both from the feelings as they are at start-up (the same `short` and `high`
+    for every caught-up heartbeat), and no messages (so no message modifier: `lh` and `dh` are 0, and no mood term); it takes its
+    own time for the 30-day gate and folds the long average aged by one heartbeat length. The current heartbeat has the interval's messages and the feelings' rises since the
     saved values, and ages the average by the time since the last caught-up heartbeat. The used-to-energy week weight is
     worked out once here from the heartbeat length.
     """

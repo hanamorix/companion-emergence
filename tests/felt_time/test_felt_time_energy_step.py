@@ -178,7 +178,7 @@ def test_closed_time_since_the_saved_tick_is_caught_up_in_the_same_tick(tmp_path
     expected = 1.0
     for _ in range(32):  # eight hours: 31 caught-up heartbeats and the current one, drift only
         expected = energy.step_heartbeat(
-            expected, short={}, messages=(), lh=0.0, dh=0.0, multipliers=energy.UsedTo()
+            expected, short={}, high=frozenset(), messages=(), lh=0.0, dh=0.0, multipliers=energy.UsedTo()
         )
     assert ft.get_state().energy_level == pytest.approx(expected, abs=1e-12)
     assert expected == pytest.approx(3.7878, abs=5e-5)  # 32 drift steps of 0.1753 x m(E) from 1.0, spec 2.3 and A5
