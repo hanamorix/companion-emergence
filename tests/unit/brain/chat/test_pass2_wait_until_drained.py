@@ -64,6 +64,12 @@ class _WaitSpy:
         monkeypatch.setattr(cli_throttle, "wait_for_background_release", _spy)
 
 
+def _await_wait(spy: _WaitSpy) -> None:
+    """Block until the waiter has called the release wait once more. The bound is the verdict: a waiter that never reaches the
+    wait (it returned early) would otherwise leave the test to deadlock."""
+    assert spy.called.acquire(timeout=60), "the waiter never reached the release wait"
+
+
 def _waiter(persona_dir: Path, timeout_s: float = _LONG_BOUND_S) -> tuple[threading.Thread, list[bool]]:
     result: list[bool] = []
     thread = threading.Thread(
@@ -94,7 +100,7 @@ def test_the_wait_ends_with_true_when_pass_2s_own_thread_has_drained_the_queue(
     _enqueue_probe(persona_dir, _during_the_item)
     thread, result = _waiter(persona_dir)
     holder.append(thread)
-    spy.called.acquire()  # the waiter has read a non-empty queue and reached the release wait
+    _await_wait(spy)  # the waiter has read a non-empty queue and reached the release wait
     assert result == []
     pass2_queue.drain_in_own_thread(persona_dir)  # the real thread body: slot, drain, release
     finish_threads(thread)
@@ -109,9 +115,9 @@ def test_a_release_by_another_job_with_the_queue_still_full_keeps_waiting_and_th
     spy = _WaitSpy(monkeypatch)
     _enqueue_probe(persona_dir)
     thread, result = _waiter(persona_dir)
-    spy.called.acquire()  # parked on the first wait
+    _await_wait(spy)  # parked on the first wait
     _release_one()  # an unrelated job's release: the notification fires, the queue is still full
-    spy.called.acquire()  # the waiter woke, read the queue again and went back to waiting
+    _await_wait(spy)  # the waiter woke, read the queue again and went back to waiting
     assert result == [] and thread.is_alive()
     assert len(spy.timeouts) == 2 and spy.timeouts[1] <= spy.timeouts[0], "the bound counts down across wakes, it does not restart"
     pass2_queue.drain_in_own_thread(persona_dir)
@@ -138,7 +144,7 @@ def test_a_stop_during_the_wait_ends_it_with_false(persona_dir: Path, monkeypatc
     spy = _WaitSpy(monkeypatch)
     _enqueue_probe(persona_dir)
     thread, result = _waiter(persona_dir)
-    spy.called.acquire()
+    _await_wait(spy)
     cli_throttle.request_shutdown()
     finish_threads(thread)
     assert result == [False]

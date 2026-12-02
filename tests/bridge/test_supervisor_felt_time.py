@@ -696,9 +696,13 @@ def test_the_energy_step_waits_for_pass_2_to_drain_then_applies_that_replys_chan
 
     thread = _threading.Thread(target=_run, name="energy-step-under-test", daemon=True)
     thread.start()
-    parked.acquire()  # the step read a non-empty queue and is parked on the release wait
-    assert engine.calls == [], "the step must not apply or read while pass 2's queue is still full"
-    pass2_queue.drain_in_own_thread(tmp_path)
+    # The bound is the verdict: a step that never waits for pass 2 never parks and would leave this to deadlock.
+    reached = parked.acquire(timeout=60)
+    try:
+        assert reached, "the step never waited for pass 2's queue"
+        assert engine.calls == [], "the step must not apply or read while pass 2's queue is still full"
+    finally:
+        pass2_queue.drain_in_own_thread(tmp_path)  # lets a parked step go on even when an assert failed
     finish_threads(thread)
     assert "error" not in result, result.get("error")
     assert engine.calls[:2] == ["note_active", "read"]
@@ -784,9 +788,13 @@ def test_a_reply_that_starts_during_the_pass_2_wait_holds_the_step_until_it_ends
 
     thread = _threading.Thread(target=_run, name="energy-step-under-test", daemon=True)
     thread.start()
-    second_reply_wait.wait()  # past the pass-2 bound, parked in the second reply wait
-    assert engine.calls == [], "the step must not apply or read while that reply is in flight"
-    cli_throttle.note_reply_end()
+    # The bound is the verdict: a step with no second reply wait never reaches it.
+    reached = second_reply_wait.wait(timeout=60)
+    try:
+        assert reached, "the step never waited for the reply that started during the pass-2 wait"
+        assert engine.calls == [], "the step must not apply or read while that reply is in flight"
+    finally:
+        cli_throttle.note_reply_end()  # lets a parked step go on even when an assert failed
     finish_threads(thread)
     assert "error" not in result, result.get("error")
     assert engine.calls[:2] == ["note_active", "read"]
