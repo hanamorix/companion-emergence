@@ -662,6 +662,7 @@ def test_the_excerpt_search_in_the_owner_writes_nothing_to_her_vocabulary(tmp_pa
     assert vocabulary.get("tidepool_wonder") is None
 
 
+@pytest.mark.no_base_failure(reason="the control for the test above: a name her vocabulary holds was found on base too (the registry held it); this pins that the move to names_known keeps it")
 def test_the_excerpt_search_in_the_owner_still_finds_a_row_for_a_name_her_vocabulary_holds(tmp_path: Path) -> None:
     from brain.emotion import vocabulary, vocabulary_file
     from brain.health.vocab_repair import _excerpts_for_name
