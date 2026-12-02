@@ -52,14 +52,15 @@ def _compute_first_tick_ts(prev: FeltTimeState, now_iso: str) -> str:
     """Seed/carry the felt-time start anchor (#67).
 
     - already set → carry it forward;
-    - last_tick None (fresh persona, true first tick) → now;
+    - no last tick (fresh persona, true first tick; a saved one that does not
+      parse counts as none, the one rule `_parse_ts`, #676 D12) → now;
     - else (existing persona that predates the anchor) → back-date at the
       midpoint rate so the computed rate starts at ~_MIGRATION_SEED_RATE and
       self-corrects as new ticks accumulate.
     """
     if prev.first_tick_ts is not None:
         return prev.first_tick_ts
-    if prev.last_tick_ts is None:
+    if _parse_ts(prev.last_tick_ts) is None:
         return now_iso
     wall_hours = prev.lived_age_hours / _MIGRATION_SEED_RATE
     return (

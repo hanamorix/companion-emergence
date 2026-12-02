@@ -1,8 +1,8 @@
 """A saved last tick that does not parse counts as none, in every place the tick reads it (#676 D12 with #650 spec 2.4, 2.8).
 
-One rule (`anchors._parse_ts`): the interval start, the energy step's interval, the daily +2 and the lived-age step all see
-"no last tick". Two forms: a garbage string (only reachable in memory, the loader rejects it) and a naive ISO stamp (which the
-loader accepts and `_parse_ts` rejects, so a real file can carry it).
+One rule (`anchors._parse_ts`): the interval start, the energy step's interval, the daily +2, the lived-age step and the
+felt-time start anchor (`first_tick_ts`) all see "no last tick". Two forms: a garbage string (only reachable in memory, the
+loader rejects it) and a naive ISO stamp (which the loader accepts and `_parse_ts` rejects, so a real file can carry it).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from brain.body import energy
 from brain.body.energy import EnergyInputs
 from brain.emotion import engine_utils
 from brain.felt_time import FeltTime, TickContext
-from brain.felt_time.lived_age import IntensityDrivers
+from brain.felt_time.lived_age import _MIGRATION_SEED_RATE, IntensityDrivers
 from brain.felt_time.state import FeltTimeState, persist
 
 T0 = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
@@ -97,3 +97,14 @@ def test_lived_age_advances_by_the_wall_seconds_like_a_missing_last_tick(tmp_pat
     control.tick(_ctx(None))
     assert ft.get_state().lived_age_hours == pytest.approx(control.get_state().lived_age_hours, abs=1e-12)
     assert ft.get_state().lived_age_hours > 10.0
+
+
+@FORMS
+def test_the_start_anchor_is_now_like_a_missing_last_tick_not_back_dated_from_lived_age(tmp_path, last_tick_ts, via_file):
+    ft = _ft_with_last_tick(tmp_path, last_tick_ts, via_file=via_file)  # lived age 10 h, no first_tick_ts
+    ft.tick(_ctx(None))
+    assert ft.get_state().first_tick_ts == T0.isoformat()
+    # The control: a last tick that parses is the persona that predates the anchor, and is back-dated from its lived age.
+    control = _ft_with_last_tick(tmp_path / "control", (T0 - timedelta(seconds=WALL_S)).isoformat(), via_file=False)
+    control.tick(_ctx(None))
+    assert control.get_state().first_tick_ts == (T0 - timedelta(hours=10.0 / _MIGRATION_SEED_RATE)).isoformat()
