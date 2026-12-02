@@ -66,6 +66,7 @@ from brain.ingest.buffer import ingest_turn, read_archive, read_session, write_c
 from brain.memory.store import MemoryStore
 from brain.monologue.ambient import build_interior_continuity_block
 from brain.monologue.trace import write_trace_memory
+from brain.utils.time import to_local
 
 # --------------------------------------------------------------------------- helpers
 
@@ -364,7 +365,8 @@ def test_c5_temporal_markers_and_labels(tmp_path: Path) -> None:
     assert "day before yesterday" in text
     assert "a few days ago" in text
     # A coarse date-span token (derived from covered ts, not a per-render clock).
-    assert covered_ts.strftime("%b") in text
+    # The label is rendered in local time, so the expected month is local too.
+    assert to_local(covered_ts).strftime("%b") in text
 
     # H6: NOT the bare tier keys — the oracle would flag a "24h"/"48h"/"72h"
     # label scheme instead of the owner-specified human labels.
