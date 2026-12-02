@@ -929,6 +929,13 @@ REMOVED: tuple[Removed, ...] = (
         ref="#741 / #801 (draft PR #803), build step 15 (VC2)",
         kind="code",
     ),
+    # --- the reconcile tool's busy and lock-timeout texts name the file and the wait (#803 m5) -------------------------------------
+    Removed(
+        names=("background work was paused", "something you needed was busy for too long", "another update was saving"),
+        why="the plain ThrottleDeferred row is gone (nothing on the accept, revise or name path raises one: provider.generate raises only ShutdownDeferred and ProviderAuthDeferred, which keep their own earlier rows), and the lock-timeout reason and the state-busy text are the owner-approved texts that name the file and the wait from the lock error's message",
+        ref="#741 / #801 (draft PR #803), m5 strings",
+        scope=("brain/self_model/reconcile.py",),
+    ),
 )
 
 

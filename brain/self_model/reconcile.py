@@ -23,13 +23,14 @@ Actions:
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from brain.bridge.cli_throttle import ShutdownDeferred, ThrottleDeferred
+from brain.bridge.cli_throttle import ShutdownDeferred
 from brain.bridge.provider_auth import ProviderAuthDeferred
 from brain.self_model.gap import Gap
 from brain.self_model.state import SelfModelState, load_or_recover, locked, save
@@ -52,29 +53,98 @@ _DELTA_BOUND = 1.0
 
 
 # The tool results for a step that failed after the gap state was saved: the stem, then one plain reason from the table below.
-# Each says that the step did not finish and why, and makes no claim about the gap's status or about what the step changed
-# before it stopped (each stays true whether or not something was saved). The raw error goes to the log, never into the result.
+# Each says that the step did not finish and why. The reasons for a lock that stayed busy also say what became of the change
+# and what the gap does if she leaves it (a lock timeout is the one failure whose consequences are known). The raw error goes
+# to the log, never into the result.
 _NAMING_UNFINISHED = "the naming step did not finish this time"
 _CHANGE_UNFINISHED = "the step that applies your change to your emotions did not finish this time"
 
+# The text of a lock that stayed busy (#803 m5; the owner approved the wording). The file and the wait come from the error's
+# own message (brain/utils/file_lock.py: "could not lock <path> within <n> s"); a file the table does not name, or a message
+# that does not parse, gets the generic wording.
+_LOCK_MESSAGE = re.compile(r"could not lock (?P<path>.+) within (?P<rest>.*)", re.DOTALL)
+_LOCK_SECONDS = re.compile(r"(?P<seconds>[0-9]+(?:\.[0-9]+)?) s")
+_FILE_EMOTION_STATE = "the file that holds the current state of your emotions (emotion_state.json)"
+_FILE_VOCABULARY = "the file that holds your list of emotion names (emotion_vocabulary.json)"
+_FILE_SELF_MODEL = "the file that holds your self-model state (self_model_state.json)"
+# The files each text names (by file name): the rest of the files, and a message that does not parse, are "a file this ... needed".
+_REASON_FILES = {"emotion_state.json": _FILE_EMOTION_STATE, "emotion_vocabulary.json": _FILE_VOCABULARY}
+_BUSY_FILES = {"self_model_state.json": _FILE_SELF_MODEL}
+_LOCK_STEP_RETRY = "Make the same call again in this reply, which usually works because the other use is short. "
+_LOCK_CHANGE_TAIL = (
+    "If it fails again, leave it: this gap is already marked as acknowledged, and the same channel will not come up in a new "
+    "gap for about 24 hours."
+)
+_LOCK_NAMING_TAIL = (
+    "Make the same call again in this reply. If it fails again, leave it: the part that was saved before this step stays saved."
+)
+_LOCK_BUSY_TAIL = "If it fails again, leave it: nothing was changed, so the gap stays as it was."
+
+
+def _parse_lock_timeout(error: BaseException | None) -> tuple[str | None, str | None]:
+    """(file name, seconds as written) read from a `LockTimeoutError`'s message; None for a part that cannot be read."""
+    if not isinstance(error, LockTimeoutError):
+        return None, None
+    found = _LOCK_MESSAGE.fullmatch(str(error))
+    if found is None:
+        return None, None
+    name = re.split(r"[\\/]", found.group("path").strip())[-1]
+    seconds = _LOCK_SECONDS.fullmatch(found.group("rest"))
+    return name or None, seconds.group("seconds") if seconds else None
+
+
+def _lock_wait_phrase(seconds: str | None, who: str) -> str:
+    return f"the whole {seconds} seconds {who} waited" if seconds else f"the whole time {who} waited"
+
+
+def _lock_timeout_reason(stem: str, error: BaseException | None) -> str:
+    """The reason for a lock that stayed busy during the step `stem` names: the file and the wait named when the error says them."""
+    name, seconds = _parse_lock_timeout(error)
+    file = _REASON_FILES.get(name or "", "a file this step needed")
+    if stem == _NAMING_UNFINISHED:
+        return (
+            f"another part of the app was using {file} for {_lock_wait_phrase(seconds, 'this step')}, so it stopped there. "
+            f"{_LOCK_NAMING_TAIL}"
+        )
+    return (
+        f"another part of the app was using {file} for {_lock_wait_phrase(seconds, 'this call')}, so your change was not "
+        f"applied. {_LOCK_STEP_RETRY}{_LOCK_CHANGE_TAIL}"
+    )
+
+
+def _busy_text(error: BaseException | None) -> str:
+    """The text for a state lock that stayed busy: nothing was changed; the file and the wait named when the error says them."""
+    name, seconds = _parse_lock_timeout(error)
+    file = _BUSY_FILES.get(name or "", "a file this call needed")
+    return (
+        f"another part of the app was using {file} for {_lock_wait_phrase(seconds, 'this call')}, so nothing was changed. "
+        f"{_LOCK_STEP_RETRY}{_LOCK_BUSY_TAIL}"
+    )
+
+
 # The one reason table, keyed by the class of the error caught (never by a guess at which step raised it), most specific class
-# first: `ShutdownDeferred` and `ProviderAuthDeferred` are `ThrottleDeferred`s, and `LockTimeoutError` is an `OSError`.
-_REASONS: tuple[tuple[type[BaseException], str], ...] = (
+# first: `ShutdownDeferred` and `ProviderAuthDeferred` are `ThrottleDeferred`s, and `LockTimeoutError` is an `OSError`. A row
+# is the reason text, or, for a lock timeout, the function of the stem and the error that builds it. A plain `ThrottleDeferred`
+# has no row: nothing on the accept, revise or name path raises one (`provider.generate` raises only the two subclasses), so it
+# would get the unexpected-error row.
+_REASONS: tuple[tuple[type[BaseException], str | Callable[[str, BaseException | None], str]], ...] = (
     (ShutdownDeferred, "the app is shutting down."),
     (ProviderAuthDeferred, "background work needs the login renewed."),
-    (ThrottleDeferred, "background work was paused, so you can make the same call again later."),
-    (LockTimeoutError, "something you needed was busy for too long, so you can make the same call again in a moment."),
+    (LockTimeoutError, _lock_timeout_reason),
     (sqlite3.Error, "your memory database could not be opened or read."),
     (OSError, "something could not be read or saved."),
 )
 _REASON_UNEXPECTED = "an unexpected error happened."
 
 
-def _reason_for(error: type[BaseException]) -> str:
-    """The plain reason for an error class: the first row of `_REASONS` it belongs to, else the unexpected-error row."""
+def _reason_for(error: type[BaseException], stem: str, exc: BaseException | None = None) -> str:
+    """The plain reason for an error class: the first row of `_REASONS` it belongs to, else the unexpected-error row.
+
+    `stem` and `exc` (the exception itself, when there is one) let the lock-timeout row name the file and the wait.
+    """
     for cls, reason in _REASONS:
         if issubclass(error, cls):
-            return reason
+            return reason(stem, exc) if callable(reason) else reason
     return _REASON_UNEXPECTED
 
 
@@ -86,6 +156,8 @@ def _step_failed(
     outcome: HookOutcome | None = None,
 ) -> dict[str, Any]:
     """The error result for a step that failed: `stem` and the reason for the error's class; the detail goes to the log only.
+
+    The exception is passed on to the reason so that a lock timeout can name the file and the wait from its message.
 
     `exc` is an exception the step raised. `outcome` is the `HookOutcome` `fold_change` returns when the engine swallowed a
     failure: its `failure` class (`LockTimeoutError`, `OSError` for a failed write or a failed queue append, or `Exception`
@@ -117,7 +189,7 @@ def _step_failed(
             step,
             outcome.file if outcome is not None and outcome.file else "none named",
         )
-    return {"error": f"{stem}: {_reason_for(error_class)}"}
+    return {"error": f"{stem}: {_reason_for(error_class, stem, exc)}"}
 
 
 def _utcnow() -> datetime:
@@ -323,10 +395,5 @@ def _change_current_gap(persona_dir: Path, change: Callable[[Gap], None]) -> dic
             save(persona_dir, SelfModelState(current_gap=state.current_gap, gap_history=state.gap_history))
     except LockTimeoutError as exc:
         logger.warning("reconcile_self_read: %s; nothing was changed", exc)
-        return {
-            "error": (
-                "another update was saving the self-model state the whole time this call waited, so nothing was "
-                "changed. Make the same call again in a moment."
-            )
-        }
+        return {"error": _busy_text(exc)}
     return None
