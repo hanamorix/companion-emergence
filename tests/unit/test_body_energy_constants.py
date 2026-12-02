@@ -9,7 +9,10 @@ def test_the_scalar_constants_have_the_spec_values() -> None:
     assert dev_constants.BODY_ENERGY_BASELINE == 6.5
     assert (dev_constants.BODY_ENERGY_MIN, dev_constants.BODY_ENERGY_MAX) == (1.0, 10.0)
     assert dev_constants.BODY_ENERGY_CURVE_END == 0.2
-    assert dev_constants.BODY_ENERGY_STEP == 0.375
+    assert dev_constants.BODY_ENERGY_MESSAGE_COST == 0.075
+    assert dev_constants.BODY_ENERGY_MODIFIER_SIZE == 10
+    assert isinstance(dev_constants.BODY_ENERGY_MODIFIER_SIZE, int)
+    assert not hasattr(dev_constants, "BODY_ENERGY_STEP")
     assert dev_constants.BODY_ENERGY_HER_MESSAGE_WEIGHT == 1.0
     assert dev_constants.BODY_ENERGY_USER_MESSAGE_WEIGHT == 0.5
     assert dev_constants.BODY_ENERGY_DRIFT_STEP == 0.1753

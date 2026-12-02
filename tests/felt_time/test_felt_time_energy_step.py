@@ -67,8 +67,8 @@ def test_the_step_is_saved_with_the_tick_and_survives_a_reload(tmp_path):
     ft = FeltTime(persona_dir=tmp_path)
     start = ft.interval_start(T0, 900.0)
     ft.tick(_ctx(T0, _inputs(start, short={"joy": 3.5, "peace": 8.0}, messages=[HER])))
-    expected = 6.5 - 0.375 * energy.curve(6.5)
-    assert expected == pytest.approx(6.5 - 0.375 * 0.96049, abs=1e-5)  # the curve at 6.5, spec A4
+    expected = 6.5 - 0.075 * energy.curve(6.5)  # no saved feelings yet: lh = dh = 0, M = 1, the plain drain
+    assert expected == pytest.approx(6.5 - 0.07204, abs=5e-6)  # spec A8: hers at 6.5
     state = ft.get_state()
     assert state.energy_level == pytest.approx(expected, abs=1e-12)
     assert state.energy_long_weight == 1.0
@@ -104,15 +104,32 @@ def test_the_saved_feelings_are_a_new_dict_and_the_old_one_is_not_mutated(tmp_pa
     assert before == {"joy": 1.0}
 
 
-def test_the_next_heartbeats_x_comes_from_the_values_the_last_one_saved(tmp_path):
+def test_the_next_heartbeats_lh_comes_from_the_values_the_last_one_saved(tmp_path):
     ft = FeltTime(persona_dir=tmp_path)
     ft.tick(_ctx(T0, _inputs(ft.interval_start(T0, 900.0), short={"joy": 2.0})))
     assert ft.get_state().energy_feelings == {"joy": 2.0}
     level = ft.get_state().energy_level
     later = T0 + timedelta(seconds=900)
     ft.tick(_ctx(later, _inputs(ft.interval_start(later, 900.0), short={"joy": 5.0}, messages=[HER])))
-    # X = (5 - 2) / 10 = 0.3: the bracket 0.3 - 0.375 is a drop, scaled by the curve at the start level.
-    assert ft.get_state().energy_level == pytest.approx(level - 0.075 * energy.curve(level), abs=1e-9)
+    # lh = (5 - 2) / 10 = 0.3: M = 1 - 10 x 0.3 = -2, n = +0.15: her message is a small rise, scaled by the curve at the start level.
+    assert ft.get_state().energy_level == pytest.approx(level + 0.15 * energy.curve(level), abs=1e-9)
+    assert ft.get_state().energy_level > level
+
+
+def test_a_second_step_with_the_same_inputs_reads_no_rise_and_gives_the_plain_drain(tmp_path):
+    # Spec 1.10 / builder note 22: once a step overwrote the saved values, a step that sees the same feelings reads lh = dh = 0.
+    ft = FeltTime(persona_dir=tmp_path)
+    ft.tick(_ctx(T0, _inputs(ft.interval_start(T0, 900.0), short={"joy": 2.0})))
+    later = T0 + timedelta(seconds=900)
+    same = _inputs(ft.interval_start(later, 900.0), short={"joy": 5.0}, messages=[HER])
+    ft.tick(_ctx(later, same))
+    level = ft.get_state().energy_level
+    assert ft.get_state().energy_feelings == {"joy": 5.0}
+    again = later + timedelta(seconds=900)
+    ft.tick(_ctx(again, _inputs(ft.interval_start(again, 900.0), short={"joy": 5.0}, messages=[HER])))
+    # M = 1: her message is the plain drain 0.075 x m(level), and the drift (the level is above 6.5) takes it back to 6.5.
+    assert level > 6.5
+    assert ft.get_state().energy_level == pytest.approx(6.5 - 0.075 * energy.curve(level), abs=1e-9)
 
 
 def test_a_heartbeat_with_no_messages_still_overwrites_the_saved_feelings(tmp_path):
@@ -123,7 +140,7 @@ def test_a_heartbeat_with_no_messages_still_overwrites_the_saved_feelings(tmp_pa
     assert ft.get_state().energy_feelings == {"joy": 7.0}
 
 
-def test_recovery_pending_keeps_the_saved_feelings_and_steps_without_x(tmp_path):
+def test_recovery_pending_keeps_the_saved_feelings_and_the_message_takes_the_plain_drain(tmp_path):
     ft = FeltTime(persona_dir=tmp_path)
     ft.tick(_ctx(T0, _inputs(ft.interval_start(T0, 900.0), short={"joy": 2.0})))
     saved = ft.get_state().energy_feelings
@@ -131,7 +148,8 @@ def test_recovery_pending_keeps_the_saved_feelings_and_steps_without_x(tmp_path)
     ft.tick(_ctx(later, _inputs(ft.interval_start(later, 900.0), short={}, messages=[HER])))
     assert ft.get_state().energy_feelings == {"joy": 2.0}
     assert ft.get_state().energy_feelings is not saved  # a copy
-    assert ft.get_state().energy_level < 6.5  # the base cost still acts
+    # lh = dh = 0, M = 1: exactly the plain drain (S122); the saved joy 2.0 is not read as a fall or a rise
+    assert ft.get_state().energy_level == pytest.approx(6.5 - 0.075 * energy.curve(6.5), abs=1e-12)
 
 
 def test_closed_time_since_the_saved_tick_is_caught_up_in_the_same_tick(tmp_path):
@@ -146,7 +164,7 @@ def test_closed_time_since_the_saved_tick_is_caught_up_in_the_same_tick(tmp_path
     expected = 1.0
     for _ in range(32):  # eight hours: 31 caught-up heartbeats and the current one, drift only
         expected = energy.step_heartbeat(
-            expected, short={}, high=frozenset(), messages=(), x=0.0, multipliers=energy.UsedTo()
+            expected, short={}, messages=(), lh=0.0, dh=0.0, multipliers=energy.UsedTo()
         )
     assert ft.get_state().energy_level == pytest.approx(expected, abs=1e-12)
     assert expected == pytest.approx(3.7878, abs=5e-5)  # 32 drift steps of 0.1753 x m(E) from 1.0, spec 2.3 and A5

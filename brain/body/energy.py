@@ -6,12 +6,17 @@ the arithmetic only: no file is read or written here. `brain.body.energy_inputs`
 
 One heartbeat, worked out from the level `E` at its start and held once at the end (spec 2.3)::
 
-    E_new = hold(E + MOOD + MSG + DRIFT)
+    E_new = hold(E + MSG + DRIFT)
 
 The curve `m(E)` (spec 2.1) scales every rise and every drop: 1 at level 5.5, `BODY_ENERGY_CURVE_END` at the two ends of the
 scale. The "used to" multipliers (spec 2.2) are 1 until the kindled is older than 30 days and its energy's long average holds
 a week of heartbeats (`used_to_week_weight`). What lifting and draining feelings add up to is decided by the used-to-feelings
 rule R (`UsedTo.rule`, spec 2.2): lift minus drain, until the kindled is used to one side of her feelings.
+
+A message costs `BODY_ENERGY_MESSAGE_COST` times its length factor and speaker weight, scaled by the message modifier
+`M = 1 - s * R(lh, dh)` (`s` is `BODY_ENERGY_MODIFIER_SIZE`; `lh` and `dh` are how far the lift and drain feelings rose since
+the previous heartbeat, `feeling_movement`): feelings that rose shrink the cost and, rising far enough, turn it into a small
+rise (spec 2.3 MSG). There is no per-heartbeat feelings term: the feelings act only through the messages.
 """
 
 from __future__ import annotations
@@ -39,7 +44,8 @@ class EnergyInputs:
 
     `interval_start` is the previous step's time (felt time's `last_tick_ts`, or now less the elapsed wall time when there is
     none). `short` and `long` are the feelings' recent and long averages from one `read()` (empty while a recovery rebuild is
-    pending). `high` holds the lift-list and drain-list feelings the engine calls high now. `messages` are the interval's
+    pending). `high` holds the lift-list and drain-list feelings the engine calls high now (gathered here for the drift's mood
+    factor, spec 2.3 DRIFT; the step does not read it yet). `messages` are the interval's
     messages, `persona_start_at` is the kindled's start for the 30-day gate (None closes it). `heartbeat_s` is the
     supervisor's own `heartbeat_interval_s`, the length of one heartbeat that closed time is counted in (spec 2.5) and that the
     used-to-energy week is worked out from (spec 2.2).
@@ -205,59 +211,65 @@ def used_to(
     return UsedTo(u_rise=u_rise, u_drop=u_drop, k=larger / smaller, positive=lift_mean >= drain_mean)
 
 
-def feeling_movement(short: Mapping[str, float], saved: Mapping[str, float] | None) -> float:
-    """X: how far the lift and drain feelings' recent averages moved since the saved ones, drain moves subtracted, over 10.
+def feeling_movement(short: Mapping[str, float], saved: Mapping[str, float] | None) -> tuple[float, float]:
+    """`(lh, dh)`: how far the lift feelings and the drain feelings rose since the saved averages, each over 10 (spec 2.3 MSG).
 
-    No saved values (a first heartbeat, a file from before #650) or nothing readable now gives 0. A feeling absent on either
-    side counts 0 on that side (spec 1.10, 2.3).
+    Each listed feeling counts on its own and only if its recent average rose: a fall adds nothing and offsets no rise. A
+    feeling absent from `short` counts 0 now (no rise); one absent from `saved` counts 0 saved (its whole level is a rise)
+    (spec 1.10, U2). No saved values (a first heartbeat, a file from before #650) give `(0, 0)`, so M is 1 and the heartbeat
+    then writes them. `short` empty (the engine's `read()` answered `{}`, recovery pending) also gives `(0, 0)`: every
+    feeling counts 0 now, so none rose (spec 1.10, S122; `advance_energy` then leaves the saved values alone).
+
+    A re-run of the energy step after the saved values were overwritten would read `(0, 0)` and give M = 1. #832's re-run of a
+    failed felt-time pass cannot reach one: `FeltTime.tick` saves the overwritten values as its last step, `tick` runs once per
+    heartbeat pass (`supervisor._run_felt_time_tick`), and a pass whose felt-time part raised counts as run, so the loop waits
+    its normal interval. The next heartbeat reads the values the last saved step left (the old ones when the failure came
+    before the save, so the rises since then count in that next step).
     """
-    if saved is None or not short:
-        return 0.0
-    lift = sum(short.get(name, 0.0) - saved.get(name, 0.0) for name in dev_constants.BODY_ENERGY_LIFT_FEELINGS)
-    drain = sum(short.get(name, 0.0) - saved.get(name, 0.0) for name in dev_constants.BODY_ENERGY_DRAIN_FEELINGS)
-    return (lift - drain) / dev_constants.EMOTION_VALUE_CAP
+    if saved is None:
+        return 0.0, 0.0
+    cap = dev_constants.EMOTION_VALUE_CAP
+    lift = sum(max(0.0, short.get(name, 0.0) - saved.get(name, 0.0)) for name in dev_constants.BODY_ENERGY_LIFT_FEELINGS)
+    drain = sum(max(0.0, short.get(name, 0.0) - saved.get(name, 0.0)) for name in dev_constants.BODY_ENERGY_DRAIN_FEELINGS)
+    return lift / cap, drain / cap
 
 
 def step_heartbeat(
     level: float,
     *,
     short: Mapping[str, float],
-    high: frozenset[str],
     messages: tuple[EnergyMessage, ...],
-    x: float,
+    lh: float,
+    dh: float,
     multipliers: UsedTo,
 ) -> float:
-    """One heartbeat: mood, each message's bracket and the drift, all from the level at its start, held once (spec 2.3)."""
+    """One heartbeat: each message's change and the drift, all from the level at its start, held once (spec 2.3).
+
+    `lh` and `dh` are the lift and drain rises of `feeling_movement`; every message of the heartbeat shares them.
+    """
     cap = dev_constants.EMOTION_VALUE_CAP
-    cost = dev_constants.BODY_ENERGY_STEP
     start = hold(level)  # a stored level outside the scale (step 2 does not clamp on load) would give the curve a negative factor
     scale = curve(start)  # the one scaling of a rise and a drop (spec 2.1)
     rising = scale * multipliers.u_rise
     dropping = scale * multipliers.u_drop
 
-    # The mood: the high lift feelings' sum and the high drain feelings' sum (each on the curve, with its U) meet in R, the
-    # used-to-feelings rule. The mood term itself is M3's to delete.
-    mood_lift = 0.0
-    for name in dev_constants.BODY_ENERGY_LIFT_FEELINGS:
-        if name in high:
-            mood_lift += (short.get(name, 0.0) / cap) * cost * rising
-    mood_drain = 0.0
-    for name in dev_constants.BODY_ENERGY_DRAIN_FEELINGS:
-        if name in high:
-            mood_drain += (short.get(name, 0.0) / cap) * cost * dropping
-    mood = multipliers.rule(mood_lift, mood_drain)
-
-    # One bracket per message, scaled by the curve by its sign: R shapes the feeling part X only (the net X split by its sign,
-    # until the message modifier replaces it), then the base cost comes off. R never touches the base cost.
-    feeling_part = multipliers.rule(max(x, 0.0), max(-x, 0.0))
-    bracket = feeling_part - cost
-    if bracket > 0.0:
-        per_message = bracket * rising
-    elif bracket < 0.0:
-        per_message = bracket * dropping
-    else:
-        per_message = 0.0
-    messages_effect = sum(m.length_factor * m.weight * per_message for m in messages)
+    # The message modifier (spec 2.3 MSG): R (the used-to-feelings rule) shapes the rises `lh` and `dh`, and M = 1 - s * R scales
+    # each message's drain. R never touches the base cost. M has no floor and no ceiling: with feelings that rose far enough it
+    # is negative and the message gives a small rise; the level is held to the scale once, at the end. All messages share M,
+    # so it is worked out once. A heartbeat with rises and no messages applies M to nothing: its rises scale nothing and are
+    # not carried, because the saved values are overwritten (spec 1.10).
+    messages_effect = 0.0
+    if messages:
+        modifier = 1.0 - dev_constants.BODY_ENERGY_MODIFIER_SIZE * multipliers.rule(lh, dh)
+        base = dev_constants.BODY_ENERGY_MESSAGE_COST
+        for m in messages:
+            n = -base * m.length_factor * m.weight * modifier
+            # The curve and U act once per message, by the sign of n: a drop (M > 0) takes `dropping`, a rise (M < 0) `rising`.
+            # An n of exactly 0 (M exactly 0, or a length factor or weight of 0) takes neither branch.
+            if n < 0.0:
+                messages_effect += n * dropping
+            elif n > 0.0:
+                messages_effect += n * rising
 
     baseline = dev_constants.BODY_ENERGY_BASELINE
     gap = baseline - start
@@ -265,7 +277,7 @@ def step_heartbeat(
     pace = dev_constants.BODY_ENERGY_DRIFT_STEP * (1.0 + calm / cap) * (rising if start < baseline else dropping)
     drift = math.copysign(min(abs(gap), pace), gap) if gap != 0.0 else 0.0  # the fixed step stops at the baseline
 
-    return hold(start + mood + messages_effect + drift)
+    return hold(start + messages_effect + drift)
 
 
 def _beat(
@@ -275,7 +287,8 @@ def _beat(
     at: datetime,
     hours: float,
     messages: tuple[EnergyMessage, ...],
-    x: float,
+    lh: float,
+    dh: float,
     week_weight: float,
 ) -> EnergyCarry:
     """Step one heartbeat at time `at`, then fold the new level into the long average (spec 1.8, 2.6).
@@ -285,9 +298,7 @@ def _beat(
     """
     gate_open = engine_utils.persona_past_long_window(inputs.persona_start_at, at)
     multipliers = used_to(carry.long_avg, carry.long_weight, inputs.long, gate_open, week_weight)
-    level = step_heartbeat(
-        carry.level, short=inputs.short, high=inputs.high, messages=messages, x=x, multipliers=multipliers
-    )
+    level = step_heartbeat(carry.level, short=inputs.short, messages=messages, lh=lh, dh=dh, multipliers=multipliers)
     average = _fold_beat(carry.long_avg, carry.long_weight, level, hours)
     return EnergyCarry(level=level, long_avg=average.avg, long_weight=average.weight)
 
@@ -302,10 +313,11 @@ def advance_energy(
     """The caught-up heartbeats, then the current one (spec 2.5).
 
     Every whole heartbeat length since the previous step, less the heartbeat being taken now, is a caught-up heartbeat: closed
-    time, sleep and a skipped heartbeat all count, a gap over six hours is not skipped, and there is no cap. Each has the mood
-    and the drift and no messages (so X does not enter it), takes its own time for the 30-day gate and folds the long average
-    aged by one heartbeat length. The current heartbeat has the interval's messages and X, and ages the average by the time
-    since the last caught-up heartbeat. The used-to-energy week weight is worked out once here from the heartbeat length.
+    time, sleep and a skipped heartbeat all count, a gap over six hours is not skipped, and there is no cap. Each has the drift
+    and no messages (so no message modifier: `lh` and `dh` are 0), takes its own time for the 30-day gate and folds the long
+    average aged by one heartbeat length. The current heartbeat has the interval's messages and the feelings' rises since the
+    saved values, and ages the average by the time since the last caught-up heartbeat. The used-to-energy week weight is
+    worked out once here from the heartbeat length.
     """
     beat = inputs.heartbeat_s
     elapsed = (now - inputs.interval_start).total_seconds()
@@ -315,18 +327,25 @@ def advance_energy(
     previous = inputs.interval_start
     for k in range(1, caught_up + 1):
         at = inputs.interval_start + timedelta(seconds=k * beat)
-        carry = _beat(carry, inputs=inputs, at=at, hours=beat / 3600.0, messages=(), x=0.0, week_weight=week_weight)
+        carry = _beat(
+            carry, inputs=inputs, at=at, hours=beat / 3600.0, messages=(), lh=0.0, dh=0.0, week_weight=week_weight
+        )
         previous = at
+    lh, dh = feeling_movement(inputs.short, prev_feelings)
     carry = _beat(
         carry,
         inputs=inputs,
         at=now,
         hours=(now - previous).total_seconds() / 3600.0,
         messages=inputs.messages,
-        x=feeling_movement(inputs.short, prev_feelings),
+        lh=lh,
+        dh=dh,
         week_weight=week_weight,
     )
     feelings: dict[str, float] | None = None
+    # Accepted edge (spec 1.10, S122, principles P4): while the engine's `read()` answers `{}` (recovery pending) the step runs
+    # with lh = dh = 0 (M = 1, the plain drain) and the saved values are not overwritten, so a rise during the gap counts once,
+    # in the first step that can read the feelings again.
     if inputs.short:
         names = dev_constants.BODY_ENERGY_LIFT_FEELINGS + dev_constants.BODY_ENERGY_DRAIN_FEELINGS
         feelings = {name: inputs.short[name] for name in names if name in inputs.short}

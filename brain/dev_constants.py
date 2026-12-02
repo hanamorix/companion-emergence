@@ -552,8 +552,13 @@ BODY_ENERGY_MAX: float = 10.0
 # The curve that scales every rise and drop (a message's change and the drift): 1 at level 5.5, falling to this value at the two
 # ends of the scale (level 1 and level 10), a bell between them.
 BODY_ENERGY_CURVE_END: float = 0.2
-# The base cost of one average-length message, before the speaker weight and the curve.
-BODY_ENERGY_STEP: float = 0.375
+# The base cost of one average-length message, before its length factor, the speaker weight, the message modifier and the
+# curve: the only message cost.
+BODY_ENERGY_MESSAGE_COST: float = 0.075
+# The message modifier's size `s` (spec 2.3 MSG): a message's cost is scaled by M = 1 - s x R(lh, dh), where lh and dh are how
+# far the lift and drain feelings rose since the last heartbeat, each over 10. At 10 a lift of 3 points on one feeling turns the
+# cost into a small rise.
+BODY_ENERGY_MODIFIER_SIZE: int = 10
 # Speaker weights of a message's effect: hers and the user's.
 BODY_ENERGY_HER_MESSAGE_WEIGHT: float = 1.0
 BODY_ENERGY_USER_MESSAGE_WEIGHT: float = 0.5

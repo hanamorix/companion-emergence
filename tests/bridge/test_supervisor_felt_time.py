@@ -368,13 +368,50 @@ def test_run_felt_time_tick_steps_body_energy_from_the_interval_and_saves_it(
         heartbeat_interval_s=900.0,
     )
     saved = _json.loads((tmp_path / "felt_time_state.json").read_text())
-    # Her only message: length factor 1, speaker weight 1, X = 0 (no saved feelings): the base cost at 6.5.
+    # Her only message: length factor 1, speaker weight 1, lh = dh = 0 (no saved feelings): the base cost at 6.5.
     from brain.body.energy import curve
 
-    assert saved["energy_level"] == pytest.approx(6.5 - 0.375 * curve(6.5), abs=1e-9)
-    assert saved["energy_level"] == pytest.approx(6.5 - 0.375 * 0.96049, abs=1e-5)  # the curve at 6.5, spec A4
+    assert saved["energy_level"] == pytest.approx(6.5 - 0.075 * curve(6.5), abs=1e-9)
+    assert saved["energy_level"] == pytest.approx(6.5 - 0.07204, abs=5e-6)  # spec A8: hers at 6.5
     assert saved["energy_feelings"] == {"joy": 3.0}
     assert saved["energy_long_weight"] == 1.0
+
+
+def test_run_felt_time_tick_a_feeling_that_rose_since_the_saved_values_turns_her_message_into_a_rise(
+    tmp_path: Path, emotion_engine_stub
+) -> None:
+    """The through-path of the message modifier (#650 spec 2.3, 1.10): pass 1 saves joy 3.0, pass 2 sees joy 6.0 and a message."""
+    import json as _json
+    from datetime import UTC, datetime
+
+    from brain.body.energy import curve
+    from brain.bridge.supervisor import _run_felt_time_tick
+    from brain.emotion.engine import Reading
+    from brain.ingest.buffer import ingest_turn
+
+    def run_pass() -> dict:
+        _run_felt_time_tick(
+            tmp_path,
+            wall_clock_s_since_last=900.0,
+            heartbeats_since_last=1,
+            chat_turns_since_last=1,
+            reflex_firings_since_last=0,
+            heartbeat_interval_s=900.0,
+        )
+        return _json.loads((tmp_path / "felt_time_state.json").read_text())
+
+    emotion_engine_stub.readings = {"joy": Reading(short=3.0, long=3.0, difference=0.0, shift=0)}
+    first = run_pass()
+    assert first["energy_level"] == 6.5 and first["energy_feelings"] == {"joy": 3.0}
+    ingest_turn(
+        tmp_path,
+        {"session_id": "sess_a", "speaker": "assistant", "text": "a few words in a reply", "ts": datetime.now(UTC).isoformat()},
+    )
+    emotion_engine_stub.readings = {"joy": Reading(short=6.0, long=3.0, difference=0.0, shift=0)}
+    second = run_pass()
+    # lh = (6 - 3) / 10 = 0.3: M = -2, her message gives +0.15 x m(6.5) (a small rise), not the plain drain
+    assert second["energy_level"] == pytest.approx(6.5 + 0.15 * curve(6.5), abs=1e-9)
+    assert second["energy_feelings"] == {"joy": 6.0}
 
 
 def test_run_felt_time_tick_hands_the_supervisors_heartbeat_interval_to_the_energy_inputs(
@@ -405,7 +442,7 @@ def test_run_felt_time_tick_hands_the_supervisors_heartbeat_interval_to_the_ener
 
 
 class _NoFeelingsEngine:
-    """An engine that reads nothing (recovery pending): the energy step then has no mood and no feeling movement."""
+    """An engine that reads nothing (recovery pending): the energy step then has no feeling rises (lh = dh = 0)."""
 
     def read(self) -> dict:
         return {}
