@@ -372,6 +372,7 @@ def test_run_felt_time_tick_steps_body_energy_from_the_interval_and_saves_it(
     from brain.body.energy import curve
 
     assert saved["energy_level"] == pytest.approx(6.5 - 0.375 * curve(6.5), abs=1e-9)
+    assert saved["energy_level"] == pytest.approx(6.5 - 0.375 * 0.96049, abs=1e-5)  # the curve at 6.5, spec A4
     assert saved["energy_feelings"] == {"joy": 3.0}
     assert saved["energy_long_weight"] == 1.0
 

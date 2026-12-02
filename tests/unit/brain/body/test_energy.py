@@ -220,6 +220,10 @@ def test_the_level_stays_on_the_scale_and_a_stored_level_off_the_scale_is_held_f
     # Exact values: the stored level is held to the scale before anything is worked out (a negative curve would show here).
     assert _step(50.0) == pytest.approx(10.0 - 0.1753 * 0.2, abs=1e-12)
     assert _step(-3.0) == pytest.approx(1.0 + 0.1753 * 0.2, abs=1e-12)
+    # Each use site of the curve works from the held level: a rise bracket, a mood lift and a drop bracket, to exact values.
+    assert _step(-3.0, x=1.0, messages=[HER]) == pytest.approx(1.0 + (1.0 - 0.375) * 0.2 + 0.1753 * 0.2, abs=1e-12)
+    assert _step(-3.0, short={"joy": 8.0}, high={"joy"}) == pytest.approx(1.0 + 0.3 * 0.2 + 0.1753 * 0.2, abs=1e-12)
+    assert _step(100.0, messages=[HER]) == pytest.approx(10.0 - 0.375 * 0.2 - 0.1753 * 0.2, abs=1e-12)
 
 
 # ── A9, A23 the feeling movement X ─────────────────────────────────────────────────────────────────────────────────

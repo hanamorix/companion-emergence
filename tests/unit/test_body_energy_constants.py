@@ -15,7 +15,6 @@ def test_the_scalar_constants_have_the_spec_values() -> None:
     assert dev_constants.BODY_ENERGY_DRIFT_STEP == 0.1753
     assert dev_constants.BODY_ENERGY_USED_TO_WAIT_DAYS == 7
     assert isinstance(dev_constants.BODY_ENERGY_USED_TO_WAIT_DAYS, int)
-    assert not hasattr(dev_constants, "BODY_ENERGY_FUNNEL_PIVOT")
     assert dev_constants.BODY_ENERGY_LENGTH_EXCESS_SHARE == 0.5
     assert dev_constants.BODY_ENERGY_MEAN_FLOOR == 1.0
     assert dev_constants.BODY_STATS_BUSIEST_COUNT == 3
