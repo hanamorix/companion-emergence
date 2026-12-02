@@ -240,6 +240,10 @@ The product starts the claude CLI by its bare name. CI has no `claude`, so a tes
 
 A plain `pytest` leaves out tests marked `live` or `requires_claude_cli`, because on a machine with `claude` they spend subscription usage. To run them on purpose, pass your own `-m`, which replaces the default: `uv run pytest -m requires_claude_cli <path>`.
 
+## The front page is pinned
+
+`README.md` and the images in `docs/readme/` are pinned by sha256 in `docs/readme/PIN.sha256`, so a stale branch, a merge conflict resolved the wrong way, or an edit in passing can't quietly change or revert the GitHub front page. `tests/unit/scripts/test_check_readme_pin.py` fails on any difference (so CI, the release preflight and the release `validate` job do too), and `hooks/pre-push` checks the commit you push. When you mean to change the front page, make the change and run `python scripts/check_readme_pin.py --update` in the same commit; the pin's diff shows the reviewer it was deliberate. When the check is red and you didn't mean to touch the page, restore it: `git checkout origin/main -- README.md docs/readme/`.
+
 ## What Discord is for
 
 Discord is still useful, just not as the source of truth:
