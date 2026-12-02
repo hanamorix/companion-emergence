@@ -443,7 +443,7 @@ def test_persona_state_clears_felt_time_recovered_after_tick(tmp_path: Path) -> 
     persona_dir.mkdir()
     # Seed a dream log so load_or_recover triggers replay (replayed=True).
     (persona_dir / "dreams.log.jsonl").write_text(
-        '{"ts": "2026-05-17T20:00:00+00:00", "summary": "test"}\n'
+        '{"timestamp": "2026-05-17T20:00:00Z", "dream_id": "m-1"}\n'
     )
     # Construct via FeltTime (which calls load_or_recover internally).
     ft = FeltTime(persona_dir=persona_dir)

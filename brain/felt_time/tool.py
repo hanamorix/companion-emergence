@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.felt_time import FeltTime
+from brain.felt_time.anchors import _parse_ts
 from brain.felt_time.state import ANCHOR_TYPES
 
 
@@ -21,7 +22,12 @@ def _serialise_state(state) -> dict[str, Any]:
     now = datetime.now(UTC)
     anchors = {}
     for k, a in state.anchors.items():
-        anchor_dt = datetime.fromisoformat(a.ts)
+        # Parsed as UTC (#676 D10); a stored anchor whose ts no longer parses is omitted, as
+        # the prompt block skips it, rather than failing the whole tool. The next tick
+        # replaces it (D22).
+        anchor_dt = _parse_ts(a.ts)
+        if anchor_dt is None:
+            continue
         anchors[k] = {
             "ts": a.ts,
             "label": a.label,
