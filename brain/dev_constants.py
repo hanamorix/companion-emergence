@@ -389,6 +389,14 @@ SETTINGS_FILE_LOCK_POLL_S: float = 0.02
 # the wait must stay a few seconds at most.
 SELF_MODEL_LOCK_WAIT_S: float = SETTINGS_FILE_LOCK_WAIT_S
 
+# --- protected-folder identities lock wait (#704) ---------------------------
+# How long a file-guard check waits for <KINDLED_HOME>/files/protected_identities.json's lock before it skips
+# remembering a newly seen protected folder (`brain.files.protected_memory.remember`). A fixed 0.5 s, the owner's
+# choice (sheet S13): the guard runs on every write proposal, commit and file read, and inline in two async bridge
+# handlers, so a contended check may pause the bridge (S24, S25). Skipping only delays remembering to the next check;
+# the check itself still decides with the identities it read.
+PROTECTED_IDENTITIES_LOCK_WAIT_S: float = 0.5
+
 # --- embedding backfill scan cap (moved here, #531) --------------------------
 # Bounds how many candidate rows are even *examined* (read from `memories`)
 # in one tick: cheap (an indexed WHERE-clause row), independent of
@@ -538,3 +546,9 @@ FEELS_HIGH_FLOOR: float = 1.0
 # `engine.feels_high` per feeling, the old path compares to its fixed levels). Today's value, unchanged by S52 and S53 (they
 # replaced the feeling levels, not this count). Read at call time in `brain.body.state`.
 BODY_ENERGY_HIGH_COUNT: int = 6
+
+# The background-call counter (#799 step 1, `brain.bridge.call_counter`): how many local days of counts the file keeps
+# (today and the 29 before it), and how long a count waits for the file's lock before the call goes ahead uncounted.
+# Read at call time.
+BACKGROUND_CALLS_KEEP_DAYS: int = 30
+BACKGROUND_CALLS_LOCK_WAIT_S: float = 2.0

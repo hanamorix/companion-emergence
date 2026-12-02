@@ -124,6 +124,35 @@ def _resolve_persona_or_exit(arg: str | None) -> str:
 # - `nell works` shipped 2026-05-04
 
 
+def _usage_handler(args: argparse.Namespace) -> int:
+    """`nell usage`: background model calls per day for today and the 13 days before, from the counter (#799).
+
+    Reads ``<KINDLED_HOME>/usage/background_calls.json`` (never writes it). Each day shows its home-wide total and a row
+    per (persona, label, model). ``--hours`` adds today's 24 hourly totals.
+    """
+    from datetime import timedelta
+
+    from brain.bridge import call_counter
+
+    days = call_counter.read_counts().get("days", {})
+    today = call_counter._now().date()
+    print("background model calls (today and the 13 days before)")
+    for back in range(14):
+        day = (today - timedelta(days=back)).isoformat()
+        entry = days.get(day, {})
+        print(f"{day}  total {sum(entry.get('hours', []))}")
+        for persona, labels in sorted(entry.get("counts", {}).items()):
+            for label, models in sorted(labels.items()):
+                for model, n in sorted(models.items()):
+                    print(f"  {persona}  {label}  {model}  {n}")
+    if getattr(args, "hours", False):
+        hours = days.get(today.isoformat(), {}).get("hours", [0] * 24)
+        print(f"today's hours ({today.isoformat()})")
+        for hour, n in enumerate(hours):
+            print(f"  {hour:02d}:00  {n}")
+    return 0
+
+
 def _status_handler(args: argparse.Namespace) -> int:
     """Print local persona/bridge status without making provider calls or writes."""
     persona_dir = get_persona_dir(args.persona)
@@ -3094,6 +3123,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     status_sub.set_defaults(func=_status_handler)
 
+    usage_sub = subparsers.add_parser(
+        "usage",
+        help="Show background model calls per day (today and the 13 days before), by job, model and persona.",
+    )
+    usage_sub.add_argument("--hours", action="store_true", help="Also show today's hourly totals.")
+    usage_sub.set_defaults(func=_usage_handler)
+
     memory_sub = subparsers.add_parser(
         "memory",
         help="Inspect local persona memories safely.",
@@ -4084,11 +4120,14 @@ def _log_crash(exc: BaseException, argv: list[str] | None) -> None:
     import traceback
 
     try:
+        # Imported here, inside the try: the crash path imports as little as it can, and an import failure must not
+        # mask the crash.
+        from brain.health.json_io import append_text
+
         log_dir = get_log_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
-        with (log_dir / "cli-crash.log").open("a", encoding="utf-8") as f:
-            f.write(f"\n=== crash argv={argv} ===\n")
-            traceback.print_exception(type(exc), exc, exc.__traceback__, file=f)
+        text = f"\n=== crash argv={argv} ===\n" + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        append_text(log_dir / "cli-crash.log", text)  # one locked, fsynced write (#781)
     except Exception:
         pass  # never let crash-logging mask the original failure
 

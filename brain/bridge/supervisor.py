@@ -115,7 +115,7 @@ from brain.ingest.pipeline import (
 )
 from brain.initiate.review import _rest_state_from_energy, run_initiate_review_tick
 from brain.initiate.user_pattern import compute_user_presence
-from brain.memory import cost_series, floor_startup, recall_diagnostics, reranker
+from brain.memory import cost_series, embeddings, floor_startup, recall_diagnostics, reranker
 from brain.memory.embedding_backfill import (
     delete_legacy_embeddings_db as _delete_legacy_embeddings_db,
 )
@@ -1103,6 +1103,10 @@ def _build_gated_jobs(
         snapshot_paused_out: list[bool] = []
         try:
             with ExitStack() as stack:
+                # #839: the snapshot's extraction calls are background CLI calls, so they hold the slot. A denied slot
+                # skips the snapshot half only: the prune in `finally` still runs.
+                if not stack.enter_context(cli_throttle.background_slot()):
+                    return JobOutcome.SKIPPED
                 store = stack.enter_context(_tick_store())
                 hebbian = HebbianMatrix(persona_dir / "hebbian.db", integrity_check=False)
                 stack.callback(hebbian.close)
@@ -1173,6 +1177,11 @@ def _build_gated_jobs(
             return _embedding_backfill_has_work_probe(store)
 
     def _embedding_backfill_job() -> JobOutcome:
+        if embeddings.embedding_provider_not_ready():
+            # #833: the model is still being built on the background thread; this thread never waits for the download.
+            # The pass is skipped (not advanced) and the build is asked for again under the usual retry rule.
+            floor_startup.request_embedding_build()
+            return JobOutcome.SKIPPED
         with cli_throttle.background_slot() as slot, _tick_store() as store:
             if not slot:
                 return JobOutcome.SKIPPED
@@ -1197,11 +1206,11 @@ def _build_gated_jobs(
     )
 
     # 4b. floor bootstraps — name-recall fix S85 revised / S91 / S92 (spec §2).
-    # The COSINE bootstrap is computed at process start; the RERANK bootstrap on
+    # The COSINE bootstrap (and the embedding model's build, #833) is computed at process start; the RERANK bootstrap on
     # first need, in the background (`floor_startup.request_rerank_bootstrap`);
     # a failed one is retried in the background on each incoming message. These
     # two jobs are the lull-time RETRY path: a floor is due only while it is
-    # missing (no calibrated row, not cached), it was needed or its last attempt
+    # missing (no calibrated row, not cached; the cosine one is also due while the embedding model is not built), it was needed or its last attempt
     # failed (the rerank floor is never due just because the process started),
     # chat has happened since the failed attempt (`cli_throttle.
     # chat_activity_marker`; no time constants), and no bootstrap of that floor
@@ -1224,10 +1233,15 @@ def _build_gated_jobs(
                 return JobOutcome.SKIPPED
         return JobOutcome.COMPLETED
 
+    def _cosine_floor_job() -> JobOutcome:
+        # #833: the lull retry builds the embedding model (a 2.2 GB download) when it is not built, so it only starts the
+        # background thread that does and returns: this thread never waits for it. One at a time (the cosine claim).
+        return JobOutcome.COMPLETED if floor_startup.start_cosine_retry(persona_dir) is not None else JobOutcome.SKIPPED
+
     jobs.append(
         GatedJob(
             "cosine_floor_bootstrap",
-            run=lambda: _floor_bootstrap_job("cosine", floor_startup.run_cosine_floor),
+            run=_cosine_floor_job,
             has_work=lambda: _floor_bootstrap_due("cosine", floor_startup.cosine_floor_due),
         )
     )
@@ -1470,12 +1484,15 @@ def _build_gated_jobs(
         def _compaction_run() -> JobOutcome:
             from brain.chat.compaction import build_compaction_provider
 
-            paused = _run_compaction_tick(
-                persona_dir,
-                build_compaction_provider(persona_dir),
-                is_session_busy=is_session_busy,
-                should_pause=_between_items,
-            )
+            with cli_throttle.background_slot() as slot:  # #839: the folds are background CLI calls
+                if not slot:
+                    return JobOutcome.SKIPPED
+                paused = _run_compaction_tick(
+                    persona_dir,
+                    build_compaction_provider(persona_dir),
+                    is_session_busy=is_session_busy,
+                    should_pause=_between_items,
+                )
             return JobOutcome.PAUSED if paused else JobOutcome.COMPLETED
 
         jobs.append(
@@ -1511,9 +1528,12 @@ def _build_gated_jobs(
 
         # 11. daily calibration — calibration before self-tune (S43).
         def _calibration_run() -> JobOutcome:
-            ran = _run_calibration_tick(
-                persona_dir, is_session_busy=is_session_busy, should_pause=_between_items
-            )
+            with cli_throttle.background_slot() as slot:  # #839: the tie-breaks are background CLI calls
+                if not slot:
+                    return JobOutcome.SKIPPED
+                ran = _run_calibration_tick(
+                    persona_dir, is_session_busy=is_session_busy, should_pause=_between_items
+                )
             if ran is None:
                 return JobOutcome.PAUSED
             return JobOutcome.SKIPPED if ran is False else JobOutcome.COMPLETED
@@ -1556,13 +1576,16 @@ def _build_gated_jobs(
     if finalize_interval_s is not None:
 
         def _finalize_run() -> JobOutcome:
-            paused = _run_finalize_tick(
-                persona_dir,
-                build_tier_provider(persona_dir, TIER_BACKGROUND_HOUSEKEEPING),
-                event_bus,
-                finalize_after_hours=finalize_after_hours,
-                should_pause=_between_items,
-            )
+            with cli_throttle.background_slot() as slot:  # #839: the extractions are background CLI calls
+                if not slot:
+                    return JobOutcome.SKIPPED
+                paused = _run_finalize_tick(
+                    persona_dir,
+                    build_tier_provider(persona_dir, TIER_BACKGROUND_HOUSEKEEPING),
+                    event_bus,
+                    finalize_after_hours=finalize_after_hours,
+                    should_pause=_between_items,
+                )
             return JobOutcome.PAUSED if paused else JobOutcome.COMPLETED
 
         jobs.append(
@@ -1942,7 +1965,7 @@ def _derive_intensity_drivers(
 
     Chat activity uses a fixed 6 turns/h baseline for the supervisor
     tick window. Phase 9.2 follow-up will tighten to a rolling baseline
-    once weather_shift per-channel baselines are proven stable.
+    once `weather_shift.update_baseline` per-channel baselines are proven stable.
     """
     # Best-effort body strain from exhaustion / energy.
     body_strain = 0.0
@@ -2647,7 +2670,7 @@ def _run_narrative_memory_pass(
     from brain.forgetting.salience import score as forgetting_salience
 
     # Map felt-time anchor type -> JSONL filename (matches
-    # brain.felt_time.anchors._SOURCES; v1 skips weather_shift per spec).
+    # brain.felt_time.anchors._SOURCES for dream / growth / soul).
     anchor_sources: dict[str, tuple[str, str]] = {
         "dream": ("dreams.log.jsonl", "summary"),
         "growth": ("growth.log.jsonl", "title"),
@@ -2701,7 +2724,7 @@ def _run_narrative_memory_pass(
 
         Iterates the underlying JSONL once per source so we can pluck
         per-entry seed_memory_ids + lived_age_hours alongside the matched
-        anchor. v1 covers dream / growth / soul; weather_shift skipped.
+        anchor. Covers dream / growth / soul.
         """
         felt_anchors = anchors_scan_since(persona_dir, last_pass_ts)
         # Index felt anchors by (filename, idx_1based) for fast match.

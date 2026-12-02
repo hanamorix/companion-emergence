@@ -134,6 +134,27 @@ def _denying_slot(*, now=None):  # noqa: ARG001
     yield False
 
 
+def run_cosine_retry_inline(monkeypatch) -> None:
+    """The lull job `cosine_floor_bootstrap` only STARTS the background retry thread (#833). Tests that look at what the retry
+    does run it on the calling thread instead: the same claim, the same `_retry_body`, the chat-activity marker the bridge
+    registers; `None` (the job skips) when the claim is held."""
+    from brain.bridge import cli_throttle
+    from brain.memory import floor_startup
+
+    monkeypatch.setattr(floor_startup, "_marker_provider", lambda: cli_throttle.chat_activity_marker())
+
+    def _inline(persona_dir):
+        if not floor_startup.try_begin("cosine"):
+            return None
+        try:
+            floor_startup._retry_body("cosine", persona_dir)  # noqa: SLF001
+        finally:
+            floor_startup.end("cosine")
+        return object()
+
+    monkeypatch.setattr(floor_startup, "start_cosine_retry", _inline)
+
+
 @pytest.fixture
 def stubs(monkeypatch):
     """Replace every real job's LEAF work with a recorder (order list) and make
@@ -206,7 +227,8 @@ def stubs(monkeypatch):
         "cosine_floor_due",
         lambda _s, **_k: work["cosine_floor_bootstrap"],
     )
-    monkeypatch.setattr(supervisor.floor_startup, "run_cosine_floor", rec("cosine_floor_bootstrap"))
+    # The lull job only starts the background thread (#833): the recorder stands in for that start.
+    monkeypatch.setattr(supervisor.floor_startup, "start_cosine_retry", rec("cosine_floor_bootstrap", object()))
     monkeypatch.setattr(
         supervisor.floor_startup,
         "rerank_floor_due",
@@ -576,8 +598,11 @@ def test_c6_skip_leaves_every_cadence_file_byte_identical_and_still_due(tmp_path
 
 def test_c6_inner_slot_denial_is_a_skip_not_a_run(tmp_path, stubs, monkeypatch):
     """Jobs holding their own authoritative slot (pass 2, embedding backfill,
-    the extraction backfill, maintenance, interest sweep, self-tune) that lose
-    the race after the central peek report SKIPPED: no work, no cadence advance."""
+    the extraction backfill, maintenance, interest sweep, self-tune, and since
+    #839 the session snapshot, compaction, calibration and finalize) that lose
+    the race after the central peek report SKIPPED: no work, no cadence advance.
+    (The cosine lull job takes no slot since #833: it only starts the background
+    thread, which is no Claude call, like the start-up thread.)"""
     persona_dir = _persona(tmp_path)
     _seed_all_overdue(persona_dir)
     monkeypatch.setattr(supervisor.cli_throttle, "background_slot", _denying_slot)
@@ -586,20 +611,70 @@ def test_c6_inner_slot_denial_is_a_skip_not_a_run(tmp_path, stubs, monkeypatch):
     skipped = {d.job for d in decisions if d.action == "skipped"}
     assert skipped == {
         "pass2",
+        "session_snapshot_prune",
         "embedding_backfill",
-        "cosine_floor_bootstrap",
         "rerank_floor_bootstrap",
         "rerank_width_remeasure",
         "rerank_ram_figure",
         "extraction_backfill",
         "maintenance",
         "interest_sweep",
+        "compaction",
+        "daily_calibration",
         "weekly_selftune",
+        "finalize",
     }
+    for name in ("session_snapshot_prune", "compaction", "daily_calibration", "finalize"):
+        assert name not in stubs.order, name  # its model work never started
     after = _snapshot_bytes(persona_dir)
-    for name in ("maintenance", "interest_sweep", "weekly_selftune"):
+    for name in ("maintenance", "interest_sweep", "compaction", "daily_calibration", "weekly_selftune", "finalize"):
         filename = INTERVAL_JOBS[name][0]
         assert after[filename] == before[filename], name
+
+
+def test_c6_a_denied_snapshot_slot_still_prunes_empty_sessions(tmp_path, stubs, monkeypatch):
+    """#839: the snapshot half needs the slot, but the prune is indivisible (once per pass), so it runs without one."""
+    persona_dir = _persona(tmp_path)
+    pruned: list[int] = []
+    monkeypatch.setattr(supervisor, "prune_empty_sessions", lambda **_k: pruned.append(1) or [])
+    monkeypatch.setattr(supervisor.cli_throttle, "background_slot", _denying_slot)
+    (job,) = [j for j in _real_jobs(persona_dir) if j.name == "session_snapshot_prune"]
+    assert job.run() is JobOutcome.SKIPPED
+    assert "session_snapshot_prune" not in stubs.order and pruned == [1]
+
+
+@pytest.mark.parametrize(
+    ("job_name", "leaf", "ret"),
+    [
+        ("session_snapshot_prune", "snapshot_stale_sessions", []),
+        ("compaction", "_run_compaction_tick", False),
+        ("daily_calibration", "_run_calibration_tick", True),
+        ("finalize", "_run_finalize_tick", False),
+    ],
+)
+def test_c6_the_model_work_of_each_job_runs_while_it_holds_the_slot(tmp_path, stubs, monkeypatch, job_name, leaf, ret):
+    """#839: these four make background CLI calls, so their work runs inside `cli_throttle.background_slot()`."""
+    persona_dir = _persona(tmp_path)
+    held = [False]
+    seen: list[bool] = []
+
+    @contextmanager
+    def _held_slot(*, now=None):  # noqa: ARG001
+        held[0] = True
+        try:
+            yield True
+        finally:
+            held[0] = False
+
+    def _leaf(*_a, **_k):
+        seen.append(held[0])
+        return ret
+
+    monkeypatch.setattr(supervisor.cli_throttle, "background_slot", _held_slot)
+    monkeypatch.setattr(supervisor, leaf, _leaf)
+    (job,) = [j for j in _real_jobs(persona_dir) if j.name == job_name]
+    job.run()
+    assert seen == [True]
 
 
 def test_c6_calibration_deferred_for_a_busy_session_does_not_advance(tmp_path, stubs, monkeypatch):

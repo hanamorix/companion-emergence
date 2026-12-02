@@ -55,7 +55,14 @@ from pydantic import BaseModel, Field, StrictBool
 
 from brain import __version__ as _brain_version
 from brain import tunables
-from brain.bridge import cli_throttle, events, model_error, provider_auth, shutdown_progress
+from brain.bridge import (
+    call_counter,
+    cli_throttle,
+    events,
+    model_error,
+    provider_auth,
+    shutdown_progress,
+)
 from brain.bridge.chat import (
     ChatMessage,
     ChatResponse,
@@ -234,6 +241,17 @@ def _word_chunks(text: str) -> list[str]:
     return re.findall(r"\S+|\s+", text)
 
 
+def _remember_protected(persona_dir: Path) -> None:
+    """Bridge start (#704, S5): remember both file guards' protected folders once, so one seen here and moved before any
+    guard check is still known. Runs in a worker thread (S20). Never raises."""
+    try:
+        from brain.files import protected_memory, read_guard, write_guard
+
+        protected_memory.remember([*write_guard.protected_folders(persona_dir), *read_guard.protected_folders(persona_dir)])
+    except Exception:  # noqa: BLE001 - a start step must not stop the bridge
+        logger.warning("bridge start: could not remember the protected folders", exc_info=True)
+
+
 async def _idle_watcher(state: BridgeAppState, idle_shutdown_seconds: float) -> None:
     """Background task that triggers graceful shutdown after idle threshold.
 
@@ -405,9 +423,13 @@ class _StreamingProxy:
     send reply_chunk frames in real time — while memory recall, tool dispatch,
     and buffer persistence still go through the full engine pipeline.
 
-    If the real provider does not implement chat_stream() (e.g. OllamaProvider,
-    FakeProvider), chat() falls back to the real provider's chat() unchanged and
-    no chunks are forwarded (the None sentinel is still sent so the WS loop exits).
+    If the real provider has no chat_stream() (e.g. FakeProvider), or has one
+    that does not speak the TextDelta/StreamDone event protocol — marked by
+    ``chat_stream_speaks_events = False``, as OllamaProvider is, whose
+    chat_stream() yields plain str chunks and takes no tools (#810) — chat()
+    calls the real provider's blocking chat() with the turn's tools and
+    forwards the reply as word chunks via _word_chunks. Tool calls come back
+    on that ChatResponse unchanged.
     """
 
     def __init__(
@@ -472,8 +494,10 @@ class _StreamingProxy:
                 audit_offset_before = 0
 
         chat_stream = getattr(self._real, "chat_stream", None)
-        if chat_stream is None:
-            # Provider has no streaming support; call chat() and forward the
+        if chat_stream is None or not getattr(self._real, "chat_stream_speaks_events", True):
+            # Provider has no chat_stream, or one that yields plain text and
+            # takes no tools (OllamaProvider, #810); call chat() — the only
+            # path that carries tools out and tool calls back — and forward the
             # full content as word tokens so the WS still emits reply_chunk frames.
             resp = self._real.chat(messages, tools=tools, options=options)
             if not suppress:
@@ -1532,7 +1556,11 @@ def build_app(
         # Floor bootstraps (name-recall fix S85, revised; spec §2): the cosine
         # (S91: only the COSINE one) bootstrap floor is computed ONCE per
         # process, here at process start, on a daemon thread off every reply
-        # path (recall only peeks the caches). Until it finishes, the no-rerank
+        # path (recall only peeks the caches). That thread also builds the
+        # embedding model (its 2.2 GB download) whenever it is not built, floor
+        # or no floor (#833): `enable_background_embedding_build` below makes
+        # every other caller in this process take its keyword fallback until it
+        # is built instead of waiting. Until the floor exists, the no-rerank
         # path renders keyword results only. The RERANK floor bootstraps on
         # first need in the background; a failed bootstrap is retried in the
         # background on each incoming message (`respond()`, S92) and at the
@@ -1546,6 +1574,7 @@ def build_app(
                 from brain.bridge import cli_throttle as _cli_throttle
                 from brain.memory import floor_startup as _floor_startup
 
+                _floor_startup.enable_background_embedding_build(persona_dir)
                 app.state.bridge.floor_bootstrap_thread = _floor_startup.start_background(
                     persona_dir,
                     activity_marker=_cli_throttle.chat_activity_marker,
@@ -1630,6 +1659,9 @@ def build_app(
             app.state.bridge.supervisor_thread = sup_thread
             if hooks is not None:
                 hooks["start_tasks"](persona_dir)
+
+        # #704: remember the protected folders once at start, off the event loop (the lock wait must not block it)
+        await asyncio.to_thread(_remember_protected, persona_dir)
 
         # Idle-shutdown watcher (only if requested)
         idle_task = None
@@ -1854,6 +1886,8 @@ def build_app(
             # #246: the brain's CLI login state — "expired" means background LLM
             # calls are backed off and the app should offer re-authorisation.
             "provider_auth": provider_auth.state(),
+            # #799: today's home-wide count of background model calls (0 with no file or a bad one; never raises).
+            "background_calls_today": call_counter.today_total(),
             "overlay": None if running is None else {
                 "commit": running["commit"], "brain_version": running["brain_version"],
                 "bundle_match": running["bundle_match"]},
