@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[3]
 _SCRIPT = REPO / "scripts" / "check_readme_pin.py"
 
@@ -45,6 +47,26 @@ def test_an_edited_readme_fails(tmp_path) -> None:
     (root / "README.md").write_text("# an older front page\n", encoding="utf-8")
     problems = mod.check(root)
     assert len(problems) == 1 and "README.md" in problems[0]
+
+
+def test_a_crlf_checkout_of_the_readme_matches_its_pin(tmp_path) -> None:
+    # Windows checks text files out with CRLF (.gitattributes has `* text=auto`); the pin is of the LF content.
+    mod = _load()
+    root = _tree(tmp_path)
+    mod.update(root)
+    (root / "README.md").write_bytes(b"# front page\r\n")
+    assert mod.check(root) == []
+
+
+@pytest.mark.no_base_failure(reason="guards that the new CRLF reading leaves binary files exact; the base read every file exactly")
+def test_an_image_is_still_hashed_byte_for_byte(tmp_path) -> None:
+    # A PNG's signature holds CRLF and its header NUL bytes; git never converts it, so neither does the pin.
+    mod = _load()
+    root = _tree(tmp_path)
+    (root / "docs" / "readme" / "hero-dark.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+    mod.update(root)
+    (root / "docs" / "readme" / "hero-dark.png").write_bytes(b"\x89PNG\n\x1a\n\0\0\0\rIHDR")
+    assert mod.check(root) == ["docs/readme/hero-dark.png differs from its pin"]
 
 
 def test_a_replaced_deleted_or_unpinned_image_fails(tmp_path) -> None:
