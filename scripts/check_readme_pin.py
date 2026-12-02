@@ -32,7 +32,16 @@ def _pinned_paths(root: Path) -> list[str]:
 
 
 def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """sha256 of the file as committed: a text file's CRLF line ends read as LF.
+
+    .gitattributes has ``* text=auto``, so a Windows checkout (or ``git archive`` there) writes text files with
+    CRLF while the repository holds LF. Like git, a file with no NUL byte in its first 8000 bytes is text; a
+    binary file (every PNG has NUL bytes in its header) is hashed exactly as it is.
+    """
+    data = path.read_bytes()
+    if b"\0" not in data[:8000]:
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def check(root: Path) -> list[str]:
