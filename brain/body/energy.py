@@ -47,9 +47,10 @@ class EnergyInputs:
     `interval_start` is the previous step's time (felt time's `last_tick_ts`, or now less the elapsed wall time when there is
     none). `short` and `long` are the feelings' recent and long averages from one `read()` (empty while a recovery rebuild is
     pending). `high` holds the lift-list and drain-list feelings the engine calls high now (empty while `read()` is empty); the
-    drift's mood factor reads it (spec 2.3 DRIFT). `messages` are the interval's messages, `persona_start_at` is the kindled's start for the 30-day gate (None closes it). `heartbeat_s` is the
-    supervisor's own `heartbeat_interval_s`, the length of one heartbeat that closed time is counted in (spec 2.5) and that the
-    used-to-energy week is worked out from (spec 2.2).
+    drift's mood factor reads it (spec 2.3 DRIFT). `messages` are the interval's messages, `persona_start_at` is the
+    kindled's start for the 30-day gate (None closes it). `heartbeat_s` is the supervisor's own `heartbeat_interval_s`, the
+    length of one heartbeat that closed time is counted in (spec 2.5) and that the used-to-energy week is worked out from
+    (spec 2.2).
     """
 
     interval_start: datetime
@@ -336,10 +337,10 @@ def advance_energy(
     Every whole heartbeat length since the previous step, less the heartbeat being taken now, is a caught-up heartbeat: closed
     time, sleep and a skipped heartbeat all count, a gap over six hours is not skipped, and there is no cap. Each has the drift
     with the calm factor and the mood factor F, both from the feelings as they are at start-up (the same `short` and `high`
-    for every caught-up heartbeat), and no messages (so no message modifier: `lh` and `dh` are 0, and no mood term); it takes its
-    own time for the 30-day gate and folds the long average aged by one heartbeat length. The current heartbeat has the interval's messages and the feelings' rises since the
-    saved values, and ages the average by the time since the last caught-up heartbeat. The used-to-energy week weight is
-    worked out once here from the heartbeat length.
+    for every caught-up heartbeat), and no messages (so no message modifier: `lh` and `dh` are 0, and no mood term); it takes
+    its own time for the 30-day gate and folds the long average aged by one heartbeat length. The current heartbeat has the
+    interval's messages and the feelings' rises since the saved values, and ages the average by the time since the last
+    caught-up heartbeat. The used-to-energy week weight is worked out once here from the heartbeat length.
     """
     beat = inputs.heartbeat_s
     elapsed = (now - inputs.interval_start).total_seconds()
