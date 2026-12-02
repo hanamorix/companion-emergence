@@ -81,6 +81,21 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     --denied-paths "$repo_root/hooks/denied-paths.txt" \
     --allowed-binary "$repo_root/hooks/allowed-binary-paths.txt" \
     || status=1
+
+  # README pin: the pushed commit's front page must match its own docs/readme/PIN.sha256, so a stale
+  # branch or a bad merge can't quietly revert it. Checks the commit's files, not the working tree.
+  # Skipped for a tree that carries no pin.
+  pin_check="$repo_root/scripts/check_readme_pin.py"
+  if [ -f "$pin_check" ] && git cat-file -e "$local_sha:docs/readme/PIN.sha256" 2>/dev/null; then
+    pin_tmp="$(mktemp -d)"
+    if git archive "$local_sha" README.md docs/readme | tar -x -C "$pin_tmp"; then
+      "$PY" "$pin_check" --root "$pin_tmp" || status=1
+    else
+      echo "readme-pin: could not read the front page from $local_sha" >&2
+      status=1
+    fi
+    rm -rf "$pin_tmp"
+  fi
 done
 
 if [ "$status" -ne 0 ]; then
