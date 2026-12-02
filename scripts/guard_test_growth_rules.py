@@ -7,7 +7,8 @@ import copy
 import difflib
 import io
 import tokenize
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 
 _SKIP_TOKENS = {
     tokenize.NEWLINE,
@@ -531,6 +532,17 @@ def remap_functions(base_ids: set[str], pairs: list[tuple[str, str, float]]) -> 
     return out
 
 
+def is_not_compared(path: str, not_compared: Iterable[str]) -> bool:
+    """The path failed to collect at base, itself or through the ``conftest.py`` of a folder above it."""
+    for entry in not_compared:
+        if path == entry:
+            return True
+        folder, sep, name = entry.rpartition("/")
+        if name == "conftest.py" and (path.startswith(folder + "/") if sep else True):
+            return True
+    return False
+
+
 def is_single_axis_over_budget(new_ids: int, axis_sizes: dict[str, int], budget: int) -> bool:
     """Exactly one axis, at least two new ids, and more new ids than the budget (changed product lines)."""
     return len(axis_sizes) == 1 and new_ids >= 2 and new_ids > budget
@@ -551,6 +563,9 @@ class Report:
     problems: list[str]
     duplicates: list[tuple[str, str, float]]
     budget: int
+    renames: list[tuple[str, str, float]] = field(default_factory=list)
+    not_compared: list[str] = field(default_factory=list)
+    judged: bool = True
 
 
 def build_report(
@@ -561,8 +576,18 @@ def build_report(
     scanners: set[str],
     budget: int,
     duplicates: list[tuple[str, str, float]],
+    renames: Iterable[tuple[str, str, float]] = (),
+    not_compared: Iterable[str] = (),
+    judged: bool = True,
 ) -> Report:
-    """Flag the functions that gained ids in ``new_ids``; large_grid-marked ones move to ``exempt``."""
+    """Flag the functions that gained ids in ``new_ids``; large_grid-marked ones move to ``exempt``.
+
+    With ``judged`` false (the PR changes no file under ``tests/``), nothing is flagged, exempted or reported as a
+    marker problem: the growth is only counted.
+    """
+    extra = {"renames": list(renames), "not_compared": list(not_compared), "judged": judged}
+    if not judged:
+        return Report(counts, [], [], [], duplicates, budget, **extra)
     by_function: dict[str, list[dict]] = {}
     for row in head_rows:
         by_function.setdefault(function_of(row["nodeid"]), []).append(row)
@@ -618,10 +643,13 @@ def build_report(
                 flags.append(flag)
     flags.sort(key=lambda f: (f.function, f.rule))
     exempt.sort(key=lambda e: (e[0].function, e[0].rule))
-    return Report(counts, flags, exempt, problems, duplicates, budget)
+    return Report(counts, flags, exempt, problems, duplicates, budget, **extra)
 
 
 _TRIM = "trim it, or add @pytest.mark.large_grid(reason=..., ids=N)"
+
+
+NOT_JUDGED_NOTE = "No file under tests/ changed, so this growth is reported and not flagged."
 
 
 def render_summary(report: Report) -> str:
@@ -642,6 +670,13 @@ def render_summary(report: Report) -> str:
         f" | +{sum(c.added_ids for c in totals)} | −{sum(c.removed_ids for c in totals)} |"
     )
 
+    if report.renames:
+        lines += ["", "### Renamed or moved (matched by body)", ""]
+        lines += [f"- `{old}` → `{new}` (ratio {ratio:.2f})" for old, new, ratio in report.renames]
+    if report.not_compared:
+        lines += ["", "### Not compared (failed to collect at base)", ""]
+        lines += [f"- `{path}`" for path in report.not_compared]
+
     def flag_line(flag: Flag) -> str:
         return f"- `{flag.function}` [{flag.rule}]: {flag.detail}; {_TRIM}"
 
@@ -659,7 +694,9 @@ def render_summary(report: Report) -> str:
     if report.duplicates:
         lines += ["", "### Likely duplicates", ""]
         lines += [f"- `{a}` and `{b}` (ratio {ratio:.2f})" for a, b, ratio in report.duplicates]
-    if not (report.flags or report.exempt or report.problems or report.duplicates):
+    if not report.judged:
+        lines += ["", NOT_JUDGED_NOTE]
+    elif not (report.flags or report.exempt or report.problems or report.duplicates):
         lines += ["", "Nothing was flagged."]
     return "\n".join(lines) + "\n"
 

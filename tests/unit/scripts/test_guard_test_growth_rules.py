@@ -816,3 +816,58 @@ def test_a_renamed_grid_that_grew_has_only_its_extra_ids_new():
     head = {"a.py::test_new[1]", "a.py::test_new[2]", "a.py::test_new[3]"}
     pairs = rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": _T})
     assert head - rules.remap_functions(base, pairs) == {"a.py::test_new[3]"}
+
+
+def test_is_not_compared_matches_the_file_itself():
+    assert rules.is_not_compared("tests/test_dep.py", ["tests/test_dep.py"])
+    assert not rules.is_not_compared("tests/test_other.py", ["tests/test_dep.py"])
+
+
+def test_is_not_compared_covers_a_conftest_folder():
+    assert rules.is_not_compared("tests/unit/x/test_a.py", ["tests/unit/conftest.py"])
+    assert not rules.is_not_compared("tests/other/test_b.py", ["tests/unit/conftest.py"])
+    assert rules.is_not_compared("tests/other/test_b.py", ["conftest.py"])
+
+
+def test_build_report_raises_nothing_when_not_judged():
+    rows = _grid_rows() + _scan_rows()
+    rows[0]["problems"] = [_no_reason(rows[0]["nodeid"])]
+    report = rules.build_report(
+        counts=[],
+        head_rows=rows,
+        new_ids={r["nodeid"] for r in rows},
+        scanners={_SCAN_FN},
+        budget=0,
+        duplicates=[],
+        judged=False,
+    )
+    assert (report.flags, report.exempt, report.problems) == ([], [], [])
+    assert rules.exit_status(report, enforce=True) == 0
+
+
+def test_render_summary_prints_the_note_instead_of_nothing_flagged():
+    report = rules.build_report(
+        counts=[], head_rows=_grid_rows(), new_ids=set(), scanners=set(), budget=0, duplicates=[], judged=False
+    )
+    text = rules.render_summary(report)
+    assert "No file under tests/ changed, so this growth is reported and not flagged." in text
+    assert "Nothing was flagged." not in text
+
+
+def test_render_summary_lists_renames_and_not_compared_files():
+    report = rules.build_report(
+        counts=[],
+        head_rows=[],
+        new_ids=set(),
+        scanners=set(),
+        budget=0,
+        duplicates=[],
+        renames=[("a.py::test_old", "a.py::test_new", 0.97)],
+        not_compared=["tests/test_dep.py"],
+    )
+    text = rules.render_summary(report)
+    assert "### Renamed or moved (matched by body)" in text
+    assert "- `a.py::test_old` → `a.py::test_new` (ratio 0.97)" in text
+    assert "### Not compared (failed to collect at base)" in text
+    assert "- `tests/test_dep.py`" in text
+    assert "Nothing was flagged." in text
