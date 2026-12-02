@@ -2,7 +2,8 @@
 
 `brain/emotion/vocabulary_file.py` is the one writer of `emotion_vocabulary.json` (json_io's own corrupt-file recovery adds no
 name and mentions no vocabulary path). This test scans every call in `brain/` that writes a file (`write_json`,
-`write_text`, `os.replace`, `shutil.copy`, `open(..., "w")` and the like) and flags one whose arguments, keywords or receiver
+`write_text`, `os.replace`, `shutil.copy`, `json.dump`, `open(..., "w")` and the like) and the deletes of a file (`unlink`,
+`os.remove`, `shutil.rmtree`, `truncate`) and flags one whose arguments, keywords or receiver
 mention `vocab` (a `vocab_path`, a `vocabulary_path(...)`, `emotion_vocabulary.json`). A hit outside the
 shared module is a failure unless the file is in `KNOWN_EXCEPTIONS`. The list is empty: every writer, the rebuild step's removal of
 core entries and the migrator's first vocabulary file included, calls the shared module (spec section 9). A file added to the list
@@ -35,7 +36,11 @@ KNOWN_EXCEPTIONS: dict[str, str] = {}
 # Calls that write a file or put one in place.
 _WRITE_NAMES = frozenset(
     {"write_json", "write_jsonl", "save_bytes_atomic", "write_text", "write_bytes", "replace", "rename", "copy", "copy2", "copyfile", "move"}
+    # Calls that destroy or rewrite the file in place: a delete is a write of her file too (#803 pre-flip review 2).
+    | {"unlink", "rmtree", "truncate", "dump"}
 )
+# `remove` is a delete only as `os.remove`: `vocabulary_file.remove(path, name)` is the shared module's own entry removal.
+_WRITE_CALLS = frozenset({"os.remove"})
 _WRITE_MODES = ("w", "a", "x")
 _MODE_LETTERS = re.compile(r"[rwxabt+U]+")
 
@@ -65,7 +70,9 @@ def vocabulary_write_hits(trees: Mapping[str, ast.Module]) -> dict[str, list[int
     hits: dict[str, list[int]] = {}
     for rel, tree in trees.items():
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not (_call_name(node) in _WRITE_NAMES or _is_write_open(node)):
+            if not isinstance(node, ast.Call) or not (
+                _call_name(node) in _WRITE_NAMES or ast.unparse(node.func) in _WRITE_CALLS or _is_write_open(node)
+            ):
                 continue
             parts = [ast.unparse(a) for a in node.args] + [ast.unparse(k.value) for k in node.keywords] + [ast.unparse(node.func)]
             if any("vocab" in p.lower() for p in parts):
@@ -96,6 +103,36 @@ def test_the_scanner_finds_a_synthetic_offender_and_ignores_a_state_file_write()
     reads = ast.parse("def r(vocab_path):\n    return open(vocab_path).read()\n")
     trees = {"a.py": offender, "b.py": keyword_only, "c.py": receiver, "d.py": opened, "e.py": unrelated, "f.py": reads}
     assert set(vocabulary_write_hits(trees)) == {"a.py", "b.py", "c.py", "d.py"}
+
+
+@pytest.mark.no_base_failure(reason="a self-test of the scanner function on synthetic source; the scanner lives in this file, so a base run with this file uses the new scanner. The proof on the real tree was a planted unlink, recorded in the run's records")
+@pytest.mark.parametrize(
+    "source",
+    [
+        "vocab_path.unlink()",
+        "vocab_path.unlink(missing_ok=True)",
+        "os.remove(vocab_path)",
+        "shutil.rmtree(vocabulary_path(p))",
+        "vocab_path.truncate(0)",
+        "json.dump(data, vocab_file)",
+    ],
+)
+def test_the_scanner_sees_a_delete_or_dump_of_the_vocabulary_file(source: str) -> None:
+    assert vocabulary_write_hits({"x.py": ast.parse(source)}) == {"x.py": [1]}
+
+
+@pytest.mark.no_base_failure(reason="a self-test of the scanner function on synthetic source; it does not read the product tree")
+@pytest.mark.parametrize(
+    "source",
+    [
+        "state_path.unlink()",
+        "os.remove(state_path)",
+        "vocabulary_file.remove(vocab_path, 'joy')",
+        "vocab_path.exists()",
+    ],
+)
+def test_the_scanner_ignores_a_delete_of_another_file_and_the_shared_modules_entry_removal(source: str) -> None:
+    assert vocabulary_write_hits({"x.py": ast.parse(source)}) == {}
 
 
 @pytest.mark.parametrize(

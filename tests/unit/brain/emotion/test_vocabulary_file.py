@@ -419,6 +419,61 @@ def test_merge_of_three_twins_remembers_the_first_spelling_not_the_donors() -> N
     assert pairs == [("Tender Longing", "Tender Longing"), ("tender_longing", "Tender Longing")]
 
 
+def _numeric(number: int) -> dict:
+    entry = _entry("placeholder")
+    entry["name"] = number
+    return entry
+
+
+def test_merge_merges_a_numeric_name_with_its_string_twin() -> None:
+    """The registry and the file index read a numeric name as `str(name)`; the merge reads it the same way."""
+    assert vocabulary.canonical_name("7") == "7"  # the twin is a real key, not a name the gate drops
+    data = {"emotions": [_numeric(7), _entry("7", "also seven")]}
+    assert vocabulary_file.merge_twin_entries(data) == [("7", "7")]
+    assert len(data["emotions"]) == 1 and data["emotions"][0]["name"] == "7"
+
+
+def test_remove_removes_an_entry_with_a_numeric_name(tmp_path: Path) -> None:
+    path = _write(tmp_path, [_numeric(5), _entry("kept word")])
+    vocabulary_file.reload(path)
+    assert vocabulary_file.remove(path, "5") == NameResult("5", "5", "used", True)
+    assert [e["name"] for e in _read(path)] == ["kept word"]
+    assert vocabulary.get("5") is None
+
+
+_HUGE = 10**400  # an integer no float can hold: `float(_HUGE)` raises OverflowError
+
+
+def test_a_file_entry_with_a_number_too_big_for_a_float_is_skipped_on_a_reload_and_the_rest_register(caplog) -> None:
+    with caplog.at_level(logging.WARNING, logger=vocabulary_file.logger.name):
+        changes = vocabulary_file.reload_entries({"emotions": [_entry("huge half", half=_HUGE), _entry("fine word")]})
+    assert changes == 1
+    assert vocabulary.get("fine word") is not None and vocabulary.get("huge half") is None
+    assert any("huge half" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+
+def test_add_with_a_number_too_big_for_a_float_writes_the_entry_and_does_not_raise(tmp_path: Path) -> None:
+    path = tmp_path / "emotion_vocabulary.json"
+    [res] = vocabulary_file.add(path, [("huge added", {"decay_half_life_days": _HUGE})])
+    assert res == NameResult("huge added", "huge_added", "used", True)
+    assert [e["name"] for e in _read(path)] == ["huge_added"]  # the file is the record
+    assert vocabulary.get("huge_added") is None  # the registry cannot hold it
+
+
+def test_replace_fields_with_a_number_too_big_for_a_float_writes_it_and_does_not_raise(tmp_path: Path) -> None:
+    path = _write(tmp_path, [_entry("plain word")])
+    vocabulary_file.reload(path)
+    [res] = vocabulary_file.replace_fields(path, {"plain word": {"decay_half_life_days": _HUGE}})
+    assert res.outcome == "used" and res.changed
+    assert _read(path)[0]["decay_half_life_days"] == _HUGE
+
+
+def test_add_of_a_name_whose_file_entry_holds_a_number_too_big_for_a_float_is_used_and_does_not_raise(tmp_path: Path) -> None:
+    path = _write(tmp_path, [_entry("huge held", half=_HUGE)])
+    [res] = vocabulary_file.add(path, [("huge_held", None)])
+    assert res == NameResult("huge_held", "huge held", "used", False)
+
+
 def test_merge_refuses_a_core_name_and_leaves_its_twins_where_they_are() -> None:
     """A core feeling is never merged into her file (#801 section 8; SV8): the entries stay in place for the start-up removal, while
     a non-core pair beside them still merges."""

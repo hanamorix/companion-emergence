@@ -100,12 +100,7 @@ def should_run_vocab_repair(persona_dir: Path) -> bool:
     if data is None:  # missing or corrupt
         return False
 
-    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
-
-    for entry in data.get("emotions", []):
-        if isinstance(entry, dict) and entry.get("description") == PLACEHOLDER_DESCRIPTION:
-            return True
-    return False
+    return any(isinstance(entry, dict) and _is_placeholder(entry) for entry in data.get("emotions", []))
 
 
 def run_vocab_repair(
@@ -123,16 +118,14 @@ def run_vocab_repair(
 
     Returns a RepairReport whether or not work was done.
     """
-    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
-
     existing = _load_state(persona_dir)
     prior_complete = existing is not None and existing.get("status") == "complete"
     prior_repaired = int(existing.get("repaired", 0)) if prior_complete else 0
     prior_described = int(existing.get("described", 0)) if prior_complete else 0
 
     vocab_path = vocabulary_file.vocabulary_path(persona_dir)
-    data = read_json(vocab_path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
-    if data is None or not isinstance(data.get("emotions"), list):
+    data = _read_vocabulary_with_entries(vocab_path)
+    if data is None:
         # missing, corrupt (the module logged it), or a file with no emotions list: skip, as before
         return _write_and_return(persona_dir, repaired=0, described=0)
 
@@ -152,7 +145,8 @@ def run_vocab_repair(
     if merge_result.pairs:
         logger.info("vocab_repair: merged %d variant twin(s): %s", len(merge_result.pairs), merge_result.pairs)
         # The file changed under us: the steps below work from what it holds now.
-        data = read_json(vocab_path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+        # Read the same way as above: a hand edit between the merge's write and this read can leave no emotions list.
+        data = _read_vocabulary_with_entries(vocab_path)
         if data is None:
             return _write_and_return(persona_dir, repaired=0, described=0)
 
@@ -175,7 +169,7 @@ def run_vocab_repair(
     for entry in emotions:
         if not isinstance(entry, dict):
             continue
-        if entry.get("description") != PLACEHOLDER_DESCRIPTION:
+        if not _is_placeholder(entry):
             continue
         name = entry.get("name")
         if not isinstance(name, str):
@@ -252,20 +246,24 @@ def _write_and_return(persona_dir: Path, *, repaired: int, described: int) -> Re
     )
 
 
-def _is_old_stub(entry: dict) -> bool:
-    """The entry is still a placeholder with the old bad half-life (so the bump has not been made by anyone since)."""
-    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
-
-    return (
-        entry.get("description") == PLACEHOLDER_DESCRIPTION and entry.get("decay_half_life_days") == _OLD_STUB_DECAY_DAYS
-    )
-
-
 def _is_placeholder(entry: dict) -> bool:
     """The entry still carries the placeholder description (so no one has described it since)."""
     from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
 
     return entry.get("description") == PLACEHOLDER_DESCRIPTION
+
+
+def _is_old_stub(entry: dict) -> bool:
+    """The entry is still a placeholder with the old bad half-life (so the bump has not been made by anyone since)."""
+    return _is_placeholder(entry) and entry.get("decay_half_life_days") == _OLD_STUB_DECAY_DAYS
+
+
+def _read_vocabulary_with_entries(vocab_path: Path) -> dict | None:
+    """Her vocabulary file as a dict that holds an `emotions` list, else None (missing, corrupt (the reader logged it), or no list)."""
+    data = read_json(vocab_path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+    if data is None or not isinstance(data.get("emotions"), list):
+        return None
+    return data
 
 
 def _excerpts_for_name(name: str, store: MemoryStore) -> list[str]:
@@ -279,11 +277,14 @@ def _excerpts_for_name(name: str, store: MemoryStore) -> list[str]:
         candidates = store.search_text(name, limit=10)
         excerpts = []
         wanted = canonical_name(name)
-        for mem in candidates:
-            # Names only: a stored emotion whose value is not finite still counts as evidence for its name. The repair runs in the
-            # owner, so the check is answered from the registry (a name it cannot hold does not count, spec section 6).
-            used = vocabulary_access.names_used(persona_dir, MemoryStore.stored_emotion_names(mem))
-            if wanted in {canonical_name(s) for s in used.values() if s is not None}:
+        # Names only: a stored emotion whose value is not finite still counts as evidence for its name. This is a read, so it asks
+        # only whether her vocabulary holds each name (`names_known`, one batch for all the candidates): it never adds a name, where
+        # the memory check (`names_used`) would mint a stub entry for every unregistered name a search hit carries. A name her
+        # vocabulary does not hold does not match.
+        names_of = [(mem, MemoryStore.stored_emotion_names(mem)) for mem in candidates]
+        known = vocabulary_access.names_known(persona_dir, [n for _mem, names in names_of for n in names])
+        for mem, names in names_of:
+            if wanted in {canonical_name(s) for n in names if (s := known.get(n)) is not None}:
                 text = mem.content[:_EXCERPT_CHAR_LIMIT]
                 excerpts.append(text)
                 if len(excerpts) >= _MAX_EXCERPTS_PER_NAME:

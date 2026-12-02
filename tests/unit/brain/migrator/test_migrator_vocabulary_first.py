@@ -196,6 +196,18 @@ def test_a_vocabulary_that_cannot_be_written_still_checks_the_rows_and_keeps_the
     assert (score, peak) == (3.0, 2.0)
 
 
+def test_the_count_is_the_entries_written_when_only_some_names_could_not_be_written(home, tmp_path, monkeypatch) -> None:
+    def one_written_one_not(path, items):
+        written = vocabulary_file.NameResult(items[0][0], items[0][0], "used", True)
+        return [written] + [vocabulary_file.NameResult(raw, None, "cannot_write") for raw, _fields in items[1:]]
+
+    monkeypatch.setattr(vocabulary_file, "add", one_written_one_not)
+    og = _og_source(tmp_path, [_mem("m1", {"first_word_vx": 3.0, "second_word_vx": 2.0})])
+    report = _migrate(og)
+    assert report.vocabulary_emotions_migrated == 1
+    assert report.vocabulary_skipped_reason is not None and report.vocabulary_skipped_reason.startswith("migrate_error")
+
+
 def test_the_migrator_is_the_vocabulary_owner_while_it_creates_the_memories_and_not_after(home, tmp_path, monkeypatch) -> None:
     og = _og_source(tmp_path, [_mem("m1", {"owner_word_vx": 3.0}), _mem("m2", {"owner_word_vx": 1.0})])
     assert vocabulary.is_bridge_owner() is False

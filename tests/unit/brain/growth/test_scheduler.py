@@ -379,6 +379,22 @@ def test_run_growth_tick_stops_adding_after_the_first_name_the_file_cannot_take(
     assert result.emotions_added == 0
 
 
+@pytest.mark.parametrize("outcome", ["cannot_write", "missing"])
+def test_run_growth_tick_says_which_outcome_stopped_the_adds(persona_dir: Path, store: MemoryStore, outcome: str) -> None:
+    from brain.emotion.vocabulary_file import NameResult
+
+    _seed_vocab(persona_dir)
+    with (
+        patch("brain.growth.scheduler.crystallize_vocabulary", return_value=[_wistful()]),
+        patch("brain.growth.scheduler.vocabulary_file.add", return_value=[NameResult("wistful_scheduler", None, outcome)]),
+    ):
+        stopped = run_growth_tick(persona_dir, store, datetime.now(UTC))
+    with patch("brain.growth.scheduler.crystallize_vocabulary", return_value=[]):
+        nothing_to_add = run_growth_tick(persona_dir, store, datetime.now(UTC))
+    assert stopped.emotions_added == 0 and stopped.vocabulary_add_stopped == outcome
+    assert nothing_to_add.emotions_added == 0 and nothing_to_add.vocabulary_add_stopped is None
+
+
 def test_run_growth_tick_records_nothing_when_another_writer_added_the_name_since_the_read(
     persona_dir: Path, store: MemoryStore
 ) -> None:

@@ -627,6 +627,78 @@ def test_excerpt_evidence_counts_a_non_finite_valued_emotion_and_logs_no_drop(tm
     assert not [r for r in caplog.records if "dropping emotion" in r.getMessage()]
 
 
+def _row_with_an_unregistered_name(store: MemoryStore, name: str) -> None:
+    from datetime import UTC, datetime
+
+    store.create(
+        Memory.from_stored_row(
+            id="row-with-unregistered-name",
+            content=f"a quiet {name} evening",
+            memory_type="conversation",
+            domain="us",
+            created_at=datetime.now(UTC),
+            emotions={name: 3.0},
+        ),
+        fold=False,
+        check_names=False,  # the row is stored as a legacy row would be: with a name her vocabulary does not hold
+    )
+
+
+def test_the_excerpt_search_in_the_owner_writes_nothing_to_her_vocabulary(tmp_path: Path) -> None:
+    """A read: a stub's excerpt search must not mint a stub for the unregistered name a hit carries (the memory check would)."""
+    from brain.emotion import vocabulary
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    store = _make_store(tmp_path)  # file-backed: the check answers for her persona folder
+    vocabulary.set_bridge_owner(True)  # tests/conftest.py puts the flag back
+    try:
+        _row_with_an_unregistered_name(store, "tidepool_wonder")
+        excerpts = _excerpts_for_name("tidepool_wonder", store)
+    finally:
+        vocabulary.set_bridge_owner(False)
+        store.close()
+    assert excerpts == []  # her vocabulary does not hold the name, so the row is not evidence for it
+    assert not (tmp_path / "emotion_vocabulary.json").exists()
+    assert vocabulary.get("tidepool_wonder") is None
+
+
+def test_the_excerpt_search_in_the_owner_still_finds_a_row_for_a_name_her_vocabulary_holds(tmp_path: Path) -> None:
+    from brain.emotion import vocabulary, vocabulary_file
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    _write_vocab(tmp_path, [_proper_entry("tidepool_wonder")])
+    store = _make_store(tmp_path)
+    vocabulary.set_bridge_owner(True)
+    try:
+        vocabulary_file.reload(tmp_path / "emotion_vocabulary.json")
+        _row_with_an_unregistered_name(store, "tidepool_wonder")
+        excerpts = _excerpts_for_name("tidepool_wonder", store)
+    finally:
+        vocabulary.set_bridge_owner(False)
+        store.close()
+    assert excerpts == ["a quiet tidepool_wonder evening"]
+
+
+def test_repair_finishes_quietly_when_the_file_loses_its_emotions_list_after_the_merge(tmp_path: Path, monkeypatch) -> None:
+    from brain.emotion import vocabulary_file
+    from brain.health.vocab_repair import run_vocab_repair
+
+    path = _write_vocab(tmp_path, [_stub_entry("emergence")])
+
+    def merge_then_a_hand_edit(vocab_path, names=None):
+        vocab_path.write_text(json.dumps({"version": 1, "emotions": None}), encoding="utf-8")
+        return vocabulary_file.MergeResult([("dropped", "kept")])
+
+    monkeypatch.setattr(vocabulary_file, "merge", merge_then_a_hand_edit)
+    store = _make_store(tmp_path)
+    try:
+        report = run_vocab_repair(tmp_path, store=store, provider=None)
+    finally:
+        store.close()
+    assert report.status == "complete" and report.repaired == 0
+    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": None}
+
+
 def test_repair_warns_when_provider_json_matches_no_stub(tmp_path: Path, caplog) -> None:
     """#173: a parseable reply whose keys match nothing must not fail silently."""
     import logging

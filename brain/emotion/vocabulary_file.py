@@ -165,8 +165,13 @@ def _entry_name(entry: Any) -> str | None:
     return str(entry["name"])
 
 
+# What `_entry_to_emotion` raises for an entry that cannot be an Emotion: a missing field (KeyError), a value `float()` or the model
+# refuses (ValueError, TypeError), and an integer too big for a float (OverflowError, from a hand-edited number such as 10**400).
+_ENTRY_ERRORS = (KeyError, ValueError, TypeError, OverflowError)
+
+
 def _entry_to_emotion(entry: dict) -> Emotion:
-    """Build an Emotion from a file entry. Raises on a missing or invalid field."""
+    """Build an Emotion from a file entry. Raises one of `_ENTRY_ERRORS` on a missing or invalid field."""
     if not isinstance(entry, dict):
         raise TypeError("entry must be a dict")
     for key in ("name", "description", "category", "decay_half_life_days"):
@@ -199,7 +204,7 @@ def _match_registry(data: dict) -> int:
     for entry in data.get("emotions", []):
         try:
             emotion = _entry_to_emotion(entry)
-        except (KeyError, ValueError, TypeError) as exc:
+        except _ENTRY_ERRORS as exc:
             entry_name = entry.get("name", "<unnamed>") if isinstance(entry, dict) else "<not a dict>"
             logger.warning("skipping emotion entry %r: %s", entry_name, exc)
             continue
@@ -266,7 +271,7 @@ def _note_if_unregistrable(path: Path, key: str, entry: dict) -> None:
     is still `used`, but `vocabulary.get` will not know it. Say so, once per interval per file and name, with the entry's problem."""
     try:
         _entry_to_emotion(entry)
-    except (KeyError, ValueError, TypeError) as exc:
+    except _ENTRY_ERRORS as exc:
         warn_throttled(
             logger,
             f"vocabulary_file:unregistrable_entry:{path}:{key}",
@@ -283,7 +288,7 @@ def _register_new(entry: dict) -> None:
     """Registry step of an add: register the entry unless its name is registered already."""
     try:
         emotion = _entry_to_emotion(entry)
-    except (KeyError, ValueError, TypeError) as exc:
+    except _ENTRY_ERRORS as exc:
         logger.warning("vocabulary: entry %r written but not registered: %s", entry.get("name"), exc)
         return
     if vocabulary.get(emotion.name) is None:
@@ -294,7 +299,7 @@ def _replace_registered(entry: dict) -> None:
     """Registry step of a change: the registered entry becomes the file's entry; a framework entry is left alone."""
     try:
         emotion = _entry_to_emotion(entry)
-    except (KeyError, ValueError, TypeError) as exc:
+    except _ENTRY_ERRORS as exc:
         logger.warning("vocabulary: entry %r written but not re-registered: %s", entry.get("name"), exc)
         return
     if not vocabulary.is_baseline(emotion.name):
@@ -522,7 +527,8 @@ def merge_twin_entries(data: dict, only: set[str] | None = None) -> list[tuple[s
     nothing was merged, and then ``data`` is untouched (a lone entry keeps its spelling: nothing is renamed). The merged entry
     takes all its fields (every key of that entry, not a mix of twins) from the first twin with a real description, else from the
     first; its name is the spelling of the twin that comes first in the file. It sits where that first twin sat. Entries that are
-    not dicts, have no string name, or have a name that tidies to nothing pass through unchanged and in place. So does an entry
+    not dicts, have no "name" key (`_entry_name`), or have a name that tidies to nothing pass through unchanged and in place; the kept
+    spelling and the dropped names are `_entry_name`'s strings (a numeric name is written back as its string). So does an entry
     for a core feeling (`vocabulary.is_baseline` only, the check `add` and `replace_fields` use, not the gate: a name over the gate's
     length is merged as before): a core twin is never merged into her file, it stays for the start-up removal (#801 section 8).
     `only`, when given, is a set of tidied names: twins of any other name are left as they are.
@@ -532,9 +538,10 @@ def merge_twin_entries(data: dict, only: set[str] | None = None) -> list[tuple[s
     emotions = data.get("emotions", [])
 
     def key_of(entry: Any) -> str:
-        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+        name = _entry_name(entry)
+        if name is None:
             return ""
-        key = vocabulary.canonical_name(entry["name"])
+        key = vocabulary.canonical_name(name)
         if vocabulary.is_baseline(key):
             return ""  # a core feeling is never merged into her file (the same check as `add`'s); the start-up removal takes it out
         return key if only is None or key in only else ""
@@ -559,9 +566,9 @@ def merge_twin_entries(data: dict, only: set[str] | None = None) -> list[tuple[s
             continue
         done.add(key)
         twins = groups[key]
-        first_spelling = twins[0]["name"]
+        first_spelling = _entry_name(twins[0]) or ""
         donor = next((t for t in twins if t.get("description") != PLACEHOLDER_DESCRIPTION), twins[0])
-        dropped.extend((t["name"], first_spelling) for t in twins if t is not donor)
+        dropped.extend((_entry_name(t) or "", first_spelling) for t in twins if t is not donor)
         donor["name"] = first_spelling
         merged.append(donor)
     data["emotions"] = merged
@@ -606,17 +613,18 @@ def remove(path: Path, name: str) -> NameResult:
 def _remove_where(path: Path, wanted: Callable[[str], bool], action: str) -> tuple[list[str], bool]:
     """The one removal: drop every dict entry whose tidied name satisfies `wanted`, in one verified locked write.
 
-    Returns (the spellings removed, ok); ok False = `cannot_write`. Entries that are not dicts, have no string name or tidy to
-    nothing stay, in their order. Nothing is written when none matches. A framework (baseline) entry stays registered.
+    Returns (the spellings removed, ok); ok False = `cannot_write`. Entries that are not dicts, have no "name" key (`_entry_name`)
+    or tidy to nothing stay, in their order. Nothing is written when none matches. A framework (baseline) entry stays registered.
     """
     def mutate(data: dict) -> tuple[list[str], Callable[[], None] | None]:
         kept: list = []
         gone: list[str] = []
         for e in data["emotions"]:
-            if isinstance(e, dict) and isinstance(e.get("name"), str):
-                tidied = vocabulary.canonical_name(e["name"])
+            name = _entry_name(e)
+            if name is not None:
+                tidied = vocabulary.canonical_name(name)
                 if tidied and wanted(tidied):
-                    gone.append(e["name"])
+                    gone.append(name)
                     continue
             kept.append(e)
         if not gone:
@@ -633,6 +641,11 @@ def _remove_where(path: Path, wanted: Callable[[str], bool], action: str) -> tup
 
     gone, ok = _transact(path, mutate, action)
     return (gone if ok else []), ok
+
+
+def _holds_core_entry(emotions: Iterable[Any]) -> bool:
+    """True when an entry carries a core feeling's name (the name being `_entry_name`'s)."""
+    return any((name := _entry_name(e)) is not None and vocabulary.is_baseline(name) for e in emotions)
 
 
 @dataclass(frozen=True)
@@ -658,9 +671,7 @@ def remove_core_entries(path: Path) -> CoreRemoval:
     except (OSError, ValueError) as exc:
         logger.warning("vocabulary: the check for core feelings in %s could not read it (%s: %s); it is left as it is", path.name, type(exc).__name__, exc)
         return CoreRemoval([], cannot_write=True)
-    if not any(
-        isinstance(e, dict) and isinstance(e.get("name"), str) and vocabulary.is_baseline(e["name"]) for e in emotions
-    ):
+    if not _holds_core_entry(emotions):
         return CoreRemoval([])
     removed, ok = _remove_where(path, vocabulary.is_baseline, "remove core entries")
     if removed:
@@ -677,8 +688,7 @@ class OwnerCleanup:
 
 def owner_file_needs_cleanup(data: dict) -> bool:
     """True when the parsed file holds a core name or two entries that tidy the same (the one merge rule decides the twins)."""
-    emotions = data.get("emotions", [])
-    if any(isinstance(e, dict) and isinstance(e.get("name"), str) and vocabulary.is_baseline(e["name"]) for e in emotions):
+    if _holds_core_entry(data.get("emotions", [])):
         return True
     return bool(merge_twin_entries(copy.deepcopy(data)))
 
