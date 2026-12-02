@@ -53,9 +53,9 @@ _DELTA_BOUND = 1.0
 
 
 # The tool results for a step that failed after the gap state was saved: the stem, then one plain reason from the table below.
-# Each says that the step did not finish and why. The reasons for a lock that stayed busy also say what became of the change
-# and what the gap does if she leaves it (a lock timeout is the one failure whose consequences are known). The raw error goes
-# to the log, never into the result.
+# Each says that the step did not finish and why. The reason for a lock that stayed busy also says what became of the change
+# and what follows if she leaves it: for the change step, the gap's acknowledged status and the channel's 24 hour cooldown;
+# for the naming step, that the part saved before the step stays saved. The raw error goes to the log, never into the result.
 _NAMING_UNFINISHED = "the naming step did not finish this time"
 _CHANGE_UNFINISHED = "the step that applies your change to your emotions did not finish this time"
 
