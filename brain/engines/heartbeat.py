@@ -1,6 +1,6 @@
 """Heartbeat — event-driven orchestrator tick.
 
-See docs/superpowers/specs/2026-04-23-week-4-heartbeat-engine-design.md.
+Its design (the 2026-04-23 week-4 heartbeat design) was never committed and is lost (#797).
 Each `nell heartbeat` invocation applies Hebbian decay, maybe-dreams (rate-limited
 by config.dream_every_hours), and persists timing state. No daemon —
 the hosting application (or CI) calls this on app open/close.
@@ -1179,9 +1179,9 @@ class HeartbeatEngine:
 
     @staticmethod
     def _faded_emotions(persona_dir: Path, mem) -> dict[str, float]:
-        """`mem`'s emotions at their faded values (the stored values until the switch)."""
+        """`mem`'s feelings: the engine's one read (faded values held to 0-10; the stored values held until the switch)."""
         live_engine = emotion_engine.engine_for(persona_dir)
-        return {n: live_engine.faded_value(mem, n) for n in mem.emotions}
+        return dict(live_engine.memory_feelings(mem).feelings)
 
     @staticmethod
     def _peak_emotion(

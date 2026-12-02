@@ -83,7 +83,7 @@ _BASELINE: tuple[Emotion, ...] = (
         30.0,
     ),
     # ── body (4) ──
-    # Spec docs/superpowers/specs/2026-04-29-body-state-design.md §2.1.
+    # Spec docs/source-spec/2026-04-29-body-state-design.md §2.1.
     # Existing `arousal` (core, 0.5d) and `desire` (core, 2.0d) reused;
     # they're already body-coded by description, no need to duplicate.
     Emotion(
@@ -146,7 +146,7 @@ def canonical_name(name: str) -> str:
 def pool_by_canonical_name(values: Mapping[str, float]) -> dict[str, float]:
     """Key a name-to-value mapping by canonical name; spellings of one emotion keep the larger value.
 
-    The same max-per-emotion rule ``aggregate_state`` applies across memories. Names outside the
+    A max-per-emotion rule over spellings. Names outside the
     vocabulary are only normalised, so unrelated names stay separate keys. Returns a new dict.
     """
     pooled: dict[str, float] = {}

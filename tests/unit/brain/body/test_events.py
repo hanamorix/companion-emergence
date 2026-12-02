@@ -1,6 +1,6 @@
 """Unit tests for brain/body/events.py — record_climax_event helper.
 
-Spec: docs/superpowers/specs/2026-04-29-body-state-design.md.
+Spec: docs/source-spec/2026-04-29-body-state-design.md §5.1.
 """
 
 from __future__ import annotations
@@ -68,9 +68,9 @@ def test_journal_carries_originating_emotions(store, persona_dir):
         persona_dir=persona_dir,
     )
     j = store.list_by_type("journal_entry", active_only=True)[0]
-    assert j.emotions["climax"] == 8.0
-    assert j.emotions["arousal"] == 8.0
-    assert j.emotions["desire"] == 8.0
+    assert j._stored_emotions["climax"] == 8.0
+    assert j._stored_emotions["arousal"] == 8.0
+    assert j._stored_emotions["desire"] == 8.0
 
 
 def test_journal_content_includes_originating_snippet(store, persona_dir):

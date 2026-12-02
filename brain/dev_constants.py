@@ -242,11 +242,13 @@ RERANK_MIN_REAL_CANDIDATES: int = 5
 
 # --- monologue family (name-recall fix R3, S13/S16) -------------------------
 # The memory types the kindled's own generated inner-monologue machinery
-# writes. In semantic recall they rank AFTER genuine memories within each path
-# and genuine candidates are taken first for rerank slots (spec §4): a
-# structural ordering, never a score multiplier. A fixed dev-level set of the
-# four types the spec names (monologue, monologue_trace, monologue_emotion,
-# monologue_soul_candidate); nothing reads or overrides it at run time. See
+# writes (monologue_emotion rows are no longer written, but existing ones stay
+# in the store and are classified here). In semantic recall they rank AFTER
+# genuine memories within each path and genuine candidates are taken first for
+# rerank slots (spec §4): a structural ordering, never a score multiplier. A
+# fixed dev-level set of the four types the spec names (monologue,
+# monologue_trace, monologue_emotion, monologue_soul_candidate); nothing reads
+# or overrides it at run time. See
 # `brain.memory.semantic_recall.is_monologue_family`.
 MONOLOGUE_FAMILY_TYPES: frozenset[str] = frozenset(
     {"monologue", "monologue_trace", "monologue_emotion", "monologue_soul_candidate"}
@@ -360,6 +362,14 @@ SETTINGS_FILE_LOCK_POLL_S: float = 0.02
 # holds unchanged: R_read + 2 * R_replace = 2.95 s, set to the same value. A reconcile runs inside a chat turn, so
 # the wait must stay a few seconds at most.
 SELF_MODEL_LOCK_WAIT_S: float = SETTINGS_FILE_LOCK_WAIT_S
+
+# --- protected-folder identities lock wait (#704) ---------------------------
+# How long a file-guard check waits for <KINDLED_HOME>/files/protected_identities.json's lock before it skips
+# remembering a newly seen protected folder (`brain.files.protected_memory.remember`). A fixed 0.5 s, the owner's
+# choice (sheet S13): the guard runs on every write proposal, commit and file read, and inline in two async bridge
+# handlers, so a contended check may pause the bridge (S24, S25). Skipping only delays remembering to the next check;
+# the check itself still decides with the identities it read.
+PROTECTED_IDENTITIES_LOCK_WAIT_S: float = 0.5
 
 # --- embedding backfill scan cap (moved here, #531) --------------------------
 # Bounds how many candidate rows are even *examined* (read from `memories`)
@@ -510,3 +520,9 @@ FEELS_HIGH_FLOOR: float = 1.0
 # `engine.feels_high` per feeling, the old path compares to its fixed levels). Today's value, unchanged by S52 and S53 (they
 # replaced the feeling levels, not this count). Read at call time in `brain.body.state`.
 BODY_ENERGY_HIGH_COUNT: int = 6
+
+# The background-call counter (#799 step 1, `brain.bridge.call_counter`): how many local days of counts the file keeps
+# (today and the 29 before it), and how long a count waits for the file's lock before the call goes ahead uncounted.
+# Read at call time.
+BACKGROUND_CALLS_KEEP_DAYS: int = 30
+BACKGROUND_CALLS_LOCK_WAIT_S: float = 2.0

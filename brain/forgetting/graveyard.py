@@ -4,7 +4,7 @@ Mirrors brain/growth/arc_storage.py removed_arcs.jsonl exactly:
   - file_lock + os.fsync atomic append (Windows-safe)
   - brain.health.json_io read_jsonl/iter_jsonl for reads (a bad line is skipped with a warning)
 
-Spec: docs/superpowers/specs/2026-05-18-forgetting-design.md §5
+Spec: the 2026-05-18 forgetting design (§5), never committed and lost (#797).
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ def append(
         "memory_type": memory.memory_type,
         "created_at_iso": memory.created_at.isoformat() if memory.created_at else None,
         "summary": memory.content,  # the fading body IS the summary at drop time
-        "emotion_at_ingest": {n: live_engine.faded_value(memory, n) for n in memory.emotions},
+        "emotion_at_ingest": dict(live_engine.memory_feelings(memory).feelings),
         "salience_at_drop": salience_at_drop,
         "salience_inputs_at_drop": asdict(inputs),
         "graveyard_reason": reason,

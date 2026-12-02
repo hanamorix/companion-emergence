@@ -20,6 +20,7 @@ from brain.bridge import state_file
 from brain.bridge.provider import get_provider
 from brain.emotion import engine as emotion_engine
 from brain.emotion import engine_files
+from brain.emotion.engine_utils import feelings_of
 from brain.emotion.persona_loader import load_persona_vocabulary
 from brain.engines._interests import InterestSet
 from brain.engines.dream import DreamEngine
@@ -120,6 +121,35 @@ def _resolve_persona_or_exit(arg: str | None) -> str:
 # - `nell supervisor` shipped 2026-05-04
 # - `nell rest` removed 2026-05-04 (rest is body-state physiology, not a command)
 # - `nell works` shipped 2026-05-04
+
+
+def _usage_handler(args: argparse.Namespace) -> int:
+    """`nell usage`: background model calls per day for today and the 13 days before, from the counter (#799).
+
+    Reads ``<KINDLED_HOME>/usage/background_calls.json`` (never writes it). Each day shows its home-wide total and a row
+    per (persona, label, model). ``--hours`` adds today's 24 hourly totals.
+    """
+    from datetime import timedelta
+
+    from brain.bridge import call_counter
+
+    days = call_counter.read_counts().get("days", {})
+    today = call_counter._now().date()
+    print("background model calls (today and the 13 days before)")
+    for back in range(14):
+        day = (today - timedelta(days=back)).isoformat()
+        entry = days.get(day, {})
+        print(f"{day}  total {sum(entry.get('hours', []))}")
+        for persona, labels in sorted(entry.get("counts", {}).items()):
+            for label, models in sorted(labels.items()):
+                for model, n in sorted(models.items()):
+                    print(f"  {persona}  {label}  {model}  {n}")
+    if getattr(args, "hours", False):
+        hours = days.get(today.isoformat(), {}).get("hours", [0] * 24)
+        print(f"today's hours ({today.isoformat()})")
+        for hour, n in enumerate(hours):
+            print(f"  {hour:02d}:00  {n}")
+    return 0
 
 
 def _status_handler(args: argparse.Namespace) -> int:
@@ -677,6 +707,7 @@ def _memory_show_handler(args: argparse.Namespace) -> int:
         return rc
     try:
         memory = store.get(args.memory_id)
+        engine = store.emotion_engine()
     finally:
         store.close()
 
@@ -684,6 +715,7 @@ def _memory_show_handler(args: argparse.Namespace) -> int:
         print(f"unknown memory id: {args.memory_id}", file=sys.stderr)
         return 1
 
+    felt = feelings_of(memory, engine)
     print(f"id: {memory.id}")
     print(f"type: {memory.memory_type}")
     print(f"domain: {memory.domain}")
@@ -692,10 +724,10 @@ def _memory_show_handler(args: argparse.Namespace) -> int:
         f"last_accessed_at: {memory.last_accessed_at.isoformat() if memory.last_accessed_at else '(never)'}"
     )
     print(f"importance: {memory.importance:.2f}")
-    print(f"score: {memory.score:.2f}")
+    print(f"score: {felt.score:.2f}")
     print(f"active: {'yes' if memory.active else 'no'}")
     print(f"tags: {', '.join(memory.tags) if memory.tags else '(none)'}")
-    print(f"emotions: {_format_mapping(memory.emotions)}")
+    print(f"emotions: {_format_mapping(felt.feelings)}")
     print(f"metadata: {json.dumps(memory.metadata, sort_keys=True)}")
     print("content:")
     print(memory.content)
@@ -3073,6 +3105,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     status_sub.set_defaults(func=_status_handler)
 
+    usage_sub = subparsers.add_parser(
+        "usage",
+        help="Show background model calls per day (today and the 13 days before), by job, model and persona.",
+    )
+    usage_sub.add_argument("--hours", action="store_true", help="Also show today's hourly totals.")
+    usage_sub.set_defaults(func=_usage_handler)
+
     memory_sub = subparsers.add_parser(
         "memory",
         help="Inspect local persona memories safely.",
@@ -4063,11 +4102,14 @@ def _log_crash(exc: BaseException, argv: list[str] | None) -> None:
     import traceback
 
     try:
+        # Imported here, inside the try: the crash path imports as little as it can, and an import failure must not
+        # mask the crash.
+        from brain.health.json_io import append_text
+
         log_dir = get_log_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
-        with (log_dir / "cli-crash.log").open("a", encoding="utf-8") as f:
-            f.write(f"\n=== crash argv={argv} ===\n")
-            traceback.print_exception(type(exc), exc, exc.__traceback__, file=f)
+        text = f"\n=== crash argv={argv} ===\n" + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        append_text(log_dir / "cli-crash.log", text)  # one locked, fsynced write (#781)
     except Exception:
         pass  # never let crash-logging mask the original failure
 
