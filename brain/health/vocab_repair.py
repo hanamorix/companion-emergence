@@ -277,14 +277,14 @@ def _excerpts_for_name(name: str, store: MemoryStore) -> list[str]:
         candidates = store.search_text(name, limit=10)
         excerpts = []
         wanted = canonical_name(name)
-        # Names only: a stored emotion whose value is not finite still counts as evidence for its name. This is a read, so it asks
-        # only whether her vocabulary holds each name (`names_known`, one batch for all the candidates): it never adds a name, where
-        # the memory check (`names_used`) would mint a stub entry for every unregistered name a search hit carries. A name her
-        # vocabulary does not hold does not match.
-        names_of = [(mem, MemoryStore.stored_emotion_names(mem)) for mem in candidates]
-        known = vocabulary_access.names_known(persona_dir, [n for _mem, names in names_of for n in names])
-        for mem, names in names_of:
-            if wanted in {canonical_name(s) for n in names if (s := known.get(n)) is not None}:
+        # Names only: a stored emotion whose value is not finite still counts as evidence for its name. Each name a hit carries goes
+        # through the memory check (`names_used`, spec section 6: an emotion that is read is checked against her vocabulary). A name
+        # her vocabulary does not hold that passes the gate is added to it as a stub with the check's placeholder description (a later
+        # run of this repair describes it); a name that fails the gate is discarded, does not match, and is not added. Outside the
+        # owner the bridge makes the add; with no bridge the name is discarded as missing.
+        for mem in candidates:
+            used = vocabulary_access.names_used(persona_dir, MemoryStore.stored_emotion_names(mem))
+            if wanted in {canonical_name(s) for s in used.values() if s is not None}:
                 text = mem.content[:_EXCERPT_CHAR_LIMIT]
                 excerpts.append(text)
                 if len(excerpts) >= _MAX_EXCERPTS_PER_NAME:

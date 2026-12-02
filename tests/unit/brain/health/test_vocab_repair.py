@@ -644,25 +644,63 @@ def _row_with_an_unregistered_name(store: MemoryStore, name: str) -> None:
     )
 
 
-def test_the_excerpt_search_in_the_owner_writes_nothing_to_her_vocabulary(tmp_path: Path) -> None:
-    """A read: a stub's excerpt search must not mint a stub for the unregistered name a hit carries (the memory check would)."""
+def test_a_name_the_excerpt_search_meets_goes_through_the_check_and_is_added_as_a_stub(tmp_path: Path) -> None:
+    """Spec section 6: a name read is checked; one that passes the gate and is not in her vocabulary is added as a placeholder stub."""
     from brain.emotion import vocabulary
+    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
     from brain.health.vocab_repair import _excerpts_for_name
 
     store = _make_store(tmp_path)  # file-backed: the check answers for her persona folder
     vocabulary.set_bridge_owner(True)  # tests/conftest.py puts the flag back
     try:
         _row_with_an_unregistered_name(store, "tidepool_wonder")
+        assert vocabulary.get("tidepool_wonder") is None and not (tmp_path / "emotion_vocabulary.json").exists()
         excerpts = _excerpts_for_name("tidepool_wonder", store)
     finally:
         vocabulary.set_bridge_owner(False)
         store.close()
-    assert excerpts == []  # her vocabulary does not hold the name, so the row is not evidence for it
-    assert not (tmp_path / "emotion_vocabulary.json").exists()
-    assert vocabulary.get("tidepool_wonder") is None
+    assert excerpts == ["a quiet tidepool_wonder evening"]
+    entries = json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"]
+    added = [e for e in entries if e["name"] == "tidepool_wonder"]
+    assert len(added) == 1
+    assert added[0]["description"] == PLACEHOLDER_DESCRIPTION
 
 
-@pytest.mark.no_base_failure(reason="the control for the test above: a name her vocabulary holds was found on base too (the registry held it); this pins that the move to names_known keeps it")
+def test_a_name_that_fails_the_gate_is_not_added_by_the_excerpt_search(tmp_path: Path) -> None:
+    """One row carries a name that passes the gate and one over the length limit: the first is added, the second is discarded."""
+    from datetime import UTC, datetime
+
+    from brain.dev_constants import EMOTION_NAME_MAX_CHARS
+    from brain.emotion import vocabulary
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    too_long = "w" * (EMOTION_NAME_MAX_CHARS + 1)
+    store = _make_store(tmp_path)
+    vocabulary.set_bridge_owner(True)
+    try:
+        store.create(
+            Memory.from_stored_row(
+                id="row-with-two-names",
+                content="a quiet tidepool_wonder evening",
+                memory_type="conversation",
+                domain="us",
+                created_at=datetime.now(UTC),
+                emotions={"tidepool_wonder": 3.0, too_long: 2.0},
+            ),
+            fold=False,
+            check_names=False,
+        )
+        excerpts = _excerpts_for_name("tidepool_wonder", store)
+    finally:
+        vocabulary.set_bridge_owner(False)
+        store.close()
+    assert excerpts == ["a quiet tidepool_wonder evening"]
+    names = [e["name"] for e in json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"]]
+    assert "tidepool_wonder" in names  # the passing name was added by the check
+    assert too_long not in names  # the failing name was discarded, not added
+
+
+@pytest.mark.no_base_failure(reason="a control: a name her vocabulary already holds is found by the check on base too; this pins that the revert to the check keeps it")
 def test_the_excerpt_search_in_the_owner_still_finds_a_row_for_a_name_her_vocabulary_holds(tmp_path: Path) -> None:
     from brain.emotion import vocabulary, vocabulary_file
     from brain.health.vocab_repair import _excerpts_for_name
