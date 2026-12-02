@@ -1838,6 +1838,14 @@ def _heartbeat_and_felt_time(
         # supervisor thread, never the reply path, and the heartbeat runs longer by the rest of that reply (#650 N1, S84/S85).
         # The wait comes BEFORE the clock reads and the chat count below, so the count window ends after the wait: a turn
         # logged during it is counted by this pass, and the next window starts when this pass returns (#650 N1, Q4).
+        # Accepted edge (P4, owner ruling S85): this wait has no timeout. It runs on the supervisor thread, here and again
+        # after the pass-2 wait below, and only the end of a reply wakes it. A streaming reply that keeps producing output
+        # has no total cap: its per-event timer resets on every line (by default a 120 s budget for the first, then a 60 s
+        # silence that ends the reply; both are tunables), so such a reply holds the supervisor thread until it ends. The
+        # blocking path, which a live reply uses only as a fallback, has a total timeout (300 s by default, passed to
+        # subprocess.run). While the wait holds, no heartbeat, no gated job and no stop
+        # check runs on this thread. A stop already waits, with no time limit, for an in-flight reply and for this
+        # thread to end (the lifespan teardown in server.py). Kept as built, not an oversight.
         cli_throttle.wait_for_no_reply_in_flight()
         # Then wait for that reply's feelings pass (#650 S131): pass 2 runs on its own short-lived thread and applies the
         # reply's feeling changes only as its queue drains, so wait (bounded by BODY_ENERGY_PASS2_WAIT_S) until the queue is
@@ -1864,7 +1872,8 @@ def _heartbeat_and_felt_time(
             except Exception:
                 logger.warning("energy step: waiting for pass 2's queue failed; applying what has landed", exc_info=True)
         # A reply that started during the pass-2 wait pauses pass 2's own drain: wait for it to end before the apply, which
-        # skips while a reply is in flight (the same listener, a no-op when none is).
+        # skips while a reply is in flight (the same listener, a no-op when none is). The same unbounded wait as the first
+        # one (accepted edge P4, owner ruling S85): see the comment there.
         cli_throttle.wait_for_no_reply_in_flight()
         # Accepted edge (principles P4, step 8 Q3): a reply that starts in the instant between the last wait returning and the
         # guard inside this call makes the apply skip once. Nothing is lost: that reply's own drain applies the change after
