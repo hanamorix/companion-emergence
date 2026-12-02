@@ -12,7 +12,6 @@ from pathlib import Path
 from brain import dev_constants
 from brain.health.attempt_heal import save_with_backup
 from brain.health.json_io import read_json_walk
-from brain.health.jsonl_reader import iter_jsonl_skipping_corrupt
 from brain.state_compat import from_known_fields
 
 ANCHOR_TYPES = ("dream", "growth", "soul", "arc")
@@ -163,21 +162,14 @@ def read_energy_level(persona_dir: Path) -> float:
     return _energy_level_of(walk.data)
 
 
-LOG_SOURCES = ("dreams.log.jsonl", "growth.log.jsonl", "soul.log.jsonl")
+def _logs_hold_an_anchor(persona_dir: Path) -> bool:
+    """Whether the anchor logs hold any counting row (#676 D15): the rebuild trigger reads the
+    one source map (`anchors._SOURCES`, each source under its own counting rules and with
+    parsed times), so a growth log of prunings alone cold-starts and an arcs-only persona
+    rebuilds. Pure: reads the logs only, never memories.db."""
+    from brain.felt_time.anchors import extract_all  # local import avoids cycle
 
-
-def _newest_log_ts(persona_dir: Path) -> str | None:
-    """Return the newest 'ts' field across the source JSONLs, or None."""
-    newest: str | None = None
-    for name in LOG_SOURCES:
-        p = persona_dir / name
-        if not p.exists():
-            continue
-        for row in iter_jsonl_skipping_corrupt(p):
-            ts = row.get("ts")
-            if ts and (newest is None or ts > newest):
-                newest = ts
-    return newest
+    return bool(extract_all(persona_dir))
 
 
 def _is_real(x: object) -> bool:
@@ -320,7 +312,7 @@ def load_or_recover(persona_dir: Path) -> tuple[FeltTimeState, bool]:
     if walk.source is not None:
         return _state_from_data(walk.data), walk.source != "main"
 
-    if _newest_log_ts(persona_dir) is not None:
+    if _logs_hold_an_anchor(persona_dir):
         from brain.felt_time import _replay_from_logs  # local import avoids cycle
 
         return _replay_from_logs(persona_dir), True
