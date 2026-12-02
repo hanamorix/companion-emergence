@@ -5,6 +5,7 @@ section 8 values."""
 from __future__ import annotations
 
 import math
+import random
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -202,15 +203,15 @@ def test_the_hold_is_applied_once_to_the_sum_not_to_each_term():
 
 
 def test_a_sum_that_would_dip_below_one_in_the_middle_is_not_held_there():
-    # Messages alone (-3 x 0.375 x m) would take 1.2 below 1, the mood (+8.09 at V_lift 80) brings it back well above: one
-    # hold on the sum leaves the exact sum; a hold after the messages would give 1.0 first and end higher.
+    # Messages alone (-3 x 0.375 x m) would take 1.2 below 1, the mood (+0.375 x m for joy 10) and the drift bring it back
+    # above: one hold on the sum leaves the exact sum; a hold after the messages would give 1.0 first and end higher.
     m = energy.curve(1.2)
     drift = 0.1753 * m
-    result = _step(1.2, short={"joy": 10.0}, high={"joy"}, messages=[HER] * 3, multipliers=UsedTo(v_lift=80.0))
-    exact = 1.2 + 0.375 * m * 80.0 - 3 * 0.375 * m + drift
+    result = _step(1.2, short={"joy": 10.0}, high={"joy"}, messages=[HER] * 3)
+    exact = 1.2 + 0.375 * m - 3 * 0.375 * m + drift
     assert result == pytest.approx(exact, abs=1e-9)
-    assert exact < 10.0  # the sum itself is on the scale: this is not the cap
-    assert result != pytest.approx(1.0 + 0.375 * m * 80.0 + drift, abs=1e-6)  # what a hold after the messages would give
+    assert 1.0 < exact < 10.0  # the sum itself is on the scale: this is not the floor or the cap
+    assert result != pytest.approx(1.0 + 0.375 * m + drift, abs=1e-6)  # what a hold after the messages would give
 
 
 def test_the_level_stays_on_the_scale_and_a_stored_level_off_the_scale_is_held_first():
@@ -274,11 +275,26 @@ def test_bracket_at_level_8():
     assert _step(8.0, x=0.3, messages=[HER]) == pytest.approx(8.0 - 0.075 * 0.75309 - 0.1753 * 0.75309, abs=1e-5)
 
 
-def test_bracket_with_the_feeling_part_scaled_by_v_only():
-    mult = UsedTo(v_lift=2.5, v_drain=0.4)
-    assert _step(6.5, x=0.6, messages=[HER], multipliers=mult) == pytest.approx(
-        6.5 + (0.6 * 2.5 - 0.375) * energy.curve(6.5), abs=1e-12
+def test_bracket_with_the_feeling_part_shaped_by_r_only():
+    m = energy.curve(6.5)
+    used_to_positive = UsedTo(k=4.0, positive=True)
+    # Used to positive, k 4: a lift of 0.6 counts 0.15 (then 0.375 comes off: a drop); a drain of 0.6 is weakened to 0.3.
+    assert _step(6.5, x=0.6, messages=[HER], multipliers=used_to_positive) == pytest.approx(
+        6.5 + (0.15 - 0.375) * m, abs=1e-12
     )
+    assert _step(6.5, x=-0.6, messages=[HER], multipliers=used_to_positive) == pytest.approx(
+        6.5 + (-0.3 - 0.375) * m, abs=1e-12
+    )
+    # Used to negative (the mirror): the lift is weakened to 0.3, the drain counts at 1 / k.
+    used_to_negative = UsedTo(k=4.0, positive=False)
+    assert _step(6.5, x=0.6, messages=[HER], multipliers=used_to_negative) == pytest.approx(
+        6.5 + (0.3 - 0.375) * m, abs=1e-12
+    )
+    assert _step(6.5, x=-0.6, messages=[HER], multipliers=used_to_negative) == pytest.approx(
+        6.5 + (-0.15 - 0.375) * m, abs=1e-12
+    )
+    # At k = 1 (the default) the feeling part is X itself.
+    assert _step(6.5, x=0.6, messages=[HER]) == pytest.approx(6.5 + (0.6 - 0.375) * m, abs=1e-12)
 
 
 def test_the_curve_acts_on_the_feeling_total_by_its_sign(monkeypatch):
@@ -286,32 +302,69 @@ def test_the_curve_acts_on_the_feeling_total_by_its_sign(monkeypatch):
     _no_drift(monkeypatch)
     assert _step(3.0, x=0.1, messages=[HER]) == pytest.approx(3.0 + 0.1 * energy.curve(3.0), abs=1e-12)
     assert _step(8.0, x=0.1, messages=[HER]) == pytest.approx(8.0 + 0.1 * energy.curve(8.0), abs=1e-12)
-    # X below 0 uses the same curve and V_drain.
-    assert _step(8.0, x=-0.1, messages=[HER], multipliers=UsedTo(v_drain=0.4)) == pytest.approx(
-        8.0 - 0.1 * 0.4 * energy.curve(8.0), abs=1e-12
+    # X below 0 uses the same curve, with R's mirror weakening a lift side or counting a drain at 1 / k.
+    assert _step(8.0, x=-0.1, messages=[HER], multipliers=UsedTo(k=4.0, positive=False)) == pytest.approx(
+        8.0 - 0.1 / 4.0 * energy.curve(8.0), abs=1e-12
     )
 
 
 # ── A25 which multiplier scales what ───────────────────────────────────────────────────────────────────────────────
 
 
-def test_u_scales_the_drift_and_the_base_cost_but_v_does_not():
-    mult = UsedTo(u_rise=2.0, u_drop=3.0, v_lift=5.0, v_drain=7.0)
-    assert _step(4.0, multipliers=mult) == pytest.approx(4.0 + 0.1753 * energy.curve(4.0) * 2.0, abs=1e-12)  # drift up, U_rise only
-    assert _step(9.0, multipliers=mult) == pytest.approx(9.0 - 0.1753 * energy.curve(9.0) * 3.0, abs=1e-12)
-    cost = 0.375 * energy.curve(6.5) * 3.0
-    assert _step(6.5, messages=[HER], multipliers=mult) == pytest.approx(6.5 - cost, abs=1e-12)  # base cost: U_drop only
+def test_u_scales_the_drift_and_the_base_cost_but_k_does_not():
+    # k and the side belong to R, which never touches the drift step or the base cost: a large k changes neither.
+    for mult in (UsedTo(u_rise=2.0, u_drop=3.0, k=7.0, positive=False), UsedTo(u_rise=2.0, u_drop=3.0, k=7.0, positive=True)):
+        assert _step(4.0, multipliers=mult) == pytest.approx(4.0 + 0.1753 * energy.curve(4.0) * 2.0, abs=1e-12)  # U_rise only
+        assert _step(9.0, multipliers=mult) == pytest.approx(9.0 - 0.1753 * energy.curve(9.0) * 3.0, abs=1e-12)
+        cost = 0.375 * energy.curve(6.5) * 3.0
+        assert _step(6.5, messages=[HER], multipliers=mult) == pytest.approx(6.5 - cost, abs=1e-12)  # base cost: U_drop only
 
 
-def test_mood_takes_both_u_and_v():
-    mult = UsedTo(u_rise=1.2, v_lift=2.5, u_drop=0.9, v_drain=0.4)
+def test_mood_takes_u_on_each_sum_and_then_r():
     m = energy.curve(6.5)
-    assert _step(6.5, short={"joy": 8.0}, high={"joy"}, multipliers=mult) == pytest.approx(
-        6.5 + 0.3 * m * 1.2 * 2.5, abs=1e-12
+    positive = UsedTo(u_rise=1.2, u_drop=0.9, k=4.0, positive=True)
+    # Used to positive, k 4: the lift sum (with U_rise) counts at 1 / 4; the drain sum (with U_drop) is weakened by k^0.5 = 2.
+    assert _step(6.5, short={"joy": 8.0}, high={"joy"}, multipliers=positive) == pytest.approx(
+        6.5 + 0.3 * m * 1.2 / 4.0, abs=1e-12
     )
-    assert _step(6.5, short={"grief": 6.0}, high={"grief"}, multipliers=mult) == pytest.approx(
-        6.5 - 0.225 * m * 0.9 * 0.4, abs=1e-12
+    assert _step(6.5, short={"grief": 6.0}, high={"grief"}, multipliers=positive) == pytest.approx(
+        6.5 - 0.225 * m * 0.9 / 2.0, abs=1e-12
     )
+    negative = UsedTo(u_rise=1.2, u_drop=0.9, k=4.0, positive=False)
+    assert _step(6.5, short={"joy": 8.0}, high={"joy"}, multipliers=negative) == pytest.approx(
+        6.5 + 0.3 * m * 1.2 / 2.0, abs=1e-12
+    )
+    assert _step(6.5, short={"grief": 6.0}, high={"grief"}, multipliers=negative) == pytest.approx(
+        6.5 - 0.225 * m * 0.9 / 4.0, abs=1e-12
+    )
+    # With both high at k 4 used to positive the drain (halved) is cancelled by the lift first.
+    both = _step(6.5, short={"joy": 8.0, "grief": 6.0}, high={"joy", "grief"}, multipliers=positive)
+    lift, drain = 0.3 * m * 1.2, 0.225 * m * 0.9
+    # drain' = drain / 2 is all cancelled (it costs the lift drain' / 2 = drain / 4 of its raw size); the leftover lift counts at 1 / 4.
+    assert both == pytest.approx(6.5 + (lift - drain / 4.0) / 4.0, abs=1e-12)
+
+
+def test_mood_at_k_4_with_nothing_else_is_the_spec_worked_number(monkeypatch):
+    _no_drift(monkeypatch)
+    # C6: E 6.5, joy 8 high alone, used to positive k 4: 0.3 x m(6.5) / 4 = 0.07204 (k = 1: 0.28815).
+    assert _step(6.5, short={"joy": 8.0}, high={"joy"}, multipliers=UsedTo(k=4.0)) == pytest.approx(6.5 + 0.07204, abs=1e-5)
+    assert _step(6.5, short={"joy": 8.0}, high={"joy"}) == pytest.approx(6.5 + 0.28815, abs=1e-5)
+
+
+def test_both_callers_go_through_the_one_rule_function(monkeypatch):
+    calls = []
+    real = UsedTo.rule
+
+    def spy(self, lift, drain):
+        calls.append((lift, drain))
+        return real(self, lift, drain)
+
+    monkeypatch.setattr(UsedTo, "rule", spy)
+    _step(6.5, short={"joy": 8.0}, high={"joy"}, x=0.6, messages=[HER])
+    # The mood term once (the two high-feeling sums) and the bracket once (the net X split by its sign).
+    assert len(calls) == 2
+    assert calls[0] == pytest.approx((0.3 * energy.curve(6.5), 0.0), abs=1e-12)
+    assert calls[1] == pytest.approx((0.6, 0.0), abs=1e-12)
 
 
 # ── A10, A12, A27 the used-to multipliers and the week gate ─────────────────────────────────────────────────────────
@@ -340,12 +393,13 @@ def test_u_is_one_below_the_week_weight_and_acts_at_it_with_no_tolerance():
     assert at.u_rise == pytest.approx(0.7692, abs=5e-5)
 
 
-def test_the_week_gate_leaves_the_v_pair_to_the_30_day_gate_alone():
+def test_the_week_gate_leaves_k_to_the_30_day_gate_alone():
     long = dict.fromkeys(dev_constants.BODY_ENERGY_DRAIN_FEELINGS, 5.0)
     long.update(dict.fromkeys(dev_constants.BODY_ENERGY_LIFT_FEELINGS, 2.0))
     young_average = energy.used_to(5.0, 1.0, long, gate_open=True, week_weight=WEEK_900)
     assert (young_average.u_rise, young_average.u_drop) == (1.0, 1.0)
-    assert young_average.v_lift == pytest.approx(2.5, abs=1e-12)
+    assert young_average.k == pytest.approx(2.5, abs=1e-12)
+    assert young_average.positive is False
 
 
 def test_gate_open_with_no_long_average_yet_u_is_one_and_the_unset_average_is_not_read():
@@ -353,23 +407,95 @@ def test_gate_open_with_no_long_average_yet_u_is_one_and_the_unset_average_is_no
     assert (result.u_rise, result.u_drop) == (1.0, 1.0)
 
 
-def test_v_compares_the_drain_mean_with_the_lift_mean_and_floors_each_at_one():
-    long = dict.fromkeys(dev_constants.BODY_ENERGY_DRAIN_FEELINGS, 5.0)
-    long.update(dict.fromkeys(dev_constants.BODY_ENERGY_LIFT_FEELINGS, 2.0))
-    result = energy.used_to(6.5, 1.0, long, gate_open=True, week_weight=1.0)
-    assert result.v_lift == pytest.approx(2.5, abs=1e-12)
-    assert result.v_drain == pytest.approx(0.4, abs=1e-12)
-    low = dict.fromkeys(dev_constants.BODY_ENERGY_DRAIN_FEELINGS, 0.5)
-    low.update(dict.fromkeys(dev_constants.BODY_ENERGY_LIFT_FEELINGS, 2.0))
-    assert energy.used_to(6.5, 1.0, low, gate_open=True, week_weight=1.0).v_lift == pytest.approx(0.5, abs=1e-12)  # 1 / 2
+def _long(drain, lift):
+    long = dict.fromkeys(dev_constants.BODY_ENERGY_DRAIN_FEELINGS, drain)
+    long.update(dict.fromkeys(dev_constants.BODY_ENERGY_LIFT_FEELINGS, lift))
+    return long
+
+
+def test_k_is_the_larger_floored_mean_over_the_smaller_and_the_larger_side_is_the_one_she_is_used_to():
+    negative = energy.used_to(6.5, 1.0, _long(drain=5.0, lift=2.0), gate_open=True, week_weight=1.0)
+    assert (negative.k, negative.positive) == (pytest.approx(2.5, abs=1e-12), False)
+    positive = energy.used_to(6.5, 1.0, _long(drain=2.0, lift=5.0), gate_open=True, week_weight=1.0)
+    assert (positive.k, positive.positive) == (pytest.approx(2.5, abs=1e-12), True)
+    # A mean below the floor counts as the floor: drain 0.5 -> 1, so k = 2 / 1.
+    floored = energy.used_to(6.5, 1.0, _long(drain=0.5, lift=2.0), gate_open=True, week_weight=1.0)
+    assert (floored.k, floored.positive) == (pytest.approx(2.0, abs=1e-12), True)
+
+
+def test_k_is_one_when_the_means_are_equal_or_both_below_the_floor():
+    assert energy.used_to(6.5, 1.0, _long(drain=3.0, lift=3.0), gate_open=True, week_weight=1.0).k == 1.0
+    assert energy.used_to(6.5, 1.0, _long(drain=0.5, lift=0.2), gate_open=True, week_weight=1.0).k == 1.0
+    assert energy.used_to(6.5, 1.0, {}, gate_open=True, week_weight=1.0).k == 1.0
 
 
 def test_a_feeling_the_kindled_lacks_counts_zero_in_the_means():
-    # Only grief present with long 8: the drain mean is 8 / 8 = 1 (the floor), the lift mean 0 floors to 1.
-    assert energy.used_to(6.5, 1.0, {"grief": 8.0}, gate_open=True, week_weight=1.0).v_lift == pytest.approx(1.0, abs=1e-12)
-    # All eight drain feelings at 10 and nothing lifts: mean 10 / floor 1.
-    full = dict.fromkeys(dev_constants.BODY_ENERGY_DRAIN_FEELINGS, 10.0)
-    assert energy.used_to(6.5, 1.0, full, gate_open=True, week_weight=1.0).v_lift == pytest.approx(10.0, abs=1e-12)
+    # Only grief present with long 8: the drain mean is 8 / 8 = 1 (the floor), the lift mean 0 floors to 1: k 1.
+    assert energy.used_to(6.5, 1.0, {"grief": 8.0}, gate_open=True, week_weight=1.0).k == pytest.approx(1.0, abs=1e-12)
+    # All eight drain feelings at 10 and nothing lifts: mean 10 / floor 1, used to negative.
+    full = energy.used_to(6.5, 1.0, dict.fromkeys(dev_constants.BODY_ENERGY_DRAIN_FEELINGS, 10.0), gate_open=True, week_weight=1.0)
+    assert (full.k, full.positive) == (pytest.approx(10.0, abs=1e-12), False)
+    # Three of the five lift feelings at 10 (mean 6) against none: k 6, used to positive.
+    some = energy.used_to(6.5, 1.0, {"joy": 10.0, "love": 10.0, "gratitude": 10.0}, gate_open=True, week_weight=1.0)
+    assert (some.k, some.positive) == (pytest.approx(6.0, abs=1e-12), True)
+
+
+def test_k_is_one_while_the_30_day_gate_is_closed():
+    closed = energy.used_to(6.5, 5000.0, _long(drain=9.0, lift=1.0), gate_open=False, week_weight=WEEK_900)
+    assert (closed.k, closed.u_rise, closed.u_drop) == (1.0, 1.0, 1.0)
+
+
+# ── A11 the used-to-feelings rule R ─────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("k", "lift", "drain", "want"),
+    [
+        (4.0, 0.2, 0.3, 0.03125),
+        (4.0, 0.0, 0.3, -0.15),
+        (4.0, 0.2, 0.0, 0.05),
+        (2.0, 0.2, 0.5, -0.07071),
+    ],
+)
+def test_the_rule_used_to_positive_worked_numbers(k, lift, drain, want):
+    assert UsedTo(k=k, positive=True).rule(lift, drain) == pytest.approx(want, abs=5e-6)
+
+
+@pytest.mark.parametrize(
+    ("k", "lift", "drain", "want"),
+    [
+        (4.0, 0.3, 0.0, 0.15),
+        (4.0, 0.0, 0.2, -0.05),
+        (4.0, 0.3, 0.2, -0.03125),
+        (2.0, 0.5, 0.2, 0.07071),
+    ],
+)
+def test_the_rule_used_to_negative_is_the_mirror_worked_numbers(k, lift, drain, want):
+    assert UsedTo(k=k, positive=False).rule(lift, drain) == pytest.approx(want, abs=5e-6)
+
+
+@pytest.mark.parametrize("positive", [True, False])
+def test_the_rule_at_k_1_is_lift_minus_drain_including_random_pairs(positive):
+    neutral = UsedTo(k=1.0, positive=positive)
+    assert neutral.rule(0.3, 0.1) == pytest.approx(0.2, abs=1e-12)
+    rng = random.Random(650)
+    for _ in range(200):
+        lift, drain = rng.uniform(0.0, 3.0), rng.uniform(0.0, 3.0)
+        assert neutral.rule(lift, drain) == pytest.approx(lift - drain, abs=1e-12)
+    assert UsedTo().rule(0.4, 0.15) == pytest.approx(0.25, abs=1e-12)  # the default is the neutral rule
+
+
+def test_the_rules_two_exponents_are_the_named_constants(monkeypatch):
+    # Weakening exponent 1 (k 4): a drain of 0.4 is weakened to 0.1 instead of 0.2.
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_DRAIN_POWER", 1.0)
+    assert UsedTo(k=4.0, positive=True).rule(0.0, 0.4) == pytest.approx(-0.1, abs=1e-12)
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_DRAIN_POWER", 0.5)
+    # Counter exponent 1 (k 4): drain' 0.15 is cancelled, costing the lift 0.15 / 4; the leftover 0.1625 counts at 1 / 4.
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_COUNTER_POWER", 1.0)
+    assert UsedTo(k=4.0, positive=True).rule(0.2, 0.3) == pytest.approx(0.040625, abs=1e-12)
+    # The mirror reads the same two constants.
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_USED_TO_DRAIN_POWER", 1.0)
+    assert UsedTo(k=4.0, positive=False).rule(0.4, 0.0) == pytest.approx(0.1, abs=1e-12)
 
 
 def test_the_week_weight_is_620_5469_at_900_s():

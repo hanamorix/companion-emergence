@@ -565,8 +565,13 @@ BODY_ENERGY_DRIFT_STEP: float = 0.1753
 BODY_ENERGY_USED_TO_WAIT_DAYS: int = 7
 # The share of a message's excess length (over her average for that speaker) that counts.
 BODY_ENERGY_LENGTH_EXCESS_SHARE: float = 0.5
-# A mean of long averages below this counts as this (the "used to negative feelings" ratio).
+# The used-to-feelings rule R (`brain.body.energy`) compares the mean long average of the lift feelings with that of the drain
+# feelings; each mean counts as at least this, so the ratio k between them never starts from a near-zero mean.
 BODY_ENERGY_MEAN_FLOOR: float = 1.0
+# The rule's two exponents on k: the side she is used to weakens the other side's feelings by k to this power, and cancels
+# at this power of k (spec 2.2). Both are 0.5, and with k = 1 the rule is lift minus drain.
+BODY_ENERGY_USED_TO_DRAIN_POWER: float = 0.5
+BODY_ENERGY_USED_TO_COUNTER_POWER: float = 0.5
 # The feelings that lift energy, those that drain it, and those that calm the drift (the strongest of them sets its pace).
 BODY_ENERGY_LIFT_FEELINGS: tuple[str, ...] = ("joy", "love", "gratitude", "belonging", "defiance")
 BODY_ENERGY_DRAIN_FEELINGS: tuple[str, ...] = (

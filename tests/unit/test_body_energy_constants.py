@@ -17,6 +17,8 @@ def test_the_scalar_constants_have_the_spec_values() -> None:
     assert isinstance(dev_constants.BODY_ENERGY_USED_TO_WAIT_DAYS, int)
     assert dev_constants.BODY_ENERGY_LENGTH_EXCESS_SHARE == 0.5
     assert dev_constants.BODY_ENERGY_MEAN_FLOOR == 1.0
+    assert dev_constants.BODY_ENERGY_USED_TO_DRAIN_POWER == 0.5
+    assert dev_constants.BODY_ENERGY_USED_TO_COUNTER_POWER == 0.5
     assert dev_constants.BODY_STATS_BUSIEST_COUNT == 3
     assert dev_constants.BODY_ENERGY_LENGTH_WINDOW_DAYS == 30
 

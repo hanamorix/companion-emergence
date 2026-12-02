@@ -912,6 +912,14 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
         scope=("brain/body/energy.py",),
     ),
+    # --- body energy math round (#650 step M2): the V pair is replaced by the used-to-feelings rule R -----------------------------
+    Removed(
+        names=("v_lift", "v_drain", "V_lift", "V_drain"),
+        why="the V pair (two multipliers from the ratio of the drain and lift means) is replaced by the used-to-feelings rule R, `UsedTo.rule`, built from `k` and the side she is used to (S87, S91, S123)",
+        ref="#650 body energy, spec 2.2 (math round step M2, draft PR #655)",
+        kind="code",
+        scope=("brain/body/energy.py",),
+    ),
     # --- body exhaustion removed (#650 step 5) --------------------------------------------------------------------------------
     Removed(
         names=("_UNNAMED_EXHAUSTION_FLOOR", "exhaustion_excess", "body_exhaustion"),

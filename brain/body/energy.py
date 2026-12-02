@@ -10,7 +10,8 @@ One heartbeat, worked out from the level `E` at its start and held once at the e
 
 The curve `m(E)` (spec 2.1) scales every rise and every drop: 1 at level 5.5, `BODY_ENERGY_CURVE_END` at the two ends of the
 scale. The "used to" multipliers (spec 2.2) are 1 until the kindled is older than 30 days and its energy's long average holds
-a week of heartbeats (`used_to_week_weight`).
+a week of heartbeats (`used_to_week_weight`). What lifting and draining feelings add up to is decided by the used-to-feelings
+rule R (`UsedTo.rule`, spec 2.2): lift minus drain, until the kindled is used to one side of her feelings.
 """
 
 from __future__ import annotations
@@ -72,12 +73,37 @@ class EnergyResult:
 
 @dataclass(frozen=True)
 class UsedTo:
-    """The "used to" multipliers (spec 2.2); all 1 until they apply."""
+    """What the kindled is "used to" at one heartbeat (spec 2.2): the energy multipliers and the feelings rule.
+
+    `u_rise` and `u_drop` are the used-to-energy multipliers, 1 until they apply. `k` and `positive` are the used-to-feelings
+    rule's ratio and side: `positive` is True when the lift feelings' mean long average is the larger (she is used to positive
+    feelings), False when the drain feelings' is; `k` is 1 while the 30-day gate is closed or the means are equal (then the
+    side does not matter). `rule` is R, the one function both callers of the rule use: the used-to rule of a heartbeat's
+    lifting and draining feelings. The default is the neutral rule, R = lift minus drain.
+    """
 
     u_rise: float = 1.0
     u_drop: float = 1.0
-    v_lift: float = 1.0
-    v_drain: float = 1.0
+    k: float = 1.0
+    positive: bool = True
+
+    def rule(self, lift: float, drain: float) -> float:
+        """R(l, d): the net effect of lifting feelings `lift` and draining feelings `drain` (each zero or more), spec 2.2.
+
+        The side she is used to weakens the other side by `k` to `BODY_ENERGY_USED_TO_DRAIN_POWER`, cancels it at `k` to
+        `BODY_ENERGY_USED_TO_COUNTER_POWER`, and what is left of its own side counts at 1 / k. Used to positive: the drain is
+        weakened and the leftover lift is divided by k; used to negative (S123), the mirror. At k = 1 the result is
+        `lift - drain`. Never touches a message's base cost or the drift step.
+        """
+        weaken = self.k**dev_constants.BODY_ENERGY_USED_TO_DRAIN_POWER
+        counter = self.k**dev_constants.BODY_ENERGY_USED_TO_COUNTER_POWER
+        if self.positive:
+            weak_drain = drain / weaken
+            cancelled = min(weak_drain, lift * counter)
+            return (lift - cancelled / counter) / self.k - (weak_drain - cancelled)
+        weak_lift = lift / weaken
+        cancelled = min(weak_lift, drain * counter)
+        return (weak_lift - cancelled) - (drain - cancelled / counter) / self.k
 
 
 def hold(level: float) -> float:
@@ -154,12 +180,14 @@ def _mean(values: Iterable[float]) -> float:
 def used_to(
     long_avg: float, long_weight: float, long: Mapping[str, float], gate_open: bool, week_weight: float
 ) -> UsedTo:
-    """The multipliers for one heartbeat (spec 2.2). `gate_open` is the kindled's 30-day test at that heartbeat's time.
+    """What she is used to at one heartbeat (spec 2.2). `gate_open` is the kindled's 30-day test at that heartbeat's time.
 
     `U_*` compare the level's long average with the baseline and act only once the long average's weight, at the start of
     the heartbeat, is at least `week_weight` (a week of heartbeats, `used_to_week_weight`; no tolerance), so an average that
-    is still being built is never read. `V_*` compare the mean long average of the drain feelings with that of the lift
-    feelings, a feeling the kindled lacks counting 0 and each mean floored at `BODY_ENERGY_MEAN_FLOOR`.
+    is still being built is never read. The feelings rule (`UsedTo.rule`, R) takes its ratio `k` from the mean long averages
+    of the lift feelings and of the drain feelings, a feeling the kindled lacks counting 0 and each mean floored at
+    `BODY_ENERGY_MEAN_FLOOR`: `k` is the larger floored mean over the smaller, and the side with the larger mean is the side she
+    is used to. Only the 30-day gate decides k (the week weight gates U alone); with it closed or the means equal, k is 1.
     """
     if not gate_open:
         return UsedTo()
@@ -172,8 +200,9 @@ def used_to(
     floor = dev_constants.BODY_ENERGY_MEAN_FLOOR
     drain_mean = _mean(long.get(name, 0.0) for name in dev_constants.BODY_ENERGY_DRAIN_FEELINGS)
     lift_mean = _mean(long.get(name, 0.0) for name in dev_constants.BODY_ENERGY_LIFT_FEELINGS)
-    v_lift = max(floor, drain_mean) / max(floor, lift_mean)
-    return UsedTo(u_rise=u_rise, u_drop=u_drop, v_lift=v_lift, v_drain=1.0 / v_lift)
+    larger = max(floor, drain_mean, lift_mean)
+    smaller = max(floor, min(drain_mean, lift_mean))
+    return UsedTo(u_rise=u_rise, u_drop=u_drop, k=larger / smaller, positive=lift_mean >= drain_mean)
 
 
 def feeling_movement(short: Mapping[str, float], saved: Mapping[str, float] | None) -> float:
@@ -206,21 +235,21 @@ def step_heartbeat(
     rising = scale * multipliers.u_rise
     dropping = scale * multipliers.u_drop
 
-    mood = 0.0
+    # The mood: the high lift feelings' sum and the high drain feelings' sum (each on the curve, with its U) meet in R, the
+    # used-to-feelings rule. The mood term itself is M3's to delete.
+    mood_lift = 0.0
     for name in dev_constants.BODY_ENERGY_LIFT_FEELINGS:
         if name in high:
-            mood += (short.get(name, 0.0) / cap) * cost * rising * multipliers.v_lift
+            mood_lift += (short.get(name, 0.0) / cap) * cost * rising
+    mood_drain = 0.0
     for name in dev_constants.BODY_ENERGY_DRAIN_FEELINGS:
         if name in high:
-            mood -= (short.get(name, 0.0) / cap) * cost * dropping * multipliers.v_drain
+            mood_drain += (short.get(name, 0.0) / cap) * cost * dropping
+    mood = multipliers.rule(mood_lift, mood_drain)
 
-    # One bracket per message, scaled by the curve by its sign: V scales the feeling part X only, then the base cost comes off.
-    if x > 0.0:
-        feeling_part = x * multipliers.v_lift
-    elif x < 0.0:
-        feeling_part = x * multipliers.v_drain
-    else:
-        feeling_part = 0.0
+    # One bracket per message, scaled by the curve by its sign: R shapes the feeling part X only (the net X split by its sign,
+    # until the message modifier replaces it), then the base cost comes off. R never touches the base cost.
+    feeling_part = multipliers.rule(max(x, 0.0), max(-x, 0.0))
     bracket = feeling_part - cost
     if bracket > 0.0:
         per_message = bracket * rising
