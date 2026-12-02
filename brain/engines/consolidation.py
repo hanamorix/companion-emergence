@@ -318,8 +318,14 @@ def run_consolidation(
             if emotion_tagger is None and provider is not None:
                 emotion_tagger = make_emotion_tagger(provider)
             result = _run_locked(store, persona_dir, classifier, hebbian, salience_floor, reappraiser, emotion_tagger)
-        finally:
+        except BaseException:
             sessions.close()  # the step is over: no judge process outlives it, on any way out
+            raise
+        try:
+            sessions.close()
+        except Exception:
+            # Every item is settled by now: a session that will not close is a cleanup failure, not a failed run.
+            logger.warning("consolidation gate: closing the judge sessions failed after a finished run", exc_info=True)
     logger.info("consolidation gate run: %s", json.dumps(result.as_log()))
     return result
 

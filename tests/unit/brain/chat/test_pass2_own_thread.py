@@ -52,6 +52,12 @@ def _start(persona_dir: Path) -> threading.Thread:
     return t
 
 
+def _slot_is_free() -> bool:
+    """True when pass 2's kind of background slot (reply-only gate) could be taken now; takes it and lets it go again."""
+    with cli_throttle.background_slot(lull_required=False) as granted:
+        return granted
+
+
 def _still_waiting(t: threading.Thread) -> bool:
     t.join(0.2)  # a deliberate probe, not a completion wait
     return t.is_alive()
@@ -68,7 +74,7 @@ def test_it_drains_the_whole_queue_and_ends_and_is_listed_as_running_while_it_wo
     assert pass2_queue.queue_length(persona_dir) == 0
     assert seen == [["pass2"]], "the app's running-now line names pass 2 while the thread drains"
     assert background_jobs.snapshot() == []
-    assert cli_throttle.slot_available(lull_required=False), "the slot is let go when it ends"
+    assert _slot_is_free(), "the slot is let go when it ends"
 
 
 def test_it_never_runs_the_heartbeat_between_items_only_the_reply_gate(persona_dir: Path, monkeypatch) -> None:
@@ -118,7 +124,7 @@ def test_a_reply_starting_mid_drain_stops_it_between_items_and_it_resumes_after_
     started.wait()
     assert _still_waiting(t), "the thread waits for that reply, it does not end with work left"
     assert log == ["a"] and pass2_queue.queue_length(persona_dir) == 1
-    assert cli_throttle.slot_available(lull_required=False) is False  # a reply is in flight: gate shut
+    assert _slot_is_free() is False  # a reply is in flight: gate shut
     cli_throttle.note_reply_end()
     finish_threads(t)
     assert log == ["a", "b"] and pass2_queue.queue_length(persona_dir) == 0
@@ -182,7 +188,7 @@ def test_a_refusal_from_an_item_ends_the_thread_and_the_item_stays_queued(person
     monkeypatch.setattr(pass2_queue, "_dispatch", refuse)
     finish_threads(_start(persona_dir))
     assert pass2_queue.queue_length(persona_dir) == 2, "nothing was popped"
-    assert cli_throttle.slot_available(lull_required=False), "the slot was let go"
+    assert _slot_is_free(), "the slot was let go"
 
 
 def test_a_drain_lock_held_by_another_process_ends_it_without_spinning(persona_dir: Path) -> None:
@@ -224,7 +230,7 @@ def test_an_unexpected_error_ends_the_thread_logged_with_the_queue_saved(persona
     finish_threads(_start(persona_dir))
     assert pass2_queue.queue_length(persona_dir) == 1
     assert "pass-2 thread failed" in caplog.text
-    assert cli_throttle.slot_available(lull_required=False)
+    assert _slot_is_free()
 
 
 def test_a_failing_gate_does_not_spin(persona_dir: Path, monkeypatch) -> None:

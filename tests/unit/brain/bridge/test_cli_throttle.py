@@ -153,7 +153,6 @@ def test_slot_without_lull_is_granted_inside_the_lull_when_no_reply_is_in_flight
     cli_throttle.mark_interactive_active()  # a message just now
     assert cli_throttle.slot_available() is False
     assert cli_throttle.acquire_background() is False
-    assert cli_throttle.slot_available(lull_required=False) is True
     with cli_throttle.background_slot(lull_required=False) as ok:
         assert ok is True
 
@@ -162,7 +161,6 @@ def test_slot_without_lull_is_denied_while_a_reply_is_in_flight():
     cli_throttle.reset()
     cli_throttle.note_user_message()
     try:
-        assert cli_throttle.slot_available(lull_required=False) is False
         assert cli_throttle.acquire_background(lull_required=False) is False
         with cli_throttle.background_slot(lull_required=False) as ok:
             assert ok is False
@@ -175,7 +173,6 @@ def test_slot_without_lull_still_counts_against_the_one_background_slot():
     cli_throttle.mark_interactive_active()
     assert cli_throttle.acquire_background(lull_required=False) is True
     try:
-        assert cli_throttle.slot_available(lull_required=False) is False
         assert cli_throttle.acquire_background(lull_required=False) is False
         far = cli_throttle._lull_seconds() + 1e9
         assert cli_throttle.acquire_background(now=far) is False  # a lull-gated job shares that same slot

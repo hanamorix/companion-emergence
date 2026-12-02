@@ -276,7 +276,9 @@ def test_run_folded_retries_heartbeat_soon_after_a_skip_not_a_full_interval(
 
     seen_interval: list[float] = []
 
-    def fake_heartbeat_and_felt_time(persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s_arg):
+    def fake_heartbeat_and_felt_time(
+        persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s_arg, holds_slot=False
+    ):
         seen_last_heartbeat_at.append(last_heartbeat_at)
         seen_interval.append(heartbeat_interval_s_arg)
         # First 2 calls simulate a reply-in-flight skip (S21): return None,
@@ -364,9 +366,9 @@ def test_run_folded_waits_the_interval_after_a_heartbeat_whose_felt_time_step_ra
             return good
         raise RuntimeError("felt-time tick fails")
 
-    def recording(persona_dir_arg, provider, event_bus, last_heartbeat_at, interval):
+    def recording(persona_dir_arg, provider, event_bus, last_heartbeat_at, interval, holds_slot=False):
         seen.append(last_heartbeat_at)
-        return real_function(persona_dir_arg, provider, event_bus, last_heartbeat_at, interval)
+        return real_function(persona_dir_arg, provider, event_bus, last_heartbeat_at, interval, holds_slot=holds_slot)
 
     def capturing_build(**kwargs):
         captured["drivers"] = kwargs["intensity_drivers"]

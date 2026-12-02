@@ -541,14 +541,9 @@ def run_folded(
             and last_heartbeat_at is not None
             and time.monotonic() - last_heartbeat_at >= heartbeat_interval_s
         ):
-            if holds_slot:
-                _heartbeat_attempt_result = _heartbeat_and_felt_time(
-                    persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s, holds_slot=True
-                )
-            else:
-                _heartbeat_attempt_result = _heartbeat_and_felt_time(
-                    persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s
-                )
+            _heartbeat_attempt_result = _heartbeat_and_felt_time(
+                persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s, holds_slot=holds_slot
+            )
             # Stage-6 red-team MAJOR, fixed (ram-spike-fix INC-7, S21):
             # `_heartbeat_and_felt_time` returns None WITHOUT doing
             # anything when a chat reply is in flight (the start

@@ -501,16 +501,15 @@ def _gate_open(lull_required: bool, now: float | None) -> bool:
     return is_chat_idle(now=now) if lull_required else reply_gate_open()
 
 
-def slot_available(*, now: float | None = None, lull_required: bool = True) -> bool:
+def slot_available(*, now: float | None = None) -> bool:
     """Read-only peek: True if a background slot could be acquired right
-    now: chat idle AND the concurrency cap not full (``lull_required=False``:
-    no reply in flight instead of chat idle, #817). Does NOT touch the
+    now: chat idle AND the concurrency cap not full. Does NOT touch the
     semaphore, so it is safe as a pre-flight gate before a tick commits
     budget/cooldown. The concurrency-cap read fails OPEN (True) on internal
     error, matching acquire_background — is_chat_idle itself already fails
     CLOSED internally, so a malfunction there already reports not-idle."""
     try:
-        if not _gate_open(lull_required, now):
+        if not is_chat_idle(now=now):
             return False
         with _lock:
             return _inflight_background < _max_concurrent_background()
