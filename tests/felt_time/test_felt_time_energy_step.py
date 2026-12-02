@@ -253,10 +253,11 @@ def test_a_later_tick_on_the_same_engine_day_adds_nothing(tmp_path):
     first_day = _day(T0)
     _tick(ft, T0, first_day)
     after_first = ft.get_state().energy_level
-    _tick(ft, T0 + timedelta(seconds=900), first_day)  # the close was already counted: the engine day is the last tick's day
+    # The close was already counted: the engine day is the last tick's day. Who ran a close (a reply's drain included) does not
+    # matter to the step: it sees only `active_day` against the last tick's day, so a close run by another caller before a
+    # heartbeat gives exactly this one +2 at the next step (the first tick above) and none after.
+    _tick(ft, T0 + timedelta(seconds=900), first_day)
     assert ft.get_state().energy_level == pytest.approx(_drift_only(after_first), abs=1e-12)
-    # A close that another caller (a reply's drain) ran before this heartbeat is seen the same way: only `active_day` matters.
-    assert ft.get_state().energy_level < after_first + 0.5
 
 
 def test_each_closed_day_gives_one_raise_on_the_tick_that_sees_it_and_nothing_is_stored_for_it(tmp_path):

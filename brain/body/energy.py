@@ -318,7 +318,9 @@ def daily_raise_due(engine_day: str | None, last_tick_ts: datetime | None, now: 
     Accepted edges (principles P4, spec 2.8): (i) an engine with no day yet (a fresh kindled, or the first run after an upgrade)
     opens its day during the heartbeat's drain; if the last tick is on an earlier day this reads a close and adds one capped +2
     although none happened (at most once per kindled). (ii) If the heartbeat's own day close fails, or is skipped because a
-    reply is in flight, while its energy step still saves, `last_tick_ts` moves to the new day and that day's +2 is lost.
+    reply is in flight, while its energy step still saves, `last_tick_ts` moves to the new day and that day's +2 is lost. The
+    same loss follows when local midnight falls between the drain and the tick's clock read: the drain closed nothing, the
+    tick is stamped on the new day, and the next drain's close then finds `engine_day` equal to the last tick's day.
     (iii) A clock set forward and then corrected (#660): no +2 while the engine's day is in the future, and one +2 when the
     clock reaches that day.
     """

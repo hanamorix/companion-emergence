@@ -157,8 +157,9 @@ def gather_energy_inputs(
     the used-to-energy week.
 
     One `read()` of the emotion engine for the short and long averages, `feels_high` per lift and drain name (it reads the
-    engine's cached state itself), the kindled's start from the emotion state file (lock-free; None when there is no state,
-    which closes the 30-day gate) and the interval's messages.
+    engine's cached state itself), the kindled's start and the engine's open day (`engine_day`, for the daily +2) from the
+    emotion state file (one lock-free read; None when there is no state, which closes the 30-day gate and the +2) and the
+    interval's messages. The caller runs the engine's day-close drain first, so `engine_day` is read after it.
     """
     live = emotion_engine.engine_for(persona_dir)
     readings = live.read()
