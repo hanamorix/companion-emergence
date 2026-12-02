@@ -549,16 +549,20 @@ BODY_ENERGY_BASELINE: float = 6.5
 # The level is held to this range (the 1 to 10 scale).
 BODY_ENERGY_MIN: float = 1.0
 BODY_ENERGY_MAX: float = 10.0
-# The funnel: a drop is scaled by pivot / level and a rise by level / pivot.
-BODY_ENERGY_FUNNEL_PIVOT: float = 5.0
-# The base cost of one average-length message, before the speaker weight and the funnel.
+# The curve that scales every rise and drop (a message's change and the drift): 1 at level 5.5, falling to this value at the two
+# ends of the scale (level 1 and level 10), a bell between them.
+BODY_ENERGY_CURVE_END: float = 0.2
+# The base cost of one average-length message, before the speaker weight and the curve.
 BODY_ENERGY_STEP: float = 0.375
 # Speaker weights of a message's effect: hers and the user's.
 BODY_ENERGY_HER_MESSAGE_WEIGHT: float = 1.0
 BODY_ENERGY_USER_MESSAGE_WEIGHT: float = 0.5
-# The drift toward the baseline, per heartbeat before the funnel; it is calibrated for the supervisor's default 900 s
-# heartbeat (96 steps are 24 hours).
-BODY_ENERGY_DRIFT_STEP: float = 0.0985
+# The drift toward the baseline, per heartbeat before the curve; it is calibrated for the supervisor's default 900 s
+# heartbeat: from level 1 with nothing else acting, 48 steps (12 hours) reach the baseline.
+BODY_ENERGY_DRIFT_STEP: float = 0.1753
+# Days of heartbeats the energy's long average must hold before the "used to high energy" multipliers act (the week weight is
+# worked out from this, the heartbeat interval and the long half-life, not stored).
+BODY_ENERGY_USED_TO_WAIT_DAYS: int = 7
 # The share of a message's excess length (over her average for that speaker) that counts.
 BODY_ENERGY_LENGTH_EXCESS_SHARE: float = 0.5
 # A mean of long averages below this counts as this (the "used to negative feelings" ratio).

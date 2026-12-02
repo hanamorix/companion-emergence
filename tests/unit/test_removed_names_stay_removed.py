@@ -897,6 +897,21 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
         scope=("brain", "scripts"),
     ),
+    # --- body energy math round (#650 step M1): the funnel is replaced by one curve ------------------------------------------------
+    Removed(
+        names=("BODY_ENERGY_FUNNEL_PIVOT",),
+        why="the funnel (a drop scaled by pivot / level, a rise by level / pivot) is replaced by one curve for every rise and drop, `energy.curve` with `BODY_ENERGY_CURVE_END`; no pivot constant is left",
+        ref="#650 body energy, spec 2.1 and section 6 (math round step M1, draft PR #655)",
+        kind="code",
+        scope=("brain", "scripts"),
+    ),
+    Removed(
+        names=("rise", "drop"),
+        why="the funnel's two factor functions of the energy step; one `curve(level)` scales a rise and a drop alike",
+        ref="#650 body energy, spec 2.1 (math round step M1, draft PR #655)",
+        kind="code",
+        scope=("brain/body/energy.py",),
+    ),
     # --- body exhaustion removed (#650 step 5) --------------------------------------------------------------------------------
     Removed(
         names=("_UNNAMED_EXHAUSTION_FLOOR", "exhaustion_excess", "body_exhaustion"),

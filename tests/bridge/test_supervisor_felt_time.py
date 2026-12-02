@@ -369,7 +369,9 @@ def test_run_felt_time_tick_steps_body_energy_from_the_interval_and_saves_it(
     )
     saved = _json.loads((tmp_path / "felt_time_state.json").read_text())
     # Her only message: length factor 1, speaker weight 1, X = 0 (no saved feelings): the base cost at 6.5.
-    assert saved["energy_level"] == pytest.approx(6.5 - 0.375 * (5.0 / 6.5), abs=1e-9)
+    from brain.body.energy import curve
+
+    assert saved["energy_level"] == pytest.approx(6.5 - 0.375 * curve(6.5), abs=1e-9)
     assert saved["energy_feelings"] == {"joy": 3.0}
     assert saved["energy_long_weight"] == 1.0
 

@@ -153,7 +153,8 @@ def gather_energy_inputs(
 ) -> EnergyInputs:
     """Everything the energy step of the tick at `now` reads, for the interval that began at `interval_start`.
 
-    `heartbeat_s` is the supervisor's own heartbeat interval, handed through unchanged for the step's catch-up count.
+    `heartbeat_s` is the supervisor's own heartbeat interval, handed through unchanged for the step's catch-up count and for
+    the used-to-energy week.
 
     One `read()` of the emotion engine for the short and long averages, `feels_high` per lift and drain name (it reads the
     engine's cached state itself), the kindled's start from the emotion state file (lock-free; None when there is no state,

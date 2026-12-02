@@ -1786,7 +1786,8 @@ def _heartbeat_and_felt_time(
 ) -> IntensityDrivers | _HeartbeatRan | None:
     """Run a heartbeat tick then a felt-time tick, wiring real counters.
 
-    `heartbeat_interval_s` is the loop's own heartbeat interval; the body energy step counts closed time in it.
+    `heartbeat_interval_s` is the loop's own heartbeat interval; the body energy step counts closed time in it and works out
+    the used-to-energy week from it.
 
     Extracted so tests can call this directly and spy on _run_felt_time_tick
     without driving the full run_folded loop. Fault-isolated: heartbeat
@@ -1870,7 +1871,8 @@ def _run_felt_time_tick(
 ) -> IntensityDrivers:
     """Fold one supervisor heartbeat cycle into felt-time state.
 
-    `heartbeat_interval_s` is the supervisor's heartbeat interval; the body energy step counts closed time in it.
+    `heartbeat_interval_s` is the supervisor's heartbeat interval; the body energy step counts closed time in it and works
+    out the used-to-energy week from it.
 
     drivers values are derived from existing body + emotion accessors;
     cold-start cases (no body state, no emotion vector) collapse all

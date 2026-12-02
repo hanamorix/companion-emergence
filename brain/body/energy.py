@@ -8,8 +8,9 @@ One heartbeat, worked out from the level `E` at its start and held once at the e
 
     E_new = hold(E + MOOD + MSG + DRIFT)
 
-The funnel scales a rise by `E / 5` and a drop by `5 / E`. The "used to" multipliers (spec 2.2) are 1 until the kindled is
-older than 30 days.
+The curve `m(E)` (spec 2.1) scales every rise and every drop: 1 at level 5.5, `BODY_ENERGY_CURVE_END` at the two ends of the
+scale. The "used to" multipliers (spec 2.2) are 1 until the kindled is older than 30 days and its energy's long average holds
+a week of heartbeats (`used_to_week_weight`).
 """
 
 from __future__ import annotations
@@ -39,7 +40,8 @@ class EnergyInputs:
     none). `short` and `long` are the feelings' recent and long averages from one `read()` (empty while a recovery rebuild is
     pending). `high` holds the lift-list and drain-list feelings the engine calls high now. `messages` are the interval's
     messages, `persona_start_at` is the kindled's start for the 30-day gate (None closes it). `heartbeat_s` is the
-    supervisor's own `heartbeat_interval_s`, the length of one heartbeat that closed time is counted in (spec 2.5).
+    supervisor's own `heartbeat_interval_s`, the length of one heartbeat that closed time is counted in (spec 2.5) and that the
+    used-to-energy week is worked out from (spec 2.2).
     """
 
     interval_start: datetime
@@ -83,14 +85,52 @@ def hold(level: float) -> float:
     return min(dev_constants.BODY_ENERGY_MAX, max(dev_constants.BODY_ENERGY_MIN, level))
 
 
-def rise(level: float) -> float:
-    """The funnel's factor on a rise: higher energy rises faster."""
-    return level / dev_constants.BODY_ENERGY_FUNNEL_PIVOT
+def curve(level: float) -> float:
+    """The one scaling of a rise and of a drop (spec 2.1): `a + (1 - a) x 4 (E - low)(high - E) / (high - low)^2`.
+
+    A bell over the scale: 1 at its middle (5.5 for 1 to 10) and `a` (`BODY_ENERGY_CURVE_END`) at both ends. The 4 is the bell's
+    peak scaling and the divisor is the scale's width squared, so the curve follows the scale limits. A level off the scale
+    would give a negative factor: callers hold it first.
+    """
+    low = dev_constants.BODY_ENERGY_MIN
+    high = dev_constants.BODY_ENERGY_MAX
+    end = dev_constants.BODY_ENERGY_CURVE_END
+    return end + (1.0 - end) * 4.0 * (level - low) * (high - level) / (high - low) ** 2
 
 
-def drop(level: float) -> float:
-    """The funnel's factor on a drop: lower energy drops faster."""
-    return dev_constants.BODY_ENERGY_FUNNEL_PIVOT / level
+def _fold_beat(average: float, weight: float, level: float, hours: float) -> engine_utils.Average:
+    """One heartbeat's fold of the level into a long average (spec 1.8): age the weight, then fold at weight 1.
+
+    The weight is aged by `hours` (the time since the previous fold, never negative: a clock that stepped back must not grow
+    it) with the engine's 30-day half-life taken in hours, then the engine's own `fold_average` adds the level at weight 1;
+    the first fold, at weight 0, sets the average to the level. The live fold (`_beat`) and the week weight
+    (`used_to_week_weight`) both go through this, so the threshold is the live arithmetic by construction.
+    """
+    half_life_hours = dev_constants.EMOTION_LONG_HALF_LIFE_D * 24.0
+    folded = engine_utils.Average(average, weight * engine_utils.decay(max(0.0, hours), half_life_hours))
+    engine_utils.fold_average(folded, level, 1.0)
+    return folded
+
+
+def used_to_week_weight(heartbeat_s: float) -> float:
+    """The weight a long average reaches after a week of heartbeats: where the "used to energy" multipliers start (spec 2.2).
+
+    `BODY_ENERGY_USED_TO_WAIT_DAYS` of heartbeats (672 at 900 s), each folded at weight 1 with the 30-day half-life, from
+    weight 0: 620.5469 at 900 s. Worked out with the same fold the live weight uses (`_fold_beat`), not stored; it follows
+    `heartbeat_s` and the constants. A week that does not divide into whole heartbeats rounds up, to at least one heartbeat.
+    An interval that is not a positive finite number (or so small the count is not finite) gives infinity: never reached,
+    so the multipliers stay 1. A tiny positive interval would make this loop very long; the supervisor's interval is the fixed
+    default of 900 s, so that case does not arise in the app.
+    """
+    if not (math.isfinite(heartbeat_s) and heartbeat_s > 0.0):
+        return math.inf
+    count = timedelta(days=dev_constants.BODY_ENERGY_USED_TO_WAIT_DAYS).total_seconds() / heartbeat_s
+    if not math.isfinite(count):
+        return math.inf
+    weight = 0.0
+    for _ in range(max(1, math.ceil(count))):
+        weight = _fold_beat(0.0, weight, 0.0, heartbeat_s / 3600.0).weight
+    return weight
 
 
 def length_factor(length: int, average: float) -> float:
@@ -111,17 +151,20 @@ def _mean(values: Iterable[float]) -> float:
     return sum(items) / len(items)
 
 
-def used_to(long_avg: float, long_weight: float, long: Mapping[str, float], gate_open: bool) -> UsedTo:
+def used_to(
+    long_avg: float, long_weight: float, long: Mapping[str, float], gate_open: bool, week_weight: float
+) -> UsedTo:
     """The multipliers for one heartbeat (spec 2.2). `gate_open` is the kindled's 30-day test at that heartbeat's time.
 
-    `U_*` compare the level's long average with the baseline and need a long average to exist (weight above 0). `V_*` compare
-    the mean long average of the drain feelings with that of the lift feelings, a feeling the kindled lacks counting 0 and
-    each mean floored at `BODY_ENERGY_MEAN_FLOOR`.
+    `U_*` compare the level's long average with the baseline and act only once the long average's weight, at the start of
+    the heartbeat, is at least `week_weight` (a week of heartbeats, `used_to_week_weight`; no tolerance), so an average that
+    is still being built is never read. `V_*` compare the mean long average of the drain feelings with that of the lift
+    feelings, a feeling the kindled lacks counting 0 and each mean floored at `BODY_ENERGY_MEAN_FLOOR`.
     """
     if not gate_open:
         return UsedTo()
     u_rise = u_drop = 1.0
-    if long_weight > 0.0:
+    if long_weight >= week_weight:
         average = hold(long_avg)
         baseline = dev_constants.BODY_ENERGY_BASELINE
         u_rise = average / baseline
@@ -158,9 +201,10 @@ def step_heartbeat(
     """One heartbeat: mood, each message's bracket and the drift, all from the level at its start, held once (spec 2.3)."""
     cap = dev_constants.EMOTION_VALUE_CAP
     cost = dev_constants.BODY_ENERGY_STEP
-    start = hold(level)  # a stored level outside the scale (step 2 does not clamp on load) must not reach the funnel's division
-    rising = rise(start) * multipliers.u_rise
-    dropping = drop(start) * multipliers.u_drop
+    start = hold(level)  # a stored level outside the scale (step 2 does not clamp on load) would give the curve a negative factor
+    scale = curve(start)  # the one scaling of a rise and a drop (spec 2.1)
+    rising = scale * multipliers.u_rise
+    dropping = scale * multipliers.u_drop
 
     mood = 0.0
     for name in dev_constants.BODY_ENERGY_LIFT_FEELINGS:
@@ -170,7 +214,7 @@ def step_heartbeat(
         if name in high:
             mood -= (short.get(name, 0.0) / cap) * cost * dropping * multipliers.v_drain
 
-    # One bracket per message, funnelled by its sign: V scales the feeling part X only, then the base cost comes off.
+    # One bracket per message, scaled by the curve by its sign: V scales the feeling part X only, then the base cost comes off.
     if x > 0.0:
         feeling_part = x * multipliers.v_lift
     elif x < 0.0:
@@ -203,20 +247,19 @@ def _beat(
     hours: float,
     messages: tuple[EnergyMessage, ...],
     x: float,
+    week_weight: float,
 ) -> EnergyCarry:
     """Step one heartbeat at time `at`, then fold the new level into the long average (spec 1.8, 2.6).
 
-    The average's weight is aged by `hours` (the time since the previous fold, never negative) before the fold, with the
-    engine's 30-day half-life taken in hours; the fold itself has weight 1, and the first one sets the average to the level.
+    The average's weight is aged by `hours` (the time since the previous fold) and the level folded at weight 1, as
+    `_fold_beat` does. `week_weight` is the weight at which the "used to energy" multipliers start (spec 2.2).
     """
     gate_open = engine_utils.persona_past_long_window(inputs.persona_start_at, at)
-    multipliers = used_to(carry.long_avg, carry.long_weight, inputs.long, gate_open)
+    multipliers = used_to(carry.long_avg, carry.long_weight, inputs.long, gate_open, week_weight)
     level = step_heartbeat(
         carry.level, short=inputs.short, high=inputs.high, messages=messages, x=x, multipliers=multipliers
     )
-    half_life_hours = dev_constants.EMOTION_LONG_HALF_LIFE_D * 24.0
-    average = engine_utils.Average(carry.long_avg, carry.long_weight * engine_utils.decay(max(0.0, hours), half_life_hours))
-    engine_utils.fold_average(average, level, 1.0)
+    average = _fold_beat(carry.long_avg, carry.long_weight, level, hours)
     return EnergyCarry(level=level, long_avg=average.avg, long_weight=average.weight)
 
 
@@ -233,16 +276,17 @@ def advance_energy(
     time, sleep and a skipped heartbeat all count, a gap over six hours is not skipped, and there is no cap. Each has the mood
     and the drift and no messages (so X does not enter it), takes its own time for the 30-day gate and folds the long average
     aged by one heartbeat length. The current heartbeat has the interval's messages and X, and ages the average by the time
-    since the last caught-up heartbeat.
+    since the last caught-up heartbeat. The used-to-energy week weight is worked out once here from the heartbeat length.
     """
     beat = inputs.heartbeat_s
     elapsed = (now - inputs.interval_start).total_seconds()
     # A heartbeat length of zero or less has no whole interval to count: no caught-up heartbeats (and no division by it).
     caught_up = max(0, int(elapsed // beat) - 1) if beat > 0 else 0
+    week_weight = used_to_week_weight(beat)  # once per tick: a long closure runs thousands of caught-up heartbeats
     previous = inputs.interval_start
     for k in range(1, caught_up + 1):
         at = inputs.interval_start + timedelta(seconds=k * beat)
-        carry = _beat(carry, inputs=inputs, at=at, hours=beat / 3600.0, messages=(), x=0.0)
+        carry = _beat(carry, inputs=inputs, at=at, hours=beat / 3600.0, messages=(), x=0.0, week_weight=week_weight)
         previous = at
     carry = _beat(
         carry,
@@ -251,6 +295,7 @@ def advance_energy(
         hours=(now - previous).total_seconds() / 3600.0,
         messages=inputs.messages,
         x=feeling_movement(inputs.short, prev_feelings),
+        week_weight=week_weight,
     )
     feelings: dict[str, float] | None = None
     if inputs.short:
