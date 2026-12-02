@@ -212,6 +212,8 @@ The reason and `ids` are mandatory. `ids` is the number of ids the function is g
 
 A renamed test whose body also changed a lot, or whose body is very short (under 20 tokens), isn't matched to its old name, so its ids count as new.
 
+When the root `tests/conftest.py` fails to import at base, pytest stops before collecting anything (exit 4), so the guard can't judge that pull request. Fix the base conftest on `main` first, or have a reviewer judge the growth by hand.
+
 **Run it locally** (it works in its own temporary git worktrees, so commit first):
 
 ```bash

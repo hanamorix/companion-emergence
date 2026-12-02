@@ -821,9 +821,11 @@ def test_is_not_compared_matches_the_file_itself():
 
 
 def test_is_not_compared_covers_a_conftest_folder():
+    # pytest names a sub-folder conftest that fails to import by its folder: "ERROR tests/unit - ModuleNotFoundError".
+    assert rules.is_not_compared("tests/unit/x/test_a.py", ["tests/unit"])
+    assert not rules.is_not_compared("tests/unitx/test_c.py", ["tests/unit"])
+    assert not rules.is_not_compared("tests/other/test_b.py", ["tests/unit"])
     assert rules.is_not_compared("tests/unit/x/test_a.py", ["tests/unit/conftest.py"])
-    assert not rules.is_not_compared("tests/other/test_b.py", ["tests/unit/conftest.py"])
-    assert rules.is_not_compared("tests/other/test_b.py", ["conftest.py"])
 
 
 def test_build_report_raises_nothing_when_not_judged():

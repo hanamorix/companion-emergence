@@ -533,9 +533,15 @@ def remap_functions(base_ids: set[str], pairs: list[tuple[str, str, float]]) -> 
 
 
 def is_not_compared(path: str, not_compared: Iterable[str]) -> bool:
-    """The path failed to collect at base, itself or through the ``conftest.py`` of a folder above it."""
+    """The path failed to collect at base, itself or through the ``conftest.py`` of a folder above it.
+
+    pytest names a sub-folder ``conftest.py`` that fails to import by its folder (``ERROR tests/unit``), so an
+    entry that isn't a ``.py`` file covers everything under that folder.
+    """
     for entry in not_compared:
         if path == entry:
+            return True
+        if not entry.endswith(".py") and path.startswith(entry.rstrip("/") + "/"):
             return True
         folder, sep, name = entry.rpartition("/")
         if name == "conftest.py" and (path.startswith(folder + "/") if sep else True):

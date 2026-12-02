@@ -214,6 +214,7 @@ def _base_repo(root: Path, name: str, extra: dict[str, str]) -> tuple[Path, str]
     (repo / "brain" / "__init__.py").write_text("", encoding="utf-8")
     (repo / "brain" / "x.py").write_text("VALUE = 1\n", encoding="utf-8")
     for rel, text in extra.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text, encoding="utf-8")
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "add", "-A")
@@ -319,6 +320,15 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Outcome]:
         (repo / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n", encoding="utf-8")
         results["base_crash"] = _invoke(patch, repo, base, _commit_head(repo))
 
+        # pytest names a failing sub-folder conftest by its folder: "ERROR tests/sub - ModuleNotFoundError".
+        repo, base = _base_repo(
+            root,
+            "sub_conftest_error",
+            {"tests/test_old.py": _OLD_TESTS, "tests/sub/conftest.py": "import gone_dependency_xyz\n", "tests/sub/test_grid.py": _GRID_TESTS},
+        )
+        (repo / "tests" / "sub" / "conftest.py").write_text("", encoding="utf-8")
+        results["sub_conftest_error"] = _invoke(patch, repo, base, _commit_head(repo), "--enforce")
+
         repo, base = _base_repo(root, "renamed_grid", {"tests/test_rows.py": _ROW_SUMS.format(name="test_sums_by_row")})
         (repo / "tests" / "test_rows.py").write_text(_ROW_SUMS.format(name="test_row_sums"), encoding="utf-8")
         results["renamed_grid"] = _invoke(patch, repo, base, _commit_head(repo), "--enforce")
@@ -405,6 +415,14 @@ def test_a_file_that_fails_to_collect_at_base_is_not_compared(runs: dict[str, Ou
     assert runs["base_error"].code == 0, out
     assert "### Not compared (failed to collect at base)" in out
     assert "- `tests/test_dep.py`" in out
+    assert "[cross-product]" not in out
+
+
+def test_a_folder_whose_conftest_fails_at_base_is_not_compared(runs: dict[str, Outcome]) -> None:
+    out = runs["sub_conftest_error"].out
+    assert runs["sub_conftest_error"].code == 0, out
+    assert "### Not compared (failed to collect at base)" in out
+    assert "- `tests/sub`" in out
     assert "[cross-product]" not in out
 
 
