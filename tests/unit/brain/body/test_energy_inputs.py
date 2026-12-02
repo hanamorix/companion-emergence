@@ -81,13 +81,17 @@ def test_feels_high_is_asked_once_per_lift_and_drain_name_and_never_when_nothing
     assert asked == []
 
 
-@pytest.mark.parametrize(("flagged", "factor"), [(False, 1.0), (True, 1.8)])
-def test_the_engines_high_flag_alone_sets_the_mood_factor_through_the_gather(tmp_path, emotion_engine_stub, flagged, factor):
+def test_the_engines_high_flag_alone_sets_the_mood_factor_through_the_gather(tmp_path, emotion_engine_stub):
     emotion_engine_stub.readings = {"joy": Reading(short=8.0, long=3.0, difference=5.0, shift=0)}
-    emotion_engine_stub.high = {"joy"} if flagged else set()
-    inputs = _gather(tmp_path)
-    result = advance_energy(EnergyCarry(4.0, 0.0, 0.0), prev_feelings={"joy": 8.0}, inputs=inputs, now=NOW)
-    assert result.carry.level == pytest.approx(4.0 + 0.1753 * factor * energy_module.curve(4.0), abs=1e-12)  # same value, flag flips F
+    levels = {}
+    for flagged in (False, True):  # the same value of joy; only the engine's high flag differs
+        emotion_engine_stub.high = {"joy"} if flagged else set()
+        inputs = _gather(tmp_path)
+        result = advance_energy(EnergyCarry(4.0, 0.0, 0.0), prev_feelings={"joy": 8.0}, inputs=inputs, now=NOW)
+        levels[flagged] = result.carry.level
+    plain = 0.1753 * energy_module.curve(4.0)
+    assert levels[False] == pytest.approx(4.0 + plain, abs=1e-12)  # F 1
+    assert levels[True] == pytest.approx(4.0 + plain * 1.8, abs=1e-12)  # F 1 + 8 / 10
 
 
 def test_the_heartbeat_length_is_handed_through_unchanged(tmp_path, emotion_engine_stub):

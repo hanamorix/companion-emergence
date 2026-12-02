@@ -267,6 +267,7 @@ def test_the_mood_factor_uses_the_one_rule_below_the_baseline_only(monkeypatch):
     assert calls == [(0.3, 0.1)]
 
 
+@pytest.mark.no_base_failure(reason="the base step has no read or feels_high call either; this pins that the mood factor adds none (A33)")
 def test_the_mood_factor_reads_the_gathered_sets_and_makes_no_read_or_feels_high_call():
     import ast
 
@@ -1001,6 +1002,12 @@ def test_closed_three_days_from_a_low_level_with_a_draining_feeling_high_ends_at
         EnergyCarry(3.0, 0.0, 0.0), prev_feelings=None, inputs=inputs, now=T0 + timedelta(days=3)
     )
     assert result.carry.level == 6.5
+    # The recovery is slowed while it lasts, not stopped: after two hours she is above 3.0 and below the no-feeling run.
+    soon = T0 + timedelta(hours=2)
+    slowed = energy.advance_energy(EnergyCarry(3.0, 0.0, 0.0), prev_feelings=None, inputs=inputs, now=soon)
+    plain_inputs = EnergyInputs(**{**inputs.__dict__, "high": frozenset()})
+    plain = energy.advance_energy(EnergyCarry(3.0, 0.0, 0.0), prev_feelings=None, inputs=plain_inputs, now=soon)
+    assert 3.0 < slowed.carry.level < plain.carry.level < 6.5
 
 
 def test_each_caught_up_heartbeat_has_the_mood_factor_from_the_start_up_feelings(monkeypatch):
@@ -1031,6 +1038,7 @@ def test_each_caught_up_heartbeat_has_the_mood_factor_from_the_start_up_feelings
     assert first_with / first_without == pytest.approx(1.8, abs=1e-12)  # the first beat is exactly F times the plain one
 
 
+@pytest.mark.no_base_failure(reason="with short and high empty the base step already runs the plain drift; this pins the degrade's value (spec 2.4)")
 def test_nothing_readable_runs_the_drift_without_mood_or_calm():
     # read() answered {}: short and high are empty, so L = D = 0, F = 1, C = 0 (spec 2.4).
     result = energy.advance_energy(EnergyCarry(4.0, 0.0, 0.0), prev_feelings=None, inputs=_inputs(), now=T0 + timedelta(seconds=901))
