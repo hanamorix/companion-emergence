@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -113,13 +114,16 @@ def test_a_release_by_another_job_with_the_queue_still_full_keeps_waiting_and_th
     persona_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spy = _WaitSpy(monkeypatch)
+    ticks = iter(range(10_000))  # a fake clock: every reading is one second later than the last
+    monkeypatch.setattr(pass2_queue, "time", SimpleNamespace(monotonic=lambda: float(next(ticks))))
     _enqueue_probe(persona_dir)
     thread, result = _waiter(persona_dir)
     _await_wait(spy)  # parked on the first wait
     _release_one()  # an unrelated job's release: the notification fires, the queue is still full
     _await_wait(spy)  # the waiter woke, read the queue again and went back to waiting
     assert result == [] and thread.is_alive()
-    assert len(spy.timeouts) == 2 and spy.timeouts[1] <= spy.timeouts[0], "the bound counts down across wakes, it does not restart"
+    # Deadline = 0 + 600 on the fake clock; the first wait is given 600 - 1, the second 600 - 2: the bound counts down.
+    assert spy.timeouts == [_LONG_BOUND_S - 1, _LONG_BOUND_S - 2], "the bound counts down across wakes, it does not restart"
     pass2_queue.drain_in_own_thread(persona_dir)
     finish_threads(thread)
     assert result == [True]
@@ -146,9 +150,15 @@ def test_a_stop_during_the_wait_ends_it_with_false(persona_dir: Path, monkeypatc
     thread, result = _waiter(persona_dir)
     _await_wait(spy)
     cli_throttle.request_shutdown()
-    finish_threads(thread)
-    assert result == [False]
-    assert pass2_queue.queue_length(persona_dir) == 1
+    thread.join(5)  # the bound is the verdict: a wait that ignores the stop would go back to waiting for its long bound
+    try:
+        assert not thread.is_alive(), "a stop during the wait must end it"
+        assert result == [False]
+        assert pass2_queue.queue_length(persona_dir) == 1
+    finally:
+        pass2_queue.reset(persona_dir)  # an emptied queue lets a still-parked waiter return on the next wake
+        cli_throttle.request_shutdown()
+        finish_threads(thread)
 
 
 def test_a_release_between_the_length_read_and_the_wait_is_not_lost(
