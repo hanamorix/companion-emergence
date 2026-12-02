@@ -281,10 +281,10 @@ Set `KINDLED_HOME` to move the root on any platform.
 ### Contributing
 
 - **Stack:** Python 3.13 (`uv`), Rust + Tauri 2 (`cargo`), React 18 + TypeScript (`pnpm`).
-- **Checks:** `uv run pytest` (about 11,800 Python tests), `uv run ruff check .`, `pnpm test` and `pnpm build` in `app/`, `cargo test`. CI runs on macOS, Ubuntu and Windows, and every release tag builds bundles for all three.
+- **Checks:** `uv run pytest` (about 15,000 Python tests), `uv run ruff check .`, `pnpm test` and `pnpm build` in `app/`, `cargo test`. CI runs on macOS, Ubuntu and Windows, and every release tag builds bundles for all three.
 - **Workflow:** branch, open a draft PR early, merge into `main`. The details are in [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Running `main`** between releases: `bash scripts/update.sh --persona <name>`. See [INSTALL.md](INSTALL.md#updating-between-releases).
-- **Design docs:** [`docs/source-spec/`](docs/source-spec/) and [`docs/superpowers/specs/`](docs/superpowers/specs/).
+- **Design docs:** [`docs/source-spec/`](docs/source-spec/).
 
 ## Who makes it
 

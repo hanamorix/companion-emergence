@@ -99,7 +99,7 @@ notes while you're away, and Kindled Links (preview).
 - Health checks and data-file self-healing.
 - SQLite WAL + 5s busy_timeout on MemoryStore + HebbianMatrix + WorksStore.
 - JSONL readers stream line-by-line (no full-file memory spike).
-- About 11,800 Python tests, run in parallel in CI on macOS, Ubuntu and
+- About 15,000 Python tests, run in parallel in CI on macOS, Ubuntu and
   Windows (Python 3.13 and 3.14); ruff clean.
 
 **NellFace (Tauri 2 + React 18 + Vite):**
