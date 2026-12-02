@@ -191,8 +191,9 @@ def wait_until_drained(persona_dir: Path, timeout_s: float) -> bool:
     notification, no polling interval). The release count is read BEFORE the queue length, so a release between the two is seen
     by the wait and not lost. The queue length is a fresh read under the queue-file lock (`queue_length`), held only briefly by
     `enqueue` and the drain's pop, so this thread now shares that lock with them. A non-empty queue with no live pass-2 thread
-    (an item refused after an expired login, a turn that failed after queuing work, a bridge with pass-2 draining off) is not
-    told apart from one being drained: the wait then runs to the timeout."""
+    (an item refused after an expired login, a turn that failed after queuing work, a thread that ended on an error or on
+    another process's drain lock) is not told apart from one being drained: the wait then runs to the timeout. The full
+    account is in the comment at the call in `supervisor._heartbeat_and_felt_time`."""
     from brain.bridge import cli_throttle
 
     persona_dir = Path(persona_dir)

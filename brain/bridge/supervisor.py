@@ -1850,9 +1850,19 @@ def _heartbeat_and_felt_time(
         # goes on; a change that lands later is counted at the next heartbeat. Skipped when this call runs between the items
         # of a job that holds the only background slot: pass 2's thread waits for that slot, so the wait could only run to the
         # bound. A failure of the wait never fails the energy step (the queue read takes the queue-file lock, held only
-        # briefly by enqueue and the drain's pop). Accepted edges (P4): a non-empty queue with no live pass-2 thread (an item
-        # refused after an expired login, a turn that failed after queuing work) costs this heartbeat the full bound; a
-        # follow-up reply that starts during the wait pauses pass 2's drain, so the wait runs to the bound too.
+        # briefly by enqueue and the drain's pop). Accepted edge (P4), a delay of up to the full bound: the wait is on the
+        # whole queue, not on one reply's work. A queue left non-empty with no pass-2 thread to drain it makes this step wait
+        # the full BODY_ENERGY_PASS2_WAIT_S. That happens in these cases: an item that pass 2 refused (an expired login)
+        # and left at the head; a turn that failed after it had queued work, so the thread that drains it never started (the
+        # start runs only after a successful reply); a pass-2 thread that ended on an error, on its reply gate failing
+        # closed, or because another process holds the drain lock (that process may empty the queue sooner), with items
+        # left. A bridge with background threads off does not arise here: it has no supervisor, so no heartbeat waits. The
+        # delay is on this supervisor thread, never in a reply, and nothing is lost: the items stay saved. It can repeat at
+        # each heartbeat until a successful reply or an app start drains the queue. It is not narrowed to "this reply's own thread" because that thread starts only after the HTTP
+        # response is sent, which is after the reply wait above has returned. At this point nothing signals "the thread has
+        # not started yet" differently from "no thread is coming", so a check for a live thread would also skip the wait in
+        # the normal case, where it is needed. A follow-up reply that starts during the wait pauses pass 2's drain, so
+        # the wait can run to the bound as well.
         if not holds_slot:
             try:
                 pass2_queue.wait_until_drained(persona_dir, dev_constants.BODY_ENERGY_PASS2_WAIT_S)
