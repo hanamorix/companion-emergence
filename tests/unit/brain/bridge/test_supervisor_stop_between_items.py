@@ -81,6 +81,7 @@ class _Record:
     items_at_set: int | None = None
     hb_calls: int = 0
     hb_calls_at_set: int | None = None
+    hb_holds_slot: list[bool] = field(default_factory=list)  # each heartbeat call's `holds_slot` (False when not passed)
     pause_answers: list[bool] = field(default_factory=list)
     reached: threading.Event = field(default_factory=threading.Event)
 
@@ -112,6 +113,7 @@ def _run_with_spy(
 
     def _counting_heartbeat(*_args, **_kwargs):
         record.hb_calls += 1
+        record.hb_holds_slot.append(bool(_kwargs.get("holds_slot", False)))
         return None  # "no attempt": last_heartbeat_at stays put, so one is due on every hook call
 
     def _spy_forgetting(persona_dir, *, event_bus, intensity_drivers, should_pause, progress_out):
@@ -193,6 +195,22 @@ def test_no_heartbeat_starts_after_stop_is_set(
     assert record.hb_calls == record.hb_calls_at_set, (
         f"{record.hb_calls - record.hb_calls_at_set} heartbeat(s) started after stop_event was set"
     )
+    assert not still_alive, f"the supervisor thread did not exit within {_JOIN_TIMEOUT_S}s"
+
+
+def test_the_heartbeat_run_between_items_says_it_holds_a_slot_and_the_others_do_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#650 S131: a job's between-items hook runs the heartbeat on the thread that holds the background slot, so it hands
+    `holds_slot=True` on (the felt-time part then does not wait for pass 2's thread, which needs that slot); the loop-top and
+    between-jobs calls hand on nothing, so a strict five-argument fake of the heartbeat keeps working."""
+    record, still_alive = _run_with_spy(
+        tmp_path, monkeypatch, heartbeat_interval_s=0.01, set_stop_at_item=_STOP_AT_ITEM
+    )
+
+    assert record.items_at_set == _STOP_AT_ITEM, "the maintenance job never ran, so this test proved nothing"
+    assert True in record.hb_holds_slot, "a heartbeat run from the between-items hook did not say it holds a slot"
+    assert False in record.hb_holds_slot, "no heartbeat ran outside the between-items hook, so this test proved nothing"
     assert not still_alive, f"the supervisor thread did not exit within {_JOIN_TIMEOUT_S}s"
 
 

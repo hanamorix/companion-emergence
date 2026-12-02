@@ -16,6 +16,8 @@ One job is exempt from the lull: pass 2 (#817) waits only for "no reply in fligh
 the tunable). Its slot calls pass ``lull_required=False``; every other caller keeps the default and the lull. Pass 2 runs on
 a short-lived thread of its own per reply (``pass2_queue.drain_in_own_thread``): it waits for the reply to end
 (``wait_for_no_reply_in_flight``) and, when another job holds the slot, for its release (``wait_for_background_slot``).
+The heartbeat's energy step waits for the end of that drain on the same release notification
+(``wait_for_background_release``, via ``pass2_queue.wait_until_drained``).
 
 The slot-cap half of this module (``_max_concurrent_background`` /
 ``_inflight_background``) keeps its own FAIL-OPEN posture on internal error —
@@ -69,6 +71,10 @@ _inflight_replies: int = 0
 # between two looks is invisible to `_inflight_replies` and visible here.
 _replies_started: int = 0
 _inflight_background = 0
+# Releases of a background slot in this process (monotone; `reset()` leaves it alone, so a value read earlier and compared by
+# inequality can never be confused by a reset). A waiter reads it BEFORE it looks at what it is waiting for, so a release that
+# happens between the look and the wait is not lost (`wait_for_background_release`).
+_background_releases: int = 0
 # S218: signalled by `note_reply_end` (built on `_lock`, so waiting and the counters share it).
 _reply_ended = threading.Condition(_lock)
 # Signalled by `release_background` and `request_shutdown` (same lock): a thread that wants the slot while another job holds
@@ -536,10 +542,32 @@ def acquire_background(*, now: float | None = None, lull_required: bool = True) 
 
 
 def release_background() -> None:
-    global _inflight_background
+    global _inflight_background, _background_releases
     with _lock:
         _inflight_background = max(0, _inflight_background - 1)
+        _background_releases += 1
         _background_released.notify_all()
+
+
+def background_release_count() -> int:
+    """How many background slots this process has released so far (monotone). Read it before looking at the thing a release
+    would change, then hand it to `wait_for_background_release`."""
+    with _lock:
+        return _background_releases
+
+
+def wait_for_background_release(after: int, timeout_s: float) -> bool:
+    """Block until a background slot has been released since `after` (a `background_release_count()` read earlier) or a stop was
+    requested, or `timeout_s` seconds have passed. True when a release or a stop ended the wait (at once if one already
+    happened), False on the timeout. One timed condition wait on `_background_released`: no polling interval, no loop. The
+    notification is the one `wait_for_background_slot` waits on, and it also fires for every other job's release, so the caller
+    looks again at what it is waiting for after each True. For a background thread; never call it on the reply path."""
+
+    def _released_or_stopping() -> bool:
+        return _background_releases != after or _shutdown.is_set()
+
+    with _background_released:
+        return _background_released.wait_for(_released_or_stopping, timeout=max(0.0, timeout_s))
 
 
 def wait_for_background_slot() -> bool:

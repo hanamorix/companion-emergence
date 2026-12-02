@@ -601,6 +601,221 @@ def test_the_energy_step_waiting_behind_a_reply_ends_when_the_reply_ends_not_at_
     assert engine.calls[:2] == ["note_active", "read"]
 
 
+# ---------------------------------------------------------------------------
+# #650 S131 (A27b): after the reply wait, the energy step waits for that reply's feelings pass (pass 2's queue), bounded
+# ---------------------------------------------------------------------------
+
+
+def _queue_a_pass2_item(persona_dir: Path, side=None) -> None:
+    from brain.chat import pass2_queue
+
+    rid = pass2_queue.new_record_id()
+    pass2_queue.register_test_side_effect(rid, side if side is not None else (lambda: None))
+    pass2_queue.enqueue({"id": rid, "kind": "test_probe"}, persona_dir=persona_dir)
+
+
+@pytest.fixture
+def _pass2_clean():
+    from brain.bridge import cli_throttle
+    from brain.chat import pass2_queue
+
+    cli_throttle.reset()
+    yield
+    cli_throttle.request_shutdown()  # frees a pass parked in the pass-2 wait if a test failed mid-way
+    cli_throttle.reset()
+    pass2_queue.reset()
+
+
+def test_the_energy_step_waits_for_the_reply_then_for_pass_2s_queue_then_for_the_reply_again_then_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_clean: None
+) -> None:
+    """A27b order: reply wait, pass-2 wait (bounded by the dev constant, read at call time), reply wait again, apply."""
+    import brain.bridge.supervisor as sup_mod
+    from brain import dev_constants
+    from brain.bridge import cli_throttle
+    from brain.chat import pass2_queue
+
+    order: list[str] = []
+    pass2_args: list[tuple] = []
+    real_reply_wait = cli_throttle.wait_for_no_reply_in_flight
+    real_pass2_wait = pass2_queue.wait_until_drained
+    real_apply = sup_mod._apply_queued_emotion_changes
+
+    def _reply_wait() -> None:
+        order.append("reply")
+        real_reply_wait()
+
+    def _pass2_wait(persona_dir, timeout_s):  # noqa: ANN001
+        order.append("pass2")
+        pass2_args.append((persona_dir, timeout_s))
+        return real_pass2_wait(persona_dir, timeout_s)
+
+    def _apply(persona_dir) -> None:  # noqa: ANN001
+        order.append("apply")
+        real_apply(persona_dir)
+
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_PASS2_WAIT_S", 7.5)
+    monkeypatch.setattr(cli_throttle, "wait_for_no_reply_in_flight", _reply_wait)
+    monkeypatch.setattr(pass2_queue, "wait_until_drained", _pass2_wait)
+    monkeypatch.setattr(sup_mod, "_apply_queued_emotion_changes", _apply)
+    _run_pass(tmp_path, monkeypatch, _QueuedChangeEngine(), reply_starts=False)
+    assert order == ["reply", "pass2", "reply", "apply"]
+    assert pass2_args == [(tmp_path, 7.5)], "the wait takes the persona dir and the constant's current value"
+
+
+def test_the_energy_step_waits_for_pass_2_to_drain_then_applies_that_replys_changes_in_the_same_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_clean: None
+) -> None:
+    """A27b: a heartbeat that starts while the reply's pass 2 is still running applies that reply's changes when pass 2
+    finishes. The drain is the real `drain_in_own_thread` over a probe item; the wake is the real slot release."""
+    import json as _json
+    import threading as _threading
+
+    from brain.bridge import cli_throttle
+    from brain.chat import pass2_queue
+    from tests.thread_support import finish_threads
+
+    parked = _threading.Semaphore(0)
+    real_wait = cli_throttle.wait_for_background_release
+
+    def _spy(after: int, timeout_s: float) -> bool:
+        parked.release()
+        return real_wait(after, timeout_s)
+
+    monkeypatch.setattr(cli_throttle, "wait_for_background_release", _spy)
+    _queue_a_pass2_item(tmp_path)
+    engine = _QueuedChangeEngine()
+    result: dict = {}
+
+    def _run() -> None:
+        try:
+            _run_pass(tmp_path, monkeypatch, engine, reply_starts=False)
+            result["saved"] = _json.loads((tmp_path / "felt_time_state.json").read_text())
+        except BaseException as exc:  # noqa: BLE001 - handed to the test thread
+            result["error"] = exc
+
+    thread = _threading.Thread(target=_run, name="energy-step-under-test", daemon=True)
+    thread.start()
+    parked.acquire()  # the step read a non-empty queue and is parked on the release wait
+    assert engine.calls == [], "the step must not apply or read while pass 2's queue is still full"
+    pass2_queue.drain_in_own_thread(tmp_path)
+    finish_threads(thread)
+    assert "error" not in result, result.get("error")
+    assert engine.calls[:2] == ["note_active", "read"]
+    assert result["saved"]["energy_feelings"] == {"joy": 4.0}, "the change pass 2 landed reached the step's saved feelings"
+
+
+def test_past_the_bound_the_energy_step_applies_what_has_landed_and_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_clean: None
+) -> None:
+    """A27b: a queue that never drains does not hold the heartbeat past `BODY_ENERGY_PASS2_WAIT_S`."""
+    from brain import dev_constants
+    from brain.chat import pass2_queue
+
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_PASS2_WAIT_S", 0.05)
+    _queue_a_pass2_item(tmp_path)
+    engine = _QueuedChangeEngine()
+    saved = _run_tick_with_engine(tmp_path, monkeypatch, engine)
+    assert engine.calls[:2] == ["note_active", "read"]
+    assert saved["energy_feelings"] == {"joy": 4.0}
+    assert pass2_queue.queue_length(tmp_path) == 1, "the wait must leave the queue alone"
+
+
+def test_a_failing_pass_2_wait_never_fails_the_energy_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, _pass2_clean: None
+) -> None:
+    import logging
+
+    from brain.chat import pass2_queue
+
+    def _boom(persona_dir, timeout_s):  # noqa: ANN001
+        raise RuntimeError("queue unreadable")
+
+    monkeypatch.setattr(pass2_queue, "wait_until_drained", _boom)
+    engine = _QueuedChangeEngine()
+    with caplog.at_level(logging.WARNING):
+        saved = _run_tick_with_engine(tmp_path, monkeypatch, engine)
+    assert engine.calls[:2] == ["note_active", "read"]
+    assert saved["energy_feelings"] == {"joy": 4.0}
+    assert any("waiting for pass 2's queue failed" in r.getMessage() for r in caplog.records)
+
+
+def test_a_reply_that_starts_during_the_pass_2_wait_holds_the_step_until_it_ends_and_the_apply_follows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_clean: None
+) -> None:
+    """A follow-up reply pauses pass 2's own drain, so the pass-2 wait can run to its bound with the reply in flight. The step
+    then waits for that reply again before the apply (which skips while a reply is in flight)."""
+    import json as _json
+    import threading as _threading
+
+    from brain import dev_constants
+    from brain.bridge import cli_throttle
+    from brain.chat import pass2_queue
+    from tests.thread_support import finish_threads
+
+    second_reply_wait = _threading.Event()
+    reply_waits: list[int] = []
+    real_reply_wait = cli_throttle.wait_for_no_reply_in_flight
+    real_pass2_wait = pass2_queue.wait_until_drained
+
+    def _reply_wait() -> None:
+        reply_waits.append(1)
+        if len(reply_waits) == 2:
+            second_reply_wait.set()
+        real_reply_wait()
+
+    def _a_reply_starts_during_the_pass_2_wait(persona_dir, timeout_s):  # noqa: ANN001
+        cli_throttle.note_user_message()
+        return real_pass2_wait(persona_dir, timeout_s)
+
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_PASS2_WAIT_S", 0.05)
+    monkeypatch.setattr(cli_throttle, "wait_for_no_reply_in_flight", _reply_wait)
+    monkeypatch.setattr(pass2_queue, "wait_until_drained", _a_reply_starts_during_the_pass_2_wait)
+    _queue_a_pass2_item(tmp_path)
+    engine = _QueuedChangeEngine()
+    result: dict = {}
+
+    def _run() -> None:
+        try:
+            _run_pass(tmp_path, monkeypatch, engine, reply_starts=False)
+            result["saved"] = _json.loads((tmp_path / "felt_time_state.json").read_text())
+        except BaseException as exc:  # noqa: BLE001 - handed to the test thread
+            result["error"] = exc
+
+    thread = _threading.Thread(target=_run, name="energy-step-under-test", daemon=True)
+    thread.start()
+    second_reply_wait.wait()  # past the pass-2 bound, parked in the second reply wait
+    assert engine.calls == [], "the step must not apply or read while that reply is in flight"
+    cli_throttle.note_reply_end()
+    finish_threads(thread)
+    assert "error" not in result, result.get("error")
+    assert engine.calls[:2] == ["note_active", "read"]
+
+
+def test_a_heartbeat_run_by_a_job_holding_a_background_slot_does_not_wait_for_pass_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_clean: None
+) -> None:
+    """Pass 2's thread needs the slot the caller holds, so waiting could only run to the bound: the pass-2 wait is skipped
+    (the reply waits and the apply stay)."""
+    import time as _time
+
+    import brain.bridge.supervisor as sup_mod
+    from brain.chat import pass2_queue
+
+    waits: list[object] = []
+    monkeypatch.setattr(pass2_queue, "wait_until_drained", lambda *a, **k: waits.append(a) or True)
+    monkeypatch.setattr("brain.emotion.engine.engine_for", lambda persona_dir: _QueuedChangeEngine())
+    monkeypatch.setattr(sup_mod, "_run_heartbeat_tick", lambda *a, **k: None)
+    _queue_a_pass2_item(tmp_path)
+    started = _time.monotonic() - 900.0
+    result = sup_mod._heartbeat_and_felt_time(tmp_path, MagicMock(), MagicMock(), started, 900.0, holds_slot=True)
+    assert result is not sup_mod._HeartbeatRan.FELT_TIME_FAILED
+    assert waits == [], "a caller holding the slot must not wait for pass 2"
+    result = sup_mod._heartbeat_and_felt_time(tmp_path, MagicMock(), MagicMock(), started, 900.0)
+    assert result is not sup_mod._HeartbeatRan.FELT_TIME_FAILED
+    assert len(waits) == 1, "any other caller waits"
+
+
 def test_a_chat_turn_logged_while_the_pass_waits_for_a_reply_is_counted_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

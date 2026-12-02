@@ -75,6 +75,7 @@ from brain.bridge.model_tier import (
     build_tier_provider,
 )
 from brain.bridge.provider import LLMProvider
+from brain.chat import pass2_queue
 from brain.chat.session import (
     has_prunable_empty_sessions,
     prune_empty_sessions,
@@ -507,12 +508,15 @@ def run_folded(
     except Exception as exc:  # noqa: BLE001
         logger.warning("legacy embeddings.db deletion check failed during startup: %s", exc)
 
-    def _maybe_run_heartbeat() -> None:
+    def _maybe_run_heartbeat(holds_slot: bool = False) -> None:
         """The heartbeat's own 15-minute timer (S16/S21) — not a gated job.
         Called at the top of every loop pass AND by the central cadence
         function between gated jobs, so a heartbeat that falls due while a
         job runs waits only for that job to return, and the next job waits
-        for the whole heartbeat pass (single supervisor thread, S41/S65)."""
+        for the whole heartbeat pass (single supervisor thread, S41/S65).
+
+        `holds_slot` is True when the caller is a job's between-items hook: this thread then holds a background slot, so the
+        felt-time part does not wait for pass 2's thread (which needs that slot) before the energy step (#650 S131)."""
         nonlocal last_heartbeat_at, _last_intensity_drivers
         # Shutdown: never start a heartbeat once stop was requested. A paused-by-stop
         # job still reaches here through run_central_pass's between_jobs call, and a
@@ -524,7 +528,7 @@ def run_folded(
         # session-cleanup loop or cascade into bridge shutdown.
         # INTENTIONALLY STILL MONOTONIC (defer #21 residual — NOT an oversight):
         # _heartbeat_and_felt_time consumes last_heartbeat_at to compute the
-        # felt-time wall_s elapsed-since-last (taken after the felt-time part's reply wait, so it includes it), whose monotonic basis
+        # felt-time wall_s elapsed-since-last (taken after the felt-time part's reply and pass-2 waits, so it includes them), whose monotonic basis
         # is a deliberately-conservative bias (it underweights activity across a
         # system sleep rather than overweighting it — see that function's
         # docstring). The 15-min interval also fires within a typical session, so
@@ -537,9 +541,14 @@ def run_folded(
             and last_heartbeat_at is not None
             and time.monotonic() - last_heartbeat_at >= heartbeat_interval_s
         ):
-            _heartbeat_attempt_result = _heartbeat_and_felt_time(
-                persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s
-            )
+            if holds_slot:
+                _heartbeat_attempt_result = _heartbeat_and_felt_time(
+                    persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s, holds_slot=True
+                )
+            else:
+                _heartbeat_attempt_result = _heartbeat_and_felt_time(
+                    persona_dir, provider, event_bus, last_heartbeat_at, heartbeat_interval_s
+                )
             # Stage-6 red-team MAJOR, fixed (ram-spike-fix INC-7, S21):
             # `_heartbeat_and_felt_time` returns None WITHOUT doing
             # anything when a chat reply is in flight (the start
@@ -574,7 +583,7 @@ def run_folded(
         gated pass at its next item instead of waiting for the whole pass: the
         job saves its own resume point exactly as for a chat pause."""
         try:
-            _maybe_run_heartbeat()
+            _maybe_run_heartbeat(holds_slot=True)
         except Exception:
             logger.exception("supervisor between-items heartbeat hook raised")
         return stop_event.is_set() or not cli_throttle.is_chat_idle()
@@ -1764,7 +1773,8 @@ def _apply_queued_emotion_changes(persona_dir: Path) -> None:
     (the reply path drains after it is sent). Used at the end of every supervisor pass, which skips while a reply is in flight
     and never waits, and by the heartbeat's felt-time part just before the energy step (#650, L2 item 10: pass 2's feeling
     changes are only queued until this runs, so they are applied before the step reads the engine), which first waits for no
-    reply in flight; the guard here then only covers a reply that starts in the instant between that wait and this call.
+    reply in flight, then for that reply's pass-2 queue to drain (bounded), then for no reply in flight again; the guard here
+    then only covers a reply that starts in the instant between that last wait and this call.
     `note_active` catches and logs its own failures and never raises."""
     if not cli_throttle.reply_in_flight():
         emotion_engine.engine_for(persona_dir).note_active(datetime.now(UTC))
@@ -1783,6 +1793,7 @@ def _heartbeat_and_felt_time(
     event_bus: EventBus,
     last_heartbeat_at: float,
     heartbeat_interval_s: float,
+    holds_slot: bool = False,
 ) -> IntensityDrivers | _HeartbeatRan | None:
     """Run a heartbeat tick then a felt-time tick, wiring real counters.
 
@@ -1800,8 +1811,10 @@ def _heartbeat_and_felt_time(
     felt-time — while a chat reply is being generated, checked once here;
     once a pass has started (this check passed) it always runs to
     completion even if a reply starts mid-pass (the heartbeat engine
-    itself never re-checks this once inside `run_tick`); the felt-time part then waits for that reply to end before it
-    applies the engine's queued changes. This is the ONLY
+    itself never re-checks this once inside `run_tick`); the felt-time part then waits for that reply to end, and for the
+    pass-2 queue it filled to drain (bounded by `BODY_ENERGY_PASS2_WAIT_S`), before it applies the engine's queued changes.
+    `holds_slot` is True when the caller is a job's between-items hook (this thread holds a background slot that pass 2's
+    thread would need, so the pass-2 wait is skipped). This is the ONLY
     caller of `run_tick` that carries this check — `nell heartbeat` (a
     separate process, cli.py) and the shutdown close tick (server.py) are
     not gated on it.
@@ -1831,7 +1844,24 @@ def _heartbeat_and_felt_time(
         # The wait comes BEFORE the clock reads and the chat count below, so the count window ends after the wait: a turn
         # logged during it is counted by this pass, and the next window starts when this pass returns (#650 N1, Q4).
         cli_throttle.wait_for_no_reply_in_flight()
-        # Accepted edge (principles P4, step 8 Q3): a reply that starts in the instant between the wait returning and the
+        # Then wait for that reply's feelings pass (#650 S131): pass 2 runs on its own short-lived thread and applies the
+        # reply's feeling changes only as its queue drains, so wait (bounded by BODY_ENERGY_PASS2_WAIT_S) until the queue is
+        # empty, on the release of pass 2's background slot, no timer loop. On the bound the step applies what has landed and
+        # goes on; a change that lands later is counted at the next heartbeat. Skipped when this call runs between the items
+        # of a job that holds the only background slot: pass 2's thread waits for that slot, so the wait could only run to the
+        # bound. A failure of the wait never fails the energy step (the queue read takes the queue-file lock, held only
+        # briefly by enqueue and the drain's pop). Accepted edges (P4): a non-empty queue with no live pass-2 thread (an item
+        # refused after an expired login, a turn that failed after queuing work) costs this heartbeat the full bound; a
+        # follow-up reply that starts during the wait pauses pass 2's drain, so the wait runs to the bound too.
+        if not holds_slot:
+            try:
+                pass2_queue.wait_until_drained(persona_dir, dev_constants.BODY_ENERGY_PASS2_WAIT_S)
+            except Exception:
+                logger.warning("energy step: waiting for pass 2's queue failed; applying what has landed", exc_info=True)
+        # A reply that started during the pass-2 wait pauses pass 2's own drain: wait for it to end before the apply, which
+        # skips while a reply is in flight (the same listener, a no-op when none is).
+        cli_throttle.wait_for_no_reply_in_flight()
+        # Accepted edge (principles P4, step 8 Q3): a reply that starts in the instant between the last wait returning and the
         # guard inside this call makes the apply skip once. Nothing is lost: that reply's own drain applies the change after
         # it is sent, and the guard has to stay for the end-of-pass caller, which never waits.
         _apply_queued_emotion_changes(persona_dir)

@@ -43,6 +43,9 @@ enqueue(record, *, persona_dir)
 queue_length(persona_dir) -> int
     Items currently saved in the queue (the bridge's "start pass 2's thread?"
     probe after a reply and at start, and the thread's "work left?" check).
+wait_until_drained(persona_dir, timeout_s) -> bool
+    Block until the saved queue is empty, a stop was requested, or the timeout passed
+    (the heartbeat's energy step waits for pass 2's thread this way, #650 S131).
 drain_all_locked(persona_dir, *, should_pause=None, on_progress=None,
                  time_budget_s=None) -> int
     Take ``pass2_drain.lock`` (non-blocking); drain queued items serially,
@@ -175,6 +178,35 @@ def queue_length(persona_dir: Path) -> int:
     queue-file lock). The probe that decides whether pass 2's own thread
     is started, and that thread's own "work left?" check."""
     return _queue_len_locked(Path(persona_dir))
+
+
+def wait_until_drained(persona_dir: Path, timeout_s: float) -> bool:
+    """Block until the saved queue is empty, a stop was requested, or `timeout_s` seconds have passed. True when the queue is
+    empty, False on a stop or the timeout. Meant for the heartbeat's energy step, on the supervisor thread (never the reply
+    path): it waits for pass 2's own thread to finish the drain a reply started (#650 S131).
+
+    The wait is the existing background-slot release notification (`cli_throttle.wait_for_background_release`): pass 2's thread
+    holds a slot for the whole drain and pops each item before it lets go, so the release after the last item is the wake that
+    matters; the notification also fires for other jobs' releases, so the queue is read again after each wake (one iteration per
+    notification, no polling interval). The release count is read BEFORE the queue length, so a release between the two is seen
+    by the wait and not lost. The queue length is a fresh read under the queue-file lock (`queue_length`), held only briefly by
+    `enqueue` and the drain's pop, so this thread now shares that lock with them. A non-empty queue with no live pass-2 thread
+    (an item refused after an expired login, a turn that failed after queuing work, a bridge with pass-2 draining off) is not
+    told apart from one being drained: the wait then runs to the timeout."""
+    from brain.bridge import cli_throttle
+
+    persona_dir = Path(persona_dir)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        seen = cli_throttle.background_release_count()
+        if queue_length(persona_dir) == 0:
+            return True
+        if cli_throttle.shutdown_requested():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        cli_throttle.wait_for_background_release(seen, remaining)
 
 
 def _dispatch(record: dict[str, Any], *, persona_dir: Path) -> None:

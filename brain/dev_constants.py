@@ -541,7 +541,8 @@ RESEARCH_GATE_OPPOSING_CURVE: tuple[tuple[float, float], ...] = (
 
 # --- body energy as a carried level (#650, spec section 6) ----------------------------------------------------------------
 # Owner-set values, each tracked on #645. `BODY_ENERGY_BASELINE` is read by felt time's state default and the light level
-# accessor (`brain.felt_time.state`); every other `BODY_ENERGY_*` constant is read by the per-heartbeat step
+# accessor (`brain.felt_time.state`); `BODY_ENERGY_PASS2_WAIT_S` is read by the supervisor's felt-time part, which waits before the
+# energy step (`brain.bridge.supervisor`); every other `BODY_ENERGY_*` constant is read by the per-heartbeat step
 # (`brain.body.energy`) and its input gathering (`brain.body.energy_inputs`); `BODY_STATS_BUSIEST_COUNT` is read by the stats
 # line writer (`brain.ingest.session_stats`). Read at call time as `dev_constants.NAME`.
 # The level a kindled starts at, and that the drift returns to.
@@ -569,6 +570,11 @@ BODY_ENERGY_DRIFT_STEP: float = 0.1753
 # not past it; at or above it nothing happens). A flat addition, applied once by the heartbeat's energy step. A candidate to
 # get her off the floor, decided after the Testing run (S104, S109).
 BODY_ENERGY_DAILY_RAISE: float = 2.0
+# The longest, in seconds, the heartbeat's energy step waits for the reply's feelings pass (pass 2, which applies that reply's
+# feeling changes) to drain its queue, after the reply itself has ended. Pass 2's monologue call measured 3 to 7 s and the
+# attunement detector 7.7 to 13 s; on the bound the step applies what has landed and goes on, and a change that lands later is
+# counted at the next heartbeat (S131). A candidate for the Testing run.
+BODY_ENERGY_PASS2_WAIT_S: float = 20.0
 # Days of heartbeats the energy's long average must hold before the "used to energy" multipliers act (the week weight is
 # worked out from this, the heartbeat interval and the long half-life, not stored).
 BODY_ENERGY_USED_TO_WAIT_DAYS: int = 7
