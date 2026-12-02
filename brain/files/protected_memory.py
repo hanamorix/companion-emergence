@@ -2,7 +2,7 @@
 
 Both file guards find their protected locations by path. A protected folder renamed away (``mv ~/.ssh ~/Notes/m``)
 matches nothing at its new path. So each guard check remembers the ``(st_dev, st_ino)`` of every protected real folder
-it finds at its usual place, in ``<KINDLED_HOME>/files/protected_identities.json``, and refuses anything inside a folder
+it finds at its usual place (and, when the protected path is a link or junction, of the real folder it points to, #855), in ``<KINDLED_HOME>/files/protected_identities.json``, and refuses anything inside a folder
 with a remembered identity. Spec: docs/source-spec/2026-11-28-704-remember-protected-folders-spec.md.
 
 Stdlib plus the brain's file helpers; it imports neither guard.
@@ -20,7 +20,7 @@ from typing import NamedTuple
 from brain import dev_constants
 from brain.health.attempt_heal import _filename_safe_timestamp
 from brain.health.json_io import Recovery, read_json_result, write_json
-from brain.paths import get_home
+from brain.paths import get_home, home_for_env
 from brain.utils.file_lock import LockTimeoutError, locked_within
 from brain.utils.file_ops import replace_file
 from brain.utils.log_throttle import count_throttled
@@ -52,21 +52,72 @@ def key_set(paths: Iterable[Path]) -> set[str]:
 
 
 # Seams for tests (a test must not patch the stdlib globally, #662): a fake inode 0, a fake junction, a path that
-# can't be resolved.
+# can't be resolved, a link's end, a mount point.
 _lstat = os.lstat
 _isjunction = os.path.isjunction
 _realpath = os.path.realpath
+_stat = os.stat
+_ismount = os.path.ismount
+
+_BROAD_KEY = "protected_identities_broad_link"
 
 
 def folder_identity(p: Path) -> tuple[int, int] | None:
-    """``(st_dev, st_ino)`` of `p` if it is a real folder (not a link, a junction or a file), else None (S12, S18)."""
+    """``(st_dev, st_ino)`` of the folder `p` names, else None.
+
+    A real folder at `p` gives its own identity (#704). A symlink or junction at `p` gives the identity of the real
+    folder at its end, so moving that folder is caught too (#855 S4, S5), unless the end is too broad to protect for
+    good (S6). A file, a missing path or inode 0 gives None (#704 S12, S18)."""
     try:
         st = _lstat(p)
     except (OSError, ValueError):
         return None
-    if not stat.S_ISDIR(st.st_mode) or _isjunction(p) or st.st_ino == 0:
+    if stat.S_ISLNK(st.st_mode) or _isjunction(p):
+        return _link_end(p)
+    if not stat.S_ISDIR(st.st_mode) or st.st_ino == 0:
         return None
     return st.st_dev, st.st_ino
+
+
+def _link_end(p: Path) -> tuple[int, int] | None:
+    """The identity of the real folder a link at `p` ends at, following every link in a chain (S7). Never raises: a
+    raise here would make `remember` drop `p`'s keys, and with them identities remembered earlier (fail open)."""
+    try:
+        try:
+            end = _stat(p)
+        except (OSError, ValueError):  # dangling, a loop, no permission
+            return None
+        if not stat.S_ISDIR(end.st_mode) or end.st_ino == 0:
+            return None
+        if _is_broad(p, end):
+            _warn("not remembering %s: it is a link to %s, too broad to protect for good", p, _realpath(p), key=_BROAD_KEY)
+            return None
+        return end.st_dev, end.st_ino
+    except Exception as exc:  # noqa: BLE001
+        _warn("could not follow the link at %s (%s): skipped", p, exc)
+        return None
+
+
+def _is_broad(p: Path, end: os.stat_result) -> bool:
+    """True if the link's end is a filesystem root, a mount point, or the home folder or the brain's data folder
+    (KINDLED_HOME) or a folder above either, as it is spelled or as it resolves (S6, S8, S14, S15, S16). The data
+    folder counts so that no link can lock the persona out of reading its own folder for good (S16)."""
+    r = Path(_realpath(p))
+    if r == Path(r.anchor) or _ismount(r):
+        return True
+    walk: list[Path] = []
+    # the data folder as spelled (get_home() is already resolved; the realpath below gives the resolved form)
+    for base in (Path.home(), home_for_env(os.environ, current=True) or get_home()):
+        real = Path(_realpath(base))
+        walk += [base, *base.parents, real, *real.parents]
+    for a in walk:
+        try:
+            s = _stat(a)
+        except (OSError, ValueError):  # no target can match a folder that can't be statted
+            continue
+        if os.path.samestat(s, end):
+            return True
+    return False
 
 
 def _pair(x: object) -> bool:
@@ -104,7 +155,8 @@ def _read_for_update(path: Path) -> Identities:
 
 
 def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
-    """Add the identities of the real folders among `paths`, and return what is known plus `paths`' key set."""
+    """Add the identities of the folders `paths` name (a real folder, or a link's real end, #855), and return what is
+    known plus `paths`' key set."""
     paths = list(paths)
     path = identities_path()
     # C10's cause: <KINDLED_HOME>/files is itself a protected folder (S23), and the first write creates it, so the next
@@ -140,9 +192,10 @@ def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
     return merged, ks
 
 
-def _warn(msg: str, *args: object) -> None:
-    """At most one WARNING an hour (S14), with the running count."""
-    count_throttled(logger, "protected_identities", logging.WARNING, msg, *args, interval_s=3600)
+def _warn(msg: str, *args: object, key: str = "protected_identities") -> None:
+    """At most one WARNING an hour per key (#704 S14), with the running count. A skipped broad link has its own key, so
+    it never takes the hour's slot of a file failure, or the reverse (#855 S8)."""
+    count_throttled(logger, key, logging.WARNING, msg, *args, interval_s=3600)
 
 
 def identities_for(data: Identities, ks: set[str]) -> set[tuple[int, int]]:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from brain.felt_time.anchors import _parse_ts
 from brain.felt_time.state import FeltTimeState, HorizonBucket
 
 _ANCHOR_PRETTY_NAME = {
@@ -34,6 +35,11 @@ def _hours_ago(ts_iso: str, *, now: datetime | None = None) -> float:
 
 def _truncate_label(label: str, limit: int = 40) -> str:
     return label if len(label) <= limit else label[: limit - 1] + "…"
+
+
+def _one_line(label: str) -> str:
+    """Line breaks (`\r\n` counted as one) become spaces, for the moment lines (#676 D21)."""
+    return label.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 _HORIZON_CONTRAST_THRESHOLD = 0.30
@@ -143,16 +149,22 @@ def render_prompt_context(state: FeltTimeState, *, now: datetime | None = None) 
 
     for a_type in ("dream", "growth", "soul"):
         a = state.anchors.get(a_type)
-        if a is None:
+        # A stored anchor whose ts no longer parses is skipped, so the rest of the block still
+        # renders (#676 D22); the next tick replaces it.
+        if a is None or _parse_ts(a.ts) is None:
             continue
         h = _hours_ago(a.ts, now=now)
         ago_str = f"{h:.0f} hours ago" if h < 72.0 else f"{h / 24.0:.0f} days ago"
-        lines.append(f'  {_ANCHOR_PRETTY_NAME[a_type]}: {ago_str} — "{_truncate_label(a.label)}"')
+        if not a.label:  # a dream whose text could not be found (#676 D6)
+            lines.append(f"  {_ANCHOR_PRETTY_NAME[a_type]}: {ago_str}")
+            continue
+        lines.append(f'  {_ANCHOR_PRETTY_NAME[a_type]}: {ago_str} — "{_truncate_label(_one_line(a.label))}"')
 
-    # Pressure line — only meaningful when at least one anchor exists.
-    if state.anchors:
-        # Find the newest anchor by timestamp to name the "since" reference.
-        newest = max(state.anchors.values(), key=lambda a: a.ts)
+    # Pressure line — only meaningful when at least one anchor exists. The newest anchor names
+    # the "since" reference, by parsed time (#676 D10); one whose ts does not parse is skipped.
+    timed = [(t, a) for a in state.anchors.values() if (t := _parse_ts(a.ts)) is not None]
+    if timed:
+        newest = max(timed, key=lambda ta: ta[0])[1]
         pretty_anchor = _ANCHOR_SHORT_NAME.get(newest.type, newest.type)
 
         p = state.pressure
