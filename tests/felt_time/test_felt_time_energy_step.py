@@ -152,6 +152,20 @@ def test_recovery_pending_keeps_the_saved_feelings_and_the_message_takes_the_pla
     assert ft.get_state().energy_level == pytest.approx(6.5 - 0.075 * energy.curve(6.5), abs=1e-12)
 
 
+def test_a_rise_during_a_recovery_gap_counts_once_in_the_first_step_that_can_read_again(tmp_path):
+    ft = FeltTime(persona_dir=tmp_path)
+    ft.tick(_ctx(T0, _inputs(ft.interval_start(T0, 900.0), short={"joy": 2.0})))
+    gap = T0 + timedelta(seconds=900)
+    ft.tick(_ctx(gap, _inputs(ft.interval_start(gap, 900.0), short={}, messages=[HER])))  # read() answered {}: saved joy stays 2.0
+    level = ft.get_state().energy_level
+    after = gap + timedelta(seconds=900)
+    ft.tick(_ctx(after, _inputs(ft.interval_start(after, 900.0), short={"joy": 5.0}, messages=[HER])))
+    # lh = (5 - 2) / 10 = 0.3 against the preserved saved value: M = -2, a rise of 0.15 x m(level); the drift (the level is
+    # under 6.5) adds its step on top.
+    drift = min(6.5 - level, 0.1753 * energy.curve(level))
+    assert ft.get_state().energy_level == pytest.approx(level + 0.15 * energy.curve(level) + drift, abs=1e-9)
+
+
 def test_closed_time_since_the_saved_tick_is_caught_up_in_the_same_tick(tmp_path):
     ft = FeltTime(persona_dir=tmp_path)
     ft.tick(_ctx(T0, None))  # saves last_tick_ts

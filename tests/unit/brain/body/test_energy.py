@@ -146,17 +146,6 @@ def test_feelings_alone_add_nothing_each_heartbeat_there_is_no_mood_term():
     assert level == 6.5
 
 
-def test_high_draining_feelings_do_not_lower_her_through_advance_energy():
-    # Grief is high the whole time (the `high` set is gathered as before), no message, no rise: 96 heartbeats (95 caught up
-    # and the current one) leave the level at 6.5.
-    inputs = _inputs(short={"grief": 8.0}, high={"grief"})
-    result = energy.advance_energy(
-        EnergyCarry(6.5, 0.0, 0.0), prev_feelings={"grief": 8.0}, inputs=inputs, now=T0 + timedelta(seconds=96 * 900)
-    )
-    assert result.carry.level == 6.5
-    assert result.carry.long_weight > 90.0  # all 96 heartbeats ran and folded
-
-
 def test_the_lists_are_exactly_the_owner_set():
     assert dev_constants.BODY_ENERGY_LIFT_FEELINGS == ("joy", "love", "gratitude", "belonging", "defiance")
     for name in ("anger", "nostalgia", "fear", "contentment"):

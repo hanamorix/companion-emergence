@@ -923,7 +923,7 @@ REMOVED: tuple[Removed, ...] = (
     # --- body energy math round (#650 step M3): the message modifier and its own base cost replace the mood unit ----------------------
     Removed(
         names=("BODY_ENERGY_STEP",),
-        why="the 0.375 unit was the per-heartbeat mood term's size and the message's cost at once; the mood term is gone (the feelings act through the message modifier and the drift) and a message's cost is its own `BODY_ENERGY_MESSAGE_COST`, so nothing reads it",
+        why="the 0.375 unit was the per-heartbeat mood term's size and the message's cost at once; the mood term is gone (the feelings act through the message modifier) and a message's cost is its own `BODY_ENERGY_MESSAGE_COST`, so nothing reads it",
         ref="#650 body energy, spec section 6 and builder notes 24 and 30 (math round step M3, draft PR #655)",
         kind="code",
         scope=("brain", "scripts"),
