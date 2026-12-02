@@ -84,14 +84,17 @@ def _collect_base(tree: Path) -> tuple[list[str], list[str]]:
     res = ntf._pytest(sys.executable, tree, {}, ["--collect-only", "-q", "--continue-on-collection-errors"])
     if res.returncode not in (0, 1, 2, 5):
         raise CannotJudgeError(f"collecting in {tree.name} exited {res.returncode}:\n{(res.stdout + res.stderr)[-1500:]}")
-    errors = sorted({m.group(1).partition("::")[0] for m in re.finditer(r"^ERROR (\S+)", res.stdout, re.M)})
+    # "ERROR <path>" or "ERROR <path> - <message>"; the path can hold spaces.
+    errors = sorted({m.group(1).partition("::")[0] for m in re.finditer(r"^ERROR (.+?)(?: - |$)", res.stdout, re.M)})
     if res.returncode in (1, 2) and not errors:
         raise CannotJudgeError(
             f"collecting in {tree.name} exited {res.returncode} without naming a file:\n{(res.stdout + res.stderr)[-1500:]}"
         )
     ids = ntf.parse_collected(res.stdout)
     printed = ntf.collected_count(res.stdout)
-    if res.returncode == 0 and printed != len(ids):
+    if printed is None and re.search(r"^no tests collected", res.stdout, re.M):
+        printed = 0
+    if printed != len(ids):
         raise CannotJudgeError(f"collecting in {tree.name}: pytest reported {printed} tests, {len(ids)} ids were read from its output")
     return ids, errors
 
@@ -166,14 +169,17 @@ def _judge(
     head_ids, head_rows = _collect_head(head_tree, plugin_dir, scratch / "head_rows.json")
     base_ids, base_errors = _collect_base(base_tree)
     old_to_new = {old: new for new, old in renamed.items()}
-    not_compared = sorted({old_to_new.get(path, path) for path in base_errors})
+    # A file renamed or moved out of a path that failed at base has no base ids either, wherever it now lives.
+    moved_out = {new for new, old in renamed.items() if rules.is_not_compared(old, base_errors)}
+    not_compared = sorted({old_to_new.get(path, path) for path in base_errors} | moved_out)
 
     def compared(path: str) -> bool:
         return not rules.is_not_compared(path, not_compared)
 
     base_set = ntf.remap_base_ids(base_ids, renamed)
     head_set = set(head_ids)
-    pairs = _renames(base_tree, head_tree, base_set, head_set, renamed)
+    # A function in a file that wasn't compared has no base to be renamed from, so it doesn't take part in pairing.
+    pairs = _renames(base_tree, head_tree, base_set, {i for i in head_set if compared(_path_of(i))}, renamed)
     new_ids = {i for i in head_set - rules.remap_functions(base_set, pairs) if compared(_path_of(i))}
 
     # Every changed test file, plus every other file whose ids changed (a conftest can change an untouched file's).
