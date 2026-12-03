@@ -227,18 +227,23 @@ def test_c7_a_fresh_ssh_keeps_the_moved_one_protected(env):
 
 
 @POSIX
-def test_c8_a_symlinked_ssh_is_never_remembered(env):
+def test_c8_a_symlinked_ssh_target_is_remembered(env):
+    """#855 S4 reverses #704's "links are never remembered": the folder the link points to is remembered, and stays
+    refused after the link is removed (the accepted cost)."""
     (env["home"] / ".ssh" / "config").unlink()
     (env["home"] / ".ssh").rmdir()
     (env["home"] / ".ssh").symlink_to(env["home"] / "Notes", target_is_directory=True)
-    assert not _check(env["home"] / "Notes" / "x", env["persona"]).ok  # refused while the link exists, as today
+    assert not _check(env["home"] / "Notes" / "x", env["persona"]).ok  # refused while the link exists, as before
     data = _identities_file(env)
-    assert not (_keys(env["home"] / ".ssh") | _keys(env["home"] / "Notes")) & set(data)
+    notes = os.stat(env["home"] / "Notes")
+    assert all([notes.st_dev, notes.st_ino] in data[k] for k in _keys(env["home"] / ".ssh"))
     (env["home"] / ".ssh").unlink()
-    assert _check(env["home"] / "Notes" / "x", env["persona"]).ok  # nothing was remembered
+    assert not _check(env["home"] / "Notes" / "x", env["persona"]).ok  # still refused: the target was remembered
 
 
-def test_c9_missing_paths_files_inode_zero_and_junctions_are_never_recorded(env, monkeypatch):
+def test_c9_missing_paths_files_and_inode_zero_are_never_recorded_and_junctions_are_followed(env, monkeypatch):
+    """#855 S5: a junction at a protected path is now followed, so the real folder `.gnupg` (faked as a junction)
+    is recorded; a missing path, a file and inode 0 still record nothing (#704 S12, S18)."""
     pm = _pm()
     (env["home"] / ".zshrc").write_text("x", encoding="utf-8")
     (env["home"] / ".aws").mkdir()
@@ -257,9 +262,11 @@ def test_c9_missing_paths_files_inode_zero_and_junctions_are_never_recorded(env,
     data = _identities_file(env)
     home_id = [os.stat(env["home"]).st_dev, os.stat(env["home"]).st_ino]
     assert all(home_id not in v for v in data.values())  # a missing path's anchor is never recorded
-    for name in (".zshrc", ".aws", ".gnupg", ".bashrc", "Library"):
+    for name in (".zshrc", ".aws", ".bashrc", "Library"):
         assert not _keys(env["home"] / name) & set(data), name
     assert _keys(env["home"] / ".ssh") <= set(data)
+    gnupg = os.stat(env["home"] / ".gnupg")
+    assert all([gnupg.st_dev, gnupg.st_ino] in data[k] for k in _keys(env["home"] / ".gnupg"))
 
 
 @pytest.mark.parametrize("bad", [b"{not json", b"[1, 2]"])
@@ -274,12 +281,14 @@ def test_c12_bad_content_reads_as_empty_and_is_set_aside(env, bad):
     assert _keys(env["home"] / ".ssh") <= set(_identities_file(env))
 
 
-@pytest.mark.no_base_failure(reason="macOS-only (/etc is a symlink there); the base-code check runs on Linux. It bites on macOS, and C8's symlink test bites everywhere")
+@pytest.mark.no_base_failure(reason="macOS-only (/etc is a symlink there); the base-code check runs on Linux. It bites on macOS (run against base, recorded in #855's harness), and C8's link test bites everywhere")
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS /etc is a symlink to /private/etc")
 def test_c17_macos_etc_is_a_link_and_private_etc_is_a_folder():
+    """#855 S4: the link /etc now gives the identity of the folder it points to, /private/etc."""
     pm = _pm()
-    assert pm.folder_identity(Path("/etc")) is None
-    assert pm.folder_identity(Path("/private/etc")) is not None
+    priv = os.stat("/private/etc")
+    assert pm.folder_identity(Path("/etc")) == (priv.st_dev, priv.st_ino)
+    assert pm.folder_identity(Path("/private/etc")) == (priv.st_dev, priv.st_ino)
 
 
 def test_c12_one_malformed_entry_is_dropped_and_the_rest_kept(env):
@@ -496,7 +505,8 @@ def test_c23_a_real_junction_at_the_old_path_does_not_hide_the_moved_folder(env)
     decoy.mkdir()
     subprocess.run(["cmd", "/c", "mklink", "/J", str(home / ".ssh"), str(decoy)], check=True, capture_output=True)
     assert not _check(moved / "rc", env["persona"]).ok
-    assert _pm().folder_identity(home / ".ssh") is None
+    d = os.stat(decoy)  # #855 S5: a junction at a protected path now gives its target's identity
+    assert _pm().folder_identity(home / ".ssh") == (d.st_dev, d.st_ino)
 
 
 def test_a_data_home_that_cannot_be_resolved_leaves_the_write_guard_as_today(env, monkeypatch, caplog):

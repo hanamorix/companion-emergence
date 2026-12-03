@@ -15,6 +15,21 @@ def _write_jsonl(path: Path, entries: list[dict]) -> None:
     path.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
 
 
+def _dreams(persona_dir: Path, dreams: list[tuple[str, str]]) -> None:
+    """Dream rows as the live heartbeat leaves them (#676): the DreamEngine log row (time and
+    dream_id, no text) and daemon_state.json's last_dream record holding the newest's text."""
+    from datetime import datetime
+
+    from brain.engines.daemon_state import DaemonFireEntry, DaemonState, save_daemon_state
+
+    with (persona_dir / "dreams.log.jsonl").open("a", encoding="utf-8") as f:
+        for i, (ts, _summary) in enumerate(dreams):
+            f.write(json.dumps({"timestamp": ts, "dream_id": f"m-{i}"}) + "\n")
+    ts, summary = dreams[-1]
+    when = datetime.fromisoformat(ts)
+    save_daemon_state(persona_dir, DaemonState(last_dream=DaemonFireEntry(when, "calm", 5, summary, summary)))
+
+
 def test_felt_time_first_tick_cold_start_advances_lived_age(tmp_path):
     ft = FeltTime(persona_dir=tmp_path)
     ft.tick(
@@ -35,10 +50,7 @@ def test_felt_time_first_tick_cold_start_advances_lived_age(tmp_path):
 
 
 def test_felt_time_tick_picks_up_new_anchor(tmp_path):
-    _write_jsonl(
-        tmp_path / "dreams.log.jsonl",
-        [{"ts": "2026-05-17T21:00:00+00:00", "summary": "the boat one"}],
-    )
+    _dreams(tmp_path, [("2026-05-17T21:00:00+00:00", "the boat one")])
     ft = FeltTime(persona_dir=tmp_path)
     ft.tick(
         TickContext(
@@ -58,24 +70,21 @@ def test_felt_time_tick_picks_up_new_anchor(tmp_path):
 
 
 def test_felt_time_replay_rebuilds_state_from_logs(tmp_path):
+    _dreams(tmp_path, [("2026-05-17T10:00:00+00:00", "first dream"), ("2026-05-17T18:00:00+00:00", "second dream")])
     _write_jsonl(
-        tmp_path / "dreams.log.jsonl",
-        [
-            {"ts": "2026-05-17T10:00:00+00:00", "summary": "first dream"},
-            {"ts": "2026-05-17T18:00:00+00:00", "summary": "second dream"},
-        ],
-    )
-    _write_jsonl(
-        tmp_path / "growth.log.jsonl",
-        [{"ts": "2026-05-17T15:00:00+00:00", "title": "first growth"}],
+        tmp_path / "emotion_growth.log.jsonl",
+        [{"timestamp": "2026-05-17T15:00:00Z", "type": "emotion_added", "name": "first growth"}],
     )
 
     ft = FeltTime.from_logs(persona_dir=tmp_path)
     state = ft.get_state()
-    assert state.anchors["dream"].label == "second dream"  # latest wins
-    assert state.anchors["growth"].label == "first growth"
+    # A rebuild stores only arc anchors; the first tick fills the rest (#676 D16).
+    assert state.anchors == {}
     # No tick has run yet, lived_age stays at 0.
     assert state.lived_age_hours == 0.0
+    ft.tick(_neutral_ctx("2026-05-17T19:00:00+00:00"))
+    assert ft.get_state().anchors["dream"].label == "second dream"  # latest wins
+    assert ft.get_state().anchors["growth"].label == "first growth"
 
 
 def test_load_or_recover_keeps_saved_state_when_logs_newer_than_state(tmp_path):
@@ -87,10 +96,7 @@ def test_load_or_recover_keeps_saved_state_when_logs_newer_than_state(tmp_path):
         tmp_path,
     )
     # A dream is logged after the last tick (the normal case between ticks).
-    _write_jsonl(
-        tmp_path / "dreams.log.jsonl",
-        [{"ts": "2026-05-17T20:00:00+00:00", "summary": "later"}],
-    )
+    _dreams(tmp_path, [("2026-05-17T20:00:00+00:00", "later")])
 
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is False  # saved state is authoritative; no replay
@@ -113,19 +119,13 @@ def test_load_or_recover_keeps_saved_state_when_logs_newer_than_state(tmp_path):
 
 
 def test_replay_marks_state_as_replayed(tmp_path):
-    _write_jsonl(
-        tmp_path / "dreams.log.jsonl",
-        [{"ts": "2026-05-17T20:00:00+00:00", "summary": "test dream"}],
-    )
+    _dreams(tmp_path, [("2026-05-17T20:00:00+00:00", "test dream")])
     ft = FeltTime.from_logs(persona_dir=tmp_path)
     assert ft.get_state().replayed is True
 
 
 def test_tick_clears_replayed_flag(tmp_path):
-    _write_jsonl(
-        tmp_path / "dreams.log.jsonl",
-        [{"ts": "2026-05-17T20:00:00+00:00", "summary": "test dream"}],
-    )
+    _dreams(tmp_path, [("2026-05-17T20:00:00+00:00", "test dream")])
     ft = FeltTime.from_logs(persona_dir=tmp_path)
     assert ft.get_state().replayed is True  # precondition
 
@@ -262,11 +262,13 @@ from brain.felt_time.state import (  # noqa: E402
     persist,
 )
 
-# source name -> (log file, label key)
-_EVENT_SOURCES = {
-    "dream": ("dreams.log.jsonl", "summary"),
-    "growth": ("growth.log.jsonl", "title"),
-    "soul": ("soul.log.jsonl", "moment_label"),
+# source name -> the row its real writer appends (#676), from (label, ts)
+_EVENT_ROWS = {
+    "growth": ("emotion_growth.log.jsonl", lambda label, ts: {"timestamp": ts, "type": "emotion_added", "name": label}),
+    "soul": (
+        "soul_audit.jsonl",
+        lambda label, ts: {"ts": ts, "crystallization_id": "c-1", "dry_run": False, "candidate_text": label},
+    ),
 }
 _T0 = "2026-10-01T10:00:00+00:00"  # last tick of the saved state
 
@@ -279,9 +281,12 @@ _HOLDS_ON_BASE = (
 
 
 def _append_event(persona_dir: Path, kind: str, label: str, ts: str) -> None:
-    filename, label_key = _EVENT_SOURCES[kind]
-    with (persona_dir / filename).open("a") as f:
-        f.write(json.dumps({"ts": ts, label_key: label}) + "\n")
+    if kind == "dream":
+        _dreams(persona_dir, [(ts, label)])
+        return
+    filename, row = _EVENT_ROWS[kind]
+    with (persona_dir / filename).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row(label, ts)) + "\n")
 
 
 def _rich_saved_state(persona_dir: Path, *, saved_only: str) -> FeltTimeState:
@@ -608,7 +613,9 @@ def test_a_log_row_with_a_non_string_ts_never_resets_lived_age(tmp_path):
     every load after it (cold review of #385)."""
     saved = FeltTimeState(lived_age_hours=2.0, last_tick_ts=_T0, first_tick_ts="2026-09-30T10:00:00+00:00")
     persist(saved, tmp_path)
-    (tmp_path / "growth.log.jsonl").write_text(json.dumps({"ts": 1767225600, "title": "t"}) + "\n", encoding="utf-8")
+    (tmp_path / "emotion_growth.log.jsonl").write_text(
+        json.dumps({"timestamp": 1767225600, "type": "emotion_added", "name": "t"}) + "\n", encoding="utf-8"
+    )
 
     ft = FeltTime(persona_dir=tmp_path)
     ft.tick(_neutral_ctx("2026-10-01T10:15:00+00:00"))
