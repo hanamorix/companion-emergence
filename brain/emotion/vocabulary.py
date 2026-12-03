@@ -18,8 +18,8 @@ Decay half-lives per spec Section 10.1:
 from __future__ import annotations
 
 import logging
-import re
 import threading
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -176,19 +176,35 @@ _BASELINE_KEYS: frozenset[str] = frozenset(e.name for e in _BASELINE)
 _BLEND_SUFFIX = "_blend"
 
 
-_SEPARATOR_RUN = re.compile(r"[\W_]+")  # a run of characters that are not letters or digits (`str.isalnum`)
+def _is_word_char(char: str) -> bool:
+    """A letter, a digit or a combining mark (Unicode category M): the characters a feeling name is made of."""
+    return char.isalnum() or unicodedata.category(char).startswith("M")
+
+
+def _collapse_separators(text: str) -> str:
+    """Turn every run of characters that are not word characters (`_is_word_char`) into one underscore and trim both ends."""
+    out: list[str] = []
+    for char in text:
+        if _is_word_char(char):
+            out.append(char)
+        elif out and out[-1] != "_":
+            out.append("_")
+    return "".join(out).strip("_")
 
 
 def canonical_name(name: str) -> str:
-    """The one tidier of a feeling name (#174, #800, #801): collapse spelling variants of one feeling to a single key.
+    """The one tidier of a feeling name (#174, #800, #801, #803): collapse spelling variants of one feeling to a single key.
 
-    Lowercase; every run of characters that are not letters or digits becomes one underscore (so ``name____name`` and
-    ``name_name`` are the same); underscores are trimmed from both ends. A ``<a>_<b>_blend`` name (any number of parts) has its
-    parts sorted, so ``love_grief_blend``, ``Grief Love Blend`` and ``love_grief__blend`` all give ``grief_love_blend``
-    (a doubled, leading or trailing separator makes no empty part, because a run of separators is one underscore and the ends are
-    trimmed: #800). Lowercasing comes first so that tidying a tidied name changes nothing.
+    A letter and its accent mark are first joined into the one accented letter where Unicode has one (NFC), so a decomposed and a
+    precomposed ``é`` give the same name. Then lowercase (``str.lower``, not casefold: ``ß`` stays ``ß``); every run of characters
+    that are not letters, digits or combining marks becomes one underscore (so ``name____name`` and ``name_name`` are the same),
+    and a combining mark that has no precomposed form stays attached to its letter; underscores are trimmed from both ends. A
+    ``<a>_<b>_blend`` name (any number of parts) has its parts sorted, so ``love_grief_blend``, ``Grief Love Blend`` and
+    ``love_grief__blend`` all give ``grief_love_blend`` (a doubled, leading or trailing separator makes no empty part, because a
+    run of separators is one underscore and the ends are trimmed: #800). Lowercasing comes first so that tidying a tidied name
+    changes nothing, and the lowercased text is composed once more because lowercasing can leave a letter and mark uncomposed.
     """
-    key = _SEPARATOR_RUN.sub("_", name.lower()).strip("_")
+    key = _collapse_separators(unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).lower()))
     if key.endswith(_BLEND_SUFFIX):
         key = "_".join(sorted(key[: -len(_BLEND_SUFFIX)].split("_"))) + _BLEND_SUFFIX
     return key

@@ -318,6 +318,58 @@ def test_canonical_name_is_idempotent(name: str) -> None:
     assert canonical_name(once) == once
 
 
+# --- accents and marks are part of the name (#803) ------------------------------------------------------------------------
+
+
+def test_decomposed_and_precomposed_cafe_give_one_name() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("café") == canonical_name("café") == "café"
+
+
+def test_a_decomposed_accent_inside_a_name_does_not_split_it() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("cafés") == "cafés"
+    assert canonical_name("Café Au Lait") == "café_au_lait"
+
+
+def test_a_mark_with_no_precomposed_form_stays_attached_to_its_letter() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("x́y") == "x́y"
+    assert canonical_name("X́ y") == "x́_y"
+
+
+def test_a_devanagari_word_with_vowel_signs_stays_whole() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    word = "किताब"
+    assert canonical_name(word) == word
+
+
+@pytest.mark.no_base_failure(reason="pins that eszett and the Greek, Cyrillic and CJK names are left alone, which the old tidier also did, so it passes on the old code by design; it guards against a casefold or NFKC slip")
+def test_letters_that_are_not_accented_forms_are_not_changed() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("Straße") == "straße"
+    assert canonical_name("Αγάπη") == "αγάπη"
+    assert canonical_name("Тоска") == "тоска"
+    assert canonical_name("切ない") == "切ない"
+
+
+@pytest.mark.no_base_failure(reason="tidying a tidied name changing nothing is a property the old tidier had for these inputs and the new one must keep, so it passes on the old code by design")
+@pytest.mark.parametrize(
+    "name",
+    ["café", "cafés", "x́y", "किताब", "İyi", "Straße", "́", "á / b́"],
+)
+def test_canonical_name_is_idempotent_for_marks_and_accents(name: str) -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    once = canonical_name(name)
+    assert canonical_name(once) == once
+
+
 # --- the gate (#801) ----------------------------------------------------------------------------------------------------
 
 
