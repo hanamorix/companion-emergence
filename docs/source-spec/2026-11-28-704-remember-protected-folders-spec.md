@@ -39,7 +39,7 @@ wherever they are. `read_file` and `list_directory` call it.
     symlink or junction at a protected path now gives the identity of the real folder it points to, unless that
     folder is too broad (`docs/source-spec/2026-11-30-855-symlinked-protected-folders-spec.md`);
   - single protected files (`~/.zshrc`, `~/.netrc`, the read guard's file list, the bridge state file) are never
-    remembered;
+    remembered here (until #847, which remembers them under separate `file:` keys; see the #847 spec);
   - a path that doesn't exist is skipped. Each protected path is stat'd itself, never the nearest existing folder above
     a missing one [S18];
   - an identity with inode 0, as some network and Windows filesystems report, is skipped [S18];

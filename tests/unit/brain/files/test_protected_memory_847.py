@@ -196,6 +196,19 @@ def test_c3_a_save_by_rename_replaces_the_pair(env):
     assert all(old not in v for v in data.values())
 
 
+def test_c3_a_key_holding_two_pairs_is_replaced_by_the_current_one(env):
+    """S11's fast path takes no write only when each file key holds exactly the current pair: a key that also holds a
+    stale pair (a hand edit, a carried-over file) is rewritten to the current pair alone (stage-6 X12)."""
+    home, persona = env["home"], env["persona"]
+    netrc = home / ".netrc"
+    netrc.write_text("machine x", encoding="utf-8")
+    assert _check(home / "Notes" / "x", persona).ok
+    data = _identities_file(env)
+    _plant(env, {**data, **{k: [_ident(netrc), [7, 8]] for k in _fkeys(netrc)}})
+    assert _check(home / "Notes" / "y", persona).ok
+    assert _file_pairs(env, netrc) == _only(netrc, _ident(netrc))
+
+
 def test_c4_a_new_file_at_the_path_replaces_the_moved_ones_pair(env):
     home, persona = env["home"], env["persona"]
     n, _ = _move_setup(env)
