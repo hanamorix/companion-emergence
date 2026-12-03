@@ -44,6 +44,7 @@ from brain.health import json_io
 from brain.health.json_io import JsonRead, JsonWalk, read_json_walk
 from brain.utils import file_lock, file_ops
 from brain.utils.file_lock import LockTimeoutError
+from tests.thread_support import HELD_LOCK_VERDICT_S
 from tests.unit.brain.emotion._engine_support import lose_the_state, ruin_the_state
 
 VOCAB ="emotion_vocabulary.json"
@@ -745,10 +746,10 @@ def test_a_wedged_holder_gives_a_lock_timeout_after_the_wait_and_the_body_never_
     with held_lock(engine_files.state_path(tmp_path)):
         worker = threading.Thread(target=attempt, name="state-lock-attempt", daemon=True)
         worker.start()
-        worker.join(5)
+        worker.join(HELD_LOCK_VERDICT_S)
         gave_up_in_time = not worker.is_alive()
-    worker.join(10)  # an unbounded wait ends once the holder lets go, so no thread outlives the test
-    assert gave_up_in_time, "no bound on the wait: the attempt was still waiting 5 s after a 0.2 s wait was set"
+    worker.join(HELD_LOCK_VERDICT_S)  # an unbounded wait ends once the holder lets go, so no thread outlives the test
+    assert gave_up_in_time, "no bound on the wait: the attempt was still waiting with the holder in place"
     assert isinstance(outcome.get("error"), LockTimeoutError)
     assert "ran" not in outcome
 
