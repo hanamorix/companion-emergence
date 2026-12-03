@@ -243,7 +243,8 @@ def test_c8_a_symlinked_ssh_target_is_remembered(env):
 
 def test_c9_missing_paths_files_and_inode_zero_are_never_recorded_and_junctions_are_followed(env, monkeypatch):
     """#855 S5: a junction at a protected path is now followed, so the real folder `.gnupg` (faked as a junction)
-    is recorded; a missing path, a file and inode 0 still record nothing (#704 S12, S18)."""
+    is recorded; a missing path, a file and inode 0 still record no folder identity (#704 S12, S18). A file's own
+    identity is stored only under its separate ``file:`` keys (#847), which this test's folder keys never match."""
     pm = _pm()
     (env["home"] / ".zshrc").write_text("x", encoding="utf-8")
     (env["home"] / ".aws").mkdir()

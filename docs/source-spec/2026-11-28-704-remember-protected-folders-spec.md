@@ -129,7 +129,9 @@ wherever they are. `read_file` and `list_directory` call it.
 - (#855) A symlink or junction at a protected path is now followed, and the real folder it points to is remembered
   like any protected folder, unless it is the home folder, a folder above it, a filesystem root or a mount point.
   See the #855 spec.
-- A protected **file** moved away (a shell rc file, `~/.netrc`, a history file) stays open [S12].
+- (#847) A protected **file** moved away (a shell rc file, `~/.netrc`, a history file) is now remembered too: one
+  identity per path, under separate `file:` keys, replaced when a different file is at the path. See the #847 spec.
+  Under #704 alone it stayed open [S12].
 - A folder moved before any guard check or bridge start has seen it at its usual place [S18].
 - A volume whose device number changes between boots: the old entry stops matching, and a new one is added [S18].
   The file's growth stays at a few entries per path (S6) only while device numbers are stable. A stale pair that
@@ -146,8 +148,8 @@ wherever they are. `read_file` and `list_directory` call it.
 - **Inode reuse on Linux** (S22): #850 looks for a fix, starting with pruning a persona's entries when the brain
   deletes that persona.
 
-- **Moved protected files** (S12): #847 records that a protected single file moved
-  out of its usual path is not recognised by either guard.
+- **Moved protected files** (S12): resolved by #847, which now remembers a protected single file's identity, so
+  one moved out of its usual path is recognised by both guards. See the #847 spec.
 
 ## Acceptance
 
@@ -157,12 +159,12 @@ wherever they are. `read_file` and `list_directory` call it.
 | S15, S16 | With `~/.ssh` remembered and then moved into a readable folder, `read_file` refuses a file inside it, and `list_directory` refuses its children. Without the remember step, both let it through. | yes |
 | S16 | Another persona's folder, remembered and then moved out of `personas/`, is still refused by the read guard. This persona's own folder is never refused by the read guard. | yes |
 | S6, S10 | After the move, a fresh `~/.ssh` is created and checked. The moved folder is still refused. | yes |
-| S12, S18 | (Amended by #855: a symlinked `~/.ssh` now has its target remembered, so the notes folder it points to stays refused after the link is gone; see the #855 spec.) A missing protected path records nothing, and its existing parent (`$HOME`) is never recorded. A protected file (`~/.zshrc`) is never recorded. | yes |
+| S12, S18 | (Amended by #855: a symlinked `~/.ssh` now has its target remembered, so the notes folder it points to stays refused after the link is gone; see the #855 spec.) A missing protected path records nothing, and its existing parent (`$HOME`) is never recorded. A protected file (`~/.zshrc`) records no folder identity; since #847 its own identity is stored under separate `file:` keys (see the #847 spec). | yes |
 | S21 | After the move, a symlink (and, separately, a dangling link) put at `~/.ssh` leaves the moved folder refused at propose, at commit and by the read guard. So does a link swapped in for a folder above a protected path (`~/.config` for `~/.config/gh`). Since #855 the link's own target is remembered too. | yes |
 | S23 | A write card targeting `<KINDLED_HOME>/files/protected_identities.json` is refused at propose. | yes |
 | S7, S19 | With `write_guard._is_windows` patched to true, the Windows commit path (`_open_by_path`) refuses a write into a moved, remembered `~/.ssh`. | yes |
 | S16, S19 | A home reached through a symlink: an entry written by the write guard and one written by the read guard for the same folder share the resolved key, and a folder remembered under one spelling of HOME and moved is refused when checked under the other. This persona's own folder, remembered by the write guard, is never refused by the read guard. | yes |
-| S17 | A check whose folders are all already remembered does not take the lock and does not write the file. | yes |
+| S17 | A check whose folders are all already remembered (and, since #847, whose protected files' identities are already stored) does not take the lock and does not write the file. | yes |
 | S5 | Bridge start remembers the protected folders: after the bridge starts, the file holds `~/.ssh`'s identity. | yes |
 | S8, S10, S17 | An unreadable identities file is read by the check as empty. The remember step sets it aside and starts fresh. A write into a folder that is not protected still succeeds, and one into `~/.ssh` at its usual path is still refused. A write failure in the remember step does not change either guard's answer. | yes |
 | S9, S13 | With the lock held elsewhere, a check gives up remembering after the 0.5 s wait and still refuses an already-remembered folder. | yes |
