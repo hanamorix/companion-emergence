@@ -227,10 +227,11 @@ def lookup(persona_dir: Path, names: Sequence[str] | Literal["all"]) -> dict[str
     return lookup_local(names)
 
 
-def _fields_valid(fields: Mapping[str, Any]) -> bool:
+def _fields_valid(raw: str, fields: Mapping[str, Any]) -> bool:
     """True when every given entry field is what her file's schema takes: text for the description, one of the vocabulary's own
-    categories (`vocabulary.EmotionCategory`) for the category, a finite number above 0 (null allowed for the half-life: "never
-    fades") for the half-life and the clamp."""
+    categories (`vocabulary.EmotionCategory`) for the category (`core` only for a core name: a name that is not one of the
+    framework's own can never carry it), a finite number above 0 (null allowed for the half-life: "never fades") for the
+    half-life and the clamp."""
 
     def number(value: Any, *, null_ok: bool) -> bool:
         if value is None:
@@ -244,7 +245,7 @@ def _fields_valid(fields: Mapping[str, Any]) -> bool:
 
     return (
         ("description" not in fields or isinstance(fields["description"], str))
-        and ("category" not in fields or fields["category"] in get_args(vocabulary.EmotionCategory))
+        and ("category" not in fields or (fields["category"] in get_args(vocabulary.EmotionCategory) and (fields["category"] != "core" or vocabulary.is_baseline(raw))))
         and ("decay_half_life_days" not in fields or number(fields["decay_half_life_days"], null_ok=True))
         and ("intensity_clamp" not in fields or number(fields["intensity_clamp"], null_ok=False))
     )
@@ -254,7 +255,7 @@ def add_local(persona_dir: Path, items: Sequence[tuple[str, Mapping[str, Any] | 
     """The owner's add: only entry fields are taken from a caller, and an item whose fields are not valid is `refused` (nothing is
     written for it); the rest go through the shared writer in one locked write. One result per item, in order."""
     kept = [(raw, None if fields is None else {k: v for k, v in fields.items() if k in ENTRY_FIELDS}) for raw, fields in items]
-    valid_at = [i for i, (_raw, fields) in enumerate(kept) if fields is None or _fields_valid(fields)]
+    valid_at = [i for i, (raw, fields) in enumerate(kept) if fields is None or _fields_valid(raw, fields)]
     if len(valid_at) < len(kept):
         warn_throttled(logger, "vocabulary_access:invalid_fields", "vocabulary: an add carried an entry field that is not valid; that name is refused", exc_info=False)
     results = [NameResult(raw, None, "refused") for raw, _fields in kept]

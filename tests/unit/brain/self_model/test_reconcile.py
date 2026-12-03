@@ -341,7 +341,25 @@ def test_live_revise_lowers_the_feeling_and_writes_no_row(tmp_path: Path) -> Non
     assert _reconcile_rows(tmp_path) == []
 
 
-def test_live_revise_off_vocab_channel_folds_nothing(tmp_path: Path) -> None:
+def test_live_revise_off_vocab_channel_in_the_bridge_adds_it_and_folds_it(tmp_path: Path) -> None:
+    """In the bridge a channel she lacks is added as a placeholder entry and folded (#801 section 6; the review ruling accepts the placeholder)."""
+    from brain.emotion import vocabulary
+
+    vocabulary.set_bridge_owner(True)  # as in the bridge, the one process that adds a name (tests/conftest.py restores the flag)
+    eng = _go_live(tmp_path, joy=5.0)
+    assert vocabulary.get("joyy") is None
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="joyy", delta=0.5)
+    assert result["ok"] is True
+    assert result["delta_written"] is True
+    assert vocabulary.get("joyy") is not None
+    assert _settled(eng)["joyy"].short > 0
+    assert _reconcile_rows(tmp_path) == []
+
+
+@pytest.mark.no_base_failure(
+    reason="pins that with no bridge a channel her vocabulary lacks is dropped (#801 section 6); main drops an unregistered channel too, on the old path"
+)
+def test_live_revise_off_vocab_channel_without_a_bridge_is_dropped(tmp_path: Path) -> None:
     """The engine's fold checks the channel against her vocabulary (#801 section 6): with no bridge a channel she lacks is discarded."""
     eng = _go_live(tmp_path, joy=5.0)
     before = _settled(eng)

@@ -443,10 +443,27 @@ def test_live_pass2_lowers_the_feeling_and_writes_no_row(persona_dir: Path):
     assert _rows_of(persona_dir, "monologue_emotion") == []
 
 
+def test_live_pass2_unregistered_name_in_the_bridge_adds_a_placeholder_entry_and_folds_it(persona_dir: Path):
+    import json
+
+    from brain.emotion import vocabulary
+    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
+
+    vocabulary.set_bridge_owner(True)  # as in the bridge, the one process that adds a name (tests/conftest.py restores the flag)
+    eng = _go_live(persona_dir, joy=5.0)
+    assert vocabulary.get("zorblesque") is None
+    apply_side_effects(ExtractorOutput(emotion_delta={"zorblesque": 0.5}), persona_dir=persona_dir)
+    assert vocabulary.get("zorblesque") is not None
+    entries = json.loads((persona_dir / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"]
+    assert [e["description"] for e in entries if e["name"] == "zorblesque"] == [PLACEHOLDER_DESCRIPTION]
+    assert _settled(eng)["zorblesque"].short > 0
+    assert _rows_of(persona_dir, "monologue_emotion") == []
+
+
 @pytest.mark.no_base_failure(
-    reason="pins that the live fold drops a name her vocabulary cannot hold (B1 PR 2); main drops an unregistered name too, on the old path"
+    reason="pins that with no bridge the live fold drops a name her vocabulary does not hold (B1 PR 2); main drops an unregistered name too, on the old path"
 )
-def test_live_pass2_unregistered_name_folds_nothing(persona_dir: Path):
+def test_live_pass2_unregistered_name_without_a_bridge_is_dropped(persona_dir: Path):
     from brain.emotion import engine_files
 
     eng = _go_live(persona_dir, joy=5.0)

@@ -7,18 +7,22 @@ choice, never anyone else's insistence.
 Actions:
   accept / revise  — fold a self-authored emotion delta for one channel into the
                      emotion engine as a signed change (bounded [-1, 1] + clamped,
-                     checked against her vocabulary by the engine's fold; a channel
-                     it cannot hold is dropped; no memory row is written). The gap
-                     is marked ``acknowledged`` and the channel gets a cooldown
-                     (R-B2 anti-oscillation).
+                     checked against her vocabulary by the engine's fold; in the
+                     bridge a channel she does not have is added as a placeholder
+                     entry and folded, with no bridge it is dropped; no memory row
+                     is written). The gap is marked ``acknowledged`` and the
+                     channel gets a cooldown (R-B2 anti-oscillation).
   dismiss          — let the gap pass; mark it ``dismissed`` + channel cooldown.
-  name             — name an *unnamed pressure*. This NEVER mints a vocabulary
-                     entry directly. It runs the existing guarded crystalliser
-                     path (``crystallize_vocabulary`` → growth scheduler), which
-                     only grows ``emotion_vocabulary.json`` from real memory
-                     evidence with a proper half-life + description and dedups
-                     against existing channels (R-A — the v0.0.32 stub-flood
-                     stays closed).
+  name             — name an *unnamed pressure*. This NEVER mints her literal
+                     ``name`` word as an entry. It runs the existing guarded
+                     crystalliser path (``crystallize_vocabulary`` → growth
+                     scheduler), which only grows ``emotion_vocabulary.json`` from
+                     real memory evidence with a proper half-life + description
+                     and dedups against existing channels (R-A). That path is not
+                     the only way a name enters her vocabulary: in the bridge,
+                     ``fold_change`` and ``MemoryStore.checked`` go through
+                     ``vocabulary_access.names_used``, which adds a tidied
+                     unregistered name as a placeholder entry.
 """
 from __future__ import annotations
 
@@ -253,12 +257,13 @@ def _write_self_authored_delta(persona_dir: Path, channel: str, delta: float) ->
 
     The delta is clamped to [-1, 1]; the signed change is the delta times 10, capped at ``extractor._MAX_DELTA_INTENSITY``
     (``signed_change_values``), so one reconcile can't peg a channel any more than one chat-turn extraction can. The channel
-    is checked against her vocabulary by the engine's fold (``fold_change``), which discards a channel she does not have
-    when no bridge can add it.
+    is checked against her vocabulary by the engine's fold (``fold_change``) through ``vocabulary_access.names_used``: in the
+    bridge a channel she does not have is added as a placeholder entry and folded; with no bridge (a command process) it is
+    dropped.
 
     Returns the engine's outcome (`HookOutcome`): ``queued`` True only when the change reached the engine's queue;
-    ``HookOutcome(False)`` when the channel is one her vocabulary cannot hold or the delta was effectively zero (the channel
-    is checked here too, so the answer the tool reports is true; the fold's own check then finds the name in place); and
+    ``HookOutcome(False)`` when the channel is dropped by that check (no bridge to add it) or the delta was effectively zero (the
+    channel is checked here too, so the answer the tool reports is true; the fold's own check then finds the name in place); and
     ``failure`` set when the engine swallowed a failure (``fold_change`` never raises). It can still RAISE from the
     vocabulary check (``vocabulary_access.names_used``) or ``engine_for``; the caller catches that.
     """
@@ -276,8 +281,7 @@ def _write_self_authored_delta(persona_dir: Path, channel: str, delta: float) ->
 def _propose_vocabulary_candidate(persona_dir: Path) -> dict[str, Any]:
     """Run the guarded vocabulary-crystalliser path for a named unnamed pressure.
 
-    R-A — the v0.0.32 stub-flood stays closed. This NEVER mints her literal
-    ``name`` word. It runs ``crystallize_vocabulary`` (deterministic, evidence-
+    R-A: this NEVER mints her literal ``name`` word. It runs ``crystallize_vocabulary`` (deterministic, evidence-
     grounded, 45-day half-life, real description, deduped against existing
     channels) through the growth scheduler's guarded append path. If no memory
     evidence supports a new emotional configuration, nothing is added.

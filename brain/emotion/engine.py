@@ -167,7 +167,8 @@ class HookOutcome:
     `queued` is True only when the change reached the queue (the append that makes it reach her emotions). When it is
     False, `failure` says why, and only then: it is `LockTimeoutError` (the engine lock wait ran out), `OSError` (the
     engine's folder or a file refused us, or the queue append returned False) or `Exception` (a bug in the hook). `failure`
-    None with `queued` False is a change dropped whole because none of its names can be held; nothing failed.
+    None with `queued` False is a change dropped whole because none of its names was kept by the name check (a name the gate
+    refuses, or a new name with no bridge to add it); nothing failed.
 
     `failure` is the class that picks the caller's reason row. `error` and `file` are the detail for the caller's log line,
     and only ever accompany a `failure`: `error` is the exception the guard swallowed (its class, text, filename and
@@ -304,7 +305,8 @@ class EmotionEngine:
     def fold_change(self, emotions: Mapping[str, float], at: datetime | None, source: str) -> HookOutcome:
         """Queue a signed chat change and say whether it reached the queue (`HookOutcome`); never raises (`_never_raises`).
 
-        A change with no name her vocabulary can hold is dropped whole: `HookOutcome(False)`, nothing failed. A queue append
+        Names go through `vocabulary_access.names_used`: in the bridge a name she does not have is added as a placeholder entry and
+        folded; with no bridge (a command process) it is dropped. A change left with no name is dropped whole: `HookOutcome(False)`, nothing failed. A queue append
         that returned False is `HookOutcome(False, OSError, file=<the queue file>)` (the append logged why). A failure the
         guard swallows is its outcome, carrying the exception itself. The kindled-facing tool (`reconcile_self_read`) reads this; the extractor's call ignores it.
         """
