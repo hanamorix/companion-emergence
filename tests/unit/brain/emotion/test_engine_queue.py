@@ -36,6 +36,7 @@ from brain.emotion.engine_utils import EngineState, Event, day_of, fold_event, s
 from brain.health import json_io
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import file_lock, file_ops
+from tests.thread_support import HELD_LOCK_VERDICT_S
 
 LOGGER = "brain.emotion.engine_files"
 NOW = datetime(2026, 6, 10, 15, 30, tzinfo=UTC)
@@ -2333,11 +2334,11 @@ def test_a_held_engine_lock_does_not_hang_a_write_and_the_row_is_kept(
             with held_lock(engine_files.state_path(tmp_path)):
                 thread.start()
                 started = True
-                thread.join(5)
+                thread.join(HELD_LOCK_VERDICT_S)
                 finished = not thread.is_alive()
         finally:
             if started:
-                thread.join(5)  # a regression that hangs is released by the holder's exit, never left running
+                thread.join(HELD_LOCK_VERDICT_S)  # a regression that hangs is released by the holder's exit, never left running
     assert finished, "create hung behind a held engine lock"
     assert outcome == {"id": mem.id}
     assert _lines(tmp_path) == []  # the event was not recorded
