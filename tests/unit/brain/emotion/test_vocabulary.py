@@ -341,6 +341,7 @@ def test_a_mark_with_no_precomposed_form_stays_attached_to_its_letter() -> None:
     assert canonical_name("X́ y") == "x́_y"
 
 
+@pytest.mark.no_base_failure(reason="main's tidier only lowercases and swaps hyphens, so it leaves a Devanagari word whole and passes this by design; the test guards the separator step this branch adds, which must keep a combining vowel sign (the earlier separator step split the word at each sign)")
 def test_a_devanagari_word_with_vowel_signs_stays_whole() -> None:
     from brain.emotion.vocabulary import canonical_name
 
