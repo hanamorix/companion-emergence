@@ -190,7 +190,7 @@ All are in `brain/dev_constants.py`, read at call time, and pinned in `tests/sna
 | `BODY_ENERGY_LENGTH_WINDOW_DAYS` | 30 | Window for speaker average length |
 | `BODY_ENERGY_DRIFT_STEP` | 0.1753 | Drift per heartbeat before curve and factors (assumes 900 s; 48 steps are 12 h)  |
 | `BODY_ENERGY_MEAN_FLOOR` | 1.0 | Floor on each feeling mean when forming k |
-| `BODY_ENERGY_USED_TO_DRAIN_POWER` | 0.5 | Exponent that weakens the side she is used to  |
+| `BODY_ENERGY_USED_TO_DRAIN_POWER` | 0.5 | Exponent that weakens the side she is not used to  |
 | `BODY_ENERGY_USED_TO_COUNTER_POWER` | 0.5 | Exponent for how strongly the lift side cancels  |
 | `BODY_ENERGY_USED_TO_WAIT_DAYS` | 7 | Days of heartbeats before used-to-high-energy acts (672 and 620.5469 derive from it) |
 | `BODY_ENERGY_DAILY_RAISE` | 2.0 | The daily +2 (named dev tunable; kept after testing as a hedge) |
