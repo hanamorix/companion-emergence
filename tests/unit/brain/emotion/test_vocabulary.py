@@ -349,6 +349,53 @@ def test_a_devanagari_word_with_vowel_signs_stays_whole() -> None:
     assert canonical_name(word) == word
 
 
+ZWNJ = "\N{ZERO WIDTH NON-JOINER}"
+ZWJ = "\N{ZERO WIDTH JOINER}"
+ZWSP = "\N{ZERO WIDTH SPACE}"
+LRM = "\N{LEFT-TO-RIGHT MARK}"
+
+
+def test_a_word_with_a_zero_width_joiner_or_non_joiner_stays_whole() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    persian = f"می{ZWNJ}خواهم"
+    assert canonical_name(persian) == persian
+    assert canonical_name(f"ab{ZWJ}cd") == f"ab{ZWJ}cd"
+    assert canonical_name(f"Ab{ZWJ}Cd e") == f"ab{ZWJ}cd_e"
+    assert canonical_name(f"e Ab{ZWNJ}Cd") == f"e_ab{ZWNJ}cd"
+
+
+@pytest.mark.no_base_failure(reason="main's tidier trims only whitespace and drops nothing else, so a joiner at either end is kept there too and this passes by design; the test pins the edge rule of this branch (a joiner is a word character, so the end-trim leaves it)")
+def test_a_joiner_at_either_end_of_a_name_is_kept() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name(f"{ZWJ}ab") == f"{ZWJ}ab"
+    assert canonical_name(f"ab{ZWNJ}") == f"ab{ZWNJ}"
+    assert canonical_name(f" {ZWJ}ab{ZWNJ} ") == f"{ZWJ}ab{ZWNJ}"
+
+
+def test_other_invisible_characters_still_separate_a_name() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name(f"ab{ZWSP}cd") == "ab_cd"
+    assert canonical_name(f"ab{LRM}cd") == "ab_cd"
+
+
+@pytest.mark.no_base_failure(reason="tidying a tidied name changing nothing is a property main's tidier also has for these inputs and the new one must keep, so it passes on main by design")
+@pytest.mark.parametrize("name", [f"می{ZWNJ}خ", f"ab{ZWJ}cd", f"{ZWJ}ab{ZWNJ}", ZWJ, f"ab{ZWSP}cd {ZWJ}x"])
+def test_canonical_name_is_idempotent_for_joiners(name: str) -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    once = canonical_name(name)
+    assert canonical_name(once) == once
+
+
+def test_gate_name_accepts_a_name_of_only_joiners_as_it_does_a_lone_mark() -> None:
+    from brain.emotion.vocabulary import gate_name
+
+    assert gate_name(ZWJ) == ZWJ
+
+
 @pytest.mark.no_base_failure(reason="pins that eszett and the Greek, Cyrillic and CJK names are left alone, which the old tidier also did, so it passes on the old code by design; it guards against a casefold or NFKC slip")
 def test_letters_that_are_not_accented_forms_are_not_changed() -> None:
     from brain.emotion.vocabulary import canonical_name

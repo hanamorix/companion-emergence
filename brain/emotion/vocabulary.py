@@ -176,13 +176,24 @@ _BASELINE_KEYS: frozenset[str] = frozenset(e.name for e in _BASELINE)
 _BLEND_SUFFIX = "_blend"
 
 
+_JOINERS = "\N{ZERO WIDTH NON-JOINER}\N{ZERO WIDTH JOINER}"
+
+
 def _is_word_char(char: str) -> bool:
-    """A letter, a digit or a combining mark (Unicode category M): the characters a feeling name is made of."""
-    return char.isalnum() or unicodedata.category(char).startswith("M")
+    """A letter, a digit, a combining mark (Unicode category M) or a zero-width joiner or non-joiner: the characters a feeling name is made of.
+
+    The two joiners (U+200C, U+200D) are part of the word like an accent mark, so a word that uses one (as Persian words do) stays
+    whole. Like a combining mark, a joiner at either end of a name is kept, and a name of nothing but joiners is not empty. Other
+    invisible characters (for example U+200B, U+200E) are still separators.
+    """
+    return char.isalnum() or unicodedata.category(char).startswith("M") or char in _JOINERS
 
 
 def _collapse_separators(text: str) -> str:
-    """Turn every run of characters that are not word characters (`_is_word_char`) into one underscore and trim both ends."""
+    """Turn every run of characters that are not word characters (`_is_word_char`) into one underscore and trim both ends.
+
+    Only underscores are trimmed, so a word character (including a joiner) at either end stays.
+    """
     out: list[str] = []
     for char in text:
         if _is_word_char(char):
@@ -197,8 +208,9 @@ def canonical_name(name: str) -> str:
 
     A letter and its accent mark are first joined into the one accented letter where Unicode has one (NFC), so a decomposed and a
     precomposed ``é`` give the same name. Then lowercase (``str.lower``, not casefold: ``ß`` stays ``ß``); every run of characters
-    that are not letters, digits or combining marks becomes one underscore (so ``name____name`` and ``name_name`` are the same),
-    and a combining mark that has no precomposed form stays attached to its letter; underscores are trimmed from both ends. A
+    that are not letters, digits, combining marks or the zero-width joiner and non-joiner becomes one underscore (so
+    ``name____name`` and ``name_name`` are the same), a combining mark that has no precomposed form stays attached to its letter,
+    and a joiner stays inside its word (a joiner at either end is kept); underscores are trimmed from both ends. A
     ``<a>_<b>_blend`` name (any number of parts) has its parts sorted, so ``love_grief_blend``, ``Grief Love Blend`` and
     ``love_grief__blend`` all give ``grief_love_blend`` (a doubled, leading or trailing separator makes no empty part, because a
     run of separators is one underscore and the ends are trimmed: #800). Lowercasing comes first so that tidying a tidied name
