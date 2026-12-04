@@ -166,13 +166,13 @@ python scripts/new_tests_fail_on_base.py --base origin/main --workers 0
 
 ## Test growth: keep grids and scans small
 
-Every parametrized id is a test the suite collects, runs and reports. A grid that grows with the repository, or crosses several axes, can add hundreds of ids for one idea. The `test growth guard` check (the `test-growth-guard` job in `test.yml`, pull requests only) lists what your PR adds. It collects the test files the PR changes at the merge-base and at the head, counts functions and ids for each, and writes the result to the job's step summary.
+Every parametrized id is a test the suite collects, runs and reports. A grid that grows with the repository, or crosses several axes, can add hundreds of ids for one idea. The `test growth guard` check (the `test-growth-guard` job in `test.yml`, pull requests only) lists what your PR adds. It collects the whole suite at the merge-base and at the head, counts functions and ids for every test file the PR changes and every other file whose ids changed (a conftest change can grow a file you didn't touch), and writes the result to the job's step summary. A test that was only renamed or moved is matched by its body and isn't counted as new. A file that fails to collect at the merge-base (say, because the PR removed a dependency it imports) is listed as not compared. If the PR changes no file under `tests/`, its growth is shown but never flagged: whoever changed the product didn't write the grid that grew.
 
 **During the trial nothing blocks.** The job is report-only. After the trial, the two flags below will block unless you justify them.
 
 **The two flags that will block** (on new test functions only, meaning functions with at least one new id):
 
-- **Scanner.** The parametrize values are built at collection time from the repository: the values argument is not a literal list or tuple (or a name bound to one), and it calls (or names a module-level value built by calling) `glob`, `rglob`, `iterdir`, `os.listdir`, `os.scandir`, `os.walk`, or a `git ls-files` subprocess. Each scanned file adds an id, so the count grows with the repository.
+- **Scanner.** The parametrize values are built at collection time from the repository: the values argument is not a literal list or tuple (or a name bound to one), and it calls `glob`, `rglob`, `iterdir`, `os.listdir`, `os.scandir`, `os.walk`, or a `git ls-files` subprocess, directly or through names and functions defined in the same file, however deep. The same holds for the values the file's `pytest_generate_tests` hook parametrizes, and for the `params` of a fixture defined in the file: every test that takes that argument or fixture is a scanner. Each scanned file adds an id, so the count grows with the repository.
 - **Cross-product.** Two or more parametrize axes, and more ids than the sum of the axis sizes. 2×2 gives 4 ids against 4 and isn't flagged; 2×3 gives 6 against 5 and is. An axis is one `parametrize` decorator (or a parametrized fixture), so a single decorator over a written-out table, such as `parametrize("kind,path", [...])`, is one axis however many names it sets.
 
 **Reported, never blocking.** A single-axis grid whose new ids outnumber the PR's changed product lines (non-blank added or removed lines in `.py`, `.ts`, `.tsx` and `.rs` files outside tests). Likely duplicate tests, whose bodies match once names and literals are normalised, are listed too. Both are hints for the reviewer: a small grid on a small fix is often good testing, and a duplicate may be a deliberate copy.
@@ -194,12 +194,25 @@ You keep the coverage, you see every failure at once instead of one per id, and 
 **When a big grid is right** (each case really is a separate behaviour, and a failure in one must not hide the others), keep it and say why on the test function:
 
 ```python
-@pytest.mark.large_grid(reason="each provider is a separate wire format; one failing must not hide the rest")
+@pytest.mark.large_grid(reason="each provider is a separate wire format; one failing must not hide the rest", ids=4)
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_provider_round_trips(provider): ...
 ```
 
-The reason is mandatory. Mark the function, not a class, module or `pytest.param`; a `large_grid` mark with no reason, or on one of those, is a problem the guard reports on its own, and once the guard is enforced a marker problem fails the check just like an unjustified scanner or cross-product flag. A marked flag is listed as an exemption with its reason, so it stays visible.
+The reason and `ids` are mandatory. `ids` is the number of ids the function is granted: its collected ids, as the guard's summary counts them (`4 of 4 ids`). If the grid later grows past it, its flags come back until someone raises the number, so a reviewer sees the growth. Mark the function, not a class, module or `pytest.param`; a `large_grid` mark with no reason, without a whole-number `ids` of at least 1, or on one of those, is a problem the guard reports on its own, and once the guard is enforced a marker problem fails the check just like an unjustified scanner or cross-product flag. A marked flag is listed as an exemption with its reason and count, so it stays visible.
+
+**What the guard can't see.** It counts every id, so a grid built any of these ways is still counted and can still be flagged as a cross-product; only the "scanner" label is missed:
+
+- a helper imported from another module;
+- a hook or fixture defined in a conftest;
+- a `pytest_generate_tests` method on a class;
+- argnames that aren't written as a literal (`"a,b"`, or a list or tuple of strings);
+- a name bound in a loop, a `with` or a nested block inside a helper or the hook;
+- a fixture reached only through another fixture or `usefixtures`.
+
+A renamed test whose body also changed a lot, or whose body is very short (under 20 tokens), isn't matched to its old name, so its ids count as new.
+
+When the root `tests/conftest.py` fails to import at base, pytest stops before collecting anything (exit 4), so the guard can't judge that pull request. Fix the base conftest on `main` first, or have a reviewer judge the growth by hand.
 
 **Run it locally** (it works in its own temporary git worktrees, so commit first):
 
