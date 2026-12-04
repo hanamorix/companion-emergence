@@ -82,6 +82,9 @@ def _days(*shorts: float) -> list[SnapshotDay]:
     return [SnapshotDay(f"2026-10-{i + 1:02d}", s, 0.0, True, None) for i, s in enumerate(shorts)]
 
 
+@pytest.mark.no_base_failure(
+    reason="main already registers peace (#648), so the engine reads it there too; this pins that registration after the old body energy rule it was written against is gone"
+)
 def test_peace_is_read_and_high_through_the_real_engine_when_it_is_in_the_upper_half_of_its_range(tmp_path):
     """No patched `read()`: a synthetic persona's state file holds `peace` in the upper half of its own 30-day range.
 
