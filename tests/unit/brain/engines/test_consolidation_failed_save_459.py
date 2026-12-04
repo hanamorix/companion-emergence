@@ -698,6 +698,22 @@ def test_a_kill_mid_run_loses_nothing_and_the_next_run_finishes_the_batch(person
     assert not (tmp / _PROCESSING).exists() and not (tmp / _SETTLED).exists()
 
 
+def test_a_judge_session_that_fails_to_close_after_a_finished_run_does_not_replace_the_result(persona, monkeypatch, caplog):
+    # The items are all settled when the sessions are closed, so a close error is a cleanup failure, not a failed run.
+    tmp, store, heb, queue = persona
+    _enqueue(queue, A, B)
+
+    def failing_close(_self):
+        raise OSError("the judge process would not close")
+
+    monkeypatch.setattr(cons._JudgeSessions, "close", failing_close)
+    with caplog.at_level(logging.WARNING, logger=cons.logger.name):
+        result = _run(tmp, store, heb, Clf())
+
+    assert result.promoted == 2 and _contents(store) == sorted([A, B])
+    assert any("would not close" in (r.exc_text or "") and r.levelno == logging.WARNING for r in caplog.records)
+
+
 @pytest.mark.slow(reason='1.9 s of CPU in its call phase on a 4-core dev VM, 1.6 s wall (serial run for #540, J12)')
 def test_a_kill_between_the_effect_and_its_settle_record_is_replayed_without_duplicating(persona, monkeypatch):
     # C459-q(3)

@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
+from brain.body.energy import EnergyCarry, EnergyInputs, advance_energy
 from brain.felt_time.anchors import _parse_ts, extract_all_with_meta, scan_since
 from brain.felt_time.lived_age import _MIGRATION_SEED_RATE, IntensityDrivers, advance
 from brain.felt_time.pressure import TickInput, apply_horizon_tick, apply_tick
@@ -41,31 +43,24 @@ class TickContext:
     reflex_firings_in_tick: int
     wall_clock_s_in_tick: float
     drivers: IntensityDrivers
-
-
-def _iso_to_seconds_delta(a: str | None, b: str) -> float:
-    """Return wall-clock seconds from a → b. 0.0 when a is None."""
-    if a is None:
-        return 0.0
-    from datetime import datetime
-
-    return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
+    # What the body energy step reads (`brain.body.energy_inputs`). None: no energy step this tick, the saved energy fields
+    # carry as they are (tests; the supervisor always gives it).
+    energy: EnergyInputs | None = None
 
 
 def _compute_first_tick_ts(prev: FeltTimeState, now_iso: str) -> str:
     """Seed/carry the felt-time start anchor (#67).
 
     - already set → carry it forward;
-    - last_tick None (fresh persona, true first tick) → now;
+    - no last tick (fresh persona, true first tick; a saved one that does not
+      parse counts as none, the one rule `_parse_ts`, #676 D12) → now;
     - else (existing persona that predates the anchor) → back-date at the
       midpoint rate so the computed rate starts at ~_MIGRATION_SEED_RATE and
       self-corrects as new ticks accumulate.
     """
-    from datetime import datetime, timedelta
-
     if prev.first_tick_ts is not None:
         return prev.first_tick_ts
-    if prev.last_tick_ts is None:
+    if _parse_ts(prev.last_tick_ts) is None:
         return now_iso
     wall_hours = prev.lived_age_hours / _MIGRATION_SEED_RATE
     return (
@@ -176,6 +171,17 @@ class FeltTime:
 
     def get_state(self) -> FeltTimeState:
         return self._state
+
+    def interval_start(self, now: datetime, wall_clock_s: float) -> datetime:
+        """When the interval this tick covers began: the saved `last_tick_ts`, or `wall_clock_s` before `now` when there is none.
+
+        Read before `tick` overwrites `last_tick_ts`; the supervisor asks it to gather the energy step's inputs. A saved value
+        that does not parse counts as none, the same rule `tick` applies (#676 D12): one parse, `_parse_ts`.
+        """
+        last_tick = _parse_ts(self._state.last_tick_ts)
+        if last_tick is None:
+            return now - timedelta(seconds=wall_clock_s)
+        return last_tick
 
     def tick(self, ctx: TickContext) -> None:
         # Parse the logs once.
@@ -304,15 +310,39 @@ class FeltTime:
         # When last_tick_ts is None (cold start or first tick after replay),
         # use wall_clock_s_in_tick as the dt — the supervisor knows the real
         # elapsed wall time even when we have no prior timestamp baseline.
-        if self._state.last_tick_ts is None:
+        # A last tick that does not parse counts as none here too (the one rule, `last_tick` above).
+        if last_tick is None:
             dt_s = ctx.wall_clock_s_in_tick
         else:
-            dt_s = _iso_to_seconds_delta(self._state.last_tick_ts, ctx.now_iso)
+            dt_s = (datetime.fromisoformat(ctx.now_iso) - last_tick).total_seconds()
         lived = advance(
             prev_lived_hours=self._state.lived_age_hours,
             dt_seconds=dt_s,
             drivers=ctx.drivers,
         )
+
+        # Body energy (#650, spec 1.2): stepped here and saved in this tick's single write. The saved feelings are a NEW dict
+        # (the old state's is never mutated); when the engine gave nothing to read, the saved ones stay.
+        carry = EnergyCarry(
+            level=self._state.energy_level,
+            long_avg=self._state.energy_long_avg,
+            long_weight=self._state.energy_long_weight,
+        )
+        feelings = self._state.energy_feelings
+        if ctx.energy is not None:
+            result = advance_energy(
+                carry,
+                prev_feelings=self._state.energy_feelings,
+                inputs=ctx.energy,
+                now=datetime.fromisoformat(ctx.now_iso),
+                # The previous step's time, parsed above before `tick` overwrites it (None when it does not parse): the daily +2
+                # compares it with the engine's day, and no last tick means no +2.
+                last_tick_ts=last_tick,
+            )
+            carry = result.carry
+            if result.feelings is not None:
+                feelings = result.feelings
+        feelings = None if feelings is None else dict(feelings)
 
         first_tick_ts = _compute_first_tick_ts(self._state, ctx.now_iso)
         self._state = FeltTimeState(
@@ -325,6 +355,10 @@ class FeltTime:
             replayed=False,  # first real tick clears the recovery banner
             horizon_pressure=horizon_pressure,
             arc_anchors=arc_anchors,
+            energy_level=carry.level,
+            energy_long_avg=carry.long_avg,
+            energy_long_weight=carry.long_weight,
+            energy_feelings=feelings,
         )
         persist(self._state, self.persona_dir)
 
@@ -350,8 +384,8 @@ def _replay_from_logs(persona_dir: Path) -> FeltTimeState:
 
     # last_tick_ts stays None: the first real tick after a rebuild takes the newest dream,
     # growth and soul rows (D7) and, its anchors first filling, restarts the stretch once
-    # (D25); with no last tick no row restarts it otherwise (D12). _iso_to_seconds_delta
-    # handles None → uses wall_clock_s_in_tick from the TickContext instead.
+    # (D25); with no last tick no row restarts it otherwise (D12). The lived-age step
+    # then uses wall_clock_s_in_tick from the TickContext instead.
     return FeltTimeState(
         lived_age_hours=0.0,
         anchors=anchors_by_type,

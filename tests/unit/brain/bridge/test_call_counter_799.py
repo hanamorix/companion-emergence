@@ -425,6 +425,7 @@ def test_nell_usage_prints_two_weeks_of_counts_and_hours_on_request(brain_caller
 _NOT_COUNTED = {
     "LLMProvider": "the abstract base: its generate() starts no model",
     "FakeProvider": "the test fake: no model starts (spec S18)",
+    "_PerCallSession": "its generate only calls the provider's generate, which counts; a count here would count each prompt twice",
 }
 
 
@@ -449,13 +450,142 @@ def _uncounted_generators(source: str) -> list[str]:
 
 
 def test_every_providers_generate_counts_its_model_start() -> None:
-    """A canary (I16): a provider added to provider.py, or #655's session, without the count fails here."""
+    """A canary (I16): a provider added to provider.py, or a session, without the count fails here."""
     source = (Path(__file__).resolve().parents[4] / "brain" / "bridge" / "provider.py").read_text(encoding="utf-8")
     assert _uncounted_generators(source) == []
     # Shown able to fail: the same check on a copy with one provider's count removed.
     assert _uncounted_generators(source.replace("count_model_start(self._model,", "_dropped(self._model,", 1)) == [
         "OllamaProvider"
     ]
+    # ... and with the live session's count removed (the replace must hit: the source changed).
+    session_count = 'count_model_start(\n                _argv_model(self._live.cmd) or "",'
+    assert session_count in source
+    assert _uncounted_generators(source.replace(session_count, "_dropped(\n                _argv_model(self._live.cmd) or \"\",", 1)) == [
+        "ClaudeCliSession"
+    ]
+    # The one allowlisted session only delegates to a provider's generate (which counts), so it must keep doing exactly that.
+    import ast
+
+    per_call = next(n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ClassDef) and n.name == "_PerCallSession")
+    generate = next(f for f in per_call.body if isinstance(f, ast.FunctionDef) and f.name == "generate")
+    assert any(
+        isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "generate" for c in ast.walk(generate)
+    )
+
+
+# --- the live session counts one model start per prompt (#655, the #844 counter line) ----------------------------------
+
+_needs_fake_cli = pytest.mark.skipif(sys.platform == "win32", reason="the fake claude is a #! script")
+
+
+@_needs_fake_cli
+def test_a_session_sending_n_prompts_counts_n_labelled_by_its_caller(brain_callers, at, tmp_path, monkeypatch) -> None:
+    from brain.bridge.provider import ClaudeCliProvider
+    from tests.fake_claude_session import install
+
+    fake = install(tmp_path, monkeypatch)
+    session = ClaudeCliProvider(timeout_seconds=10).open_session("SYS")
+    with session:
+        for n in (1, 2, 3):
+            brain_callers.via(session, f"item {n}")
+    assert len(fake.events("spawn")) == 1 and len(fake.events("clear")) == 2  # clears start no model, so none is counted
+    day = _day(json.loads(_file().read_text(encoding="utf-8")))
+    assert sum(day["hours"]) == 3
+    (persona,) = day["counts"]
+    ((label, models),) = day["counts"][persona].items()
+    assert label == "_t799.via" and sum(models.values()) == 3
+
+
+@_needs_fake_cli
+def test_the_count_comes_before_the_prompt_is_written_and_names_the_process_model(brain_callers, at, tmp_path, monkeypatch) -> None:
+    import brain.bridge.provider as provider_mod
+    from brain.bridge.provider import ClaudeCliProvider
+    from tests.fake_claude_session import install
+
+    fake = install(tmp_path, monkeypatch)
+    seen: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        provider_mod, "count_model_start", lambda model, persona_dir: seen.append((model, len(fake.events("message"))))
+    )
+    provider = ClaudeCliProvider(timeout_seconds=10)
+    with provider.open_session("SYS") as session:
+        session.generate("one")
+        session.generate("two")
+    assert [n for _, n in seen] == [0, 1]  # each count saw no more messages than the prompts already answered
+    assert all(model and model == fake.events("spawn")[0]["argv"][fake.events("spawn")[0]["argv"].index("--model") + 1] for model, _ in seen)
+
+
+@_needs_fake_cli
+def test_a_clear_that_fails_and_a_fresh_process_still_count_each_prompt_once(brain_callers, at, tmp_path, monkeypatch) -> None:
+    from brain.bridge.provider import ClaudeCliProvider
+    from tests.fake_claude_session import install
+
+    fake = install(tmp_path, monkeypatch, mode="echo,swallow_clear")
+    with ClaudeCliProvider(timeout_seconds=10).open_session("SYS") as session:
+        for n in (1, 2, 3):
+            brain_callers.via(session, f"item {n}")
+    assert len(fake.events("spawn")) == 3  # every later prompt went to a fresh process after the unconfirmed clear
+    assert _total() == 3
+
+
+@_needs_fake_cli
+def test_a_prompt_answered_with_an_error_frame_is_still_counted_once(brain_callers, at, tmp_path, monkeypatch) -> None:
+    from brain.bridge.provider import ClaudeCliProvider
+    from tests.fake_claude_session import install
+
+    install(tmp_path, monkeypatch)
+    with ClaudeCliProvider(timeout_seconds=10).open_session("SYS") as session:
+        with pytest.raises(RuntimeError):
+            brain_callers.via(session, "FAIL this one")
+    assert _total() == 1
+
+
+@_needs_fake_cli
+def test_a_session_prompt_refused_or_failed_to_spawn_counts_nothing(brain_callers, at, tmp_path, monkeypatch) -> None:
+    import brain.bridge.provider as provider_mod
+    from brain.bridge import cli_throttle, provider_auth
+    from brain.bridge.provider import ClaudeCliProvider
+    from tests.fake_claude_session import install
+
+    install(tmp_path, monkeypatch)
+    session = ClaudeCliProvider(timeout_seconds=10).open_session("SYS")
+    brain_callers.via(session, "control")  # the positive control: one counted prompt
+    session.close()
+    with monkeypatch.context() as m:
+        m.setattr(cli_throttle, "shutdown_requested", lambda: True)
+        with pytest.raises(cli_throttle.ShutdownDeferred):
+            brain_callers.via(session, "x")
+    with monkeypatch.context() as m:
+        m.setattr(provider_auth, "should_skip_background", lambda: True)
+        with pytest.raises(provider_auth.ProviderAuthDeferred):
+            brain_callers.via(session, "x")
+
+    def _no_spawn(*a, **k):
+        raise FileNotFoundError("no claude")
+
+    with monkeypatch.context() as m:
+        m.setattr(provider_mod.subprocess, "Popen", _no_spawn)
+        with pytest.raises(FileNotFoundError):
+            brain_callers.via(session, "x")
+    assert _total() == 1
+
+
+@pytest.mark.no_base_failure(
+    reason="the control against a double count: the per-call session counted once per prompt before this change too, and must stay so"
+)
+def test_a_per_call_session_counts_once_per_prompt_not_twice(brain_callers, at, tmp_path, monkeypatch) -> None:
+    from unittest.mock import patch
+
+    from brain.bridge.provider import ClaudeCliProvider, _PerCallSession
+
+    session = _PerCallSession(ClaudeCliProvider(), "SYS")
+    with patch("subprocess.run", return_value=_spawn()):
+        for n in (1, 2, 3):
+            brain_callers.via(session, f"item {n}")
+    day = _day(json.loads(_file().read_text(encoding="utf-8")))
+    assert sum(day["hours"]) == 3
+    (persona,) = day["counts"]
+    assert list(day["counts"][persona]) == ["_t799.via"]  # labelled by the real caller, through the session and the provider
 
 
 def test_the_maturity_manifest_lists_the_counter_as_tooling() -> None:

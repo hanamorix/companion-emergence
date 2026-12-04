@@ -264,6 +264,247 @@ def test_load_seeds_arc_anchors_from_existing_arc_anchor(tmp_path):
     assert state.arc_anchors[0].label == "The Long Work"
 
 
+# --- body energy fields (#650 step 2, spec 1.1, 1.3, 1.6) ---------------------------------------------------------------------
+
+
+def _write_state_file(persona_dir, data):
+    (persona_dir / "felt_time_state.json").write_text(json.dumps(data))
+
+
+def test_energy_fields_start_at_the_baseline_with_no_long_average_and_no_saved_feelings():
+    from brain import dev_constants
+
+    s = FeltTimeState.cold_start()
+    assert s.energy_level == dev_constants.BODY_ENERGY_BASELINE == 6.5
+    assert s.energy_long_avg == 0.0
+    assert s.energy_long_weight == 0.0
+    assert s.energy_feelings is None
+
+
+def test_energy_fields_round_trip_unrounded(tmp_path):
+    s = FeltTimeState(
+        last_tick_ts="2026-05-17T22:00:00+00:00",
+        energy_level=6.326923076923077,
+        energy_long_avg=5.25,
+        energy_long_weight=12.5,
+        energy_feelings={"joy": 3.1415926, "grief": 0.0},
+    )
+    persist(s, tmp_path)
+    loaded, recovered = load_or_recover(tmp_path)
+    assert recovered is False
+    assert loaded.energy_level == 6.326923076923077
+    assert loaded.energy_long_avg == 5.25
+    assert loaded.energy_long_weight == 12.5
+    assert loaded.energy_feelings == {"joy": 3.1415926, "grief": 0.0}
+
+
+def test_missing_saved_feelings_are_absent_from_the_file_and_load_as_none(tmp_path):
+    persist(FeltTimeState(last_tick_ts="2026-05-17T22:00:00+00:00"), tmp_path)
+    assert "energy_feelings" not in json.loads((tmp_path / "felt_time_state.json").read_text())
+    loaded, _ = load_or_recover(tmp_path)
+    assert loaded.energy_feelings is None
+
+
+def test_an_empty_saved_feelings_map_is_not_missing(tmp_path):
+    persist(FeltTimeState(last_tick_ts="2026-05-17T22:00:00+00:00", energy_feelings={}), tmp_path)
+    loaded, _ = load_or_recover(tmp_path)
+    assert loaded.energy_feelings == {}
+
+
+def test_an_old_file_without_the_energy_fields_loads_the_defaults(tmp_path):
+    _write_state_file(tmp_path, {"lived_age_hours": 77.0, "last_tick_ts": "2026-05-17T22:00:00+00:00"})
+    loaded, recovered = load_or_recover(tmp_path)
+    assert recovered is False
+    assert loaded.lived_age_hours == 77.0
+    assert (loaded.energy_level, loaded.energy_long_avg, loaded.energy_long_weight, loaded.energy_feelings) == (6.5, 0.0, 0.0, None)
+
+
+@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), 10**400, [7.5], {"a": 1}])
+def test_an_unsound_energy_field_loads_as_its_default_and_does_not_raise(tmp_path, bad):
+    _write_state_file(
+        tmp_path,
+        {
+            "last_tick_ts": "2026-05-17T22:00:00+00:00",
+            "energy_level": bad,
+            "energy_long_avg": bad,
+            "energy_long_weight": bad,
+        },
+    )
+    loaded, _ = load_or_recover(tmp_path)
+    assert (loaded.energy_level, loaded.energy_long_avg, loaded.energy_long_weight) == (6.5, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("field", ["energy_level", "energy_long_avg", "energy_long_weight"])
+def test_an_oversized_energy_value_defaults_only_that_field_and_keeps_the_rest(tmp_path, field):
+    data = {
+        "lived_age_hours": 7.0,
+        "last_tick_ts": "2026-05-17T22:00:00+00:00",
+        "energy_level": 3.0,
+        "energy_long_avg": 4.0,
+        "energy_long_weight": 5.0,
+        "energy_feelings": {"joy": 2.0},
+        field: 10**400,
+    }
+    _write_state_file(tmp_path, data)
+    loaded, recovered = load_or_recover(tmp_path)
+    assert recovered is False
+    assert loaded.lived_age_hours == 7.0
+    assert loaded.last_tick_ts == "2026-05-17T22:00:00+00:00"
+    assert loaded.energy_feelings == {"joy": 2.0}
+    defaults = {"energy_level": 6.5, "energy_long_avg": 0.0, "energy_long_weight": 0.0}
+    for name, default in defaults.items():
+        expected = default if name == field else data[name]
+        assert getattr(loaded, name) == expected
+
+
+def test_a_negative_long_average_weight_loads_as_no_long_average(tmp_path):
+    _write_state_file(tmp_path, {"last_tick_ts": "2026-05-17T22:00:00+00:00", "energy_long_avg": 5.0, "energy_long_weight": -1.0})
+    loaded, _ = load_or_recover(tmp_path)
+    assert loaded.energy_long_weight == 0.0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["joy", [1.0], {"joy": "3"}, {"joy": None}, {"joy": float("nan")}, {"joy": 10**400}, {"joy": True}, {"joy": 2.0, "grief": "x"}],
+)
+def test_an_unsound_saved_feelings_map_loads_as_absent(tmp_path, bad):
+    _write_state_file(tmp_path, {"last_tick_ts": "2026-05-17T22:00:00+00:00", "energy_feelings": bad})
+    loaded, _ = load_or_recover(tmp_path)
+    assert loaded.energy_feelings is None
+
+
+def test_read_energy_level_returns_the_saved_level_unrounded(tmp_path):
+    from brain.felt_time.state import read_energy_level
+
+    persist(FeltTimeState(last_tick_ts="2026-05-17T22:00:00+00:00", energy_level=6.326923076923077), tmp_path)
+    assert read_energy_level(tmp_path) == 6.326923076923077
+
+
+def test_read_energy_level_does_not_round_or_hold_a_stored_number(tmp_path):
+    from brain.felt_time.state import read_energy_level
+
+    _write_state_file(tmp_path, {"energy_level": 50.0})
+    assert read_energy_level(tmp_path) == 50.0
+    _write_state_file(tmp_path, {"energy_level": 0.25})
+    assert read_energy_level(tmp_path) == 0.25
+
+
+def test_read_energy_level_is_the_baseline_when_there_is_no_file(tmp_path):
+    from brain.felt_time.state import read_energy_level
+
+    assert read_energy_level(tmp_path) == 6.5
+
+
+@pytest.mark.parametrize("text", ["", "not json", "[1, 2]", "null", "{}", '{"lived_age_hours": 4}'])
+def test_read_energy_level_is_the_baseline_for_an_unreadable_file_or_an_absent_field(tmp_path, text):
+    from brain.felt_time.state import read_energy_level
+
+    (tmp_path / "felt_time_state.json").write_text(text)
+    assert read_energy_level(tmp_path) == 6.5
+
+
+@pytest.mark.parametrize("bad", ["7.5", None, True, float("nan"), float("inf"), 10**400, [7.5]])
+def test_read_energy_level_is_the_baseline_for_an_unsound_field(tmp_path, bad):
+    from brain.felt_time.state import read_energy_level
+
+    _write_state_file(tmp_path, {"energy_level": bad})
+    assert read_energy_level(tmp_path) == 6.5
+
+
+def _write_backup(persona_dir, n, data):
+    (persona_dir / f"felt_time_state.json.bak{n}").write_text(json.dumps(data))
+
+
+_GOOD_BACKUP = {"lived_age_hours": 5.0, "energy_level": 3.0}
+
+
+@pytest.mark.parametrize(
+    "main_text",
+    [None, "not json", "[1, 2]", json.dumps({"lived_age_hours": "9", "energy_level": 8.0}), json.dumps({"anchors": [1]})],
+    ids=["missing", "unparseable", "wrong-top-level", "wrong-typed-lived-age", "wrong-shaped-anchors"],
+)
+def test_read_energy_level_comes_from_the_same_copy_as_load_or_recover(tmp_path, main_text):
+    from brain.felt_time.state import read_energy_level
+
+    if main_text is not None:
+        (tmp_path / "felt_time_state.json").write_text(main_text)
+    _write_backup(tmp_path, 1, _GOOD_BACKUP)
+    loaded, recovered = load_or_recover(tmp_path)
+    assert (loaded.lived_age_hours, loaded.energy_level, recovered) == (5.0, 3.0, True)
+    assert read_energy_level(tmp_path) == loaded.energy_level == 3.0
+
+
+def test_read_energy_level_walks_past_a_corrupt_backup_to_the_next_good_one(tmp_path):
+    from brain.felt_time.state import read_energy_level
+
+    (tmp_path / "felt_time_state.json").write_text("not json")
+    _write_backup(tmp_path, 1, {"lived_age_hours": -4.0, "energy_level": 9.0})
+    _write_backup(tmp_path, 2, {"lived_age_hours": 6.0, "energy_level": 2.5})
+    loaded, _ = load_or_recover(tmp_path)
+    assert (loaded.lived_age_hours, loaded.energy_level) == (6.0, 2.5)
+    assert read_energy_level(tmp_path) == 2.5
+
+
+# Every energy number goes through one reader (_finite_number), whose seven bad kinds are pinned on energy_level above. Each
+# field has its own call site and its own exclusion from the walk's validator, so each field gets one bad value here, plus
+# the oversized int on the level and on a value inside the feelings map (the two paths that reach the OverflowError branch).
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("energy_level", "7.5"),
+        ("energy_level", 10**400),
+        ("energy_long_avg", float("nan")),
+        ("energy_long_weight", float("inf")),
+        ("energy_feelings", [7.5]),
+        ("energy_feelings", {"calm": 10**400}),
+    ],
+    ids=["level-string", "level-oversized", "avg-nan", "weight-inf", "feelings-not-a-map", "feelings-oversized-value"],
+)
+@pytest.mark.no_base_failure(reason="the old reader also kept main; this pins that the walk's validator does not treat energy values as corrupt")
+def test_a_bad_energy_value_in_main_keeps_main_and_never_walks_to_a_backup(tmp_path, field, bad):
+    from brain.felt_time.state import read_energy_level
+
+    _write_state_file(tmp_path, {"lived_age_hours": 7.0, "energy_level": 8.0, field: bad})
+    _write_backup(tmp_path, 1, _GOOD_BACKUP)
+    loaded, recovered = load_or_recover(tmp_path)
+    assert (loaded.lived_age_hours, recovered) == (7.0, False)
+    expected = 6.5 if field == "energy_level" else 8.0
+    assert read_energy_level(tmp_path) == loaded.energy_level == expected
+
+
+def test_read_energy_level_is_the_baseline_when_no_copy_is_valid(tmp_path):
+    from brain.felt_time.state import read_energy_level
+
+    _write_state_file(tmp_path, {"lived_age_hours": "x", "energy_level": 3.0})
+    _write_backup(tmp_path, 1, {"lived_age_hours": -1.0, "energy_level": 4.0})
+    (tmp_path / "felt_time_state.json.bak2").write_text("not json")
+    assert read_energy_level(tmp_path) == 6.5
+
+
+def test_read_energy_level_never_rewrites_the_file_or_its_backups(tmp_path, monkeypatch):
+    from brain.felt_time import state as state_module
+    from brain.felt_time.state import read_energy_level
+
+    def boom(*_a, **_k):
+        raise AssertionError("the accessor must not use the full loader or scan the logs")
+
+    monkeypatch.setattr(state_module, "load_or_recover", boom)
+    monkeypatch.setattr(state_module, "_logs_hold_an_anchor", boom)
+    path = tmp_path / "felt_time_state.json"
+    path.write_text("not json")
+    _write_backup(tmp_path, 1, _GOOD_BACKUP)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    assert read_energy_level(tmp_path) == 3.0
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_the_baseline_default_is_read_at_call_time(monkeypatch):
+    from brain import dev_constants
+
+    monkeypatch.setattr(dev_constants, "BODY_ENERGY_BASELINE", 4.0)
+    assert FeltTimeState.cold_start().energy_level == 4.0
+
+
 # ---------------------------------------------------------------------------
 # Corrupt state file: read-only .bak walk, then log replay (#384, Planning ruling)
 # ---------------------------------------------------------------------------
