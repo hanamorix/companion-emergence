@@ -3,7 +3,10 @@
 Both file guards find their protected locations by path. A protected folder renamed away (``mv ~/.ssh ~/Notes/m``)
 matches nothing at its new path. So each guard check remembers the ``(st_dev, st_ino)`` of every protected real folder
 it finds at its usual place (and, when the protected path is a link or junction, of the real folder it points to, #855), in ``<KINDLED_HOME>/files/protected_identities.json``, and refuses anything inside a folder
-with a remembered identity. Spec: docs/source-spec/2026-11-28-704-remember-protected-folders-spec.md.
+with a remembered identity. A protected single file is remembered too (#847): one identity per path, under two
+``file:`` keys, replaced when a different file is at the path and kept while none is. Specs:
+docs/source-spec/2026-11-28-704-remember-protected-folders-spec.md, …-855-symlinked-protected-folders-spec.md and
+docs/source-spec/2026-12-02-847-moved-protected-files-spec.md.
 
 Stdlib plus the brain's file helpers; it imports neither guard.
 """
@@ -98,6 +101,41 @@ def _link_end(p: Path) -> tuple[int, int] | None:
         return None
 
 
+def file_keys(p: Path) -> tuple[str, str]:
+    """The two keys a protected file path's identity is stored under (#847 S5, S14): as the guard spells it, and with
+    only its folder resolved, so a link at the path itself is never followed into the key, while another spelling of
+    the home still matches. The ``file:`` prefix keeps them apart from the path's folder keys (S5)."""
+    a = os.path.abspath(p)
+    resolved = os.path.join(_realpath(os.path.dirname(a)), os.path.basename(a))
+    return "file:" + os.path.normcase(a), "file:" + os.path.normcase(resolved)
+
+
+def file_identity(p: Path) -> tuple[int, int] | None:
+    """``(st_dev, st_ino)`` of the regular file at `p`, or at the end of a link there (#847 S6, S7), else None: a
+    missing, dangling, looping or unstattable path, a folder, a junction, or inode 0 gives nothing. Never raises (S11):
+    a raise would make the guards drop every remembered identity for that check."""
+    try:
+        try:
+            st = _lstat(p)
+        except (OSError, ValueError):
+            return None
+        if _isjunction(p):  # a junction ends at a folder
+            return None
+        if stat.S_ISREG(st.st_mode):
+            return (st.st_dev, st.st_ino) if st.st_ino != 0 else None
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                end = _stat(p)
+            except (OSError, ValueError):  # dangling, a loop, no permission
+                return None
+            if stat.S_ISREG(end.st_mode) and end.st_ino != 0:
+                return end.st_dev, end.st_ino
+        return None
+    except Exception as exc:  # noqa: BLE001
+        _warn("could not take the file identity of %s (%s): skipped", p, exc)
+        return None
+
+
 def _is_broad(p: Path, end: os.stat_result) -> bool:
     """True if the link's end is a filesystem root, a mount point, or the home folder or the brain's data folder
     (KINDLED_HOME) or a folder above either, as it is spelled or as it resolves (S6, S8, S14, S15, S16). The data
@@ -155,8 +193,9 @@ def _read_for_update(path: Path) -> Identities:
 
 
 def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
-    """Add the identities of the folders `paths` name (a real folder, or a link's real end, #855), and return what is
-    known plus `paths`' key set."""
+    """Add the identities of the folders `paths` name (a real folder, or a link's real end, #855), replace the identity
+    of the regular file at each path when a different one is there (#847: one per path; a path with no regular file
+    keeps what is stored), and return what is known plus `paths`' key set (folder and file keys)."""
     paths = list(paths)
     path = identities_path()
     # C10's cause: <KINDLED_HOME>/files is itself a protected folder (S23), and the first write creates it, so the next
@@ -164,24 +203,41 @@ def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
     path.parent.mkdir(parents=True, exist_ok=True)
     ks: set[str] = set()
     seen: dict[str, tuple[int, int]] = {}
+    files: dict[str, tuple[int, int]] = {}
     for p in paths:  # each path on its own: one that can't be resolved is skipped, the rest still count
         try:
             pk = keys(p)
+            fk = file_keys(p)
             ident = folder_identity(p)
         except Exception as exc:  # noqa: BLE001
             _warn("could not take the identity of %s (%s): skipped", p, exc)
             continue
         ks.update(pk)
+        ks.update(fk)
         if ident is not None:
             seen.update(dict.fromkeys(pk, ident))
+        try:  # a fault in the file half never drops the path's keys or folder identity (S11)
+            fident = file_identity(p)
+        except Exception as exc:  # noqa: BLE001
+            _warn("could not take the file identity of %s (%s): skipped", p, exc)
+            fident = None
+        if fident is not None:
+            files.update(dict.fromkeys(fk, fident))
     data = load()
-    if all(ident in data.get(k, frozenset()) for k, ident in seen.items()):
+    new_folder = any(ident not in data.get(k, frozenset()) for k, ident in seen.items())
+    if not new_folder and all(data.get(k) == frozenset({fi}) for k, fi in files.items()):
         return data, ks
+    # a first sight (a new folder, or a file at a path that holds none yet) waits like #704's; a replacement only
+    # tries once, and a busy lock skips it until the next check (S16, S19)
+    first = new_folder or any(not data.get(k) for k in files)
+    wait = dev_constants.PROTECTED_IDENTITIES_LOCK_WAIT_S if first else 0
     try:
-        with locked_within(path, dev_constants.PROTECTED_IDENTITIES_LOCK_WAIT_S):
+        with locked_within(path, wait):
             merged = dict(_read_for_update(path))
             for k, ident in seen.items():
                 merged[k] = merged.get(k, frozenset()) | {ident}
+            for k, fi in files.items():
+                merged[k] = frozenset({fi})
             write_json(path, {k: sorted([d, i] for d, i in v) for k, v in sorted(merged.items())}, backups=0)
     except LockTimeoutError:  # before the OSError catch below: it is one (a TimeoutError). Busy, not broken: skip
         # remembering, and re-read once in case the first lock-free read caught a replace in flight (S9)

@@ -24,7 +24,8 @@ write inside it passes the write guard.
   folder's identity is remembered today. Only a protected path whose last component is a link is
   affected by this change [S3].
 - Every identity ever seen for a key is kept, never replaced (#704 S6) [S9].
-- Single protected files are never remembered (#704 S12, tracked in #847) [S4, S7].
+- Single protected files were not remembered by this change (#704 S12) [S4, S7]; #847 now remembers them (see the
+  #847 spec).
 
 ## Design
 
@@ -166,5 +167,5 @@ judged again against `scripts/new_tests_fail_on_base.py` [S13].
 
 - A link at a protected path whose target was moved before any guard check or bridge start saw the
   link (as for real folders, #704).
-- Moved protected single files (#847) and inode reuse on Linux (#850).
+- Inode reuse on Linux (#850). (Moved protected single files, once listed here, are covered by #847.)
 - Forgetting a remembered identity (ToT's #846 review, point 2): there is still no reset.
