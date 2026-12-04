@@ -139,9 +139,8 @@ _BASELINE: tuple[Emotion, ...] = (
     ),
     Emotion(
         "touch_hunger",
-        "embodied loneliness — when distance is the problem and presence is the "
-        "cure. Distinct from body_grief (existential, not having a body) and from "
-        "loneliness (social/emotional).",
+        "embodied loneliness: when distance is the problem and presence is the "
+        "cure. Distinct from loneliness (social/emotional).",
         "body",
         1.5,
     ),
@@ -154,8 +153,7 @@ _BASELINE: tuple[Emotion, ...] = (
     ),
     Emotion(
         "rest_need",
-        "the body asking for slowness, low stimulation, recovery. Distinct from "
-        "exhaustion (the computed state) — this is the *want*, not the condition.",
+        "the body asking for slowness, low stimulation, recovery.",
         "body",
         0.75,
     ),

@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Report how much a pull request grows the test suite, and flag the growth that costs more than it proves (#746).
 
-For the test files a PR adds, modifies, renames or deletes, the guard collects the tests at the merge-base and at the
-head (``pytest --collect-only``, with ``guard_test_growth_plugin`` recording each collected item) and prints a markdown
-summary: counts per file, then these flags.
+The guard collects the whole suite at the merge-base and at the head (``pytest --collect-only``, with
+``guard_test_growth_plugin`` recording each collected item) and prints a markdown summary: counts for every test file
+the PR changes and every other file whose ids changed, then these flags.
 
 * scanner test: its parametrize values are built by scanning the repository (a glob, ``ls-files`` ...);
 * cross-product grid: stacked parametrize axes whose ids outnumber the sum of the axis sizes;
 * single-axis grid larger than the change: more new ids than changed product lines;
 * likely duplicates: new tests whose normalised bodies nearly match a test in the same folder.
 
-``@pytest.mark.large_grid(reason="...")`` on a test function justifies a flag. Without ``--enforce`` the exit status is
-0; with it, an unjustified scanner or cross-product flag, or a marker problem, gives 1. The guard returns 1 in both
-modes when it cannot judge (a collection that failed or disagrees with itself, a head file that does not parse), and
-exits 2 on a usage or git error. The summary also goes to ``$GITHUB_STEP_SUMMARY`` when that is set.
+A test function that was only renamed or moved is matched by its body and not judged as new. A file that failed to
+collect at base is listed as not compared and raises no flag. When the PR changes no file under ``tests/``, the growth
+is counted and nothing is flagged.
+
+``@pytest.mark.large_grid(reason="...", ids=N)`` on a test function justifies a flag while the function has at most N
+ids. Without ``--enforce`` the exit status is 0; with it, an unjustified scanner or cross-product flag, or a marker
+problem, gives 1. The guard returns 1 in both modes when it cannot judge (a collection that failed or disagrees with
+itself, a head file that does not parse), and exits 2 on a usage or git error. The summary also goes to
+``$GITHUB_STEP_SUMMARY`` when that is set.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,12 +55,10 @@ class CannotJudgeError(Exception):
     """The guard cannot give a trustworthy report; never a silent pass."""
 
 
-def _collect_head(tree: Path, files: Sequence[str], plugin_dir: Path, rows_file: Path) -> tuple[list[str], list[dict]]:
-    """Node ids and plugin rows of ``files`` collected in the head ``tree`` (no files, no collection)."""
-    if not files:
-        return [], []
+def _collect_head(tree: Path, plugin_dir: Path, rows_file: Path) -> tuple[list[str], list[dict]]:
+    """Node ids and plugin rows of the whole suite collected in the head ``tree``."""
     env_extra = {"NTFOB_PLUGIN_DIR": str(plugin_dir), "TGG_ROWS_FILE": str(rows_file)}
-    args = ["--collect-only", "-q", "--continue-on-collection-errors", "-p", _PLUGIN, *files]
+    args = ["--collect-only", "-q", "--continue-on-collection-errors", "-p", _PLUGIN]
     res = ntf._pytest(sys.executable, tree, env_extra, args)
     if res.returncode not in (0, 5):
         raise CannotJudgeError(f"collecting in {tree.name} exited {res.returncode}:\n{(res.stdout + res.stderr)[-1500:]}")
@@ -69,6 +73,30 @@ def _collect_head(tree: Path, files: Sequence[str], plugin_dir: Path, rows_file:
     if {row["nodeid"] for row in rows} != set(ids):
         raise CannotJudgeError(f"the plugin rows of {tree.name} do not match the collected ids")
     return ids, rows
+
+
+def _collect_base(tree: Path) -> tuple[list[str], list[str]]:
+    """Node ids of the whole suite collected in the base ``tree``, and the paths that failed to collect there.
+
+    The base tree runs with the PR's environment, so a file can fail there through no fault of its own (a dependency
+    the PR removed or bumped): pytest's ``ERROR <path>`` lines name those files.
+    """
+    res = ntf._pytest(sys.executable, tree, {}, ["--collect-only", "-q", "--continue-on-collection-errors"])
+    if res.returncode not in (0, 1, 2, 5):
+        raise CannotJudgeError(f"collecting in {tree.name} exited {res.returncode}:\n{(res.stdout + res.stderr)[-1500:]}")
+    # "ERROR <path>" or "ERROR <path> - <message>"; the path can hold spaces.
+    errors = sorted({m.group(1).partition("::")[0] for m in re.finditer(r"^ERROR (.+?)(?: - |$)", res.stdout, re.M)})
+    if res.returncode in (1, 2) and not errors:
+        raise CannotJudgeError(
+            f"collecting in {tree.name} exited {res.returncode} without naming a file:\n{(res.stdout + res.stderr)[-1500:]}"
+        )
+    ids = ntf.parse_collected(res.stdout)
+    printed = ntf.collected_count(res.stdout)
+    if printed is None and re.search(r"^no tests collected", res.stdout, re.M):
+        printed = 0
+    if printed != len(ids):
+        raise CannotJudgeError(f"collecting in {tree.name}: pytest reported {printed} tests, {len(ids)} ids were read from its output")
+    return ids, errors
 
 
 def _read(tree: Path, path: str) -> str:
@@ -128,7 +156,9 @@ def _product_diff(repo: Path, base: str, head: str) -> str:
     return res.stdout
 
 
-def _judge(repo: Path, base: str, head: str, files: list[str], renamed: dict[str, str], deleted: list[str], scratch: Path) -> rules.Report:
+def _judge(
+    repo: Path, base: str, head: str, files: list[str], renamed: dict[str, str], deleted: list[str], scratch: Path, *, judged: bool
+) -> rules.Report:
     plugin_dir = scratch / "plugin"
     plugin_dir.mkdir()
     shutil.copyfile(_HERE / f"{_PLUGIN}.py", plugin_dir / f"{_PLUGIN}.py")
@@ -136,27 +166,63 @@ def _judge(repo: Path, base: str, head: str, files: list[str], renamed: dict[str
     ntf._git(repo, "worktree", "add", "--detach", str(head_tree), head)
     ntf._git(repo, "worktree", "add", "--detach", str(base_tree), base)
 
-    head_ids, head_rows = _collect_head(head_tree, files, plugin_dir, scratch / "head_rows.json")
-    # -z: a plain listing quotes a non-ASCII path ("tests/test_caf\303\251.py"), which then matches no changed file.
-    at_base = set(filter(None, ntf._git(repo, "ls-tree", "-r", "-z", "--name-only", base).split("\0")))
-    base_files = sorted(({renamed.get(f, f) for f in files} | set(deleted)) & at_base)
-    # The base rows are never used: the new-tests check's own collection, with its integrity checks, is enough.
-    try:
-        base_ids = ntf._collect(sys.executable, base_tree, base_files, "", str(plugin_dir), tolerate_import_errors=True) if base_files else []
-    except ntf.CheckError as err:
-        raise CannotJudgeError(str(err)) from err
-    base_set = ntf.remap_base_ids(base_ids, renamed)
-    new_ids = set(head_ids) - base_set
+    head_ids, head_rows = _collect_head(head_tree, plugin_dir, scratch / "head_rows.json")
+    base_ids, base_errors = _collect_base(base_tree)
+    old_to_new = {old: new for new, old in renamed.items()}
+    # A file renamed or moved out of a path that failed at base has no base ids either, wherever it now lives.
+    moved_out = {new for new, old in renamed.items() if rules.is_not_compared(old, base_errors)}
+    not_compared = sorted({old_to_new.get(path, path) for path in base_errors} | moved_out)
 
-    counts = rules.count_files([*sorted(files), *deleted], base_set, set(head_ids))
+    def compared(path: str) -> bool:
+        return not rules.is_not_compared(path, not_compared)
+
+    base_set = ntf.remap_base_ids(base_ids, renamed)
+    head_set = set(head_ids)
+    # A function in a file that wasn't compared has no base to be renamed from, so it doesn't take part in pairing.
+    pairs = _renames(base_tree, head_tree, base_set, {i for i in head_set if compared(_path_of(i))}, renamed)
+    new_ids = {i for i in head_set - rules.remap_functions(base_set, pairs) if compared(_path_of(i))}
+
+    # Every changed test file, plus every other file whose ids changed (a conftest can change an untouched file's).
+    # A file that failed at base is listed on its own instead: a 0 → N row would read as all new.
+    changed_paths = {_path_of(i) for i in base_set ^ head_set}
+    counts = rules.count_files(
+        sorted(p for p in {*files, *deleted, *changed_paths} if compared(p)), base_set, head_set
+    )
+    scan_files = sorted({*files, *(_path_of(i) for i in new_ids)})
     return rules.build_report(
         counts=counts,
         head_rows=head_rows,
         new_ids=new_ids,
-        scanners=_scanners(head_tree, files),
+        scanners=_scanners(head_tree, scan_files),
         budget=rules.product_lines(_product_diff(repo, base, head)),
         duplicates=_duplicates(head_tree, files, new_ids),
+        renames=pairs,
+        not_compared=not_compared,
+        judged=judged,
     )
+
+
+def _path_of(nodeid: str) -> str:
+    return nodeid.partition("::")[0]
+
+
+def _renames(base_tree: Path, head_tree: Path, base_set: set[str], head_set: set[str], renamed: dict[str, str]) -> list[tuple[str, str, float]]:
+    """Pair test functions with ids at base only to ones with ids at head only, by body (ids are on head paths).
+
+    A vanished function's body is read at base from its file's old path. A base file that does not parse collected
+    no ids there, so it has no vanished functions to read.
+    """
+    base_functions = {rules.function_of(i) for i in base_set}
+    head_functions = {rules.function_of(i) for i in head_set}
+    gone, new = base_functions - head_functions, head_functions - base_functions
+    vanished: dict[str, list[str]] = {}
+    for path in sorted({_path_of(f) for f in gone}):
+        found = rules.test_bodies(_read(base_tree, renamed.get(path, path)))
+        vanished.update({k: v for name, v in found.items() if (k := f"{path}::{name}") in gone})
+    fresh: dict[str, list[str]] = {}
+    for path in sorted({_path_of(f) for f in new}):
+        fresh.update({k: v for k, v in _bodies(head_tree, path).items() if k in new})
+    return rules.pair_renames(vanished, fresh)
 
 
 def run(repo: Path, base: str, head: str, *, enforce: bool) -> int:
@@ -167,13 +233,12 @@ def run(repo: Path, base: str, head: str, *, enforce: bool) -> int:
     files, renamed = ntf.changed_test_files(entries)
     deleted = sorted({old for status, old, _ in entries if status == "D" and ntf.is_test_file(old)})
     print(f"base {base[:10]}  head {head[:10]}  changed test files: {len(files) + len(deleted)}")
-    if not files and not deleted:
-        _emit("no test changes\n")
-        return 0
+    # A PR that changes nothing under tests/ still has its growth counted, but none of it is flagged (#856).
+    judged = any(path.startswith("tests/") for _, old, new in entries for path in (old, new))
 
     scratch = Path(tempfile.mkdtemp(prefix="tgg-")).resolve()
     try:
-        report = _judge(repo, base, head, files, renamed, deleted, scratch)
+        report = _judge(repo, base, head, files, renamed, deleted, scratch, judged=judged)
     except CannotJudgeError as err:
         _emit(f"the guard can't judge this PR: {str(err).rstrip()}\n")
         return 1

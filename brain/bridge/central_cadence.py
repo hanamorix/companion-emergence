@@ -5,9 +5,10 @@ background job whether it runs now. A gated job runs only when BOTH:
 
 * the chat is idle (``cli_throttle.is_chat_idle()`` — asked again before every
   job, S43; the first "not idle" stops the whole sequence and the jobs not
-  reached wait for the next lull), and
+  reached wait for the next lull; pass 2 is not one of these jobs: it runs on a
+  short-lived thread of its own per reply, ``pass2_queue.drain_in_own_thread``), and
 * the job is due: an interval job's persisted ``next_at`` has passed
-  (S23/S34), or a no-interval job has work (pass 2, session snapshot/prune,
+  (S23/S34), or a no-interval job has work (session snapshot/prune,
   embedding backfill: S53/S66; the extraction backfill,
   #523: an armed plan with an open target; the research recovery, #591: lost
   research memories still to be recovered; the emotion recovery rebuild,
@@ -84,7 +85,6 @@ logger = logging.getLogger(__name__)
 # runs first, before any job that reads the engine. Names are the job table's keys and the log's `job=` values.
 GATED_JOB_ORDER: tuple[str, ...] = (
     "emotion_recovery_rebuild",
-    "pass2",
     "session_snapshot_prune",
     "research_recovery",
     "embedding_backfill",
@@ -247,7 +247,7 @@ def run_central_pass(
             _decide(job.name, "skip-deferred")
             continue
         # S43: ask is-chat-idle again before EVERY job; the first "not idle"
-        # ends the sequence — the rest wait for the next lull.
+        # ends the sequence, the rest wait for the next lull.
         if not is_idle():
             _decide(job.name, "skip-no-lull")
             break

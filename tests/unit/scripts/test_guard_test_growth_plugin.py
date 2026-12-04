@@ -31,9 +31,33 @@ SAMPLE = textwrap.dedent(
         pass
 
 
-    @pytest.mark.large_grid(reason="r")
+    @pytest.mark.large_grid(reason="r", ids=2)
     @parametrize("x", [1, 2])
     def test_justified(x):
+        pass
+
+
+    @pytest.mark.large_grid(reason="r")
+    @parametrize("x", [1])
+    def test_reason_only(x):
+        pass
+
+
+    @pytest.mark.large_grid(reason="r", ids=True)
+    @parametrize("x", [1])
+    def test_bool_ids(x):
+        pass
+
+
+    @pytest.mark.large_grid(reason="r", ids=0)
+    @parametrize("x", [1])
+    def test_zero_ids(x):
+        pass
+
+
+    @pytest.mark.large_grid(reason="r", ids="2")
+    @parametrize("x", [1])
+    def test_text_ids(x):
         pass
 
 
@@ -104,6 +128,18 @@ def test_large_grid_reason_on_function_is_recorded(rows):
     for row in justified:
         assert row["large_grid"] == ["r"]
         assert row["problems"] == []
+
+
+def test_large_grid_ids_are_recorded(rows):
+    for row in [r for r in rows if "test_justified[" in r["nodeid"]]:
+        assert row["large_grid_ids"] == [2]
+
+
+@pytest.mark.parametrize("name", ["test_reason_only", "test_bool_ids", "test_zero_ids", "test_text_ids"])
+def test_large_grid_without_a_valid_ids_is_a_problem(rows, name):
+    (row,) = [r for r in rows if f"::{name}[" in r["nodeid"]]
+    assert row["large_grid_ids"] == []
+    assert any("needs ids=N, the number of ids it is granted for" in p for p in row["problems"])
 
 
 def test_large_grid_without_reason_is_a_problem(rows):

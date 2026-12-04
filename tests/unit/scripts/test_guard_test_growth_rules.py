@@ -6,7 +6,9 @@ import importlib.util
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[3]
+import pytest
+
+REPO =Path(__file__).resolve().parents[3]
 _spec = importlib.util.spec_from_file_location(
     "guard_test_growth_rules", REPO / "scripts" / "guard_test_growth_rules.py"
 )
@@ -258,6 +260,123 @@ def test_scanner_tests_resolves_a_same_file_function_call():
     assert rules.scanner_tests(src) == {"test_a"}
 
 
+def test_scanner_tests_follows_helpers_three_levels_deep():
+    src = (
+        "def c():\n"
+        "    return Path('.').glob('*.py')\n"
+        "def b():\n"
+        "    return sorted(c())\n"
+        "def a():\n"
+        "    return list(b())\n"
+        "@pytest.mark.parametrize('p', a())\n"
+        "def test_x(p):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_x"}
+
+
+def test_scanner_tests_follows_a_name_bound_inside_a_helper():
+    src = (
+        "def files():\n"
+        "    cmd = ['git', 'ls-files', '*.json']\n"
+        "    return subprocess.run(cmd, capture_output=True, text=True).stdout.split()\n"
+        "@pytest.mark.parametrize('p', files())\n"
+        "def test_x(p):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_x"}
+
+
+@pytest.mark.no_base_failure(
+    reason="pins that the any-depth resolver ends on a cycle; the base resolver followed one level, so it never looped"
+)
+def test_scanner_tests_ends_on_a_helper_cycle():
+    src = (
+        "def a():\n"
+        "    return b()\n"
+        "def b():\n"
+        "    return a()\n"
+        "@pytest.mark.parametrize('p', a())\n"
+        "def test_x(p):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == set()
+
+
+def test_generate_tests_hook_marks_the_tests_taking_its_argnames():
+    src = (
+        "ROOT = Path('.')\n"
+        "def pytest_generate_tests(metafunc):\n"
+        "    files = sorted(ROOT.rglob('*.json'))\n"
+        "    if 'path' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('path', files)\n"
+        "def test_a(path):\n"
+        "    pass\n"
+        "def test_b(other):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_a"}
+
+
+def test_generate_tests_hook_reads_list_and_comma_argnames():
+    for argnames in ("'path,kind'", "['path', 'kind']", "('path', 'kind')"):
+        src = (
+            "def pytest_generate_tests(metafunc):\n"
+            f"    metafunc.parametrize({argnames}, [(p, p.suffix) for p in Path('.').glob('*')])\n"
+            "def test_a(kind):\n"
+            "    pass\n"
+        )
+        assert rules.scanner_tests(src) == {"test_a"}, argnames
+
+
+@pytest.mark.no_base_failure(reason="pins an accepted limit of the new hook rule; the base code read no hook at all")
+def test_generate_tests_hook_with_non_literal_argnames_marks_nothing():
+    src = (
+        "NAMES = 'path'\n"
+        "def pytest_generate_tests(metafunc):\n"
+        "    metafunc.parametrize(NAMES, sorted(Path('.').glob('*')))\n"
+        "def test_a(path):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == set()
+
+
+@pytest.mark.no_base_failure(reason="pins that the new hook rule ignores written-out values; the base code read no hook")
+def test_generate_tests_hook_with_literal_values_marks_nothing():
+    src = (
+        "def pytest_generate_tests(metafunc):\n"
+        "    metafunc.parametrize('path', [1, 2])\n"
+        "def test_a(path):\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == set()
+
+
+def test_a_scanning_fixture_param_marks_the_tests_taking_it():
+    src = (
+        "@pytest.fixture(params=sorted(Path('.').glob('*')))\n"
+        "def item(request):\n"
+        "    return request.param\n"
+        "def test_a(item):\n"
+        "    pass\n"
+        "def test_b():\n"
+        "    pass\n"
+    )
+    assert rules.scanner_tests(src) == {"test_a"}
+
+
+def test_a_class_method_taking_a_scanning_fixture_is_named_with_its_class():
+    src = (
+        "class TestX:\n"
+        "    @pytest.fixture(params=os.listdir('.'))\n"
+        "    def item(self, request):\n"
+        "        return request.param\n"
+        "    def test_a(self, item):\n"
+        "        pass\n"
+    )
+    assert rules.scanner_tests(src) == {"TestX::test_a"}
+
+
 def test_scanner_tests_does_not_follow_an_imported_function():
     src = (
         "from helpers import discover\n"
@@ -447,7 +566,7 @@ def test_test_bodies_names_a_method_with_its_class_and_includes_async_tests():
 _GRID_FN = "tests/unit/test_x.py::test_grid"
 
 
-def _grid_rows(*, large_grid=None):
+def _grid_rows(*, large_grid=None, ids=None):
     rows = []
     for a in ("a1", "a2"):
         for b in ("b1", "b2", "b3"):
@@ -456,6 +575,7 @@ def _grid_rows(*, large_grid=None):
                     "nodeid": f"{_GRID_FN}[{a}-{b}]",
                     "params": {"a": a, "b": b},
                     "large_grid": list(large_grid or []),
+                    "large_grid_ids": [] if ids is None else [ids],
                     "problems": [],
                 }
             )
@@ -483,11 +603,22 @@ def test_build_report_flags_a_new_two_by_three_function_as_cross_product():
 
 
 def test_build_report_moves_a_large_grid_function_to_exempt_with_its_reason():
-    report = _report(_grid_rows(large_grid=["full matrix is the point"]))
+    report = _report(_grid_rows(large_grid=["full matrix is the point"], ids=12))
     assert report.flags == []
     assert [(f.function, f.rule, why) for f, why in report.exempt] == [
         (_GRID_FN, "cross-product", "full matrix is the point")
     ]
+    assert report.exempt[0][0].detail.endswith("; 6 of 12 ids")
+
+
+def test_build_report_flags_a_grid_over_its_grant():
+    report = _report(_grid_rows(large_grid=["matrix"], ids=4))
+    assert report.exempt == []
+    assert report.flags[0].detail.endswith("; large_grid grants 4 ids, it has 6")
+
+
+def test_build_report_does_not_exempt_a_reason_without_ids():
+    assert [f.rule for f in _report(_grid_rows(large_grid=["matrix"])).flags] == ["cross-product"]
 
 
 def test_build_report_never_flags_a_function_with_no_new_ids():
@@ -523,7 +654,15 @@ def test_exit_status_is_zero_without_enforce_even_with_a_scanner_flag():
 
 
 def test_exit_status_is_zero_with_enforce_when_the_only_scanner_flag_is_exempted():
-    rows = [{"nodeid": f"{_SCAN_FN}[a]", "params": {}, "large_grid": ["one id per schema file is the point"], "problems": []}]
+    rows = [
+        {
+            "nodeid": f"{_SCAN_FN}[a]",
+            "params": {},
+            "large_grid": ["one id per schema file is the point"],
+            "large_grid_ids": [1],
+            "problems": [],
+        }
+    ]
     report = _report(rows, scanners={_SCAN_FN})
     assert report.flags == [] and [f.rule for f, _ in report.exempt] == ["scanner"]
     assert rules.exit_status(report, enforce=True) == 0
@@ -542,6 +681,7 @@ def test_render_summary_has_totals_row_and_every_section_with_content():
             "nodeid": f"tests/unit/test_y.py::test_e[{a}-{b}]",
             "params": {"a": a, "b": b},
             "large_grid": ["whole matrix"],
+            "large_grid_ids": [6],
             "problems": [],
         }
         for a in "xy"
@@ -569,7 +709,7 @@ def test_render_summary_has_totals_row_and_every_section_with_content():
         "Likely duplicates",
     ):
         assert heading in text
-    assert "trim it, or add @pytest.mark.large_grid(reason=...)" in text
+    assert "trim it, or add @pytest.mark.large_grid(reason=..., ids=N)" in text
     assert "whole matrix" in text
     assert "a.py::t" in text and "0.95" in text
 
@@ -629,3 +769,104 @@ def test_build_report_lists_each_problem_once_per_function_and_only_for_new_func
     rows.append({"nodeid": old, "params": {}, "large_grid": [], "problems": [_no_reason(old)]})
     report = _report(rows, new_ids={r["nodeid"] for r in rows if r["nodeid"] != old})
     assert report.problems == [_no_reason(_GRID_FN), _on_param(_GRID_FN)]
+
+
+# Rename pairing (#856): a body of 25 tokens, and the same body with one token changed.
+_T = [f"tok{i}" for i in range(25)]
+_T2 = [*_T[:-1], "other"]
+
+
+def test_pair_renames_pairs_a_rename_and_a_move_across_files():
+    assert rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": _T}) == [
+        ("a.py::test_old", "a.py::test_new", 1.0)
+    ]
+    assert rules.pair_renames({"a.py::test_x": _T}, {"b.py::test_x": _T}) == [("a.py::test_x", "b.py::test_x", 1.0)]
+
+
+def test_pair_renames_leaves_a_tie_unpaired():
+    assert rules.pair_renames({"a.py::test_v": _T}, {"a.py::test_f1": _T2, "a.py::test_f2": _T2}) == []
+
+
+def test_pair_renames_needs_a_mutual_best_match():
+    pairs = rules.pair_renames({"a.py::test_v1": _T, "a.py::test_v2": _T2}, {"a.py::test_f": _T})
+    assert pairs == [("a.py::test_v1", "a.py::test_f", 1.0)]
+
+
+def test_pair_renames_skips_a_short_body():
+    short = _T[:10]
+    assert rules.pair_renames({"a.py::test_old": short}, {"a.py::test_new": short}) == []
+
+
+def test_pair_renames_skips_a_ratio_under_the_threshold():
+    changed = [*_T[:20], "w", "x", "y", "z", "q"]  # 20 of 25 tokens shared: ratio 0.8
+    assert rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": changed}) == []
+
+
+def test_remap_functions_keeps_the_class_and_the_param_suffix():
+    pairs = [("a.py::TestX::test_old", "b.py::TestX::test_new", 1.0)]
+    base = {"a.py::TestX::test_old[1-2]", "a.py::test_keep"}
+    assert rules.remap_functions(base, pairs) == {"b.py::TestX::test_new[1-2]", "a.py::test_keep"}
+
+
+def test_a_renamed_grid_that_grew_has_only_its_extra_ids_new():
+    base = {"a.py::test_old[1]", "a.py::test_old[2]"}
+    head = {"a.py::test_new[1]", "a.py::test_new[2]", "a.py::test_new[3]"}
+    pairs = rules.pair_renames({"a.py::test_old": _T}, {"a.py::test_new": _T})
+    assert head - rules.remap_functions(base, pairs) == {"a.py::test_new[3]"}
+
+
+def test_is_not_compared_matches_the_file_itself():
+    assert rules.is_not_compared("tests/test_dep.py", ["tests/test_dep.py"])
+    assert not rules.is_not_compared("tests/test_other.py", ["tests/test_dep.py"])
+
+
+def test_is_not_compared_covers_a_conftest_folder():
+    # pytest names a sub-folder conftest that fails to import by its folder: "ERROR tests/unit - ModuleNotFoundError".
+    assert rules.is_not_compared("tests/unit/x/test_a.py", ["tests/unit"])
+    assert not rules.is_not_compared("tests/unitx/test_c.py", ["tests/unit"])
+    assert not rules.is_not_compared("tests/other/test_b.py", ["tests/unit"])
+    assert rules.is_not_compared("tests/unit/x/test_a.py", ["tests/unit/conftest.py"])
+
+
+def test_build_report_raises_nothing_when_not_judged():
+    rows = _grid_rows() + _scan_rows()
+    rows[0]["problems"] = [_no_reason(rows[0]["nodeid"])]
+    report = rules.build_report(
+        counts=[],
+        head_rows=rows,
+        new_ids={r["nodeid"] for r in rows},
+        scanners={_SCAN_FN},
+        budget=0,
+        duplicates=[],
+        judged=False,
+    )
+    assert (report.flags, report.exempt, report.problems) == ([], [], [])
+    assert rules.exit_status(report, enforce=True) == 0
+
+
+def test_render_summary_prints_the_note_instead_of_nothing_flagged():
+    report = rules.build_report(
+        counts=[], head_rows=_grid_rows(), new_ids=set(), scanners=set(), budget=0, duplicates=[], judged=False
+    )
+    text = rules.render_summary(report)
+    assert "No file under tests/ changed, so this growth is reported and not flagged." in text
+    assert "Nothing was flagged." not in text
+
+
+def test_render_summary_lists_renames_and_not_compared_files():
+    report = rules.build_report(
+        counts=[],
+        head_rows=[],
+        new_ids=set(),
+        scanners=set(),
+        budget=0,
+        duplicates=[],
+        renames=[("a.py::test_old", "a.py::test_new", 0.97)],
+        not_compared=["tests/test_dep.py"],
+    )
+    text = rules.render_summary(report)
+    assert "### Renamed or moved (matched by body)" in text
+    assert "- `a.py::test_old` → `a.py::test_new` (ratio 0.97)" in text
+    assert "### Not compared (failed to collect at base)" in text
+    assert "- `tests/test_dep.py`" in text
+    assert "Nothing was flagged." in text

@@ -64,7 +64,7 @@ def _heartbeat(persona: Path):
     from brain.bridge.provider import FakeProvider
     from brain.bridge.supervisor import _heartbeat_and_felt_time
 
-    return _heartbeat_and_felt_time(persona, FakeProvider(), MagicMock(), time.monotonic() - 900.0)
+    return _heartbeat_and_felt_time(persona, FakeProvider(), MagicMock(), time.monotonic() - 900.0, 900.0)
 
 
 def _make_dream_due(persona: Path) -> None:

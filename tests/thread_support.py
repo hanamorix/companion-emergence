@@ -17,6 +17,12 @@ import threading
 
 import pytest
 
+HELD_LOCK_VERDICT_S = 30.0
+"""The verdict bound for a thread started against a ``held_lock`` holder: it must finish while the holder still has the
+lock. The holder lets go only when its block ends (at the latest after 60 s), so an unbounded wait is still waiting at this
+bound and fails. Far above a loaded runner's stall: #866, a Windows runner paused both xdist workers for about 10 s and a
+5 s bound read that as a hang."""
+
 
 def finish_threads(*threads: threading.Thread) -> None:
     """Wait for every thread to finish, with no time bound (a thread that is not started raises, as ``join`` does)."""

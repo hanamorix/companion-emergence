@@ -62,6 +62,6 @@ def test_a_branch_without_the_script_gets_a_notice_and_a_crash_cannot_turn_the_c
 def test_the_large_grid_marker_is_registered_with_a_mandatory_reason():
     data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     markers = data["tool"]["pytest"]["ini_options"]["markers"]
-    entries = [m for m in markers if m.startswith("large_grid(reason)")]
+    entries = [m for m in markers if m.startswith("large_grid(reason, ids)")]
     assert len(entries) == 1
-    assert "reason is mandatory" in entries[0]
+    assert "ids" in entries[0] and "mandatory" in entries[0]

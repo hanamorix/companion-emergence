@@ -861,6 +861,9 @@ _OLD_STATE_FILE = {
 }
 
 
+_ENERGY_FIELDS = ["energy_level", "energy_long_avg", "energy_long_weight", "energy_feelings"]
+
+
 def test_the_persisted_shape_is_unchanged_and_an_old_file_loads_and_ticks(tmp_path):
     """C14 (D7, D8, I5): FeltTimeState and Anchor keep OLD's field sets, and a file an OLD
     brain wrote loads cleanly and ticks. Mutant: add a field."""
@@ -870,7 +873,8 @@ def test_the_persisted_shape_is_unchanged_and_an_old_file_loads_and_ticks(tmp_pa
     from brain.felt_time import FeltTime
     from brain.felt_time.state import Anchor, FeltTimeState
 
-    assert [f.name for f in dataclasses.fields(FeltTimeState)] == list(_OLD_STATE_FILE)
+    # The anchor work (#676) adds no field of its own; the three energy fields and the saved feelings are body energy's (#650).
+    assert [f.name for f in dataclasses.fields(FeltTimeState)] == [*_OLD_STATE_FILE, *_ENERGY_FIELDS]
     assert [f.name for f in dataclasses.fields(Anchor)] == ["type", "ts", "label", "source_ref", "event_type"]
 
     (tmp_path / "felt_time_state.json").write_text(json.dumps(_OLD_STATE_FILE), encoding="utf-8")
@@ -879,7 +883,8 @@ def test_the_persisted_shape_is_unchanged_and_an_old_file_loads_and_ticks(tmp_pa
     assert ft.recovered_from_logs is False
     ft.tick(_ctx("2026-10-01T10:15:00+00:00"))
     on_disk = json.loads((tmp_path / "felt_time_state.json").read_text(encoding="utf-8"))
-    assert list(on_disk) == list(_OLD_STATE_FILE)
+    # `energy_feelings` is written only once a heartbeat has saved it (this tick carries no energy inputs).
+    assert list(on_disk) == [*_OLD_STATE_FILE, *_ENERGY_FIELDS[:-1]]
     assert on_disk["anchors"]["growth"]["label"] == "tenderness"
     assert on_disk["lived_age_hours"] > 812.5
 
