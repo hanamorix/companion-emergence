@@ -166,6 +166,7 @@ def test_a_held_lock_makes_the_count_give_up_after_the_wait(brain_callers, at, t
 
     from brain import dev_constants
     from brain.utils.file_lock import file_lock
+    from tests.thread_support import HELD_LOCK_VERDICT_S, HOLD_S, finish_threads
 
     monkeypatch.setattr(dev_constants, "BACKGROUND_CALLS_LOCK_WAIT_S", 0.2)  # read at call time
     brain_callers.job()  # one count, so the file exists
@@ -174,11 +175,11 @@ def test_a_held_lock_makes_the_count_give_up_after_the_wait(brain_callers, at, t
     def holder() -> None:
         with file_lock(_file()):
             held.set()
-            release.wait(5)
+            release.wait(HOLD_S)
 
     t = threading.Thread(target=holder)
     t.start()
-    held.wait(5)
+    assert held.wait(HELD_LOCK_VERDICT_S), "the holder never took the lock"
     try:
         with caplog.at_level(logging.WARNING, logger="brain.bridge.call_counter"):
             start = real_time.monotonic()
@@ -186,8 +187,8 @@ def test_a_held_lock_makes_the_count_give_up_after_the_wait(brain_callers, at, t
             waited = real_time.monotonic() - start
     finally:
         release.set()
-        t.join(5)
-    assert 0.15 <= waited < 2.0
+        finish_threads(t)
+    assert 0.15 <= waited < HELD_LOCK_VERDICT_S  # gave up after its 0.2 s wait, long before the holder let go
     assert _day(json.loads(_file().read_text(encoding="utf-8")))["counts"]["unknown"]["_t799.job"]["haiku"] == 1
     assert any("LockTimeoutError" in r.getMessage() for r in caplog.records)
 

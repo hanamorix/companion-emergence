@@ -1272,6 +1272,7 @@ def held_lock() -> Callable[[Path], AbstractContextManager[None]]:
     releases until the block ends. Only a test about the lock crossing a process boundary needs ``wedged_lock``.
     """
     from brain.utils.file_lock import file_lock
+    from tests.thread_support import HOLD_S
 
     @contextmanager
     def _hold(path: Path) -> Iterator[None]:
@@ -1283,7 +1284,7 @@ def held_lock() -> Callable[[Path], AbstractContextManager[None]]:
             try:
                 with file_lock(path):
                     held.set()
-                    release.wait(60)
+                    release.wait(HOLD_S)
             except BaseException as exc:  # reported by the test thread below, not lost on a daemon thread
                 failure.append(exc)
                 held.set()

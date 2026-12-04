@@ -14,7 +14,16 @@ from brain.bridge import server
 from brain.bridge.central_cadence import GATED_JOB_ORDER, JobOutcome
 from brain.memory import recall_diagnostics as rd
 from brain.memory.store import MemoryStore
+from tests.thread_support import HELD_LOCK_VERDICT_S
 from tests.unit.brain.bridge.test_central_cadence import _persona, _real_jobs
+
+
+def _append_while_held(path, record: dict) -> None:
+    """Append from another thread while this one holds the log's lock: the append buffers the record and returns (#869)."""
+    t = threading.Thread(target=rd.append_record, args=(path, record), daemon=True)
+    t.start()
+    t.join(HELD_LOCK_VERDICT_S)
+    assert not t.is_alive(), "the append waited on the held lock"
 
 
 def _job(persona_dir):
@@ -43,9 +52,7 @@ def test_due_iff_records_are_buffered_for_this_personas_log(tmp_path) -> None:
     assert job.has_work() is False
     path = rd.diagnostics_path(persona)
     with rd.file_lock(path):
-        t = threading.Thread(target=rd.append_record, args=(path, _rec(1)), daemon=True)
-        t.start()
-        t.join(timeout=5)
+        _append_while_held(path, _rec(1))
         assert job.has_work() is True
         other = tmp_path / "another-persona"
         other.mkdir()
@@ -59,13 +66,11 @@ def test_the_run_leaves_the_records_buffered_while_the_lock_is_still_held(tmp_pa
     persona = _persona(tmp_path)
     path = rd.diagnostics_path(persona)
     with rd.file_lock(path):
-        t = threading.Thread(target=rd.append_record, args=(path, _rec(1)), daemon=True)
-        t.start()
-        t.join(timeout=5)
+        _append_while_held(path, _rec(1))
         done = []
         r = threading.Thread(target=lambda: done.append(_job(persona).run()), daemon=True)
         r.start()
-        r.join(timeout=5)
+        r.join(timeout=HELD_LOCK_VERDICT_S)
         assert not r.is_alive(), "the lull job waited on the held lock"
         assert done == [JobOutcome.SKIPPED]  # nothing written: not reported as completed
         assert rd.has_pending(path)  # still buffered: the next lull retries
@@ -77,9 +82,7 @@ def test_the_bridge_clean_stop_writes_the_buffered_records(tmp_path) -> None:
     persona = _persona(tmp_path)
     path = rd.diagnostics_path(persona)
     with rd.file_lock(path):
-        t = threading.Thread(target=rd.append_record, args=(path, _rec(7)), daemon=True)
-        t.start()
-        t.join(timeout=5)
+        _append_while_held(path, _rec(7))
     assert rd.has_pending(path) or _lines(persona) == [7]
     asyncio.run(server._flush_cost_series_at_stop(persona))
     assert _lines(persona) == [7]
@@ -92,9 +95,7 @@ def test_the_no_bridge_exit_writes_the_buffered_records_and_never_raises(tmp_pat
     store = MemoryStore(persona / "memories.db", integrity_check=False)
     try:
         with rd.file_lock(path):
-            t = threading.Thread(target=rd.append_record, args=(path, _rec(9)), daemon=True)
-            t.start()
-            t.join(timeout=5)
+            _append_while_held(path, _rec(9))
         cli._flush_cost_series_at_exit(store)
         assert _lines(persona) == [9]
         monkeypatch.setattr(rd, "flush_pending", lambda _p: (_ for _ in ()).throw(RuntimeError("x")))
