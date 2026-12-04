@@ -17,11 +17,17 @@ import threading
 
 import pytest
 
+HOLD_S = 60.0
+"""The longest a test's holder holds (``held_lock``, a lock a test takes on a thread of its own, a call a test keeps blocked)
+when the test never lets it go: well above ``HELD_LOCK_VERDICT_S``, so a thread that waits for the holder is still waiting
+when its verdict is read."""
+
 HELD_LOCK_VERDICT_S = 30.0
-"""The verdict bound for a thread started against a ``held_lock`` holder: it must finish while the holder still has the
-lock. The holder lets go only when its block ends (at the latest after 60 s), so an unbounded wait is still waiting at this
-bound and fails. Far above a loaded runner's stall: #866, a Windows runner paused both xdist workers for about 10 s and a
-5 s bound read that as a hang."""
+"""The verdict bound for a thread started against a holder (a held lock, or a call the test keeps blocked): it must finish
+while the holder still holds. The holder lets go only when the test releases it, at the latest after ``HOLD_S``, so an
+unbounded wait is still waiting at this bound and fails. Far above a loaded runner's stall: #866, a Windows runner paused
+both xdist workers for about 10 s and a 5 s bound read that as a hang. Also the bound for a wait the test asserts on but that
+only needs to finish (a thread reaching a point, an event being set), so a stall can't make it run on before it has."""
 
 
 def finish_threads(*threads: threading.Thread) -> None:
