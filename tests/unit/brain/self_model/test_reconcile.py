@@ -147,8 +147,11 @@ def test_name_grows_vocab_only_via_crystalliser_not_placeholder_stub(tmp_path: P
     assert any(n.endswith("_blend") for n in names)
 
     entry = next(e for e in data["emotions"] if e["name"].endswith("_blend"))
-    # Proper half-life — NOT the 1.0-day placeholder stub the v0.0.32 bug minted.
-    assert entry["decay_half_life_days"] == 45.0
+    # Proper half-life — NOT the 1.0-day placeholder stub the v0.0.32 bug minted. Since #784 A4 item 3 a blend fades at the mean of
+    # its parents' half-lives (it was a fixed 45 days).
+    from brain.emotion.engine_utils import half_life_of
+
+    assert entry["decay_half_life_days"] == (half_life_of("grief", None) + half_life_of("loneliness", None)) / 2
     assert entry["decay_half_life_days"] != 1.0
     # Real description, not an empty/placeholder string.
     assert isinstance(entry.get("description"), str) and len(entry["description"]) > 20

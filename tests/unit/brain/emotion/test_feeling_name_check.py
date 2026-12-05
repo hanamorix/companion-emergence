@@ -193,6 +193,53 @@ def test_a_value_too_large_for_a_float_does_not_raise_in_the_check(tmp_path: Pat
     assert got == {"joy": 4.0}
 
 
+def test_the_report_lists_refused_and_discarded_names_as_she_sent_them_and_keeps_the_rest(tmp_path: Path, bridge: _Bridge) -> None:
+    """#784 A4 item 1: the gate's refusal and a name no bridge could add are reported apart, in input order; a name the owner could
+    not write yet is kept tidied and not reported."""
+    bridge.reply = _answer_add({"new word": ("new_word", "used"), "Lost One": (None, "missing"), "later word": (None, "cannot_write"), "Bad Field": (None, "refused")})
+    report = vocabulary_access.check_feelings_report(
+        tmp_path, {"---": 3.0, "Lost One": 4.0, "joy": 1.0, "new word": 2.0, "later word": 5.0, "Bad Field": 6.0, "z" * 101: 1.0}
+    )
+    assert report.kept == {"joy": 1.0, "new_word": 2.0, "later_word": 5.0}
+    assert report.refused == ["---", "Bad Field", "z" * 101]
+    assert report.discarded == ["Lost One"]
+
+
+def test_a_new_name_is_added_with_the_half_life_given_and_a_name_she_has_keeps_hers(tmp_path: Path, bridge: _Bridge) -> None:
+    """#784 A4 item 1: the entry fields travel with a new name's add; a name already in her vocabulary keeps its own half-life."""
+    _write(tmp_path, [_entry("Quiet Dread")])
+    vocabulary.set_bridge_owner(True)  # tests/conftest.py puts the flag back
+    from brain.emotion.persona_loader import load_persona_vocabulary
+
+    load_persona_vocabulary(tmp_path / FILE)
+    report = vocabulary_access.check_feelings_report(
+        tmp_path,
+        {"Brand New Ache": 3.0, "quiet dread": 2.0},
+        {"Brand New Ache": {"decay_half_life_days": 9.0}, "quiet dread": {"decay_half_life_days": 2.0}},
+    )
+    assert report.kept == {"brand_new_ache": 3.0, "Quiet Dread": 2.0}
+    by_name = {e["name"]: e for e in json.loads((tmp_path / FILE).read_text(encoding="utf-8"))["emotions"]}
+    assert by_name["brand_new_ache"]["decay_half_life_days"] == 9.0
+    assert by_name["Quiet Dread"]["decay_half_life_days"] == 45.0
+
+
+@pytest.mark.parametrize("half_life", [0, -1, float("nan"), "x"])
+@pytest.mark.parametrize("owner", [True, False])
+def test_a_half_life_that_is_not_valid_refuses_the_name_even_one_she_has(tmp_path: Path, bridge: _Bridge, half_life, owner: bool) -> None:
+    """#784 A4 item 1, decision D3: a half-life is a finite number above 0, or null. Any other refuses the name, before anything is
+    asked or written, in the owner and in any other process alike."""
+    vocabulary.register(vocabulary.Emotion("Quiet Dread", "dread, still", "persona_extension", 6.0))
+    vocabulary.set_bridge_owner(owner)
+    report = vocabulary_access.check_feelings_report(
+        tmp_path,
+        {"Odd New Word": 3.0, "quiet dread": 2.0, "joy": 1.0},
+        {"Odd New Word": {"decay_half_life_days": half_life}, "quiet dread": {"decay_half_life_days": half_life}},
+    )
+    assert report.kept == {"joy": 1.0}
+    assert report.refused == ["Odd New Word", "quiet dread"]
+    assert not (tmp_path / FILE).exists() and bridge == []
+
+
 def test_check_feelings_keeps_a_lone_value_that_is_not_a_number_as_given(tmp_path: Path, bridge: _Bridge) -> None:
     assert vocabulary_access.check_feelings(tmp_path, {"joy": "high"}) == {"joy": "high"}
 

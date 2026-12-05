@@ -271,6 +271,20 @@ def _hold(value: float) -> float:
     return min(max(value, 0.0), dev_constants.EMOTION_VALUE_CAP)
 
 
+def half_life_of(name: str, persona: float | None) -> float:
+    """A feeling's half-life in days once her vocabulary has answered for the tidied `name`: her number (`persona`; None when she has
+    none or her entry is null), else `dev_constants.EMOTION_HALF_LIFE_DAYS`, else `dev_constants.EMOTION_DEFAULT_HALF_LIFE_DAYS`.
+
+    The engine's order (`EmotionEngine.half_life`), reachable without an engine (#784 A4 item 3: a blend's half-life).
+    """
+    if persona is not None:
+        return persona
+    table = dev_constants.EMOTION_HALF_LIFE_DAYS.get(name)
+    if table is not None:
+        return table
+    return dev_constants.EMOTION_DEFAULT_HALF_LIFE_DAYS
+
+
 def decay(hours: float, half_life_hours: float) -> float:
     """The factor an average's weight is aged by after `hours`, for a half-life of `half_life_hours`."""
     return 0.5 ** (hours / half_life_hours)

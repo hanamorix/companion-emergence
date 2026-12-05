@@ -317,41 +317,59 @@ def names_used(persona_dir: Path | None, raw_names: Iterable[str]) -> dict[str, 
     non-framework names (the bridge, else her file read-only, else the name is `missing` and discarded). A name that could not be
     written (`cannot_write`) is kept tidied, and is not asked about again for `dev_constants.EMOTION_VOCABULARY_ADD_RETRY_S`.
     """
+    return {raw: spelling for raw, (spelling, _fate) in _names_with_fates(persona_dir, raw_names).items()}
+
+
+# What became of one raw name in the check: kept (under a spelling), refused (the gate refused it, or an entry field it came with is not
+# valid), or discarded (not in her vocabulary and nothing here could add it).
+_Fate = Literal["kept", "refused", "discarded"]
+
+
+def _names_with_fates(
+    persona_dir: Path | None, raw_names: Iterable[str], fields: Mapping[str, Mapping[str, Any]] | None = None
+) -> dict[str, tuple[str | None, _Fate]]:
+    """`names_used`'s body, with what became of each name (#784 A4 item 1). `fields` maps a raw name to the entry fields a NEW name is
+    added with; a name she already has keeps her entry's fields. A name whose given fields are not valid is refused before anything
+    is asked, whether or not she has it, so the owner and any other process answer alike."""
+    fields = fields or {}
     unique = list(dict.fromkeys(n for n in raw_names if isinstance(n, str)))
-    out: dict[str, str | None] = {}
+    out: dict[str, tuple[str | None, _Fate]] = {}
     ask: list[str] = []
     for raw in unique:
-        if vocabulary.is_baseline(raw):
-            emotion = vocabulary.get(raw)
-            out[raw] = None if emotion is None else emotion.name
+        given = fields.get(raw)
+        if given is not None and not _fields_valid(raw, given):
+            out[raw] = (None, "refused")
             continue
-        if persona_dir is None:
+        if vocabulary.is_baseline(raw) or persona_dir is None:
             emotion = vocabulary.get(raw)
-            out[raw] = None if emotion is None else emotion.name
+            if emotion is not None:
+                out[raw] = (emotion.name, "kept")
+            else:
+                out[raw] = (None, "refused" if vocabulary.gate_name(raw) is None else "discarded")
             continue
         if vocabulary.is_bridge_owner() and (emotion := vocabulary.get(raw)) is not None:
-            out[raw] = emotion.name
+            out[raw] = (emotion.name, "kept")
             continue
         tidied = vocabulary.gate_name(raw)
         if tidied is None:
-            out[raw] = None
+            out[raw] = (None, "refused")
             continue
         if _ADD_RETRY_AFTER.get((persona_dir, tidied), 0.0) > time.monotonic():
-            out[raw] = tidied
+            out[raw] = (tidied, "kept")
             continue
         ask.append(raw)
     if ask and persona_dir is not None:
-        results = check(persona_dir, [(raw, None) for raw in ask])
+        results = check(persona_dir, [(raw, fields.get(raw)) for raw in ask])
         for raw, result in zip(ask, results, strict=True):
             tidied = vocabulary.canonical_name(raw)
             if result.outcome == "used":
-                out[raw] = result.spelling
+                out[raw] = (result.spelling, "kept")
                 _ADD_RETRY_AFTER.pop((persona_dir, tidied), None)
             elif result.outcome == "cannot_write":
-                out[raw] = tidied
+                out[raw] = (tidied, "kept")
                 _ADD_RETRY_AFTER[(persona_dir, tidied)] = time.monotonic() + dev_constants.EMOTION_VOCABULARY_ADD_RETRY_S
             else:
-                out[raw] = None
+                out[raw] = (None, "discarded" if result.outcome == "missing" else "refused")
                 if result.outcome == "missing":
                     warn_throttled(
                         logger,
@@ -411,13 +429,41 @@ def check_feelings(persona_dir: Path | None, raw: Mapping[str, Any]) -> dict[str
     A name the check discards is left out; two raw names that land on one spelling carry the mean of their numeric values (a value
     that is not a number is kept as given for a lone name). A key that is not text is dropped with a log line. Returns a new dict.
     """
+    return check_feelings_report(persona_dir, raw).kept
+
+
+@dataclass(frozen=True)
+class FeelingsCheck:
+    """The check of a map of feelings, with what it dropped (#784 A4 item 1).
+
+    `kept` is what `check_feelings` returns. `refused` holds the raw names the gate refused or whose entry fields are not valid;
+    `discarded` the raw names not in her vocabulary that nothing here could add (no bridge). Both are as she sent them, in input order.
+    A name the owner could not write yet is kept under its tidied form, so it is in neither list.
+    """
+
+    kept: dict[str, Any]
+    refused: list[str]
+    discarded: list[str]
+
+
+def check_feelings_report(
+    persona_dir: Path | None, raw: Mapping[str, Any], fields: Mapping[str, Mapping[str, Any]] | None = None
+) -> FeelingsCheck:
+    """`check_feelings` with what it dropped. `fields` maps a raw name to the entry fields a NEW name is added with (a name she already
+    has keeps her entry's fields); a name whose given fields are not valid is refused."""
     texts = {name: value for name, value in raw.items() if isinstance(name, str)}
     if len(texts) < len(raw):
         logger.warning("dropping an emotion whose name is not text")
-    spellings = names_used(persona_dir, texts)
+    fates = _names_with_fates(persona_dir, texts, fields)
     groups: dict[str, list[Any]] = {}
+    refused: list[str] = []
+    discarded: list[str] = []
     for name, value in texts.items():
-        spelling = spellings.get(name)
+        spelling, fate = fates[name]
         if spelling is not None:
             groups.setdefault(spelling, []).append(value)
-    return {spelling: _mean_of_numbers(values) for spelling, values in groups.items()}
+        elif fate == "refused":
+            refused.append(name)
+        else:
+            discarded.append(name)
+    return FeelingsCheck({spelling: _mean_of_numbers(values) for spelling, values in groups.items()}, refused, discarded)

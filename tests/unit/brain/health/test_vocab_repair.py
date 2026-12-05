@@ -424,6 +424,22 @@ def test_repair_merges_variant_entries_keeping_the_described_one(tmp_path: Path)
     assert by_name["anticipatory-grief"]["description"] == "dread ahead"
 
 
+def test_a_merge_deletes_the_heal_marker(tmp_path: Path) -> None:
+    """#784 A4 item 2: a merge removes entries from her file, so it deletes the final heal's marker and the next store-carrying load
+    heals again."""
+    from brain.emotion import vocab_heal_marker
+    from brain.health.vocab_repair import run_vocab_repair
+
+    vocab_path = _write_vocab(tmp_path, [_proper_entry("love_grief_blend", "braided"), _stub_entry("grief_love_blend")])
+    vocab_heal_marker.mark_healed(vocab_path, 0)
+    store = _make_store(tmp_path)
+    try:
+        run_vocab_repair(tmp_path, store=store, provider=None)
+    finally:
+        store.close()
+    assert not vocab_heal_marker.is_healed(vocab_path)
+
+
 def test_repair_merges_a_stray_underscore_blend_key_with_its_twin(tmp_path: Path) -> None:
     """#800: a vocabulary file already holding `_grief_love_blend` (the old canonical_name output) is
     merged with `grief_love_blend` on the next repair run; the described entry wins, the stray key goes."""
@@ -625,6 +641,24 @@ def test_excerpt_evidence_counts_a_non_finite_valued_emotion_and_logs_no_drop(tm
 
     assert excerpts == ["a long ache_of_nan evening"]
     assert not [r for r in caplog.records if "dropping emotion" in r.getMessage()]
+
+
+def test_reading_excerpts_is_not_a_recall(tmp_path: Path) -> None:
+    """#784 A4 item 5: the repair's excerpt search is bookkeeping, so it leaves the memories' recall count and last access alone."""
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    _write_vocab(tmp_path, [_stub_entry("emergence")])
+    store = _make_store(tmp_path)
+    try:
+        mem = Memory.create_new(content="emergence at dusk", memory_type="conversation", domain="us", emotions={"emergence": 5.0})
+        store.create(mem)
+        before = store.get(mem.id, bump=False)
+        assert _excerpts_for_name("emergence", store) == ["emergence at dusk"]
+        after = store.get(mem.id, bump=False)
+    finally:
+        store.close()
+    assert after.recall_count == before.recall_count
+    assert after.last_accessed_at == before.last_accessed_at
 
 
 def _row_with_an_unregistered_name(store: MemoryStore, name: str) -> None:
