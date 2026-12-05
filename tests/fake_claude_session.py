@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import sys
 import time
@@ -144,8 +145,10 @@ def install(tmp_path: Path, monkeypatch, *, mode: str = "", die_after: int = 0) 
     bin_dir = tmp_path / "fake-bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     launcher = bin_dir / "claude"
+    # A `#!` line cannot quote, so an interpreter path with a space (a checkout under such a folder) would be cut at the space
+    # (#872): a `/bin/sh` launcher `exec`s the interpreter with both paths quoted.
     launcher.write_text(
-        f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n",
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} \"$@\"\n",
         encoding="utf-8",
     )
     launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC)
