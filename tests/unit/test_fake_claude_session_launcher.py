@@ -17,6 +17,9 @@ from tests.fake_claude_session import install
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the fake claude is a #! script")
 
 
+@pytest.mark.no_base_failure(
+    reason="test infrastructure: the fix is in tests/fake_claude_session.py, which the check runs from the PR head; on main's launcher this test fails with FileNotFoundError (#872)"
+)
 def test_the_fake_starts_when_the_interpreter_path_has_a_space(tmp_path, monkeypatch) -> None:
     spaced = tmp_path / "with space"
     spaced.mkdir()
