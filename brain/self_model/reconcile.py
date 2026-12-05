@@ -7,11 +7,13 @@ choice, never anyone else's insistence.
 Actions:
   accept / revise  — fold a self-authored emotion delta for one channel into the
                      emotion engine as a signed change (bounded [-1, 1] + clamped,
-                     checked against her vocabulary by the engine's fold; in the
-                     bridge a channel she does not have is added as a placeholder
-                     entry and folded, with no bridge it is dropped; no memory row
-                     is written). The gap is marked ``acknowledged`` and the
-                     channel gets a cooldown (R-B2 anti-oscillation).
+                     no memory row is written). The gap is marked ``acknowledged``
+                     and the channel gets a cooldown (R-B2 anti-oscillation). A
+                     non-zero change's channel is checked against her vocabulary
+                     first (#816): in the bridge a channel she does not have is
+                     added as a placeholder entry and folded; a name the gate
+                     refuses, or one no bridge can add, returns an error and
+                     changes nothing (no acknowledged status, no cooldown).
   dismiss          — let the gap pass; mark it ``dismissed`` + channel cooldown.
   name             — name an *unnamed pressure*. This NEVER mints her literal
                      ``name`` word as an entry. It runs the existing guarded
@@ -67,6 +69,19 @@ _DELTA_BOUND = 1.0
 # for the naming step, that the part saved before the step stays saved. The raw error goes to the log, never into the result.
 _NAMING_UNFINISHED = "the naming step did not finish this time"
 _CHANGE_UNFINISHED = "the step that applies your change to your emotions did not finish this time"
+
+# The tool results for an accept or revise whose channel is not one of her emotion names and cannot become one (#816). The
+# channel is checked before the gap is touched, so nothing is changed: the gap stays open and the channel gets no cooldown.
+# `_NAME_REFUSED`: the name gate refuses it (empty once tidied, or too long). `_NAME_MISSING`: it passes the gate, but no
+# bridge could add it (a process with no bridge reads her vocabulary read-only).
+_NAME_REFUSED = (
+    "'{channel}' can't be used as an emotion name, so nothing was changed and the gap stays as it was. "
+    "To give a feeling a new word, use the 'name' action."
+)
+_NAME_MISSING = (
+    "'{channel}' is not in your list of emotion names and can't be added right now, so nothing was changed and the gap "
+    "stays as it was. Make the same call again later, or use the 'name' action to give the feeling a word."
+)
 
 # The text of a lock that stayed busy (#803 m5; the owner approved the wording). The file and the wait come from the error's
 # own message (brain/utils/file_lock.py: "could not lock <path> within <n> s"); a file the table does not name, or a message
@@ -262,7 +277,8 @@ def _write_self_authored_delta(persona_dir: Path, channel: str, delta: float) ->
     dropped.
 
     Returns the engine's outcome (`HookOutcome`): ``queued`` True only when the change reached the engine's queue;
-    ``HookOutcome(False)`` when the channel is dropped by that check (no bridge to add it) or the delta was effectively zero (the
+    ``HookOutcome(False)`` when the channel is dropped by that check or the delta was effectively zero (the caller checks the
+    channel before the gap is touched, ``_dropped_channel_reason``, so a drop here means her vocabulary changed in between; the
     channel is checked here too, so the answer the tool reports is true; the fold's own check then finds the name in place); and
     ``failure`` set when the engine swallowed a failure (``fold_change`` never raises). It can still RAISE from the
     vocabulary check (``vocabulary_access.names_used``) or ``engine_for``; the caller catches that.
@@ -276,6 +292,25 @@ def _write_self_authored_delta(persona_dir: Path, channel: str, delta: float) ->
     if vocabulary_access.names_used(persona_dir, [channel])[channel] is None:
         return engine.HookOutcome(False)
     return engine.engine_for(persona_dir).fold_change(changes, None, "self_model_reconcile")
+
+
+def _dropped_channel_reason(persona_dir: Path, channel: str, delta: float) -> str | None:
+    """The tool result's text when a non-zero change on `channel` would be dropped for its name (#816), else None.
+
+    The same check the fold makes (``vocabulary_access.names_used``), run before the gap is touched: in the bridge a channel she
+    does not have is added as a placeholder entry here, so the fold then finds it in place. A zero change is never checked: it
+    folds nothing, and checking it would add a placeholder for a change that never happens. It can RAISE from the vocabulary
+    check; the caller catches that.
+    """
+    from brain.chat.extractor import signed_change_values
+    from brain.emotion import vocabulary, vocabulary_access
+
+    if not signed_change_values({channel: _clamp_delta(delta)}):
+        return None
+    if vocabulary_access.names_used(persona_dir, [channel])[channel] is not None:
+        return None
+    template = _NAME_REFUSED if vocabulary.gate_name(channel) is None else _NAME_MISSING
+    return template.format(channel=channel)
 
 
 def _propose_vocabulary_candidate(persona_dir: Path) -> dict[str, Any]:
@@ -313,7 +348,8 @@ def reconcile_self_read(
 ) -> dict[str, Any]:
     """Self-authored reconciliation of the current gap. See module docstring.
 
-    Always fail-soft: a malformed call, a state lock that never came, and a step after the state change that
+    Always fail-soft: a malformed call, an accept/revise channel her vocabulary cannot hold (checked before the state change,
+    #816, so nothing is changed), a state lock that never came, and a step after the state change that
     failed (the growth tick for ``name`` raised; the fold of the delta for accept/revise raised, or the engine swallowed a
     failure and the change did not reach its queue) each return an ``{"error": ...}`` dict, with a plain reason for the
     class of the error, rather than raising into the chat turn. A change already saved stays saved and the audit counter
@@ -332,7 +368,19 @@ def reconcile_self_read(
             gap.channel_cooldowns = {**(gap.channel_cooldowns or {}), channel: _cooldown_until(now)}
             gap.last_seen_ts = _iso(now)
 
-        # The state change comes first: if its lock wait gives up, nothing has been written yet, so the same call can
+        # The channel is checked before the gap is touched (#816): a channel her vocabulary cannot hold would fold nothing, so
+        # the call says so and changes nothing (no acknowledged status, no cooldown, no count).
+        try:
+            dropped = _dropped_channel_reason(persona_dir, channel, delta if delta is not None else 0.0)
+        except LockTimeoutError as exc:
+            # Nothing has been changed yet, so the busy text (not the change step's, which says the gap is acknowledged).
+            logger.warning("reconcile_self_read: the channel check: %s; nothing was changed", exc)
+            return {"error": _busy_text(exc)}
+        except Exception as exc:  # noqa: BLE001  the tool result says the step did not finish and why; the cause goes to the log
+            return _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
+        if dropped is not None:
+            return {"error": dropped}
+        # The state change comes before the fold: if its lock wait gives up, nothing has been written yet, so the same call can
         # simply be made again (the delta written first would be written twice).
         busy = _change_current_gap(persona_dir, acknowledge)
         if busy is not None:
