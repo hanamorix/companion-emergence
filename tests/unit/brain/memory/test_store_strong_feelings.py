@@ -6,9 +6,12 @@ It returns the active rows holding at least `min_count` numeric stored feelings 
 
 from __future__ import annotations
 
+import pytest
+
 from brain.memory.store import Memory, MemoryStore
 
 
+@pytest.mark.no_base_failure(reason="a platform guard: it checks the SQLite under the test run, not the brain's code, so it passes on any code")
 def test_this_pythons_sqlite_has_json_each_in_the_core() -> None:
     """The read needs SQLite 3.38 or later (JSON functions built in). CI runs this on Linux, macOS and Windows; the bundled runtime's
     smoke step in `runtime-build.yml` checks the shipped one."""
