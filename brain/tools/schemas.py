@@ -333,7 +333,7 @@ SCHEMAS: dict[str, dict] = {
                     "type": "integer",
                     "description": "Optional manual importance override (1-10). Auto-calculated from emotions if omitted.",
                 },
-                # #784 A4 item 1. Wording she reads: Hana approves it on #874.
+                # #784 A4 item 1. Wording she reads: approved by Hana on #874, 2026-12-05.
                 "emotion_half_lives": {
                     "type": "object",
                     "description": (

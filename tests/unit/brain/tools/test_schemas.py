@@ -180,7 +180,7 @@ _SOURCE_MEMORY_ID_PROPERTY = {
 }
 
 
-# #784 A4 item 1: the draft wording from the rebuild plan. She reads it, so Hana approves it on #874 before this merges.
+# #784 A4 item 1: the wording she reads, approved by Hana on #874 (2026-12-05), pinned EXACTLY: any edit to it is a reviewed change.
 _EMOTION_HALF_LIVES_PROPERTY = {
     "type": "object",
     "description": (
