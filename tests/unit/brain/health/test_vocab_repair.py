@@ -424,6 +424,22 @@ def test_repair_merges_variant_entries_keeping_the_described_one(tmp_path: Path)
     assert by_name["anticipatory-grief"]["description"] == "dread ahead"
 
 
+def test_a_merge_deletes_the_heal_marker(tmp_path: Path) -> None:
+    """#784 A4 item 2: a merge removes entries from her file, so it deletes the final heal's marker and the next store-carrying load
+    heals again."""
+    from brain.emotion import vocab_heal_marker
+    from brain.health.vocab_repair import run_vocab_repair
+
+    vocab_path = _write_vocab(tmp_path, [_proper_entry("love_grief_blend", "braided"), _stub_entry("grief_love_blend")])
+    vocab_heal_marker.mark_healed(vocab_path, 0)
+    store = _make_store(tmp_path)
+    try:
+        run_vocab_repair(tmp_path, store=store, provider=None)
+    finally:
+        store.close()
+    assert not vocab_heal_marker.is_healed(vocab_path)
+
+
 def test_repair_merges_a_stray_underscore_blend_key_with_its_twin(tmp_path: Path) -> None:
     """#800: a vocabulary file already holding `_grief_love_blend` (the old canonical_name output) is
     merged with `grief_love_blend` on the next repair run; the described entry wins, the stray key goes."""

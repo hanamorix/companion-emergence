@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from brain import prompt_strings
-from brain.emotion import vocabulary_access, vocabulary_file
+from brain.emotion import vocab_heal_marker, vocabulary_access, vocabulary_file
 from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import Recovery, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
@@ -144,6 +144,7 @@ def run_vocab_repair(
         raise OSError(f"vocab_repair: the twin merge could not be written to {vocab_path.name}")
     if merge_result.pairs:
         logger.info("vocab_repair: merged %d variant twin(s): %s", len(merge_result.pairs), merge_result.pairs)
+        vocab_heal_marker.clear(vocab_path)  # entries left her file: the next store-carrying load heals again (#784 A4 item 2)
         # The file changed under us: the steps below work from what it holds now.
         # Read the same way as above: a hand edit between the merge's write and this read can leave no emotions list.
         data = _read_vocabulary_with_entries(vocab_path)

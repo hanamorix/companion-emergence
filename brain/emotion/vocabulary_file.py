@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from brain import dev_constants
-from brain.emotion import vocabulary
+from brain.emotion import vocab_heal_marker, vocabulary
 from brain.emotion.vocabulary import Emotion
 from brain.health.adaptive import DEFAULT_BACKUP_COUNT, compute_treatment
 from brain.health.json_io import JsonFileError, JsonRead, Recovery, read_json_result, write_json
@@ -133,6 +133,9 @@ def repair(path: Path) -> tuple[JsonRead, int]:
     try:
         with file_lock.locked_within(path, dev_constants.EMOTION_VOCABULARY_LOCK_WAIT_S), vocabulary.suspended():
             res = read_json_result(path, default=default_vocabulary, recover=Recovery.HEAL, validate=validate_schema)
+            if res.anomaly is not None:
+                # A restored or reset file may lack names her memories use: the next store-carrying load heals again (#784 A4 item 2).
+                vocab_heal_marker.clear(path)
             changes = 0
             try:
                 changes, _read = reload(path)
