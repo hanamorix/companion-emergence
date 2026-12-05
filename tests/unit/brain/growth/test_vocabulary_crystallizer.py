@@ -39,6 +39,11 @@ def test_crystallizer_proposes_recurring_unnamed_emotional_configuration() -> No
         store.create(second)
         store.create(third)
         store.create(_mem("plain joy", {"joy": 9}))
+        # Distinct times, so "oldest first" is defined: a coarse Windows clock can give all three one timestamp, and tied times
+        # are ordered by id (#784 A4 item 4), not by creation.
+        for minute, mem in enumerate((first, second, third)):
+            store._conn.execute("UPDATE memories SET created_at = ? WHERE id = ?", (f"2026-01-01T00:0{minute}:00+00:00", mem.id))
+        store._conn.commit()
 
         result = crystallize_vocabulary(store, current_vocabulary_names={"love", "grief", "joy"}, eng=None)
 
