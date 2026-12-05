@@ -180,6 +180,38 @@ _SOURCE_MEMORY_ID_PROPERTY = {
 }
 
 
+# #784 A4 item 1: the draft wording from the rebuild plan. She reads it, so Hana approves it on #874 before this merges.
+_EMOTION_HALF_LIVES_PROPERTY = {
+    "type": "object",
+    "description": (
+        "Optional: how many days a NEW feeling name you use here takes to fade by half (null = it never fades). "
+        "Ignored for a feeling you already have."
+    ),
+    "additionalProperties": {"type": ["number", "null"]},
+}
+
+
+def test_add_memory_takes_an_optional_half_life_for_each_new_feeling_name() -> None:
+    """#784 A4 item 1: one optional property, last, with the plan's wording; a number or null per name passes the MCP SDK's
+    validation, anything else does not."""
+    import jsonschema
+    import pytest
+
+    from brain.tools.schemas import build_schemas
+
+    params = build_schemas("Companion")["add_memory"]["parameters"]
+    assert list(params["properties"])[-1] == "emotion_half_lives"
+    assert params["properties"]["emotion_half_lives"] == _EMOTION_HALF_LIVES_PROPERTY
+    assert "emotion_half_lives" not in params["required"]
+
+    base = {"content": "c", "memory_type": "feeling", "domain": "self", "emotions": {"ache": 9}}
+    for accepted in ({"ache": 9}, {"ache": 2.5}, {"ache": None}, {}):
+        jsonschema.validate({**base, "emotion_half_lives": accepted}, params)
+    for rejected in ({"ache": "x"}, {"ache": [9]}, [9]):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({**base, "emotion_half_lives": rejected}, params)
+
+
 def test_crystallize_soul_source_memory_id_property_is_exactly_the_ratified_one() -> None:
     """#371 C6(b)/(e): one optional string property, last, with the exact ratified wording, and no
     persona name in the raw static text (build_schemas() templates 'Nell' away, which would hide it)."""

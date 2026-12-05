@@ -333,6 +333,15 @@ SCHEMAS: dict[str, dict] = {
                     "type": "integer",
                     "description": "Optional manual importance override (1-10). Auto-calculated from emotions if omitted.",
                 },
+                # #784 A4 item 1. Wording she reads: Hana approves it on #874.
+                "emotion_half_lives": {
+                    "type": "object",
+                    "description": (
+                        "Optional: how many days a NEW feeling name you use here takes to fade by half (null = it never fades). "
+                        "Ignored for a feeling you already have."
+                    ),
+                    "additionalProperties": {"type": ["number", "null"]},
+                },
             },
             "required": ["content", "memory_type", "domain", "emotions"],
         },

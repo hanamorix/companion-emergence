@@ -20,12 +20,12 @@ import re
 import sqlite3
 import sys
 import uuid
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import numpy as np
 
@@ -34,6 +34,9 @@ from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
 from brain.utils.sqlite_open import OpenProfile, close_on_error, open_store_connection
 from brain.utils.time import lenient_utc
+
+if TYPE_CHECKING:
+    from brain.emotion.vocabulary_access import FeelingsCheck
 
 logger = logging.getLogger(__name__)
 
@@ -1327,17 +1330,37 @@ class MemoryStore:
                 self._conn.rollback()
             raise
 
-    def checked_emotions(self, emotions: dict[str, Any]) -> dict[str, Any]:
-        """The map of feelings checked against her vocabulary (see `checked`): the names to store, under her spellings, with their values."""
+    def checked_emotions(self, emotions: dict[str, Any], *, half_lives: Mapping[str, float | None] | None = None) -> dict[str, Any]:
+        """The map of feelings checked against her vocabulary (see `checked`): the names to store, under her spellings, with their values.
+
+        `half_lives` maps a raw name to the half-life a NEW name is added with (#784 A4 item 1); see `checked_emotions_report`."""
         if not emotions:
             return emotions
+        return self.checked_emotions_report(emotions, half_lives=half_lives).kept
+
+    def checked_emotions_report(
+        self, emotions: Mapping[str, Any], *, half_lives: Mapping[str, float | None] | None = None
+    ) -> FeelingsCheck:
+        """`checked_emotions` with the names it dropped (`vocabulary_access.check_feelings_report`). A half-life given for a name she
+        already has is ignored (her entry's stands); one that is not a finite number above 0 or null refuses the name."""
         from brain.emotion import vocabulary_access
 
         try:
             persona_dir: Path | None = self.persona_dir
         except ValueError:
             persona_dir = None
-        return vocabulary_access.check_feelings(persona_dir, emotions)
+        fields = None
+        if half_lives:
+            # A half-life finds its feeling by tidied name, so "brand-new ache" applies to "Brand New Ache".
+            from brain.emotion.vocabulary import canonical_name
+
+            by_tidied = {canonical_name(k): v for k, v in half_lives.items() if isinstance(k, str)}
+            fields = {
+                raw: {"decay_half_life_days": by_tidied[canonical_name(raw)]}
+                for raw in emotions
+                if isinstance(raw, str) and canonical_name(raw) in by_tidied
+            }
+        return vocabulary_access.check_feelings_report(persona_dir, emotions, fields)
 
     def checked(self, memory: Memory) -> Memory:
         """The memory with its feelings checked against her vocabulary (spec section 6): the one place a write runs the check.

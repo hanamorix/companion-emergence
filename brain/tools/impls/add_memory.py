@@ -20,6 +20,7 @@ def add_memory(
     emotions: dict[str, int],
     tags: list[str] | None = None,
     importance: int | None = None,
+    emotion_half_lives: dict[str, float | None] | None = None,
     *,
     store: MemoryStore,
     hebbian: HebbianMatrix,
@@ -50,8 +51,17 @@ def add_memory(
     tags = list(tags or [])
 
     # The feelings are checked against her vocabulary once, here, so the gate scores what the store will keep (a name the
-    # check discards counts for nothing, two spellings of one feeling count as their mean).
-    emotions = store.checked_emotions(emotions)
+    # check discards counts for nothing, two spellings of one feeling count as their mean). A half-life she gives applies to a
+    # name this call adds (#784 A4 item 1).
+    check = store.checked_emotions_report(emotions, half_lives=emotion_half_lives)
+    emotions = check.kept
+    # The names she sent that were dropped, each list only when it has one (#784 A4 item 1, decision D2): on a refusal too, since a
+    # dropped name lowered the score.
+    dropped: dict[str, list[str]] = {}
+    if check.refused:
+        dropped["refused_emotions"] = check.refused
+    if check.discarded:
+        dropped["discarded_emotions"] = check.discarded
 
     passes, effective_importance, emotion_score, rejection_reason = _write_gate_check(
         emotions, importance
@@ -61,6 +71,7 @@ def add_memory(
         return {
             "created": False,
             "reason": rejection_reason,
+            **dropped,
         }
 
     # Build the memory with importance as a float (Memory.create_new normalises
@@ -135,6 +146,7 @@ def add_memory(
         "id": memory.id,
         "importance": effective_importance,
         "auto_linked_to": related_ids,
+        **dropped,
     }
     if auto_link_error is not None:
         result["auto_link_error"] = auto_link_error

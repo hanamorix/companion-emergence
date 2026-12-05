@@ -54,6 +54,14 @@ def test_a_memory_whose_only_strong_feeling_is_discarded_is_refused(store: Memor
     assert store.count() == 0
 
 
+def test_a_refusal_below_the_threshold_lists_the_names_that_were_dropped(store: MemoryStore) -> None:
+    """#784 A4 item 1: a dropped name lowered the score, so the below-threshold result says which names went and why."""
+    result = _add(store, {UNKNOWN: 16, "---": 5})
+    assert result["created"] is False
+    assert result["discarded_emotions"] == [UNKNOWN]
+    assert result["refused_emotions"] == ["---"]
+
+
 def test_a_discarded_feeling_with_a_low_importance_given_is_refused(store: MemoryStore) -> None:
     result = _add(store, {UNKNOWN: 20}, importance=3)
     assert result["created"] is False
@@ -109,15 +117,87 @@ def test_a_memory_with_only_kept_feelings_is_unchanged(store: MemoryStore) -> No
 @pytest.mark.no_base_failure(reason="guard: the old order also ran the check once (inside create); this pins that moving it into add_memory did not double it")
 def test_the_check_runs_once_per_add_memory(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
-    real = vocabulary_access.check_feelings
+    real = vocabulary_access.check_feelings_report  # #784 A4 item 1: add_memory checks through the report, which check_feelings wraps
 
-    def spy(persona_dir, raw):
+    def spy(persona_dir, raw, fields=None):
         calls.append(dict(raw))
-        return real(persona_dir, raw)
+        return real(persona_dir, raw, fields)
 
-    monkeypatch.setattr(vocabulary_access, "check_feelings", spy)
+    monkeypatch.setattr(vocabulary_access, "check_feelings_report", spy)
     assert _add(store, {"love": 9, "joy": 8})["created"] is True
     assert len(calls) == 1
+
+
+def test_through_dispatch_the_owner_reports_a_refused_name_and_adds_a_new_one_with_its_half_life(tmp_path: Path) -> None:
+    """#784 A4 item 1: `add_memory` lists the names it dropped and takes a half-life for a new name, through the tool dispatch."""
+    import json
+
+    from brain.emotion import vocabulary
+    from brain.tools.dispatch import dispatch
+
+    vocabulary.set_bridge_owner(True)  # tests/conftest.py puts the flag back
+    store = MemoryStore(tmp_path / "memories.db")
+    try:
+        result = dispatch(
+            "add_memory",
+            {
+                "content": "the long ache of the move",
+                "memory_type": "feeling",
+                "domain": "self",
+                "emotions": {"---": 5, "Brand New Ache": 9, "love": 9},
+                "emotion_half_lives": {"Brand New Ache": 9.0},
+            },
+            store=store,
+            hebbian=HebbianMatrix(":memory:"),
+            persona_dir=tmp_path,
+        )
+    finally:
+        store.close()
+    assert result["created"] is True
+    assert result["refused_emotions"] == ["---"]
+    assert "discarded_emotions" not in result
+    entries = json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"]
+    assert [(e["name"], e["decay_half_life_days"]) for e in entries] == [("brand_new_ache", 9.0)]
+
+
+def test_a_half_life_finds_its_feeling_under_another_spelling_of_the_name(tmp_path: Path) -> None:
+    """#784 A4 item 1: a half-life keyed "brand-new ache" applies to the feeling sent as "Brand New Ache" (one tidied name)."""
+    import json
+
+    from brain.emotion import vocabulary
+
+    vocabulary.set_bridge_owner(True)  # tests/conftest.py puts the flag back
+    persona_store = MemoryStore(tmp_path / "memories.db")
+    try:
+        result = add_memory(
+            content="c", memory_type="feeling", domain="self", emotions={"Brand New Ache": 9, "love": 9},
+            emotion_half_lives={"brand-new ache": 12.0},
+            store=persona_store, hebbian=HebbianMatrix(":memory:"), persona_dir=tmp_path,
+        )
+    finally:
+        persona_store.close()
+    assert result["created"] is True
+    entries = json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"]
+    assert [(e["name"], e["decay_half_life_days"]) for e in entries] == [("brand_new_ache", 12.0)]
+
+
+def test_with_no_bridge_a_new_name_is_listed_as_discarded_and_a_name_she_has_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#784 A4 item 1: in a process that is not the owner and finds no bridge, a new name cannot be added; the result says so."""
+    import json
+
+    monkeypatch.setattr(vocabulary_access, "post_to_bridge", lambda *a, **k: {"error": "bridge unreachable"})
+    vocabulary_access._ADD_RETRY_AFTER.clear()
+    entry = {"name": "Quiet Dread", "description": "dread, still", "category": "persona_extension", "decay_half_life_days": 6.0, "intensity_clamp": 10.0}
+    (tmp_path / "emotion_vocabulary.json").write_text(json.dumps({"version": 1, "emotions": [entry]}), encoding="utf-8")
+    persona_store = MemoryStore(tmp_path / "memories.db")
+    try:
+        result = _add(persona_store, {"quiet dread": 9, "Never Seen Ache": 8, "love": 9}, persona_dir=tmp_path)
+        assert result["created"] is True
+        assert result["discarded_emotions"] == ["Never Seen Ache"]
+        assert "refused_emotions" not in result
+        assert _only_row(persona_store)._stored_emotions == {"Quiet Dread": 9.0, "love": 9.0}
+    finally:
+        persona_store.close()
 
 
 def test_a_name_the_bridge_refuses_is_not_scored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
