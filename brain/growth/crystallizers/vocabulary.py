@@ -11,7 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from brain.emotion.engine_utils import feelings_of
+from brain.emotion import vocabulary
+from brain.emotion.engine_utils import feelings_of, half_life_of
 from brain.emotion.vocabulary import canonical_name
 from brain.growth.proposal import EmotionProposal
 from brain.memory.store import Memory, MemoryStore
@@ -70,7 +71,7 @@ def crystallize_vocabulary(
                     f"A recurring blend of {first} and {second}: moments where both "
                     "emotions are strongly present together rather than appearing alone."
                 ),
-                decay_half_life_days=45.0,
+                decay_half_life_days=(_half_life(first, eng) + _half_life(second, eng)) / 2.0,
                 evidence_memory_ids=evidence,
                 score=score,
                 relational_context="recurring emotional configuration in us memories",
@@ -100,6 +101,15 @@ def _cluster_active_memories(
         cluster.memories.append(memory)
         cluster.scores.append((float(top[0][1]) + float(top[1][1])) / 2.0)
     return clusters
+
+
+def _half_life(name: str, eng: EmotionEngine | None) -> float:
+    """A parent feeling's half-life in days (#784 A4 item 3): the engine's, or without one the same order on this process's copy of
+    her vocabulary (her number, a null going on to the table, then the default)."""
+    if eng is not None:
+        return eng.half_life(name)
+    entry = vocabulary.get(name)
+    return half_life_of(canonical_name(name), None if entry is None else entry.decay_half_life_days)
 
 
 def _cluster_rank(cluster: _Cluster) -> tuple[int, float]:

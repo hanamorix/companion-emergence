@@ -282,7 +282,7 @@ def _propose_vocabulary_candidate(persona_dir: Path) -> dict[str, Any]:
     """Run the guarded vocabulary-crystalliser path for a named unnamed pressure.
 
     R-A: this NEVER mints her literal ``name`` word. It runs ``crystallize_vocabulary`` (deterministic, evidence-
-    grounded, 45-day half-life, real description, deduped against existing
+    grounded, a half-life that is the mean of its parents', real description, deduped against existing
     channels) through the growth scheduler's guarded append path. If no memory
     evidence supports a new emotional configuration, nothing is added.
 

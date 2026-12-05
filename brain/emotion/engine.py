@@ -86,6 +86,7 @@ from brain.emotion.engine_utils import (
     feels_high_from,
     fold_event,
     fold_guarded,
+    half_life_of,
     larger_rowid,
     memory_feelings,
     resolve_emotions,
@@ -958,12 +959,7 @@ class EmotionEngine:
     @staticmethod
     def _half_life_of(name: str, persona: float | None) -> float:
         """The order of `half_life` once her vocabulary has answered: that number, else the table, else the default."""
-        if persona is not None:
-            return persona
-        table = dev_constants.EMOTION_HALF_LIFE_DAYS.get(name)
-        if table is not None:
-            return table
-        return dev_constants.EMOTION_DEFAULT_HALF_LIFE_DAYS
+        return half_life_of(name, persona)
 
     def _half_lives_for(self, memory: Memory) -> Callable[[str], float]:
         """The half-life lookup for ONE memory's feelings: her vocabulary is asked once, for every name the memory holds.

@@ -105,6 +105,76 @@ def test_crystallizer_mints_blend_name_in_canonical_sorted_order() -> None:
         store.close()
 
 
+def _three_blend_memories(store: MemoryStore, first: str, second: str) -> None:
+    for content in ("one", "two", "three"):
+        store.create(_mem(content, {first: 9, second: 8}), check_names=False)
+
+
+def test_a_blends_half_life_is_the_mean_of_its_parents() -> None:
+    """#784 A4 item 3: a blend fades at the mean of its parents' half-lives, not a fixed 45 days."""
+    from brain.emotion import vocabulary
+    from brain.emotion.vocabulary import Emotion
+
+    vocabulary.register(Emotion("ache four", "fades in four days", "persona_extension", 4.0))
+    vocabulary.register(Emotion("ache ten", "fades in ten days", "persona_extension", 10.0))
+    store = MemoryStore(":memory:")
+    try:
+        _three_blend_memories(store, "ache four", "ache ten")
+        result = crystallize_vocabulary(store, current_vocabulary_names={"ache four", "ache ten"}, eng=None)
+        assert [p.decay_half_life_days for p in result] == [7.0]
+    finally:
+        store.close()
+        vocabulary._unregister("ache four")
+        vocabulary._unregister("ache ten")
+
+
+def test_a_parent_with_a_null_entry_counts_the_half_life_the_engine_decays_it_by() -> None:
+    """#784 A4 item 3: a null half-life in her vocabulary goes on to the table, then the default, as the engine's order does."""
+    from brain import dev_constants
+    from brain.emotion import vocabulary
+    from brain.emotion.vocabulary import Emotion
+
+    vocabulary.register(Emotion("drift null", "never fades by her entry", "persona_extension", None))
+    vocabulary.register(Emotion("ache ten", "fades in ten days", "persona_extension", 10.0))
+    store = MemoryStore(":memory:")
+    try:
+        _three_blend_memories(store, "drift null", "ache ten")
+        result = crystallize_vocabulary(store, current_vocabulary_names={"drift null", "ache ten"}, eng=None)
+        assert [p.decay_half_life_days for p in result] == [(dev_constants.EMOTION_DEFAULT_HALF_LIFE_DAYS + 10.0) / 2]
+    finally:
+        store.close()
+        vocabulary._unregister("drift null")
+        vocabulary._unregister("ache ten")
+
+
+def test_the_half_life_without_an_engine_matches_the_engines(tmp_path) -> None:
+    """#784 A4 item 3: the no-engine order is the engine's own, so both give a blend the same half-life."""
+    import json
+
+    from brain.emotion import vocabulary
+    from brain.emotion.engine import EmotionEngine
+    from brain.emotion.persona_loader import load_persona_vocabulary
+
+    entries = [
+        {"name": "ache four", "description": "d", "category": "persona_extension", "decay_half_life_days": 4.0, "intensity_clamp": 10.0},
+        {"name": "drift null", "description": "d", "category": "persona_extension", "decay_half_life_days": None, "intensity_clamp": 10.0},
+    ]
+    (tmp_path / "emotion_vocabulary.json").write_text(json.dumps({"version": 1, "emotions": entries}), encoding="utf-8")
+    load_persona_vocabulary(tmp_path / "emotion_vocabulary.json")
+    store = MemoryStore(":memory:")
+    try:
+        _three_blend_memories(store, "ache four", "drift null")
+        names = {"ache four", "drift null"}
+        engine = EmotionEngine(tmp_path)
+        expected = (engine.half_life("ache four") + engine.half_life("drift null")) / 2
+        assert [p.decay_half_life_days for p in crystallize_vocabulary(store, current_vocabulary_names=names, eng=None)] == [expected]
+        assert [p.decay_half_life_days for p in crystallize_vocabulary(store, current_vocabulary_names=names, eng=engine)] == [expected]
+    finally:
+        store.close()
+        vocabulary._unregister("ache four")
+        vocabulary._unregister("drift null")
+
+
 def test_crystallizer_treats_hyphen_and_case_variants_as_existing() -> None:
     """#174 reopen: Grief-Love_blend already names this configuration."""
     store = MemoryStore(":memory:")
