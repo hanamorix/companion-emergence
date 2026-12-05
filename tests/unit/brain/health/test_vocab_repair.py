@@ -627,6 +627,24 @@ def test_excerpt_evidence_counts_a_non_finite_valued_emotion_and_logs_no_drop(tm
     assert not [r for r in caplog.records if "dropping emotion" in r.getMessage()]
 
 
+def test_reading_excerpts_is_not_a_recall(tmp_path: Path) -> None:
+    """#784 A4 item 5: the repair's excerpt search is bookkeeping, so it leaves the memories' recall count and last access alone."""
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    _write_vocab(tmp_path, [_stub_entry("emergence")])
+    store = _make_store(tmp_path)
+    try:
+        mem = Memory.create_new(content="emergence at dusk", memory_type="conversation", domain="us", emotions={"emergence": 5.0})
+        store.create(mem)
+        before = store.get(mem.id, bump=False)
+        assert _excerpts_for_name("emergence", store) == ["emergence at dusk"]
+        after = store.get(mem.id, bump=False)
+    finally:
+        store.close()
+    assert after.recall_count == before.recall_count
+    assert after.last_accessed_at == before.last_accessed_at
+
+
 def _row_with_an_unregistered_name(store: MemoryStore, name: str) -> None:
     from datetime import UTC, datetime
 

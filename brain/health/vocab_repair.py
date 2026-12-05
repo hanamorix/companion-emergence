@@ -273,8 +273,9 @@ def _excerpts_for_name(name: str, store: MemoryStore) -> list[str]:
             persona_dir: Path | None = store.persona_dir
         except ValueError:
             persona_dir = None
-        # F3: cap the search so a high-frequency name doesn't pull all rows.
-        candidates = store.search_text(name, limit=10)
+        # F3: cap the search so a high-frequency name doesn't pull all rows. bump=False: finding evidence for a description is
+        # bookkeeping, not a recall (#784 A4).
+        candidates = store.search_text(name, limit=10, bump=False)
         excerpts = []
         wanted = canonical_name(name)
         # Names only: a stored emotion whose value is not finite still counts as evidence for its name. Each name a hit carries goes
