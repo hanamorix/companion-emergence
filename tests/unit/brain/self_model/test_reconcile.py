@@ -356,15 +356,15 @@ def test_live_revise_off_vocab_channel_in_the_bridge_adds_it_and_folds_it(tmp_pa
     assert _reconcile_rows(tmp_path) == []
 
 
-@pytest.mark.no_base_failure(
-    reason="pins that with no bridge a channel her vocabulary lacks is dropped (#801 section 6); main drops an unregistered channel too, on the old path"
-)
 def test_live_revise_off_vocab_channel_without_a_bridge_is_dropped(tmp_path: Path) -> None:
-    """The engine's fold checks the channel against her vocabulary (#801 section 6): with no bridge a channel she lacks is discarded."""
+    """The channel is checked against her vocabulary (#801 section 6): with no bridge a channel she lacks is discarded, and
+    the call says so instead of reporting success (#816)."""
+    from brain.self_model.reconcile import _NAME_MISSING
+
     eng = _go_live(tmp_path, joy=5.0)
     before = _settled(eng)
     result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
-    assert result["delta_written"] is False  # a channel her vocabulary cannot hold is not folded, and the tool says so
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}  # not folded, and the tool says so
     assert _settled(eng) == before
     assert _reconcile_rows(tmp_path) == []
 
@@ -601,7 +601,8 @@ def test_accept_and_revise_delta_step_raising_returns_error_keeps_state_and_skip
                 raise _exc
 
             with monkeypatch.context() as m:
-                m.setattr("brain.emotion.vocabulary_access.names_used", boom)
+                # The fold, after the gap is acknowledged (the channel check before it is `names_used`, #816).
+                m.setattr("brain.emotion.engine.engine_for", boom)
                 result = reconcile_self_read(persona_dir=tmp_path, action=action, channel="grief", delta=0.3)
             assert result == {"error": f"{_CHANGE_STEM}: {reason}"}  # the reason by the class that reached the catch
             assert str(exc) not in result["error"]
@@ -610,6 +611,30 @@ def test_accept_and_revise_delta_step_raising_returns_error_keeps_state_and_skip
             assert state.current_gap.status == "acknowledged"
             assert "grief" in state.current_gap.channel_cooldowns
             assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_a_channel_check_raising_returns_error_and_leaves_the_gap_untouched(tmp_path: Path, monkeypatch) -> None:
+    """#816: the channel is checked before the gap is touched, so a check that raises changes nothing, and a lock that stayed
+    busy gets the text that says so (not the change step's text, which says the gap is already acknowledged)."""
+    from brain.self_model.resolve import load_audit
+    from brain.utils.file_lock import LockTimeoutError
+
+    for exc, reason in _reason_rows(change=True):
+        _seed_open_gap(tmp_path)
+
+        def boom(*_args, _exc=exc, **_kwargs):
+            raise _exc
+
+        with monkeypatch.context() as m:
+            m.setattr("brain.emotion.vocabulary_access.names_used", boom)
+            result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="grief", delta=0.3)
+        expected = _BUSY_TEXTS["fallback"] if isinstance(exc, LockTimeoutError) else f"{_CHANGE_STEM}: {reason}"
+        assert result == {"error": expected}
+        state, _ = load_or_recover(tmp_path)
+        assert state.current_gap is not None
+        assert state.current_gap.status == "open"
+        assert "grief" not in (state.current_gap.channel_cooldowns or {})
+        assert load_audit(tmp_path)["reconciles_called"] == 0
 
 
 # --- a change the engine swallowed a failure for is not reported as written (RE19 item 2, #803 step 20) -----------------
@@ -669,12 +694,56 @@ def test_a_lock_timeout_or_a_bug_inside_the_engine_is_an_error_not_a_written_cha
         assert engine_files.read_queue(tmp_path, from_line=0).events == []  # nothing reached the queue
 
 
-@pytest.mark.no_base_failure(reason="pins behaviour that already holds and that RE19 keeps: a change dropped whole for its names is delta_written false with no error")
-def test_a_change_dropped_whole_for_its_names_is_false_with_no_error(tmp_path: Path) -> None:
+def test_a_channel_no_bridge_can_add_is_refused_before_the_gap_is_touched(tmp_path: Path) -> None:
+    """#816: with no bridge a channel she lacks cannot be folded, so the call says so and changes nothing: the gap stays open,
+    the channel gets no cooldown and the counter is not incremented."""
+    from brain.self_model.reconcile import _NAME_MISSING
+    from brain.self_model.resolve import load_audit
+
     _go_live(tmp_path, joy=5.0)
     _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
     result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
-    assert result["delta_written"] is False and "error" not in result
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}
+    state, _ = load_or_recover(tmp_path)
+    assert state.current_gap is not None
+    assert state.current_gap.status == "open"
+    assert "zorblesque" not in (state.current_gap.channel_cooldowns or {})
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_a_channel_the_name_gate_refuses_is_refused_in_the_bridge_before_the_gap_is_touched(tmp_path: Path) -> None:
+    """#816: even the bridge cannot add a name the gate refuses (here, too long), so the call says so and changes nothing."""
+    from brain.dev_constants import EMOTION_NAME_MAX_CHARS
+    from brain.emotion import vocabulary
+    from brain.self_model.reconcile import _NAME_REFUSED
+    from brain.self_model.resolve import load_audit
+
+    vocabulary.set_bridge_owner(True)  # as in the bridge (tests/conftest.py restores the flag)
+    _go_live(tmp_path, joy=5.0)
+    channel = "a" * (EMOTION_NAME_MAX_CHARS + 1)
+    _seed_open_gap(tmp_path)
+    result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel=channel, delta=0.4)
+    assert result == {"error": _NAME_REFUSED.format(channel=channel)}
+    state, _ = load_or_recover(tmp_path)
+    assert state.current_gap is not None
+    assert state.current_gap.status == "open"
+    assert channel not in (state.current_gap.channel_cooldowns or {})
+    assert vocabulary.get(channel) is None
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+@pytest.mark.no_base_failure(reason="pins behaviour #816 keeps: a zero change is never name-checked, so it adds no placeholder and is acknowledged as before")
+def test_a_zero_change_on_a_channel_she_lacks_adds_no_placeholder_and_is_acknowledged(tmp_path: Path) -> None:
+    from brain.emotion import vocabulary
+
+    vocabulary.set_bridge_owner(True)  # as in the bridge, the one process that adds a name (tests/conftest.py restores the flag)
+    _go_live(tmp_path, joy=5.0)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel="zorblesque", delta=0.0)
+    assert result == {"ok": True, "action": "accept", "channel": "zorblesque", "delta_written": False}
+    assert vocabulary.get("zorblesque") is None
+    state, _ = load_or_recover(tmp_path)
+    assert state.current_gap is not None and state.current_gap.status == "acknowledged"
 
 
 # --- the log line for a swallowed engine failure says specifically what went wrong (#803 step 20b) ----------------------
