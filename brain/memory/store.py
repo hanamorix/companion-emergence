@@ -3954,6 +3954,26 @@ class MemoryStore:
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_memory(row) for row in rows]
 
+    def list_active_with_strong_feelings(self, min_value: float, min_count: int = 2) -> list[Memory]:
+        """Active memories holding at least `min_count` numeric stored feelings at or above `min_value`, oldest first (`created_at`, then
+        `id`, so tied times come back in one order on every platform).
+
+        The vocabulary crystallizer's read (#784 A4 item 4): the filter runs in SQL through `json_each`, so the rows that cannot form a
+        blend are never loaded. Only top-level numbers count; a row whose `emotions_json` is not a JSON object is skipped, not an error.
+        Needs SQLite 3.38 or later (`json_each` in the core); an older SQLite raises `sqlite3.OperationalError`, which the caller handles.
+        """
+        # The nested CASE keeps a damaged row away from json_type and json_each (both raise on malformed JSON): SQLite evaluates a
+        # CASE lazily, but promises no order for the terms of a WHERE.
+        sql = (
+            "SELECT * FROM memories m WHERE m.active = 1 "
+            "AND (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(m.emotions_json) THEN "
+            "CASE WHEN json_type(m.emotions_json) = 'object' THEN m.emotions_json ELSE '{}' END ELSE '{}' END) e "
+            "WHERE e.type IN ('integer', 'real') AND e.value >= ?) >= ? "
+            "ORDER BY m.created_at, m.id"
+        )
+        rows = self._conn.execute(sql, (min_value, min_count)).fetchall()
+        return [_row_to_memory(row) for row in rows]
+
     @staticmethod
     def has_stored_emotions(memory: Memory) -> bool:
         """True when the memory carries any stored emotion (the emotion tagger's emptiness check on a loaded row).

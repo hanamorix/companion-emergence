@@ -175,6 +175,88 @@ def test_the_half_life_without_an_engine_matches_the_engines(tmp_path) -> None:
         vocabulary._unregister("drift null")
 
 
+def test_the_crystallizer_reads_only_rows_with_two_strong_feelings(monkeypatch) -> None:
+    """#784 A4 item 4: the crystallizer asks the store for rows with two feelings at the intensity floor, not every active memory."""
+    store = MemoryStore(":memory:")
+    try:
+        _three_blend_memories(store, "love", "grief")
+        monkeypatch.setattr(store, "list_active", lambda *a, **k: (_ for _ in ()).throw(AssertionError("read every active memory")))
+        result = crystallize_vocabulary(store, current_vocabulary_names={"love", "grief"}, eng=None)
+        assert [p.name for p in result] == ["grief_love_blend"]
+    finally:
+        store.close()
+
+
+def test_a_sqlite_without_json_each_falls_back_to_every_active_memory_and_logs_once(monkeypatch, caplog) -> None:
+    """#784 A4 item 4: an old SQLite raises OperationalError on json_each; the crystallizer reads every active memory instead,
+    gives the same proposal, and says so once per process."""
+    import logging
+    import sqlite3
+
+    from brain.growth.crystallizers import vocabulary as crystallizer
+
+    def no_json_each(*a, **k):
+        raise sqlite3.OperationalError("no such table: json_each")
+
+    monkeypatch.setattr(crystallizer, "_FALLBACK_LOGGED", False)
+    store = MemoryStore(":memory:")
+    try:
+        _three_blend_memories(store, "love", "grief")
+        monkeypatch.setattr(store, "list_active_with_strong_feelings", no_json_each)
+        with caplog.at_level(logging.WARNING):
+            first = crystallize_vocabulary(store, current_vocabulary_names={"love", "grief"}, eng=None)
+            second = crystallize_vocabulary(store, current_vocabulary_names={"love", "grief"}, eng=None)
+        assert [p.name for p in first] == [p.name for p in second] == ["grief_love_blend"]
+        assert len([r for r in caplog.records if "narrower read failed" in r.getMessage()]) == 1
+    finally:
+        store.close()
+
+
+def test_the_narrower_read_gives_the_proposals_every_active_memory_gives_on_a_seeded_store(monkeypatch) -> None:
+    """#784 A4 item 4: nothing the clustering can use is left out, so the proposals match the uncapped read, tick after tick."""
+    import random
+
+    rng = random.Random(784)
+    names = ["love", "grief", "ache", "drift", "warmth", "dread"]
+    store = MemoryStore(":memory:")
+    try:
+        for i in range(300):
+            feelings = {name: round(rng.uniform(0, 10), 1) for name in rng.sample(names, rng.randint(1, 4))}
+            store.create(_mem(f"m{i}", feelings), check_names=False)
+        known: set[str] = set(names)
+        for _ in range(5):  # each tick names one blend, so later ticks reach the next cluster
+            narrow = crystallize_vocabulary(store, current_vocabulary_names=known, eng=None)
+            with monkeypatch.context() as m:
+                m.setattr(store, "list_active_with_strong_feelings", lambda *a, **k: store.list_active())
+                full = crystallize_vocabulary(store, current_vocabulary_names=known, eng=None)
+            assert narrow == full
+            known |= {p.name for p in narrow}
+        assert len(known) > len(names)  # the seed really produces blends
+    finally:
+        store.close()
+
+
+def test_tied_times_give_the_same_proposal_whichever_order_the_rows_come_in(monkeypatch) -> None:
+    """#784 A4 item 4: the two reads hand rows over in opposite orders (list_active newest first, the narrower read oldest first).
+    With tied timestamps (a coarse Windows clock) the clustering must not depend on that order."""
+    store = MemoryStore(":memory:")
+    try:
+        store.create(_mem("a", {"love": 9, "grief": 8}), check_names=False)
+        store.create(_mem("b", {"grief": 9, "love": 8}), check_names=False)
+        store.create(_mem("c", {"grief": 9, "love": 8}), check_names=False)
+        store._conn.execute("UPDATE memories SET created_at = '2026-01-01T00:00:00+00:00'")
+        store._conn.commit()
+        rows = store.list_active()
+        orders = []
+        for given in (rows, list(reversed(rows))):
+            with monkeypatch.context() as m:
+                m.setattr(store, "list_active_with_strong_feelings", lambda *a, _g=given, **k: _g)
+                orders.append(crystallize_vocabulary(store, current_vocabulary_names={"love", "grief"}, eng=None))
+        assert orders[0] == orders[1]
+    finally:
+        store.close()
+
+
 def test_crystallizer_treats_hyphen_and_case_variants_as_existing() -> None:
     """#174 reopen: Grief-Love_blend already names this configuration."""
     store = MemoryStore(":memory:")

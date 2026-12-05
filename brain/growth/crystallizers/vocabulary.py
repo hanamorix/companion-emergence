@@ -8,6 +8,8 @@ safe, testable, and cheap in private/local development.
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -20,7 +22,10 @@ from brain.memory.store import Memory, MemoryStore
 if TYPE_CHECKING:
     from brain.emotion.engine import EmotionEngine
 
+logger = logging.getLogger(__name__)
+
 VOCABULARY_CRYSTALLIZER_STATUS = "implemented"
+_FALLBACK_LOGGED = False  # the narrower read's failure is logged once per process
 _MIN_EVIDENCE_MEMORIES = 3
 _MIN_EMOTION_INTENSITY = 6.0
 _MAX_EVIDENCE_MEMORIES = 5
@@ -48,7 +53,7 @@ def crystallize_vocabulary(
     ``eng`` is the live emotion engine, whose faded values pick and score the
     two strongest emotions, or None for the stored values.
     """
-    clusters = _cluster_active_memories(store.list_active(), eng=eng)
+    clusters = _cluster_active_memories(_candidate_memories(store), eng=eng)
     current_names = {canonical_name(name) for name in current_vocabulary_names}
 
     proposals: list[EmotionProposal] = []
@@ -60,7 +65,7 @@ def crystallize_vocabulary(
         name = canonical_name(f"{first}_{second}_blend")
         if name in current_names:
             continue
-        evidence = tuple(mem.id for mem in sorted(cluster.memories, key=lambda m: m.created_at))[
+        evidence = tuple(mem.id for mem in sorted(cluster.memories, key=_oldest_first))[
             :_MAX_EVIDENCE_MEMORIES
         ]
         score = min(1.0, sum(cluster.scores) / len(cluster.scores) / 10.0)
@@ -86,7 +91,7 @@ def _cluster_active_memories(
     memories: list[Memory], *, eng: EmotionEngine | None
 ) -> dict[frozenset[str], _Cluster]:
     clusters: dict[frozenset[str], _Cluster] = {}
-    for memory in sorted(memories, key=lambda m: m.created_at):
+    for memory in sorted(memories, key=_oldest_first):
         top = sorted(feelings_of(memory, eng).feelings.items(), key=lambda item: item[1], reverse=True)[:2]
         if len(top) < 2:
             continue
@@ -101,6 +106,29 @@ def _cluster_active_memories(
         cluster.memories.append(memory)
         cluster.scores.append((float(top[0][1]) + float(top[1][1])) / 2.0)
     return clusters
+
+
+def _oldest_first(memory: Memory) -> tuple:
+    """Oldest first, tied times by id: the order the store's read gives, so the clustering never depends on the order rows come in
+    (`list_active` is newest first; a coarse Windows clock ties times)."""
+    return memory.created_at, memory.id
+
+
+def _candidate_memories(store: MemoryStore) -> list[Memory]:
+    """The memories that can join a cluster (#784 A4 item 4): those with two stored feelings at the intensity floor.
+
+    Nothing usable is left out: a stored value is never below its faded value, and two merged spellings carry their mean, which is
+    never above the larger one. A SQLite without `json_each` (before 3.38) raises `OperationalError`: logged once, then every active
+    memory is read, as before.
+    """
+    global _FALLBACK_LOGGED
+    try:
+        return store.list_active_with_strong_feelings(_MIN_EMOTION_INTENSITY, 2)
+    except sqlite3.OperationalError as exc:
+        if not _FALLBACK_LOGGED:
+            _FALLBACK_LOGGED = True
+            logger.warning("vocabulary crystallizer: the narrower read failed (%s); reading every active memory instead", exc)
+        return store.list_active()
 
 
 def _half_life(name: str, eng: EmotionEngine | None) -> float:
