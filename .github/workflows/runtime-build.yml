@@ -50,6 +50,8 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then PY="python-runtime/python.exe"; else PY="python-runtime/bin/python3"; fi
           "$PY" -P -c "import torch, sentence_transformers, peft, datasets, brain; print('torch', torch.__version__, torch.ones(2).sum().item())"
+          # The vocabulary crystallizer's read uses json_each, built into SQLite from 3.38 (#784 A4 item 4).
+          "$PY" -P -c "import sqlite3; print('sqlite', sqlite3.sqlite_version); assert sqlite3.sqlite_version_info >= (3, 38), sqlite3.sqlite_version"
         shell: bash
 
       - name: Overlay end-to-end (install into overlay, activate, revert)

@@ -85,6 +85,10 @@ New file `tests/unit/brain/emotion/test_rework_writer_pins.py`, temp `KINDLED_HO
 
 ### A4 — vocabulary (now)
 
+*Rebuilt on main after #803 (2026-12-05): `2026-12-05-784-a4-rebuild-plan.md` is the current plan. #803 replaced the gate, the
+writer and the freshness check below (`gate_name`, `vocabulary_file.py`, `vocabulary.follow_file`); the rest stands as narrowed
+there.*
+
 - **Gate:** `vocabulary.validate_new_name(raw) -> str | None` canonicalises, then accepts `^[a-z_]{1,100}$`. Refusals are logged. Used by `add_memory` and the crystallizer only; every other writer keeps dropping unregistered names.
 - **Thread safety:** `register()` takes a module `threading.Lock`; the "startup-only" docstring is corrected.
 - **Freshness:** `persona_loader.refresh_if_changed(path)` re-reads the file when `(st_mtime_ns, st_size, st_ino)` changes, the known-names pattern without SQLite's change counter. `load_persona_vocabulary` (already called by the heartbeat) uses it, and the engine's read call calls it (§6.5), so no new call sites are needed in ThinkerOfThoughts' files.
@@ -137,3 +141,5 @@ The design is in `2026-11-07-emotion-rework-b1-writers-design.md`. Names used el
 | `FeltTimeState.weather_baselines` field | Saved state may only change by adding fields | #388 |
 | `peer_emotion_window` table | Same, for `kindled_link.db` | #388 |
 | Junk words the old heal scan already registered | The gate only stops new ones | Bugs-ledger sweep at the end |
+| In-place repair of broken vocabulary entries (#786's, with its property-test net) | Not in the agreed A4 rebuild: #803's writer skips a broken entry with a warning and the file stays the record | Its own issue against #803's writer, if a broken entry turns up |
+| Registry lock for `register()` and a snapshot read for `by_category` | ToT on #786: only partly covered by #803; not in the agreed rebuild | Next vocabulary brainstorm |

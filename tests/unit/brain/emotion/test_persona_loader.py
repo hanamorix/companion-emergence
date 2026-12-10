@@ -394,7 +394,7 @@ def test_the_memory_heal_writes_once_through_the_shared_writer_and_leaves_the_na
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from brain import dev_constants
-    from brain.emotion import vocabulary_file
+    from brain.emotion import vocab_heal_marker, vocabulary_file
     from brain.utils import file_lock
 
     path = tmp_path / "emotion_vocabulary.json"
@@ -407,6 +407,7 @@ def test_the_memory_heal_writes_once_through_the_shared_writer_and_leaves_the_na
             assert load_persona_vocabulary(path, store=store) == 0
         assert path.read_bytes() == before
         assert vocabulary.get("heal_one") is None
+        assert not vocab_heal_marker.is_healed(path)  # #784 A4 item 2: a heal that could not write leaves no marker
 
         calls = []
         real = vocabulary_file.write_json
@@ -414,6 +415,7 @@ def test_the_memory_heal_writes_once_through_the_shared_writer_and_leaves_the_na
         assert load_persona_vocabulary(path, store=store) == 2  # the next load heals them
         assert len(calls) == 1
         assert [e["name"] for e in json.loads(path.read_text(encoding="utf-8"))["emotions"]] == ["heal_one", "heal_two"]
+        assert vocab_heal_marker.is_healed(path)
     finally:
         store.close()
 
@@ -478,6 +480,76 @@ def test_a_read_only_load_of_a_file_without_an_emotions_list_raises(tmp_path: Pa
     path.write_text(json.dumps({"version": 1, "emotions": "no"}), encoding="utf-8")
     with pytest.raises(JsonFileError):
         load_persona_vocabulary(path, read_only=True)
+
+
+def test_the_first_store_load_heals_and_writes_the_marker_and_a_later_load_leaves_a_new_orphan_alone(tmp_path: Path):
+    """#784 A4 item 2: the memory heal runs once, then a marker in `cadence/` stops later loads from scanning every memory."""
+    from brain.paths import cadence_state_path
+
+    path = tmp_path / "emotion_vocabulary.json"
+    path.write_text(json.dumps({"version": 1, "emotions": []}), encoding="utf-8")
+    marker = cadence_state_path(tmp_path, "vocab_heal_final.json")
+    store = _store_with({"first orphan": 3.0})
+    try:
+        assert load_persona_vocabulary(path, store=store) == 1
+        saved = json.loads(marker.read_text(encoding="utf-8"))
+        assert saved["healed"] == 1 and isinstance(saved["healed_at"], str)
+
+        store.create(
+            Memory.create_new(content="y", memory_type="conversation", domain="us", emotions={"later orphan": 2.0}),
+            fold=False,
+            check_names=False,
+        )
+        before = path.read_bytes()
+        assert load_persona_vocabulary(path, store=store) == 0
+        assert path.read_bytes() == before
+        assert vocabulary.get("later_orphan") is None
+    finally:
+        store.close()
+        _cleanup_emotion("first_orphan")
+
+
+def test_a_load_that_restores_the_file_from_a_backup_heals_again_despite_the_marker(tmp_path: Path):
+    """#784 A4 item 2: a backup can lack a name a memory uses, so the repair deletes the marker and the same load heals it."""
+    from brain.emotion import vocab_heal_marker
+
+    path = tmp_path / "emotion_vocabulary.json"
+    (tmp_path / "emotion_vocabulary.json.bak1").write_text(
+        json.dumps({"version": 1, "emotions": [_entry("from backup")]}), encoding="utf-8"
+    )
+    path.write_text("{corrupt{{", encoding="utf-8")
+    vocab_heal_marker.mark_healed(path, 0)
+    store = _store_with({"lost in reset": 3.0})
+    try:
+        load_persona_vocabulary_with_anomaly(path, store=store)
+        names = [e["name"] for e in json.loads(path.read_text(encoding="utf-8"))["emotions"]]
+        assert names == ["from backup", "lost_in_reset"]
+        assert vocab_heal_marker.is_healed(path)  # written again by the heal that just ran
+    finally:
+        store.close()
+        _cleanup_emotion("from_backup")
+        _cleanup_emotion("lost_in_reset")
+
+
+def test_a_marker_that_cannot_be_read_counts_as_absent_and_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    """#784 A4 item 2: a damaged marker must not stop the heal; the load heals, writes a good marker, and the damage is logged."""
+    from brain.emotion import vocab_heal_marker
+
+    path = tmp_path / "emotion_vocabulary.json"
+    path.write_text(json.dumps({"version": 1, "emotions": []}), encoding="utf-8")
+    marker = vocab_heal_marker.marker_path(path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{not json", encoding="utf-8")
+    store = _store_with({"after damage": 3.0})
+    try:
+        with caplog.at_level(logging.WARNING):
+            assert load_persona_vocabulary(path, store=store) == 1
+        assert vocabulary.get("after_damage") is not None
+        assert vocab_heal_marker.is_healed(path)
+        assert any("vocab_heal_final.json" in r.getMessage() for r in caplog.records)
+    finally:
+        store.close()
+        _cleanup_emotion("after_damage")
 
 
 def test_a_file_entry_that_tidies_to_nothing_is_not_registered_under_the_empty_key(tmp_path: Path):

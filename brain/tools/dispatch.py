@@ -295,6 +295,12 @@ def dispatch(
                 f"tool '{TOOL_PREFIX_SLOT}add_memory' arg 'emotions' must be a dict, "
                 f"got {type(arguments['emotions']).__name__!r}"
             )
+    if name == "add_memory" and arguments.get("emotion_half_lives") is not None:
+        if not isinstance(arguments["emotion_half_lives"], dict):
+            raise ToolDispatchError(
+                f"tool '{TOOL_PREFIX_SLOT}add_memory' arg 'emotion_half_lives' must be a dict, "
+                f"got {type(arguments['emotion_half_lives']).__name__!r}"
+            )
 
     if name == "get_body_state":
         if "session_hours" in arguments:
