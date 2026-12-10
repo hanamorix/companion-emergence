@@ -28,8 +28,11 @@ def add_memory(
 ) -> dict:
     """Write a gated memory.
 
-    The emotions are checked against her vocabulary first (`MemoryStore.checked_emotions`); the gate scores and the row
-    stores the checked feelings, not the names the persona sent.
+    The emotions are checked against her vocabulary first (`MemoryStore.checked_emotions_report`); the gate scores and the row
+    stores the checked feelings, not the names the persona sent. `emotion_half_lives` maps a feeling name to the half-life in days
+    (None = never fades) that a name this call adds is given; a name she already has, or a core name, keeps its own (#784 A4 item 1).
+    Both results carry `refused_emotions` (the gate refused the name, or its half-life is not valid) and `discarded_emotions` (not
+    in her vocabulary, and no bridge could add it), each only when it holds a name.
 
     Write gate (ported from OG nell_tools.py:add_memory):
       - emotion_score = sum of the checked emotions' values

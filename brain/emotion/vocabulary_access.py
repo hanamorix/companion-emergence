@@ -330,14 +330,16 @@ def _names_with_fates(
 ) -> dict[str, tuple[str | None, _Fate]]:
     """`names_used`'s body, with what became of each name (#784 A4 item 1). `fields` maps a raw name to the entry fields a NEW name is
     added with; a name she already has keeps her entry's fields. A name whose given fields are not valid is refused before anything
-    is asked, whether or not she has it, so the owner and any other process answer alike."""
+    is asked, whether or not she has it, so the owner and any other process answer alike. A core name is the exception: its fields
+    are always ignored, so they never refuse it."""
     fields = fields or {}
     unique = list(dict.fromkeys(n for n in raw_names if isinstance(n, str)))
     out: dict[str, tuple[str | None, _Fate]] = {}
     ask: list[str] = []
     for raw in unique:
         given = fields.get(raw)
-        if given is not None and not _fields_valid(raw, given):
+        # A core name's entry is never replaced, so fields given for it are ignored and can't refuse it (#874 review).
+        if given is not None and not vocabulary.is_baseline(raw) and not _fields_valid(raw, given):
             out[raw] = (None, "refused")
             continue
         if vocabulary.is_baseline(raw) or persona_dir is None:

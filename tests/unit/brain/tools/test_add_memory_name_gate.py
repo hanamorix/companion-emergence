@@ -160,6 +160,18 @@ def test_through_dispatch_the_owner_reports_a_refused_name_and_adds_a_new_one_wi
     assert [(e["name"], e["decay_half_life_days"]) for e in entries] == [("brand_new_ache", 9.0)]
 
 
+def test_a_bad_half_life_for_a_core_feeling_is_ignored_and_the_feeling_kept(store: MemoryStore) -> None:
+    """#874 review: a core name's half-life is never used, so an invalid one must not cost the memory that feeling."""
+    result = add_memory(
+        content="c", memory_type="feeling", domain="self", emotions={"love": 9}, importance=8,
+        emotion_half_lives={"love": -1},
+        store=store, hebbian=HebbianMatrix(":memory:"), persona_dir=Path("."),
+    )
+    assert result["created"] is True
+    assert "refused_emotions" not in result
+    assert _only_row(store)._stored_emotions == {"love": 9.0}
+
+
 def test_a_half_life_finds_its_feeling_under_another_spelling_of_the_name(tmp_path: Path) -> None:
     """#784 A4 item 1: a half-life keyed "brand-new ache" applies to the feeling sent as "Brand New Ache" (one tidied name)."""
     import json
