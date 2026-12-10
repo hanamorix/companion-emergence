@@ -199,6 +199,7 @@ def test_a_count_made_while_another_is_between_its_read_and_write_is_not_lost(br
     import threading
 
     from brain.bridge import call_counter
+    from tests.thread_support import HELD_LOCK_VERDICT_S, finish_threads
 
     real_write = call_counter._write
     paused, go = threading.Event(), threading.Event()
@@ -214,13 +215,12 @@ def test_a_count_made_while_another_is_between_its_read_and_write_is_not_lost(br
     monkeypatch.setattr(call_counter, "_write", pausing_write)
     a = threading.Thread(target=brain_callers.job)
     a.start()
-    paused.wait(5)
+    assert paused.wait(HELD_LOCK_VERDICT_S), "thread A never reached its write"
     b = threading.Thread(target=brain_callers.job)
     b.start()
-    b.join(3)
+    b.join(3)  # a probe, not a completion wait: B gets its chance to count during A's pause (#876)
     go.set()
-    a.join(3)
-    b.join(3)
+    finish_threads(a, b)  # both counts are written before the file is read, however long a runner stalls
     assert _day(json.loads(_file().read_text(encoding="utf-8")))["counts"]["unknown"]["_t799.job"]["haiku"] == 2
 
 
