@@ -689,7 +689,7 @@ def render_summary(report: Report) -> str:
     blocking = [f for f in report.flags if f.rule in ("scanner", "cross-product")]
     reported = [f for f in report.flags if f.rule == "single-axis"]
     if blocking:
-        lines += ["", "### Flagged (blocks once enforced)", ""] + [flag_line(f) for f in blocking]
+        lines += ["", "### Flagged (blocks)", ""] + [flag_line(f) for f in blocking]
     if reported:
         lines += ["", "### Reported (never blocks)", ""] + [flag_line(f) for f in reported]
     if report.exempt:

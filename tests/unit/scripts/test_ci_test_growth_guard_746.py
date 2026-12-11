@@ -1,7 +1,7 @@
-"""`.github/workflows/test.yml` runs the test-growth guard on pull requests, report-only for now (#746).
+"""`.github/workflows/test.yml` runs the test-growth guard on pull requests, and the guard can block (#746, #856).
 
-These pin what a YAML or pyproject edit could quietly drop: the job exists and cannot block yet, it calls the guard
-without `--enforce`, and the `large_grid` marker the guard reads is registered.
+These pin what a YAML or pyproject edit could quietly drop: the job exists, it calls the guard with `--enforce` as its
+last word, nothing hides a red result, and the `large_grid` marker the guard reads is registered.
 """
 
 from __future__ import annotations
@@ -23,39 +23,38 @@ _HEAD_ONLY = pytest.mark.no_base_failure(
 )
 
 
-def _run_commands(job):
-    return [s["run"] for s in job["steps"] if "run" in s]
+def _guard_step():
+    (step,) = [s for s in JOBS["test-growth-guard"]["steps"] if "guard_test_growth.py" in s.get("run", "")]
+    return step
 
 
 @_HEAD_ONLY
-def test_the_guard_job_exists_and_cannot_block_during_the_trial():
+def test_the_guard_job_exists_and_nothing_in_it_hides_a_red_result():
     job = JOBS["test-growth-guard"]
     assert job["name"] == "test growth guard"
     assert job["if"] == "github.event_name == 'pull_request'"
     assert job["runs-on"] == "ubuntu-latest"
     assert job["timeout-minutes"] == 15
-    assert job["continue-on-error"] is True
+    # A flag, a guard that can't judge and a guard that crashes are all red (#856).
+    assert [part.get("name") for part in (job, *job["steps"]) if "continue-on-error" in part] == []
 
 
 @_HEAD_ONLY
-def test_the_guard_job_runs_the_script_without_enforce():
-    job = JOBS["test-growth-guard"]
-    runs = "\n".join(_run_commands(job))
-    assert "scripts/guard_test_growth.py" in runs
-    assert "--enforce" not in runs
-    assert '--base "$base"' in runs and "--head HEAD" in runs
-    assert job["steps"][0]["with"]["fetch-depth"] == 0
+def test_the_guard_step_ends_with_the_enforcing_call():
+    assert JOBS["test-growth-guard"]["steps"][0]["with"]["fetch-depth"] == 0
+    # The last line is the whole call, so nothing after it (`|| true`) can swallow its exit status.
+    assert _guard_step()["run"].strip().splitlines()[-1] == (
+        'uv run python scripts/guard_test_growth.py --base "$base" --head HEAD --enforce'
+    )
 
 
 @_HEAD_ONLY
-def test_a_branch_without_the_script_gets_a_notice_and_a_crash_cannot_turn_the_check_red():
-    (step,) = [s for s in JOBS["test-growth-guard"]["steps"] if "guard_test_growth.py" in s.get("run", "")]
-    first = step["run"].lstrip().splitlines()[0]
+def test_a_branch_without_the_script_gets_a_notice_and_passes():
+    first = _guard_step()["run"].lstrip().splitlines()[0]
     assert first == (
         'if [ ! -f scripts/guard_test_growth.py ]; then echo "::notice::this branch predates the test-growth guard;'
         ' merge main to get its report"; exit 0; fi'
     )
-    assert step["continue-on-error"] is True
 
 
 @_HEAD_ONLY
