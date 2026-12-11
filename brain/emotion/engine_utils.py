@@ -1006,6 +1006,8 @@ def _rewind_target(state: EngineState, clock: datetime) -> str | None:
         return None
     days = [d.day for e in state.emotions.values() for d in e.snapshot]
     kept = [day for day in days if day <= real]
+    if days and not kept:
+        return None  # the clock is earlier than every day she has: more likely a clock wrongly set back than a corrected one
     target = max(real, _add_days(max(kept), 1)) if kept else real
     if target == state.active_day and len(kept) == len(days):
         return None
@@ -1024,9 +1026,16 @@ def rewind_future_day(state: EngineState, clock: datetime) -> bool:
     earlier than the last save, so a clock read under it is earlier than the open day only after a corrected clock. With `R` the
     day of `clock`, when `R` is earlier than `active_day`: every snapshot day later than `R` is dropped (those days never
     happened); `active_day` becomes the later of `R` and the day after the newest remaining snapshot day (snapshot days stay in
-    strictly increasing order); and every `last_entry_day` later than that is pulled back to it (validation refuses one later
-    than `active_day`). Returns whether anything changed: a due rewind that would change nothing changes nothing and returns
-    False. The jump itself is not undone (`docs/source-spec/2026-11-27-660-clock-forward-unfreeze-design.md`).
+    strictly increasing order); every `last_entry_day` later than that is pulled back to it (validation refuses one later
+    than `active_day`); and a `last_update` later than `clock` is pulled back to it (left there, it would make each quiet-day
+    zero count as old, so quiet days would barely lower a feeling until the next event). Returns whether anything changed: a due
+    rewind that would change nothing changes nothing and returns False. The jump itself is not undone
+    (`docs/source-spec/2026-11-27-660-clock-forward-unfreeze-design.md`).
+
+    Not due when the state has snapshot days and `R` is earlier than all of them: a clock wrongly set back (a dead battery that
+    boots to 2020) looks like a corrected one and would drop her whole 30-day history. Accepted edges: a jump of more than 30
+    days that ran past a midnight can leave only wrong days, so day closes stay frozen until real time reaches the oldest of
+    them; and a clock wrongly set back to a day she still has snapshots from loses the snapshot days after it.
     """
     target = _rewind_target(state, clock)
     if target is None:
@@ -1036,6 +1045,8 @@ def rewind_future_day(state: EngineState, clock: datetime) -> bool:
         e.snapshot = [d for d in e.snapshot if d.day <= real]
         if e.last_entry_day is not None and e.last_entry_day > target:
             e.last_entry_day = target
+    if state.last_update is not None and state.last_update > clock:
+        state.last_update = clock
     state.active_day = target
     return True
 
