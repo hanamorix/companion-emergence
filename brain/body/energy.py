@@ -321,8 +321,8 @@ def daily_raise_due(engine_day: str | None, last_tick_ts: datetime | None, now: 
     reply is in flight, while its energy step still saves, `last_tick_ts` moves to the new day and that day's +2 is lost. The
     same loss follows when local midnight falls between the drain and the tick's clock read: the drain closed nothing, the
     tick is stamped on the new day, and the next drain's close then finds `engine_day` equal to the last tick's day.
-    (iii) A clock set forward and then corrected (#660): no +2 while the engine's day is in the future, and one +2 when the
-    clock reaches that day.
+    (iii) A clock set forward and then corrected (#660): no +2 while the engine's day is in the future. The next drain's rewind
+    (`engine_utils.rewind_future_day`) brings that day back, and the +2 resumes with the next day close.
     """
     if engine_day is None or last_tick_ts is None:
         return False
