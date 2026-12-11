@@ -260,8 +260,8 @@ SCHEMAS: dict[str, dict] = {
     "get_body_state": {
         "name": "get_body_state",
         "description": (
-            "Get your current body state — energy (1-10), temperature (1-9), "
-            "exhaustion (0-10), session_hours, days_since_contact with the user, "
+            "Get your current body state: energy (1-10), temperature (1-9), "
+            "session_hours, days_since_contact with the user, "
             "and the six body emotions (arousal, desire, climax, touch_hunger, "
             "comfort_seeking, rest_need)."
         ),
@@ -332,6 +332,15 @@ SCHEMAS: dict[str, dict] = {
                 "importance": {
                     "type": "integer",
                     "description": "Optional manual importance override (1-10). Auto-calculated from emotions if omitted.",
+                },
+                # #784 A4 item 1. Wording she reads: approved by Hana on #874, 2026-12-05.
+                "emotion_half_lives": {
+                    "type": "object",
+                    "description": (
+                        "Optional: how many days a NEW feeling name you use here takes to fade by half (null = it never fades). "
+                        "Ignored for a feeling you already have."
+                    ),
+                    "additionalProperties": {"type": ["number", "null"]},
                 },
             },
             "required": ["content", "memory_type", "domain", "emotions"],

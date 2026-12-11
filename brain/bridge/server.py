@@ -55,7 +55,14 @@ from pydantic import BaseModel, Field, StrictBool
 
 from brain import __version__ as _brain_version
 from brain import tunables
-from brain.bridge import cli_throttle, events, model_error, provider_auth, shutdown_progress
+from brain.bridge import (
+    call_counter,
+    cli_throttle,
+    events,
+    model_error,
+    provider_auth,
+    shutdown_progress,
+)
 from brain.bridge.chat import (
     ChatMessage,
     ChatResponse,
@@ -80,12 +87,15 @@ from brain.bridge.shutdown import (
 )
 from brain.bridge.shutdown import REASON_UNKNOWN as _STOP_REASON_UNKNOWN
 from brain.bridge.shutdown_progress import tracked_to_thread
+from brain.chat import pass2_queue
 from brain.chat.session import (
     all_sessions,
     create_session,
     get_or_hydrate_session,
 )
 from brain.emotion import engine as emotion_engine
+from brain.emotion import vocabulary, vocabulary_access, vocabulary_file
+from brain.emotion.engine_state_names import run_state_names_pass
 from brain.health.alarm import compute_pending_alarms
 from brain.health.json_io import Recovery, iter_jsonl, read_json
 from brain.health.parse_failures import count_recent as count_recent_parse_failures
@@ -146,23 +156,37 @@ def _validate_path_session_id(session_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def ensure_persona_vocabulary_loaded(persona_dir: Path, *, store: MemoryStore) -> None:
+def ensure_persona_vocabulary_loaded(persona_dir: Path, *, store: MemoryStore) -> bool:
     """Load the persona emotion vocabulary into the process-global registry at startup.
+
+    Returns True when her vocabulary has loaded: the load returned, and it did not have to reset a corrupt file to the empty
+    default without rebuilding it from memories (a missing file of a fresh persona counts as loaded). False when the load raised or
+    ended in that reset. The check on `emotion_state.json` (#801 section 7) runs only after a True; the twin merge below does not
+    change the answer.
 
     Idempotent — re-registering emotions is a no-op. Mirrors the supervisor tick
     load (brain/bridge/supervisor.py ~line 639), but called at bridge startup so
     the chat path never reads emotions with an empty vocab during the ~15-min window
     before the first supervisor tick fires.
 
+    The load itself (the bridge is the owner here, `vocabulary.set_bridge_owner(True)` came first) removes any entry her file holds for
+    a core feeling (#801 section 8; a second start finds none) and then merges two entries whose names tidy the same under the
+    spelling that comes first in the file (#801 section 3), both through the shared writer (`vocabulary_file.clean_owner_file`, run by
+    the loader on what it read, #803 step 15). A load that failed skips both.
+
     Missing file → silent no-op (fresh personas have no vocabulary file yet).
     Any exception → logged and swallowed so bridge startup is never blocked.
     """
+    loaded = False
     try:
-        from brain.emotion.persona_loader import load_persona_vocabulary
+        from brain.emotion.persona_loader import load_persona_vocabulary_with_anomaly
 
-        load_persona_vocabulary(persona_dir / "emotion_vocabulary.json", store=store)
+        path = vocabulary_file.vocabulary_path(persona_dir)
+        _count, anomaly = load_persona_vocabulary_with_anomaly(path, store=store)
+        loaded = anomaly is None or anomaly.action != "reset_to_default"
     except Exception:
         logger.exception("startup persona-vocabulary load skipped")
+    return loaded
 
 
 async def _drain_emotion_engine(persona_dir: Path) -> None:
@@ -180,6 +204,32 @@ async def _drain_emotion_engine(persona_dir: Path) -> None:
         )
     except cli_throttle.ShutdownDeferred:
         logger.info("emotion drain not run: the bridge is stopping; the queue is left for the next drain")
+
+
+def _start_pass2_drain(s: BridgeAppState) -> None:
+    """Start pass 2's own short-lived thread when the saved queue has work (blocking: one file-locked read).
+
+    Only a bridge with its background threads on starts it (`pass2_drain_enabled`: never the test-hook bridge or a bridge built
+    with background threads off). A counted task through `start_tracked_thread`, which starts nothing once the stop has begun."""
+    if not s.pass2_drain_enabled or pass2_queue.queue_length(s.persona_dir) == 0:
+        return
+    shutdown_progress.start_tracked_thread(
+        "pass-2 drain",
+        lambda: pass2_queue.drain_in_own_thread(s.persona_dir),
+        name="pass2-drain",
+        daemon=True,
+    )
+
+
+async def _start_pass2_drain_after_reply(s: BridgeAppState) -> None:
+    """After a reply was sent: start pass 2's thread if that reply (or an earlier one) left work queued, off the event loop.
+
+    Like `_drain_emotion_engine`, only the success path calls it (a turn that failed after queuing work waits for the next
+    reply or the next start), and a refusal after the stop began is not an error (the queue stays saved)."""
+    try:
+        await tracked_to_thread("pass-2 start", _start_pass2_drain, s)
+    except cli_throttle.ShutdownDeferred:
+        logger.info("pass-2 thread not started: the bridge is stopping; the queue is left for the next start")
 
 
 def _now() -> str:
@@ -216,6 +266,17 @@ def _word_chunks(text: str) -> list[str]:
     Each chunk sent verbatim so reassembly == original text.
     """
     return re.findall(r"\S+|\s+", text)
+
+
+def _remember_protected(persona_dir: Path) -> None:
+    """Bridge start (#704, S5): remember both file guards' protected folders once, so one seen here and moved before any
+    guard check is still known. Runs in a worker thread (S20). Never raises."""
+    try:
+        from brain.files import protected_memory, read_guard, write_guard
+
+        protected_memory.remember([*write_guard.protected_folders(persona_dir), *read_guard.protected_folders(persona_dir)])
+    except Exception:  # noqa: BLE001 - a start step must not stop the bridge
+        logger.warning("bridge start: could not remember the protected folders", exc_info=True)
 
 
 async def _idle_watcher(state: BridgeAppState, idle_shutdown_seconds: float) -> None:
@@ -1112,6 +1173,31 @@ class SearchMemoriesReq(BaseModel):
     order: Literal["relevance", "age"] = "relevance"
 
 
+class VocabularyAddItem(BaseModel):
+    """One name for POST /vocabulary/add, with the entry fields its caller wants (any other key is ignored)."""
+
+    name: str
+    fields: dict[str, Any] | None = None
+
+
+class VocabularyAddReq(BaseModel):
+    """Wire body for POST /vocabulary/add (#801 section 5): the names of one memory or batch."""
+
+    items: list[VocabularyAddItem]
+
+
+class VocabularyLookupReq(BaseModel):
+    """Wire body for POST /vocabulary/lookup (#801 section 5): a list of names, or "all"."""
+
+    names: list[str] | Literal["all"]
+
+
+def _vocabulary_add_blocking(persona_dir: Path, req: VocabularyAddReq) -> dict:
+    """Run the batch through the shared writer (the bridge is the owner); blocks on the vocabulary file's lock."""
+    results = vocabulary_access.add_local(persona_dir, [(item.name, item.fields) for item in req.items])
+    return {"results": [vocabulary_access.result_to_wire(r) for r in results]}
+
+
 class ChatHistoryEntry(BaseModel):
     """One turn surfaced to the renderer.
 
@@ -1182,6 +1268,8 @@ class BridgeAppState:
     # #456 (Q6): the supervisor's state ("running" / "restarted" / "failed" ...), shown on /health and /persona/state.
     supervisor_status: Any | None = None
     migration_thread: Any | None = None  # compaction-backlog-migration (None when background threads are off)
+    # True only on a bridge with background threads on (not the test-hook bridge): replies may start pass 2's own thread.
+    pass2_drain_enabled: bool = False
     auth_token: str | None = None
     shutdown_controller: BridgeShutdownController | None = None
     # #523: the one in-flight launch decision of GET /sessions/active (``_shared_sessions_active_task``); None when idle.
@@ -1421,11 +1509,19 @@ def build_app(
         # emotions for ~15 min after launch (until the supervisor heartbeat tick
         # fires for the first time). Uses a short-lived store — no persistent
         # handle held on app.state per HA hardening rule.
+        # This process owns her vocabulary from here on (#801 section 5): lookups run on the registry, and the add route and
+        # every change run the shared writer here. Cleared when the bridge stops.
+        vocabulary.set_bridge_owner(True)
         _vocab_store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
         try:
-            ensure_persona_vocabulary_loaded(persona_dir, store=_vocab_store)
+            _vocabulary_loaded = ensure_persona_vocabulary_loaded(persona_dir, store=_vocab_store)
         finally:
             _vocab_store.close()
+
+        # The check on the feeling names in emotion_state.json (#801 section 7): once per start, only after her vocabulary has
+        # loaded (a failed load drops nothing), before the start-up drain below. It never raises.
+        if _vocabulary_loaded:
+            run_state_names_pass(persona_dir)
 
         # No emotion-engine switch-over here (S107): the starter runs the rebuild as its own process before this bridge starts, so a
         # bridge started around the supervisor (python -m brain.bridge.runner) starts on the saved state.
@@ -1489,7 +1585,11 @@ def build_app(
         # Floor bootstraps (name-recall fix S85, revised; spec §2): the cosine
         # (S91: only the COSINE one) bootstrap floor is computed ONCE per
         # process, here at process start, on a daemon thread off every reply
-        # path (recall only peeks the caches). Until it finishes, the no-rerank
+        # path (recall only peeks the caches). That thread also builds the
+        # embedding model (its 2.2 GB download) whenever it is not built, floor
+        # or no floor (#833): `enable_background_embedding_build` below makes
+        # every other caller in this process take its keyword fallback until it
+        # is built instead of waiting. Until the floor exists, the no-rerank
         # path renders keyword results only. The RERANK floor bootstraps on
         # first need in the background; a failed bootstrap is retried in the
         # background on each incoming message (`respond()`, S92) and at the
@@ -1503,6 +1603,7 @@ def build_app(
                 from brain.bridge import cli_throttle as _cli_throttle
                 from brain.memory import floor_startup as _floor_startup
 
+                _floor_startup.enable_background_embedding_build(persona_dir)
                 app.state.bridge.floor_bootstrap_thread = _floor_startup.start_background(
                     persona_dir,
                     activity_marker=_cli_throttle.chat_activity_marker,
@@ -1587,6 +1688,18 @@ def build_app(
             app.state.bridge.supervisor_thread = sup_thread
             if hooks is not None:
                 hooks["start_tasks"](persona_dir)
+            else:
+                # Pass 2 runs on its own short-lived thread per reply; replies may start it from here on. One start now
+                # takes a leftover of an earlier run (or of `nell chat --no-bridge`), which would otherwise wait for the
+                # next reply.
+                app.state.bridge.pass2_drain_enabled = True
+                try:
+                    _start_pass2_drain(app.state.bridge)
+                except Exception:  # noqa: BLE001 - an optional leftover drain must never keep the bridge from starting
+                    logger.exception("pass-2 leftover drain not started; the queue stays saved")
+
+        # #704: remember the protected folders once at start, off the event loop (the lock wait must not block it)
+        await asyncio.to_thread(_remember_protected, persona_dir)
 
         # Idle-shutdown watcher (only if requested)
         idle_task = None
@@ -1636,6 +1749,7 @@ def build_app(
 
             # 5. Clear publisher
             events.set_publisher(None)
+            vocabulary.set_bridge_owner(False)
             logger.info("bridge stopped persona=%s", persona_dir.name)
 
     app = FastAPI(title="companion-emergence bridge", version="0.1.0", lifespan=lifespan)
@@ -1810,6 +1924,8 @@ def build_app(
             # #246: the brain's CLI login state — "expired" means background LLM
             # calls are backed off and the app should offer re-authorisation.
             "provider_auth": provider_auth.state(),
+            # #799: today's home-wide count of background model calls (0 with no file or a bad one; never raises).
+            "background_calls_today": call_counter.today_total(),
             "overlay": None if running is None else {
                 "commit": running["commit"], "brain_version": running["brain_version"],
                 "bundle_match": running["bundle_match"]},
@@ -3025,6 +3141,18 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         return await tracked_to_thread("memory search", _search_memories_blocking, s.persona_dir, req)
 
+    # ── POST /vocabulary/lookup and /vocabulary/add: the bridge owns her vocabulary (#801 section 5) ──
+    @app.post("/vocabulary/lookup", dependencies=[Depends(require_http_auth)])
+    async def vocabulary_lookup_endpoint(req: VocabularyLookupReq) -> dict[str, Any]:
+        # The owner's reload can wait on the vocabulary file's lock (up to seconds), so it runs off the event loop like the add route.
+        found = await tracked_to_thread("vocabulary lookup", vocabulary_access.lookup_local, req.names)
+        return {"entries": [vocabulary_access.found_to_wire(raw, entry) for raw, entry in found.items()]}
+
+    @app.post("/vocabulary/add", dependencies=[Depends(require_http_auth)])
+    async def vocabulary_add_endpoint(req: VocabularyAddReq) -> dict[str, Any]:
+        s: BridgeAppState = app.state.bridge
+        return await tracked_to_thread("vocabulary add", _vocabulary_add_blocking, s.persona_dir, req)
+
     # ── POST /chat — JSON one-shot fallback ────────────────────────────────
     @app.post("/chat", dependencies=[Depends(require_http_auth)])
     async def chat(req: ChatReq, background_tasks: BackgroundTasks) -> dict[str, Any]:
@@ -3071,6 +3199,8 @@ def build_app(
             )
             # The emotion engine's drain runs after the response is sent (spec 3.1 S4), and only on this success path.
             background_tasks.add_task(_drain_emotion_engine, s.persona_dir)
+            # Pass 2's own thread for any work this reply queued (it waits for no reply in flight itself).
+            background_tasks.add_task(_start_pass2_drain_after_reply, s)
             return {
                 "session_id": sid,
                 "reply": result.content,
@@ -3326,6 +3456,7 @@ def build_app(
         # lock is released so the next turn does not wait behind a catch-up, and only on the success path.
         if drain_after_close:
             await _drain_emotion_engine(s.persona_dir)
+            await _start_pass2_drain_after_reply(s)
 
     # ── WS /events — server-push only broadcast ────────────────────────────
     @app.websocket("/events")

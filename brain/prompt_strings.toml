@@ -56,7 +56,7 @@ Your output is a JSON object matching this schema:
       "evidence": [{"quote": "VERBATIM substring of a turn", "turn_id": "that turn's id"}]
     }
   ],
-  "addressed_pattern_ids": ["id of any learned pattern you named in your reply"]
+  "addressed_pattern_ids": ["id of any learned pattern the reply named"]
 }
 
 CRITICAL RULES:
@@ -92,9 +92,9 @@ CRITICAL RULES:
    should produce the same canonical_key. Use kebab-case descriptive
    keys like "tone:warm-when-dog".
 
-6. If you named a learned pattern in your reply, list its id in
-   addressed_pattern_ids — only if its phrasing genuinely appears
-   in your reply. If you addressed no patterns, return an empty list.
+6. If the reply named a learned pattern, list its id in
+   addressed_pattern_ids, but only if the pattern's phrasing genuinely
+   appears in the reply. If it addressed no patterns, return an empty list.
 
 Your output is consumed by code that re-validates every quote against
 the source. Fabricated quotes are silently rejected and logged. You
@@ -586,7 +586,7 @@ arc_close_phrase_segments = [
 # module-level _DESCRIBE_SYSTEM. Plain (no interpolation).
 describe_system = '''You write one-line emotion descriptions for an AI companion's emotion vocabulary. Return ONLY a JSON object mapping each name to a single-sentence description.'''
 
-[ingest.emotion_backfill]
+[ingest.emotion_tagger]
 tagger_system_prompt = 'You are an emotion-tagging assistant. Return a JSON object mapping emotion names to intensities (0–10). Omit emotions with intensity 0. Return ONLY the JSON object, no prose, no markdown fences.'
 # _tagger's local prompt segments, in order, reassembled around 2 vars:
 # vocab_str, memory.content -- seg[0] + vocab_str + seg[1] +
@@ -740,7 +740,7 @@ user_message_segments = [
   "  —  ",
   "\n\n=== Recent outbound (last 5 sends + acknowledged_unclear from last 24h) ===\n",
   "\n\n=== Candidates surfaced since last tick ===\n",
-  "\n\n=== Your task ===\nFor each candidate, decide: promote or filter.\nPromote at most 2. The default is filter.\n",
+  "\n\n=== Your task ===\nFor each candidate, decide: promote or filter.\nPromote at most 2. The default is filter.\nReply with only this JSON object and nothing else:\n{\"decisions\": [{\"candidate_index\": 1, \"decision\": \"filter\", \"reason\": \"one short sentence\", \"confidence\": \"high\"}], \"tick_note\": null}\nGive one decision for each candidate. candidate_index is the number in brackets before the candidate. decision is \"promote\" or \"filter\". confidence is \"high\", \"medium\" or \"low\". tick_note is one short sentence about this tick, or null.\n",
 ]
 
 [initiate.review]

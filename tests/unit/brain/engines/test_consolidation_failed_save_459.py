@@ -698,6 +698,22 @@ def test_a_kill_mid_run_loses_nothing_and_the_next_run_finishes_the_batch(person
     assert not (tmp / _PROCESSING).exists() and not (tmp / _SETTLED).exists()
 
 
+def test_a_judge_session_that_fails_to_close_after_a_finished_run_does_not_replace_the_result(persona, monkeypatch, caplog):
+    # The items are all settled when the sessions are closed, so a close error is a cleanup failure, not a failed run.
+    tmp, store, heb, queue = persona
+    _enqueue(queue, A, B)
+
+    def failing_close(_self):
+        raise OSError("the judge process would not close")
+
+    monkeypatch.setattr(cons._JudgeSessions, "close", failing_close)
+    with caplog.at_level(logging.WARNING, logger=cons.logger.name):
+        result = _run(tmp, store, heb, Clf())
+
+    assert result.promoted == 2 and _contents(store) == sorted([A, B])
+    assert any("would not close" in (r.exc_text or "") and r.levelno == logging.WARNING for r in caplog.records)
+
+
 @pytest.mark.slow(reason='1.9 s of CPU in its call phase on a 4-core dev VM, 1.6 s wall (serial run for #540, J12)')
 def test_a_kill_between_the_effect_and_its_settle_record_is_replayed_without_duplicating(persona, monkeypatch):
     # C459-q(3)
@@ -828,14 +844,19 @@ def test_a_deferred_real_haiku_classifier_does_not_promote_unclassified(persona,
     _enqueue(queue, A, B, C)
     provider = _DeferringProvider(refuse="bravo")
 
+    no_tagger = lambda _m: {}  # noqa: E731 — the provider's calls counted below are the judge's only
     with caplog.at_level(logging.INFO):
-        result = run_consolidation(store, persona_dir=tmp, provider=provider, hebbian=heb, reappraiser=_reappraiser)
+        result = run_consolidation(
+            store, persona_dir=tmp, provider=provider, hebbian=heb, reappraiser=_reappraiser, emotion_tagger=no_tagger
+        )
 
     assert _contents(store) == [A]
     assert sorted(_label(e) for e in _unsettled(tmp)) == sorted([B, C])
     assert result.failed == 0
     provider.refuse = "nothing-matches-this"
-    run_consolidation(store, persona_dir=tmp, provider=provider, hebbian=heb, reappraiser=_reappraiser)
+    run_consolidation(
+        store, persona_dir=tmp, provider=provider, hebbian=heb, reappraiser=_reappraiser, emotion_tagger=no_tagger
+    )
     assert _contents(store) == sorted([A, B, C])
     assert len(provider.calls) == 4
 

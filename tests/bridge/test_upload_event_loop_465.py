@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from brain.bridge import shutdown_progress
 from brain.bridge.server import build_app
-from tests.thread_support import finish_threads
+from tests.thread_support import HELD_LOCK_VERDICT_S, HOLD_S, finish_threads
 
 _PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -48,7 +48,7 @@ def test_upload_does_not_block_the_event_loop_and_the_worker_is_counted(
 
     def slow(*args, **kwargs):
         started.set()
-        assert release.wait(30), "the test never released the blocked save"
+        assert release.wait(HOLD_S), "the test never released the blocked save"
         return real(*args, **kwargs)
 
     monkeypatch.setattr(target, slow)
@@ -58,12 +58,12 @@ def test_upload_does_not_block_the_event_loop_and_the_worker_is_counted(
         uploader = threading.Thread(target=_post, args=(client, results, "up", which))
         uploader.start()
         try:
-            assert started.wait(10), "the upload never reached the save"
+            assert started.wait(HELD_LOCK_VERDICT_S), "the upload never reached the save"
             prober = threading.Thread(
                 target=lambda: results.__setitem__("health", client.get("/health"))
             )
             prober.start()
-            prober.join(timeout=5)
+            prober.join(timeout=HELD_LOCK_VERDICT_S)
             # (a) the second request completes while the first is still blocked in the save
             assert not prober.is_alive(), "the event loop is blocked by the upload's save"
             assert results["health"].status_code == 200

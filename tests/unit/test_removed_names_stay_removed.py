@@ -785,6 +785,55 @@ REMOVED: tuple[Removed, ...] = (
             "brain/memory/store.py",
         ),
     ),
+    # --- the predefined `body_grief` feeling (#652) -----------------------------------------------------------------------
+    Removed(
+        names=("body_grief",),
+        why="a feeling like this comes from the kindled naming it herself, so it is not predefined: it left the migrator's canonical personal-emotions list and the body temperature rule; a persona whose memories carry it keeps it as an ordinary feeling through the vocabulary repair",
+        ref="#652 (PR #656)",
+        kind="code",
+    ),
+    # --- the research gate's emotion setting (#653) ------------------------------------------------------------------------
+    Removed(
+        names=("research_emotion_threshold",),
+        why="the research gate asks the emotion engine's own reading of high (`feels_high`) and holds no level of its own, so the setting had no reader and left HeartbeatConfig; an old heartbeat_config.json that still holds the key loads and drops it on the next save",
+        ref="#653 (PR #656)",
+        kind="code",
+    ),
+    # --- the emotion backfill job (#747) -----------------------------------------------------------------------------------
+    Removed(
+        names=(
+            "run_emotion_backfill",
+            "has_emotion_backfill_work",
+            "should_run_emotion_backfill",
+            "EmotionBackfillState",
+            "_make_default_tagger",
+            "has_active_without_emotions",
+            "emotion_backfill",
+            "emotion_backfill_state.json",
+            "emotion_backfill_budget.json",
+        ),
+        why="the emotion backfill is a step of the consolidation gate (a written or recalled memory without feelings is tagged by `tag_if_feelingless`), so the idle job with its cursor, daily cap, pacing, yield-to-chat and two state files is gone; the tagger now lives in brain/ingest/emotion_tagger.py and its prompt-string section is `[ingest.emotion_tagger]`",
+        ref="#747 (PR #656)",
+        kind="code",
+    ),
+    Removed(
+        names=("ingest.emotion_backfill",),
+        why="the tagger's prompt-string section is `[ingest.emotion_tagger]`; the old section name belonged to the removed backfill job",
+        ref="#747 (PR #656)",
+        scope=("brain/prompt_strings.toml", "brain/ingest/emotion_tagger.py"),
+    ),
+    Removed(
+        names=("brain/ingest/emotion_backfill.py",),
+        why="the emotion backfill module was deleted with the job (#747)",
+        ref="#747 (PR #656)",
+        kind="file",
+    ),
+    Removed(
+        names=("emotion_backfill",),
+        why="the app's status label for the removed emotion backfill job (#747)",
+        ref="#747 (PR #656)",
+        scope=("app/src",),
+    ),
     # --- the old max-pool aggregate leaves the writers' off branches (B1 PR 7), so Engine 7 can delete it ----------------
     Removed(
         names=("aggregate_state", "compute_body_state"),
@@ -813,6 +862,183 @@ REMOVED: tuple[Removed, ...] = (
         why="the stop check of the engine-lock wait: the bridge's start-up no longer rebuilds in-process, the rebuild process (`nell supervisor rebuild`) waits for the lock with no stop check and no limit (`_locked_rebuild(wait_for_lock=True)`), so the `stop_requested` parameters, the stopped-while-waiting error and the test stub's `stop_requested_seen` list went (`stop_requested_at`, the bridge's stop time, is a different name)",
         ref="Engine 6 S107 HS8 (#633, Planning B55)",
         kind="code",
+    ),
+    # --- one tidier and one gate for feeling names (#801) ----------------------------------------------------------------------
+    Removed(
+        names=("_is_valid_name", "_INVALID_NAME_CHARS"),
+        why="the growth scheduler's own name check (refused only / \\ { } and empty) is replaced by `vocabulary.gate_name`, the one gate of a feeling name",
+        ref="#801 (draft PR #803), build step 1",
+        kind="code",
+        scope=("brain/growth/scheduler.py",),
+    ),
+    # --- one shared writer of her vocabulary file (#741, #801 step 3) -----------------------------------------------------------
+    Removed(
+        names=("_append_to_vocabulary", "_atomic_write_vocab", "_merge_variant_entries", "_register_from_data", "_vocab_schema_validator", "_default_vocab_factory", "_DEFAULT_VOCAB", "_VOCABULARY_BACKUPS"),
+        why="every change to her vocabulary file goes through `brain/emotion/vocabulary_file.py`: the scheduler's append, the vocabulary repair's atomic write and twin merge (now `merge_twin_entries`), the loader's own register helper, schema validator and default factory, and the swap's bare backup count (the shared `backup_count`) went",
+        ref="#741 / #801 (draft PR #803), build step 3",
+        kind="code",
+    ),
+    Removed(
+        names=("_SEPARATOR_RUN",),
+        why="the tagger's own separator step is removed: `vocabulary.canonical_name` is the one tidier (the same name now lives in `brain/emotion/vocabulary.py`, so the scope is the tagger file alone)",
+        ref="#801 (draft PR #803), build step 1",
+        kind="code",
+        scope=("brain/ingest/emotion_tagger.py",),
+    ),
+    # --- the bridge owns her vocabulary; other readers use the lookup (#801 step 4) ---------------------------------------------
+    Removed(
+        names=("_VOCABULARY_FILENAME", "vocabulary_path", "_StatKey", "_Entry", "_Fault", "_emotions_list", "_classify", "_refresh"),
+        why="the engine's half-life lookup no longer reads her vocabulary file (its stat-key cache, entry classifier and file-name helper went): `VocabularyHalfLives` asks `vocabulary_access.lookup`, and the one join of her file's name to a persona folder is `vocabulary_file.vocabulary_path`",
+        ref="#801 (draft PR #803), build step 4",
+        kind="code",
+        scope=("brain/emotion/engine_files.py",),
+    ),
+    # --- the check on feeling names replaces the old filters (#801 step 5) ---------------------------------------------------
+    Removed(
+        names=("_filter_to_registered", "list_by_emotion", "valid_emotions", "_load_read_only"),
+        why="the registered-name filters of the extractor, the tagger and ingest are replaced by the check on a memory's feeling names (`MemoryStore.checked`, `resolve_emotions`, `vocabulary_access.names_used`), which adds a name that passes the gate; `list_by_emotion` had no caller; the read-only load is the public `vocabulary_access.load_read_only`",
+        ref="#801 (draft PR #803), build step 5",
+        kind="code",
+    ),
+    # --- one spelling of her file's name (#803 step 17) -------------------------------------------------------------------------
+    Removed(
+        names=("_VOCABULARY_FILE",),
+        why="the walker's own copy of her vocabulary file's name went: the name is spelled once, as `vocabulary.VOCABULARY_FILENAME`, and tests/unit/test_vocabulary_bypass_guards.py fails on the literal anywhere else in brain/",
+        ref="#803 step 17 (bypass guards)",
+        kind="code",
+        scope=("brain/health/walker.py",),
+    ),
+    # --- core feelings are never in her file; the #648 swap is gone (#801 step 7) --------------------------------------------------
+    Removed(
+        names=("vocabulary_swap", "run_vocabulary_swap_648", "_SWAPPED_NAMES", "_swap_file", "vocabulary_swap_648.json"),
+        why="the one-time #648 swap of four entries is replaced by section 8 of #801: a core feeling is never written to her vocabulary file, and `vocabulary_file.remove_core_entries` removes any entry the file holds for one at every bridge start-up and in the rebuild step; no marker file is kept, and an old `vocabulary_swap_648.json` is left on disk and never read",
+        ref="#741 / #801 (draft PR #803), build step 7",
+        kind="code",
+    ),
+    # --- the merge of saved feelings is one function over all the twins (#801 step 10) ---------------------------------------------
+    Removed(
+        names=("merge_emotion_states", "_merged_average"),
+        why="saved keys that land on one name are merged by one function over the list of twins (`engine_utils.merge_twin_emotion_states`), not pairwise in file order, so no twin weighs more for its place in the file; the window cut and the per-day run build it shares with `close_days` are `cut_snapshot_window` and `run_record_after`",
+        ref="#741 / #801 (draft PR #803), build step 10 (SV6)",
+        kind="code",
+    ),
+    # --- every process's copy of her vocabulary follows the file (#803 step 15, VC2) ------------------------------------------------
+    Removed(
+        names=("register_entries", "_READ_ONLY_LOADED"),
+        why="every load of her vocabulary file is one exact reload (`vocabulary_file.reload_entries`, `reload`: names the file no longer holds are removed, an unchanged file changes nothing), and the read-only copy's own stat-key dict is folded into the one check every copy goes through (`vocabulary.follow_file`)",
+        ref="#741 / #801 (draft PR #803), build step 15 (VC2)",
+        kind="code",
+    ),
+    # --- the reconcile tool's busy and lock-timeout texts name the file and the wait (#803 m5) -------------------------------------
+    Removed(
+        names=("background work was paused", "something you needed was busy for too long", "another update was saving"),
+        why="the plain ThrottleDeferred row is gone (nothing on the accept, revise or name path raises one: provider.generate raises only ShutdownDeferred and ProviderAuthDeferred, which keep their own earlier rows), and the lock-timeout reason and the state-busy text are the owner-approved texts that name the file and the wait from the lock error's message",
+        ref="#741 / #801 (draft PR #803), m5 strings",
+        scope=("brain/self_model/reconcile.py",),
+    ),
+    # --- body energy as a carried level (#650 step 2): two engine helpers made public ----------------------------------------
+    Removed(
+        names=("_fold_average", "_decay"),
+        why="the running-average fold and the weight ageing of the emotion engine became the public `fold_average` and `decay`, so body energy's long average folds with the engine's own functions instead of a copy; no private alias was left behind",
+        ref="#650 body energy, spec 1.8 (draft PR #655)",
+        kind="code",
+        scope=("brain/emotion/engine_utils.py",),
+    ),
+    # --- body energy as a carried level (#650 step 4): the old computed energy and its inputs ---------------------------------
+    Removed(
+        names=(
+            "_energy_from_flags",
+            "BODY_ENERGY_HIGH_COUNT",
+            "words_written",
+            "count_words_in_session",
+        ),
+        why="the old energy rules (baseline 8, the session-length and words-written drains, the 'more than six feelings high' drain, the rest-need drain and the peace restore) and the word count only they used; energy is the level felt time carries from heartbeat to heartbeat, every reader reads the saved level and passes it to `body_state_from_short` as `energy`",
+        ref="#650 body energy, spec 1.5 and builder note 3 (draft PR #655)",
+        kind="code",
+        scope=("brain", "scripts"),
+    ),
+    Removed(
+        names=("brain/body/words.py",),
+        why="the word counter of the old energy rules was deleted with them (#650)",
+        ref="#650 body energy, spec builder note 3 (draft PR #655)",
+        kind="file",
+    ),
+    Removed(
+        names=("BODY_ENERGY_HEARTBEAT_S",),
+        why="a second copy of the supervisor's heartbeat length that could drift from it; the energy catch-up counts closed time in the supervisor's own `heartbeat_interval_s`, handed in with the other inputs (`EnergyInputs.heartbeat_s`)",
+        ref="#650 body energy, spec 2.5 (draft PR #655)",
+        kind="code",
+        scope=("brain", "scripts"),
+    ),
+    # --- body energy math round (#650 step M1): the funnel is replaced by one curve ------------------------------------------------
+    Removed(
+        names=("BODY_ENERGY_FUNNEL_PIVOT",),
+        why="the funnel (a drop scaled by pivot / level, a rise by level / pivot) is replaced by one curve for every rise and drop, `energy.curve` with `BODY_ENERGY_CURVE_END`; no pivot constant is left",
+        ref="#650 body energy, spec 2.1 and section 6 (math round step M1, draft PR #655)",
+        kind="code",
+        scope=("brain", "scripts"),
+    ),
+    Removed(
+        names=("rise", "drop"),
+        why="the funnel's two factor functions of the energy step; one `curve(level)` scales a rise and a drop alike",
+        ref="#650 body energy, spec 2.1 (math round step M1, draft PR #655)",
+        kind="code",
+        scope=("brain/body/energy.py",),
+    ),
+    # --- body energy math round (#650 step M2): the V pair is replaced by the used-to-feelings rule R -----------------------------
+    Removed(
+        names=("v_lift", "v_drain", "V_lift", "V_drain"),
+        why="the V pair (two multipliers from the ratio of the drain and lift means) is replaced by the used-to-feelings rule R, `UsedTo.rule`, built from `k` and the side she is used to (S87, S91, S123)",
+        ref="#650 body energy, spec 2.2 (math round step M2, draft PR #655)",
+        kind="code",
+        scope=("brain/body/energy.py",),
+    ),
+    # --- body energy math round (#650 step M3): the message modifier and its own base cost replace the mood unit ----------------------
+    Removed(
+        names=("BODY_ENERGY_STEP",),
+        why="the 0.375 unit was the per-heartbeat mood term's size and the message's cost at once; the mood term is gone (the feelings act through the message modifier) and a message's cost is its own `BODY_ENERGY_MESSAGE_COST`, so nothing reads it",
+        ref="#650 body energy, spec section 6 and builder notes 24 and 30 (math round step M3, draft PR #655)",
+        kind="code",
+        scope=("brain", "scripts"),
+    ),
+    # --- body exhaustion removed (#650 step 5) --------------------------------------------------------------------------------
+    Removed(
+        names=("_UNNAMED_EXHAUSTION_FLOOR", "exhaustion_excess", "body_exhaustion"),
+        why="the body exhaustion reading (`max(0, 7 - energy)`) was removed everywhere: energy alone is shown and drives the self-model's unnamed pressure (on at the floor 1.0); `BodyState.exhaustion`, the prompt text, the tool key and the app's bar and override went with it",
+        ref="#650 body energy, spec section 3 (draft PR #655)",
+        kind="code",
+        scope=("brain",),
+    ),
+    # --- pass 2 on its own short-lived thread (#650 bug round step 4, finding 5) -----------------------------------------------
+    Removed(
+        names=(
+            "needs_lull",
+            "exempt_slot_available",
+            "_pass2_run",
+            "_pass2_pause",
+            "_pass2_between_items",
+            "pass2_between_items",
+        ),
+        why="pass 2 is no longer a job of the central pass (#817's run on the central pass's next run, its not-idle exemption and its slot peek went with it): each reply that queued work starts one short-lived thread, `pass2_queue.drain_in_own_thread`, which waits for no reply in flight and for the background slot and never runs the heartbeat",
+        ref="#650 bug round step 4, finding 5 (draft PR #655); L2 item 32",
+        kind="code",
+        scope=("brain",),
+    ),
+    # --- recall queues a re-check only for a memory opened in full (#650 bug round step 6, S72 (b)) ---------------------------
+    Removed(
+        names=("snippet_enqueue_ids", "snippet_ids"),
+        why="recall no longer queues a re-check for a snippet-surfaced memory (a snippet is bumped fractionally, not opened in full; invariant I5): the snippet id list, its parameter on `_bump_active_entries` and its flush went; only `open_memory`'s full-open ids are queued (`SemanticSurfacing.snippet_ids` in semantic_recall.py is another thing)",
+        ref="#650 bug round step 6, S72 (b) (draft PR #655)",
+        kind="code",
+        scope=("brain/chat/prompt.py",),
+    ),
+    # --- the attunement detector sets no timeout of its own (#650 bug round step 7, S79) -----------------------------------
+    Removed(
+        names=("_DETECTOR_TIMEOUT_SECONDS",),
+        why="the detector's own 60 s limit for its live call and backfill: the detector now takes ClaudeCliProvider's default limit like every other Claude call, so no second copy of a limit lives in detector.py",
+        ref="#650 bug round step 7, S79 (draft PR #655)",
+        kind="code",
+        scope=("brain/attunement/detector.py",),
     ),
 )
 

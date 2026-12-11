@@ -78,6 +78,18 @@ def test_missing_required_arg_raises_dispatch_error(tmp_path: Path) -> None:
         dispatch("add_memory", {"content": "hello"}, **ctx)
 
 
+def test_wrong_type_emotion_half_lives_raises_dispatch_error_and_writes_nothing(tmp_path: Path) -> None:
+    """#784 A4 item 1: emotion_half_lives that is not a dict is refused by name, like emotions, before any memory is written."""
+    ctx = _make_ctx(tmp_path)
+    with pytest.raises(ToolDispatchError, match="'emotion_half_lives' must be a dict"):
+        dispatch(
+            "add_memory",
+            {"content": "test", "memory_type": "event", "domain": "self", "emotions": {"love": 9}, "importance": 8, "emotion_half_lives": [9]},
+            **ctx,
+        )
+    assert ctx["store"].count() == 0
+
+
 def test_wrong_type_emotions_raises_dispatch_error(tmp_path: Path) -> None:
     """emotions not a dict raises ToolDispatchError on add_memory."""
     ctx = _make_ctx(tmp_path)
@@ -165,7 +177,7 @@ def test_dispatch_crystallize_soul_creates_crystallization(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 # get_body_state — dispatcher session_hours injection
 # (Bug surfaced 2026-05-17: MCP tool path returned session_hours=0.0,
-#  energy=7, exhaustion=0 even hours into a session, because the
+#  session_hours=0.0 even hours into a session, because the
 #  dispatcher claimed to inject session_hours but never did.)
 # ---------------------------------------------------------------------------
 

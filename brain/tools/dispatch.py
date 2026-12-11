@@ -295,6 +295,12 @@ def dispatch(
                 f"tool '{TOOL_PREFIX_SLOT}add_memory' arg 'emotions' must be a dict, "
                 f"got {type(arguments['emotions']).__name__!r}"
             )
+    if name == "add_memory" and arguments.get("emotion_half_lives") is not None:
+        if not isinstance(arguments["emotion_half_lives"], dict):
+            raise ToolDispatchError(
+                f"tool '{TOOL_PREFIX_SLOT}add_memory' arg 'emotion_half_lives' must be a dict, "
+                f"got {type(arguments['emotion_half_lives']).__name__!r}"
+            )
 
     if name == "get_body_state":
         if "session_hours" in arguments:
@@ -316,8 +322,7 @@ def dispatch(
             # already uses (active-conversation-buffer age), so the
             # brain's self-read matches what the panel shows. Bug
             # surfaced 2026-05-17: without this, get_body_state always
-            # returned session_hours=0.0 + fresh-persona defaults
-            # (energy 7, exhaustion 0) regardless of session age.
+            # returned session_hours=0.0 regardless of session age.
             from datetime import UTC, datetime
 
             from brain.body.session_hours import compute_active_session_hours

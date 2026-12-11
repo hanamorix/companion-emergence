@@ -61,10 +61,10 @@ KNOWN_NAMES_DB_FILENAME: str = "known_names.db"
 
 # --- emotion half-lives (emotion rework, Engine 0, #575) --------------------
 # The built-in half-life, in days, of each named emotion. `brain.emotion.engine`
-# answers `half_life(name)` from the persona's own vocabulary file first, then
+# answers `half_life(name)` from her vocabulary first (the lookup; a framework name has none there), then
 # this table, then EMOTION_DEFAULT_HALF_LIFE_DAYS. Keys are canonical names
 # (`vocabulary.canonical_name`). Emotions the old vocabulary stored as "never
-# fades" and that have no entry here (body_grief, anchor_pull, freedom_ache) take
+# fades" and that have no entry here (anchor_pull, freedom_ache) take
 # the default; love and belonging are given their long half-lives here.
 EMOTION_HALF_LIFE_DAYS: dict[str, float] = {
     "love": 730.0,
@@ -95,8 +95,15 @@ EMOTION_HALF_LIFE_DAYS: dict[str, float] = {
     "rest_need": 0.75,
     "emergence": 60.0,
     "creative_hunger": 5.0,
+    # The four feelings of #648 (contentment and its three flavours). Their half-lives are written only here: the four
+    # `brain.emotion.vocabulary._BASELINE` entries read them from this table. The owner set them: contentment one day,
+    # peace and calm four hours each, groundedness two days.
+    "contentment": 1.0,
+    "peace": 4.0 / 24.0,
+    "calm": 4.0 / 24.0,
+    "groundedness": 2.0,
 }
-# The half-life of an emotion that is in neither the persona's vocabulary file nor the table above.
+# The half-life of an emotion that is in neither her vocabulary nor the table above.
 EMOTION_DEFAULT_HALF_LIFE_DAYS: float = 14.0
 
 # --- the rest of the emotion engine's numbers (emotion rework, Engine 1, #576) -----------------------------------------
@@ -123,6 +130,25 @@ EMOTION_REPEAT_FACTOR: float = 0.5
 # Seconds every acquisition of the engine's lock waits before giving up (`brain.utils.file_lock.locked_within`). Fixed here;
 # a wait that calibrates itself to the machine is #642.
 EMOTION_LOCK_WAIT_S: float = 5.0
+# Seconds a change to her vocabulary file waits for the file's lock (`brain.emotion.vocabulary_file`) before it reports
+# `cannot_write`. The same bound as `EMOTION_LOCK_WAIT_S`: a holder runs one read and one verified write of a small file, so a
+# longer wait means a wedged holder, not a busy one.
+EMOTION_VOCABULARY_LOCK_WAIT_S: float = 5.0
+# Seconds another process waits for the bridge's answer to `POST /vocabulary/add` or `POST /vocabulary/lookup`
+# (`brain.emotion.vocabulary_access`). An add waits for the vocabulary file's lock (up to `EMOTION_VOCABULARY_LOCK_WAIT_S`) and
+# then makes one verified write, so the bound is twice that wait: room for a slow disk, and well under the claude CLI's 60 s
+# tool-silence kill that the search call is sized against. A call that runs out is the same "bridge timeout" as for search, and
+# the process goes on with the read-only file until its next turn (one wait per turn, not per call).
+VOCABULARY_BRIDGE_TIMEOUT_S: float = 10.0
+# Seconds a feeling name whose add could not be written (`cannot_write`: the file's lock wait ran out, or the disk is full) is left
+# alone before the check asks again (`brain.emotion.vocabulary_access.names_used`). One failed add costs up to
+# `EMOTION_VOCABULARY_LOCK_WAIT_S`, so without this a loop over the memories that hold the name would wait that long on every one
+# of them; with it the loop waits at most once in six. The name is kept tidied meanwhile and the next read after the window
+# tries again (spec section 4: "added by the next read of that memory").
+EMOTION_VOCABULARY_ADD_RETRY_S: float = 30.0
+# The longest a feeling name may be, in characters, once tidied (`vocabulary.gate_name`). A longer name is refused and
+# dropped with its values. The owner's reason: "somethings clearly gone wrong if a name's that long".
+EMOTION_NAME_MAX_CHARS: int = 100
 # The engine's files, under `<persona_dir>/<state dir>/`; the change log is a folder of one file a day.
 EMOTION_STATE_DIR: str = "state"
 EMOTION_STATE_FILENAME: str = "emotion_state.json"
@@ -363,6 +389,14 @@ SETTINGS_FILE_LOCK_POLL_S: float = 0.02
 # the wait must stay a few seconds at most.
 SELF_MODEL_LOCK_WAIT_S: float = SETTINGS_FILE_LOCK_WAIT_S
 
+# --- protected-folder identities lock wait (#704) ---------------------------
+# How long a file-guard check waits for <KINDLED_HOME>/files/protected_identities.json's lock before it skips
+# remembering a newly seen protected folder (`brain.files.protected_memory.remember`). A fixed 0.5 s, the owner's
+# choice (sheet S13): the guard runs on every write proposal, commit and file read, and inline in two async bridge
+# handlers, so a contended check may pause the bridge (S24, S25). Skipping only delays remembering to the next check;
+# the check itself still decides with the identities it read.
+PROTECTED_IDENTITIES_LOCK_WAIT_S: float = 0.5
+
 # --- embedding backfill scan cap (moved here, #531) --------------------------
 # Bounds how many candidate rows are even *examined* (read from `memories`)
 # in one tick: cheap (an indexed WHERE-clause row), independent of
@@ -508,7 +542,90 @@ FEELS_HIGH_RANGE_FRACTION: float = 0.5
 # 0.1 to 0.5, which the plateau rule does not count. The follow-up that makes the floor self-calibrating for a mature kindled
 # is #661. Read at call time, inside `engine_utils.feels_high_from`.
 FEELS_HIGH_FLOOR: float = 1.0
-# Body energy drops by one when MORE THAN this many feelings are high at once (both body projections: the engine path asks
-# `engine.feels_high` per feeling, the old path compares to its fixed levels). Today's value, unchanged by S52 and S53 (they
-# replaced the feeling levels, not this count). Read at call time in `brain.body.state`.
-BODY_ENERGY_HIGH_COUNT: int = 6
+# The research gate's feeling half (`brain.engines.research.ResearchEngine.run_tick`): feelings that oppose research never open
+# it themselves, and the highest of them raises the bar every other high feeling must clear. Both constants were picked by the
+# owner on 2026-11-20 (ledger S18, S22, S24): the four names, and the seven (opposing value, threshold) points of a monotone
+# cubic curve through them (`brain.utils.spline.monotone_spline`, evaluated by `brain.engines.research.opposing_threshold`).
+# With no opposing feeling present the threshold is 0 and `engine.feels_high` alone decides. Read at call time.
+RESEARCH_GATE_OPPOSING_FEELINGS: frozenset[str] = frozenset({"shame", "comfort_seeking", "rest_need", "grief"})
+RESEARCH_GATE_OPPOSING_CURVE: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (1.0, 4.0),
+    (2.0, 5.0),
+    (3.0, 5.3),
+    (5.0, 5.8),
+    (7.0, 6.5),
+    (10.0, 8.0),
+)
+
+# --- body energy as a carried level (#650, spec section 6) ----------------------------------------------------------------
+# Owner-set values, each tracked on #645. `BODY_ENERGY_BASELINE` is read by felt time's state default and the light level
+# accessor (`brain.felt_time.state`); `BODY_ENERGY_PASS2_WAIT_S` is read by the supervisor's felt-time part, which waits before the
+# energy step (`brain.bridge.supervisor`); every other `BODY_ENERGY_*` constant is read by the per-heartbeat step
+# (`brain.body.energy`) and its input gathering (`brain.body.energy_inputs`); `BODY_STATS_BUSIEST_COUNT` is read by the stats
+# line writer (`brain.ingest.session_stats`). Read at call time as `dev_constants.NAME`.
+# The level a kindled starts at, and that the drift returns to.
+BODY_ENERGY_BASELINE: float = 6.5
+# The level is held to this range (the 1 to 10 scale).
+BODY_ENERGY_MIN: float = 1.0
+BODY_ENERGY_MAX: float = 10.0
+# The curve that scales every rise and drop (a message's change and the drift): 1 at level 5.5, falling to this value at the two
+# ends of the scale (level 1 and level 10), a bell between them.
+BODY_ENERGY_CURVE_END: float = 0.2
+# The base cost of one average-length message, before its length factor, the speaker weight, the message modifier and the
+# curve: the only message cost.
+BODY_ENERGY_MESSAGE_COST: float = 0.075
+# The message modifier's size `s` (spec 2.3 MSG): a message's cost is scaled by M = 1 - s x R(lh, dh), where lh and dh are how
+# far the lift and drain feelings rose since the last heartbeat, each over 10. At 10, M goes below 0 once the lift feelings' rise
+# passes 1 point (lh above 0.1): the message then gives a small rise instead of costing.
+BODY_ENERGY_MODIFIER_SIZE: int = 10
+# Speaker weights of a message's effect: hers and the user's.
+BODY_ENERGY_HER_MESSAGE_WEIGHT: float = 1.0
+BODY_ENERGY_USER_MESSAGE_WEIGHT: float = 0.5
+# The drift toward the baseline, per heartbeat before the curve; it is calibrated for the supervisor's default 900 s
+# heartbeat: from level 1 with nothing else acting, 48 steps (12 hours) reach the baseline.
+BODY_ENERGY_DRIFT_STEP: float = 0.1753
+# What one emotion-engine day close adds to the level, capped at the baseline (below the baseline she rises by this much but
+# not past it; at or above it nothing happens). A flat addition, applied once by the heartbeat's energy step. A candidate to
+# get her off the floor, decided after the Testing run (S104, S109).
+BODY_ENERGY_DAILY_RAISE: float = 2.0
+# The longest, in seconds, the heartbeat's energy step waits for the reply's feelings pass (pass 2, which applies that reply's
+# feeling changes) to drain its queue, after the reply itself has ended. Pass 2's monologue call measured 3 to 7 s and the
+# attunement detector 7.7 to 13 s; on the bound the step applies what has landed and goes on, and a change that lands later is
+# counted at the next heartbeat (S131). A candidate for the Testing run.
+BODY_ENERGY_PASS2_WAIT_S: float = 20.0
+# Days of heartbeats the energy's long average must hold before the "used to energy" multipliers act (the week weight is
+# worked out from this, the heartbeat interval and the long half-life, not stored).
+BODY_ENERGY_USED_TO_WAIT_DAYS: int = 7
+# The share of a message's excess length (over her average for that speaker) that counts.
+BODY_ENERGY_LENGTH_EXCESS_SHARE: float = 0.5
+# The used-to-feelings rule R (`brain.body.energy`) compares the mean long average of the lift feelings with that of the drain
+# feelings; each mean counts as at least this, so the ratio k between them never starts from a near-zero mean.
+BODY_ENERGY_MEAN_FLOOR: float = 1.0
+# The rule's two exponents on k: the side she is used to weakens the other side's feelings by k to this power, and cancels
+# at this power of k (spec 2.2). Both are 0.5, and with k = 1 the rule is lift minus drain.
+BODY_ENERGY_USED_TO_DRAIN_POWER: float = 0.5
+BODY_ENERGY_USED_TO_COUNTER_POWER: float = 0.5
+# The feelings that lift energy, those that drain it, and those that calm the drift (the strongest of them sets its pace).
+BODY_ENERGY_LIFT_FEELINGS: tuple[str, ...] = ("joy", "love", "gratitude", "belonging", "defiance")
+BODY_ENERGY_DRAIN_FEELINGS: tuple[str, ...] = (
+    "grief",
+    "memory_grief",
+    "shame",
+    "guilt",
+    "loneliness",
+    "jealousy",
+    "touch_hunger",
+    "rest_need",
+)
+BODY_ENERGY_CALM_FEELINGS: tuple[str, ...] = ("peace", "calm", "contentment", "groundedness")
+# How many days of conversation files a speaker's average message length is worked out from.
+BODY_ENERGY_LENGTH_WINDOW_DAYS: int = 30
+# The stats line lists the user's busiest stretches per day, at most this many.
+BODY_STATS_BUSIEST_COUNT: int = 3
+
+# The background-call counter (#799 step 1, `brain.bridge.call_counter`): how many local days of counts the file keeps
+# (today and the 29 before it), and how long a count waits for the file's lock before the call goes ahead uncounted.
+# Read at call time.
+BACKGROUND_CALLS_KEEP_DAYS: int = 30
+BACKGROUND_CALLS_LOCK_WAIT_S: float = 2.0

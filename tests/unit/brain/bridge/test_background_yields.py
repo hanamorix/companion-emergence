@@ -237,7 +237,7 @@ def test_research_defers_when_chat_active(tmp_path):
         result = engine.run_tick(
             trigger="manual",
             dry_run=False,
-            days_since_human_override=2.0,  # satisfy gate: days_since >= 1.5
+            days_since_human_override=2.0,  # opens the default gate (1.5 days)
         )
 
         assert provider.call_count == 0, "provider.generate must not be called while chat is active"
@@ -371,7 +371,7 @@ def _promote_all(candidates, *, deps):
     from brain.initiate.d_call_schema import DCallRow, make_d_call_id
     from brain.initiate.reflection import DDecision, DReflectionResult
 
-    decisions = [DDecision(i, "promote", "stub", "high") for i in range(len(candidates))]
+    decisions = [DDecision(i, "promote", "stub", "high") for i in range(1, len(candidates) + 1)]
     result = DReflectionResult(decisions=decisions, tick_note=None)
     dcall = DCallRow(
         d_call_id=make_d_call_id(deps.now),

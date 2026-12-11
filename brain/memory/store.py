@@ -20,12 +20,12 @@ import re
 import sqlite3
 import sys
 import uuid
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import numpy as np
 
@@ -34,6 +34,9 @@ from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
 from brain.utils.sqlite_open import OpenProfile, close_on_error, open_store_connection
 from brain.utils.time import lenient_utc
+
+if TYPE_CHECKING:
+    from brain.emotion.vocabulary_access import FeelingsCheck
 
 logger = logging.getLogger(__name__)
 
@@ -151,8 +154,9 @@ def _merge_emotions(target_emotions: dict, cand_emotions: dict) -> dict[str, flo
     """
     from brain.emotion.engine_utils import resolve_emotions
 
-    merged = resolve_emotions(target_emotions)
-    for name, value in resolve_emotions(cand_emotions).items():
+    # "tidy": a merge moves feelings the rows already hold, so it makes no check on her vocabulary (spec section 6: rows keep their keys).
+    merged = resolve_emotions(target_emotions, check="tidy")
+    for name, value in resolve_emotions(cand_emotions, check="tidy").items():
         merged[name] = (merged[name] + value) / 2 if name in merged else value
     return merged
 
@@ -1326,8 +1330,65 @@ class MemoryStore:
                 self._conn.rollback()
             raise
 
-    def create(self, memory: Memory, *, fold: bool = True) -> str:
+    def checked_emotions(self, emotions: dict[str, Any], *, half_lives: Mapping[str, float | None] | None = None) -> dict[str, Any]:
+        """The map of feelings checked against her vocabulary (see `checked`): the names to store, under her spellings, with their values.
+
+        `half_lives` maps a raw name to the half-life a NEW name is added with (#784 A4 item 1); see `checked_emotions_report`."""
+        if not emotions:
+            return emotions
+        return self.checked_emotions_report(emotions, half_lives=half_lives).kept
+
+    def checked_emotions_report(
+        self, emotions: Mapping[str, Any], *, half_lives: Mapping[str, float | None] | None = None
+    ) -> FeelingsCheck:
+        """`checked_emotions` with the names it dropped (`vocabulary_access.check_feelings_report`). A half-life given for a name she
+        already has is ignored (her entry's stands); one that is not a finite number above 0 or null refuses the name."""
+        from brain.emotion import vocabulary_access
+
+        try:
+            persona_dir: Path | None = self.persona_dir
+        except ValueError:
+            persona_dir = None
+        fields = None
+        if half_lives:
+            # A half-life finds its feeling by tidied name, so "brand-new ache" applies to "Brand New Ache".
+            from brain.emotion.vocabulary import canonical_name
+
+            by_tidied = {canonical_name(k): v for k, v in half_lives.items() if isinstance(k, str)}
+            fields = {
+                raw: {"decay_half_life_days": by_tidied[canonical_name(raw)]}
+                for raw in emotions
+                if isinstance(raw, str) and canonical_name(raw) in by_tidied
+            }
+        return vocabulary_access.check_feelings_report(persona_dir, emotions, fields)
+
+    def checked(self, memory: Memory) -> Memory:
+        """The memory with its feelings checked against her vocabulary (spec section 6): the one place a write runs the check.
+
+        Each name is used under the spelling her vocabulary has for it, a new name that passes the gate is added (by the owner, or
+        through the bridge), and a name that cannot be used is dropped with its value; two spellings of one feeling carry their mean
+        (`vocabulary_access.check_feelings`). A memory the check changes in no way is returned as it is. Otherwise a copy comes back
+        with the checked feelings and with `_stored_score` and `_stored_peak` worked out from them, so a dropped name leaves no peak or
+        score behind. An in-memory store has no persona folder, so only this process's registry answers.
+
+        It runs BEFORE any write transaction (it may ask the bridge or take the vocabulary file's lock): called inside a transaction
+        the caller already has open, it runs under that transaction's lock.
+        """
+        kept = self.checked_emotions(memory._stored_emotions)
+        if kept == memory._stored_emotions:
+            return memory
+        from brain.emotion.vocabulary_access import finite_number
+
+        numbers = [float(v) for v in kept.values() if finite_number(v)]
+        return replace(memory, _stored_emotions=kept, _stored_score=float(sum(numbers)), _stored_peak=max(numbers, default=0.0))
+
+    def create(self, memory: Memory, *, fold: bool = True, check_names: bool = True) -> str:
         """Insert a memory. Returns the id. Raises on duplicate id.
+
+        The memory's feelings are checked against her vocabulary first (`checked`), before the write transaction and before the peak
+        is worked out; the engine is told the checked memory. `check_names=False` keeps the names as given: for a write that moves
+        feelings the memory already holds (a restore, an import), which must not lose a name, and for a caller that has just run
+        `checked_emotions` itself (`add_memory`, which gates on the checked feelings) so the check runs once.
 
         A failed write is rolled back when this call opened the transaction it ran in (a transaction the caller already
         had open is left as it was), so a failure does not leave one open for the next writer.
@@ -1364,6 +1425,8 @@ class MemoryStore:
         full backfill reasoning (Stage 2 of the local semantic-retrieval
         build).
         """
+        if check_names:
+            memory = self.checked(memory)
         with self._rolls_back_on_error():
             rowid = self._insert_memory_row(memory)
             self._conn.commit()
@@ -1422,7 +1485,7 @@ class MemoryStore:
         """
         fields: dict[str, Any] = {"content": merged_content}
         if engine_live:
-            fields.update(emotions=_merge_emotions(target._stored_emotions, candidate._stored_emotions), fold=False)
+            fields.update(emotions=_merge_emotions(target._stored_emotions, candidate._stored_emotions), fold=False, check_names=False)
         self.update(target.id, **fields)
 
     def emotion_engine(self) -> Any | None:
@@ -1476,6 +1539,9 @@ class MemoryStore:
         build_embedding_matrix(self.db_path)`) so it is immediately
         recall-visible in this process without waiting for a lazy rebuild.
 
+        In the bridge it never waits for the model's download: while the model
+        is not built it raises `EmbeddingNotReadyError` at once (#833).
+
         Raises on any failure computing/persisting the embedding itself
         (provider/model error, sqlite error) — deliberately NOT fail-soft
         there. The caller decides how to handle a failed embed; e.g.
@@ -1503,7 +1569,7 @@ class MemoryStore:
         """
         from brain.memory import embeddings as embeddings_mod
 
-        provider = embeddings_mod.build_embedding_provider()
+        provider = embeddings_mod.get_ready_embedding_provider()
         vec = provider.embed(content).astype("float32")
         self.write_embedding(memory_id, vec, provider.model_id())
 
@@ -1564,9 +1630,15 @@ class MemoryStore:
         an error clearing/evicting is logged, never raised — a content
         mutation must not fail because embedding bookkeeping failed.
         """
+        from brain.memory import embeddings as embeddings_mod
+
         try:
             self.embed_row(memory_id, content)
             return
+        except embeddings_mod.EmbeddingNotReadyError:
+            # The bridge's background thread is still building the model (#833): clear the stale vector below, the
+            # idle backfill embeds the new text once the model is built.
+            logger.debug("MemoryStore._reembed_or_clear: embedding model not built yet for id=%s", memory_id)
         except Exception:  # noqa: BLE001 — degrade to clear, never raise
             logger.warning(
                 "MemoryStore._reembed_or_clear: embed failed for id=%s — "
@@ -3071,35 +3143,15 @@ class MemoryStore:
         """Return memories of the given type, ordered by created_at desc."""
         return self._list_filter("memory_type", memory_type, active_only, limit)
 
-    def list_by_emotion(
-        self,
-        emotion_name: str,
-        min_intensity: float = 5.0,
-        active_only: bool = True,
-        limit: int | None = None,
-    ) -> list[Memory]:
-        """Return memories where `emotion_name` is present at >= min_intensity."""
-        sql = "SELECT * FROM memories WHERE 1=1"
-        if active_only:
-            sql += " AND active = 1"
-        sql += " ORDER BY created_at DESC"
-        rows = self._conn.execute(sql).fetchall()
-
-        results: list[Memory] = []
-        for row in rows:
-            emotions = json.loads(row["emotions_json"])
-            intensity = emotions.get(emotion_name, 0.0)
-            if isinstance(intensity, (int, float)) and intensity >= min_intensity:
-                results.append(_row_to_memory(row))
-                if limit is not None and len(results) >= limit:
-                    break
-        return results
-
-    def update(self, memory_id: str, *, fold: bool = True, **fields: Any) -> None:
+    def update(self, memory_id: str, *, fold: bool = True, check_names: bool = True, **fields: Any) -> None:
         """Update the given fields on an existing memory.
 
         Accepts: content, memory_type, domain, emotions (dict), tags (list),
         importance, score, last_accessed_at, active.
+
+        `emotions` is checked against her vocabulary first (spec section 6; `checked`, before the write and before the peak is
+        worked out); the engine hook and the peak use the checked map. `check_names=False` keeps the names as given, for a write
+        that moves feelings the row already holds (the consolidation merge).
 
         `fold` is not a field. When true and `emotions` is among the fields, a row that had no emotions and gets some now
         is reported to the emotion engine (`on_emotions_assigned`), once the update, and the re-embed of a changed content,
@@ -3114,6 +3166,8 @@ class MemoryStore:
             raise KeyError(f"Unknown memory id: {memory_id!r}")
         if "content" in fields:
             fields["content"] = carry_date_prefix(before.content, fields["content"])
+        if check_names and fields.get("emotions"):
+            fields["emotions"] = self.checked_emotions(dict(fields["emotions"]))
 
         column_map: dict[str, tuple[str, Any]] = {}
         extra_clauses: list[str] = []
@@ -3923,24 +3977,29 @@ class MemoryStore:
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_memory(row) for row in rows]
 
-    def has_active_without_emotions(self) -> bool:
-        """True when some active memory has an empty stored emotion vector.
+    def list_active_with_strong_feelings(self, min_value: float, min_count: int = 2) -> list[Memory]:
+        """Active memories holding at least `min_count` numeric stored feelings at or above `min_value`, oldest first (`created_at`, then
+        `id`, so tied times come back in one order on every platform).
 
-        The emotion backfill's work probe: it streams only the ``emotions_json`` column and stops at the first empty vector,
-        instead of loading every active row (with its embedding) the way `list_active` does.
+        The vocabulary crystallizer's read (#784 A4 item 4): the filter runs in SQL through `json_each`, so the rows that cannot form a
+        blend are never loaded. Only top-level numbers count; a row whose `emotions_json` is not a JSON object is skipped, not an error.
+        Needs SQLite 3.38 or later (`json_each` in the core); an older SQLite raises `sqlite3.OperationalError`, which the caller handles.
         """
-        cur = self._conn.execute("SELECT emotions_json FROM memories WHERE active = 1")
-        try:
-            for (emotions_json,) in cur:
-                if not json.loads(emotions_json):
-                    return True
-            return False
-        finally:
-            cur.close()
+        # The nested CASE keeps a damaged row away from json_type and json_each (both raise on malformed JSON): SQLite evaluates a
+        # CASE lazily, but promises no order for the terms of a WHERE.
+        sql = (
+            "SELECT * FROM memories m WHERE m.active = 1 "
+            "AND (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(m.emotions_json) THEN "
+            "CASE WHEN json_type(m.emotions_json) = 'object' THEN m.emotions_json ELSE '{}' END ELSE '{}' END) e "
+            "WHERE e.type IN ('integer', 'real') AND e.value >= ?) >= ? "
+            "ORDER BY m.created_at, m.id"
+        )
+        rows = self._conn.execute(sql, (min_value, min_count)).fetchall()
+        return [_row_to_memory(row) for row in rows]
 
     @staticmethod
     def has_stored_emotions(memory: Memory) -> bool:
-        """True when the memory carries any stored emotion (the emotion backfill's emptiness check on a loaded row).
+        """True when the memory carries any stored emotion (the emotion tagger's emptiness check on a loaded row).
 
         A check of whether the row was ever given feelings, not a read of their values: the values go through `memory_feelings`.
         """
@@ -4115,6 +4174,7 @@ class MemoryStore:
             raise RuntimeError("grief touch: cannot write inside an open transaction")
         if self._recent_grief_touch_exists(referent_id, hours):
             return None
+        memory = self.checked(memory)  # before the write lock is taken, and only when a touch will be written
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             if self._recent_grief_touch_exists(referent_id, hours):

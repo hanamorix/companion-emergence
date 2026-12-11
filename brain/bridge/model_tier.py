@@ -120,10 +120,8 @@ _CLAUDE_JOBS: dict[str, tuple[str, str]] = {
         "model.self_model_articulate", "haiku",
         description="The model that puts the kindled's measured self-model into plain sentences.",
     )),
-    # The detector stays on Haiku 4.5, not the `haiku` alias (the alias moves to newer Haiku generations). The dateless id
-    # follows the newest 4.5 snapshot.
     TIER_ATTUNEMENT_DETECTOR: ("model.attunement_detector", tunables.register(
-        "model.attunement_detector", "claude-haiku-4-5",
+        "model.attunement_detector", "haiku",
         description="The model that reads recent turns to notice your current state and recurring patterns.",
     )),
 }
@@ -516,7 +514,13 @@ def build_tier_provider(persona_dir: Path, tier: str) -> Any:
     """
     from brain.bridge.provider import get_provider
 
-    return get_provider(_provider_kind(persona_dir), tier=tier)
+    provider = get_provider(_provider_kind(persona_dir), tier=tier)
+    try:
+        # #799: the background-call counter records this persona for the provider's calls (a passed persona_dir wins).
+        provider._usage_persona_dir = persona_dir
+    except AttributeError:  # a slotted or frozen provider (a test double) is left as it is
+        pass
+    return provider
 
 
 def model_label_for_provider(provider: Any, tier: str) -> str:

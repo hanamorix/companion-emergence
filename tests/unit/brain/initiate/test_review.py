@@ -57,7 +57,7 @@ def _promote_all_reflection_run(candidates, *, deps):
     from brain.initiate.d_call_schema import DCallRow, make_d_call_id
     from brain.initiate.reflection import DDecision, DReflectionResult
 
-    decisions = [DDecision(i, "promote", "test stub", "high") for i in range(len(candidates))]
+    decisions = [DDecision(i, "promote", "test stub", "high") for i in range(1, len(candidates) + 1)]
     result = DReflectionResult(decisions=decisions, tick_note=None)
     dcall = DCallRow(
         d_call_id=make_d_call_id(deps.now),
@@ -333,7 +333,7 @@ def test_run_initiate_review_tick_demotes_filtered_to_draft(tmp_path: Path, monk
 
     def fake_reflection_run(candidates, *, deps):
         result = DReflectionResult(
-            decisions=[DDecision(0, "filter", "private weather", "high")],
+            decisions=[DDecision(1, "filter", "private weather", "high")],
             tick_note=None,
         )
         dcall = DCallRow(
@@ -723,6 +723,24 @@ def test_rest_state_from_energy_active_is_false() -> None:
 
     assert _rest_state_from_energy(_REST_ENERGY_THRESHOLD + 1) is False
     assert _rest_state_from_energy(10) is False
+
+
+@pytest.mark.no_base_failure(
+    reason=(
+        "the function compares whatever number it is given, on the base commit as well; what #650 changed is that every "
+        "caller now passes the unrounded saved level, which tests/unit/brain/test_energy_readers_one_level.py proves "
+        "through the real reader and which does fail on the base"
+    )
+)
+def test_rest_state_from_energy_compares_the_unrounded_level() -> None:
+    """Spec 4: on at 3.0 or below, off at 3.4 (it was on below 3.5 when the level was rounded first)."""
+    from brain.initiate.review import _rest_state_from_energy  # type: ignore[attr-defined]
+
+    assert _rest_state_from_energy(3.0) is True
+    assert _rest_state_from_energy(2.999) is True
+    assert _rest_state_from_energy(3.0001) is False
+    assert _rest_state_from_energy(3.4) is False
+    assert _rest_state_from_energy(3.5) is False
 
 
 def test_rest_state_from_energy_none_is_false() -> None:

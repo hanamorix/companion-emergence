@@ -206,6 +206,9 @@ class JsonRead:
     outcome: Literal["ok", "missing", "defaulted", "restored", "reset"]
     kind: str | None = None
     anomaly: BrainAnomaly | None = None
+    # The stat key (inode, mtime ns, size) of the bytes the "ok" read parsed, taken from the same open handle (`read_bytes_stat`),
+    # so a change between the read and a later stat is never missed. None for every other outcome.
+    sig: tuple[int, int, int] | None = None
 
 
 # --------------------------------------------------------------------------------------------------
@@ -327,7 +330,7 @@ def _read(path, default, recover, expect, validate, fallbacks, waited: bool) -> 
             return JsonRead(default(), "defaulted", "io")
         raise JsonFileError(path, "io", _short(exc)) from exc
     try:
-        return JsonRead(_check(raw, expect, validate), "ok")
+        return JsonRead(_check(raw, expect, validate), "ok", sig=sig)
     except _BadContentError as bad:
         if recover in (Recovery.DEFAULT, Recovery.CONTENT):
             _report(path, bad.kind, bad.cause, "using the default")
@@ -645,13 +648,17 @@ def _quarantine_copy(path: Path, stamp: str) -> Path:
     raise OSError(errno.EEXIST, f"no free quarantine name for {path}")
 
 
+def anomaly_kind_for(read_kind: str) -> str:
+    """The anomaly kind a bad read kind is reported as: empty, malformed and encoding are json_parse_error; shape and schema are
+    schema_mismatch. The one mapping, used by the heal and by a caller that reports damage without healing it."""
+    return "json_parse_error" if read_kind in ("encoding", "empty", "malformed") else "schema_mismatch"
+
+
 def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks) -> JsonRead:
     now = datetime.now(UTC)
     stamp = _filename_safe_timestamp(now)
     likely_cause = _classify_cause(path)
-    anomaly_kind = (
-        "json_parse_error" if bad.kind in ("encoding", "empty", "malformed") else "schema_mismatch"
-    )
+    anomaly_kind = anomaly_kind_for(bad.kind)
     detail = _short_detail(bad.cause)
     chosen_bak, chosen_fallback, walked_corrupt = _pick(path, expect, validate, fallbacks)
 
@@ -1268,10 +1275,39 @@ def append_jsonl(
     An unclean machine stop can leave a just-appended record as NUL bytes (#618), so appends are fsynced unless
     the caller passes ``fsync=False`` with a ``# fsync off:`` comment giving the reason.
     """
-    path = _as_path(path)
+    payload = _payload(records, nonfinite)
+    return _append_payload(_as_path(path), payload, lock=lock, fsync=fsync, on_error=on_error)
+
+
+def append_text(
+    path: Path,
+    text: str,
+    *,
+    lock: Literal["block", "try", "held"] = "block",
+    fsync: bool = True,
+    on_error: Literal["raise", "log"] = "raise",
+) -> int | None:
+    """Append ``text`` (encoded as UTF-8) to a text file in ONE write; return the bytes written, or None if nothing was.
+
+    The text counterpart of :func:`append_jsonl`, for append-only files that are not JSONL (``draft_space.md``, the
+    CLI crash log) (#781). Same lock, torn-tail newline, fsync and ``on_error`` rules: an unclean machine stop can
+    leave a just-appended block as NUL bytes (#618), so appends are fsynced unless the caller passes ``fsync=False``
+    with a ``# fsync off:`` comment giving the reason.
+    """
+    return _append_payload(_as_path(path), text.encode("utf-8"), lock=lock, fsync=fsync, on_error=on_error)
+
+
+def _append_payload(
+    path: Path,
+    payload: bytes,
+    *,
+    lock: Literal["block", "try", "held"],
+    fsync: bool,
+    on_error: Literal["raise", "log"],
+) -> int | None:
+    """The one append path behind :func:`append_jsonl` and :func:`append_text` (lock, torn tail, fsync, errors)."""
     if lock not in ("block", "try", "held"):
         raise ValueError(f"lock must be 'block', 'try' or 'held', not {lock!r}")
-    payload = _payload(records, nonfinite)
     if not payload:
         return 0
     try:
@@ -1293,7 +1329,7 @@ def append_jsonl(
         with stack:
             if not acquired:
                 return None
-            with open(path, "ab+") as fh:
+            with open(path, "ab+") as fh:  # append: ok -- the shared append accessor itself (#781)
                 prefix = b""
                 if _tail_is_torn(fh):
                     prefix = b"\n"

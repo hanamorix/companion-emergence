@@ -252,8 +252,8 @@ class PendingQueue:
         row in place (never a new row).
 
         Single-id convenience wrapper around `enqueue_reappraisals` — see
-        that method if enqueuing more than one id (e.g. every surfaced
-        recall hit in one turn); calling this in a loop reacquires the lock
+        that method if enqueuing more than one id (e.g. every memory
+        opened in full by one recall turn); calling this in a loop reacquires the lock
         and reopens the file once per id.
         """
         self.enqueue_reappraisals([memory_id], source=source)
@@ -263,8 +263,8 @@ class PendingQueue:
         SINGLE `file_lock` + single open + single write (P3 retention
         rework, Change 3 hot-path fix).
 
-        The recall hook (`brain.chat.prompt._build_recall_block`) surfaces
-        up to ~2*limit memory ids per turn and used to call
+        The recall hook (`brain.chat.prompt._build_recall_block`) opens
+        several memories in full in one turn and used to call
         `enqueue_reappraisal` once per id — each call independently
         acquiring the lock and opening/writing the file, i.e. N lock/open/
         write syscalls on the recall hot path. This batches the whole list
@@ -527,8 +527,11 @@ def route_write(store: MemoryStore, mem: Memory, *, source: str) -> str:
     candidate; a bypass type is written straight to ``memories.db``. Locates the
     persona's queue via ``store.persona_dir`` so callers need only the store +
     the Memory they already hold. Returns ``mem.id`` (matching ``store.create``).
+
+    A queued memory's feelings are checked against her vocabulary when it is queued (spec section 6), so a name a bridge-less
+    command must discard never reaches the queue.
     """
     if mem.memory_type in GATE_BYPASS_TYPES:
         return store.create(mem)
-    PendingQueue(store.persona_dir).enqueue(mem, source=source)
+    PendingQueue(store.persona_dir).enqueue(store.checked(mem), source=source)
     return mem.id
