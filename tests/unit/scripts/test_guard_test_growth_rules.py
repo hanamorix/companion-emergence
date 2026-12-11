@@ -702,7 +702,7 @@ def test_render_summary_has_totals_row_and_every_section_with_content():
     assert "| tests/unit/test_x.py | 1 → 3 | 4 → 14 | +10 | −0 |" in text
     assert "| **Total** | 1 → 4 | 4 → 20 | +16 | −0 |" in text
     for heading in (
-        "Flagged (blocks once enforced)",
+        "Flagged (blocks)",
         "Reported (never blocks)",
         "Justified with large_grid",
         "Marker problems",
