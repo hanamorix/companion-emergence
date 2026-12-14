@@ -168,9 +168,9 @@ python scripts/new_tests_fail_on_base.py --base origin/main --workers 0
 
 Every parametrized id is a test the suite collects, runs and reports. A grid that grows with the repository, or crosses several axes, can add hundreds of ids for one idea. The `test growth guard` check (the `test-growth-guard` job in `test.yml`, pull requests only) lists what your PR adds. It collects the whole suite at the merge-base and at the head, counts functions and ids for every test file the PR changes and every other file whose ids changed (a conftest change can grow a file you didn't touch), and writes the result to the job's step summary. A test that was only renamed or moved is matched by its body and isn't counted as new. A file that fails to collect at the merge-base (say, because the PR removed a dependency it imports) is listed as not compared. If the PR changes no file under `tests/`, its growth is shown but never flagged: whoever changed the product didn't write the grid that grew.
 
-**During the trial nothing blocks.** The job is report-only. After the trial, the two flags below will block unless you justify them.
+**The check is red** when a new test raises one of the two blocking flags below without a justification, when a `large_grid` mark is wrong, or when the guard itself fails (it crashes, or it says it can't judge). A failure of its own is red on purpose: a pass would say the growth was checked when it wasn't. The job's log says which of the three it was. If it's the guard, re-run the job; if it fails again, file an issue. A branch that predates the guard gets a notice and passes; one with an old copy of it runs that old copy, so merge main before you argue with a flag.
 
-**The two flags that will block** (on new test functions only, meaning functions with at least one new id):
+**The two flags that block** (on new test functions only, meaning functions with at least one new id):
 
 - **Scanner.** The parametrize values are built at collection time from the repository: the values argument is not a literal list or tuple (or a name bound to one), and it calls `glob`, `rglob`, `iterdir`, `os.listdir`, `os.scandir`, `os.walk`, or a `git ls-files` subprocess, directly or through names and functions defined in the same file, however deep. The same holds for the values the file's `pytest_generate_tests` hook parametrizes, and for the `params` of a fixture defined in the file: every test that takes that argument or fixture is a scanner. Each scanned file adds an id, so the count grows with the repository.
 - **Cross-product.** Two or more parametrize axes, and more ids than the sum of the axis sizes. 2×2 gives 4 ids against 4 and isn't flagged; 2×3 gives 6 against 5 and is. An axis is one `parametrize` decorator (or a parametrized fixture), so a single decorator over a written-out table, such as `parametrize("kind,path", [...])`, is one axis however many names it sets.
@@ -199,7 +199,7 @@ You keep the coverage, you see every failure at once instead of one per id, and 
 def test_provider_round_trips(provider): ...
 ```
 
-The reason and `ids` are mandatory. `ids` is the number of ids the function is granted: its collected ids, as the guard's summary counts them (`4 of 4 ids`). If the grid later grows past it, its flags come back until someone raises the number, so a reviewer sees the growth. Mark the function, not a class, module or `pytest.param`; a `large_grid` mark with no reason, without a whole-number `ids` of at least 1, or on one of those, is a problem the guard reports on its own, and once the guard is enforced a marker problem fails the check just like an unjustified scanner or cross-product flag. A marked flag is listed as an exemption with its reason and count, so it stays visible.
+The reason and `ids` are mandatory. `ids` is the number of ids the function is granted: its collected ids, as the guard's summary counts them (`4 of 4 ids`). If the grid later grows past it, its flags come back until someone raises the number, so a reviewer sees the growth. Mark the function, not a class, module or `pytest.param`; a `large_grid` mark with no reason, without a whole-number `ids` of at least 1, or on one of those, is a problem the guard reports on its own, and it fails the check just like an unjustified scanner or cross-product flag. A marked flag is listed as an exemption with its reason and count, so it stays visible.
 
 **What the guard can't see.** It counts every id, so a grid built any of these ways is still counted and can still be flagged as a cross-product; only the "scanner" label is missed:
 
@@ -217,8 +217,10 @@ When the root `tests/conftest.py` fails to import at base, pytest stops before c
 **Run it locally** (it works in its own temporary git worktrees, so commit first):
 
 ```bash
-python scripts/guard_test_growth.py --base origin/main --head HEAD
+uv run python scripts/guard_test_growth.py --base origin/main --head HEAD --enforce
 ```
+
+Without `--enforce` it prints the same report, but flags and marker problems don't change its exit status.
 
 ## One value, one place: the shared-settings guard
 

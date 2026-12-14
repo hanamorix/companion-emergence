@@ -261,14 +261,13 @@ jobs:
           base="$(git merge-base HEAD "origin/${BASE_REF}")"
           uv run python scripts/new_tests_fail_on_base.py --base "$base" --head HEAD --workers auto
 
-  # #746: the test-growth guard. It lists the tests a PR adds, flags grids built by scanning the repository and
-  # cross-product grids, and reports the rest. Report-only during the trial: `continue-on-error: true` comes off
-  # in the PR that adds `--enforce`. What it flags and how to justify it: CONTRIBUTING.md, "Test growth: keep grids
-  # and scans small". Pull requests only (a push to main has no base to compare with).
+  # #746: the test-growth guard. It lists the tests a PR adds, goes red on grids built by scanning the repository and
+  # on cross-product grids, and reports the rest. Blocking since #856. What it flags and how to justify it:
+  # CONTRIBUTING.md, "Test growth: keep grids and scans small". Pull requests only (a push to main has no base to
+  # compare with).
   test-growth-guard:
     name: test growth guard
     if: github.event_name == 'pull_request'
-    continue-on-error: true
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -289,16 +288,16 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
-      # The step-level continue-on-error keeps a guard crash from showing as a red check during the trial; the
-      # presence check covers open PRs whose branch predates the script (the workflow runs merged with main).
+      # A guard that crashes or can't judge is red too: a pass would claim the growth was checked when it wasn't. The
+      # log says which it was. The presence check covers open PRs whose branch predates the script (the workflow runs
+      # merged with main).
       - name: Run the test-growth guard
-        continue-on-error: true
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           if [ ! -f scripts/guard_test_growth.py ]; then echo "::notice::this branch predates the test-growth guard; merge main to get its report"; exit 0; fi
           base="$(git merge-base HEAD "origin/${BASE_REF}")"
-          uv run python scripts/guard_test_growth.py --base "$base" --head HEAD
+          uv run python scripts/guard_test_growth.py --base "$base" --head HEAD --enforce
 
   # #363: the shipped runtime is Python 3.13 (app/build_python_runtime.sh) but
   # the job above runs 3.12. The bridge tests (threads, sockets, streaming, the
