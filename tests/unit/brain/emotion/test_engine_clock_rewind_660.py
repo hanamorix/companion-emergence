@@ -236,6 +236,11 @@ def _recover(root: Path, backup: EngineState, rows: list[Memory] | None = None, 
     return state_of(persona).emotions["joy"].short
 
 
+@pytest.mark.large_grid(
+    reason="#660: each kind of future entry (memory, showing, mood change) must stay out of the catch-up from a backup "
+    "saved after the correction and from one saved during the jump; the design first got the second case wrong",
+    ids=6,
+)
 @pytest.mark.parametrize("backup", _BACKUPS.values(), ids=_BACKUPS)
 @pytest.mark.parametrize(
     ("rows", "changes"),
