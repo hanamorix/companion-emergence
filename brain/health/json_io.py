@@ -54,6 +54,7 @@ import json
 import logging
 import os
 import shutil
+import time
 import zlib
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
@@ -65,7 +66,6 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from brain.health.anomaly import BrainAnomaly
-from brain.health.attempt_heal import _classify_cause, _filename_safe_timestamp
 from brain.health.jsonl_reader import (
     _JSON_PARSE_ERRORS,
     JsonlLineError,
@@ -76,6 +76,7 @@ from brain.utils.atomic_write import save_bytes_atomic, save_with_backup_text
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, open_read, read_bytes_stat, replace_file, stat_path
 from brain.utils.log_throttle import warn_throttled
+from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -763,6 +764,23 @@ def _restore_missing_locked(path, expect, validate, fallbacks) -> tuple[JsonRead
 
 def _short_detail(exc: object) -> str:
     return str(exc)[:_DETAIL]
+
+
+def _classify_cause(path: Path) -> str:
+    """Heuristic: hand-edit vs disk vs unknown.
+
+    user_edit: mtime within 60s, size < 100KB, content starts with { or [.
+    Otherwise unknown. (No specific disk-error heuristic in v1.)
+    """
+    try:
+        st = path.stat()
+        if time.time() - st.st_mtime < 60 and st.st_size < 100_000:
+            head = path.read_bytes()[:1]
+            if head and head[:1] in (b"{", b"["):
+                return "user_edit"
+    except OSError:
+        pass
+    return "unknown"
 
 
 # --------------------------------------------------------------------------------------------------

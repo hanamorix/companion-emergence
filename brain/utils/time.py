@@ -46,6 +46,7 @@ exception site named above, since those do not route through either helper.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 
 
@@ -69,6 +70,36 @@ def parse_iso_utc(s: str) -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt
+
+
+def _filename_safe_timestamp(now: datetime) -> str:
+    """Build an ISO-like timestamp safe for filenames on every platform.
+
+    `iso_utc(now)` produces strings with `:` (e.g. `2026-04-25T18:30:00.123456Z`),
+    which Windows rejects in filenames. We swap colons for hyphens so the
+    quarantine filename round-trips on POSIX + Windows.
+    """
+    return iso_utc(now).replace(":", "-")
+
+
+# The shape `_filename_safe_timestamp` makes from a UTC datetime: the fraction is absent when the microsecond is 0 and is
+# always six digits otherwise, and the suffix is always `Z`. The hour class stops at 23 because `datetime.fromisoformat`
+# reads `T24:00:00` as midnight of the next day on the Python versions the app supports.
+_FILENAME_SAFE_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3])-[0-5]\d-[0-5]\d(?:\.\d{6})?Z")
+
+
+def parse_filename_safe_timestamp(stamp: str) -> datetime:
+    """The inverse of `_filename_safe_timestamp`: a stamp back to the tz-aware UTC datetime it was made from.
+
+    Strict: only the exact shape `_filename_safe_timestamp` writes is read (the colon form, an offset, a fraction of
+    other than six digits, a stray character, an hour of 24 are all refused). Raises `ValueError` naming the stamp, so a
+    caller that finds a name that is not a stamp (the 14-day sweep, `kept_aside_path`) decides what that means and never
+    gets a wrong date.
+    """
+    if _FILENAME_SAFE_STAMP.fullmatch(stamp) is None:
+        raise ValueError(f"not a filename-safe timestamp: {stamp!r}")
+    date, _, clock = stamp.partition("T")
+    return parse_iso_utc(f"{date}T{clock.replace('-', ':', 2)}")
 
 
 def lenient_utc(value: object) -> datetime | None:

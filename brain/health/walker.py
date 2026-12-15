@@ -11,8 +11,13 @@ from pathlib import Path
 
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
-from brain.health.attempt_heal import _classify_cause
-from brain.health.json_io import JsonFileError, Recovery, anomaly_kind_for, read_json_result
+from brain.health.json_io import (
+    JsonFileError,
+    Recovery,
+    _classify_cause,
+    anomaly_kind_for,
+    read_json_result,
+)
 
 logger = logging.getLogger(__name__)
 

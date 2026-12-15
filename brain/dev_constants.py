@@ -165,6 +165,13 @@ REBUILD_NOTICE_FILENAME: str = "rebuild_notice.json"
 # the PERSONA directory, written at the command's start and removed at its exit, so a start can find and end a command that
 # runs (`engine_files.register_command_run`, `live_command_runs`, `kill.kill_command`).
 COMMAND_RUNS_DIRNAME: str = "command_runs"
+# Folders of the PERSONA directory that hold copies that look live (a kept-aside database set, a plain `.jsonl` copy, a backup),
+# so the JSONL pass and the database walk skip them (#838 spec 5.1, 5.4; `brain.utils.damaged_files`). `damaged_files` holds one
+# subfolder per repair event; `recover-backup-<ts>` is what `nell recover` makes before it restores (a prefix, kept lower case:
+# `is_skipped_dir_name` compares a folded name with it); `backups` holds the daily and weekly copies (#838 spec 7.8).
+DAMAGED_FILES_DIRNAME: str = "damaged_files"
+RECOVER_BACKUP_PREFIX: str = "recover-backup-"
+BACKUPS_DIRNAME: str = "backups"
 
 # --- the one-time x10 fix of small feelings (emotion rework, Engine 6, #584) ------------------------------------------
 # Three memory types hold feelings stored below 1, not on the 0-10 scale: reach-outs and notes (`initiate_outbound`, small

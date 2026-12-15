@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.forgetting import graveyard
 from brain.health.json_io import Recovery, read_json, write_json
@@ -171,7 +172,7 @@ def run_recovery(
     mdata: dict = read_json(p_manifest, default=dict, recover=Recovery.HEAL, expect=dict)
     # backup
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-    backup_dir = persona_dir / f"recover-backup-{ts}"
+    backup_dir = persona_dir / f"{dev_constants.RECOVER_BACKUP_PREFIX}{ts}"
     backup_dir.mkdir(parents=True, exist_ok=True)
     # Her vocabulary file is grown state, not derivable from memories.db
     # alone — back it up alongside the dbs so recover never silently drops a

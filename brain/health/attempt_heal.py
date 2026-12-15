@@ -8,46 +8,19 @@ from __future__ import annotations
 import json
 import logging
 import os
-import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from brain.health.anomaly import BrainAnomaly
+from brain.health.json_io import _classify_cause
 from brain.utils.atomic_write import (
     save_with_backup_text,  # the one writer, used by save_with_backup below
 )
-from brain.utils.time import iso_utc
+from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
-
-
-def _filename_safe_timestamp(now: datetime) -> str:
-    """Build an ISO-like timestamp safe for filenames on every platform.
-
-    `iso_utc(now)` produces strings with `:` (e.g. `2026-04-25T18:30:00.123456Z`),
-    which Windows rejects in filenames. We swap colons for hyphens so the
-    quarantine filename round-trips on POSIX + Windows.
-    """
-    return iso_utc(now).replace(":", "-")
-
-
-def _classify_cause(path: Path) -> str:
-    """Heuristic: hand-edit vs disk vs unknown.
-
-    user_edit: mtime within 60s, size < 100KB, content starts with { or [.
-    Otherwise unknown. (No specific disk-error heuristic in v1.)
-    """
-    try:
-        st = path.stat()
-        if time.time() - st.st_mtime < 60 and st.st_size < 100_000:
-            head = path.read_bytes()[:1]
-            if head and head[:1] in (b"{", b"["):
-                return "user_edit"
-    except OSError:
-        pass
-    return "unknown"
 
 
 def attempt_heal_text(

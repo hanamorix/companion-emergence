@@ -592,7 +592,7 @@ TIDIER_HITS: dict[tuple[str, str], tuple[int, str]] = {
     ("engines/research_notes.py", '_SAFE = re.compile(r"[^A-Za-z0-9._-]")'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("engines/research_notes.py", 'safe = _SAFE.sub("_", interest_id) or "_"'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("update/install.py", 'return re.sub(r"[-_.]+", "-", name).lower()'): (1, "not a feeling name: normalizes a pip requirement name (PEP 503 form)"),
-    ("health/attempt_heal.py", 'return iso_utc(now).replace(":", "-")'): (1, "not a feeling name: a timestamp made safe for a quarantine file name"),
+    ("utils/time.py", 'return iso_utc(now).replace(":", "-")'): (1, "not a feeling name: a timestamp made safe for a quarantine file name"),
     ("memory/known_names.py", "if ch.isalnum():"): (1, "not a feeling name: the text as the full-text index's tokenizer sees it (words of letters and digits), for the known-names search"),
     ("memory/store.py", 'pieces = [p for token in query for p in re.split(r"[^A-Za-z0-9]+", token)]'): (1, "not a feeling name: splits a recall search query into words"),
     ("memory/store.py", 'pieces = re.split(r"[^A-Za-z0-9]+", query)'): (1, "not a feeling name: splits a recall search query into words"),

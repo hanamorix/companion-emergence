@@ -21,12 +21,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 from brain import dev_constants
-from brain.health.attempt_heal import _filename_safe_timestamp
 from brain.health.json_io import Recovery, read_json_result, write_json
 from brain.paths import get_home, home_for_env
 from brain.utils.file_lock import LockTimeoutError, locked_within
 from brain.utils.file_ops import replace_file
 from brain.utils.log_throttle import count_throttled
+from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
 
