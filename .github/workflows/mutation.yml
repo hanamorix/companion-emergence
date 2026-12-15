@@ -122,14 +122,15 @@ jobs:
       # setup.cfg when pyproject.toml has no [tool.mutmut] table. `brain` is the source path so the whole
       # tree is importable; only_mutate narrows what is changed.
       #
-      # mutmut first runs the package's tests once on the unmutated copy and stops at the first failure
-      # (it runs pytest with -x). Some tests cannot pass there: they read the text of brain/ (which holds
-      # mutmut's trampolines in the copy), depend on the repository layout, or look at what is imported
-      # (mutmut itself is in the process). When that first pass fails, the failing tests are listed in
-      # report/excluded-tests.txt (the test mutmut reported, plus on the first retry every test that fails
-      # in a plain full pass of the copy), deselected, and mutmut starts again; at most 6 retries (each
-      # mutmut pass reports one failure, so a package with more order-dependent failures than that ends
-      # red and says so). A test that fails on unmutated code could only "kill" a mutant by accident.
+      # mutmut first runs the package's tests on the unmutated copy, twice in one process (a stats pass,
+      # then a clean pass), and stops at the first failure (it runs pytest with -x). Some tests cannot pass
+      # there. A test that reads the code of brain/ (its text or AST; the copy holds mutmut's trampolines)
+      # carries `reads_source` and is deselected up front (#882). Others depend on the repository layout,
+      # or look at what is imported (mutmut itself is in the process). When either pass fails, the failing
+      # tests are listed in report/excluded-tests.txt (the test mutmut reported, plus on the first retry
+      # every test that fails in a plain full pass of the copy), deselected, and mutmut starts again; at
+      # most 6 retries (each mutmut pass reports one failure, so a package with more order-dependent
+      # failures than that ends red and says so). A test that fails on unmutated code could only "kill" a mutant by accident.
       - name: Run mutmut
         env:
           PACKAGE: ${{ matrix.package }}
@@ -138,7 +139,7 @@ jobs:
           minutes="${MAX_MINUTES:-300}"
           if ! [[ "$minutes" =~ ^[0-9]+$ ]]; then echo "::error::max_minutes must be a number"; exit 1; fi
           mkdir -p report
-          marker_expr='not live and not requires_claude_cli and not integration and not requires_network'
+          marker_expr='not live and not requires_claude_cli and not integration and not requires_network and not reads_source'
           write_config() {
             printf '%s\n' \
               '[mutmut]' \
@@ -167,7 +168,7 @@ jobs:
           while true; do
             timeout "${minutes}m" .venv/bin/python -m mutmut run 2>&1 | tee mutmut-run.log
             rc=${PIPESTATUS[0]}
-            if [ "$rc" != 1 ] || ! grep -q "failed to collect stats" mutmut-run.log || [ "$attempt" -ge 6 ]; then break; fi
+            if [ "$rc" != 1 ] || ! grep -qE "failed to collect stats|Failed to run clean test" mutmut-run.log || [ "$attempt" -ge 6 ]; then break; fi
             attempt=$((attempt + 1))
             echo "First pass on the unmutated copy failed (attempt $attempt); collecting the tests that fail there."
             before="$(wc -l < report/excluded-tests.txt)"

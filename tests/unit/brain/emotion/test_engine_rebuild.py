@@ -250,7 +250,9 @@ def test_a_point_that_raises_midway_is_put_back_as_it_was_and_the_next_point_sti
     monkeypatch.setattr(engine_rebuild, "fold_entry", folds_then_raises)
     broken = row(D[2], emotions={"joy": 6.0, "grief": 3.0}, mid="broken")
     fine = row(D[3], emotions={"sadness": 2.0}, mid="fine")
-    with caplog.at_level(logging.WARNING):
+    # DEBUG, not WARNING: warn_throttled's table is process-wide, so once any earlier run in this process warned
+    # under the same key the line comes at DEBUG (mutmut runs the suite twice in one process, #882).
+    with caplog.at_level(logging.DEBUG):
         state, folded = _run([broken, fine])
     assert folded == {"fine"}
     assert set(state.emotions) == {"sadness"}
