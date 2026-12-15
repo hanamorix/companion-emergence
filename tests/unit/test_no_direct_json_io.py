@@ -67,6 +67,7 @@ decorated function's key. Run ``python tests/unit/test_no_direct_json_io.py
 from __future__ import annotations
 
 import ast
+import functools
 import re
 import sys
 import warnings
@@ -1465,20 +1466,29 @@ def test_cs2_i_the_pinned_name_sets_are_closed() -> None:
     assert REPAIR_HANDOFFS == {"vocabulary_file.repair", "engine_rebuild.rebuild", "engine_rebuild.replay"}
 
 
-def _defined_in_brain(name: str, module_stem: str | None = None):
-    """The def or class nodes called ``name`` in ``brain/`` (only in ``<module_stem>.py`` when one is given)."""
+@functools.cache
+def _brain_defs_by_name() -> dict[str, tuple[tuple[str, ast.Module, ast.AST], ...]]:
+    """Every def or class of ``brain/`` by name, as ``(path, module tree, node)``: one walk of the shared parsed trees per process.
+
+    Walking all of ``brain/`` once per looked-up name used 12 s of CPU in one test (CI's 2 s budget); the lookups share this index.
+    """
     from tests.source_tree import brain_trees
 
-    found = []
+    index: dict[str, list[tuple[str, ast.Module, ast.AST]]] = defaultdict(list)
     for rel, tree in brain_trees().items():
-        if module_stem is not None and Path(rel).stem != module_stem:
-            continue
-        found += [
-            (tree, n)
-            for n in ast.walk(tree)
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name
-        ]
-    return found
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                index[n.name].append((rel, tree, n))
+    return {name: tuple(found) for name, found in index.items()}
+
+
+def _defined_in_brain(name: str, module_stem: str | None = None):
+    """The def or class nodes called ``name`` in ``brain/`` (only in ``<module_stem>.py`` when one is given)."""
+    return [
+        (tree, n)
+        for rel, tree, n in _brain_defs_by_name().get(name, ())
+        if module_stem is None or Path(rel).stem == module_stem
+    ]
 
 
 def _reaches_a_store_open(tree: ast.Module, node: ast.AST) -> bool:
