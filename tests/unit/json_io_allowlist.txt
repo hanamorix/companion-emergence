@@ -1,5 +1,44 @@
 # Allowlist for tests/unit/test_no_direct_json_io.py: today's unmigrated direct JSON file I/O in brain/.
-# path::kind::count   # tag. Format and rules: see that test's docstring. Migration PRs delete or lower entries; nothing is added.
+# path::kind::count   # tag. Format and rules: see that test's docstring. Migration PRs delete or lower entries.
+# The `skip` lines (#838 step 1) are the handlers found today around a shared reader or store opener that neither re-raise nor
+# hand the file to a repair path, each `held: #838 level 2`; the #838 build clears them and the count only goes down.
+# Nothing else is added.
+
+brain/body/energy_inputs.py::skip::3   # held: #838 level 2
+brain/bridge/call_counter.py::skip::3   # held: #838 level 2
+brain/bridge/cli_throttle.py::skip::1   # held: #838 level 2
+brain/bridge/feed.py::skip::4   # held: #838 level 2
+brain/bridge/persona_state.py::skip::2   # held: #838 level 2
+brain/bridge/server.py::skip::6   # held: #838 level 2
+brain/bridge/shutdown_progress.py::skip::1   # held: #838 level 2
+brain/bridge/supervisor.py::skip::7   # held: #838 level 2
+brain/chat/engine.py::skip::1   # held: #838 level 2
+brain/chat/prompt.py::skip::1   # held: #838 level 2
+brain/emotion/engine_files.py::skip::2   # held: #838 level 2
+brain/emotion/vocabulary_file.py::skip::2   # held: #838 level 2
+brain/engines/consolidation.py::skip::1   # held: #838 level 2
+brain/felt_time/__init__.py::skip::2   # held: #838 level 2
+brain/felt_time/chat_log.py::skip::1   # held: #838 level 2
+brain/files/protected_memory.py::skip::3   # held: #838 level 2
+brain/health/jsonl_nul_repair.py::skip::1   # held: #838 level 2
+brain/health/soul_candidate_repair.py::skip::1   # held: #838 level 2
+brain/health/walker.py::skip::2   # held: #838 level 2
+brain/ingest/pipeline.py::skip::1   # held: #838 level 2
+brain/initiate/review.py::skip::3   # held: #838 level 2
+brain/initiate/tools.py::skip::1   # held: #838 level 2
+brain/kindled_link/relationship.py::skip::1   # held: #838 level 2
+brain/memory/floor_startup.py::skip::1   # held: #838 level 2
+brain/memory/known_names.py::skip::1   # held: #838 level 2
+brain/memory/recall_diagnostics.py::skip::1   # held: #838 level 2
+brain/memory/relevance.py::skip::1   # held: #838 level 2
+brain/migrator/companion_emergence.py::skip::1   # held: #838 level 2
+brain/model_migration.py::skip::2   # held: #838 level 2
+brain/notes/runner.py::skip::1   # held: #838 level 2
+brain/recovery/cli.py::skip::1   # held: #838 level 2
+brain/self_model/resolve.py::skip::1   # held: #838 level 2
+brain/tunables.py::skip::2   # held: #838 level 2
+brain/tunables_migration.py::skip::1   # held: #838 level 2
+
 
 brain/bridge/chat.py::not-file-io::1   # not-file: model-reply
 brain/bridge/persona_state.py::read::1   # held: felt-time audit first (Roy 2026-10-14)
