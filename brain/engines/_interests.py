@@ -144,7 +144,7 @@ class InterestSet:
         """
         def _default_factory() -> dict:
             # The bundled default: an absent or corrupt package file is an install bug, so it raises.
-            return read_json(default_path, recover=Recovery.RAISE)
+            return read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
 
         def _schema_validator(data: object) -> None:
             if not isinstance(data, dict) or not isinstance(data.get("interests"), list):
@@ -173,7 +173,7 @@ class InterestSet:
                 "interests file %s not found, using defaults (created automatically as the persona evolves)",
                 path,
             )
-            data = read_json(default_path, recover=Recovery.RAISE)
+            data = read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
             out: list[Interest] = []
             for raw in data.get("interests", []):
                 try:

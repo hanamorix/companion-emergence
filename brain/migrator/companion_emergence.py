@@ -138,7 +138,7 @@ def preflight_companion_emergence(input_dir: Path) -> dict[str, Any]:
         return result
 
     try:
-        config = read_json(config_path, recover=Recovery.RAISE, expect=dict)
+        config = read_json(config_path, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
     except JsonFileError as exc:
         result["errors"].append({
             "code": "bad_persona_config",

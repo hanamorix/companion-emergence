@@ -28,7 +28,7 @@ def extract_interests_from_og(
         raise FileNotFoundError(f"OG interests file not found: {og_interests_path}")
 
     try:
-        data = read_json(og_interests_path, recover=Recovery.RAISE, expect=dict)
+        data = read_json(og_interests_path, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
     except JsonFileError as exc:
         if exc.kind == "io":
             raise  # an unreadable file propagated before; it still does

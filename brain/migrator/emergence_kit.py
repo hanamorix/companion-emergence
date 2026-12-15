@@ -93,7 +93,7 @@ def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
         if not path.is_file():
             continue
         try:
-            data = read_json(path, recover=Recovery.RAISE)
+            data = read_json(path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (migration source)
         except JsonFileError as exc:
             if exc.kind == "io":
                 raise  # an unreadable file propagated before; it still does

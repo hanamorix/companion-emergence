@@ -122,7 +122,7 @@ def migrate_reflex_arcs(
     if og_reflex_engine_path is not None:
         source_arcs: list[dict[str, Any]] = extract_arcs_from_og(og_reflex_engine_path)
     else:
-        default_data = read_json(_default_arcs_path(), recover=Recovery.RAISE)  # bundled: absent/corrupt is an install bug
+        default_data = read_json(_default_arcs_path(), recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled: absent/corrupt is an install bug)
         source_arcs = list(default_data.get("arcs", []))
 
     # 2. Load existing arcs (for idempotency — preserve created_at/created_by).

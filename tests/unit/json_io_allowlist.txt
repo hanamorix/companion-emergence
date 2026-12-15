@@ -2,10 +2,15 @@
 # path::kind::count   # tag. Format and rules: see that test's docstring. Migration PRs delete or lower entries.
 # The `skip` lines (#838 step 1) are the handlers found today around a shared reader or store opener that neither re-raise nor
 # hand the file to a repair path, each `held: #838 level 2`; the #838 build clears them and the count only goes down.
-# Nothing else is added.
+# The `recover:<function>` lines (#838 step 1c, B1) are the reads that hand a damaged file to their caller (`recover=Recovery.RAISE`
+# or `RESTORE`, a strict JSONL read, or such a parameter default) and carry no `# json-io: ok -- <section>` marker, each
+# `held: #838 level 2`; the #838 build clears them and the count only goes down. The key is the function, so a second match in a
+# listed function raises its count and a match in another function is a new line.
 
+brain/attunement/budget.py::recover:_load::1   # held: #838 level 2
 brain/body/energy_inputs.py::skip::3   # held: #838 level 2
 brain/bridge/call_counter.py::skip::3   # held: #838 level 2
+brain/bridge/cli_throttle.py::recover:seed_last_message_from_active_conversations::1   # held: #838 level 2
 brain/bridge/cli_throttle.py::skip::1   # held: #838 level 2
 brain/bridge/feed.py::skip::4   # held: #838 level 2
 brain/bridge/persona_state.py::skip::2   # held: #838 level 2
@@ -14,7 +19,12 @@ brain/bridge/shutdown_progress.py::skip::1   # held: #838 level 2
 brain/bridge/supervisor.py::skip::7   # held: #838 level 2
 brain/chat/engine.py::skip::1   # held: #838 level 2
 brain/chat/prompt.py::skip::1   # held: #838 level 2
+brain/chat/reflection_gate.py::recover:_load::1   # held: #838 level 2
 brain/emotion/engine_files.py::skip::2   # held: #838 level 2
+brain/emotion/persona_loader.py::recover:_load_followed::1   # held: #838 level 2
+brain/emotion/vocabulary_file.py::recover:_note_written_key::1   # held: #838 level 2
+brain/emotion/vocabulary_file.py::recover:_transact::1   # held: #838 level 2
+brain/emotion/vocabulary_file.py::recover:remove_core_entries::1   # held: #838 level 2
 brain/emotion/vocabulary_file.py::skip::2   # held: #838 level 2
 brain/engines/consolidation.py::skip::1   # held: #838 level 2
 brain/felt_time/__init__.py::skip::2   # held: #838 level 2
@@ -32,9 +42,11 @@ brain/memory/known_names.py::skip::1   # held: #838 level 2
 brain/memory/recall_diagnostics.py::skip::1   # held: #838 level 2
 brain/memory/relevance.py::skip::1   # held: #838 level 2
 brain/migrator/companion_emergence.py::skip::1   # held: #838 level 2
+brain/model_migration.py::recover:_clear_persona::1   # held: #838 level 2
 brain/model_migration.py::skip::2   # held: #838 level 2
 brain/notes/runner.py::skip::1   # held: #838 level 2
 brain/recovery/cli.py::skip::1   # held: #838 level 2
+brain/self_model/articulate.py::recover:_load_budget::1   # held: #838 level 2
 brain/self_model/resolve.py::skip::1   # held: #838 level 2
 brain/tunables.py::skip::2   # held: #838 level 2
 brain/tunables_migration.py::skip::1   # held: #838 level 2

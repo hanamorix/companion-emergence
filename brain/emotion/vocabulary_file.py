@@ -126,7 +126,7 @@ def repair(path: Path) -> tuple[JsonRead, int]:
     cannot read the repaired file is logged and left: the file changed, so the next read's stat check reloads.
     """
     try:
-        return read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, validate=validate_schema), 0
+        return read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, validate=validate_schema), 0  # json-io: ok -- 3.9 (repair itself)
     except JsonFileError as damaged:
         if damaged.kind == "io":
             raise
@@ -253,7 +253,7 @@ def reload(path: Path) -> tuple[int, JsonRead]:
     has to retry a sharing violation can make a writer's registry step wait for a moment.
     """
     with _REGISTRY_LOCK, vocabulary.suspended():
-        res = read(path, recover=Recovery.RAISE)
+        res = read(path, recover=Recovery.RAISE)  # json-io: ok -- 3.9 (reload, spec line 90)
         key = _key_of(res)  # before the sync: a read with no key raises with the registry untouched
         count = _match_registry(res.data)
         vocabulary.note_copy_key(path, key)

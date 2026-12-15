@@ -30,7 +30,7 @@ _DEFAULT_PATH = Path(__file__).parent / "default_creative_dna.json"
 
 def _default_factory() -> dict[str, Any]:
     """Return the framework-shipped default. Read from the bundled JSON file."""
-    return read_json(_DEFAULT_PATH, recover=Recovery.RAISE)  # a bundled file: absent or corrupt is an install bug
+    return read_json(_DEFAULT_PATH, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (a bundled file: absent or corrupt is an install bug)
 
 
 def _validate_schema(data: object) -> None:

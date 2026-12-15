@@ -11,7 +11,15 @@ file I/O: a model reply, an HTTP body, a sqlite column, a prompt string), ``lega
 reader or store opener, and whose ``except`` handler neither always raises, nor always calls a repair hand-off, nor carries
 a ``# json-io: ok -- <spec section>`` marker on its ``except`` line or the continuation lines of its header; one count per
 handler; every one is ``held: #838 level 2``
-and the #838 build clears them, so the count only goes down). The count is a ceiling that must also be met exactly
+and the #838 build clears them, so the count only goes down) or ``recover:<function>`` (#838 B1: a read that hands a damaged
+file to its caller: a call passing ``recover=Recovery.RAISE`` or ``Recovery.RESTORE`` to any callee except the JSONL readers
+in ``JSONL_READERS``; a call to one of those readers passing ``strict=True``; a ``recover=Recovery.RAISE``/``RESTORE``
+default in a ``def``, ``async def`` or ``lambda`` signature. ``<function>`` is the dotted qualified name of the enclosing classes and functions,
+``<module>`` at module level, so a second match in a listed function raises its count; a lambda's own default is
+``<enclosing>.<lambda>``, a call inside a lambda body takes the enclosing function's key. A ``# json-io: ok -- <section>``
+marker on the first or last line of the call, or on the lines of the parameter and its default, exempts the site; a
+middle line of a multi-line call does not. The value may also be a conditional with a raising branch, which goes beyond
+B1's literal words and errs toward catching; no site is one today. Held ones are ``held: #838 level 2``). The count is a ceiling that must also be met exactly
 unless the entry is tagged ``incoming: #N`` (a pending PR changes that file: slack either way is allowed, and a
 ``warnings.warn`` says to lower the ceiling and drop the tag once the PR has landed). An untagged entry above the
 observed count FAILS with a message to lower it, so freed slack can never be reused silently (N-3). ``permanent: why``
@@ -37,7 +45,22 @@ clears); a reader call in a nested class body, a decorator or a default argument
 its body, so an outer handler is not counted for a reader call the inner handlers already answer for (even when those
 inner handlers re-raise only some faults); the handlers inside
 ``brain/health/json_io.py`` (``SKIP_FILES``) are not scanned, its line-judging functions are pinned instead
-(``_JSON_IO_LINE_JUDGES``); ``attempt_heal_text`` has no ``try`` handler today and is not a pinned reader. Run ``python tests/unit/test_no_direct_json_io.py
+(``_JSON_IO_LINE_JUDGES``); ``attempt_heal_text`` has no ``try`` handler today and is not a pinned reader.
+
+Accepted edges of the ``recover:`` category (#838 B1; each is also in the commit message): calls are not followed, so a
+swallowing handler around a helper that reads is not seen at the helper's callers (the helper's own literal value is);
+a value passed through a variable at the outermost call (``recover=policy``), likewise ``strict=flag``, ``strict=1`` or a
+``**kwargs`` pass, is not matched (a wrapper's own pass-through is not matched, its callers' literal values are);
+``Recovery["RAISE"]``, a tuple or a ``getattr`` value, and a positional ``Recovery`` value are not matched; a wrapper whose
+signature defaults ``strict=True`` is not matched; ``from m import *`` is not seen; ``functools.partial(iter_jsonl,
+recover=Recovery.RAISE)`` is counted under the callee ``partial`` although the reader runs later; two same-named defs in one
+scope share a key; a kept (marked) site whose caller later stops repairing stays marked; a valid-JSON line the parser cannot
+load stays in the fail-closed set until #646 (S75); ``Recovery`` import names are file-wide, not per scope, and a default
+set by assignment or a class-attribute default is not a signature; one match removed and another added in the same function
+keeps the count. Also not handled (no site today): an aliased JSONL reader name is matched on its alias text; a marker
+text inside a string exempts its line; one marker exempts every match on its line; boolean-operator, walrus and ``**``
+dict values are not matched; two lambdas in one function share a key; calls in a decorator or a default argument take the
+decorated function's key. Run ``python tests/unit/test_no_direct_json_io.py
 --print`` to regenerate the observed counts in allowlist format.
 """
 
@@ -120,6 +143,20 @@ REPAIR_HANDOFFS = {
     "engine_rebuild.rebuild",
     "engine_rebuild.replay",
 }
+# The `recover` category (#838 B1): a call that hands a damaged file to its caller. The JSONL readers are the names a
+# `recover=Recovery.RAISE` or `RESTORE` value is NOT counted on (a JSONL reader skips a damaged line whatever its `recover`);
+# for them a `strict=True` is what counts.
+JSONL_READERS = {
+    "iter_jsonl",
+    "read_jsonl",
+    "iter_jsonl_raw",
+    "read_jsonl_tail",
+    "read_jsonl_from",
+    "iter_jsonl_reversed",
+    "parse_jsonl",
+}
+RAISING_RECOVERY = {"RAISE", "RESTORE"}
+RECOVER_PREFIX = "recover:"
 SKIP_HELD_TAG = "held: #838 level 2"
 MARKER = re.compile(r"#\s*json-io:\s*ok\s*--\s*(\S.*)$")
 NOT_FILE_CLASSES = (
@@ -257,6 +294,9 @@ class _FileScan(ast.NodeVisitor):
             {}
         ]  # per-scope name -> op for `from json import loads as x`
         self.fn_stack: list[ast.AST] = []
+        self.scope_names: list[str] = []  # enclosing class and function names, for the `recover:` key
+        self.recovery_names: set[str] = set()  # file-wide names bound by `from <module> import Recovery [as x]`
+        self._recover_pending: list[tuple[str, set[int], ast.AST | None]] = []
         self.bad_markers: list[int] = []
         self._call_funcs: set[int] = set()
 
@@ -267,6 +307,9 @@ class _FileScan(ast.NodeVisitor):
                 self.module_aliases[-1].add(a.asname or "json")
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for a in node.names:
+            if a.name == "Recovery":
+                self.recovery_names.add(a.asname or "Recovery")
         if node.module == "json":
             for a in node.names:
                 if a.name in JSON_OPS:
@@ -276,9 +319,12 @@ class _FileScan(ast.NodeVisitor):
         self.module_aliases.append(set())
         self.func_aliases.append({})
         self.fn_stack.append(node)
+        self.scope_names.append(node.name)  # type: ignore[attr-defined]
         saved = (getattr(self, "_flow", None), getattr(self, "_fn_node", None))
         self._analyse_function(node)
+        self._recover_defaults(node.args, self._qualname())
         self.generic_visit(node)
+        self.scope_names.pop()
         self._flow, self._fn_node = (
             saved  # a nested function must not replace the enclosing function's flow data
         )
@@ -291,6 +337,19 @@ class _FileScan(ast.NodeVisitor):
 
     def visit_AsyncFunctionDef(self, node: ast.AST) -> None:  # noqa: N802
         self._scoped(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
+        self.scope_names.append(node.name)
+        self.generic_visit(node)
+        self.scope_names.pop()
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:  # noqa: N802
+        self._recover_defaults(node.args, self._qualname() + ".<lambda>")
+        self.generic_visit(node)  # calls in a lambda body take the enclosing function's key
+
+    def visit_Module(self, node: ast.Module) -> None:  # noqa: N802
+        self.generic_visit(node)
+        self._resolve_recover_sites()
 
     # -- per-function data flow (names only) -----------------------------------------------------------------
     def _analyse_function(self, fn: ast.AST) -> None:
@@ -400,7 +459,52 @@ class _FileScan(ast.NodeVisitor):
             )
             if name in LEGACY:
                 self.counts[f"legacy:{name}"] += 1
+        self._recover_call(node)
         self.generic_visit(node)
+
+    # -- the `recover:` category (#838 B1): a read that leaves a damaged file for its caller -----------------------
+    def _qualname(self) -> str:
+        return ".".join(self.scope_names) or "<module>"
+
+    def _recover_call(self, node: ast.Call) -> None:
+        """Remember a call that may match: R1 (a raising `recover=` to a non-JSONL callee) or R2 (`strict=True` to a JSONL reader)."""
+        callee = _callee_text(node)
+        by_name = {k.arg: k.value for k in node.keywords if k.arg}
+        span = {node.lineno, node.end_lineno or node.lineno}
+        if _callee_matches(callee, JSONL_READERS):
+            strict = by_name.get("strict")
+            if isinstance(strict, ast.Constant) and strict.value is True:
+                self._recover_pending.append((self._qualname(), span, None))
+        elif "recover" in by_name:
+            self._recover_pending.append((self._qualname(), span, by_name["recover"]))
+
+    def _recover_defaults(self, args: ast.arguments, key_name: str) -> None:
+        positional = [*args.posonlyargs, *args.args]
+        pairs = list(zip(positional[len(positional) - len(args.defaults) :], args.defaults, strict=True))
+        pairs += [(a, d) for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=True) if d is not None]
+        for arg, default in pairs:
+            if arg.arg == "recover":
+                span = set(range(arg.lineno, (default.end_lineno or default.lineno) + 1))
+                self._recover_pending.append((key_name, span, default))
+
+    def _raising(self, value: ast.AST | None) -> bool:
+        """True for `Recovery.RAISE`/`RESTORE` (the file's own name for `Recovery`, or any `.Recovery.` chain), also under a conditional."""
+        if value is None:  # an R2 strict call: already matched
+            return True
+        if isinstance(value, ast.IfExp):
+            return self._raising(value.body) or self._raising(value.orelse)
+        if isinstance(value, ast.Attribute) and value.attr in RAISING_RECOVERY:
+            base = value.value
+            if isinstance(base, ast.Name):
+                return base.id in self.recovery_names
+            return isinstance(base, ast.Attribute) and base.attr == "Recovery"
+        return False
+
+    def _resolve_recover_sites(self) -> None:
+        # Resolved after the whole module is visited, so an import below its use, or inside another function, still resolves.
+        for key, span, value in self._recover_pending:
+            if self._raising(value) and not self._marked(span):
+                self.counts[RECOVER_PREFIX + key] += 1
 
     # -- the `skip` category: a try around a shared reader whose handler swallows the fault -----------------------
     def visit_Try(self, node: ast.Try) -> None:  # noqa: N802 - ast.NodeVisitor protocol
@@ -554,6 +658,11 @@ def parse_allowlist(text: str) -> dict[tuple[str, str], Entry]:
 
 
 def _route_hint(kind: str) -> str:
+    if kind.startswith(RECOVER_PREFIX):
+        return (
+            "this read hands a damaged file to its caller: move it to CONTENT, HEAL or the walk, or mark the site "
+            "`# json-io: ok -- <spec section>` when its caller repairs or replaces the file"
+        )
     if kind == "skip":
         return (
             "re-raise the fault, or mark the handler `# json-io: ok -- <spec section>`; "
@@ -593,7 +702,7 @@ def compare(
             if n > 0 and (rel, kind) not in allow:
                 hint = (
                     _route_hint(kind)
-                    if kind == "skip"
+                    if kind == "skip" or kind.startswith(RECOVER_PREFIX)
                     else "use brain.health.json_io (or `# json-io: ok -- reason`)"
                 )
                 errors.append(f"{rel}: {n} `{kind}` site(s) not in the allowlist: {hint}")
@@ -986,13 +1095,14 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
             continue
         assert entry.tag.startswith("held:"), f"{rel}::{kind} is neither not-file-io nor held: {entry.tag!r}"
         assert not entry.permanent, f"{rel}::{kind}: permanent entries are in-site markers now"
-        if kind == "skip":
-            assert entry.tag == SKIP_HELD_TAG, f"{rel}::skip: {entry.tag!r}"
+        if kind == "skip" or kind.startswith(RECOVER_PREFIX):
+            assert entry.tag == SKIP_HELD_TAG, f"{rel}::{kind}: {entry.tag!r}"
     assert not any(k == "indirect" for (_r, k) in allow)
 
     # A closed set: a new `held:` entry (or a new in-site marker file) is a decision, so it changes this test too.
     held = {rel for (rel, kind), entry in allow.items() if entry.tag.startswith("held:")}
     assert held == {
+        "brain/attunement/budget.py",
         "brain/body/energy_inputs.py",
         "brain/bridge/call_counter.py",
         "brain/bridge/cli_throttle.py",
@@ -1004,7 +1114,9 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/bridge/supervisor.py",
         "brain/chat/engine.py",
         "brain/chat/prompt.py",
+        "brain/chat/reflection_gate.py",
         "brain/emotion/engine_files.py",
+        "brain/emotion/persona_loader.py",
         "brain/emotion/vocabulary_file.py",
         "brain/engines/consolidation.py",
         "brain/felt_time/__init__.py",
@@ -1028,6 +1140,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/model_migration.py",
         "brain/notes/runner.py",
         "brain/recovery/cli.py",
+        "brain/self_model/articulate.py",
         "brain/self_model/resolve.py",
         "brain/tunables.py",
         "brain/tunables_migration.py",
@@ -1037,10 +1150,19 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
     marked = {rel for rel, text in brain_sources().items() if "# json-io: ok --" in text}
     assert marked == {
         "brain/cli.py",
+        "brain/creative/dna.py",  # #838 B1: the kept recover sites (bundled defaults, migration sources, repair and reload)
+        "brain/emotion/vocabulary_file.py",
+        "brain/engines/_interests.py",
+        "brain/engines/reflex.py",
         "brain/health/log_rotation.py",
         "brain/ingest/buffer.py",
         "brain/initiate/reflection.py",  # #841: d_reason's string escape (owner decision 2026-11-28)
+        "brain/migrator/companion_emergence.py",
+        "brain/migrator/emergence_kit.py",
         "brain/migrator/og.py",
+        "brain/migrator/og_interests.py",
+        "brain/migrator/og_reflex.py",
+        "brain/tunables_migration.py",
         "brain/update/overlay_hook.py",
     }, marked
 
@@ -1419,6 +1541,182 @@ def test_cs2_j_json_io_line_judging_functions_are_pinned_and_one_more_changes_th
     assert _line_judges(source) == _JSON_IO_LINE_JUDGES
     extra = "\n\ndef _my_skip_loop(lines):\n    for line in lines:\n        if classify_line(line).bad:\n            continue\n"
     assert _line_judges(source + extra) != _JSON_IO_LINE_JUDGES
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The `recover:` category (#838 step 1c, B1)
+# ---------------------------------------------------------------------------------------------------------------
+
+_NO_BASE_RECOVER = (
+    "the recover: scanner, its key and its pinned reader set are new test code over unchanged product code, so the base "
+    "passes by design; a scanner that counts nothing fails the positive cases of the recover table in this file"
+)
+_IMP = "from brain.health.json_io import Recovery, read_json\n"
+_RK = "recover:"
+
+
+def _rk(**keys: int) -> dict[str, int]:
+    return {_RK + k.replace("__", "."): v for k, v in keys.items()}
+
+
+_RECOVER_CASES = [
+    # (a) R1: the value, to a json_io reader, a method, a bare local function
+    pytest.param(_IMP + "def f(p):\n    return read_json(p, recover=Recovery.RAISE)\n", _rk(f=1), id="a-raise"),
+    pytest.param(_IMP + "def f(p):\n    return read_json(p, recover=Recovery.RESTORE)\n", _rk(f=1), id="a-restore"),
+    pytest.param(_IMP + "def f(self, p):\n    return self.read(p, recover=Recovery.RAISE)\n", _rk(f=1), id="a-method"),
+    pytest.param(_IMP + "def f(p):\n    return helper(p, recover=Recovery.RESTORE)\n", _rk(f=1), id="a-local-function"),
+    # (b) other values and no recover keyword
+    pytest.param(_IMP + "def f(p):\n    return read_json(p, recover=Recovery.HEAL)\n", {}, id="b-heal"),
+    pytest.param(_IMP + "def f(p):\n    return read_json(p, recover=Recovery.CONTENT)\n", {}, id="b-content"),
+    pytest.param(_IMP + "def f(p):\n    return read_json(p, recover=Recovery.DEFAULT)\n", {}, id="b-default"),
+    pytest.param(_IMP + "def f(p):\n    return read_json(p)\n", {}, id="b-no-recover"),
+    pytest.param(_IMP + "def f(p):\n    return read_json(p, mode=Recovery.RAISE)\n", {}, id="b-other-keyword"),
+    # (c) JSONL readers: recover does not count, strict=True does
+    pytest.param(_IMP + "def f(p):\n    return read_jsonl(p, recover=Recovery.RAISE)\n", {}, id="c-jsonl-raise"),
+    pytest.param(_IMP + "def f(p):\n    return read_jsonl(p, strict=False, recover=Recovery.RAISE)\n", {}, id="c-jsonl-strict-false"),
+    pytest.param(_IMP + "def f(p):\n    return read_jsonl(p, strict=True)\n", _rk(f=1), id="c-jsonl-strict"),
+    pytest.param(_IMP + "def f(p):\n    return jio.iter_jsonl(p, strict=True, recover=Recovery.RAISE)\n", _rk(f=1), id="c-jsonl-strict-raise-once"),
+    pytest.param(_IMP + "def f(p):\n    return foo.read_jsonl_tail_x(p, strict=True)\n", {}, id="c-not-a-reader-name"),
+    pytest.param(_IMP + "def f(p):\n    return foo.read_jsonl_tail(p, 1, strict=True)\n", _rk(f=1), id="c-qualified-reader"),
+    pytest.param(_IMP + "def f(p, flag):\n    return read_jsonl(p, strict=flag)\n", {}, id="c-strict-variable-edge"),
+    pytest.param(_IMP + "def f(p):\n    return read_jsonl(p, strict=1)\n", {}, id="c-strict-int-edge"),
+    pytest.param(_IMP + "def f(p, kw):\n    return read_jsonl(p, **kw)\n", {}, id="c-kwargs-edge"),
+    # (d) strict=True on a non-JSONL callee
+    pytest.param(_IMP + "def f(p):\n    return read_json(p, strict=True)\n", {}, id="d-strict-non-jsonl"),
+    # (e) R3: parameter defaults
+    pytest.param(_IMP + "def f(p, recover=Recovery.RAISE):\n    return p\n", _rk(f=1), id="e-positional"),
+    pytest.param(_IMP + "def f(p, *, recover=Recovery.RESTORE):\n    return p\n", _rk(f=1), id="e-kwonly"),
+    pytest.param(_IMP + "async def f(p, recover=Recovery.RAISE):\n    return p\n", _rk(f=1), id="e-async"),
+    pytest.param(_IMP + "class A:\n    def m(self, recover=Recovery.RAISE):\n        return 1\n", _rk(A__m=1), id="e-method"),
+    pytest.param(_IMP + "def f(recover=Recovery.RAISE, /):\n    return 1\n", _rk(f=1), id="e-posonly"),
+    pytest.param(_IMP + "def f(a, recover=Recovery.RAISE, b=3):\n    return 1\n", _rk(f=1), id="e-later-default"),
+    pytest.param(_IMP + "def f(a=Recovery.RAISE, recover=None):\n    return 1\n", {}, id="e-pairing-not-off-by-one"),
+    pytest.param(_IMP + "def f(*, recover, b=Recovery.RAISE):\n    return 1\n", {}, id="e-kwonly-without-default"),
+    pytest.param(_IMP + "def f(p, recover=Recovery.HEAL):\n    return p\n", {}, id="e-heal-default"),
+    pytest.param(_IMP + "def f(p, mode=Recovery.RAISE):\n    return p\n", {}, id="e-other-parameter"),
+    pytest.param(_IMP + "g = lambda p, recover=Recovery.RAISE: p\n", {_RK + "<module>.<lambda>": 1}, id="e-lambda-module"),
+    pytest.param(_IMP + "def f():\n    return lambda recover=Recovery.RAISE: 1\n", {_RK + "f.<lambda>": 1}, id="e-lambda-in-function"),
+    pytest.param(_IMP + "class A:\n    recover = Recovery.RAISE\n", {}, id="e-class-attribute-edge"),
+    pytest.param(_IMP + "def f(p):\n    policy = Recovery.RAISE\n    return read_json(p, recover=policy)\n", {}, id="e-assignment-edge"),
+    # (f) aliases
+    pytest.param("from brain.health.json_io import Recovery as R\ndef f(p):\n    return read(p, recover=R.RAISE)\n", _rk(f=1), id="f-alias"),
+    pytest.param("from brain.health import json_io\ndef f(p):\n    return read(p, recover=json_io.Recovery.RAISE)\n", _rk(f=1), id="f-module-attribute"),
+    pytest.param("import brain.health.json_io as jio\ndef f(p):\n    return read(p, recover=jio.Recovery.RESTORE)\n", _rk(f=1), id="f-module-alias"),
+    pytest.param("def f(p):\n    return read(p, recover=Other.RAISE)\n", {}, id="f-no-recovery-import"),
+    pytest.param("def f(p):\n    return read(p, recover=Recovery.RAISE)\n", {}, id="f-name-never-imported"),
+    pytest.param("def f(p):\n    return read(p, recover=Recovery.RAISE)\nfrom x import Recovery\n", _rk(f=1), id="f-import-below-use"),
+    pytest.param("def g():\n    from x import Recovery\ndef f(p):\n    return read(p, recover=Recovery.RAISE)\n", _rk(f=1), id="f-import-in-another-function-edge"),
+    pytest.param(_IMP + "def f(p):\n    return read(p, recover=Recovery['RAISE'])\n", {}, id="f-subscript-edge"),
+    pytest.param(_IMP + "def f(p):\n    return read(p, Recovery.RAISE)\n", {}, id="f-positional-edge"),
+    pytest.param("from x import *\ndef f(p):\n    return read(p, recover=Recovery.RAISE)\n", {}, id="f-star-import-edge"),
+    pytest.param(_IMP + "def f(p, strict=True):\n    return read_jsonl(p, strict=strict)\n", {}, id="f-wrapper-strict-default-edge"),
+    pytest.param(_IMP + "import functools\ndef f(p):\n    return functools.partial(iter_jsonl, recover=Recovery.RAISE)\n", _rk(f=1), id="f-partial-counted"),
+    pytest.param(_IMP + "def f(p, x):\n    return read(p, recover=Recovery.RAISE if x else Recovery.HEAL)\n", _rk(f=1), id="f-conditional-first"),
+    pytest.param(_IMP + "def f(p, x):\n    return read(p, recover=Recovery.HEAL if x else Recovery.RESTORE)\n", _rk(f=1), id="f-conditional-second"),
+    pytest.param(_IMP + "def f(p, x):\n    return read(p, recover=Recovery.HEAL if x else Recovery.CONTENT)\n", {}, id="f-conditional-none"),
+    # (h) keys
+    pytest.param(_IMP + "def f(p):\n    a = read(p, recover=Recovery.RAISE)\n    return read(p, recover=Recovery.RESTORE)\n", _rk(f=2), id="h-two-in-one-function"),
+    pytest.param(_IMP + "def f(p):\n    return read(p, recover=Recovery.RAISE)\ndef g(p):\n    return read(p, recover=Recovery.RAISE)\n", _rk(f=1, g=1), id="h-two-functions"),
+    pytest.param(_IMP + "class A:\n    def f(self, p):\n        return read(p, recover=Recovery.RAISE)\ndef f(p):\n    return read(p, recover=Recovery.RAISE)\n", _rk(A__f=1, f=1), id="h-method-and-function"),
+    pytest.param(_IMP + "def f(p):\n    def g():\n        return read(p, recover=Recovery.RAISE)\n    return g\n", _rk(f__g=1), id="h-nested-function"),
+    pytest.param(_IMP + "def f(p):\n    return 1\ndef f(p):\n    return read(p, recover=Recovery.RAISE)\ndef f(p):\n    return read(p, recover=Recovery.RAISE)\n", _rk(f=2), id="h-same-named-defs-share-a-key"),
+    pytest.param(_IMP + "x = read(1, recover=Recovery.RAISE)\n", {_RK + "<module>": 1}, id="h-module-level"),
+    # (i) positions the walk must reach
+    pytest.param(_IMP + "def f(p):\n    try:\n        pass\n    except OSError:\n        return read(p, recover=Recovery.RAISE)\n", _rk(f=1), id="i-in-except"),
+    pytest.param(_IMP + "def f(p):\n    try:\n        return read(p, recover=Recovery.RAISE)\n    finally:\n        pass\n", _rk(f=1), id="i-in-try"),
+    pytest.param(_IMP + "def f(ps):\n    return [read(p, recover=Recovery.RAISE) for p in ps]\n", _rk(f=1), id="i-comprehension"),
+    pytest.param(_IMP + "def f(p):\n    return (lambda: read(p, recover=Recovery.RAISE))()\n", _rk(f=1), id="i-lambda-body-takes-enclosing-key"),
+    pytest.param(_IMP + "@deco(recover=Recovery.RAISE)\ndef f(p):\n    return 1\n", _rk(f=1), id="i-decorator-argument"),
+    # (j) markers
+    pytest.param(_IMP + "def f(p):\n    return read(p, recover=Recovery.RAISE)  # json-io: ok -- 3.12\n", {}, id="j-marker-same-line"),
+    pytest.param(_IMP + "def f(p):\n    return read(  # json-io: ok -- 3.12\n        p, recover=Recovery.RAISE,\n    )\n", {}, id="j-marker-first-line"),
+    pytest.param(_IMP + "def f(p):\n    return read(\n        p, recover=Recovery.RAISE,\n    )  # json-io: ok -- 3.12\n", {}, id="j-marker-last-line"),
+    pytest.param(_IMP + "def f(p):\n    return read(\n        p,  # json-io: ok -- 3.12\n        recover=Recovery.RAISE,\n    )\n", _rk(f=1), id="j-marker-middle-line-does-not-exempt"),
+    pytest.param(_IMP + "def f(p):\n    return read(p, recover=Recovery.RAISE)  # json-io: ok\n", _rk(f=1), id="j-marker-without-reason"),
+    pytest.param(_IMP + "def f(p, recover=Recovery.RAISE):  # json-io: ok -- 3.12\n    return p\n", {}, id="j-marker-on-signature"),
+    pytest.param(_IMP + "def f(p, recover=Recovery.RAISE):\n    return p  # json-io: ok -- 3.12\n", _rk(f=1), id="j-marker-on-body-line-does-not-exempt"),
+    pytest.param(_IMP + "def f(\n    p,\n    recover=Recovery.RAISE,  # json-io: ok -- 3.12\n):\n    return p\n", {}, id="j-marker-on-multi-line-signature"),
+    pytest.param(_IMP + "def f(\n    p,  # json-io: ok -- 3.12\n    recover=Recovery.RAISE,\n):\n    return p\n", _rk(f=1), id="j-marker-on-another-parameter-does-not-exempt"),
+    pytest.param(_IMP + "def f(p):\n    return read(p, recover=a.b.RAISE)\n", {}, id="f-unrelated-attribute-base"),
+    pytest.param(_IMP + "def f(p):\n    return strict(p)  # json-io: ok\n", {}, id="j-marker-on-a-non-match-is-ignored"),
+    # (k) existing categories still count beside a recover site
+    pytest.param(_IMP + "import json\ndef f(p):\n    a = json.loads(p.read_text())\n    return read(p, recover=Recovery.RAISE)\n", {"read": 1, _RK + "f": 1}, id="k-existing-categories-still-count"),
+]
+
+
+@pytest.mark.no_base_failure(reason=_NO_BASE_RECOVER)
+@pytest.mark.large_grid(
+    reason="one literal case per rule, shape, key rule or named edge of the recover category (B1); each pins one scanner rule against one mutation",
+    ids=71,
+)
+@pytest.mark.parametrize("source,expected", _RECOVER_CASES)
+def test_cs2_k_recover_sites_are_counted_per_call_and_default(source: str, expected: dict[str, int]) -> None:
+    assert _kinds(source) == expected
+
+
+@pytest.mark.no_base_failure(reason=_NO_BASE_RECOVER)
+def test_cs2_k_a_marker_without_a_reason_is_recorded_once_and_only_on_a_match() -> None:
+    src = _IMP + "def f(p):\n    read(p, recover=Recovery.RAISE)  # json-io: ok\n    other(p)  # json-io: ok\n"
+    scanner = _FileScan(src.splitlines(), True)
+    scanner.visit(ast.parse(src))
+    assert scanner.bad_markers == [3] and scanner.counts[_RK + "f"] == 1
+
+
+@pytest.mark.no_base_failure(reason=_NO_BASE_RECOVER)
+def test_cs2_k_recover_sites_follow_the_ceiling_rules(tmp_path: Path) -> None:
+    two = (
+        _IMP
+        + "def f(p):\n    read(p, recover=Recovery.RAISE)\n    return read(p, recover=Recovery.RESTORE)\n"
+        + "def g(p):\n    return read(p, recover=Recovery.RAISE)\n"
+    )
+    held = "brain/x.py::recover:f::2   # held: #838 level 2\n"
+    errors, _ = _compare(tmp_path, {"brain/x.py": two}, held)
+    assert errors and "recover:g" in errors[0] and "not in the allowlist" in errors[0]  # an unlisted function of a listed file
+    assert "CONTENT" in errors[0] and "json-io: ok" in errors[0] and "use brain.health.json_io" not in errors[0]
+    errors, _ = _compare(tmp_path, {"brain/x.py": two}, held + "brain/x.py::recover:g::1   # held: #838 level 2\n")
+    assert errors == []
+    errors, _ = _compare(tmp_path, {"brain/x.py": two}, "brain/x.py::recover:f::1   # held: #838 level 2\nbrain/x.py::recover:g::1   # held: #838 level 2\n")
+    assert len(errors) == 1 and "2" in errors[0] and "recover:f" in errors[0]  # a second match in a listed function: over its ceiling
+    errors, _ = _compare(tmp_path, {"brain/x.py": two}, "")
+    assert errors and all("not in the allowlist" in e for e in errors)  # a file with no entry
+    errors, _ = _compare(
+        tmp_path, {"brain/x.py": two}, "brain/x.py::recover:f::3   # held: #838 level 2\nbrain/x.py::recover:g::1   # held: #838 level 2\n"
+    )
+    assert len(errors) == 1 and "lower the ceiling to 2" in errors[0]
+
+
+@pytest.mark.no_base_failure(reason=_NO_BASE_RECOVER)
+def test_cs2_k_the_jsonl_reader_names_are_pinned_inside_the_shared_readers_and_defined_in_brain() -> None:
+    assert JSONL_READERS == {
+        "iter_jsonl", "read_jsonl", "iter_jsonl_raw", "read_jsonl_tail", "read_jsonl_from", "iter_jsonl_reversed", "parse_jsonl",
+    }  # fmt: skip
+    assert JSONL_READERS <= SHARED_READERS
+    for name in sorted(JSONL_READERS):
+        assert _defined_in_brain(name), f"{name} is not defined in brain/: a rename blinded the recover category"
+
+
+@pytest.mark.no_base_failure(reason=_NO_BASE_RECOVER)
+def test_cs2_k_stripping_the_markers_from_the_real_tree_raises_each_files_count_by_its_marked_calls() -> None:
+    """The in-site marker is what keeps a site off the allowlist: without it, each file's match count rises by its marked calls."""
+    from tests.source_tree import brain_sources
+
+    checked = 0
+    for rel, source in brain_sources().items():
+        if rel in SKIP_FILES or "# json-io: ok --" not in source:
+            continue
+        stripped = "\n".join(MARKER.sub("", line) if MARKER.search(line) else line for line in source.splitlines())
+        before = sum(v for k, v in scan_source(source, rel).items() if k.startswith(RECOVER_PREFIX))
+        after = sum(v for k, v in scan_source(stripped, rel).items() if k.startswith(RECOVER_PREFIX))
+        # an independent count: marker lines whose own text holds a raising `recover=` value or `strict=True`
+        marked = sum(
+            1
+            for line in source.splitlines()
+            if MARKER.search(line) and re.search(r"recover=[\w.]*Recovery\.(RAISE|RESTORE)\b|strict=True\b", line)
+        )
+        assert after - before == marked, f"{rel}: {after - before} more matches without markers, {marked} marked recover lines"
+        if marked:
+            checked += 1
+    assert checked >= 1
 
 
 if __name__ == "__main__":  # pragma: no cover

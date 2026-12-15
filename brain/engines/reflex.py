@@ -214,7 +214,7 @@ class ReflexArcSet:
         """
         def _default_factory() -> dict:
             # The bundled default: an absent or corrupt package file is an install bug, so it raises.
-            return read_json(default_path, recover=Recovery.RAISE)
+            return read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
 
         def _schema_validator(data: object) -> None:
             if (
