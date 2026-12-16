@@ -206,7 +206,9 @@ def test_acknowledging_one_file_leaves_the_other_alarm(tmp_path: Path) -> None:
 
 
 def test_file_names_are_the_producers_constants() -> None:
-    # Renaming a producer's file without the alarm's name fails here instead of silently unwiring the alarm.
+    # Renaming a producer's file without the alarm's name fails here instead of silently unwiring the alarm. The damaged-lines name is
+    # the queue's kept-aside file name (inside damaged_files/<stamp>/ since #838 4.1) and the older root file's name, which the alarm
+    # still reads (6.3); both stay one string.
     from brain.engines import consolidation
     from brain.memory import pending
 
@@ -245,15 +247,31 @@ def test_a_gate_that_quarantines_everything_raises_the_alarm(tmp_path: Path) -> 
     ]
 
 
-def test_damaged_queue_lines_kept_aside_by_a_claim_raise_the_alarm(tmp_path: Path) -> None:
+def test_damaged_queue_lines_kept_aside_by_claims_raise_the_alarm_through_their_rows(tmp_path: Path) -> None:
+    # #838 4.1, 6.3: a claim keeps a damaged line aside under damaged_files/<stamp>/ and writes ONE alarm-log row for the keep-aside,
+    # and the alarm counts the rows (its check of the root file still counts the older rows, test below). Six claims, each finding
+    # one torn line, are six rows.
+    from brain.memory.pending import PendingQueue
+
+    queue = PendingQueue(tmp_path)
+    for i in range(RECURRING_THRESHOLD):
+        queue.path.write_bytes(b"{torn %d\n" % i)
+        queue.claim()
+    assert [(a.file, a.kind, a.occurrences_in_window) for a in compute_pending_alarms(tmp_path)] == [
+        ("pending_candidates.jsonl", "json_parse_error", RECURRING_THRESHOLD)
+    ]
+
+
+def test_six_torn_lines_in_one_claim_are_one_row_and_raise_no_alarm(tmp_path: Path) -> None:
+    # [#838 s13 E2], the sensitivity edge: the old root file got one stamp per damaged line, so six torn lines in one claim raised
+    # the alarm; the keep-aside is now one row per call (spec 6.3: "a damaged-lines file in a stamp folder is counted through its
+    # row"), so one claim over six lines is one row. Pinned as it is.
     from brain.memory.pending import PendingQueue
 
     queue = PendingQueue(tmp_path)
     queue.path.write_bytes(b"".join(b"{torn %d\n" % i for i in range(RECURRING_THRESHOLD)))
     queue.claim()
-    assert [(a.file, a.kind, a.occurrences_in_window) for a in compute_pending_alarms(tmp_path)] == [
-        (_DAMAGED, "damaged_queue_lines", RECURRING_THRESHOLD)
-    ]
+    assert compute_pending_alarms(tmp_path) == []
 
 
 def test_an_anomaly_alarm_is_still_an_exact_count(tmp_path: Path) -> None:

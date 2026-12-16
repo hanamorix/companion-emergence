@@ -1068,6 +1068,14 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
         scope=("brain/files/write_guard.py",),
     ),
+    # --- one keep-aside step for damaged JSONL lines, in json_io (#838 step 13) -------------------------------------------
+    Removed(
+        names=("_read_keeping_damaged", "damaged_path"),
+        why="the pending queue's own keep-aside method and the root path it appended to: the step moved to json_io.read_keeping_damaged (with keep_lines_aside), which keeps a damaged line under damaged_files/<stamp>/ of the persona folder and writes the alarm-log row; the queue calls it and holds no copy",
+        ref="#838 step 13 (draft PR #881), spec 4.1",
+        kind="code",
+        scope=("brain/memory/pending.py",),
+    ),
 )
 
 

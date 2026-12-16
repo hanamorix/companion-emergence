@@ -117,6 +117,8 @@ SHARED_READERS = {
     "read_jsonl_from",
     "read_jsonl_tail",
     "iter_jsonl_reversed",
+    "read_keeping_damaged",  # #838 4.1: raises JsonFileError when a damaged line cannot be kept aside
+    "keep_lines_aside",
     # brain/utils/toml_io.py
     "read_toml",
     "read_toml_result",
@@ -1460,6 +1462,7 @@ def test_cs2_i_the_pinned_name_sets_are_closed() -> None:
     assert SHARED_READERS == {
         "read_json", "read_json_result", "read_text_result", "read_json_walk", "iter_jsonl", "parse_jsonl", "read_jsonl",
         "iter_jsonl_raw", "read_jsonl_from", "read_jsonl_tail", "iter_jsonl_reversed",
+        "read_keeping_damaged", "keep_lines_aside",
         "read_toml", "read_toml_result", "read_toml_cached",
     }  # fmt: skip
     assert STORE_OPENERS == {

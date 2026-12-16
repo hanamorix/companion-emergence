@@ -37,7 +37,9 @@ kind's install (``_Kind``); whole-file JSON and plain text are the two kinds so 
 Writing: :func:`write_json` (atomic, optional ``.bak`` chain, optional verify-after-write),
 :func:`append_jsonl` (one write, torn-tail safe), :func:`write_jsonl`. Reading JSONL:
 :func:`iter_jsonl`, :func:`read_jsonl`, :func:`read_jsonl_tail`, :func:`iter_jsonl_reversed` (rows from the last line back,
-for a reader that wants the newest matching row and stops there), :func:`parse_jsonl`.
+for a reader that wants the newest matching row and stops there), :func:`parse_jsonl`. A reader that must not lose a damaged
+line because its caller rewrites the file uses :func:`read_keeping_damaged`, which keeps each damaged line aside under
+``damaged_files/<stamp>/`` of the persona folder first (:func:`keep_lines_aside`, #838 spec 4.1).
 
 Output is always UTF-8 and pure ASCII (``ensure_ascii``): a torn write cannot cut a
 multi-byte character (#433), a raw U+2028 cannot split a line for a ``splitlines()`` reader,
@@ -58,6 +60,7 @@ migration never widens what a caller swallows.
 
 from __future__ import annotations
 
+import base64
 import enum
 import errno
 import gzip
@@ -69,7 +72,7 @@ import shutil
 import time
 import zlib
 from collections import deque
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -643,19 +646,23 @@ def _valid(path: Path, kind: _Kind) -> tuple[bool, bool, tuple[int, int, int] | 
     return True, True, sig
 
 
-def _refuse_not_repaired(path: Path, state: str) -> NoReturn:
-    """5.1's refusal, for a damaged file and for a missing one with a copy to restore from: the file is left as it is, the app's log
-    says so (throttled per file), and the caller gets ``JsonFileError`` kind ``io``. No alarm-log row (spec 6.2, B3Q3: a file that
-    belongs to no persona is reported in the log)."""
+def _refuse_not_repaired(
+    path: Path, state: str, where: str = "inside neither the persona folder nor the data home"
+) -> NoReturn:
+    """5.1's refusal, for a damaged file and for a missing one with a copy to restore from, and for a file with damaged lines that
+    the persona folder passed does not hold (``where`` then says so): the file is left as it is, the app's log says so (throttled
+    per file), and the caller gets ``JsonFileError`` kind ``io``. No alarm-log row (spec 6.2, B3Q3: a file that belongs to no
+    persona is reported in the log)."""
     warn_throttled(
         logger,
         f"json_io:{path}:not_repaired",
-        "%s is %s but inside neither the persona folder nor the data home: not repaired, left as it is",
+        "%s is %s but %s: not repaired, left as it is",
         path,
         state,
+        where,
         exc_info=False,
     )
-    raise JsonFileError(path, "io", "inside neither the persona folder nor the data home: not repaired")
+    raise JsonFileError(path, "io", f"{where}: not repaired")
 
 
 def _heal(
@@ -1355,6 +1362,126 @@ def _stream_raw(
     finally:
         if not binary.closed:  # an abandoned iterator can be closed after the caller's `with` closed the file
             wrapper.detach()
+
+
+def _damaged_lines_name(path: Path) -> str:
+    """The name of a log's kept-aside lines file (spec 4.1): ``<stem>.damaged.jsonl`` for ``<stem>.jsonl``, and
+    ``<file>.damaged.jsonl`` for a rotated ``<stem>.jsonl.N`` (so ``x.jsonl.2`` gives ``x.jsonl.2.damaged.jsonl``)."""
+    name = path.name
+    stem = name[: -len(".jsonl")] if name.endswith(".jsonl") else name
+    return f"{stem}.damaged.jsonl"
+
+
+def keep_lines_aside(
+    path: Path | str,
+    persona_dir: Path | str,
+    lines: Sequence[tuple[int, str]],
+    *,
+    damaged_name: str | None = None,
+) -> None:
+    """Keep the damaged lines of the JSONL file ``path`` aside, before the caller changes anything (#838 spec 4.1, step 1).
+
+    ``lines`` are ``(position, text)`` pairs as the caller counted them (``text`` as ``iter_jsonl_raw(bad_lines=True)`` yields it,
+    so its bytes are ``text.encode("utf-8", "surrogateescape")``); nothing is done for none. Each line becomes one record of the #470
+    shape (``kept_at``, ``from`` = the file's name, ``line``, ``raw``, ``raw_b64``) appended, in one call and under one stamp, to ONE
+    file in ``<persona_dir>/damaged_files/<stamp>/<the file's folder relative to the persona folder>/<name>``, where ``<name>`` is
+    ``damaged_name`` or, by default, ``<stem>.damaged.jsonl`` (``<file>.damaged.jsonl`` for a rotated ``<stem>.jsonl.N``).
+
+    Order (spec 5.1, build answer B3Q3): ``keep_aside_decision`` first; a path is asked for only on ``PERSONA``. A file the persona
+    folder does not hold cannot be kept aside, so the call raises ``JsonFileError`` kind ``io`` through the
+    heal's own refusal, ``_refuse_not_repaired`` (one app-log warning, no row), before it makes a folder. A failure to make the folders or to append
+    raises ``JsonFileError`` kind ``io`` (an ``OSError``) with one throttled failure row of the persona's alarm log (6.1), and the
+    caller, which has changed nothing yet, stops. On success one repair row (kind ``json_parse_error``, action ``kept_aside``) is
+    written, never raising into the keep-aside. The rewrite of the file from its good lines (4.1, step 2) is the caller's.
+
+    Accepted edges, each also in the commit message:
+    - [#838 s13 E1] a crash or a failed write between this append and the caller's next write leaves the damaged line in its file,
+      and the next call keeps it aside again, into the file of its own stamp folder: one more folder, file, lock sidecar and row per
+      tick until the fault clears (an accepted duplicate, 4.1; the alarm fires at six rows, the reaper deletes the folders at 14 days).
+    - [#838 s13 E2] the alarm counts a keep-aside through ONE row per call, not one stamp per line, and through the source file's
+      own name and kind ``json_parse_error``, not ``damaged_queue_lines`` (6.3): six torn lines in one claim are one row.
+    - [#838 s13 E3] the repair row and the failure row never undo or block the keep-aside; the row's append is inside the caller's
+      lock and can wait on a rotation of the alarm log, which holds that log's lock.
+    - [#838 s13 E4] a file the persona folder does not hold is refused, fail closed, because a line step has no restore or reset to
+      fall back on (B3Q3's builder note leaves what a caller does to the builder). No caller reaches it today; a persona folder
+      spelled in another case on a case-insensitive volume would answer ``NONE`` (5.1's accepted persona-side edge) and a caller
+      would then raise where the old code kept the line.
+    - [#838 s13 E5] the stamp folder is per call, so a claim that finds damage in both its files makes two folders.
+    - [#838 s13 E7] an acknowledgement of the source file silences it for the whole alarm window: the alarm skips an acknowledged
+      file, where its check of the old root file counted only the stamps after the acknowledgement (6.3 makes the rows the count).
+    - [#838 s13 E8] the lines sit in a stamp folder that the 14-day reaper deletes whole (5.3); the old root file kept them forever.
+    - [#838 s13 E9] the kept-aside file's ``.lock`` sidecar sits beside it in the stamp folder.
+    """
+    if not lines:
+        return
+    path = _as_path(path)
+    persona_dir = _as_path(persona_dir)
+    decision = keep_aside_decision(path, persona_dir)
+    if decision is KeepAside.NOT_REPAIRED:
+        _refuse_not_repaired(path, "a file with damaged lines")
+    if decision is KeepAside.NONE:  # under the data home but not in the persona folder passed: the same refusal, said so
+        _refuse_not_repaired(path, "a file with damaged lines", "not inside the persona folder it was given")
+    now = datetime.now(UTC)
+    stamp = _filename_safe_timestamp(now)
+    try:
+        # one `try` for the records, the folders and the append: a folder that cannot be made is an I/O fault with a row too, and a
+        # ValueError (a text that cannot be encoded, a path the decision should have refused) is reported, never escapes
+        records = []
+        for position, text in lines:
+            raw = text.encode("utf-8", "surrogateescape")
+            records.append(
+                {
+                    "kept_at": now.isoformat(),
+                    "from": path.name,
+                    "line": position,
+                    "raw": raw.decode("utf-8", "replace"),
+                    "raw_b64": base64.b64encode(raw).decode("ascii"),
+                }
+            )
+        target = kept_aside_path(persona_dir, path.with_name(damaged_name or _damaged_lines_name(path)), stamp)
+        append_jsonl(target, records, nonfinite="null")
+    except (OSError, ValueError) as exc:
+        raise _io_fault(path, exc, persona_dir) from exc
+    kept_as = target.relative_to(persona_dir).as_posix()
+    positions = ", ".join(str(position) for position, _ in lines)
+    _write_row(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=now,
+            file=path.name,
+            kind="json_parse_error",
+            action="kept_aside",
+            quarantine_path=kept_as,
+            likely_cause="unknown",
+            detail=_short_detail(f"{len(lines)} damaged line(s) kept aside (positions {positions})"),
+        ),
+    )
+    logger.warning("%s: %d damaged line(s) kept aside in %s (positions %s)", path, len(lines), kept_as, positions)
+
+
+def read_keeping_damaged(
+    path: Path | str, persona_dir: Path | str, *, damaged_name: str | None = None
+) -> tuple[list[dict], bool]:
+    """Read a queue-shaped JSONL file; an I/O fault raises. A damaged line is KEPT ASIDE, not skipped (#470, moved here by #838 4.1).
+
+    A plain read skips a damaged line, and a caller that then rewrites the file without it would lose the line, the only copy of a
+    claimed entry. Here each damaged line is kept aside with :func:`keep_lines_aside` (its raw bytes base64-encoded, plus the file it
+    came from, its position among the non-blank lines and a time) BEFORE this returns, so before the caller changes anything; if
+    that fails the read raises and nothing has changed. Returns the good entries and whether any line was damaged: a file whose
+    only content was damaged lines must still be emptied by the caller once they are kept aside, or every tick would keep the same
+    lines aside again. A clean or missing file keeps nothing aside and makes no folder and no row. ``damaged_name`` is
+    :func:`keep_lines_aside`'s. The caller's rewrite (the pending queue's own, the JSONL pass's under #838 4.1 step 2) is not here.
+    """
+    path = _as_path(path)
+    entries: list[dict] = []
+    damaged: list[tuple[int, str]] = []
+    for position, (text, record) in enumerate(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True), start=1):
+        if record is None:
+            damaged.append((position, text))
+        else:
+            entries.append(record)
+    keep_lines_aside(path, persona_dir, damaged, damaged_name=damaged_name)
+    return entries, bool(damaged)
 
 
 class JsonlRecord(NamedTuple):
