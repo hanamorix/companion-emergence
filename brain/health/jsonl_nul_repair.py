@@ -2,7 +2,7 @@
 
 A reader that meets a damaged JSONL line only skips it for that read. This pass, run at each run of the maintenance job, moves
 the line out of the file: for each file that holds one it keeps the line's exact bytes aside (``json_io.keep_lines_aside``, into
-``damaged_files/<stamp>/...``, one report row) and then rewrites the file from its good lines (``write_jsonl_bytes``). The order
+``damaged_files/<stamp>/...``, one report row) and then rewrites the file from its good lines (``json_io.rewrite_jsonl_lines``, which the emotion engine's change-log repair also uses). The order
 is the spec's: the keep-aside is on disk before the rewrite, and the rewrite is a re-read and a rewrite under the file's lock.
 
 The walk is the #618 repair's: every ``*.jsonl`` and rotated ``*.jsonl.N`` under the persona folder, symlinks skipped, the
@@ -61,10 +61,9 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.health.anomaly import BrainAnomaly
-from brain.health.json_io import Recovery, iter_jsonl_raw, keep_lines_aside, write_jsonl_bytes
+from brain.health.json_io import Recovery, iter_jsonl_raw, keep_lines_aside, rewrite_jsonl_lines
 from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly
-from brain.utils import file_ops
 from brain.utils.damaged_files import is_fail_closed_jsonl, is_skipped_dir_name
 from brain.utils.file_lock import file_lock
 
@@ -288,12 +287,8 @@ def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[
                     return "clean", 0  # nothing left to move, or the file is gone: nothing is written (a deleted file is not recreated)
                 if Counter(text for _p, text in again.kept) - Counter(text for _p, text in plan.kept):
                     return "skipped", 0  # a damaged line that was not kept aside: not rewritten away, the next run takes it
-                st = file_ops.stat_path(path)
-                if st is None:
+                if not rewrite_jsonl_lines(path, again.out):  # the file keeps its permission bits, as the #618 repair kept them
                     return "clean", 0  # the file is gone: nothing is written (a deleted file is not recreated)
-                mode = st.mode  # the file keeps its permission bits, as the #618 repair kept them
-                data = "".join(line + "\n" for line in again.out).encode("utf-8", "surrogateescape")
-                write_jsonl_bytes(path, data, mode=mode)
             return "repaired", len(plan.kept)
     except Exception as exc:  # noqa: BLE001 - one file never stops the files after it; reported below, the locks are released
         logger.warning("jsonl pass: cannot repair %s: %s", "/".join(parts), exc, exc_info=True)

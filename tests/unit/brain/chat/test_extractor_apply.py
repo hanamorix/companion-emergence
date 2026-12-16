@@ -471,6 +471,6 @@ def test_live_pass2_unregistered_name_without_a_bridge_is_dropped(persona_dir: P
     apply_side_effects(ExtractorOutput(emotion_delta={"zorblesque": 0.5}), persona_dir=persona_dir)
     after = _settled(eng)
     assert "zorblesque" not in after and after == before
-    events, _ = engine_files.read_queue(persona_dir, from_line=0)
+    events = engine_files.read_queue(persona_dir, from_line=0).events
     assert [e for e in events if e.source == "monologue_emotion"] == []
     assert _rows_of(persona_dir, "monologue_emotion") == []

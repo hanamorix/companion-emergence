@@ -601,7 +601,8 @@ class EmotionEngine:
         with no row leaves it; the rowid comes from the original event, because the queue form has none); (6) one `save_state`,
         with the queue position, when anything was read, folded or
         closed, when a catch-up ran, or (the drain) when the stored position is above 0 over a queue with no lines (a stale
-        position, saved as 0); (7) the drain then empties the queue file and saves position 0. A state that exists but cannot be
+        position, saved as 0); (7) the drain then empties the queue file and saves position 0. Before step (3) the drain keeps the
+        damaged queue lines the read returned aside (`engine_files.keep_queue_damaged_aside`, #838 4.6); a direct apply never does. A state that exists but cannot be
         read, or a backup whose catch-up failed, is never replaced here: a persona this instance has seen switched over is marked
         failed and left to the recovery job, and any other persona's pass is skipped with its queue kept (`_skip_unreadable_pass`;
         Planning B31 SW4), the first rebuild at the next start deciding from the database's x10 record. A direct apply passes `events` (its own, with
@@ -676,6 +677,12 @@ class EmotionEngine:
         if drain:
             if queue_read is None:
                 queue_read = engine_files.read_queue(persona, from_line=state.queue_line)
+            # Spec 4.6: the drain, and only the drain, keeps a damaged queue line's bytes aside, under the lock it holds, before it
+            # folds, saves or empties anything. The catch-up above has finished (a fault here is not a failed catch-up, so no
+            # `_mark_failed` and no recovery rebuild that would empty the queue); a fault is an `OSError` that `note_active`
+            # logs and keeps the queue and its position for, and the next drain retries. Edges E1, E2, E5, E6, E9 and E11 are
+            # named in `keep_queue_damaged_aside`.
+            engine_files.keep_queue_damaged_aside(persona, queue_read)
             effective_from = 0 if (caught_up or state.queue_line > queue_read.end_line) else state.queue_line
             lines_read = queue_read.end_line > effective_from
             to_fold = list(queue_read.events)

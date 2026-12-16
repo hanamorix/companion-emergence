@@ -295,13 +295,13 @@ def test_c2b_the_fail_closed_names_are_the_names_their_owners_use():
 def test_c4a_the_keep_aside_is_on_disk_before_the_rewrite(persona, monkeypatch):
     p = _write(persona, "x.jsonl", GOOD1, BAD_JSON, GOOD2)
     seen: list[list[bytes]] = []
-    real = jsonl_nul_repair.write_jsonl_bytes
+    real = json_io.write_jsonl_bytes  # the pass rewrites through `json_io.rewrite_jsonl_lines`, which calls this
 
     def spy(path, data, **kwargs):
         seen.append([base64.b64decode(r["raw_b64"]) for r in _kept_records(persona)])
         real(path, data, **kwargs)
 
-    monkeypatch.setattr(jsonl_nul_repair, "write_jsonl_bytes", spy)
+    monkeypatch.setattr(json_io, "write_jsonl_bytes", spy)
 
     run_jsonl_nul_repair(persona)
 
@@ -338,7 +338,7 @@ def test_c4c_a_failed_rewrite_leaves_the_line_and_the_next_run_keeps_it_aside_ag
     before = p.read_bytes()
     stamps = iter(["2026-12-16T01-00-00.000000Z", "2026-12-16T02-00-00.000000Z"])
     monkeypatch.setattr(json_io, "_filename_safe_timestamp", lambda _now: next(stamps))
-    real = jsonl_nul_repair.write_jsonl_bytes
+    real = json_io.write_jsonl_bytes  # the pass rewrites through `json_io.rewrite_jsonl_lines`, which calls this
     calls = {"n": 0}
 
     def once(path, data, **kwargs):
@@ -347,7 +347,7 @@ def test_c4c_a_failed_rewrite_leaves_the_line_and_the_next_run_keeps_it_aside_ag
             raise OSError("replace failed")
         real(path, data, **kwargs)
 
-    monkeypatch.setattr(jsonl_nul_repair, "write_jsonl_bytes", once)
+    monkeypatch.setattr(json_io, "write_jsonl_bytes", once)
 
     first = run_jsonl_nul_repair(persona)
     assert first.failed == ["x.jsonl"] and p.read_bytes() == before

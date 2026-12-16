@@ -11,6 +11,7 @@ drain (fold order, early-out, wiring) belong to the slice that builds it and ext
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import copy
 import dataclasses
@@ -1258,24 +1259,22 @@ def test_the_reader_skips_a_torn_line_a_bad_line_and_a_line_that_is_not_a_change
 ) -> None:
     since = _local_noon(date(2026, 6, 10))
     good = _line(since, joy=1.0)
-    path = _write_day(
-        tmp_path,
-        "2026-06-10",
-        good,
-        "{not json",
-        json.dumps(_raw("change", emotions={"joy": float("nan")})),  # fails the event check
-        json.dumps(_raw("commit")),  # a valid event, but not a change line
-        json.dumps([1, 2]),
-        _line(since + timedelta(minutes=1), joy=2.0),
-    )
+    invalid_event = json.dumps(_raw("change", emotions={"joy": float("nan")}))  # fails the event check
+    not_a_change = json.dumps(_raw("commit"))  # a valid event, but not a change line
+    good_after = _line(since + timedelta(minutes=1), joy=2.0)
+    path = _write_day(tmp_path, "2026-06-10", good, "{not json", invalid_event, not_a_change, json.dumps([1, 2]), good_after)
     with path.open("ab") as fh:
         fh.write(b'{"kind": "change", "at": "2026-06-10T')  # torn last line, no newline
-    before = path.read_bytes()
     with caplog.at_level(logging.ERROR, logger=LOGGER):
         got = engine_files.read_changes(tmp_path, since)
     assert [e.emotions["joy"] for e in got] == [1.0, 2.0]
-    assert path.read_bytes() == before  # the reader repairs nothing
     assert len(_errors(caplog)) == 2  # the invalid event and the commit line
+    # #838 4.6: the three damaged lines (the bad line, the array, the torn tail) are kept aside and the file is rewritten from the
+    # rest; the line that fails the event check and the commit line are valid JSON, so they stay in the file
+    kept = list((tmp_path / "damaged_files").rglob("*.damaged.jsonl"))
+    assert len(kept) == 1 and kept[0].name == "2026-06-10.damaged.jsonl" and kept[0].parent.parts[-2:] == ("state", "emotion_changes")
+    assert [json.loads(row)["line"] for row in kept[0].read_text(encoding="utf-8").splitlines()] == [2, 5, 7]
+    assert path.read_bytes() == "".join(line + "\n" for line in (good, invalid_event, not_a_change, good_after)).encode("utf-8")
 
 
 def _kind_line(kind: object, at: datetime) -> str:
@@ -1395,13 +1394,17 @@ def test_the_reader_skips_a_line_the_json_parser_cannot_load_with_a_warning_nami
         json.loads(unloadable)
     assert not isinstance(parser_error.value, json.JSONDecodeError)
     path = _write_day(tmp_path, "2026-06-10", _line(since, joy=1.0), unloadable, _line(since + timedelta(minutes=1), joy=2.0))
-    before = path.read_bytes()
     with caplog.at_level(logging.WARNING):
         got = engine_files.read_changes(tmp_path, since)
     assert [e.emotions["joy"] for e in got] == [1.0, 2.0]
-    assert path.read_bytes() == before  # the reader repairs nothing
     named = [m for m in _reader_warnings(caplog) if str(path) in m and "line 2" in m]
     assert len(named) == 1
+    # #838 4.6: the unloadable line is damaged like any other: kept aside, byte for byte, and the file keeps the good lines
+    assert path.read_bytes() == (_line(since, joy=1.0) + "\n" + _line(since + timedelta(minutes=1), joy=2.0) + "\n").encode("utf-8")
+    kept = list((tmp_path / "damaged_files").rglob("2026-06-10.damaged.jsonl"))
+    assert len(kept) == 1
+    (row,) = [json.loads(r) for r in kept[0].read_text(encoding="utf-8").splitlines()]
+    assert row["line"] == 2 and base64.b64decode(row["raw_b64"]) == unloadable.encode("utf-8")
 
 
 @pytest.mark.no_base_failure(reason="pins what the switch to the raw reader must keep: iter_jsonl warned about a malformed line the same way, naming the file and the line")

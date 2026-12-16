@@ -261,7 +261,8 @@ def catch_up(
     """Bring a state loaded from a backup copy forward from its `saved_at` to now; return the ids of the rows it folded.
 
     Reads the rows created or opened since `saved_at` (`MemoryStore.list_engine_window`, opened and closed here), their creation
-    stamps, and the change-log lines (`engine_files.read_changes`, which skips a line it cannot load), and replays them
+    stamps, and the change-log lines (`engine_files.read_changes`, which keeps a damaged line aside and rewrites the file from its
+    good lines, under the lock the caller holds), and replays them
     (`replay`). Directly applied kinds (a memory's own commit) go up to now; queued kinds (showings, chat changes) go up to the
     OLDEST event among `queued`, all the lines of the queue file, which the drain folds after this once each. The queue
     position is set to 0, so that drain folds every line in the file (a backup's own position can name a line of an older
@@ -484,6 +485,9 @@ def rebuild(
     # E7.18 (accepted): a change still queued at a rebuild with no change-log line (a failed append, or phase B, which writes no
     # log) is lost, and so is a queued line when the state write below fails after the emptying. A queued showing is already in
     # the rebuild through its row's `last_accessed_at` (one fold), and a queued change through its change-log line.
+    # [#838 s15 E7] a damaged queue line is lost the same way: this emptying discards it unkept, and the count read below keeps
+    # nothing aside, because only the drain keeps a damaged queue line (spec 4.6) and a keep-aside that raised here would fail a
+    # rebuild whose disk is already failing.
     if engine_files.empty_queue(persona_dir):
         state.queue_line = 0
     else:

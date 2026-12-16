@@ -1496,12 +1496,15 @@ class JsonlRecord(NamedTuple):
 
     ``line`` is the 1-based line number. A usable line has ``data`` (the object) and no ``reason``; a bad line has no
     ``data`` and a ``reason`` (``malformed JSON (...)``, ``not a JSON object (...)`` or ``invalid UTF-8 (...)``) that carries
-    none of the line's content.
+    none of the line's content. ``text`` is the content, set for a bad line only (None for a usable one), as
+    :func:`iter_jsonl_raw` yields a bad line: ``text.encode("utf-8", "surrogateescape")`` is the line's bytes, which a caller
+    that keeps the line aside (:func:`keep_lines_aside`) needs and the reason must not carry.
     """
 
     line: int
     data: dict | None
     reason: str | None
+    text: str | None = None
 
 
 class JsonlRead(NamedTuple):
@@ -1539,7 +1542,7 @@ def read_jsonl_from(path: Path | str, start_line: int = 0) -> JsonlRead:
             if verdict is None:
                 continue
             if verdict.kind is not None:
-                records.append(JsonlRecord(number, None, verdict.reason))
+                records.append(JsonlRecord(number, None, verdict.reason, verdict.text))
             elif verdict.data is not None:
                 records.append(JsonlRecord(number, verdict.data, None))
     return JsonlRead(records, end_line)
@@ -1806,3 +1809,27 @@ def write_jsonl_bytes(path: Path, data: bytes, *, fsync: bool = True, mode: int 
     new file is created with (a caller replacing a file keeps the old file's bits by passing them); None leaves the default.
     """
     save_bytes_atomic(_as_path(path), _payload(data), fsync=fsync, mode=mode)
+
+
+def rewrite_jsonl_lines(path: Path | str, lines: Iterable[str]) -> bool:
+    """Replace a JSONL file with ``lines`` (text as :func:`iter_jsonl_raw` yields it), each followed by a newline; True if written.
+
+    The one rewrite of a log from the lines a caller kept (#838 4.1 step 2: the JSONL pass, and the emotion engine's change-log
+    repair, 4.6): ``text.encode("utf-8", "surrogateescape")`` is the original bytes, so a line the caller could not parse is
+    written back as it was. The file keeps its permission bits. A file that is gone gives False and is NOT created (a deleted
+    file is not brought back by a repair); no lines give an empty file. A line that holds a newline raises ``ValueError`` before
+    anything is written (it would split into two lines). A failed write raises ``OSError`` and leaves the file as it was
+    (:func:`write_jsonl_bytes`). The caller holds whatever lock keeps writers of the file out for the whole of its read and
+    this rewrite.
+    """
+    path = _as_path(path)
+    body = []
+    for line in lines:
+        if "\n" in line:
+            raise ValueError("a line to write holds a newline")
+        body.append(line + "\n")
+    st = stat_path(path)
+    if st is None:
+        return False
+    write_jsonl_bytes(path, "".join(body).encode("utf-8", "surrogateescape"), mode=st.mode)
+    return True
