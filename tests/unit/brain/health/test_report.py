@@ -330,8 +330,10 @@ _WRITER_HOMES = ("brain/health/report.py", "brain/health/json_io.py")  # the one
 # json_io (its repair rows), the heartbeat engine and the CLI (the old appenders), and the JSONL pass (#838 step 14: the failure row
 # of a file it could not repair, spec 6.1; its keep-aside rows are written by json_io), and the blob checks (#838 step 17: the repair
 # row of a damaged blob and the I/O-fault row of one that cannot be read, spec 9.2; `images.read_image_bytes` reports the fault of its own read),
-# and the database mover (#838 step 19: the one `kept_aside` row of a database set and the I/O-fault row of a failed move, spec 6.1, 8.1)
+# and the database mover (#838 step 19: the one `kept_aside` row of a database set and the I/O-fault row of a failed move, spec 6.1, 8.1),
+# and the graveyard guard (#838 step 36: the I/O-fault row when the graveyard's ids cannot be read, spec 8.13, 6.1)
 _MAY_IMPORT_REPORT = (
+    "brain/forgetting/graveyard.py",
     "brain/health/json_io.py",
     "brain/engines/heartbeat.py",
     "brain/cli.py",
