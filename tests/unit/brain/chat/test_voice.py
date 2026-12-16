@@ -36,7 +36,7 @@ def test_load_voice_missing_file_returns_default_template(tmp_path: Path) -> Non
 def test_load_voice_well_formed_returns_content(tmp_path: Path) -> None:
     """Well-formed voice.md → returns content as-is, no anomaly."""
     expected = "# TestPersona\n\nHello world. This is my voice."
-    (tmp_path / "voice.md").write_text(expected, encoding="utf-8")
+    (tmp_path / "voice.md").write_bytes(expected.encode("utf-8"))  # bytes: write_text would make CRLF on Windows, and a read keeps them
     content, anomaly = load_voice(tmp_path)
     assert content == expected
     assert anomaly is None
@@ -47,22 +47,22 @@ def test_load_voice_well_formed_returns_content(tmp_path: Path) -> None:
 def test_load_voice_empty_restores_the_freshest_valid_backup(tmp_path: Path, damage: bytes) -> None:
     good_content = "# Persona\n\nGood backup content."
     (tmp_path / "voice.md").write_bytes(damage)
-    (tmp_path / "voice.md.bak1").write_text(good_content, encoding="utf-8")
+    (tmp_path / "voice.md.bak1").write_bytes(good_content.encode("utf-8"))
     content, anomaly = load_voice(tmp_path)
     assert content == good_content
     assert anomaly is not None and anomaly.action == "restored_from_bak1"
-    assert (tmp_path / "voice.md").read_text(encoding="utf-8") == good_content
+    assert (tmp_path / "voice.md").read_bytes() == good_content.encode("utf-8")  # the copy itself, byte for byte
 
 
 @pytest.mark.parametrize("damage", [b"my \x00 voice", b"caf\xe9"], ids=["nul", "bad_utf8"])
 def test_load_voice_damaged_restores_the_freshest_valid_backup(tmp_path: Path, damage: bytes) -> None:
     good_content = "# Persona\n\nGood backup content."
     (tmp_path / "voice.md").write_bytes(damage)
-    (tmp_path / "voice.md.bak1").write_text(good_content, encoding="utf-8")
+    (tmp_path / "voice.md.bak1").write_bytes(good_content.encode("utf-8"))
     content, anomaly = load_voice(tmp_path)
     assert content == good_content
     assert anomaly is not None and anomaly.action == "restored_from_bak1"
-    assert (tmp_path / "voice.md").read_text(encoding="utf-8") == good_content
+    assert (tmp_path / "voice.md").read_bytes() == good_content.encode("utf-8")  # the copy itself, byte for byte
 
 
 @pytest.mark.parametrize("damage", [b"", b"my \x00 voice", b"caf\xe9"], ids=["empty", "nul", "bad_utf8"])
@@ -78,14 +78,20 @@ def test_load_voice_damaged_with_no_valid_backup_leaves_the_file_and_uses_the_te
     assert (tmp_path / "voice.md.bak1").read_bytes() == b"\x00 also damaged"
 
 
-def test_load_voice_on_a_damaged_file_under_neither_root_raises_io(tmp_path: Path, monkeypatch) -> None:
-    """The root order runs for every heal (B4Q1): production personas sit under the data home, so only a stray folder meets it."""
+def test_load_voice_on_a_damaged_file_under_neither_root_raises_io(tmp_path: Path) -> None:
+    """The root order runs for every heal (B4Q1): production personas sit under the data home, so only a stray folder meets it.
+
+    ``KINDLED_HOME`` is moved by a patch of this test's own that is undone before the test returns. The ``monkeypatch`` fixture is
+    not used for it: it is set up before ``home_is_tmp_path`` (an autouse fixture asks for it), so it is torn down AFTER it and put
+    back the value ``home_is_tmp_path`` had set, which left this test's folder as the data home for every later test on the worker.
+    """
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setenv("KINDLED_HOME", str(home))
     stray = tmp_path / "stray"
     stray.mkdir()
     (stray / "voice.md").write_bytes(b"\x00")
-    with pytest.raises(JsonFileError) as exc:
-        load_voice(stray)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("KINDLED_HOME", str(home))
+        with pytest.raises(JsonFileError) as exc:
+            load_voice(stray)
     assert exc.value.kind == "io" and (stray / "voice.md").read_bytes() == b"\x00"

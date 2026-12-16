@@ -235,7 +235,12 @@ def test_the_left_as_it_is_log_line_is_throttled_per_file_not_for_all_files(pers
         for name in ("voice.md", "other.md", "voice.md", "other.md"):
             _text(persona / name, reset=False)
     lines = [r.getMessage() for r in caplog.records if "left as it is" in r.getMessage()]
-    assert sorted(line.split(":")[0].rsplit("/", 1)[1] for line in lines) == ["other.md", "voice.md"]
+    # each line starts with the file's own path (a Windows path holds ":" and "\\", so it is matched whole, never split)
+    assert len(lines) == 2
+    assert sorted(name for name in ("voice.md", "other.md") for line in lines if line.startswith(f"{persona / name}:")) == [
+        "other.md",
+        "voice.md",
+    ]
 
 
 def test_a_file_that_is_not_reset_is_still_restored_from_a_valid_backup(persona):
