@@ -33,6 +33,10 @@ from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
 from brain.ingest.buffer import acquire_compaction_lock, read_session
 from brain.utils import damaged_files, log_throttle
 from brain.utils.file_lock import file_lock
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 LOG = dev_constants.HEARTBEAT_LOG_NAME
 GOOD1 = '{"id": "a",   "t": "café"}'.encode()  # odd spacing and non-ASCII: a rewrite must keep the exact bytes
@@ -45,11 +49,10 @@ BIG_INT = b'{"a": ' + b"1" * 4301 + b"}"  # valid JSON the parser cannot load (t
 # Nesting the parser cannot load. How deep is "too deep" is not the same on every interpreter: CPython 3.12 and 3.13 count C
 # frames against a fixed limit, 3.14 measures the C stack of the calling thread, so a 100,000-deep line raises RecursionError on a
 # small stack and loads (as a list, a line that is not an object) on a large one. The test line is therefore a short valid line and
-# the `deep_is_unloadable` fixture makes the parser raise the RecursionError the real parser raises; the real deep line has
-# `test_c2_the_pass_and_the_reader_agree_on_a_really_deep_line`.
+# the `deep_is_unloadable` fixture (tests/deep_nesting.py, shared) makes the parser raise the RecursionError the real parser
+# raises; the real deep line has `test_c2_the_pass_and_the_reader_agree_on_a_really_deep_line`.
 # [#838 s14 E13] Accepted edge: on a large stack a line nested that deep loads, so the pass and the readers (one `classify_line`)
 # judge it a non-object line, skipped by every reader and moved aside by the pass; nothing differs between the pass and a reader.
-DEEP_MARKER = '[["deep-marker"]]'
 DEEP = DEEP_MARKER.encode()
 
 FAIL_CLOSED = [
@@ -69,19 +72,6 @@ def _fresh_throttle(monkeypatch):
     monkeypatch.setattr(log_throttle, "_last", {})
 
 
-@pytest.fixture
-def deep_is_unloadable(monkeypatch):
-    """Makes the JSON parser raise ``RecursionError`` on the line ``DEEP_MARKER`` (the whole line, so the copy of it inside a
-    kept-aside record, a JSON string, still parses) and behave as ever on every other text."""
-    real_loads = json.loads
-
-    def loads(text, *args, **kwargs):
-        decoded = text.decode("utf-8", "surrogateescape") if isinstance(text, (bytes, bytearray)) else text
-        if decoded.strip() == DEEP_MARKER:
-            raise RecursionError("maximum recursion depth exceeded")
-        return real_loads(text, *args, **kwargs)
-
-    monkeypatch.setattr(json, "loads", loads)
 
 
 @pytest.fixture

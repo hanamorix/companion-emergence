@@ -78,7 +78,9 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. |
 | `save_bytes_atomic` | brain/utils/atomic_write.py:334 | Atomic raw-bytes save: unique temp in the same directory, optional mode and fsync, one retried replace; the .bak1..N chain of `save_with_backup_text` on request (`keep_backups`, `backup_count`, `backup_mode`), none by default. |
 | `save_blob_once` | brain/utils/atomic_write.py:368 | Write a content-addressed blob once; an existing target is skipped only when the required `on_existing(target)` check says its bytes hash to its name, and a concurrent writer of the same content is tolerated. Call it through `blob_repair.save_blob_checked` (used by images and file_store). |
-| `move_aside` | brain/utils/damaged_files.py | The one mover into `damaged_files/<stamp>/`: one atomic rename of a damaged file (a corrupt backup, a damaged blob) to `kept_aside_path`, a taken name gets `-<n>`; the caller has run `keep_aside_decision` first. |
+| `move_aside` | brain/utils/damaged_files.py | The one mover into `damaged_files/<stamp>/`: one atomic rename of a damaged file (a corrupt backup, a damaged blob, a damaged database set via `sqlite_open.move_database_aside`) to `kept_aside_path`, a taken name gets `-<n>`; the caller has run `keep_aside_decision` first. |
+| `link_aside` | brain/utils/damaged_files.py | The one linker into `damaged_files/<stamp>/`: keeps a file's bytes by a hard link (a copy with times and mode where links are unsupported) WITHOUT moving it, so the live path is never absent; a taken name gets `-<n>`; `FileNotFoundError` for a vanished file. |
+| `relative_to_persona` | brain/utils/damaged_files.py | A file's path relative to the persona folder (both resolved): the kept-aside path is built from it and report rows name a file by it (build answer B5 Q4). |
 
 ### `brain/health/blob_repair.py`
 
@@ -120,10 +122,13 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `OpenProfile` (class) | brain/utils/sqlite_open.py:39 | Settings that differ per store: busy timeout and WAL-failure policy. |
-| `close_on_error` | brain/utils/sqlite_open.py:59 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
-| `check_integrity` | brain/utils/sqlite_open.py:78 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
-| `open_store_connection` | brain/utils/sqlite_open.py:93 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
+| `OpenProfile` (class) | brain/utils/sqlite_open.py:78 | Settings that differ per store: busy timeout and WAL-failure policy. |
+| `close_on_error` | brain/utils/sqlite_open.py:98 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
+| `check_integrity` | brain/utils/sqlite_open.py:117 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
+| `open_store_connection` | brain/utils/sqlite_open.py:132 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
+| `reindex` | brain/utils/sqlite_open.py:166 | SQLite's own `REINDEX` on a connection: rebuilds every index from its table, loses nothing (#838 spec 8.1, 8.7). |
+| `copy_database` | brain/utils/sqlite_open.py:185 | Copy the database a connection has open into a NEW file with `sqlite3.Connection.backup` (every page, WAL content included); the copy and nothing else: no integrity check, no publishing; a failed backup removes the file and re-raises (#838 spec 8.1, 8.3, 8.10). |
+| `move_database_aside` | brain/utils/sqlite_open.py:213 | The one mover of a damaged database SET (file, `-journal`, `-wal`, `-shm`, the names in `dev_constants.DATABASE_SIDECAR_SUFFIXES`) into one stamp folder of `damaged_files/`: root decision first, rename or (when a replacement follows) hard link of the main file, one `kept_aside` row naming the live file by its persona-relative path; None when nothing was moved (#838 spec 8.1, B3 Q3, B5 Q4). |
 
 ## File access: log files on disk
 
@@ -141,7 +146,7 @@ The one writer of a persona's alarm log, `heartbeats.log.jsonl` (name: `dev_cons
 |---|---|---|
 | `report_row` | brain/health/report.py | Append one row to the alarm log at a given path through `append_jsonl`; with a `failure_key` a repeating failure is written once per interval per process; an illegal (kind, action) pair is warned about and written. |
 | `report_anomaly` | brain/health/report.py | Write a `BrainAnomaly` as a row of a persona folder's alarm log; a repair passes no `failure_of`, a failure passes its file's path and is throttled per kind and file; never raises into a repair. |
-| `report_io_fault` | brain/health/report.py | The one builder of the `io_fault` row of a file that could not be read or moved (throttled per file; the detail cut to json_io's anomaly cap); never raises. |
+| `report_io_fault` | brain/health/report.py | The one builder of the `io_fault` row of a file that could not be read or moved (throttled per file; the detail cut to json_io's anomaly cap; named by `path.name` or by the `file` the caller gives, a database by its persona-relative path); never raises. |
 
 ### `brain/health/parse_failures.py`
 

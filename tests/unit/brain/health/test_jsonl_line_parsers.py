@@ -26,6 +26,8 @@ import pytest
 from brain.health import json_io as jio
 from brain.health import jsonl_reader
 from brain.health.jsonl_reader import JsonlLineError, _parse_lines, iter_jsonl_skipping_corrupt
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 
 _PINNED = pytest.mark.no_base_failure(reason="pins what the parsers already do on origin/main: their warning texts, strict reasons and the skip of iter_jsonl_raw for a line the JSON parser cannot load")
 
@@ -141,21 +143,10 @@ _NEEDS_DIGIT_LIMIT = pytest.mark.skipif(sys.get_int_max_str_digits() == 0, reaso
 # fixture below makes the parser raise the ``RecursionError`` the real parser raises for exactly that line; classification depends only on
 # the exception's type. The real deep line has ``test_a_really_deep_line_is_judged_the_way_this_interpreters_parser_answers``.
 # [#838 s17 E8] Accepted edge: on a large stack a line nested that deep loads, and every reader then judges it a non-object line.
-DEEP_MARKER = '[["deep-marker"]]'
-
-
 @pytest.fixture(autouse=True)
-def deep_is_unloadable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Makes ``json.loads`` raise ``RecursionError`` for the line ``DEEP_MARKER`` (the whole stripped line) and behave as ever for every other text."""
-    real_loads = json.loads
-
-    def loads(text, *args, **kwargs):
-        decoded = text.decode("utf-8", "surrogateescape") if isinstance(text, (bytes, bytearray)) else text
-        if decoded.strip() == DEEP_MARKER:
-            raise RecursionError("maximum recursion depth exceeded")
-        return real_loads(text, *args, **kwargs)
-
-    monkeypatch.setattr(json, "loads", loads)
+def _deep_is_unloadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``tests.deep_nesting``'s one patch (the marker line raises ``RecursionError``, every other text goes to the real parser), on for every test here."""
+    deep_nesting.install(monkeypatch)
 
 
 def _huge_int_line() -> bytes:

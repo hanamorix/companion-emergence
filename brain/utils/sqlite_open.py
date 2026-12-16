@@ -18,19 +18,58 @@ module decides no check cadence (each store passes its own, as it always did).
 Each store keeps its schema, migrations and `row_factory`; it hands them over as
 the `setup` callable, which runs inside the close guard. If anything after the
 connect raises, the connection is closed and the same exception propagates.
+
+The other operations on a database that every store shares are written here once too (#838 spec 8.1): `check_integrity`,
+`reindex`, `copy_database` (the copy of a live database, with `sqlite3.Connection.backup`) and `move_database_aside` (the mover that
+keeps a damaged database set under `damaged_files/`). Each store passes its own path or connection; no store copies one.
+
+Accepted edges of `copy_database` (the job that uses it, #838 step 20, owns each): `Connection.backup` retries a locked source
+without a bound (a stuck holder stalls the thread that called it); the copy of a WAL database is itself flagged WAL, so while it is open
+it makes `-wal` and `-shm` files beside it, which the last close removes; a crash between the backup and the caller's publish leaves the
+temp file (and those sidecars) where the caller put it, so the caller's sweep must cover them.
+
+Accepted edges of `move_database_aside` (#838 s19 E1, P4): in rename mode (`replacement_follows=False`) the sidecars move before the main
+file, so a stale journal never meets a fresh database; if the main file's move then fails the sidecars are already in the stamp folder
+and the main file is still live. Nothing is deleted and the caller's next try keeps the main file aside in another stamp folder. A
+rollback would be a second rename path with its own failure (a failed rollback leaves the same state), so it would narrow the edge and
+not remove it. This is safe for the caller that exists (`known_names`, whose set is already judged damaged and replaced by a fresh file);
+a caller whose main file must stay readable with no replacement must not rely on it. In link mode the main file is linked first, so a
+failed link moves nothing; a sidecar move that fails AFTER the link leaves the extra link and the sidecars already moved in the stamp
+folder, the live set as it was, and the function still returns None with the `io_fault` row (the caller starts over; nothing is lost). A
+stamp collision (two events in one microsecond) can give the main file and a sidecar different `-<n>` suffixes. The row the mover writes
+(kind `sqlite_integrity_fail`, action `kept_aside`) raises the database's alarm on its first row (build answer B5 Q4); an
+acknowledgement of that file silences the alarm for the rest of its 7-day window, a later corruption included (the alarm's existing
+rule, `alarm.py`).
+
+[#838 s19 E4] A move that fails leaves the empty `damaged_files/<stamp>/` folders the path function made; the 14-day reaper deletes them
+with the stamp folder. [#838 s19 E6] `file_ops.replace_file` retries a `PermissionError` (8 attempts, about 1.4 s in all, on every
+platform) before the mover gives up, so a caller that holds a lock (`known_names` holds its file lock) waits that long on a main file
+another process keeps open (Windows).
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from brain import dev_constants
 from brain.health import integrity_retry
+from brain.utils.damaged_files import (
+    KeepAside,
+    keep_aside_decision,
+    link_aside,
+    move_aside,
+    relative_to_persona,
+)
+from brain.utils.file_ops import delete_file, stat_path
+from brain.utils.log_throttle import warn_throttled
+from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -122,3 +161,128 @@ def open_store_connection(
         if setup is not None:
             setup(conn)
     return conn
+
+
+def reindex(conn: sqlite3.Connection) -> None:
+    """Rebuild every index of the database (and of any file attached to ``conn``) with SQLite's own ``REINDEX``.
+
+    Loses nothing: an index is derived from its table. The caller runs the integrity check again afterwards (spec 8.7).
+    [#838 s19 E3] It has no production caller yet: the first-open check that uses it is step 24 (spec 8.7), built on this one.
+    """
+    conn.execute("REINDEX")
+
+
+def _remove_database_files(path: Path) -> None:
+    """Delete ``path`` and its sidecars, each failure logged, none raised (cleanup after a failed copy)."""
+    for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
+        leftover = path.with_name(path.name + suffix)
+        try:
+            delete_file(leftover)
+        except OSError:
+            logger.warning("could not remove %s after a failed database copy", leftover, exc_info=True)
+
+
+def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
+    """Copy the database ``source`` has open into a NEW file ``dest`` with ``sqlite3.Connection.backup`` (every page, one step).
+
+    The standard-library copy sees the WAL's committed pages, which a byte copy of the main file does not. It is the copy and
+    nothing else (spec 8.3, 8.10): no integrity check, no publishing over an older copy; the caller makes the check when its own
+    window allows and replaces the old copy only after it. ``dest`` must not exist (``FileExistsError``). If the backup fails, ``dest``
+    and its sidecars are removed and the same exception propagates (a failure of that cleanup is logged and never replaces it);
+    ``source`` is left open and unchanged. The edges the job that uses it must know are in the module docstring.
+    [#838 s19 E3] It has no production caller yet: the hourly copy job is step 20, the repair's safety copy step 25 (spec 8.3, 8.10).
+    The destination is opened with a plain ``sqlite3.connect`` and not through ``open_store_connection``: a copy is a file nothing else
+    opens, and it must not get the store's WAL pragma or integrity check.
+    """
+    dest = Path(dest)
+    if stat_path(dest) is not None:
+        raise FileExistsError(errno.EEXIST, "database copy destination exists", str(dest))
+    target = sqlite3.connect(str(dest))
+    try:
+        source.backup(target)
+        target.close()
+    except BaseException:
+        try:
+            target.close()
+        except sqlite3.Error:
+            logger.debug("closing the copy of %s after a failed backup also failed", dest, exc_info=True)
+        _remove_database_files(dest)
+        raise
+
+
+def move_database_aside(
+    db_path: str | Path, persona_dir: str | Path, *, replacement_follows: bool, stamp: str | None = None
+) -> Path | None:
+    """Keep a damaged database SET (the file and its ``-journal``, ``-wal`` and ``-shm``) under ``persona_dir/damaged_files/<stamp>/``,
+    each file under its own relative path, and return where the main file is kept; None when the set was not completely kept aside,
+    whatever the reason (the reason is in the app's log and, for a failure, in the alarm log). A failure part way can leave some
+    files already in the stamp folder (the edge in the module docstring); the live main file is never moved by a failing call.
+
+    Order (build answer B3 Q3): ``keep_aside_decision`` first; a persona folder that does not hold the file keeps nothing aside
+    (one throttled WARNING, None). A main file that is gone is None with no row. ``replacement_follows=True`` (the caller will
+    rename a replacement over the live path: restore, salvage, put-back) HARD-LINKS the main file aside first, so the live path is
+    never absent, then moves the sidecars; ``False`` (the caller lets SQLite make a fresh file at the absent path) moves the sidecars
+    first and the main file last, so a stale hot journal never meets the fresh database. ``stamp`` is a ``_filename_safe_timestamp``
+    stamp: a caller that keeps a pair (``memories.db`` and ``hebbian.db``, spec 8.7) passes one for both calls so they share one
+    folder; none makes a new one.
+
+    One row on success (kind ``sqlite_integrity_fail``, action ``kept_aside``): ``file`` is the live main file's path relative to the
+    persona folder (``known_names.db``, ``kindled_link/kindled_link.db``), never a sidecar's name (B5 Q4). An ``OSError`` writes one
+    throttled ``io_fault`` row naming the same path and returns None, leaving the live main file where it was. Never raises for I/O.
+    The accepted edges are in the module docstring.
+    """
+    db_path, persona_dir = Path(db_path), Path(persona_dir)
+    if keep_aside_decision(db_path, persona_dir) is not KeepAside.PERSONA:
+        warn_throttled(
+            logger,
+            f"database-aside:{db_path}",
+            "database %s is not inside the persona folder %s; left where it is",
+            db_path,
+            persona_dir,
+            exc_info=False,
+        )
+        return None
+    from brain.health.anomaly import BrainAnomaly
+    from brain.health.report import report_anomaly, report_io_fault
+
+    relative = relative_to_persona(persona_dir, db_path).as_posix()
+    stamp = stamp or _filename_safe_timestamp(datetime.now(UTC))
+    moved = 1
+    kept: Path
+    try:
+        if stat_path(db_path) is None:
+            return None  # nothing to keep
+        if replacement_follows:
+            kept = link_aside(db_path, persona_dir, stamp)
+        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if stat_path(sidecar) is None:
+                continue
+            try:
+                move_aside(sidecar, persona_dir, stamp)
+                moved += 1
+            except FileNotFoundError:
+                continue  # SQLite removed it between the check and the move
+        if not replacement_follows:
+            kept = move_aside(db_path, persona_dir, stamp)
+    except FileNotFoundError:
+        logger.warning("database %s went away while it was being kept aside; nothing more to move", db_path)
+        return None  # the main file went away under us (another process moved it)
+    except OSError as exc:
+        logger.warning("could not keep database %s aside (%s); left where it is", db_path, exc)
+        report_io_fault(persona_dir, db_path, exc, file=relative)
+        return None
+    logger.warning("database %s kept aside at %s (%d file(s))", db_path, kept, moved)
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=relative,
+            kind="sqlite_integrity_fail",
+            action="kept_aside",
+            quarantine_path=kept.relative_to(persona_dir).as_posix(),
+            likely_cause="unknown",
+            detail=f"database set kept aside ({moved} file(s))",
+        ),
+    )
+    return kept

@@ -349,6 +349,13 @@ def test_a_file_under_neither_root_is_not_repaired(persona, tmp_path, caplog):
     assert any("not repaired" in rec.getMessage() for rec in caplog.records)
 
 
+@pytest.mark.no_base_failure(reason="pins the wrapper's contract (the heal's word for a file that vanished) through the move of the loop into damaged_files.link_aside (#838 step 19); the old loop passes it")
+def test_a_damaged_copy_of_a_file_that_vanished_is_the_heals_changed_error(persona):
+    with pytest.raises(jio._ChangedError, match="vanished"):
+        jio._quarantine_copy(persona / "gone.json", persona, STAMP)
+    assert not [f for f in (persona / "damaged_files").rglob("*") if f.is_file()]
+
+
 def test_a_damaged_files_that_is_a_regular_file_is_a_reported_io_error(persona):
     (persona / "damaged_files").write_bytes(b"in the way")
     p = persona / "s.json"
@@ -365,8 +372,8 @@ def test_a_stamp_folder_that_is_a_regular_file_is_a_reported_io_error(persona, m
     p = persona / "s.json"
     p.write_bytes(b"{nope")
     calls = []
-    real = jio.kept_aside_path
-    monkeypatch.setattr(jio, "kept_aside_path", lambda *a, **k: calls.append(1) or real(*a, **k))
+    real = damaged_files.kept_aside_path
+    monkeypatch.setattr(damaged_files, "kept_aside_path", lambda *a, **k: calls.append(1) or real(*a, **k))  # link_aside's call
     with pytest.raises(jio.JsonFileError) as exc:
         _read(p, persona)
     assert exc.value.kind == "io" and p.read_bytes() == b"{nope"
@@ -377,7 +384,7 @@ def test_a_value_error_out_of_the_path_function_is_a_reported_io_error(persona, 
     def refuse(*a, **k):
         raise ValueError("not inside")
 
-    monkeypatch.setattr(jio, "kept_aside_path", refuse)
+    monkeypatch.setattr(damaged_files, "kept_aside_path", refuse)  # link_aside's call (the damaged copy is kept first)
     p = persona / "s.json"
     p.write_bytes(b"{nope")
     with pytest.raises(jio.JsonFileError) as exc:

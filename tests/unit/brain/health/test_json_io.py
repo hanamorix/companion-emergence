@@ -18,10 +18,14 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
-from brain.utils import file_ops
+from brain.utils import damaged_files, file_ops
 from brain.utils.atomic_write import save_with_backup_text
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 from tests.thread_support import finish_threads, release_at_teardown
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
@@ -592,9 +596,12 @@ def test_cr16_the_exception_survives_copy_and_pickle(clone) -> None:
         )
 
 
-def test_cr12_deeply_nested_json_is_malformed_not_a_recursion_error(tmp_path: Path) -> None:
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
+@pytest.mark.parametrize("nested", ["[" * 100000, DEEP_MARKER], ids=["deep-nesting", "too-deep-to-load"])
+def test_cr12_deeply_nested_json_is_malformed_not_a_recursion_error(tmp_path: Path, nested: str, deep_is_unloadable) -> None:
+    # an unclosed run raises RecursionError on a small stack and JSONDecodeError on a large one; the marker raises RecursionError on every stack
     p = tmp_path / "deep.json"
-    p.write_text("[" * 100000)
+    p.write_text(nested)
     r = jio.read_json_result(p, default=dict)
     assert (r.outcome, r.kind) == ("defaulted", "malformed")
 
@@ -1051,7 +1058,7 @@ def test_cr9_c_a_failed_quarantine_raises_and_leaves_the_original(
         raise OSError(errno.EIO, "disk")
 
     monkeypatch.setattr(os, "link", no_link)
-    monkeypatch.setattr(jio.shutil, "copyfileobj", no_copy)
+    monkeypatch.setattr(damaged_files.shutil, "copyfileobj", no_copy)  # link_aside's copy fallback
     with pytest.raises(jio.JsonFileError) as exc:
         _heal_in(tmp_path, p, dict)
     assert exc.value.kind == "io"

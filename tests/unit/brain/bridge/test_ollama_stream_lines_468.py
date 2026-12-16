@@ -1,7 +1,7 @@
 """#468 (+ the same-class paths found with it): the Ollama readers must survive a hostile or oddly shaped line.
 
-`OllamaProvider.chat_stream` caught only `json.JSONDecodeError`, so a line nested past the recursion limit
-(`RecursionError`) or a 5000-digit run (a plain `ValueError`) escaped it, and a line that parses to something other
+`OllamaProvider.chat_stream` caught only `json.JSONDecodeError`, so a line nested past the parser's limit (a fixed C-level
+limit on CPython 3.12 and 3.13, the calling thread's C stack on 3.14; `RecursionError`) or a 5000-digit run (a plain `ValueError`) escaped it, and a line that parses to something other
 than an object (`7`, `[1]`) raised `AttributeError` on `.get`. Ruled behaviour: an undecodable line keeps raising the
 existing handled `ProviderError("ollama_parse")` (now for the shared `(ValueError, RecursionError)` tuple); a line that
 parses to a non-object is skipped. The same class one level down: a frame whose `message` is not an object, a
@@ -20,10 +20,23 @@ import pytest
 
 from brain.bridge.chat import ChatMessage, ToolCall
 from brain.bridge.provider import OllamaProvider, ProviderError
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 
-_DEEP = "[" * 200_000
+_DEEP = "[" * 200_000  # unclosed: a RecursionError on a small stack, a JSONDecodeError (a ValueError) on a large one; the outcome is the same
 _DIGITS = "1" * 5000
-_HOSTILE = pytest.mark.parametrize("hostile", [_DEEP, _DIGITS], ids=["deep-nesting", "digit-run"])
+# Every deep case also runs with the marker (tests/deep_nesting.py): the RecursionError arm on every interpreter, whatever the stack.
+pytestmark = pytest.mark.usefixtures("deep_is_unloadable")
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
+_NO_BASE = pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture); the product code is the same")
+
+
+def _HOSTILE(test):  # used as a decorator, like the mark it replaces
+    marked = _NO_BASE(test)
+    return pytest.mark.parametrize("hostile", [_DEEP, DEEP_MARKER, _DIGITS], ids=["deep-nesting", "too-deep-to-load", "digit-run"])(marked)
+
+
 _USER = [ChatMessage(role="user", content="hi")]
 
 
@@ -136,9 +149,11 @@ def test_stream_null_or_absent_message_is_an_empty_frame(frame):
         json.dumps({"message": {"content": 5}}),
         json.dumps({"message": {"content": "x", "tool_calls": 5}}),
         _DEEP,
+        DEEP_MARKER,
     ],
-    ids=["list-body", "number-body", "message-int", "content-int", "tool-calls-int", "deep-body"],
+    ids=["list-body", "number-body", "message-int", "content-int", "tool-calls-int", "deep-body", "too-deep-to-load-body"],
 )
+@_NO_BASE
 def test_chat_raises_the_handled_parse_error_for_a_wrongly_shaped_body(body):
     # C468-e. AttributeError / TypeError / RecursionError escaped `chat()` before.
     with pytest.raises(ProviderError) as excinfo:
@@ -168,9 +183,11 @@ def test_chat_valid_body_and_tool_call_still_parse():
     assert resp.tool_calls[0].name == "search_memories"
 
 
-def test_chat_tool_call_arguments_nested_past_the_recursion_limit_is_a_parse_error_with_a_short_detail():
+@_NO_BASE
+@pytest.mark.parametrize("arguments", [_DEEP, DEEP_MARKER], ids=["deep-nesting", "too-deep-to-load"])
+def test_chat_tool_call_arguments_nested_past_the_recursion_limit_is_a_parse_error_with_a_short_detail(arguments):
     # C468-e: a model-controlled `arguments` string. `from_provider_dict` only caught JSONDecodeError.
-    body = {"message": {"content": "x", "tool_calls": [{"id": "c1", "function": {"name": "n", "arguments": _DEEP}}]}}
+    body = {"message": {"content": "x", "tool_calls": [{"id": "c1", "function": {"name": "n", "arguments": arguments}}]}}
 
     with pytest.raises(ProviderError) as excinfo:
         _chat(json.dumps(body))
@@ -207,10 +224,12 @@ def test_chat_tool_call_with_a_non_string_id_or_name_is_a_parse_error(call):
 # ---------------------------------------------------------------------------
 
 
-def test_from_provider_dict_deep_arguments_is_a_value_error_with_a_short_message():
+@_NO_BASE
+@pytest.mark.parametrize("arguments", [_DEEP, DEEP_MARKER], ids=["deep-nesting", "too-deep-to-load"])
+def test_from_provider_dict_deep_arguments_is_a_value_error_with_a_short_message(arguments):
     # C468-f. `except json.JSONDecodeError` let RecursionError out; the message embedded the whole string.
     with pytest.raises(ValueError) as excinfo:
-        ToolCall.from_provider_dict({"id": "c1", "function": {"name": "n", "arguments": _DEEP}})
+        ToolCall.from_provider_dict({"id": "c1", "function": {"name": "n", "arguments": arguments}})
 
     assert len(str(excinfo.value)) < 600
 
@@ -229,6 +248,22 @@ def test_from_provider_dict_message_builder_survives_a_dict_nested_past_the_recu
 
     with pytest.raises(ValueError) as excinfo:
         ToolCall.from_provider_dict({"id": "c1", "function": nested})
+
+    assert len(str(excinfo.value)) < 600
+
+
+class _ReprRecurses:
+    """A value whose ``repr`` raises the ``RecursionError`` a value nested past the interpreter's limit raises, on every stack."""
+
+    def __repr__(self) -> str:
+        raise RecursionError("maximum recursion depth exceeded while getting the repr")
+
+
+@pytest.mark.no_base_failure(reason="test-only addition: the RecursionError arm of the message builder on every stack; the product code is the same")
+def test_from_provider_dict_message_builder_survives_a_repr_that_recurses_on_every_stack():
+    # C468-f again, without a 200,000-deep list: whether `repr` of one raises depends on the interpreter (CPython 3.14: the thread's stack).
+    with pytest.raises(ValueError) as excinfo:
+        ToolCall.from_provider_dict({"id": "c1", "function": _ReprRecurses()})
 
     assert len(str(excinfo.value)) < 600
 

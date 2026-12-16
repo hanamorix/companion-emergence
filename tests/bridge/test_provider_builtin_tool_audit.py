@@ -35,6 +35,10 @@ from brain.bridge.provider import (
 )
 from brain.bridge.server import _StreamingProxy
 from brain.tools import NELL_TOOL_NAMES
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "cli_2_1_284_web_tools.ndjson"
 _WEBFETCH_ID = "toolu_01Ji5TQRyiJ4rj6Azin47156"
@@ -1812,12 +1816,15 @@ def test_stdout_shape_counts_other_lines_without_printing_them():
     assert shape == "2 frame(s), last=assistant: system/init x1, assistant x1; 3 other line(s)"
 
 
-def test_stdout_shape_never_raises_on_a_pathologically_nested_line():
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
+@pytest.mark.parametrize("nested", ["[" * 200_000, DEEP_MARKER], ids=["deep-nesting", "too-deep-to-load"])
+def test_stdout_shape_never_raises_on_a_pathologically_nested_line(nested, deep_is_unloadable):
     from brain.bridge.provider import _stdout_shape
 
-    # json.loads raises RecursionError, not JSONDecodeError, on this; an error path that
+    # json.loads raises RecursionError, not JSONDecodeError, on this (an unclosed run raises it on a small stack and a JSONDecodeError
+    # on a large one; the marker raises it on every stack, tests/deep_nesting.py); an error path that
     # raised here would replace the real failure with an unrelated one.
-    stdout = "[" * 200_000 + "\n" + json.dumps({"type": "system", "subtype": "init"})
+    stdout = nested + "\n" + json.dumps({"type": "system", "subtype": "init"})
 
     assert _stdout_shape(stdout) == "1 frame(s), last=system/init: system/init x1; 1 other line(s)"
 

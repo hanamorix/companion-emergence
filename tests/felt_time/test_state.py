@@ -9,6 +9,10 @@ from brain.felt_time.state import (
     load_or_recover,
     persist,
 )
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 _LOAD_HOLDS_ON_BASE = (
     "pins load behaviour main already has (cold start, replay, read-only, tolerant fields); guards that the backup walk and stricter validation keep it"
@@ -726,9 +730,12 @@ def test_non_object_json_state_is_corrupt(tmp_path):
     assert loaded.lived_age_hours == 5.0
 
 
-def test_deeply_nested_json_state_is_corrupt_not_a_raise(tmp_path):
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
+@pytest.mark.parametrize("nested", ["[" * 100000, DEEP_MARKER], ids=["deep-nesting", "too-deep-to-load"])
+def test_deeply_nested_json_state_is_corrupt_not_a_raise(tmp_path, nested, deep_is_unloadable):
+    # an unclosed run raises RecursionError on a small stack and JSONDecodeError on a large one; the marker raises RecursionError on every stack
     _persist_generations(tmp_path, [5.0, 7.0])
-    (tmp_path / "felt_time_state.json").write_text("[" * 100000)
+    (tmp_path / "felt_time_state.json").write_text(nested)
     loaded, _ = load_or_recover(tmp_path)
     assert loaded.lived_age_hours == 5.0
 

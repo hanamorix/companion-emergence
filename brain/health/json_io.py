@@ -64,13 +64,11 @@ from __future__ import annotations
 
 import base64
 import enum
-import errno
 import gzip
 import io
 import json
 import logging
 import os
-import shutil
 import time
 import zlib
 from collections import deque
@@ -91,7 +89,13 @@ from brain.health.jsonl_reader import (
     classify_line,
 )
 from brain.utils.atomic_write import save_bytes_atomic, save_with_backup_text
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, kept_aside_path, move_aside
+from brain.utils.damaged_files import (
+    KeepAside,
+    keep_aside_decision,
+    kept_aside_path,
+    link_aside,
+    move_aside,
+)
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, open_read, read_bytes_stat, replace_file, stat_path
 from brain.utils.log_throttle import warn_throttled
@@ -835,34 +839,13 @@ def _quarantine_copy(path: Path, persona_dir: Path, stamp: str) -> Path:
     A hard link (a copy where links are unsupported): the live path is never absent during a heal, so a
     reader that arrives mid-heal sees either the corrupt file (and waits on the heal lock) or the restored
     one, never "missing", and a failed install leaves the live file where the next read will heal it again.
-    The caller has run ``keep_aside_decision`` and got ``PERSONA``.
+    The caller has run ``keep_aside_decision`` and got ``PERSONA``. The link is ``damaged_files.link_aside``, the one linker; a file
+    that is gone by then is a ``_ChangedError``, the heal's word for "someone else acted".
     """
-    for attempt in range(100):
-        # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
-        q = kept_aside_path(persona_dir, path, stamp, attempt)
-        try:
-            os.link(path, q)
-            return q
-        except FileExistsError:
-            continue
-        except FileNotFoundError:
-            raise _ChangedError(f"{path} vanished") from None
-        except OSError:
-            pass  # links unsupported or refused: fall back to a copy
-        try:
-            with open(path, "rb") as src, open(q, "xb") as dst:
-                shutil.copyfileobj(src, dst)
-            shutil.copystat(path, q)
-            return q
-        except FileExistsError:
-            continue
-        except FileNotFoundError:
-            q.unlink(missing_ok=True)
-            raise _ChangedError(f"{path} vanished") from None
-        except OSError:
-            q.unlink(missing_ok=True)  # never leave a half-written quarantine file behind
-            raise
-    raise OSError(errno.EEXIST, f"no free quarantine name for {path}")
+    try:
+        return link_aside(path, persona_dir, stamp)
+    except FileNotFoundError:
+        raise _ChangedError(f"{path} vanished") from None
 
 
 def _move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:

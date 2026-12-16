@@ -199,6 +199,8 @@ _CYCLE_MODULES = (
     "brain.health.sidecar_sweep",
     "brain.files.read_guard",
     "brain.files.write_guard",
+    "brain.utils.sqlite_open",  # #838 step 19: imports the shared mover at module level and the report lazily; every store imports it
+    "brain.memory.known_names",
 )
 
 
@@ -369,3 +371,84 @@ def test_move_aside_of_a_file_that_is_gone_raises_file_not_found_and_moves_nothi
     with pytest.raises(FileNotFoundError):
         move_aside(p / "gone.json", p, STAMP)
     assert not any((p / "damaged_files" / STAMP).glob("gone*"))
+
+
+# ---- #838 step 19: the one linker (moved out of json_io's _quarantine_copy) and the public relative path ------------------------
+
+
+def test_link_aside_keeps_the_bytes_by_a_hard_link_and_leaves_the_live_file(roots):
+    from brain.utils.damaged_files import link_aside
+
+    p = roots["persona"]
+    (p / "kindled_link").mkdir()
+    live = p / "kindled_link" / "k.key"
+    live.write_bytes(b"damaged key")
+    kept = link_aside(live, p, STAMP)
+    assert kept == p / "damaged_files" / STAMP / "kindled_link" / "k.key"
+    assert live.read_bytes() == b"damaged key" and kept.read_bytes() == b"damaged key"
+    assert os.path.samefile(live, kept)  # a link: the live path was never absent
+
+
+def test_link_aside_falls_back_to_a_copy_with_the_mode_when_links_are_refused(roots, monkeypatch):
+    from brain.utils import damaged_files
+    from brain.utils.damaged_files import link_aside
+
+    def no_link(src, dst, **k):
+        raise OSError(1, "links not supported")
+
+    monkeypatch.setattr(damaged_files.os, "link", no_link)
+    p = roots["persona"]
+    live = p / "s.json"
+    live.write_bytes(b"damaged")
+    live.chmod(0o640)
+    kept = link_aside(live, p, STAMP)
+    assert kept.read_bytes() == b"damaged" and live.read_bytes() == b"damaged"
+    assert not os.path.samefile(live, kept)
+    if os.name != "nt":
+        assert kept.stat().st_mode & 0o777 == 0o640  # the copy keeps the mode (copystat)
+
+
+def test_link_aside_gives_a_taken_name_a_numbered_one(roots):
+    from brain.utils.damaged_files import link_aside
+
+    p = roots["persona"]
+    (p / "s.json").write_bytes(b"x")
+    names = [link_aside(p / "s.json", p, STAMP).name for _ in range(3)]
+    assert names == ["s.json", "s.json-1", "s.json-2"]
+
+
+def test_link_aside_of_a_file_that_is_gone_raises_file_not_found(roots):
+    from brain.utils.damaged_files import link_aside
+
+    p = roots["persona"]
+    with pytest.raises(FileNotFoundError):
+        link_aside(p / "gone.json", p, STAMP)
+
+
+def test_a_failed_copy_leaves_no_half_written_kept_aside_file(roots, monkeypatch):
+    from brain.utils import damaged_files
+    from brain.utils.damaged_files import link_aside
+
+    def no_link(src, dst, **k):
+        raise OSError(1, "links not supported")
+
+    def no_copy(src, dst, **k):
+        dst.write(b"half")
+        raise OSError(5, "disk")
+
+    monkeypatch.setattr(damaged_files.os, "link", no_link)
+    monkeypatch.setattr(damaged_files.shutil, "copyfileobj", no_copy)
+    p = roots["persona"]
+    (p / "s.json").write_bytes(b"damaged")
+    with pytest.raises(OSError):
+        link_aside(p / "s.json", p, STAMP)
+    assert not [f for f in (p / "damaged_files" / STAMP).rglob("*") if f.is_file()]
+
+
+def test_relative_to_persona_is_the_one_relative_path(roots):
+    from brain.utils.damaged_files import relative_to_persona
+
+    p = roots["persona"]
+    assert relative_to_persona(p, p / "kindled_link" / "kindled_link.db") == Path("kindled_link") / "kindled_link.db"
+    with pytest.raises(ValueError):
+        relative_to_persona(p, roots["outside"] / "x.db")

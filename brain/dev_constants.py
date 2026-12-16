@@ -172,6 +172,9 @@ COMMAND_RUNS_DIRNAME: str = "command_runs"
 DAMAGED_FILES_DIRNAME: str = "damaged_files"
 RECOVER_BACKUP_PREFIX: str = "recover-backup-"
 BACKUPS_DIRNAME: str = "backups"
+# The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
+# A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).
+DATABASE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-journal", "-wal", "-shm")
 # The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
 # backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.
 HEARTBEAT_LOG_NAME: str = "heartbeats.log.jsonl"

@@ -34,6 +34,7 @@
   "COMMAND_RUNS_DIRNAME": "'command_runs'",
   "COST_SERIES_WINDOW_S": "86400",
   "DAMAGED_FILES_DIRNAME": "'damaged_files'",
+  "DATABASE_SIDECAR_SUFFIXES": "('-journal', '-wal', '-shm')",
   "DEFAULT_SCAN_CAP": "500",
   "EMOTION_CHANGES_DIRNAME": "'emotion_changes'",
   "EMOTION_CLIMAX_AROUSAL_FACTOR": "0.2",

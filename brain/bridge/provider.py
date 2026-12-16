@@ -98,7 +98,8 @@ _BUDGET_FALLBACK: float = tunables.register(
 )
 
 # What json.loads raises on a line it cannot take: JSONDecodeError and, on a hostile line, a plain ValueError
-# (a 5000-digit run) or RecursionError (nesting beyond the recursion limit). JSONDecodeError is a ValueError.
+# (a 5000-digit run) or RecursionError (nesting beyond the parser's limit: a fixed C-level limit on CPython 3.12 and 3.13, the calling
+# thread's C stack on 3.14; never `sys.getrecursionlimit()`). JSONDecodeError is a ValueError.
 _JSON_LINE_ERRORS: tuple[type[BaseException], ...] = (ValueError, RecursionError)
 
 
@@ -3097,7 +3098,8 @@ class OllamaProvider(LLMProvider):
             Network-level failure (connection refused, DNS, etc.).
         ProviderError("ollama_parse", ...)
             A streamed line could not be JSON-decoded (including a line nested
-            past the recursion limit or a digit run past the integer limit).
+            past the parser's nesting limit (a fixed C-level limit on CPython 3.12 and 3.13, the thread's C stack on 3.14) or a digit
+            run past the integer limit).
         """
         payload: dict[str, Any] = {
             "model": self._model,

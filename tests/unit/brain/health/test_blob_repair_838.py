@@ -19,6 +19,7 @@ from brain import dev_constants, file_store, images
 from brain.health import blob_repair
 from brain.health.blob_repair import BlobCheck, BlobDamagedError, BlobState, CheckedReader
 from brain.utils import damaged_files, log_throttle
+from brain.utils.file_ops import stat_path
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8
 LOG_NAME = dev_constants.HEARTBEAT_LOG_NAME
@@ -468,11 +469,21 @@ def test_c5b_a_good_copy_stored_since_the_check_is_not_moved(persona):
     assert blob.read_bytes() == PNG and _rows(persona) == [] and _stamp_folders(persona) == []
 
 
+def _replace_with(blob, data):
+    """Replace ``blob`` by a NEW file holding ``data`` (a writer's temp file renamed over it), so the file's identity changes on every
+    OS. Rewriting in place is not enough: the stat key is (inode, mtime_ns, size), and on Windows a same-size rewrite inside one
+    clock tick leaves all three unchanged (CI windows-latest at 3bc93e41), so the re-check this test needs would not run."""
+    fresh = blob.with_name("incoming")
+    fresh.write_bytes(data)
+    os.replace(fresh, blob)
+
+
 def test_c5b_a_file_replaced_since_the_check_that_cannot_be_read_now_is_an_io_fault_and_is_not_moved(persona, monkeypatch):
     blob = _store_image(persona)
     blob.write_bytes(_flip(PNG))
     _, checked = blob_repair.read_blob_bytes(blob)
-    blob.write_bytes(_flip(PNG, 7))  # replaced since the check: the key differs, so it is checked again
+    _replace_with(blob, _flip(PNG, 7))  # replaced since the check: the key differs, so it is checked again
+    assert stat_path(blob).key != checked.key  # the apparatus: the premise of the test holds on this OS
 
     def deny(path):
         raise PermissionError(13, "denied")
@@ -488,7 +499,7 @@ def test_c5b_a_second_damaged_state_is_moved_with_its_own_key(persona):
     blob = _store_image(persona)
     blob.write_bytes(_flip(PNG))
     _, checked = blob_repair.read_blob_bytes(blob)
-    blob.write_bytes(_flip(PNG, 7))  # damaged again, differently: still damaged, so it is moved
+    _replace_with(blob, _flip(PNG, 7))  # damaged again, differently: still damaged, so it is moved
     assert blob_repair.move_damaged_blob_aside(persona, blob, checked) is True
     assert not blob.exists() and list(_kept(persona).values()) == [_flip(PNG, 7)]
 

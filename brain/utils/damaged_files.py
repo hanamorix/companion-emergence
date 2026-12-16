@@ -1,7 +1,9 @@
 """Where a repair keeps a damaged file aside, and which folders of a persona folder the file walks skip (#838, spec 5.1, 5.4).
 
 One function builds the path of a kept-aside file: ``<persona>/damaged_files/<stamp>/<the file's path relative to the
-persona folder>``; ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob). The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
+persona folder>``; ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob, a damaged database set) and
+``link_aside`` the one that keeps a file aside WITHOUT moving it (a hard link, a copy where links are unsupported: the live path is
+never absent). The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
 copy, a backup) are constants in ``brain.dev_constants`` (``DAMAGED_FILES_DIRNAME``, ``RECOVER_BACKUP_PREFIX``,
 ``BACKUPS_DIRNAME``), and ``is_skipped_dir_name`` is the one list the JSONL pass and the database walk read. Beside it,
 ``is_fail_closed_jsonl`` is the one list of the JSONL files in which the pass leaves a line the parser cannot load where it is
@@ -17,6 +19,7 @@ from __future__ import annotations
 import enum
 import errno
 import os
+import shutil
 from pathlib import Path
 
 from brain import dev_constants
@@ -34,8 +37,11 @@ class KeepAside(enum.Enum):
     NOT_REPAIRED = "not_repaired"  # the file is under no known root: report only, leave the live file as it is
 
 
-def _relative_to_persona(persona_dir: Path, path: Path) -> Path:
-    """``path`` relative to ``persona_dir`` (both resolved, the file's own last component not followed); ``ValueError`` if it is not inside."""
+def relative_to_persona(persona_dir: Path, path: Path) -> Path:
+    """``path`` relative to ``persona_dir`` (both resolved, the file's own last component not followed); ``ValueError`` if it is not inside.
+
+    The one definition of "the file's path relative to the persona folder": the kept-aside path is built from it and the report rows
+    that name a file by it (spec 6.2, B5 Q4) use it too."""
     if path.name in ("", ".", ".."):
         raise ValueError(f"{path} is not a file inside {persona_dir}")
     try:
@@ -62,7 +68,7 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
     """
     if persona_dir is not None:
         try:
-            _relative_to_persona(persona_dir, path)
+            relative_to_persona(persona_dir, path)
             return KeepAside.PERSONA
         except ValueError:
             pass
@@ -85,7 +91,7 @@ def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0)
     parse_filename_safe_timestamp(stamp)
     if attempt < 0:
         raise ValueError(f"attempt must not be negative: {attempt}")
-    relative = _relative_to_persona(persona_dir, path)
+    relative = relative_to_persona(persona_dir, path)
     destination = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp / relative
     if attempt:
         destination = destination.with_name(f"{destination.name}-{attempt}")
@@ -96,8 +102,8 @@ def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0)
 def move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
     """Move ``path`` to ``kept_aside_path(persona_dir, path, stamp)`` with one atomic rename; a taken name gets ``-<n>``.
 
-    The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups and a damaged blob
-    (``brain.health.blob_repair``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
+    The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups, a damaged blob
+    (``brain.health.blob_repair``) and the files of a damaged database set (``sqlite_open.move_database_aside``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
     its own repair needs: a name already taken in the stamp folder is skipped, so a clash with another event's folder is not
     possible and a clash inside one event only happens for two files of one name. Raises ``FileNotFoundError`` when ``path`` is
     gone (another process moved it first; the caller decides what that means) and ``OSError`` for any other failure.
@@ -109,6 +115,42 @@ def move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
             continue
         replace_file(path, target)  # atomic-write: ok -- moves a damaged file (a corrupt backup, a damaged blob) aside into damaged_files/, a rename of a finished file (a repair), not a write
         return target
+    raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
+
+
+def link_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
+    """Keep ``path``'s bytes at ``kept_aside_path(persona_dir, path, stamp)`` WITHOUT moving the live file; a taken name gets ``-<n>``.
+
+    A hard link (a copy, with its times and mode, where links are unsupported): the live path is never absent, so a reader that
+    arrives mid-repair sees either the damaged file or its replacement, never "missing", and a failed install leaves the live file
+    where the next read will repair it again. The caller has run :func:`keep_aside_decision` and got ``PERSONA``. Raises
+    ``FileNotFoundError`` when ``path`` is gone and ``OSError`` for any other failure; a half-written copy is removed.
+    """
+    for attempt in range(100):
+        # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
+        target = kept_aside_path(persona_dir, path, stamp, attempt)
+        try:
+            os.link(path, target)
+            return target
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            raise
+        except OSError:
+            pass  # links unsupported or refused: fall back to a copy
+        try:
+            with open(path, "rb") as src, open(target, "xb") as dst:
+                shutil.copyfileobj(src, dst)
+            shutil.copystat(path, target)
+            return target
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            target.unlink(missing_ok=True)
+            raise
+        except OSError:
+            target.unlink(missing_ok=True)  # never leave a half-written kept-aside file behind
+            raise
     raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
 
 

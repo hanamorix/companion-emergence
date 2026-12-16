@@ -37,7 +37,11 @@ from brain.emotion.engine_utils import EngineState, Event, day_of, fold_event, s
 from brain.health import json_io
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import file_lock, file_ops
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 from tests.thread_support import HELD_LOCK_VERDICT_S
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 LOGGER = "brain.emotion.engine_files"
 NOW = datetime(2026, 6, 10, 15, 30, tzinfo=UTC)
@@ -521,14 +525,16 @@ _BAD_LINES = {
     "null": (b"null", "not a JSON object"),
     "invalid utf-8": (b"\xff\xfe\xfa{", "invalid UTF-8"),
     "a very long line": (b"x" * 2_000_000, "malformed JSON"),
-    "deeply nested": (b"[" * 100_000, "malformed JSON"),
+    "deeply nested": (b"[" * 100_000, "malformed JSON"),  # unclosed: a JSONDecodeError on a large stack, RecursionError on a small one; the reason is the same
+    "too deeply nested to load": (DEEP_MARKER.encode(), "malformed JSON"),  # the RecursionError arm on every interpreter (the fixture)
     "an integer of 5,000 digits": (b"1" * 5000, "malformed JSON"),  # a plain ValueError, which the line parser lets through
 }
 
 
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
 @pytest.mark.parametrize("label", sorted(_BAD_LINES))
 def test_a_line_that_is_not_an_event_is_dropped_alone_with_its_line_number_and_reason(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, label: str
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, label: str, deep_is_unloadable
 ) -> None:
     bad, word = _BAD_LINES[label]
     path = _put_queue_file(tmp_path, _jline(_raw("commit", memory_id="a")) + bad + b"\n" + _jline(_raw("assigned", memory_id="c")))
@@ -1371,7 +1377,10 @@ def _unloadable_digits() -> str:
 
 
 def _unloadable_nesting() -> str:
-    return '{"x": ' + "[" * 200_000 + "]" * 200_000 + "}"  # past the parser's recursion limit: RecursionError
+    # An object holding a value the parser cannot load: RecursionError. How deep is too deep is not the same on every interpreter
+    # (CPython 3.12 and 3.13: a fixed C-level limit; 3.14: the calling thread's C stack), so the test uses the short marker and the shared
+    # `deep_is_unloadable` fixture (tests/deep_nesting.py); the real 200,000-deep object has its own test below.
+    return '{"x": ' + DEEP_MARKER + "}"
 
 
 @pytest.mark.parametrize(
@@ -1385,8 +1394,9 @@ def _unloadable_nesting() -> str:
     ],
     ids=["digits", "nesting"],
 )
+@pytest.mark.no_base_failure(reason="test-only change: the deep line is the shared marker and fixture (tests/deep_nesting.py); the product code is the same")
 def test_the_reader_skips_a_line_the_json_parser_cannot_load_with_a_warning_naming_file_and_line(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad, deep_is_unloadable
 ) -> None:
     since = _local_noon(date(2026, 6, 10))
     unloadable = bad()
@@ -1405,6 +1415,34 @@ def test_the_reader_skips_a_line_the_json_parser_cannot_load_with_a_warning_nami
     assert len(kept) == 1
     (row,) = [json.loads(r) for r in kept[0].read_text(encoding="utf-8").splitlines()]
     assert row["line"] == 2 and base64.b64decode(row["raw_b64"]) == unloadable.encode("utf-8")
+
+
+@pytest.mark.no_base_failure(reason="test-only addition: the real 200,000-deep object, both arms; the product code is the same")
+def test_a_really_deep_object_line_never_reaches_the_events_whichever_way_the_parser_answers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The real line: whether this interpreter's parser can load it depends on its version and, on CPython 3.14, on the thread's C
+    stack, so the parser is asked in this thread and the reader goes with its answer. [#838 s19 E7] A line it cannot load is a damaged
+    line (kept aside, as above); one that loads is a valid object that is not a change event, which the reader drops as ``not a
+    change`` and leaves in the file. Either way the two good lines are the events and nothing is raised."""
+    since = _local_noon(date(2026, 6, 10))
+    really_deep = '{"x": ' + "[" * 200_000 + "]" * 200_000 + "}"
+    try:
+        json.loads(really_deep)
+        loads = True
+    except RecursionError:
+        loads = False
+    good = _line(since, joy=1.0) + "\n" + _line(since + timedelta(minutes=1), joy=2.0) + "\n"
+    path = _write_day(tmp_path, "2026-06-10", _line(since, joy=1.0), really_deep, _line(since + timedelta(minutes=1), joy=2.0))
+    with caplog.at_level(logging.WARNING):
+        got = engine_files.read_changes(tmp_path, since)
+    assert [e.emotions["joy"] for e in got] == [1.0, 2.0]
+    if loads:
+        assert path.read_text(encoding="utf-8").count(really_deep) == 1  # a valid object: not damaged, so not moved
+        assert not list((tmp_path / "damaged_files").rglob("2026-06-10.damaged.jsonl"))
+    else:
+        assert path.read_bytes() == good.encode("utf-8")  # a line the parser cannot load is kept aside and the file keeps the good lines
+        assert len(list((tmp_path / "damaged_files").rglob("2026-06-10.damaged.jsonl"))) == 1
 
 
 @pytest.mark.no_base_failure(reason="pins what the switch to the raw reader must keep: iter_jsonl warned about a malformed line the same way, naming the file and the line")

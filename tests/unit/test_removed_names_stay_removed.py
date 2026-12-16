@@ -425,6 +425,12 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
     ),
     Removed(
+        names=("_rename_aside",),
+        why="known_names's own mover was replaced by the one database mover in sqlite_open.py, which moves the whole set into damaged_files/ (#838 step 19, spec 8.1); no second mover",
+        ref="#838 step 19: the generic database operations and the mover in sqlite_open.py",
+        kind="code",
+    ),
+    Removed(
         names=("_WALK_SOURCES",),
         why="the walk's copy names come from json_io._backups, the one function that builds the .bakN names (#838 step 8, spec 3.11)",
         ref="#838 step 8: the .bakN function",

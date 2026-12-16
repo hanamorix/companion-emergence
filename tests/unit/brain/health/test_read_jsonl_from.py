@@ -14,6 +14,10 @@ from pathlib import Path
 import pytest
 
 from brain.health import json_io as jio
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 
 def _write(tmp_path: Path, content: bytes) -> Path:
@@ -134,21 +138,7 @@ def test_an_over_long_integer_is_a_bad_line_like_in_iter_jsonl_raw(tmp_path: Pat
 # one. The test line is a short valid line and the fixture makes the parser raise the ``RecursionError`` the real parser raises for exactly
 # that line; the real deep line has its own test below. [#838 s17 E8] On a large stack a line nested that deep loads and is then a
 # non-object line, a bad line for every reader alike.
-DEEP_MARKER = '[["deep-marker"]]'
-
-
-@pytest.fixture
-def deep_is_unloadable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Makes ``json.loads`` raise ``RecursionError`` for the line ``DEEP_MARKER`` (the whole stripped line), as ever for any other text."""
-    real_loads = json.loads
-
-    def loads(text, *args, **kwargs):
-        decoded = text.decode("utf-8", "surrogateescape") if isinstance(text, (bytes, bytearray)) else text
-        if decoded.strip() == DEEP_MARKER:
-            raise RecursionError("maximum recursion depth exceeded")
-        return real_loads(text, *args, **kwargs)
-
-    monkeypatch.setattr(json, "loads", loads)
+#   (the marker and the fixture are ``tests.deep_nesting``'s, shared with the other deep-nesting tests)
 
 
 def test_a_too_deeply_nested_line_is_a_bad_line_with_a_reason(tmp_path: Path, deep_is_unloadable: None) -> None:
