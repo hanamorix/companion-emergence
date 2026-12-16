@@ -10,7 +10,7 @@ from brain.persona_config import DEFAULT_PROVIDER, DEFAULT_SEARCHER, PersonaConf
 
 
 def test_persona_config_load_corrupt_file_quarantines_and_resets(tmp_path: Path, caplog) -> None:
-    """Corrupt JSON → defaults returned + quarantine file present, original gone; the public `load` returns the
+    """Corrupt JSON → defaults returned, the file reset (no damaged copy is kept until a persona folder is passed); the public `load` returns the
     defaults too and logs the anomaly."""
     path = tmp_path / "persona_config.json"
     path.write_text("{this is not json", encoding="utf-8")
@@ -21,10 +21,10 @@ def test_persona_config_load_corrupt_file_quarantines_and_resets(tmp_path: Path,
     assert cfg.searcher == DEFAULT_SEARCHER
     assert anomaly is not None
     assert anomaly.kind == "json_parse_error"
-    # Original replaced by a quarantine file
+    # Original replaced by the reset default
     assert not path.exists() or path.read_text().strip().startswith("{")  # reset default written
-    corrupt_files = list(tmp_path.glob("persona_config.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("persona_config.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
 
     public = tmp_path / "public" / "persona_config.json"
     public.parent.mkdir()

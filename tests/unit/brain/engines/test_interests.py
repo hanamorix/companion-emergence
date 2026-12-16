@@ -129,9 +129,8 @@ def test_interestset_load_corrupt_quarantines_restores_from_bak(tmp_path: Path):
     assert "bak1" in anomaly.action
     assert len(result.interests) == 1
     assert result.interests[0].topic == "Test topic"
-    # original quarantined
-    corrupt_files = list(tmp_path.glob("interests.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("interests.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
 
 
 def test_interestset_load_corrupt_no_bak_resets_to_default(tmp_path: Path, caplog):

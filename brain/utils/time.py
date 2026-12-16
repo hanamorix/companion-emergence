@@ -77,7 +77,7 @@ def _filename_safe_timestamp(now: datetime) -> str:
 
     `iso_utc(now)` produces strings with `:` (e.g. `2026-04-25T18:30:00.123456Z`),
     which Windows rejects in filenames. We swap colons for hyphens so the
-    quarantine filename round-trips on POSIX + Windows.
+    kept-aside folder name round-trips on POSIX + Windows.
     """
     return iso_utc(now).replace(":", "-")
 

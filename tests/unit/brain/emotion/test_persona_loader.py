@@ -164,8 +164,8 @@ def test_load_persona_vocabulary_corrupt_quarantines_restores_from_bak(tmp_path:
         assert "bak1" in anomaly.action
         assert count == 1
         assert vocabulary.get("test_heal_bak_a") is not None
-        corrupt_files = list(tmp_path.glob("emotion_vocabulary.json.corrupt-*"))
-        assert len(corrupt_files) == 1
+        # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+        assert not list(tmp_path.glob("emotion_vocabulary.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
     finally:
         _cleanup_emotion("test_heal_bak_a")
 

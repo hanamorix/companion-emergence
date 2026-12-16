@@ -27,7 +27,7 @@ class BrainAnomaly:
     file: str
     kind: AnomalyKind
     action: AnomalyAction
-    quarantine_path: str | None
+    quarantine_path: str | None  # the kept-aside copy, relative to the persona folder (damaged_files/<stamp>/...); None if none was kept
     likely_cause: LikelyCause
     detail: str
 

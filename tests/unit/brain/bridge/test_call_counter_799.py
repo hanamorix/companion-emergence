@@ -105,13 +105,14 @@ def test_a_repeated_clock_change_hour_adds_to_one_slot(brain_callers, at) -> Non
     [b"{not json", b"[1, 2]", b'{"days": {"2026-11-28": 5}}', b'{"days": {"2026-11-28": {"hours": [1, 2]}}}'],
     ids=["unreadable", "a-list", "a-bare-day", "short-hours"],
 )
-def test_a_damaged_file_is_set_aside_and_counting_starts_fresh(brain_callers, at, content: bytes) -> None:
+def test_a_damaged_file_is_reset_and_counting_starts_fresh(brain_callers, at, content: bytes) -> None:
     _file().parent.mkdir(parents=True, exist_ok=True)
     _file().write_bytes(content)
     brain_callers.job()
     day = _day(json.loads(_file().read_text(encoding="utf-8")))
     assert day["counts"] == {"unknown": {"_t799.job": {"haiku": 1}}}
-    assert list(_file().parent.glob(f"{_file().name}.corrupt-*"))  # the damaged file was kept aside
+    # the file belongs to no persona (#838 5.1): reported in the log, no damaged copy kept, none beside the file
+    assert not list(_file().parent.glob(f"{_file().name}.corrupt-*")) and not (_file().parent / "damaged_files").exists()
 
 
 def test_a_newer_brains_extra_keys_are_kept_not_healed(brain_callers, at) -> None:

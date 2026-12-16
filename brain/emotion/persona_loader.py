@@ -58,7 +58,7 @@ def load_persona_vocabulary_with_anomaly(
     Returns (registry_changes, anomaly_or_None): the count of registry changes (added, replaced, removed) that made the registry match
     the file; an unchanged file, or an absent one with nothing to drop, gives 0.
       - Missing file → the copy matches that (non-framework entries dropped); with a store, the rebuild from memories. No anomaly.
-      - Corrupt file → quarantine, restore from .bak1/.bak2/.bak3 or reset to
+      - Corrupt file → (kept under damaged_files/ once a persona folder is passed), restore from .bak1/.bak2/.bak3 or reset to
         empty default. Anomaly set.
       - Healthy file → the registry matches it, no anomaly.
     In the owner (`vocabulary.is_bridge_owner()`) a file holding a core name or twins is then cleaned (`vocabulary_file.clean_owner_file`).
@@ -128,7 +128,7 @@ def reload_copy(path: Path) -> None:
     A file that cannot be read leaves the copy as it was, is logged once, and the saved key becomes the key of the file as found
     (stat taken BEFORE the read, the safe direction), so it is not read and logged again until it changes. A stat that fails cannot
     say which file was found: no key is saved. The owner repairs a damaged file (bad content, not an io error) through
-    `vocabulary_file.repair` (VC1: quarantine, restore a backup or reset to the default, under the file's lock, ending with the copy
+    `vocabulary_file.repair` (VC1: restore a backup or reset to the default, under the file's lock, ending with the copy
     matching the file), logs the anomaly as the start-up load does, and goes on with the steps below on what the repair left; a repair
     that fails is logged and the file and the copy stay as they were. After a RESET the owner's reload does not rebuild names from
     memories (the start-up load does); the heartbeat's explicit load heals names that memories reference.

@@ -208,10 +208,10 @@ def test_a_failed_repair_leaves_the_file_and_the_copy_and_logs(path, owner, monk
     path.write_text("{ not json", encoding="utf-8")
     before = (path.read_bytes(), path.stat().st_mtime_ns)
 
-    def refuse(*_a, **_k):
-        raise OSError("no room for the quarantine copy")
+    def refuse(p, *_a, **_k):
+        raise json_io.JsonFileError(p, "io", "no room for the kept copy")
 
-    monkeypatch.setattr(json_io, "_quarantine_copy", refuse)
+    monkeypatch.setattr(json_io, "_heal_locked", refuse)  # the repair cannot start
     with caplog.at_level(logging.WARNING), pytest.raises(json_io.JsonFileError):
         vocabulary_file.read(path)
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
@@ -271,7 +271,8 @@ def test_the_owners_reload_repairs_a_damaged_file_and_the_copy_matches(path, own
     with caplog.at_level(logging.WARNING):
         assert vocabulary.get("kept one") is None  # the next read of the copy found the damage, repaired it, and the copy follows
     assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
-    assert [p for p in path.parent.iterdir() if ".corrupt-" in p.name]  # the damaged file was kept aside
+    # no persona folder is passed yet (#838 5.1): no damaged copy is kept, none beside the file
+    assert not [p for p in path.parent.iterdir() if ".corrupt-" in p.name] and not (path.parent / "damaged_files").exists()
     assert any("emotion_vocabulary anomaly detected" in r.getMessage() for r in caplog.records)
     assert vocabulary.copy_matches(path, file_ops.stat_path(path).key)
 

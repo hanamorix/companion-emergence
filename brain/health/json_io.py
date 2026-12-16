@@ -10,7 +10,7 @@ Reading a whole file::
 
     read_json(path, default=dict)                              # fail soft, evidence logged
     read_json(path, recover=Recovery.RAISE)                    # fail closed: JsonFileError
-    read_json_result(path, default=f, recover=Recovery.HEAL)   # quarantine + restore + anomaly
+    read_json_result(path, default=f, recover=Recovery.HEAL)   # keep the damaged bytes aside + restore + anomaly
     read_json_walk(path, expect=dict, validate=check)          # read-only: path, then .bak1-.bak3; says which copy won
     read_json(path, default=dict, recover=Recovery.RESTORE)    # restore from a good backup, else raise
 
@@ -20,7 +20,8 @@ content but raises on an I/O fault; RAISE raises
 sibling) and otherwise raises, leaving the corrupt file exactly where it is (a corrupt budget
 file must keep failing closed, never reset to an empty counter); HEAL is RESTORE that resets
 to ``default()`` when nothing is valid. A file that merely cannot be *read* (kind ``io``) is
-never quarantined by any policy.
+never kept aside by any policy. A heal keeps the damaged bytes (and the corrupt backups it walks past) under
+``damaged_files/<stamp>/`` of the persona folder it is given (#838 5.1), and keeps nothing when it is given none.
 
 Writing: :func:`write_json` (atomic, optional ``.bak`` chain, optional verify-after-write),
 :func:`append_jsonl` (one write, torn-tail safe), :func:`write_jsonl`. Reading JSONL:
@@ -73,6 +74,7 @@ from brain.health.jsonl_reader import (
     classify_line,
 )
 from brain.utils.atomic_write import save_bytes_atomic, save_with_backup_text
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, kept_aside_path
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, open_read, read_bytes_stat, replace_file, stat_path
 from brain.utils.log_throttle import warn_throttled
@@ -320,11 +322,13 @@ def read_json_result(
     return _read(path, default, recover, expect, validate, fallbacks, waited=False)
 
 
-def _read(path, default, recover, expect, validate, fallbacks, waited: bool) -> JsonRead:
+def _read(path, default, recover, expect, validate, fallbacks, waited: bool, *, persona_dir: Path | None = None) -> JsonRead:
+    """``persona_dir`` is the persona folder a heal keeps the damaged bytes under (``damaged_files/<stamp>/``); None keeps nothing
+    aside (#838 5.1). Only the heal uses it; no public read passes it yet."""
     try:
         raw, sig = read_bytes_stat(path)
     except FileNotFoundError:
-        return _missing(path, default, recover, expect, validate, fallbacks, waited)
+        return _missing(path, default, recover, expect, validate, fallbacks, waited, persona_dir=persona_dir)
     except OSError as exc:
         if recover is Recovery.DEFAULT:
             _report(path, "io", exc, "using the default")
@@ -338,10 +342,10 @@ def _read(path, default, recover, expect, validate, fallbacks, waited: bool) -> 
             return JsonRead(default(), "defaulted", bad.kind)
         if recover is Recovery.RAISE:
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
-        return _heal(path, bad, sig, default, recover, expect, validate, fallbacks)
+        return _heal(path, bad, sig, default, recover, expect, validate, fallbacks, persona_dir=persona_dir)
 
 
-def _missing(path, default, recover, expect, validate, fallbacks, waited: bool) -> JsonRead:
+def _missing(path, default, recover, expect, validate, fallbacks, waited: bool, *, persona_dir: Path | None = None) -> JsonRead:
     """The file is not there. For RESTORE and HEAL that may be a heal in progress, not an absence.
 
     A module heal never makes the path absent, but a legacy ``attempt_heal`` (no sidecar) does, and a
@@ -354,9 +358,9 @@ def _missing(path, default, recover, expect, validate, fallbacks, waited: bool) 
         if not waited and os.path.lexists(path.with_name(path.name + ".heal.lock")):
             with _heal_guard(path):
                 pass
-            return _read(path, default, recover, expect, validate, fallbacks, waited=True)
+            return _read(path, default, recover, expect, validate, fallbacks, waited=True, persona_dir=persona_dir)
         if recover is Recovery.RESTORE:
-            restored = _restore_missing(path, default, recover, expect, validate, fallbacks)
+            restored = _restore_missing(path, default, recover, expect, validate, fallbacks, persona_dir=persona_dir)
             if restored is not None:
                 return restored
     if default is _NO_DEFAULT:
@@ -471,8 +475,26 @@ def _heal(
     expect,
     validate,
     fallbacks: tuple[Path, ...],
+    *,
+    persona_dir: Path | None = None,
 ) -> JsonRead:
     _seam("before_heal", path)
+    # Spec 5.1's root order, decided before the lock is taken so a refused file gets no sidecar. With no persona folder a heal keeps
+    # nothing aside (accepted: until a site passes its persona folder, its heals keep no damaged copy).
+    keep_root: Path | None = None
+    if persona_dir is not None:
+        decision = keep_aside_decision(path, persona_dir)
+        if decision is KeepAside.NOT_REPAIRED:
+            warn_throttled(
+                logger,
+                f"json_io:{path}:not_repaired",
+                "%s is damaged but inside neither the persona folder nor the data home: not repaired, left as it is",
+                path,
+                exc_info=False,
+            )
+            raise JsonFileError(path, "io", "inside neither the persona folder nor the data home: not repaired")
+        if decision is KeepAside.PERSONA:
+            keep_root = persona_dir
     with _heal_guard(path):
         # Re-validate under the lock: another healer, or a writer, may have fixed the file since we judged it.
         if _HEAL_REVALIDATE:
@@ -495,7 +517,7 @@ def _heal(
             except _BadContentError as still_bad:
                 bad = still_bad
         try:
-            return _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks)
+            return _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks, keep_root)
         except _ChangedError:
             return _after_change(path, expect, validate, bad)
 
@@ -615,15 +637,18 @@ def _install(path: Path, chosen_bak, chosen_fallback, expect, validate, detail: 
         raise _ChangedError("candidate vanished or changed") from None
 
 
-def _quarantine_copy(path: Path, stamp: str) -> Path:
-    """Keep the corrupt bytes as ``<name>.corrupt-<stamp>`` WITHOUT moving the live file.
+def _quarantine_copy(path: Path, persona_dir: Path, stamp: str) -> Path:
+    """Keep the corrupt bytes at ``kept_aside_path(persona_dir, path, stamp)`` (``damaged_files/<stamp>/<relative path>``)
+    WITHOUT moving the live file; a taken name gets ``-<n>``.
 
     A hard link (a copy where links are unsupported): the live path is never absent during a heal, so a
     reader that arrives mid-heal sees either the corrupt file (and waits on the heal lock) or the restored
     one, never "missing", and a failed install leaves the live file where the next read will heal it again.
+    The caller has run ``keep_aside_decision`` and got ``PERSONA``.
     """
     for attempt in range(100):
-        q = path.with_name(f"{path.name}.corrupt-{stamp}" + (f"-{attempt}" if attempt else ""))
+        # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
+        q = kept_aside_path(persona_dir, path, stamp, attempt)
         try:
             os.link(path, q)
             return q
@@ -649,13 +674,33 @@ def _quarantine_copy(path: Path, stamp: str) -> Path:
     raise OSError(errno.EEXIST, f"no free quarantine name for {path}")
 
 
+def _move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
+    """Move a corrupt backup to ``kept_aside_path(persona_dir, path, stamp)``, one atomic rename; a taken name gets ``-<n>``.
+
+    The destination is a fresh name inside the heal's own stamp folder, so the existence check does not race another heal
+    (the heal lock is held); the rename keeps whatever file is at ``path`` when it runs.
+    """
+    for attempt in range(100):
+        target = kept_aside_path(persona_dir, path, stamp, attempt)
+        if os.path.lexists(target):
+            continue
+        try:
+            replace_file(path, target)  # atomic-write: ok -- moves a corrupt backup aside into damaged_files/, a rename of a finished file (the heal), not a write
+        except FileNotFoundError:
+            raise _ChangedError(f"{path} vanished") from None
+        return target
+    raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
+
+
 def anomaly_kind_for(read_kind: str) -> str:
     """The anomaly kind a bad read kind is reported as: empty, malformed and encoding are json_parse_error; shape and schema are
     schema_mismatch. The one mapping, used by the heal and by a caller that reports damage without healing it."""
     return "json_parse_error" if read_kind in ("encoding", "empty", "malformed") else "schema_mismatch"
 
 
-def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks) -> JsonRead:
+def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks, keep_root: Path | None = None) -> JsonRead:
+    """Heal under the lock. ``keep_root`` is the persona folder the damaged bytes and the corrupt backups are kept under
+    (``keep_aside_decision`` said ``PERSONA``); None keeps nothing aside and moves no backup (#838 5.1)."""
     now = datetime.now(UTC)
     stamp = _filename_safe_timestamp(now)
     likely_cause = _classify_cause(path)
@@ -676,10 +721,12 @@ def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks) 
     _expect_unchanged(path, sig)
     _seam("before_quarantine", path)
     _expect_unchanged(path, sig)
-    try:
-        quarantine = _quarantine_copy(path, stamp)
-    except OSError as exc:
-        raise JsonFileError(path, "io", _short(exc)) from exc
+    quarantine: Path | None = None
+    if keep_root is not None:
+        try:
+            quarantine = _quarantine_copy(path, keep_root, stamp)
+        except (OSError, ValueError) as exc:  # a ValueError cannot follow the decision; it is reported, never escapes
+            raise JsonFileError(path, "io", _short(exc)) from exc
     _seam("inside_heal", path)
     # From here to the replace the live path still holds the corrupt file: a failure leaves it for the next heal.
     try:
@@ -696,40 +743,45 @@ def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks) 
             outcome = "restored"
     except OSError as exc:
         raise JsonFileError(path, "io", _short(exc)) from exc
-    # corrupt backups last, best effort, each only if it is unchanged
-    for corrupt, csig in walked_corrupt:
+    # corrupt backups last, best effort, each only if it is unchanged, and only when a persona folder holds them (with none
+    # they stay where they are): moved into the kept-aside folder by one atomic rename, so whatever sits at the backup's name
+    # at that moment (a writer may rotate a new backup in without the heal lock) is kept whole, never deleted.
+    for corrupt, csig in walked_corrupt if keep_root is not None else ():
         try:
             _seam("before_quarantine_backup", corrupt)
             _expect_unchanged(corrupt, csig)
-            replace_file(corrupt, corrupt.with_name(f"{corrupt.name}.corrupt-{stamp}"))  # atomic-write: ok -- moves a corrupt backup aside to a .corrupt name, a rename of a finished file (the heal), not a write
+            _move_aside(corrupt, keep_root, stamp)
         except _ChangedError:
             logger.warning("backup %s changed during the heal; left alone", corrupt)
-        except OSError:
-            logger.warning("could not quarantine corrupt backup %s", corrupt, exc_info=True)
+        except (OSError, ValueError):
+            logger.warning("could not move corrupt backup %s aside", corrupt, exc_info=True)
+    kept_as = None if quarantine is None else quarantine.relative_to(keep_root).as_posix()
     anomaly = BrainAnomaly(
         timestamp=now,
         file=path.name,
         kind=anomaly_kind,  # type: ignore[arg-type]
         action=action,  # type: ignore[arg-type]
-        quarantine_path=quarantine.name,
+        quarantine_path=kept_as,
         likely_cause=likely_cause,  # type: ignore[arg-type]
         detail=detail_out,
     )
     logger.warning(
-        "%s: %s (%s); %s, quarantined as %s", path, bad.kind, detail, action, quarantine.name
+        "%s: %s (%s); %s%s", path, bad.kind, detail, action, "" if kept_as is None else f", kept aside as {kept_as}"
     )
     return JsonRead(data, outcome, bad.kind, anomaly)  # type: ignore[arg-type]
 
 
-def _restore_missing(path, default, recover, expect, validate, fallbacks) -> JsonRead | None:
-    """RESTORE only: the file is absent; install a valid backup or fallback if there is one, else None."""
+def _restore_missing(path, default, recover, expect, validate, fallbacks, *, persona_dir: Path | None = None) -> JsonRead | None:
+    """RESTORE only: the file is absent; install a valid backup or fallback if there is one, else None.
+
+    Nothing is damaged here, so nothing is kept aside; ``persona_dir`` is only passed on to the re-read."""
     candidates = [path.with_name(f"{path.name}.bak{i}") for i in (1, 2, 3)] + list(fallbacks)
     if not any(c.exists() for c in candidates):
         return None  # nothing to restore from; do not create a sidecar (or directories) for a first run
     with _heal_guard(path):
         result, retry = _restore_missing_locked(path, expect, validate, fallbacks)
     if retry:  # outside the lock: the normal read path may need it
-        return _read(path, default, recover, expect, validate, fallbacks, waited=True)
+        return _read(path, default, recover, expect, validate, fallbacks, waited=True, persona_dir=persona_dir)
     return result
 
 

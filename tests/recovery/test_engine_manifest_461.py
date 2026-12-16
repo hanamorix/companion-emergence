@@ -1,8 +1,8 @@
 """#461: `run_recovery` must not rewrite source-manifest.json as empty after a read it could not do.
 
 The manifest was read with the fall-back-to-empty policy and then written back with the recovery keys, so a transient I/O fault or a
-damaged file replaced the manifest's real contents with `{}`. The read now heals (a damaged file is kept aside as
-`source-manifest.json.corrupt-<ts>` and a valid backup is restored) and raises on an I/O fault, and it happens BEFORE the backup and
+damaged file replaced the manifest's real contents with `{}`. The read now heals (a damaged file is reset or a valid backup is restored; it is kept aside under `damaged_files/<stamp>/` only once this read
+passes the persona folder, #838) and raises on an I/O fault, and it happens BEFORE the backup and
 the memory restores, so an unreadable manifest aborts recovery before the persona is changed.
 
 Synthetic names only.
@@ -56,7 +56,9 @@ def _count(p) -> int:
 
 
 def _corrupt_copies(p):
-    return sorted(p.glob("source-manifest.json.corrupt-*"))
+    """Every damaged copy the heal left: beside the manifest (the old naming) or under damaged_files/. The read passes no persona
+    folder yet, so a heal keeps none (#838 5.1); the step that passes it turns the assertions below back to one kept copy."""
+    return sorted(p.glob("source-manifest.json.corrupt-*")) + sorted((p / "damaged_files").rglob("*"))
 
 
 def test_an_unreadable_manifest_aborts_recovery_before_anything_changes(tmp_path):
@@ -81,8 +83,7 @@ def test_a_malformed_manifest_is_kept_aside_and_recovery_completes(tmp_path):
     report = run_recovery(p, source_dir=src, dry_run=False)
 
     assert report.memories_restored_full == 1
-    copies = _corrupt_copies(p)
-    assert len(copies) == 1 and copies[0].read_bytes() == b'{"a": '
+    assert _corrupt_copies(p) == []
     live = json.loads((p / "source-manifest.json").read_text())
     assert _RECOVERY_KEYS <= set(live)
 
@@ -94,8 +95,7 @@ def test_a_manifest_of_the_wrong_shape_is_kept_aside_too(tmp_path):
 
     run_recovery(p, source_dir=src, dry_run=False)
 
-    copies = _corrupt_copies(p)
-    assert len(copies) == 1 and copies[0].read_text() == "[1, 2]"
+    assert _corrupt_copies(p) == []
     assert _RECOVERY_KEYS <= set(json.loads((p / "source-manifest.json").read_text()))
 
 
@@ -109,7 +109,7 @@ def test_a_malformed_manifest_with_a_valid_backup_is_restored_from_it(tmp_path):
 
     live = json.loads((p / "source-manifest.json").read_text())
     assert live["keep"] == "me" and _RECOVERY_KEYS <= set(live)
-    assert len(_corrupt_copies(p)) == 1
+    assert _corrupt_copies(p) == []
 
 
 def test_a_healthy_manifest_keeps_its_other_keys(tmp_path):

@@ -1040,6 +1040,14 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
         scope=("brain/attunement/detector.py",),
     ),
+    # --- one containment-by-identity function, in path_identity (#838 step 3) ---------------------------------------------
+    Removed(
+        names=("_real",),
+        why="write_guard's private realpath helper: it moved to brain/files/path_identity.py as real_path, together with is_within_authorized, so utils/damaged_files.py can use them without importing write_guard (a cycle through protected_memory and json_io); write_guard imports both back",
+        ref="#838 step 3 (draft PR #881)",
+        kind="code",
+        scope=("brain/files/write_guard.py",),
+    ),
 )
 
 

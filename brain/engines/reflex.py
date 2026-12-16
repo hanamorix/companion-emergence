@@ -208,7 +208,7 @@ class ReflexArcSet:
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
-          - Corrupt file → quarantine, restore from .bak1/.bak2/.bak3 or
+          - Corrupt file → (kept under damaged_files/ once a persona folder is passed), restore from .bak1/.bak2/.bak3 or
             reset to default_path content.
           - Per-arc validation failures skip that arc, log warning, keep others.
         """
@@ -248,7 +248,7 @@ class ReflexArcSet:
 
     @classmethod
     def load(cls, path: Path, *, default_path: Path) -> ReflexArcSet:
-        """Load arcs from path; on corrupt file, quarantine + heal, log WARNING."""
+        """Load arcs from path; on corrupt file, heal (restore or reset), log WARNING."""
         instance, anomaly = cls.load_with_anomaly(path, default_path=default_path)
         if anomaly is not None:
             logger.warning(

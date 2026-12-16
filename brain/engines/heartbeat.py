@@ -243,7 +243,7 @@ class HeartbeatState:
 
         Returns (state_or_None, anomaly_or_None).
           - Missing file → (None, None) — normal first-tick path.
-          - Corrupt file → quarantine + restore from .bak1/.bak2/.bak3 or reset.
+          - Corrupt file → restore from .bak1/.bak2/.bak3 or reset (the damaged copy is kept under damaged_files/ once a persona folder is passed).
             If all baks are corrupt/missing, data=={} → parse returns None → engine
             treats as first-ever tick and reinitialises (same safe recovery as before).
         """

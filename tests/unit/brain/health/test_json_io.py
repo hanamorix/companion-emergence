@@ -227,6 +227,20 @@ def _policy(name: str):
     return getattr(jio.Recovery, name)
 
 
+def _heal_in(persona: Path, path: Path, default, recover=None, expect=None, validate=None, fallbacks=()):
+    """The read as a site that passes its persona folder runs it: ``json_io._read``'s private ``persona_dir`` keyword (#838 step 3;
+    no public read passes it yet, step 4 adds that). A heal through it keeps the damaged bytes under ``persona/damaged_files/<stamp>/``."""
+    return jio._read(
+        path, default, recover or jio.Recovery.HEAL, expect, validate, tuple(fallbacks), False, persona_dir=persona
+    )
+
+
+def _kept(persona: Path) -> dict[str, bytes]:
+    """Relative path (posix, below ``damaged_files/<stamp>/``) -> bytes of every file a heal kept aside under ``persona``."""
+    root = persona / "damaged_files"
+    return {Path(*f.relative_to(root).parts[1:]).as_posix(): f.read_bytes() for f in sorted(root.rglob("*")) if f.is_file()}
+
+
 def _listing(d: Path) -> dict[str, bytes]:
     """Name -> bytes of every file in ``d`` except the heal sidecar lock (a content-kind heal creates it)."""
     return {
@@ -300,10 +314,11 @@ def test_cr2_malformed_empty_and_truncated_files_are_classified_and_recovered(
         assert exc.value.kind == kind and not isinstance(exc.value, json.JSONDecodeError)
         assert p.read_bytes() == content
     else:
-        r = jio.read_json_result(p, default=lambda: {"d": 1}, recover=rec)
+        r = _heal_in(tmp_path, p, lambda: {"d": 1}, rec)
         assert (r.data, r.outcome) == ({"d": 1}, "reset")
         assert json.loads(p.read_text()) == {"d": 1}
-        assert any(".corrupt-" in f.name for f in tmp_path.iterdir())
+        assert _kept(tmp_path) == {"state.json": content}  # the damaged bytes are under damaged_files/<stamp>/
+        assert not any(".corrupt-" in f.name for f in tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -366,10 +381,10 @@ def test_cr4_heal_and_restore_never_touch_a_file_they_could_not_read(
     before = _listing(tmp_path)
     monkeypatch.setattr("builtins.open", _failing_open(p, lambda: OSError(errno.EIO, "disk")))
     with pytest.raises(jio.JsonFileError) as exc:
-        jio.read_json(p, default=dict, recover=_policy(policy))
+        _heal_in(tmp_path, p, dict, _policy(policy))
     monkeypatch.undo()
     assert exc.value.kind == "io"
-    assert _listing(tmp_path) == before and not list(tmp_path.glob("*.corrupt-*"))
+    assert _listing(tmp_path) == before and not (tmp_path / "damaged_files").exists()
 
 
 def test_cr4_a_directory_where_a_file_should_be_is_an_io_failure(tmp_path: Path) -> None:
@@ -757,8 +772,14 @@ def _norm(name: str) -> str:
     return re.sub(r"corrupt-.*$", "corrupt-TS", name)
 
 
+def _legacy_name(kept_relative: str) -> str:
+    """A kept-aside file's path below ``damaged_files/<stamp>/`` as the frozen legacy output names it: beside the original,
+    ``<name>.corrupt-TS`` (the golden file is the legacy heal's output and stays as it was)."""
+    return f"{kept_relative}.corrupt-TS"
+
+
 def _snapshot(d: Path) -> dict[str, bytes]:
-    return {_norm(k): v for k, v in _listing(d).items()}
+    return {**{_norm(k): v for k, v in _listing(d).items()}, **{_legacy_name(k): v for k, v in _kept(d).items()}}
 
 
 def _anomaly_fields(a):
@@ -768,7 +789,9 @@ def _anomaly_fields(a):
         "file": a.file,
         "kind": a.kind,
         "action": a.action,
-        "quarantine_path": _norm(a.quarantine_path) if a.quarantine_path else None,
+        "quarantine_path": (
+            _legacy_name(re.sub(r"^damaged_files/[^/]+/", "", a.quarantine_path)) if a.quarantine_path else None
+        ),
         "likely_cause": a.likely_cause,
         "detail": a.detail,
     }
@@ -804,12 +827,7 @@ def _run_new(tmp_path: Path, files: dict, validator):
     new_dir.mkdir()
     for name, content in files.items():
         (new_dir / name).write_bytes(content)
-    r = jio.read_json_result(
-        new_dir / "s.json",
-        default=lambda: {"default": True},
-        recover=jio.Recovery.HEAL,
-        validate=validator,
-    )
+    r = _heal_in(new_dir, new_dir / "s.json", lambda: {"default": True}, validate=validator)
     return new_dir, r
 
 
@@ -887,7 +905,8 @@ def test_cr8_delta_two_the_reset_to_default_is_written_atomically(
     assert any(dst == "s.json" and src.endswith(".new") for src, dst in replaces)
 
 
-def test_cr8_delta_three_the_quarantine_rename_retries_a_transient_permission_error(
+@pytest.mark.no_base_failure(reason="pins the restore rename's transient-error retry, which the base had too (it was injected on the old quarantine rename before; the base's restore rename retried the same way)")
+def test_cr8_delta_three_the_restore_rename_retries_a_transient_permission_error(
     tmp_path: Path, monkeypatch
 ) -> None:
     d = tmp_path / "new"
@@ -898,7 +917,7 @@ def test_cr8_delta_three_the_quarantine_rename_retries_a_transient_permission_er
     left = {"n": 0}
 
     def flaky(src, dst):
-        if ".corrupt-" in str(dst) and left["n"] < 1:
+        if Path(dst).name == "s.json" and left["n"] < 1:
             left["n"] += 1
             raise PermissionError(13, "sharing violation")
         return real_replace(src, dst)
@@ -907,6 +926,7 @@ def test_cr8_delta_three_the_quarantine_rename_retries_a_transient_permission_er
     monkeypatch.setattr(time, "sleep", lambda s: None)
     # (the legacy heal let this PermissionError escape; the module retries it)
     assert jio.read_json(d / "s.json", default=dict, recover=jio.Recovery.HEAL) == {"b": 1}
+    assert left["n"] == 1, "the injected PermissionError never fired"
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -941,15 +961,13 @@ def test_cr9_a_the_second_healer_finds_the_file_already_restored(
     def competitor(path):
         if not ran:
             ran.append(1)
-            assert jio.read_json(path, default=dict, recover=jio.Recovery.HEAL) == {
-                "restored": True
-            }
+            assert _heal_in(tmp_path, path, dict).data == {"restored": True}
 
     _seam_hook(monkeypatch, before_heal=competitor)
-    r = jio.read_json_result(p, default=dict, recover=jio.Recovery.HEAL)
+    r = _heal_in(tmp_path, p, dict)
     assert r.data == {"restored": True} and r.outcome == "ok"
     assert json.loads(p.read_text()) == {"restored": True}
-    assert len(list(tmp_path.glob("s.json.corrupt-*"))) == 1
+    assert _kept(tmp_path) == {"s.json": b"{nope"}  # kept once, by the first healer
 
 
 def test_cr9_a_without_revalidation_the_second_healer_destroys_the_restored_file(
@@ -981,9 +999,9 @@ def test_cr9_b_a_writer_that_replaced_the_file_before_the_lock_is_not_quarantine
         path.write_text('{"fresh": 1}')
 
     _seam_hook(monkeypatch, before_heal=writer)
-    r = jio.read_json_result(p, default=dict, recover=jio.Recovery.HEAL)
+    r = _heal_in(tmp_path, p, dict)
     assert (r.data, r.outcome) == ({"fresh": 1}, "ok")
-    assert not list(tmp_path.glob("*.corrupt-*"))
+    assert not (tmp_path / "damaged_files").exists()  # the fresh file was not kept aside
 
 
 def test_cr9_b_without_revalidation_the_new_content_is_quarantined(
@@ -1010,7 +1028,7 @@ def test_cr9_c_a_failed_quarantine_raises_and_leaves_the_original(
     monkeypatch.setattr(os, "link", no_link)
     monkeypatch.setattr(jio.shutil, "copyfileobj", no_copy)
     with pytest.raises(jio.JsonFileError) as exc:
-        jio.read_json(p, default=dict, recover=jio.Recovery.HEAL)
+        _heal_in(tmp_path, p, dict)
     assert exc.value.kind == "io"
     assert p.read_bytes() == b"{nope" and (tmp_path / "s.json.bak1").exists()
 
@@ -1024,9 +1042,10 @@ def test_cr9_c_when_hard_links_are_unsupported_the_quarantine_is_a_copy(
         raise OSError(errno.EPERM, "links not supported")
 
     monkeypatch.setattr(os, "link", no_link)
-    assert jio.read_json(p, default=dict, recover=jio.Recovery.HEAL) == {"restored": True}
-    [q] = tmp_path.glob("s.json.corrupt-*")
-    assert q.read_bytes() == b"{nope"
+    assert _heal_in(tmp_path, p, dict).data == {"restored": True}
+    assert _kept(tmp_path) == {"s.json": b"{nope"}
+    [q] = (tmp_path / "damaged_files").glob("*/s.json")
+    assert q.stat().st_nlink == 1  # a copy, not a link
 
 
 def _in_thread(fn, timeout: float):
@@ -1094,9 +1113,9 @@ def test_cr9_e_a_file_that_vanishes_before_the_heal_is_re_read_not_raised(
 ) -> None:
     p = _corrupt_with_backup(tmp_path)
     _seam_hook(monkeypatch, before_heal=lambda path: path.unlink())
-    r = jio.read_json_result(p, default=lambda: {"d": 1}, recover=jio.Recovery.HEAL)
+    r = _heal_in(tmp_path, p, lambda: {"d": 1})
     assert (r.data, r.outcome) == ({"d": 1}, "missing")
-    assert not list(tmp_path.glob("*.corrupt-*"))
+    assert not (tmp_path / "damaged_files").exists()
 
 
 def test_cr9_e_restore_twin_a_file_that_vanishes_before_the_heal_is_restored_from_the_backup(
@@ -1242,8 +1261,8 @@ def test_cr14_a_competing_change_before_the_quarantine_is_noticed_in_unlocked_mo
 
     monkeypatch.setattr(jio, "file_lock", refusing)
     _seam_hook(monkeypatch, before_quarantine=lambda path: path.write_text('{"fresh": 2}'))
-    r = jio.read_json_result(p, default=dict, recover=jio.Recovery.HEAL)
-    assert r.data == {"fresh": 2} and not list(tmp_path.glob("*.corrupt-*"))
+    r = _heal_in(tmp_path, p, dict)
+    assert r.data == {"fresh": 2} and not (tmp_path / "damaged_files").exists()
 
 
 def test_cr14_an_oserror_in_the_body_propagates_once_and_the_body_runs_once(
@@ -1252,13 +1271,13 @@ def test_cr14_an_oserror_in_the_body_propagates_once_and_the_body_runs_once(
     p = _corrupt_with_backup(tmp_path)
     calls = {"quarantine": 0}
 
-    def failing(path, stamp):
+    def failing(path, persona_dir, stamp):
         calls["quarantine"] += 1
         raise OSError(errno.EIO, "disk")
 
     monkeypatch.setattr(jio, "_quarantine_copy", failing)
     with pytest.raises(jio.JsonFileError):
-        jio.read_json(p, default=dict, recover=jio.Recovery.HEAL)
+        _heal_in(tmp_path, p, dict)
     assert calls["quarantine"] == 1, (
         "the heal body was re-run (unlocked) after an OSError in the body"
     )
@@ -1278,10 +1297,10 @@ def test_cr15_restore_without_a_valid_backup_raises_and_leaves_everything_in_pla
     before = _listing(tmp_path)
     for _ in range(2):  # a second call raises again: it keeps failing closed
         with pytest.raises(jio.JsonFileError) as exc:
-            jio.read_json(p, default=dict, recover=jio.Recovery.RESTORE)
+            _heal_in(tmp_path, p, dict, jio.Recovery.RESTORE)  # with a persona folder too: nothing is kept aside before the raise
         assert exc.value.kind == "malformed"
     assert _listing(tmp_path) == before
-    assert not list(tmp_path.glob("*.corrupt-*"))
+    assert not (tmp_path / "damaged_files").exists()
 
 
 def test_cr15_restore_restores_from_the_freshest_valid_backup(tmp_path: Path) -> None:
@@ -1289,11 +1308,10 @@ def test_cr15_restore_restores_from_the_freshest_valid_backup(tmp_path: Path) ->
     p.write_bytes(b"{nope")
     (tmp_path / "b.json.bak1").write_bytes(b"corrupt")
     (tmp_path / "b.json.bak2").write_bytes(b'{"n": 2}')
-    r = jio.read_json_result(p, default=dict, recover=jio.Recovery.RESTORE)
+    r = _heal_in(tmp_path, p, dict, jio.Recovery.RESTORE)
     assert (r.data, r.outcome) == ({"n": 2}, "restored")
     assert json.loads(p.read_text()) == {"n": 2}
-    assert len(list(tmp_path.glob("b.json.corrupt-*"))) == 1
-    assert len(list(tmp_path.glob("b.json.bak1.corrupt-*"))) == 1
+    assert _kept(tmp_path) == {"b.json": b"{nope", "b.json.bak1": b"corrupt"}
 
 
 def _set_mtime(path: Path, age_seconds: float) -> None:
@@ -2663,9 +2681,9 @@ def test_cr14_a_corrupt_backup_that_changed_before_its_quarantine_is_left_alone(
         monkeypatch,
         before_quarantine_backup=lambda path: path.write_text('{"someone": "saved a backup"}'),
     )
-    assert jio.read_json(p, default=dict, recover=jio.Recovery.HEAL) == {"good": 1}
+    assert _heal_in(tmp_path, p, dict).data == {"good": 1}
     assert (tmp_path / "s.json.bak1").read_text() == '{"someone": "saved a backup"}'
-    assert not list(tmp_path.glob("s.json.bak1.corrupt-*"))
+    assert "s.json.bak1" not in _kept(tmp_path)  # the changed backup was not moved; the file itself was kept
 
 
 def test_cw9_verify_runs_under_the_lock_so_a_concurrent_newer_save_is_not_undone(
@@ -3014,9 +3032,9 @@ def test_a_file_that_vanishes_before_the_quarantine_is_reported_through_the_heal
     p = _corrupt_with_backup(tmp_path)
     _seam_hook(monkeypatch, before_quarantine=lambda path: path.unlink())
     with pytest.raises(jio.JsonFileError, match="vanished during the heal"):
-        jio.read_json_result(p, default=dict, recover=jio.Recovery.HEAL)
+        _heal_in(tmp_path, p, dict)
     assert not p.exists()
-    assert not list(tmp_path.glob("*.corrupt-*"))
+    assert not (tmp_path / "damaged_files").exists()
 
 
 def _replace_after_save(monkeypatch, text: str) -> None:

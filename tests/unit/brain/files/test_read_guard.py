@@ -125,6 +125,38 @@ def test_persona_secrets_refused(env, persona, rel):
     assert _refused(read_file(path=str(f), persona_dir=env["persona"]))
 
 
+_KEPT = "damaged_files/2026-04-25T18-30-00.123456Z/"
+
+
+@pytest.mark.parametrize("rel", ["bridge.json", "kindled_link/identity_ed25519.key", "kindled_link/other.bin", "memories.db", "voice.md"])
+def test_a_kept_aside_copy_of_a_guarded_file_is_refused(env, rel):
+    """#838 5.5: a copy kept aside leaves its guarded folder, so the whole damaged_files folder is refused by place."""
+    f = _plant(env["persona"] / (_KEPT + rel))
+    assert _refused(read_file(path=str(f), persona_dir=env["persona"]))
+    assert _refused(list_directory(path=str(f.parent), persona_dir=env["persona"]))
+
+
+def test_a_damaged_files_folder_made_after_the_first_check_is_refused_from_then_on(env):
+    target = env["persona"] / (_KEPT + "bridge.json")
+    assert not _refused(read_file(path=str(target), persona_dir=env["persona"]))  # nothing there yet: not a refusal
+    _plant(target)
+    assert _refused(read_file(path=str(target), persona_dir=env["persona"]))
+
+
+@pytest.mark.no_base_failure(reason="a guard that the new damaged_files entry does not refuse the persona's own ordinary files: true on the old code too")
+def test_the_personas_own_ordinary_files_still_read(env):
+    f = _plant(env["persona"] / "notes.txt", b"hello")
+    assert read_file(path=str(f), persona_dir=env["persona"]).get("content") == "hello"
+
+
+def test_the_denied_list_and_the_remembered_folders_hold_the_kept_aside_folder_once(env):
+    from brain.files import read_guard
+
+    folder = env["persona"] / "damaged_files"
+    assert read_guard._denied_paths(env["persona"]).count(folder) == 1
+    assert read_guard.protected_folders(env["persona"]).count(folder) == 1
+
+
 @pytest.mark.parametrize("rel", ["memories.db", "voice.md", "files/" + "b" * 64])
 def test_another_personas_directory_refused(env, rel):
     """Review of #608: another kindled on the same machine is private to it, not just its bridge token and link key."""

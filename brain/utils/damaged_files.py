@@ -12,10 +12,56 @@ no folder of that name that the walks should read.
 
 from __future__ import annotations
 
+import enum
 from pathlib import Path
 
 from brain import dev_constants
+from brain.files.path_identity import is_within_authorized
+from brain.paths import get_home
 from brain.utils.time import parse_filename_safe_timestamp
+
+
+class KeepAside(enum.Enum):
+    """What a repair does with a damaged file's bytes (spec 5.1's root-decision order)."""
+
+    PERSONA = "persona"  # keep it aside under the persona folder passed
+    NONE = "none"  # keep nothing aside; the repair still restores or resets the file
+    NOT_REPAIRED = "not_repaired"  # the file is under no known root: report only, leave the live file as it is
+
+
+def _relative_to_persona(persona_dir: Path, path: Path) -> Path:
+    """``path`` relative to ``persona_dir`` (both resolved, the file's own last component not followed); ``ValueError`` if it is not inside."""
+    if path.name in ("", ".", ".."):
+        raise ValueError(f"{path} is not a file inside {persona_dir}")
+    try:
+        relative = (path.parent.resolve() / path.name).relative_to(persona_dir.resolve())
+    except ValueError:
+        raise ValueError(f"{path} is not inside {persona_dir}") from None
+    if relative == Path("."):
+        raise ValueError(f"{path} is the persona folder {persona_dir}, not a file inside it")
+    return relative
+
+
+def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
+    """Spec 5.1's order, the one check every caller of :func:`kept_aside_path` runs first: ``PERSONA`` when the persona folder the
+    caller passes holds the file; else ``NONE`` when the file is under ``get_home()`` (it belongs to no persona, so no keep-aside);
+    else ``NOT_REPAIRED``. A persona folder that does not hold the file counts as no persona for it. Ask ``kept_aside_path``
+    for a path only on ``PERSONA``. Containment under the home is by file identity with both sides resolved
+    (``path_identity.is_within_authorized``).
+
+    Accepted edges (#838 5.1, P4): the persona test is by the spelled path with its parent folder resolved, so a symlink FILE
+    inside the persona folder is ``PERSONA`` whatever it points at, and its kept copy is a second name for the target's bytes;
+    the persona test is ``Path.relative_to``, case-sensitive, so on a case-insensitive volume a persona folder and a file spelled
+    in different case fail it and fall to the home test, which is by file identity (``NONE`` there: nothing is kept aside, the
+    repair still runs). Callers derive both from one persona folder, so they agree.
+    """
+    if persona_dir is not None:
+        try:
+            _relative_to_persona(persona_dir, path)
+            return KeepAside.PERSONA
+        except ValueError:
+            pass
+    return KeepAside.NONE if is_within_authorized(path, get_home()) else KeepAside.NOT_REPAIRED
 
 
 def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0) -> Path:
@@ -29,19 +75,12 @@ def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0)
     (``Path.relative_to``, case-sensitive: a persona folder and a file spelled in different case on a case-insensitive
     volume are refused; callers derive both from one persona folder, so they agree).
 
-    The persona folder is expected to exist. Which root a caller uses when it has no persona folder is the caller's.
+    The persona folder is expected to exist. Whether to keep a file aside at all is :func:`keep_aside_decision`'s, run first by the caller.
     """
     parse_filename_safe_timestamp(stamp)
     if attempt < 0:
         raise ValueError(f"attempt must not be negative: {attempt}")
-    if path.name in ("", ".", ".."):
-        raise ValueError(f"{path} is not a file inside {persona_dir}")
-    try:
-        relative = (path.parent.resolve() / path.name).relative_to(persona_dir.resolve())
-    except ValueError:
-        raise ValueError(f"{path} is not inside {persona_dir}") from None
-    if relative == Path("."):
-        raise ValueError(f"{path} is the persona folder {persona_dir}, not a file inside it")
+    relative = _relative_to_persona(persona_dir, path)
     destination = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp / relative
     if attempt:
         destination = destination.with_name(f"{destination.name}-{attempt}")

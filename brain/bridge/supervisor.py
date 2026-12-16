@@ -1382,7 +1382,7 @@ def _build_gated_jobs(
                 logger.exception("supervisor pending-write sweep raised")
             # Resolve writes a crash stranded in 'committing' (#344). Own try/except inside.
             _run_pending_reconcile_tick(persona_dir)
-            # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176).
+            # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176) and the aged stamp folders of damaged_files/ (#838).
             try:
                 from brain.health import sidecar_sweep as _sidecar_sweep
 

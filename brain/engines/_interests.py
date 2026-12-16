@@ -139,7 +139,7 @@ class InterestSet:
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
-          - Corrupt file → quarantine, restore from .bak1/.bak2/.bak3 or write
+          - Corrupt file → (kept under damaged_files/ once a persona folder is passed), restore from .bak1/.bak2/.bak3 or write
             default; parse the result with existing per-entry coercion.
         """
         def _default_factory() -> dict:
@@ -166,7 +166,7 @@ class InterestSet:
 
     @classmethod
     def load(cls, path: Path, *, default_path: Path) -> InterestSet:
-        """Load interests; on corrupt file, quarantine + heal, log WARNING."""
+        """Load interests; on corrupt file, heal (restore or reset), log WARNING."""
         source_path = path if path.exists() else default_path
         if source_path != path:
             logger.info(

@@ -2,7 +2,7 @@
 
 `emotion_vocabulary.json` is changed by this module and by nothing else: adding a name, changing an entry's fields, merging two
 entries that tidy to the same name, and removing an entry are `add`, `replace_fields`, `merge` and `remove`. The repair of a damaged
-file (`repair`, which `read`'s HEAL default is) runs json_io's own recovery (quarantine, restore a backup or reset to the default),
+file (`repair`, which `read`'s HEAL default is) runs json_io's own recovery (keep the damaged copy aside, restore a backup or reset to the default),
 which adds no name, under this module's file lock, and makes the copy match the repaired file (#803 step 16); nothing else writes
 the file. The rebuild step and the OG migrator, the two noted exceptions to "only the bridge calls this" (section 9), call this module
 too. `reload_entries` and `reload` make the registry match what the file holds, exactly (names the file no longer holds are removed),
@@ -108,7 +108,7 @@ def read(path: Path, *, recover: Recovery = Recovery.HEAL) -> JsonRead:
 
 
 def repair(path: Path) -> tuple[JsonRead, int]:
-    """Repair a damaged vocabulary file through this module (#803 step 16, VC1): json_io's own heal for the file, whole (quarantine the
+    """Repair a damaged vocabulary file through this module (#803 step 16, VC1): json_io's own heal for the file, whole (keep the
     bad file, restore a good backup or reset to the default), run under this file's lock and ending with the copy matching the file.
 
     Only the owner calls this (the bridge: the loader's HEAL read, the growth scheduler, `walk_persona`, the owner's reload); a process
@@ -121,7 +121,7 @@ def repair(path: Path) -> tuple[JsonRead, int]:
     vocabulary function), `_REGISTRY_LOCK` innermost (the reload). Callers hold neither this lock nor the registry lock.
 
     Returns (the heal's `JsonRead`, the count of registry changes the reload made; 0 when nothing was repaired): the `anomaly` says
-    what was done. A repair that fails (the lock wait ran out, the heal could not quarantine or install) logs one warning, leaves the file as found and the copy as it was, and raises what the heal raised
+    what was done. A repair that fails (the lock wait ran out, the heal could not keep the file aside or install) logs one warning, leaves the file as found and the copy as it was, and raises what the heal raised
     (`JsonFileError`, `LockTimeoutError`: both OSError); an unreadable file (kind io) raises as the heal's read did. A reload that
     cannot read the repaired file is logged and left: the file changed, so the next read's stat check reloads.
     """
@@ -729,7 +729,7 @@ def load(path: Path, *, recover: Recovery = Recovery.HEAL) -> tuple[int, BrainAn
     """Make the registry match what her vocabulary file holds, exactly (see `reload_entries`); no write of the vocabulary. Returns
     (count of registry changes, anomaly). Test-only API: no production code calls it (the loader reads and syncs itself).
 
-    `recover` is the read policy (`read`): HEAL quarantines and restores a damaged file (json_io's own recovery), RAISE raises
+    `recover` is the read policy (`read`): HEAL restores or resets a damaged file, keeping a copy aside once a persona folder is passed (json_io's own recovery), RAISE raises
     `JsonFileError` for it.
     """
     res = read(path, recover=recover)

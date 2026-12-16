@@ -118,12 +118,20 @@ def test_bc10_characterization_heal_restores_from_bak1_and_the_live_path_is_neve
 
     t = threading.Thread(target=poll)
     t.start()
-    cfg, anomaly = PersonaConfig.load_with_anomaly(path)
+    from brain.health import json_io
+
+    # the heal as a site that passes its persona folder runs it (private keyword; no PersonaConfig read passes it yet)
+    res = json_io._read(
+        path, lambda: {}, json_io.Recovery.HEAL, dict, None, (), False, persona_dir=tmp_path
+    )
+    anomaly = res.anomaly
     stop.set()
     t.join()
     assert anomaly is not None and anomaly.action == "restored_from_bak1"
     assert not any(absent), "the corrupt file is kept by a link/copy, never renamed away from the live path"
-    assert list(tmp_path.glob("persona_config.json.corrupt-*"))
+    assert list(tmp_path.glob("damaged_files/*/persona_config.json"))
+    cfg, anomaly2 = PersonaConfig.load_with_anomaly(path)  # the public read of the restored file
+    assert anomaly2 is None and cfg.provider == "claude-cli"
 
 
 def test_bc11_a_save_with_verify_restores_bak1_and_waits_for_a_heal_in_progress(tmp_path: Path, monkeypatch) -> None:

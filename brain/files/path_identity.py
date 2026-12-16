@@ -54,3 +54,24 @@ def under_any(resolved: Path, targets: Iterable[os.stat_result]) -> bool:
         if st is not None and any(os.path.samestat(st, t) for t in targets):
             return True
     return False
+
+
+def real_path(p: Path) -> Path | None:
+    """`p` with symlinks and `..` collapsed (``os.path.realpath``), or None if the OS can't resolve it."""
+    try:
+        return Path(os.path.realpath(p))
+    except (OSError, ValueError):
+        return None
+
+
+def is_within_authorized(resolved: Path, folder: Path | None) -> bool:
+    """True only if `resolved`'s real path is inside `folder`, by file identity
+    (#607), so the folder may be given in any case the volume accepts. Escape-proof
+    (realpath collapses .. and symlinks before the ancestors are compared). No
+    spelling fallback: this is an allow-list, and a folder that does not exist
+    authorizes nothing. None folder → always False (notes disabled = nothing
+    authorized)."""
+    if folder is None:
+        return False
+    c, st = real_path(resolved), stat_or_none(folder)
+    return c is not None and st is not None and under_any(c, [st])

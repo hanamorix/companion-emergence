@@ -663,8 +663,8 @@ def test_research_log_load_corrupt_quarantines_and_warns(tmp_path: Path, caplog)
     path.write_text("{{{not json", encoding="utf-8")
     log = ResearchLog.load(path)
     assert log.fires == ()  # healed to an empty log
-    corrupt_files = list(tmp_path.glob("research_log.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("research_log.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
     warn_msgs = [r.getMessage() for r in caplog.records if "ResearchLog anomaly" in r.getMessage()]
     assert len(warn_msgs) == 1
 

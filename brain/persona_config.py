@@ -179,7 +179,7 @@ class PersonaConfig:
         """Load with self-healing from .bak rotation if corrupt.
 
         Returns (instance, anomaly_or_None). Missing file → defaults, no anomaly.
-        Corrupt file → quarantine + restore from .bak1/.bak2/.bak3 or reset.
+        Corrupt file → restore from .bak1/.bak2/.bak3 or reset (kept under damaged_files/ once a persona folder is passed).
         """
         res = read_json_result(path, default=_default_persona_config_dict, recover=Recovery.HEAL)
         return cls._parse_data(res.data), res.anomaly
