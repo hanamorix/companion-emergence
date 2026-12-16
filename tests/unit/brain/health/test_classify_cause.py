@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from brain.files import protected_memory  # noqa: F401  (imported so the identity test below sees every importer)
+# Imported so the identity test below sees every importer.
+from brain.files import protected_memory  # noqa: F401
 from brain.health import attempt_heal, json_io, walker
 
 NOW = 1_800_000_000.0
@@ -43,16 +44,18 @@ def _file(tmp_path, content: bytes, age_s: float, monkeypatch) -> Path:
 @pytest.mark.parametrize(
     ("content", "age_s", "expected"),
     [
-        (b"{}", 0, "user_edit"),
-        (b"[1]", 0, "user_edit"),
-        (b"{}", 59, "user_edit"),
-        (b"{}", 60, "unknown"),
-        (b"{}", 61, "unknown"),
-        (b"hello", 0, "unknown"),
-        (b" {}", 0, "unknown"),
-        (b"", 0, "unknown"),
-        (b"{" + b"x" * 99_998, 0, "user_edit"),  # 99,999 bytes
-        (b"{" + b"x" * 99_999, 0, "unknown"),  # 100,000 bytes
+        pytest.param(b"{}", 0, "user_edit", id="object-fresh"),
+        pytest.param(b"[1]", 0, "user_edit", id="array-fresh"),
+        pytest.param(b"{}", 59, "user_edit", id="object-59s-old"),
+        pytest.param(b"{}", 60, "unknown", id="object-60s-old"),
+        pytest.param(b"{}", 61, "unknown", id="object-61s-old"),
+        pytest.param(b"hello", 0, "unknown", id="not-json-opening"),
+        pytest.param(b" {}", 0, "unknown", id="leading-space"),
+        pytest.param(b"", 0, "unknown", id="empty"),
+        # Explicit ids: the default id would be the whole 100 KB input, which overflows Windows' environment
+        # variable limit through PYTEST_CURRENT_TEST.
+        pytest.param(b"{" + b"x" * 99_998, 0, "user_edit", id="99999-bytes"),
+        pytest.param(b"{" + b"x" * 99_999, 0, "unknown", id="100000-bytes"),
     ],
 )
 def test_classify_cause_table(tmp_path, monkeypatch, content, age_s, expected):
