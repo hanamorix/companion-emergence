@@ -29,7 +29,7 @@ from brain.health.json_io import (
     write_jsonl_bytes,
 )
 from brain.health.jsonl_nul_repair import run_jsonl_nul_repair
-from brain.health.jsonl_reader import UnloadableJsonlLineError
+from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
 from brain.ingest.buffer import acquire_compaction_lock, read_session
 from brain.utils import damaged_files, log_throttle
 from brain.utils.file_lock import file_lock
@@ -42,7 +42,15 @@ BAD_JSON = b'{"id": "torn"'
 BAD_UTF8 = b'{"id": "torn", "t": \xff\xfe}'
 NOT_OBJECT = b"[1, 2]"
 BIG_INT = b'{"a": ' + b"1" * 4301 + b"}"  # valid JSON the parser cannot load (the integer digit limit)
-DEEP = b"[" * 100_000 + b"]" * 100_000  # nesting past the recursion limit
+# Nesting the parser cannot load. How deep is "too deep" is not the same on every interpreter: CPython 3.12 and 3.13 count C
+# frames against a fixed limit, 3.14 measures the C stack of the calling thread, so a 100,000-deep line raises RecursionError on a
+# small stack and loads (as a list, a line that is not an object) on a large one. The test line is therefore a short valid line and
+# the `deep_is_unloadable` fixture makes the parser raise the RecursionError the real parser raises; the real deep line has
+# `test_c2_the_pass_and_the_reader_agree_on_a_really_deep_line`.
+# [#838 s14 E13] Accepted edge: on a large stack a line nested that deep loads, so the pass and the readers (one `classify_line`)
+# judge it a non-object line, skipped by every reader and moved aside by the pass; nothing differs between the pass and a reader.
+DEEP_MARKER = '[["deep-marker"]]'
+DEEP = DEEP_MARKER.encode()
 
 FAIL_CLOSED = [
     "soul_candidates.jsonl",
@@ -59,6 +67,21 @@ FAIL_CLOSED = [
 @pytest.fixture(autouse=True)
 def _fresh_throttle(monkeypatch):
     monkeypatch.setattr(log_throttle, "_last", {})
+
+
+@pytest.fixture
+def deep_is_unloadable(monkeypatch):
+    """Makes the JSON parser raise ``RecursionError`` on the line ``DEEP_MARKER`` (the whole line, so the copy of it inside a
+    kept-aside record, a JSON string, still parses) and behave as ever on every other text."""
+    real_loads = json.loads
+
+    def loads(text, *args, **kwargs):
+        decoded = text.decode("utf-8", "surrogateescape") if isinstance(text, (bytes, bytearray)) else text
+        if decoded.strip() == DEEP_MARKER:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
 
 
 @pytest.fixture
@@ -212,7 +235,9 @@ _C2_CASES = [(rel, ("big_int", BIG_INT) if i % 2 == 0 else ("deep", DEEP)) for i
 @pytest.mark.parametrize(
     ("rel", "kind_line"), _C2_CASES, ids=[f"{Path(rel).name}-{kind_line[0]}" for rel, kind_line in _C2_CASES]
 )
-def test_c2_a_line_the_parser_cannot_load_stays_in_a_fail_closed_file_and_the_reader_still_aborts(persona, rel, kind_line):
+def test_c2_a_line_the_parser_cannot_load_stays_in_a_fail_closed_file_and_the_reader_still_aborts(
+    persona, deep_is_unloadable, rel, kind_line
+):
     line = kind_line[1]
     p = _write(persona, rel, GOOD1, line, GOOD2)
     before = _snapshot(p)
@@ -226,7 +251,7 @@ def test_c2_a_line_the_parser_cannot_load_stays_in_a_fail_closed_file_and_the_re
         list(iter_jsonl(p))
 
 
-def test_c2_the_ordinary_line_is_moved_and_the_unloadable_one_stays_between_its_neighbours(persona):
+def test_c2_the_ordinary_line_is_moved_and_the_unloadable_one_stays_between_its_neighbours(persona, deep_is_unloadable):
     p = _write(persona, "soul_candidates.jsonl", GOOD1, BAD_JSON, BIG_INT, GOOD2, BAD_UTF8, DEEP, GOOD3)
 
     report = run_jsonl_nul_repair(persona)
@@ -237,13 +262,50 @@ def test_c2_the_ordinary_line_is_moved_and_the_unloadable_one_stays_between_its_
 
 
 @pytest.mark.parametrize("line", [BIG_INT, DEEP], ids=["big_int", "deep"])
-def test_c2_in_a_file_outside_the_set_the_same_line_is_moved_aside_like_any_damaged_line(persona, line):
+def test_c2_in_a_file_outside_the_set_the_same_line_is_moved_aside_like_any_damaged_line(persona, deep_is_unloadable, line):
     p = _write(persona, "x.jsonl", GOOD1, line, GOOD2)
 
     run_jsonl_nul_repair(persona)
 
     assert p.read_bytes() == GOOD1 + b"\n" + GOOD2 + b"\n"
     assert [base64.b64decode(r["raw_b64"]) for r in _kept_records(persona)] == [line]
+
+
+def test_c2_the_marker_line_is_one_the_parser_cannot_load_because_of_a_recursion_error(deep_is_unloadable):
+    verdict = classify_line(DEEP_MARKER)
+
+    assert verdict.unloadable
+    assert isinstance(verdict.exc, RecursionError)
+    assert classify_line('{"id": "a"}').data == {"id": "a"}  # every other text still goes to the real parser
+
+
+def test_c2_the_pass_and_the_reader_agree_on_a_really_deep_line(persona):
+    """The real 100,000-deep line. Whether this interpreter's parser can load it depends on its version and on the C stack of
+    the thread (CPython 3.14 measures the stack), so the test asks the parser in this thread and checks that the pass and the
+    reader both go with that answer: a line the parser cannot load stays and the reader stops on it; a line that loads (as a
+    list, so not an object) is an ordinary damaged line, moved aside and skipped by the reader."""
+    really_deep = b"[" * 100_000 + b"]" * 100_000
+    try:
+        json.loads(really_deep)
+        loads = True
+    except RecursionError:
+        loads = False
+    p = _write(persona, "soul_candidates.jsonl", GOOD1, really_deep, GOOD2)
+    before = _snapshot(p)
+
+    report = run_jsonl_nul_repair(persona)
+
+    if loads:
+        assert p.read_bytes() == GOOD1 + b"\n" + GOOD2 + b"\n"
+        assert [base64.b64decode(r["raw_b64"]) for r in _kept_records(persona)] == [really_deep]
+        assert report.kept_aside == {"soul_candidates.jsonl": 1}
+        assert [r["id"] for r in iter_jsonl(p)] == ["a", "b"]
+    else:
+        assert _snapshot(p) == before  # bytes and modified time: not touched
+        assert _stamp_folders(persona) == [] and _rows(persona) == []
+        assert report.kept_aside == {} and report.failed == [] and report.skipped == []
+        with pytest.raises(UnloadableJsonlLineError):
+            list(iter_jsonl(p))
 
 
 def test_c2_a_nul_line_with_an_unloadable_piece_stays_whole_in_a_fail_closed_file(persona):
