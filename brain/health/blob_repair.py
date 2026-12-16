@@ -27,8 +27,19 @@ Accepted edges (#838 9.2, P4):
   as missing until it exists.
 - [#838 s17 E4] A blob the ``read_file`` tool recognises by identity (a ``files/`` folder that is a symlink out of the persona folder,
   a persona folder spelled in another case on a case-insensitive volume) but the root decision does not is refused and left where it is.
-- [#838 s17 E5] A rename that fails or is lost to another reader leaves the empty ``damaged_files/<stamp>/`` folders the path
-  function made; the reaper deletes them with the stamp folder.
+- [#838 s17 E5] A rename that fails leaves the empty ``damaged_files/<stamp>/`` folders the path function made; the reaper deletes
+  them with the stamp folder. (Readers of one persona folder take turns, E6, so none loses a rename to another.)
+- [CI fix 49887770788 E6] The stat, the re-check and the rename of a damaged blob run under one lock per persona folder
+  (``dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME``, the shared ``file_lock``, across threads and processes): on Windows two renames of one
+  path that overlap can BOTH succeed (the second renames the file the first already moved), which wrote two rows for one move. A reader
+  that waited finds the live path gone and writes nothing. Accepted: (a) the lock is per persona folder, so two damaged blobs are moved
+  one after the other; (b) its ``.lock`` sidecar stays in the persona folder, as every ``file_lock`` sidecar does; (c) the wait has no
+  timeout: the held region can include a re-read of a blob of any size and ``replace_file``'s retry of up to 1.4 s, so no bound can be
+  derived, and the Windows blocking acquire swallows every ``OSError`` and retries, so a lock held for good would hang the waiting
+  thread instead of faulting; (d) a lock that cannot be created or opened (the persona folder is not writable) is an ``io_fault`` row
+  and the blob stays where it is, so a damaged blob that cannot be locked is never moved and a re-upload of the same content does not
+  replace it; the ``io_fault`` row of an unreadable re-check is written inside the lock (the alarm log's lock is a leaf: nothing that
+  holds it takes this one); (e) the Windows cause is reasoned from the code and the OS semantics, and is confirmed only by CI.
 """
 
 from __future__ import annotations
@@ -43,10 +54,12 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO, NamedTuple
 
+from brain import dev_constants
 from brain.health.anomaly import BrainAnomaly
 from brain.health.report import report_anomaly, report_io_fault
 from brain.utils.atomic_write import save_blob_once
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
+from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import handle_key, open_read, read_bytes_stat, stat_path
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import _filename_safe_timestamp
@@ -177,9 +190,11 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
 
     Order: the root decision (``keep_aside_decision``) first: any outcome but ``PERSONA`` moves nothing, logs once in the app's log
     and returns False. If the live file's stat key is no longer the one judged (a writer stored the content since), it is checked
-    again and moved only if it is still damaged. The move is ``damaged_files.move_aside``; one ``blob_mismatch`` row records it. An
-    ``OSError`` (a path past the Windows limit, 5.6) writes a throttled ``io_fault`` row, leaves the live file as it was and
-    returns False; another reader having moved it first is True with no row. Never raises.
+    again and moved only if it is still damaged. The move is ``damaged_files.move_aside``; one ``blob_mismatch`` row records it. The
+    stat, the re-check and the move run under the persona folder's blob-move lock (E6 in the module docstring), so a reader that
+    waited for it finds the live path gone. An ``OSError`` (a path past the Windows limit, 5.6; a lock that cannot be opened) writes a
+    throttled ``io_fault`` row, leaves the live file as it was and returns False; another reader having moved it first is True with
+    no row. Never raises.
     """
     if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
         warn_throttled(
@@ -192,19 +207,20 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
         )
         return False
     try:
-        current = stat_path(path)
-        if current is None:
-            return True
-        if checked.key is not None and current.key != checked.key:
-            checked = check_blob(path)
-            if checked.state in (BlobState.OK, BlobState.MISSING):
+        with file_lock(persona_dir / dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME):
+            current = stat_path(path)
+            if current is None:
                 return True
-            if checked.state is BlobState.UNREADABLE:
-                assert checked.error is not None
-                report_io_fault(persona_dir, path, checked.error)
-                return False
-        stamp = _filename_safe_timestamp(datetime.now(UTC))
-        kept = move_aside(path, persona_dir, stamp)
+            if checked.key is not None and current.key != checked.key:
+                checked = check_blob(path)
+                if checked.state in (BlobState.OK, BlobState.MISSING):
+                    return True
+                if checked.state is BlobState.UNREADABLE:
+                    assert checked.error is not None
+                    report_io_fault(persona_dir, path, checked.error)
+                    return False
+            stamp = _filename_safe_timestamp(datetime.now(UTC))
+            kept = move_aside(path, persona_dir, stamp)
     except FileNotFoundError:
         return True
     except OSError as exc:

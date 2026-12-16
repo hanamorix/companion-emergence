@@ -107,7 +107,11 @@ def move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
     its own repair needs: a name already taken in the stamp folder is skipped, so a clash with another event's folder is not
     possible and a clash inside one event only happens for two files of one name. Raises ``FileNotFoundError`` when ``path`` is
     gone (another process moved it first; the caller decides what that means) and ``OSError`` for any other failure.
-    The rename keeps whatever file is at ``path`` when it runs.
+    The rename keeps whatever file is at ``path`` when it runs. Two movers of one path that overlap CAN BOTH succeed on Windows (seen in
+    CI as two rows for one move; the likely mechanism, reasoned and not confirmed there: the rename opens the source and renames the
+    open file, so the second renames the file the first already moved and the first's kept path no longer holds it); on POSIX the second
+    gets ``FileNotFoundError``. A caller whose readers can overlap serialises them with a lock (``blob_repair.move_damaged_blob_aside``
+    does, ``dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME``).
     """
     for attempt in range(100):
         target = kept_aside_path(persona_dir, path, stamp, attempt)

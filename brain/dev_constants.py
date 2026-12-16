@@ -170,6 +170,10 @@ COMMAND_RUNS_DIRNAME: str = "command_runs"
 # subfolder per repair event; `recover-backup-<ts>` is what `nell recover` makes before it restores (a prefix, kept lower case:
 # `is_skipped_dir_name` compares a folded name with it); `backups` holds the daily and weekly copies (#838 spec 7.8).
 DAMAGED_FILES_DIRNAME: str = "damaged_files"
+# The persona-folder lock a damaged blob's move holds (`brain.health.blob_repair.move_damaged_blob_aside`): the file name `file_lock`
+# turns into the sidecar `<persona folder>/damaged_blob.move.lock`. One lock per persona folder, so two movers of one blob take turns
+# (#838 spec 9.2: one move, one row; on Windows two overlapping renames of one path can both succeed).
+DAMAGED_BLOB_MOVE_LOCK_NAME: str = "damaged_blob.move"
 RECOVER_BACKUP_PREFIX: str = "recover-backup-"
 BACKUPS_DIRNAME: str = "backups"
 # The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).

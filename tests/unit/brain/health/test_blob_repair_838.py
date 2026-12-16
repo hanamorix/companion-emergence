@@ -19,6 +19,7 @@ from brain import dev_constants, file_store, images
 from brain.health import blob_repair
 from brain.health.blob_repair import BlobCheck, BlobDamagedError, BlobState, CheckedReader
 from brain.utils import damaged_files, log_throttle
+from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import stat_path
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8
@@ -426,6 +427,7 @@ def test_c5_a_persona_folder_that_does_not_hold_the_blob_moves_nothing(persona, 
     assert blob.read_bytes() == _flip(PNG) and blob.stat().st_mtime_ns == mtime
     assert _rows(persona) == [] and _rows(stranger) == []
     assert any("left where it is" in r.getMessage() for r in caplog.records)
+    assert not (stranger / (dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME + ".lock")).exists()  # the root decision runs before the lock
 
 
 def test_c5_a_move_that_fails_leaves_the_file_reports_an_io_fault_and_raises_nothing(persona, monkeypatch):
@@ -538,6 +540,80 @@ def test_c5b_concurrent_readers_of_one_damaged_image_move_it_once(persona):
         t.join()
     assert errors == []
     assert len(_kept(persona)) == 1 and len(_rows(persona)) == 1 and not blob.exists()
+
+
+def test_c5b_the_mover_holds_the_persona_lock_at_its_stat_and_at_its_rename(persona, monkeypatch):
+    """Two renames of one path that overlap can both succeed on Windows (CI run 49887770788: two rows for one move), so the
+    stat and the rename of a damaged blob run under one lock per persona folder. A competing mover is injected at each of the two
+    points: a non-blocking attempt at the same lock, which a mover that held it would refuse. No thread and no sleep."""
+    blob = _store_image(persona)
+    blob.write_bytes(_flip(PNG))
+    _, checked = blob_repair.read_blob_bytes(blob)
+    lock_path = persona / dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME
+    at_stat: list[bool] = []
+    at_rename: list[bool] = []
+    taken: list[tuple] = []
+
+    def probe(into: list[bool]) -> None:
+        with file_lock(lock_path, blocking=False) as got:
+            into.append(got)
+
+    real_stat, real_replace, real_lock = blob_repair.stat_path, damaged_files.replace_file, blob_repair.file_lock
+
+    def stat(path):
+        probe(at_stat)
+        return real_stat(path)
+
+    def replace(src, dst):
+        probe(at_rename)
+        real_replace(src, dst)
+
+    def lock(path, **kwargs):
+        taken.append((path, kwargs))
+        return real_lock(path, **kwargs)
+
+    monkeypatch.setattr(blob_repair, "stat_path", stat)
+    monkeypatch.setattr(damaged_files, "replace_file", replace)
+    monkeypatch.setattr(blob_repair, "file_lock", lock)
+    assert blob_repair.move_damaged_blob_aside(persona, blob, checked) is True
+    assert at_stat == [False] and at_rename == [False]  # held at both points
+    assert taken == [(lock_path, {})]  # one lock, the persona folder's, taken blocking (no blocking=False)
+    assert len(_kept(persona)) == 1 and len(_rows(persona)) == 1 and not blob.exists()
+    with file_lock(lock_path, blocking=False) as free:
+        assert free is True  # released afterwards
+
+
+def test_c5b_the_mover_holds_the_persona_lock_at_its_re_check_of_a_replaced_file(persona, monkeypatch):
+    blob = _store_image(persona)
+    blob.write_bytes(_flip(PNG))
+    _, checked = blob_repair.read_blob_bytes(blob)
+    _replace_with(blob, _flip(PNG, 7))  # replaced since the check: the key differs, so the mover reads it again before it moves it
+    assert stat_path(blob).key != checked.key  # the apparatus: the re-check runs on this OS
+    lock_path = persona / dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME
+    at_recheck: list[bool] = []
+    real_check = blob_repair.check_blob
+
+    def check(path):
+        with file_lock(lock_path, blocking=False) as got:
+            at_recheck.append(got)
+        return real_check(path)
+
+    monkeypatch.setattr(blob_repair, "check_blob", check)
+    assert blob_repair.move_damaged_blob_aside(persona, blob, checked) is True
+    assert at_recheck == [False]  # a competing mover is refused while the re-read runs
+    assert list(_kept(persona).values()) == [_flip(PNG, 7)] and len(_rows(persona)) == 1
+
+
+def test_c5b_a_lock_that_cannot_be_opened_is_an_io_fault_and_the_blob_stays(persona):
+    blob = _store_image(persona)
+    damaged = _flip(PNG)
+    blob.write_bytes(damaged)
+    _, checked = blob_repair.read_blob_bytes(blob)
+    (persona / (dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME + ".lock")).mkdir()  # the sidecar's path is a folder: it cannot be opened
+    assert blob_repair.move_damaged_blob_aside(persona, blob, checked) is False
+    assert blob.read_bytes() == damaged and _stamp_folders(persona) == []
+    rows = _rows(persona)
+    assert len(rows) == 1 and rows[0]["anomalies"][0]["kind"] == "io_fault"
 
 
 # ---- the mover, and the layout the tests rely on ---------------------------------------------------------------------------
