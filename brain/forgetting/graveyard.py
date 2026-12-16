@@ -17,6 +17,7 @@ from pathlib import Path
 from brain.emotion import engine
 from brain.forgetting.salience import SalienceInputs
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_jsonl
+from brain.health.report import report_io_fault
 from brain.memory.name_rules import (
     WORD_RE as _WORD_RE,
 )
@@ -33,6 +34,23 @@ from brain.utils.finite import clamp_nonfinite
 GRAVEYARD_FILENAME = "forgotten_memories.jsonl"
 
 
+def held_ids(persona_dir: Path) -> set[str]:
+    """The memory ids the graveyard already holds (#838 8.13, S73): one read of the file, for the guard in :func:`append`.
+
+    When the read raises, the guard is skipped: the failure is reported through the alarm log (6.1, an I/O fault row for the
+    graveyard, throttled per file) and an empty set comes back, so the forgetting pass goes on and writes its line as before.
+    Accepted edge [S75, #646]: a valid-JSON line the parser cannot load (an integer of more than 4,300 digits, nesting too deep)
+    left in the graveyard makes ``read_all`` raise, so a memory that returned after a restore can get a second line until that
+    line is dealt with; an app-written file never contains one.
+    """
+    try:
+        entries = read_all(persona_dir)
+    except Exception as exc:  # noqa: BLE001 - any failed read skips the guard; the pass must not stop on it
+        report_io_fault(persona_dir, persona_dir / GRAVEYARD_FILENAME, exc)
+        return set()
+    return {e["memory_id"] for e in entries if isinstance(e.get("memory_id"), str)}
+
+
 def append(
     persona_dir: Path,
     *,
@@ -42,8 +60,9 @@ def append(
     lived_age_hours: float,
     reason: str,
     hebbian_neighbors: list[tuple[str, float]] | None = None,
-) -> None:
-    """Atomic append to forgotten_memories.jsonl.
+    held: set[str] | None = None,
+) -> bool:
+    """Atomic append to forgotten_memories.jsonl; False, and no line, for a memory id the graveyard already holds.
 
     Mirrors brain/growth/arc_storage.append_removed_arc exactly:
     file_lock + open(path, 'ab') + os.fsync for Windows-safe concurrent
@@ -51,7 +70,14 @@ def append(
 
     Graveyard write MUST happen before hard_delete — per spec §4
     "write JSONL entry first".
+
+    A memory that returns after a restore and is forgotten again gets no second line; the first line stays as it is (#838 8.13,
+    S73). ``held`` is the set of ids from :func:`held_ids`: a pass reads it once and gives it to every append, and a line written
+    adds its id to it; without it the graveyard is read here, once for this call.
     """
+    ids = held_ids(persona_dir) if held is None else held
+    if memory.id in ids:
+        return False
     persona_dir.mkdir(parents=True, exist_ok=True)
     live_engine = engine.engine_for(persona_dir)
     entry = {
@@ -74,6 +100,8 @@ def append(
     }
     path = persona_dir / GRAVEYARD_FILENAME
     append_jsonl(path, clamp_nonfinite(entry, where=f"graveyard entry {memory.id}"), fsync=True)  # recovery float()s the neighbour weights
+    ids.add(memory.id)
+    return True
 
 
 #: Ordinary query words shorter than this are not searched (today's minimum,

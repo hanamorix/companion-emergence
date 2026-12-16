@@ -207,6 +207,8 @@ def run_pass(
         # One engine for the whole pass (None for an in-memory store: stored values).
         emotion_engine = store.emotion_engine()
 
+        graveyard_held: set[str] | None = None  # read on the first loss, not before
+
         for memory in memories:
             memory_id = memory.id
             if policy.is_exempt(
@@ -268,6 +270,10 @@ def run_pass(
                 neighbors_at_drop = hebbian.neighbors(memory_id)
                 # Graveyard write BEFORE hard_delete (spec §4 order), now also
                 # tombstoning the link structure so recovery can rebuild it.
+                # The ids the graveyard holds are read once per pass, on the first loss (#838 8.13, S73, P10): a memory that
+                # returned after a restore gets no second line, and the delete below happens either way.
+                if graveyard_held is None:
+                    graveyard_held = graveyard.held_ids(persona_dir)
                 graveyard.append(
                     persona_dir,
                     memory=memory,
@@ -276,6 +282,7 @@ def run_pass(
                     lived_age_hours=felt_state.lived_age_hours,
                     reason=f"salience<{dev_constants.LOST_THRESHOLD} for {next_low} consecutive passes",
                     hebbian_neighbors=neighbors_at_drop,
+                    held=graveyard_held,
                 )
                 store.hard_delete(memory_id)
                 # Remove orphaned edges BEFORE grief so a grief failure can
