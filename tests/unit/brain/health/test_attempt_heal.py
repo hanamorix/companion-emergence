@@ -52,7 +52,7 @@ def test_quarantine_filename_has_no_colons(tmp_path: Path) -> None:
 
     p = tmp_path / "x.json"
     p.write_text("{not json", encoding="utf-8")
-    # the heal as a site that passes its persona folder runs it (json_io's private keyword; step 4 makes it public)
+    # the heal as a site that passes its persona folder runs it (json_io's ``persona_dir`` keyword, which the public reads feed)
     res = json_io._read(p, _default, Recovery.HEAL, None, None, (), False, persona_dir=tmp_path)
     anomaly = res.anomaly
     assert anomaly is not None

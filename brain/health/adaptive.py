@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from brain import dev_constants
 from brain.health.json_io import Recovery, iter_jsonl
 from brain.utils.time import parse_iso_utc
 
@@ -23,7 +24,7 @@ class FileTreatment:
 
 def compute_treatment(persona_dir: Path, file: str) -> FileTreatment:
     """Read audit log; if `file` saw ≥3 anomalies in last 7 days, return elevated treatment."""
-    audit_path = persona_dir / "heartbeats.log.jsonl"
+    audit_path = persona_dir / dev_constants.HEARTBEAT_LOG_NAME
     cutoff = datetime.now(UTC) - timedelta(days=WINDOW_DAYS)
 
     count = 0

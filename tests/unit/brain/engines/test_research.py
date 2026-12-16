@@ -16,6 +16,9 @@ from brain.engines.research_notes import read_notes_tail
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
 from brain.search.base import NoopWebSearcher
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 # memory-consolidation migration: the "research" memory_type is GATED, so the
 # engine's route_write enqueues a candidate instead of writing to memories.db.

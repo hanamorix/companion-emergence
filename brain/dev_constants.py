@@ -172,6 +172,9 @@ COMMAND_RUNS_DIRNAME: str = "command_runs"
 DAMAGED_FILES_DIRNAME: str = "damaged_files"
 RECOVER_BACKUP_PREFIX: str = "recover-backup-"
 BACKUPS_DIRNAME: str = "backups"
+# The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
+# backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.
+HEARTBEAT_LOG_NAME: str = "heartbeats.log.jsonl"
 
 # --- the one-time x10 fix of small feelings (emotion rework, Engine 6, #584) ------------------------------------------
 # Three memory types hold feelings stored below 1, not on the 0-10 scale: reach-outs and notes (`initiate_outbound`, small

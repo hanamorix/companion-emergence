@@ -2149,7 +2149,7 @@ def _run_heartbeat_tick(
             state_path=persona_dir / "heartbeat_state.json",
             config_path=persona_dir / "heartbeat_config.json",
             dream_log_path=persona_dir / "dreams.log.jsonl",
-            heartbeat_log_path=persona_dir / "heartbeats.log.jsonl",
+            heartbeat_log_path=persona_dir / dev_constants.HEARTBEAT_LOG_NAME,
             reflex_arcs_path=persona_dir / "reflex_arcs.json",
             reflex_log_path=persona_dir / "reflex_log.json",
             reflex_default_arcs_path=default_arcs_path,
@@ -3631,7 +3631,7 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
 
 
 _ROLLING_LOG_POLICIES: tuple[tuple[str, int], ...] = (
-    ("heartbeats.log.jsonl", 3),
+    (dev_constants.HEARTBEAT_LOG_NAME, 3),
     ("dreams.log.jsonl", 5),
     ("emotion_growth.log.jsonl", 5),
     ("chat_usage.jsonl", 5),

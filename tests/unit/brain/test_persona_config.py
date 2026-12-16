@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from brain.persona_config import DEFAULT_PROVIDER, DEFAULT_SEARCHER, PersonaConfig
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 # ---- Task 9: json_io HEAL wiring ----
 

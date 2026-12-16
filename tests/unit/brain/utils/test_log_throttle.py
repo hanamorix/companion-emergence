@@ -4,10 +4,13 @@ interval, so a persistent failure doesn't flood and a later re-break still warns
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
 import pytest
 
 from brain.utils import log_throttle
+from tests.thread_support import finish_threads
 
 LOG = logging.getLogger("tests.log_throttle")
 
@@ -81,3 +84,63 @@ def test_warn_and_count_do_not_cross_throttle_on_the_same_key(caplog):
         log_throttle.warn_throttled(LOG, "j2", "failed", exc_info=False)
         log_throttle.count_throttled(LOG, "j2", logging.INFO, "gate")
     assert _levels(caplog) == [logging.INFO, logging.WARNING, logging.INFO, logging.WARNING, logging.INFO]
+
+
+# ---- #838 6.1: the callable form of the interval (the alarm-log report asks it whether a repeating failure is due) -------------
+
+
+def test_due_throttled_is_true_once_per_interval_per_key(monkeypatch):
+    t = [1000.0]
+    monkeypatch.setattr(log_throttle.time, "monotonic", lambda: t[0])
+    assert log_throttle.due_throttled("a") is True
+    assert log_throttle.due_throttled("a") is False
+    t[0] += log_throttle.INTERVAL_S - 1
+    assert log_throttle.due_throttled("a") is False
+    assert log_throttle.due_throttled("b") is True  # keys are independent
+    t[0] += 1
+    assert log_throttle.due_throttled("a") is True  # an interval after the first answer, and the interval restarts
+    assert log_throttle.due_throttled("a") is False
+    assert log_throttle.INTERVAL_S == 6 * 3600.0
+
+
+def test_due_throttled_has_its_own_namespace(caplog):
+    """A key asked here never throttles a log line, and a log line never throttles it (the #368 rule for warn and count)."""
+    with caplog.at_level(logging.DEBUG, logger=LOG.name):
+        log_throttle.warn_throttled(LOG, "k", "failed", exc_info=False)
+        log_throttle.count_throttled(LOG, "k", logging.INFO, "gate")
+        assert log_throttle.due_throttled("k") is True
+        # the other functions' own table keys ("warn:k", "count:k") are just keys here: they were spent by the calls above, not by us
+        assert log_throttle.due_throttled("warn:k") is True
+        assert log_throttle.due_throttled("count:k") is True
+        log_throttle.warn_throttled(LOG, "m", "failed", exc_info=False)
+        assert log_throttle.due_throttled("m") is True
+        assert log_throttle.due_throttled("n") is True
+        log_throttle.warn_throttled(LOG, "n", "failed", exc_info=False)
+    assert _levels(caplog) == [logging.WARNING, logging.INFO, logging.WARNING, logging.WARNING]
+
+
+class _SlowGet(dict):
+    """A table whose read pauses after answering, so two callers that read it without the lock both see 'not yet'."""
+
+    def get(self, key, default=None):
+        value = super().get(key, default)
+        time.sleep(0.02)
+        return value
+
+
+def test_due_throttled_answers_yes_to_exactly_one_of_many_simultaneous_callers(monkeypatch):
+    """It takes the lock itself: eight threads released together on one key get one True between them (the table's read is slowed
+    so a missing lock would let several threads read 'not yet' before the first one writes)."""
+    monkeypatch.setattr(log_throttle, "_last", _SlowGet())
+    gate = threading.Barrier(8)
+    answers: list[bool] = []
+
+    def ask():
+        gate.wait()
+        answers.append(log_throttle.due_throttled("shared"))
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    for th in threads:
+        th.start()
+    finish_threads(*threads)
+    assert sorted(answers) == [False] * 7 + [True]

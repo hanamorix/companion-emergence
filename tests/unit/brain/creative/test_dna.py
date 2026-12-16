@@ -11,6 +11,9 @@ from brain.creative.dna import (
     load_creative_dna,
     save_creative_dna,
 )
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def test_load_returns_default_when_missing(tmp_path: Path):

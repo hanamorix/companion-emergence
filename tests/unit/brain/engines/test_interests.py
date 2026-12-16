@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 from brain.engines._interests import Interest, InterestSet
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 DEFAULT_INTERESTS_PATH = Path(__file__).parents[4] / "brain" / "engines" / "default_interests.json"
 NOW = datetime(2026, 7, 13, 10, 0, 0, tzinfo=UTC)

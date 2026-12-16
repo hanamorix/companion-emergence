@@ -14,6 +14,9 @@ from brain.emotion.vocabulary_file import NameResult
 from brain.health.json_io import JsonFileError, Recovery
 from brain.health.reconstruct import PLACEHOLDER_DECAY_DAYS, PLACEHOLDER_DESCRIPTION
 from brain.utils import file_lock
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _entry(name: str, desc: str = "a real description", half: float | None = 45.0) -> dict:

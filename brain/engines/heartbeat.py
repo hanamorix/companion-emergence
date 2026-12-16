@@ -28,7 +28,8 @@ from brain.emotion import engine as emotion_engine
 from brain.engines.daemon_state import update_daemon_state
 from brain.health.alarm import compute_pending_alarms
 from brain.health.anomaly import BrainAnomaly
-from brain.health.json_io import Recovery, append_jsonl, read_json_result, write_json
+from brain.health.json_io import Recovery, read_json_result, write_json
+from brain.health.report import report_row
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
@@ -1317,5 +1318,5 @@ class HeartbeatEngine:
                 logger.warning("emotion-spike draft fallback failed: %s", exc)
 
     def _append_log(self, entry: dict) -> None:
-        """Append one JSON line to heartbeats.log.jsonl."""
-        append_jsonl(self.heartbeat_log_path, entry, nonfinite="null")
+        """Append one JSON line to heartbeats.log.jsonl, through the report function (the one writer of the alarm log)."""
+        report_row(self.heartbeat_log_path, entry, nonfinite="null")

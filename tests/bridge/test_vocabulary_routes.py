@@ -16,6 +16,9 @@ from fastapi.testclient import TestClient
 from brain.bridge.server import build_app
 from brain.emotion import vocabulary, vocabulary_access
 from brain.health import json_io
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 FILE = "emotion_vocabulary.json"
 AUTH = {"Authorization": "Bearer secret"}

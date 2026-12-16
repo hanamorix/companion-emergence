@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health.anomaly import AlarmEntry
 from brain.health.json_io import Recovery, iter_jsonl, read_jsonl_tail
@@ -71,7 +72,7 @@ def _recent_stamps(path: Path, field: str, since: datetime) -> list[datetime]:
 
 def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
     """Walk recent audit log; return alarms not yet acknowledged."""
-    audit_path = persona_dir / "heartbeats.log.jsonl"
+    audit_path = persona_dir / dev_constants.HEARTBEAT_LOG_NAME
     cutoff = datetime.now(UTC) - timedelta(days=WINDOW_DAYS)
 
     # First pass: collect all anomalies + acknowledgments in window.

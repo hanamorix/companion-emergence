@@ -1,7 +1,7 @@
 """#838 step 3 (spec 5.1, 5.2): a heal keeps the damaged bytes under ``<persona>/damaged_files/<stamp>/<relative path>``.
 
-The reads go through ``json_io._read``'s private ``persona_dir`` keyword: no public read passes a persona folder yet (step 4 makes the
-argument public), and a heal with none keeps nothing aside. Synthetic files only.
+The reads go through ``json_io._read``'s ``persona_dir`` keyword, the one the public reads feed since step 4 (their own tests are in
+``test_json_io_persona_rows.py``); a heal with none keeps nothing aside. Synthetic files only.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import pytest
 
 from brain.health import json_io as jio
 from brain.utils.time import _filename_safe_timestamp
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
 STAMP = "2026-04-25T18-30-00.123456Z"
 
@@ -278,6 +279,7 @@ def test_no_free_name_after_a_hundred_attempts_is_a_reported_io_error(persona, m
 # ---- C5: no persona folder ----------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("home_is_tmp_path")
 @pytest.mark.parametrize("through", ["private", "public"])
 def test_with_no_persona_folder_nothing_is_kept_and_the_heal_still_restores_or_resets(tmp_path, through):
     def heal(p):
@@ -419,7 +421,7 @@ def test_a_restore_of_a_missing_file_that_reappears_damaged_keeps_the_bytes(pers
     (persona / "s.json.bak1").write_bytes(b'{"b": 2}')
     (persona / "s.json.bak2").write_bytes(b'{"c": 3}')
 
-    def reappears(path, expect, validate, fallbacks):
+    def reappears(path, expect, validate, fallbacks, keep_root=None):
         path.write_bytes(b"{nope")  # someone put a damaged file back while the restore waited for the lock
         return None, True
 

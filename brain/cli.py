@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from brain import __version__, prompt_strings
+from brain import __version__, dev_constants, prompt_strings
 from brain.bridge import state_file
 from brain.bridge.provider import get_provider
 from brain.emotion import engine as emotion_engine
@@ -29,7 +29,8 @@ from brain.engines.heartbeat import HeartbeatConfig, HeartbeatEngine
 from brain.engines.reflex import ReflexEngine
 from brain.engines.research import ResearchEngine
 from brain.health.alarm import compute_pending_alarms
-from brain.health.json_io import JsonFileError, Recovery, append_jsonl, iter_jsonl, read_jsonl
+from brain.health.json_io import JsonFileError, Recovery, iter_jsonl, read_jsonl
+from brain.health.report import report_row
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
@@ -1168,7 +1169,7 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
                 state_path=persona_dir / "heartbeat_state.json",
                 config_path=persona_dir / "heartbeat_config.json",
                 dream_log_path=persona_dir / "dreams.log.jsonl",
-                heartbeat_log_path=persona_dir / "heartbeats.log.jsonl",
+                heartbeat_log_path=persona_dir / dev_constants.HEARTBEAT_LOG_NAME,
                 reflex_arcs_path=persona_dir / "reflex_arcs.json",
                 reflex_log_path=persona_dir / "reflex_log.json",
                 reflex_default_arcs_path=default_arcs_path,
@@ -1469,7 +1470,7 @@ def _health_show_handler(args: argparse.Namespace) -> int:
 
     from datetime import UTC, datetime, timedelta
 
-    audit_path = persona_dir / "heartbeats.log.jsonl"
+    audit_path = persona_dir / dev_constants.HEARTBEAT_LOG_NAME
     cutoff = datetime.now(UTC) - timedelta(days=7)
 
     # Collect recent anomaly records from the audit log.
@@ -1596,7 +1597,7 @@ def _health_acknowledge_handler(args: argparse.Namespace) -> int:
         "timestamp": iso_utc(datetime.now(UTC)),
         "user_acknowledged": files_to_ack,
     }
-    append_jsonl(persona_dir / "heartbeats.log.jsonl", entry)
+    report_row(persona_dir / dev_constants.HEARTBEAT_LOG_NAME, entry)
 
     n = len(files_to_ack)
     if n == 0:
@@ -2112,7 +2113,7 @@ def _paths_for_persona(persona: str) -> dict[str, Path]:
         "felt_time_state": pd / "felt_time_state.json",
         "d_mode": pd / "d_mode.json",
         "dreams_log": pd / "dreams.log.jsonl",
-        "heartbeats_log": pd / "heartbeats.log.jsonl",
+        "heartbeats_log": pd / dev_constants.HEARTBEAT_LOG_NAME,
         "forgotten_memories": pd / "forgotten_memories.jsonl",
         # #286: the user-writable overlay; overlay_active is the folder current.json
         # names (what the next start loads) or the bare word "none".
@@ -2227,7 +2228,6 @@ def _drain_pass2_at_exit(persona_dir: Path) -> None:
     near-cap backlog with zero feedback). Anything left when the budget
     trips stays in the durable, persisted queue (S64) for the next bridge.
     """
-    from brain import dev_constants
     from brain.chat import pass2_queue
 
     def _print_progress(done: int, total: int) -> None:

@@ -18,8 +18,8 @@ Use these for every JSON/JSONL read or write; do not call json.load/open/os.repl
 | `JsonFileError` (class) | brain/health/json_io.py:167 | Exception for an unusable JSON file; `.kind` is missing, io, empty, malformed, encoding, shape, schema or line; is both an OSError and a ValueError. |
 | `JsonFileNotFound` (class) | brain/health/json_io.py:195 | The `kind == "missing"` JsonFileError; also a FileNotFoundError. |
 | `JsonRead` (class) | brain/health/json_io.py:204 | Result record of read_json_result: `data`, `outcome` (ok, missing, defaulted, restored, reset), `kind` and any `anomaly`. |
-| `read_json` | brain/health/json_io.py:273 | Read a whole JSON file under a Recovery policy (default factory, expected type, validator, fallback files) and return its data. |
-| `read_json_result` | brain/health/json_io.py:293 | Same read as read_json but returns a JsonRead, so the caller can see whether the file was missing, defaulted or restored. |
+| `read_json` | brain/health/json_io.py:273 | Read a whole JSON file under a Recovery policy (default factory, expected type, validator, fallback files, and `persona_dir=` the persona folder that holds the file) and return its data. |
+| `read_json_result` | brain/health/json_io.py:293 | Same read as read_json but returns a JsonRead, so the caller can see whether the file was missing, defaulted or restored; with `persona_dir=` a heal keeps the damaged bytes under `damaged_files/<stamp>/` and writes a row of the persona's alarm log. |
 | `write_json` | brain/health/json_io.py:766 | Atomically write data as JSON: strict encoding (no NaN), optional .bak1..N chain, file mode, read-back verify, create-only, and log-instead-of-raise; returns True if written. |
 | `encode_jsonl` | brain/health/json_io.py:884 | The one JSONL encoder: dict records to ASCII lines (newline terminated) as bytes; raises before anything is written. |
 | `parse_jsonl` | brain/health/json_io.py:912 | Parse JSONL text or bytes already in memory, skipping bad lines (or raising when strict); a line the JSON parser cannot load stops the read. |
@@ -113,6 +113,15 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | function | where (path:line) | what it is for |
 |---|---|---|
 | `rotate_rolling_size` | brain/health/log_rotation.py:79 | Once a log exceeds max_bytes, gzip it to `<log>.1.gz`, shift older archives up (keeping archive_keep), truncate the live log; returns the new archive path or None. |
+
+### `brain/health/report.py`
+
+The one writer of a persona's alarm log, `heartbeats.log.jsonl` (name: `dev_constants.HEARTBEAT_LOG_NAME`): a repair or a file that cannot be fixed is a row here; the alarm and the adaptive backup depth read it back. Use these; do not append to that log yourself.
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `report_row` | brain/health/report.py | Append one row to the alarm log at a given path through `append_jsonl`; with a `failure_key` a repeating failure is written once per interval per process; an illegal (kind, action) pair is warned about and written. |
+| `report_anomaly` | brain/health/report.py | Write a `BrainAnomaly` as a row of a persona folder's alarm log; a repair passes no `failure_of`, a failure passes its file's path and is throttled per kind and file; never raises into a repair. |
 
 ### `brain/health/parse_failures.py`
 
@@ -244,8 +253,9 @@ Storage is UTC everywhere; local time is for display only.
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `warn_throttled` | brain/utils/log_throttle.py:38 | Log a message at WARNING once per interval per key and at DEBUG in between; for errors that can repeat every tick. |
-| `count_throttled` | brain/utils/log_throttle.py:48 | Count one firing of an expected cap or gate under a key, log with the running count at a throttled level, and return the count. |
+| `warn_throttled` | brain/utils/log_throttle.py:50 | Log a message at WARNING once per interval per key and at DEBUG in between; for errors that can repeat every tick. |
+| `due_throttled` | brain/utils/log_throttle.py:39 | True once per interval per key (and restarts it): the yes or no of the same interval, for a caller that decides whether to act (write an alarm-log row for a repeating failure) rather than how loudly to log. |
+| `count_throttled` | brain/utils/log_throttle.py:60 | Count one firing of an expected cap or gate under a key, log with the running count at a throttled level, and return the count. |
 
 ## Process and network
 

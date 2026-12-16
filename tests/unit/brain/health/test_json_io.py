@@ -20,7 +20,10 @@ import pytest
 from brain import dev_constants
 from brain.utils import file_ops
 from brain.utils.atomic_write import save_with_backup_text
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 from tests.thread_support import finish_threads, release_at_teardown
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 POSIX = os.name == "posix"
 
@@ -228,8 +231,9 @@ def _policy(name: str):
 
 
 def _heal_in(persona: Path, path: Path, default, recover=None, expect=None, validate=None, fallbacks=()):
-    """The read as a site that passes its persona folder runs it: ``json_io._read``'s private ``persona_dir`` keyword (#838 step 3;
-    no public read passes it yet, step 4 adds that). A heal through it keeps the damaged bytes under ``persona/damaged_files/<stamp>/``."""
+    """The read as a site that passes its persona folder runs it: ``json_io._read``'s ``persona_dir`` keyword, the one the public
+    ``read_json`` and ``read_json_result`` feed (#838 steps 3 and 4). A heal through it keeps the damaged bytes under
+    ``persona/damaged_files/<stamp>/``."""
     return jio._read(
         path, default, recover or jio.Recovery.HEAL, expect, validate, tuple(fallbacks), False, persona_dir=persona
     )
@@ -241,13 +245,26 @@ def _kept(persona: Path) -> dict[str, bytes]:
     return {Path(*f.relative_to(root).parts[1:]).as_posix(): f.read_bytes() for f in sorted(root.rglob("*")) if f.is_file()}
 
 
-def _listing(d: Path) -> dict[str, bytes]:
-    """Name -> bytes of every file in ``d`` except the heal sidecar lock (a content-kind heal creates it)."""
+def _listing(d: Path, *, ignore_alarm_log: bool = False) -> dict[str, bytes]:
+    """Name -> bytes of every file in ``d`` except the heal sidecar lock (a content-kind heal creates it).
+
+    ``ignore_alarm_log`` also leaves out the alarm log and its lock sidecar: a heal that was given a persona folder appends its row
+    there (#838 6.1), and a test that checks "the file and its neighbours are untouched" through such a heal asserts the row
+    itself with ``_alarm_rows``. A test that heals with no persona folder keeps the default and still sees a stray alarm log."""
+    skip = (dev_constants.HEARTBEAT_LOG_NAME, dev_constants.HEARTBEAT_LOG_NAME + ".lock") if ignore_alarm_log else ()
     return {
         f.name: f.read_bytes()
         for f in sorted(d.iterdir())
-        if f.is_file() and not f.name.endswith(".heal.lock")
+        if f.is_file() and not f.name.endswith(".heal.lock") and f.name not in skip
     }
+
+
+def _alarm_rows(d: Path) -> list[dict]:
+    """The anomalies of every row of ``d``'s alarm log, in order (empty when there is none)."""
+    log = d / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
+        return []
+    return [a for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
 
 
 def _fire(*a, **k):  # a seam replacement that does nothing
@@ -384,7 +401,9 @@ def test_cr4_heal_and_restore_never_touch_a_file_they_could_not_read(
         _heal_in(tmp_path, p, dict, _policy(policy))
     monkeypatch.undo()
     assert exc.value.kind == "io"
-    assert _listing(tmp_path) == before and not (tmp_path / "damaged_files").exists()
+    assert _listing(tmp_path, ignore_alarm_log=True) == before and not (tmp_path / "damaged_files").exists()
+    # the one thing the persona folder gains: the file could not be read, reported once (#838 6.1)
+    assert [(a["file"], a["kind"], a["action"]) for a in _alarm_rows(tmp_path)] == [("state.json", "io_fault", "alarmed_unrecoverable")]
 
 
 def test_cr4_a_directory_where_a_file_should_be_is_an_io_failure(tmp_path: Path) -> None:
@@ -779,7 +798,11 @@ def _legacy_name(kept_relative: str) -> str:
 
 
 def _snapshot(d: Path) -> dict[str, bytes]:
-    return {**{_norm(k): v for k, v in _listing(d).items()}, **{_legacy_name(k): v for k, v in _kept(d).items()}}
+    # the frozen legacy output has no alarm log: a heal given a persona folder appends its row there (#838 6.1; rows are tested apart)
+    return {
+        **{_norm(k): v for k, v in _listing(d, ignore_alarm_log=True).items()},
+        **{_legacy_name(k): v for k, v in _kept(d).items()},
+    }
 
 
 def _anomaly_fields(a):
@@ -1299,8 +1322,12 @@ def test_cr15_restore_without_a_valid_backup_raises_and_leaves_everything_in_pla
         with pytest.raises(jio.JsonFileError) as exc:
             _heal_in(tmp_path, p, dict, jio.Recovery.RESTORE)  # with a persona folder too: nothing is kept aside before the raise
         assert exc.value.kind == "malformed"
-    assert _listing(tmp_path) == before
+    assert _listing(tmp_path, ignore_alarm_log=True) == before
     assert not (tmp_path / "damaged_files").exists()
+    # failing closed is reported once per kind and file per interval, however often it repeats (#838 6.1)
+    assert [(a["file"], a["kind"], a["action"]) for a in _alarm_rows(tmp_path)] == [
+        ("daily_budget.json", "json_parse_error", "alarmed_unrecoverable")
+    ]
 
 
 def test_cr15_restore_restores_from_the_freshest_valid_backup(tmp_path: Path) -> None:

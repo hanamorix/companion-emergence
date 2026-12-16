@@ -6,6 +6,9 @@ import pytest
 
 from brain import dev_constants
 from brain.attunement.budget import consume_call, get_remaining
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def test_initial_remaining_equals_default(tmp_path: Path):
