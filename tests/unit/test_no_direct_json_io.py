@@ -45,7 +45,7 @@ clears); a reader call in a nested class body, a decorator or a default argument
 its body, so an outer handler is not counted for a reader call the inner handlers already answer for (even when those
 inner handlers re-raise only some faults); the handlers inside
 ``brain/health/json_io.py`` (``SKIP_FILES``) are not scanned, its line-judging functions are pinned instead
-(``_JSON_IO_LINE_JUDGES``); ``attempt_heal_text`` has no ``try`` handler today and is not a pinned reader.
+(``_JSON_IO_LINE_JUDGES``); the text read (``read_text_result``, #838 step 8) is a pinned reader.
 
 Accepted edges of the ``recover:`` category (#838 B1; each is also in the commit message): calls are not followed, so a
 swallowing handler around a helper that reads is not seen at the helper's callers (the helper's own literal value is);
@@ -103,11 +103,12 @@ SKIP_LEGACY_IN = {
 }
 # The `skip` category (#838 spec 11.2): a `try` whose body calls one of these and whose `except` handler neither re-raises
 # nor hands the file to a repair path. Names are matched against the callee text: equal, or ending with "." plus the name.
-# The text read (3.10), the key check (9.3) and the blob reads (9.2) do not exist yet; the step that adds each adds its name.
+# The key check (9.3) and the blob reads (9.2) do not exist yet; the step that adds each adds its name.
 SHARED_READERS = {
     # brain/health/json_io.py
     "read_json",
     "read_json_result",
+    "read_text_result",
     "read_json_walk",
     "iter_jsonl",
     "parse_jsonl",
@@ -1190,6 +1191,8 @@ _SKIP_CASES = [
     pytest.param(_try("read_json(p)", "pass"), _SKIP, id="a-json-io-bare"),
     pytest.param(_try("read_jsonl_tail(p, 3)", "logger.warning('x')"), _SKIP, id="a-jsonl"),
     pytest.param(_try("read_toml(p)", "return {}"), _SKIP, id="a-toml"),
+    pytest.param(_try("read_text_result(p, default=d)", "return None"), _SKIP, id="a-text"),
+    pytest.param(_try("json_io.read_text_result(p, default=d)", "pass"), _SKIP, id="a-text-qualified"),
     pytest.param(_try("MemoryStore(p)", "return None"), _SKIP, id="a-store-class"),
     pytest.param(_try("load_known_names(p)", "return None"), _SKIP, id="a-store-function"),
     pytest.param(_try("open_store_connection(p)", "pass"), _SKIP, id="a-store-open"),
@@ -1220,6 +1223,7 @@ _SKIP_CASES = [
     # (e) repair hand-offs are qualified
     pytest.param(_try("read_json(p)", "vocabulary_file.repair(p)"), {}, id="e-repair"),
     pytest.param(_try("read_json(p)", "engine_rebuild.rebuild(p)"), {}, id="e-rebuild"),
+    pytest.param(_try("read_text_result(p, default=d)", "vocabulary_file.repair(p)"), {}, id="e-text-repair"),
     pytest.param(_try("read_json(p)", "engine_rebuild.replay(p)"), {}, id="e-replay"),
     pytest.param(_try("read_json(p)", "brain.emotion.vocabulary_file.repair(p)"), {}, id="e-repair-dotted"),
     pytest.param(_try("read_json(p)", "other.rebuild(p)"), _SKIP, id="e-other-rebuild"),
@@ -1454,7 +1458,7 @@ def test_cs2_i_a_hand_written_jsonl_skip_loop_outside_json_io_is_a_read() -> Non
 @pytest.mark.no_base_failure(reason=_NO_BASE)
 def test_cs2_i_the_pinned_name_sets_are_closed() -> None:
     assert SHARED_READERS == {
-        "read_json", "read_json_result", "read_json_walk", "iter_jsonl", "parse_jsonl", "read_jsonl",
+        "read_json", "read_json_result", "read_text_result", "read_json_walk", "iter_jsonl", "parse_jsonl", "read_jsonl",
         "iter_jsonl_raw", "read_jsonl_from", "read_jsonl_tail", "iter_jsonl_reversed",
         "read_toml", "read_toml_result", "read_toml_cached",
     }  # fmt: skip

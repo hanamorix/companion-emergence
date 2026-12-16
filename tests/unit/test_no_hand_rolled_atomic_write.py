@@ -37,8 +37,9 @@ MARKER = re.compile(r"#\s*atomic-write:\s*ok\b(?:\s*--\s*(\S.*?)?)?\s*$")
 RETRY_HELPERS = {"replace_file", "retry_transient"}
 OS_FUNCS = {"replace", "rename", "renames"}
 
-# The exact number of markers in brain/ (1-spec.md section 3): 14 from the base scan, the staging publish, the two
-# shutil.move directory moves, and the three heal moves in attempt_heal.py. (The base scan had 15 until #524 replaced the
+# The exact number of markers in brain/ (1-spec.md section 3): 14 from the base scan, the staging publish and the two
+# shutil.move directory moves. (The three heal moves of attempt_heal.py's text heal went with `attempt_heal_text` when json_io's
+# shared text read replaced it, #838 step 8: 21 - 3 = 18.) (The base scan had 15 until #524 replaced the
 # whole-buffer poison rename in brain/ingest/pipeline.py with a span-only append, which has no rename to mark.) Plus one
 # for the settings migration, which renames the finished old tunables.json aside as its backup (#529). (The emotion rebuild's
 # move-aside of an unreadable state copy, SW4, is gone: an unreadable state is simply replaced by the rebuild's write, owner S88.
@@ -49,7 +50,7 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # rename in): 20 - 5 + 4. Plus one for the works merge, which renames the old data/works.db (and any sidecars) aside as
 # works.db.migrated (#606). Plus one for the protected-folder identities file, whose remember step moves a corrupt copy
 # aside before starting fresh (#704, S8).
-EXPECTED_MARKERS = 21
+EXPECTED_MARKERS = 18
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

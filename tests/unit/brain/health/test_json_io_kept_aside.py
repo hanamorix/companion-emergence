@@ -33,7 +33,7 @@ def persona(tmp_path, monkeypatch) -> Path:
 
 
 def _read(path: Path, persona_dir: Path | None, recover=jio.Recovery.HEAL, default=lambda: {"d": 1}):
-    return jio._read(path, default, recover, None, None, (), False, persona_dir=persona_dir)
+    return jio._read(path, default, recover, jio._json_kind(None, None), (), False, persona_dir=persona_dir)
 
 
 def _kept(persona: Path) -> dict[str, bytes]:
@@ -421,7 +421,7 @@ def test_a_restore_of_a_missing_file_that_reappears_damaged_keeps_the_bytes(pers
     (persona / "s.json.bak1").write_bytes(b'{"b": 2}')
     (persona / "s.json.bak2").write_bytes(b'{"c": 3}')
 
-    def reappears(path, expect, validate, fallbacks, keep_root=None):
+    def reappears(path, kind, fallbacks, keep_root=None):
         path.write_bytes(b"{nope")  # someone put a damaged file back while the restore waited for the lock
         return None, True
 

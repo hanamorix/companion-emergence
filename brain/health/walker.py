@@ -17,24 +17,14 @@ from brain.health.json_io import (
     _classify_cause,
     anomaly_kind_for,
     read_json_result,
+    read_text_result,
 )
 
 logger = logging.getLogger(__name__)
 
-# Atomic-rewrite files this walker checks. Each entry: filename -> default dict.
-#
-# When the soul module lands as a Phase 2a-extension, add `soul.json` here
-# with default `{"version": 1, "crystallizations": []}` (or whatever the
-# soul module's schema settles on). See spec §9.1 for the full plan.
-_DEFAULTS: dict[str, dict] = {
-    "user_preferences.json": {"dream_every_hours": 24.0},
-    "persona_config.json": {"provider": "claude-cli", "searcher": "ddgs"},
-    "heartbeat_config.json": {},  # all-default HeartbeatConfig
-    "heartbeat_state.json": {},  # triggers fresh-init via load fallback
-    "interests.json": {"version": 1, "interests": []},
-    "reflex_arcs.json": {"version": 1, "arcs": []},
-    VOCABULARY_FILENAME: {"version": 1, "emotions": []},
-}
+# The JSON files this walker checks are read through each file's own loader (#838 step 8, spec 3.11, L2-7): the loader owns the
+# file's default and its validator, so there is one read path per file. See `walk_persona`. Her vocabulary file keeps its own
+# branch (`_read_vocabulary`).
 
 
 # Text identity files checked separately (plain-text, not JSON).
@@ -43,14 +33,14 @@ _DEFAULTS: dict[str, dict] = {
 #     Currently only voice.md (chat engine relies on it being present after
 #     first call). Walker delegates to load_voice() which owns the template.
 #   _OPTIONAL_TEXT_FILES — optional reference docs. Skip silently if missing,
-#     heal-from-bak if corrupt (empty), no auto-create. Used for files like
+#     heal-from-bak if damaged (NUL byte, bad UTF-8), no auto-create. Used for files like
 #     voicecraft.md that exist only when the persona's author chose to write
 #     them.
 _AUTO_CREATE_TEXT_FILES: tuple[str, ...] = ("voice.md",)
 _OPTIONAL_TEXT_FILES: tuple[str, ...] = ("voicecraft.md",)
 
 
-def _read_vocabulary(path: Path, default: dict) -> BrainAnomaly | None:
+def _read_vocabulary(path: Path) -> BrainAnomaly | None:
     """Check her vocabulary file; the anomaly, if any (#803 step 16, VC1).
 
     Only the owner of her vocabulary (the bridge: `/health`, the supervisor's heartbeat) repairs it, through the accessor
@@ -67,7 +57,9 @@ def _read_vocabulary(path: Path, default: dict) -> BrainAnomaly | None:
         # the vocabulary lock. Either raise ends this walk, so /health or the heartbeat's walk loses its later checks for that run.
         return vocabulary_file.repair(path)[0].anomaly
     try:
-        res = read_json_result(path, default=lambda d=default: d, recover=Recovery.CONTENT, validate=vocabulary_file.validate_schema)
+        res = read_json_result(
+            path, default=vocabulary_file.default_vocabulary, recover=Recovery.CONTENT, validate=vocabulary_file.validate_schema
+        )
     except JsonFileError as exc:
         logger.warning("walk_persona: %s could not be read (%s); no anomaly is built for it", path.name, exc)
         return None
@@ -88,28 +80,45 @@ def _read_vocabulary(path: Path, default: dict) -> BrainAnomaly | None:
 def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     """Check every persona file. Heal what's healable; report anomalies.
 
-    Iterates atomic-rewrite files via read_json_result (HEAL) (captures corruption +
-    repairs in one shot) then opens each SQLite store so the constructor's
-    PRAGMA integrity_check runs. Returns an empty list when everything is
-    healthy. The one exception is her vocabulary file (named by `VOCABULARY_FILENAME`),
-    which only the bridge repairs (#803 step 16): see `_read_vocabulary`.
+    Reads each atomic-rewrite JSON file through that file's own loader (captures corruption + repairs in one shot), then the text
+    files through the shared text read, then opens each SQLite store so the constructor's PRAGMA integrity_check runs. Returns an
+    empty list when everything is healthy. The one exception is her vocabulary file (named by `VOCABULARY_FILENAME`), which only
+    the bridge repairs (#803 step 16): see `_read_vocabulary`.
     """
     anomalies: list[BrainAnomaly] = []
 
-    # Atomic-rewrite file scan — d=default captures the dict at iteration time
-    # to avoid Python's late-binding closure gotcha.
-    for name, default in _DEFAULTS.items():
-        path = persona_dir / name
-        if name == VOCABULARY_FILENAME:
-            anomaly = _read_vocabulary(path, default)
-        else:
-            _res = read_json_result(path, default=lambda d=default: d, recover=Recovery.HEAL)
-            anomaly = _res.anomaly
+    # Imported here: `brain.engines.heartbeat` imports this module, and the loaders import json_io, the health package and the
+    # engines. The order is the order the files were always walked in; `heartbeat_config.json` comes after `user_preferences.json`
+    # because `HeartbeatConfig.load_with_anomaly` merges the preferences file through `UserPreferences.load` (a read that heals once
+    # step 10 turns DEFAULT reads into heals), and the walk's own read of that file must be the first one, so it is the one that
+    # reports. `ReflexArcSet.load_with_anomaly` also reads her vocabulary names through the accessor on every load (its trigger-name
+    # check): from a process that is not the bridge that can post to the bridge for a name outside the baseline. The loaders also log
+    # their own per-file lines on every walk (an arc whose trigger names her vocabulary lacks, a reflex file not found at INFO): the
+    # walk runs at each `/health` poll and each heartbeat walk, and none of these lines is throttled here.
+    from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
+    from brain.engines.heartbeat import HeartbeatConfig, HeartbeatState
+    from brain.engines.reflex import DEFAULT_ARCS_PATH, ReflexArcSet
+    from brain.persona_config import PersonaConfig
+    from brain.user_preferences import UserPreferences
+
+    loaders = (
+        ("user_preferences.json", lambda p: UserPreferences.load_with_anomaly(p)[1]),
+        ("persona_config.json", lambda p: PersonaConfig.load_with_anomaly(p)[1]),
+        ("heartbeat_config.json", lambda p: HeartbeatConfig.load_with_anomaly(p)[1]),
+        ("heartbeat_state.json", lambda p: HeartbeatState.load_with_anomaly(p)[1]),
+        ("interests.json", lambda p: InterestSet.load_with_anomaly(p, default_path=DEFAULT_INTERESTS_PATH)[1]),
+        ("reflex_arcs.json", lambda p: ReflexArcSet.load_with_anomaly(p, default_path=DEFAULT_ARCS_PATH)[1]),
+    )
+    for name, load in loaders:
+        anomaly = load(persona_dir / name)
         if anomaly is not None:
             anomalies.append(anomaly)
+    anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)
+    if anomaly is not None:
+        anomalies.append(anomaly)
 
     # Auto-creating text identity scan (voice.md). load_voice() owns the
-    # default template and the attempt_heal_text invocation.
+    # default template and the shared text read.
     for name in _AUTO_CREATE_TEXT_FILES:
         path = persona_dir / name
         if not path.exists():
@@ -121,18 +130,18 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
             anomalies.append(anomaly)
         break  # load_voice checks voice.md by name; only one auto-create file
 
-    # Optional text reference scan (voicecraft.md, future doc files).
-    # Skip silently if missing. Heal from .bak if empty/corrupt; no auto-create.
-    from brain.health.attempt_heal import attempt_heal_text
-
+    # Optional text reference scan (voicecraft.md, future doc files) through the shared text read.
+    # Skip silently if missing (the text read would create an empty file). Heal from .bak if damaged (a NUL byte or bad UTF-8: an
+    # empty file is not damaged where the default is empty, #838 spec 2.2); no auto-create.
     for name in _OPTIONAL_TEXT_FILES:
         path = persona_dir / name
         if not path.exists():
             continue  # Optional file; absence is not an anomaly.
-        # Pass an empty-string default — when all baks are corrupt, the heal
-        # rewrites an empty file rather than fabricating content. The anomaly
-        # signals the loss; the user can restore the original from VCS.
-        _, anomaly = attempt_heal_text(path, default_factory=lambda: "")
+        # Pass an empty-string default: when no backup is valid, the heal resets the file to empty rather than fabricating
+        # content. The anomaly signals the loss; the user can restore the original from VCS. The persona folder is not passed
+        # yet (step 9, one alarm-log row per anomaly, B5Q3), so until then no damaged copy is kept: a voicecraft.md with a NUL
+        # byte or invalid UTF-8 and no valid backup is reset to empty (today it is left alone). #838 step 8, P4.
+        anomaly = read_text_result(path, default=lambda: "").anomaly
         if anomaly is not None:
             anomalies.append(anomaly)
 

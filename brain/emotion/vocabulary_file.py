@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from brain import dev_constants
 from brain.emotion import vocab_heal_marker, vocabulary
 from brain.emotion.vocabulary import Emotion
-from brain.health.adaptive import DEFAULT_BACKUP_COUNT, compute_treatment
+from brain.health.adaptive import compute_treatment
 from brain.health.json_io import JsonFileError, JsonRead, Recovery, read_json_result, write_json
 from brain.utils import file_lock
 from brain.utils.log_throttle import warn_throttled
@@ -152,7 +152,7 @@ def backup_count(path: Path) -> int:
     try:
         return compute_treatment(path.parent, path.name).backup_count
     except (OSError, ValueError):
-        return DEFAULT_BACKUP_COUNT
+        return dev_constants.BACKUP_COPIES
 
 
 # ------------------------------------------------------------------------------------------------

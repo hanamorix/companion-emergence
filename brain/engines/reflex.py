@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The reflex arcs file shipped with the package: a persona with none starts from it, and a reset of a damaged one writes it. The
+# health walker passes it to `ReflexArcSet.load_with_anomaly` (#838 step 8; the older spellings of this path are not moved).
+DEFAULT_ARCS_PATH = Path(__file__).parent / "default_reflex_arcs.json"
+
 _ALLOWED_CREATED_BY = ("og_migration", "brain_emergence", "user_authored")
 
 # How many of the newest active memories an arc prompt's `memory_summary` prints. The tick loads exactly this many

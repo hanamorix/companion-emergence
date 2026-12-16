@@ -24,6 +24,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The interests file shipped with the package: a persona with none starts from it, and a reset of a damaged one writes it. The
+# health walker passes it to `InterestSet.load_with_anomaly` (#838 step 8; the older spellings of this path are not moved).
+DEFAULT_INTERESTS_PATH = Path(__file__).parent / "default_interests.json"
+
 _VALID_SCOPES = ("internal", "external", "either")
 Scope = Literal["internal", "external", "either"]
 

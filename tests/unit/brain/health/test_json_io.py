@@ -235,7 +235,7 @@ def _heal_in(persona: Path, path: Path, default, recover=None, expect=None, vali
     ``read_json`` and ``read_json_result`` feed (#838 steps 3 and 4). A heal through it keeps the damaged bytes under
     ``persona/damaged_files/<stamp>/``."""
     return jio._read(
-        path, default, recover or jio.Recovery.HEAL, expect, validate, tuple(fallbacks), False, persona_dir=persona
+        path, default, recover or jio.Recovery.HEAL, jio._json_kind(expect, validate), tuple(fallbacks), False, persona_dir=persona
     )
 
 

@@ -11,15 +11,14 @@ import pytest
 
 # Imported so the identity test below sees every importer.
 from brain.files import protected_memory  # noqa: F401
-from brain.health import attempt_heal, json_io, walker
+from brain.health import json_io, walker
 
 NOW = 1_800_000_000.0
 
 
 def test_classify_cause_is_json_ios_and_every_importer_holds_that_object():
     assert json_io._classify_cause.__module__ == "brain.health.json_io"
-    assert walker._classify_cause is json_io._classify_cause
-    assert attempt_heal._classify_cause is json_io._classify_cause
+    assert walker._classify_cause is json_io._classify_cause  # attempt_heal no longer uses it (its text heal is json_io's)
 
 
 def test_json_io_does_not_import_attempt_heal():

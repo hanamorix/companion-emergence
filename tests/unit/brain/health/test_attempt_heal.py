@@ -1,6 +1,6 @@
-"""Tests for the healing readers in brain.health.attempt_heal and for the atomic save helpers they sit beside,
+"""Tests for the JSON heal these tests were written against (now json_io's) and for the atomic save helpers it sits beside,
 which live in brain.utils.atomic_write (the ``heal`` alias below). The newer writer tests are in
-tests/unit/brain/utils/test_atomic_write.py."""
+tests/unit/brain/utils/test_atomic_write.py. The plain-text read is tested in test_json_io_text.py."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def test_quarantine_filename_has_no_colons(tmp_path: Path) -> None:
     p = tmp_path / "x.json"
     p.write_text("{not json", encoding="utf-8")
     # the heal as a site that passes its persona folder runs it (json_io's ``persona_dir`` keyword, which the public reads feed)
-    res = json_io._read(p, _default, Recovery.HEAL, None, None, (), False, persona_dir=tmp_path)
+    res = json_io._read(p, _default, Recovery.HEAL, json_io._json_kind(None, None), (), False, persona_dir=tmp_path)
     anomaly = res.anomaly
     assert anomaly is not None
     assert ":" not in anomaly.quarantine_path  # the whole relative path: damaged_files/<stamp>/x.json

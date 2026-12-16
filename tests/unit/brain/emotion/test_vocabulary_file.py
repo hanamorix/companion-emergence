@@ -253,7 +253,7 @@ def test_backup_count_is_the_adaptive_count_and_falls_back_to_the_default(tmp_pa
         raise JsonFileError(path, "io", "no")
 
     monkeypatch.setattr(vocabulary_file, "compute_treatment", unreadable)
-    assert vocabulary_file.backup_count(path) == adaptive.DEFAULT_BACKUP_COUNT
+    assert vocabulary_file.backup_count(path) == dev_constants.BACKUP_COPIES
 
 
 def test_a_lock_held_past_the_wait_is_cannot_write_and_writes_nothing(tmp_path: Path, monkeypatch, writes) -> None:

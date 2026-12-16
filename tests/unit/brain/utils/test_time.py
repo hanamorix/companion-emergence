@@ -74,12 +74,11 @@ def _seeded_datetimes(count: int) -> list[datetime]:
 
 def test_the_stamp_function_lives_in_utils_time_and_nowhere_else():
     from brain.files import protected_memory
-    from brain.health import attempt_heal, json_io
+    from brain.health import json_io
 
     assert _filename_safe_timestamp.__module__ == "brain.utils.time"
     assert time_module._filename_safe_timestamp is _filename_safe_timestamp
     assert json_io._filename_safe_timestamp is _filename_safe_timestamp
-    assert attempt_heal._filename_safe_timestamp is _filename_safe_timestamp
     assert protected_memory._filename_safe_timestamp is _filename_safe_timestamp
 
 

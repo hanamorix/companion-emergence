@@ -175,6 +175,10 @@ BACKUPS_DIRNAME: str = "backups"
 # The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
 # backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.
 HEARTBEAT_LOG_NAME: str = "heartbeats.log.jsonl"
+# The length of a file's `.bak1`..`.bakN` chain: how many backups a saver with no recent damage keeps (`adaptive.compute_treatment`, the
+# vocabulary file's fallback) and how many `json_io._backups` reads back when it walks, picks and restores (#838 spec 3.11: one
+# function builds the names).
+BACKUP_COPIES: int = 3
 
 # --- the one-time x10 fix of small feelings (emotion rework, Engine 6, #584) ------------------------------------------
 # Three memory types hold feelings stored below 1, not on the 0-10 scale: reach-outs and notes (`initiate_outbound`, small

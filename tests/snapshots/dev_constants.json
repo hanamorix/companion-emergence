@@ -9,6 +9,7 @@
   "BACKGROUND_CALLS_KEEP_DAYS": "30",
   "BACKGROUND_CALLS_LOCK_WAIT_S": "2.0",
   "BACKUPS_DIRNAME": "'backups'",
+  "BACKUP_COPIES": "3",
   "BODY_ENERGY_BASELINE": "6.5",
   "BODY_ENERGY_CALM_FEELINGS": "('peace', 'calm', 'contentment', 'groundedness')",
   "BODY_ENERGY_CURVE_END": "0.2",

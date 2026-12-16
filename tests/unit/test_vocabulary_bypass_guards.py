@@ -216,11 +216,10 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the placeholder check's read: json_io `read_json` with `Recovery.CONTENT` (no repair, no write)",
     ),
-    ("health/walker.py", 'VOCABULARY_FILENAME: {"version": 1, "emotions": []},'): (1, "the walker's table of default file contents (" + _NAME_LIST + ")"),
     ("health/walker.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("health/walker.py", "if name == VOCABULARY_FILENAME:"): (
+    ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)"): (
         1,
-        "picks her file out of the walker's list: it goes to `_read_vocabulary`, which repairs only in the owner, through vocabulary_file",
+        "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs only in the owner, through vocabulary_file",
     ),
     ("mcp_server/__init__.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (1, _IMPORT),
     ("mcp_server/__init__.py", "load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True)"): (

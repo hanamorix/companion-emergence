@@ -26,6 +26,14 @@ writes a row of that folder's alarm log (``brain.health.report``, spec 6.1); it 
 Every repair, a heal of damage and the restore of a missing file alike, first applies 5.1's root order: a file under neither the persona
 folder nor the data home is not repaired (``JsonFileError`` kind ``io``, the file left as it is).
 
+Reading a whole text file (``voice.md`` and the other plain-text files the app saves)::
+
+    read_text_result(path, default=lambda: "...")              # the same heal, for text: NUL, bad UTF-8, empty are damage
+    read_text_result(path, default=f, reset=False)             # no valid copy: leave the file, return the default in memory
+
+The heal is one function for every kind of file: it takes the kind's check (what a valid copy is), the kind's reset text and the
+kind's install (``_Kind``); whole-file JSON and plain text are the two kinds so far (#838 spec 3.1, 3.10).
+
 Writing: :func:`write_json` (atomic, optional ``.bak`` chain, optional verify-after-write),
 :func:`append_jsonl` (one write, torn-tail safe), :func:`write_jsonl`. Reading JSONL:
 :func:`iter_jsonl`, :func:`read_jsonl`, :func:`read_jsonl_tail`, :func:`iter_jsonl_reversed` (rows from the last line back,
@@ -40,10 +48,10 @@ save of a file with a backup chain use their own sidecar ``<name>.heal.lock``: `
 is held for a bridge's whole life (``bridge.json.lock``) and for a whole heartbeat tick
 (``heartbeat_state.json.lock``), so taking it here would block or deadlock.
 
-This module is now the only JSON heal (the legacy ``attempt_heal`` and its fifteen callers are gone); beside it,
-:func:`read_json_walk` is the one READ-ONLY walk of a file and its backups, for a reader that must not heal. Two legacy
-helpers remain for the held felt-time files only: ``attempt_heal.save_with_backup`` and
-``jsonl_reader.iter_jsonl_skipping_corrupt``; ``jsonl_reader`` also still owns the line parser this module
+This module is now the only whole-file heal, JSON and text (the legacy ``attempt_heal`` JSON heal with its fifteen callers and the
+text heal ``attempt_heal_text`` are gone); beside it, :func:`read_json_walk` is the one READ-ONLY walk of a file and its backups,
+for a reader that must not heal. Two legacy helpers remain for the held felt-time files only: ``attempt_heal.save_with_backup``
+and ``jsonl_reader.iter_jsonl_skipping_corrupt``; ``jsonl_reader`` also still owns the line parser this module
 imports. ``Recovery.CONTENT`` is for a caller whose handler swallowed bad content but never an I/O fault: a
 migration never widens what a caller swallows.
 """
@@ -69,6 +77,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, NoReturn
 
+from brain import dev_constants
 from brain.health.anomaly import BrainAnomaly
 from brain.health.jsonl_reader import (
     _JSON_PARSE_ERRORS,
@@ -89,7 +98,7 @@ _ENSURE_ASCII = True
 _BOM = b"\xef\xbb\xbf"
 _TAIL_CHUNK = 8192
 _PREVIEW = 201  # characters of exception text / line preview in a log message
-_DETAIL = 500  # anomaly detail cap (as attempt_heal)
+_DETAIL = 500  # anomaly detail cap
 
 # Test seams and switches. Nothing in brain/ reads them but this module; tests patch them to
 # inject an interleaving or to run a guard switched off (the failing baseline).
@@ -320,6 +329,65 @@ def _check(
     return data
 
 
+def _check_text(raw: bytes, default: Callable[[], str]) -> str:
+    """The text of a valid plain-text copy (#838 spec 2.2): UTF-8, no NUL byte, and not empty unless the reader's default is
+    empty. Whitespace-only counts as empty. No BOM is stripped (a U+FEFF stays in the text, as ``read_text`` kept it); ``default``
+    is called only for a blank file, never on a healthy read."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _BadContentError("encoding", exc) from exc
+    if "\x00" in text:
+        raise _BadContentError("malformed", ValueError("NUL byte in a text file"))
+    if not text.strip() and default().strip():
+        raise _BadContentError("empty", ValueError("empty text file"))
+    return text
+
+
+class _Kind(NamedTuple):
+    """What the heal needs to know about one kind of file (#838 spec 3.1; the kind table of the 16 note): which bytes are a valid
+    copy, how the default is written when nothing is valid, how a copy is put in place, and whether the file may be reset.
+
+    Whole-file JSON and plain text are the two kinds so far; the kinds that add a copy source or a guard reader (the key, blobs,
+    archives, databases: steps 16 to 19) add them here. ``install`` takes text: the first bytes kind widens ``check`` and
+    ``install`` to bytes (3.1 says "text or bytes")."""
+
+    check: Callable[[bytes], Any]  # the parsed value of a valid copy; raises _BadContentError
+    encode: Callable[[Any], str]  # a default value as the text a reset writes
+    install: Callable[[Path, str], None]  # put this text over the file atomically, no chain (a reset or an installed fallback)
+    reset: bool = True  # False: with no valid copy the file is left as it is and the default is used in memory
+
+
+def _json_kind(expect: type | tuple[type, ...] | None, validate: Callable[[Any], None] | None) -> _Kind:
+    def check(raw: bytes) -> Any:
+        return _check(raw, expect, validate)
+
+    def encode(data: Any) -> str:
+        return _dumps(data, indent=2, sort_keys=False, encode_default=None, nonfinite="raise") + "\n"
+
+    def install(path: Path, text: str) -> None:
+        save_with_backup_text(path, text, keep_backups=False, newline="\n")
+
+    return _Kind(check, encode, install)
+
+
+def _text_kind(default: Callable[[], str], reset: bool) -> _Kind:
+    def check(raw: bytes) -> str:
+        return _check_text(raw, default)
+
+    def install(path: Path, text: str) -> None:
+        # the platform's text mode (newline=None), as the plain-text default write has always been; the JSON kind writes "\n"
+        save_with_backup_text(path, text, keep_backups=False)
+
+    return _Kind(check, str, install, reset)
+
+
+def _backups(path: Path) -> tuple[Path, ...]:
+    """The backup copies of ``path``, ``.bak1`` (newest) to ``.bak<BACKUP_COPIES>``: the one place their names are built (#838
+    spec 3.11; ``_check_fallbacks`` keeps its own wider list of names a fallback may not be)."""
+    return tuple(path.with_name(f"{path.name}.bak{i}") for i in range(1, dev_constants.BACKUP_COPIES + 1))
+
+
 def read_json(
     path: Path,
     *,
@@ -375,16 +443,61 @@ def read_json_result(
     if recover is not Recovery.RAISE and default is _NO_DEFAULT:
         raise TypeError(f"read_json: recover={recover.name} needs a default factory")
     _check_fallbacks(path, fallbacks)
-    return _read(path, default, recover, expect, validate, fallbacks, waited=False, persona_dir=None if persona_dir is None else _as_path(persona_dir))
+    return _read(
+        path,
+        default,
+        recover,
+        _json_kind(expect, validate),
+        fallbacks,
+        waited=False,
+        persona_dir=None if persona_dir is None else _as_path(persona_dir),
+    )
 
 
-def _read(path, default, recover, expect, validate, fallbacks, waited: bool, *, persona_dir: Path | None = None) -> JsonRead:
+def read_text_result(
+    path: Path | str,
+    *,
+    default: Callable[[], str],
+    reset: bool = True,
+    persona_dir: Path | str | None = None,
+) -> JsonRead:
+    """Read a whole plain-text file the app saves and heal it as :func:`read_json_result` heals JSON (``Recovery.HEAL``; #838 spec
+    3.10). The one text read; ``JsonRead.data`` is the text.
+
+    Damaged: not valid UTF-8, holds a NUL byte, or empty (whitespace only) where ``default()`` is not empty. A damaged file is
+    healed by the one heal: the newest valid ``.bak1``..``.bak3``, else, with ``reset=True``, ``default()`` written over it (outcome
+    ``restored`` / ``reset``). With ``reset=False`` (``voice.md``) and no valid copy the file is left as it is, nothing is written
+    over it, the result is ``default()`` in memory with outcome ``defaulted`` and an ``alarmed_unrecoverable`` anomaly (the offer to
+    salvage it is a later step, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
+    write has always been; a missing file with backups is NOT restored) and returned with outcome ``missing``.
+
+    ``persona_dir`` is as for :func:`read_json_result`. The moved callers pass none until step 9 passes the persona folder at every
+    read site (B5Q3: one row per anomaly), so until then a text heal keeps no damaged copy and writes no row. Accepted edges
+    (#838 P4, R2): a ``voicecraft.md`` with a NUL byte or invalid UTF-8 and no valid backup is reset to empty with no damaged copy
+    in that interim (today it is left alone); a blank backup is a valid copy for a reader whose default is empty, so it is chosen
+    ahead of a real older one (no brain code writes ``voicecraft.md`` or keeps a chain for it); a competing writer that leaves bad
+    content while a restore runs raises ``JsonFileError`` (the JSON heal's edge, ``_after_change``), which ``load_voice`` does not
+    catch; the root order refuses a damaged file under neither root with ``JsonFileError`` kind ``io`` (production personas sit
+    under the data home).
+    """
+    path = _as_path(path)
+    kind = _text_kind(default, reset)
+    res = _read(path, default, Recovery.HEAL, kind, (), waited=False, persona_dir=None if persona_dir is None else _as_path(persona_dir))
+    if res.outcome == "missing":
+        # Unlocked and unchained on purpose (#511): a concurrent writer of real content between the read and this write can lose to
+        # the default, as it could before; the shared atomic writer leaves the path absent or whole, never short.
+        kind.install(path, res.data)
+    return res
+
+
+def _read(path, default, recover, kind: _Kind, fallbacks, waited: bool, *, persona_dir: Path | None = None) -> JsonRead:
     """``persona_dir`` is the persona folder a heal keeps the damaged bytes under (``damaged_files/<stamp>/``) and reports to the
-    alarm log of; the public reads pass it through (#838 5.1, 6.2). None keeps nothing aside and writes no row."""
+    alarm log of; the public reads pass it through (#838 5.1, 6.2). None keeps nothing aside and writes no row. ``kind`` is the
+    kind of file (``_json_kind`` or ``_text_kind``): what a valid copy is and how a default is written."""
     try:
         raw, sig = read_bytes_stat(path)
     except FileNotFoundError:
-        return _missing(path, default, recover, expect, validate, fallbacks, waited, persona_dir=persona_dir)
+        return _missing(path, default, recover, kind, fallbacks, waited, persona_dir=persona_dir)
     except OSError as exc:
         fault = _io_fault(path, exc, _row_root(path, persona_dir))
         if recover is Recovery.DEFAULT:
@@ -392,24 +505,23 @@ def _read(path, default, recover, expect, validate, fallbacks, waited: bool, *, 
             return JsonRead(default(), "defaulted", "io")
         raise fault from exc
     try:
-        return JsonRead(_check(raw, expect, validate), "ok", sig=sig)
+        return JsonRead(kind.check(raw), "ok", sig=sig)
     except _BadContentError as bad:
         if recover in (Recovery.DEFAULT, Recovery.CONTENT):
             _report(path, bad.kind, bad.cause, "using the default")
             return JsonRead(default(), "defaulted", bad.kind)
         if recover is Recovery.RAISE:
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
-        return _heal(path, bad, sig, default, recover, expect, validate, fallbacks, persona_dir=persona_dir)
+        return _heal(path, bad, sig, default, recover, kind, fallbacks, persona_dir=persona_dir)
 
 
-def _missing(path, default, recover, expect, validate, fallbacks, waited: bool, *, persona_dir: Path | None = None) -> JsonRead:
+def _missing(path, default, recover, kind: _Kind, fallbacks, waited: bool, *, persona_dir: Path | None = None) -> JsonRead:
     """The file is not there. For RESTORE and HEAL that may be a heal in progress, not an absence.
 
-    A module heal never makes the path absent, but a legacy ``attempt_heal`` (no sidecar) does, and a
-    crash can. If the heal sidecar exists, wait for a heal in progress to finish and look again. Under
-    RESTORE a valid backup is then restored instead of returning ``default()``: a fail-closed policy must
-    never answer "no data yet" while a good copy exists. HEAL keeps ``attempt_heal``'s meaning (a deleted
-    file is a reset, not a corruption).
+    A module heal never makes the path absent (it keeps a hard link), but a crash or a hand delete can. If the heal sidecar
+    exists, wait for a heal in progress to finish and look again. Under RESTORE a valid backup is then restored instead of
+    returning ``default()``: a fail-closed policy must never answer "no data yet" while a good copy exists. HEAL treats a deleted
+    file as a reset, not a corruption.
 
     The restore asks 5.1's root order (``_restore_missing``): a missing file under neither root that has a copy to restore from is
     refused, not restored. Accepted edge (#838 5.1, P4): the wait below for a heal in progress takes a ``.heal.lock`` that already
@@ -420,9 +532,9 @@ def _missing(path, default, recover, expect, validate, fallbacks, waited: bool, 
         if not waited and os.path.lexists(path.with_name(path.name + ".heal.lock")):
             with _heal_guard(path):
                 pass
-            return _read(path, default, recover, expect, validate, fallbacks, waited=True, persona_dir=persona_dir)
+            return _read(path, default, recover, kind, fallbacks, waited=True, persona_dir=persona_dir)
         if recover is Recovery.RESTORE:
-            restored = _restore_missing(path, default, recover, expect, validate, fallbacks, persona_dir=persona_dir)
+            restored = _restore_missing(path, default, recover, kind, fallbacks, persona_dir=persona_dir)
             if restored is not None:
                 return restored
     if default is _NO_DEFAULT:
@@ -497,7 +609,7 @@ def _expect_absent(path: Path) -> None:
         raise _ChangedError(f"{path} appeared")
 
 
-def _after_change(path: Path, expect, validate, original: _BadContentError, keep_root: Path | None = None) -> JsonRead:
+def _after_change(path: Path, kind: _Kind, original: _BadContentError, keep_root: Path | None = None) -> JsonRead:
     """A competing actor touched the file while we healed: report what is there now, destroy nothing.
 
     Accepted edge (#838 6.1, P4): a file that vanished, or that someone else changed to bad content, raises without an alarm-log row
@@ -509,7 +621,7 @@ def _after_change(path: Path, expect, validate, original: _BadContentError, keep
     except OSError as exc:
         raise _io_fault(path, exc, keep_root) from exc
     try:
-        return JsonRead(_check(raw, expect, validate), "ok")
+        return JsonRead(kind.check(raw), "ok")
     except _BadContentError as bad:
         raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
 
@@ -518,14 +630,14 @@ def _mtime(path: Path) -> float:
     return path.stat().st_mtime
 
 
-def _valid(path: Path, expect, validate) -> tuple[bool, bool, tuple[int, int, int] | None]:
+def _valid(path: Path, kind: _Kind) -> tuple[bool, bool, tuple[int, int, int] | None]:
     """(readable, valid, signature) for a candidate file."""
     try:
         raw, sig = read_bytes_stat(path)
     except OSError:
         return False, False, None
     try:
-        _check(raw, expect, validate)
+        kind.check(raw)
     except _BadContentError:
         return True, False, sig
     return True, True, sig
@@ -552,8 +664,7 @@ def _heal(
     sig: tuple[int, int, int],
     default: Callable[[], Any],
     recover: Recovery,
-    expect,
-    validate,
+    kind: _Kind,
     fallbacks: tuple[Path, ...],
     *,
     persona_dir: Path | None = None,
@@ -576,36 +687,35 @@ def _heal(
             try:
                 raw, sig = read_bytes_stat(path)
             except FileNotFoundError:
-                # It vanished between our first read and the lock (a legacy healer, a manual delete). HEAL keeps
-                # attempt_heal's meaning (the default); RESTORE must not say "no data yet" while a good copy exists.
+                # It vanished between our first read and the lock (a manual delete, a crash). HEAL treats it as a reset (the
+                # default; a text read writes it); RESTORE must not say "no data yet" while a good copy exists.
                 if recover is Recovery.RESTORE:
-                    restored, retry = _restore_missing_locked(path, expect, validate, fallbacks, keep_root)
+                    restored, retry = _restore_missing_locked(path, kind, fallbacks, keep_root)
                     if restored is not None:
                         return restored
                     if retry:
-                        return _after_change(path, expect, validate, bad, keep_root)
+                        return _after_change(path, kind, bad, keep_root)
                 return JsonRead(default(), "missing")
             except OSError as exc:
                 raise _io_fault(path, exc, keep_root) from exc
             try:
-                return JsonRead(_check(raw, expect, validate), "ok")
+                return JsonRead(kind.check(raw), "ok")
             except _BadContentError as still_bad:
                 bad = still_bad
         try:
-            return _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks, keep_root)
+            return _heal_locked(path, bad, sig, default, recover, kind, fallbacks, keep_root)
         except _ChangedError:
-            return _after_change(path, expect, validate, bad, keep_root)
+            return _after_change(path, kind, bad, keep_root)
 
 
-def _pick(path: Path, expect, validate, fallbacks: tuple[Path, ...]):
+def _pick(path: Path, kind: _Kind, fallbacks: tuple[Path, ...]):
     """Read-only walk: (chosen backup, chosen fallback, corrupt backups walked past with their signatures)."""
     walked: list[tuple[Path, tuple[int, int, int]]] = []
     chosen_bak: tuple[int, Path] | None = None
-    for i in (1, 2, 3):
-        bak = path.with_name(f"{path.name}.bak{i}")
+    for i, bak in enumerate(_backups(path), 1):
         if not bak.exists():
             continue
-        readable, ok, bsig = _valid(bak, expect, validate)
+        readable, ok, bsig = _valid(bak, kind)
         if ok:
             chosen_bak = (i, bak)
             break
@@ -616,7 +726,7 @@ def _pick(path: Path, expect, validate, fallbacks: tuple[Path, ...]):
     for fb in fallbacks:
         if not fb.exists():
             continue
-        _readable, ok, _fsig = _valid(fb, expect, validate)
+        _readable, ok, _fsig = _valid(fb, kind)
         if ok and (bak_mtime is None or _mtime(fb) >= bak_mtime):
             chosen_fallback = fb
             break
@@ -640,9 +750,6 @@ class JsonWalk:
     signature: tuple[int, int, int] | None
 
 
-_WALK_SOURCES = ("main", "bak1", "bak2", "bak3")
-
-
 def read_json_walk(
     path: Path,
     *,
@@ -662,8 +769,8 @@ def read_json_walk(
     """
     path = _as_path(path)
     found = False
-    for source in _WALK_SOURCES:
-        candidate = path if source == "main" else path.with_name(f"{path.name}.{source}")
+    copies = (("main", path), *((bak.name.rsplit(".", 1)[1], bak) for bak in _backups(path)))  # the label is the name's own suffix
+    for source, candidate in copies:
         try:
             raw, sig = read_bytes_stat(candidate)
         except FileNotFoundError:
@@ -682,13 +789,13 @@ def read_json_walk(
     return JsonWalk(None, None, "unreadable" if found else "missing", None)
 
 
-def _install(path: Path, chosen_bak, chosen_fallback, expect, validate, detail: str):
+def _install(path: Path, chosen_bak, chosen_fallback, kind: _Kind, detail: str):
     """Put the chosen candidate at ``path`` with one atomic replace; returns (data, action, detail)."""
     try:
         if chosen_fallback is not None:
             raw, _sig = read_bytes_stat(chosen_fallback)
-            data = _check(raw, expect, validate)
-            save_with_backup_text(path, raw.decode("utf-8-sig"), keep_backups=False, newline="\n")
+            data = kind.check(raw)
+            kind.install(path, raw.decode("utf-8-sig"))
             try:
                 delete_file(chosen_fallback)
             except OSError as exc:
@@ -704,7 +811,7 @@ def _install(path: Path, chosen_bak, chosen_fallback, expect, validate, detail: 
             )
         index, bak = chosen_bak
         raw, _sig = read_bytes_stat(bak)
-        data = _check(raw, expect, validate)
+        data = kind.check(raw)
         replace_file(bak, path)  # atomic-write: ok -- restores a finished backup file over the live one, a rename of a finished file (the heal), not a write
         return data, f"restored_from_bak{index}", detail
     except (FileNotFoundError, _BadContentError):
@@ -773,40 +880,55 @@ def anomaly_kind_for(read_kind: str) -> str:
     return "json_parse_error" if read_kind in ("encoding", "empty", "malformed") else "schema_mismatch"
 
 
-def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks, keep_root: Path | None = None) -> JsonRead:
+def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_root: Path | None = None) -> JsonRead:
     """Heal under the lock. ``keep_root`` is the persona folder the damaged bytes and the corrupt backups are kept under
-    (``keep_aside_decision`` said ``PERSONA``); None keeps nothing aside and moves no backup (#838 5.1)."""
+    (``keep_aside_decision`` said ``PERSONA``); None keeps nothing aside and moves no backup (#838 5.1). ``kind`` says what a valid
+    copy is and how a reset is written."""
     now = datetime.now(UTC)
     stamp = _filename_safe_timestamp(now)
     likely_cause = _classify_cause(path)
     anomaly_kind = anomaly_kind_for(bad.kind)
     detail = _short_detail(bad.cause)
-    chosen_bak, chosen_fallback, walked_corrupt = _pick(path, expect, validate, fallbacks)
+    chosen_bak, chosen_fallback, walked_corrupt = _pick(path, kind, fallbacks)
 
-    if chosen_bak is None and chosen_fallback is None and recover is Recovery.RESTORE:
-        # fails closed: the live file stays where it is; the failure is an alarm-log row (throttled per kind and file, spec 6.1)
-        _write_row(
-            keep_root,
-            BrainAnomaly(
-                timestamp=now,
-                file=path.name,
-                kind=anomaly_kind,  # type: ignore[arg-type]
-                action="alarmed_unrecoverable",
-                quarantine_path=None,
-                likely_cause=likely_cause,  # type: ignore[arg-type]
-                detail=detail,
-            ),
-            failure_of=path,
+    nothing_valid = chosen_bak is None and chosen_fallback is None
+    if nothing_valid and (recover is Recovery.RESTORE or not kind.reset):
+        # No valid copy and the file may not be reset: the live file stays where it is, nothing is written over it or kept aside.
+        # The failure is an alarm-log row (throttled per kind and file, spec 6.1).
+        unrecoverable = BrainAnomaly(
+            timestamp=now,
+            file=path.name,
+            kind=anomaly_kind,  # type: ignore[arg-type]
+            action="alarmed_unrecoverable",
+            quarantine_path=None,
+            likely_cause=likely_cause,  # type: ignore[arg-type]
+            detail=detail,
         )
-        raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
+        _write_row(keep_root, unrecoverable, failure_of=path)
+        if recover is Recovery.RESTORE:
+            raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
+        # A kind that is never reset (voice.md, spec 3.10): the default is used in memory, the file is left as it is, and the
+        # offer to salvage it is a later step (6.5). The app's log says so even where no row is written (spec 6.2: a site that
+        # passes no persona folder has the log only). outcome "defaulted" has a live producer here: step 10's deletion of the
+        # dead `outcome == "defaulted"` tests (3.12) must leave this one alone.
+        warn_throttled(
+            logger,
+            f"json_io:{path}:left_as_is",
+            "%s: %s (%s); no valid copy, left as it is, the default is used in memory",
+            path,
+            bad.kind,
+            detail,
+            exc_info=False,
+        )
+        return JsonRead(default(), "defaulted", bad.kind, unrecoverable)  # type: ignore[arg-type]
 
     reset_data = reset_text = None
-    if chosen_bak is None and chosen_fallback is None:
+    if nothing_valid:
         # Build and strictly encode the default BEFORE anything is quarantined or written: a default holding a NaN
         # (or a factory that raises) leaves the directory exactly as it was. (A factory that raises, and a default holding a NaN,
         # are bugs of the caller: they propagate as they did before and write no alarm-log row; accepted edge, #838 6.1, P4.)
         reset_data = default()
-        reset_text = _dumps(reset_data, indent=2, sort_keys=False, encode_default=None, nonfinite="raise") + "\n"
+        reset_text = kind.encode(reset_data)
 
     _expect_unchanged(path, sig)
     _seam("before_quarantine", path)
@@ -822,14 +944,12 @@ def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks, 
     try:
         _seam("before_install", path)
         _expect_unchanged(path, sig)
-        if chosen_bak is None and chosen_fallback is None:
+        if nothing_valid:
             data = reset_data
-            save_with_backup_text(path, reset_text, keep_backups=False, newline="\n")
+            kind.install(path, reset_text)
             action, outcome, detail_out = "reset_to_default", "reset", detail
         else:
-            data, action, detail_out = _install(
-                path, chosen_bak, chosen_fallback, expect, validate, detail
-            )
+            data, action, detail_out = _install(path, chosen_bak, chosen_fallback, kind, detail)
             outcome = "restored"
     except OSError as exc:
         raise _io_fault(path, exc, keep_root) from exc
@@ -866,7 +986,7 @@ def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks, 
     return JsonRead(data, outcome, bad.kind, anomaly)  # type: ignore[arg-type]
 
 
-def _restore_missing(path, default, recover, expect, validate, fallbacks, *, persona_dir: Path | None = None) -> JsonRead | None:
+def _restore_missing(path, default, recover, kind: _Kind, fallbacks, *, persona_dir: Path | None = None) -> JsonRead | None:
     """RESTORE only: the file is absent; install a valid backup or fallback if there is one, else None.
 
     Nothing is damaged here, so nothing is kept aside; the restore is still a repair, so 5.1's root order runs once, after the
@@ -875,7 +995,7 @@ def _restore_missing(path, default, recover, expect, validate, fallbacks, *, per
     when it holds the file, makes the restore a row of that persona's alarm log, and is passed on to the re-read.
     Accepted edge (#838 5.1, P4): a persona folder that is a symlink out of the data home is refused by a site that passes no
     persona folder, as its damaged file already is (step 9 passes the folder at every site)."""
-    candidates = [path.with_name(f"{path.name}.bak{i}") for i in (1, 2, 3)] + list(fallbacks)
+    candidates = [*_backups(path), *fallbacks]
     if not any(c.exists() for c in candidates):
         return None  # nothing to restore from; do not create a sidecar (or directories) for a first run
     decision = keep_aside_decision(path, persona_dir)
@@ -883,25 +1003,23 @@ def _restore_missing(path, default, recover, expect, validate, fallbacks, *, per
         _refuse_not_repaired(path, "missing, with a copy to restore from,")
     root = persona_dir if decision is KeepAside.PERSONA else None
     with _heal_guard(path):
-        result, retry = _restore_missing_locked(path, expect, validate, fallbacks, root)
+        result, retry = _restore_missing_locked(path, kind, fallbacks, root)
     if retry:  # outside the lock: the normal read path may need it
-        return _read(path, default, recover, expect, validate, fallbacks, waited=True, persona_dir=persona_dir)
+        return _read(path, default, recover, kind, fallbacks, waited=True, persona_dir=persona_dir)
     return result
 
 
-def _restore_missing_locked(path, expect, validate, fallbacks, keep_root: Path | None = None) -> tuple[JsonRead | None, bool]:
+def _restore_missing_locked(path, kind: _Kind, fallbacks, keep_root: Path | None = None) -> tuple[JsonRead | None, bool]:
     """With the heal sidecar held: (restored result or None, whether to read again). Never takes the lock. ``keep_root`` is the
     persona folder whose alarm log gets the row of the restore (None: no row)."""
     if os.path.lexists(path):
         return None, True  # someone put it back while we waited for the lock
-    chosen_bak, chosen_fallback, _walked = _pick(path, expect, validate, fallbacks)
+    chosen_bak, chosen_fallback, _walked = _pick(path, kind, fallbacks)
     if chosen_bak is None and chosen_fallback is None:
         return None, False
     try:
         _expect_absent(path)
-        data, action, detail = _install(
-            path, chosen_bak, chosen_fallback, expect, validate, "live file missing"
-        )
+        data, action, detail = _install(path, chosen_bak, chosen_fallback, kind, "live file missing")
     except _ChangedError:
         return None, True
     except OSError as exc:
@@ -1045,7 +1163,7 @@ def _verify(path: Path, text: str, has_backups: bool, after_save) -> bool:
     except OSError as exc:
         problem = f"unreadable ({_short(exc)})"
     logger.error("verify-after-write failed for %s: %s", path, problem)
-    bak1 = path.with_name(f"{path.name}.bak1")
+    bak1 = _backups(path)[0]
     if has_backups and bak1.exists():
         try:
             save_with_backup_text(

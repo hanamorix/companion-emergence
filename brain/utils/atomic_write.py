@@ -5,7 +5,7 @@ A write is a unique per-save temp in the target's directory, flushed and fsynced
 temp is removed if the save fails. This module holds the text writer with its optional ``.bak`` chain
 (:func:`save_with_backup_text`, which ``brain.health.json_io`` writes through), the bytes variant
 (:func:`save_bytes_atomic`), the one directory fsync (:func:`fsync_dir`) and the content-addressed blob writer shared by
-images and file_store (:func:`save_blob_once`). The healing readers stay in ``brain.health.attempt_heal``.
+images and file_store (:func:`save_blob_once`). The healing readers are in ``brain.health.json_io``.
 
 Exclusive-create cases (the machine id, model blobs) and plain moves of finished files do not belong here; they carry an
 ``# atomic-write: ok -- <why>`` marker that ``tests/unit/test_no_hand_rolled_atomic_write.py`` requires.

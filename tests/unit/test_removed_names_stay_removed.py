@@ -413,10 +413,30 @@ REMOVED: tuple[Removed, ...] = (
     # --- json io, atomic writer ---------------------------------------------------------------------------------------------
     Removed(
         names=("attempt_heal", "_heal_from_baks", "_load_and_validate", "__all__"),
-        why="the load-and-heal functions were replaced by the shared JSON reader (#439); attempt_heal_text and save_with_backup stay, with no __all__ shim",
+        why="the load-and-heal functions were replaced by the shared JSON reader (#439); save_with_backup stays, with no __all__ shim",
         ref=_JSON_REF,
         kind="code",
         scope=("brain/health/attempt_heal.py",),
+    ),
+    Removed(
+        names=("attempt_heal_text", "_heal_text_from_baks"),
+        why="the plain-text heal was replaced by json_io's shared text read, one heal for JSON and text (#838 step 8, spec 3.10)",
+        ref="#838 step 8: the heal takes the kind of file; the text read; attempt_heal_text deleted",
+        kind="code",
+    ),
+    Removed(
+        names=("_WALK_SOURCES",),
+        why="the walk's copy names come from json_io._backups, the one function that builds the .bakN names (#838 step 8, spec 3.11)",
+        ref="#838 step 8: the .bakN function",
+        kind="code",
+        scope=("brain/health/json_io.py",),
+    ),
+    Removed(
+        names=("_DEFAULTS",),
+        why="the walker reads each JSON file through that file's own loader; its table of default contents is gone (#838 step 8, spec 3.11, L2-7)",
+        ref="#838 step 8: the walker through its loaders",
+        kind="code",
+        scope=("brain/health/walker.py",),
     ),
     Removed(
         names=("read_jsonl_skipping_corrupt", "iter_jsonl_streaming", "read_last_n_jsonl_lines"),

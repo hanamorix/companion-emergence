@@ -122,7 +122,7 @@ def test_bc10_characterization_heal_restores_from_bak1_and_the_live_path_is_neve
 
     # the heal as a site that passes its persona folder runs it (json_io's ``persona_dir`` keyword; no PersonaConfig read passes it yet)
     res = json_io._read(
-        path, lambda: {}, json_io.Recovery.HEAL, dict, None, (), False, persona_dir=tmp_path
+        path, lambda: {}, json_io.Recovery.HEAL, json_io._json_kind(dict, None), (), False, persona_dir=tmp_path
     )
     anomaly = res.anomaly
     stop.set()

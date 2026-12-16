@@ -13,7 +13,6 @@ from brain.utils.time import parse_iso_utc
 WINDOW_DAYS = 7
 BUMP_THRESHOLD = 3
 ELEVATED_BACKUP_COUNT = 6
-DEFAULT_BACKUP_COUNT = 3
 
 
 @dataclass(frozen=True)
@@ -43,4 +42,4 @@ def compute_treatment(persona_dir: Path, file: str) -> FileTreatment:
 
     if count >= BUMP_THRESHOLD:
         return FileTreatment(backup_count=ELEVATED_BACKUP_COUNT, verify_after_write=True)
-    return FileTreatment(backup_count=DEFAULT_BACKUP_COUNT, verify_after_write=False)
+    return FileTreatment(backup_count=dev_constants.BACKUP_COPIES, verify_after_write=False)
