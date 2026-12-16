@@ -10,8 +10,9 @@ images and file_store (:func:`save_blob_once`). The healing readers are in ``bra
 Exclusive-create cases (the machine id, model blobs) and plain moves of finished files do not belong here; they carry an
 ``# atomic-write: ok -- <why>`` marker that ``tests/unit/test_no_hand_rolled_atomic_write.py`` requires.
 
-This module imports only the standard library and ``brain.utils.file_ops`` (the one retry for the sharing violation) at
-module level and never ``brain.health``: it sits below it, so every module may call it without an import cycle.
+This module imports only the standard library, ``brain.utils.file_ops`` (the one retry for the sharing violation) and the
+leaf ``brain.dev_constants`` (the chain length) at module level and never ``brain.health``: it sits below it, so every
+module may call it without an import cycle.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
+from brain import dev_constants
 from brain.utils.file_ops import replace_file, retry_transient
 
 
@@ -173,7 +175,7 @@ def _save_payload(
     *,
     fsync: bool,
     keep_backups: bool = False,
-    backup_count: int = 3,
+    backup_count: int | None = None,
     backup_mode: int | None = None,
 ) -> None:
     """The one save engine under the text and bytes writers.
@@ -181,10 +183,13 @@ def _save_payload(
     ``write_temp(new_path)`` creates the save's own temp with the payload, flushed and (when ``fsync``) fsynced; it
     is the only part that differs between text and bytes (and it applies the file's own ``mode``). Everything else is
     shared: the per-save temp scope, the retried replace that publishes the temp and the directory fsync. The backup
-    chain is optional: with ``keep_backups`` the live file is copied and ``.bak1`` .. ``.bak{backup_count}`` are
-    rotated before the publish, and ``backup_mode`` (when given) is set on every rotated backup (a token file's
-    backups must never be wider than the file). The bytes writer uses none of the chain.
+    chain is optional and the same for text and bytes: with ``keep_backups`` the live file is copied and ``.bak1`` ..
+    ``.bak{backup_count}`` are rotated before the publish, and ``backup_mode`` (when given) is set on every rotated
+    backup (a token file's backups must never be wider than the file). ``backup_count=None`` is the chain length,
+    ``dev_constants.BACKUP_COPIES``, read when the save runs (a default frozen at definition time would be a second
+    spelling of it, #838 spec 3.11); an explicit count, 0 included, is used as given.
     """
+    count = dev_constants.BACKUP_COPIES if backup_count is None else backup_count
     bak1 = path.with_name(f"{path.name}.bak1")
     with _temp_scope(path) as (new_path, bak1_new):
         write_temp(new_path)
@@ -195,9 +200,12 @@ def _save_payload(
 
         # Rotate: drop oldest first, then walk down toward live. A step whose
         # source another saver just moved is skipped, not an error.
+        # [#838 E5] The rotation runs before the publish below, so a publish that still fails after its retries leaves the
+        # chain shifted with `.bak1` a copy of the live file that stayed in place; repeated failures fill the chain with
+        # copies of it. Accepted: it is how the text chain has always behaved, and the new chains inherit it.
         if keep_backups:
-            path.with_name(f"{path.name}.bak{backup_count}").unlink(missing_ok=True)
-            for i in range(backup_count - 1, 0, -1):
+            path.with_name(f"{path.name}.bak{count}").unlink(missing_ok=True)
+            for i in range(count - 1, 0, -1):
                 src = path.with_name(f"{path.name}.bak{i}")
                 dst = path.with_name(f"{path.name}.bak{i + 1}")
                 if src.exists():
@@ -211,7 +219,7 @@ def _save_payload(
         replace_file(new_path, path)
 
         if backup_mode is not None and keep_backups:
-            for i in range(1, max(backup_count, 1) + 1):
+            for i in range(1, max(count, 1) + 1):
                 try:
                     os.chmod(path.with_name(f"{path.name}.bak{i}"), backup_mode)
                 except OSError:
@@ -282,7 +290,7 @@ def _write_temp_file(
 def save_with_backup_text(
     path: Path,
     text: str,
-    backup_count: int = 3,
+    backup_count: int | None = None,
     *,
     keep_backups: bool = True,
     mode: int | None = None,
@@ -315,6 +323,7 @@ def save_with_backup_text(
     fsync (the backup copy is still fsynced); ``newline`` is passed to the
     temp file's open (``"\n"`` gives the same bytes on every platform);
     ``encoding`` is the text encoding (default utf-8; the Windows task XML is UTF-16).
+    ``backup_count=None`` is the chain length, ``dev_constants.BACKUP_COPIES``, read when the save runs.
     """
     write_temp = partial(_write_temp_file, payload=text, mode=mode, fsync=fsync, encoding=encoding, newline=newline)
     _save_payload(
@@ -322,17 +331,39 @@ def save_with_backup_text(
     )
 
 
-def save_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None, fsync: bool = True) -> None:
-    """Atomic raw-bytes save: the bytes variant of :func:`save_with_backup_text` (no backup chain).
+def save_bytes_atomic(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    fsync: bool = True,
+    keep_backups: bool = False,
+    backup_count: int | None = None,
+    backup_mode: int | None = None,
+) -> None:
+    """Atomic raw-bytes save: the bytes variant of :func:`save_with_backup_text`.
 
     A unique per-save temp in ``path``'s directory is written (created with ``mode`` when given, so a secret is never
     wider than ``mode`` even for an instant, subject to the umask), flushed and, when ``fsync``, fsynced; one retried
     atomic replace publishes it and the directory is fsynced. A failure leaves ``path`` as it was (absent stays absent)
     and removes the save's own temp. For binary payloads: the identity key, uploaded blobs, a copied legacy file, a gzip
     archive.
+
+    The backup chain is the text writer's, through the same engine (#838 spec 7.3): ``keep_backups=True`` rotates
+    ``<path>.bak1`` .. ``.bak{backup_count}`` (``None`` is ``dev_constants.BACKUP_COPIES``) and ``backup_mode`` is set on
+    each backup; with the defaults no backup is made and an existing chain is left alone. [#838 E1] A chain save takes no
+    ``<name>.heal.lock``: that lock belongs to ``brain.health.json_io``, which sits above this module; a caller that needs
+    it holds it around the call.
     """
     write_temp = partial(_write_temp_file, payload=data, mode=mode, fsync=fsync)
-    _save_payload(path, write_temp, fsync=fsync)
+    _save_payload(
+        path,
+        write_temp,
+        fsync=fsync,
+        keep_backups=keep_backups,
+        backup_count=backup_count,
+        backup_mode=backup_mode,
+    )
 
 
 def save_stream_atomic(

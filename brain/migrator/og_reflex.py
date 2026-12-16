@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from brain import dev_constants
 from brain.health.json_io import Recovery, read_json, write_json
 
 _ACTION_RENAMES = {
@@ -149,7 +150,7 @@ def migrate_reflex_arcs(
             arc_dict.setdefault("created_at", now_iso)
         arcs_to_write.append(arc_dict)
 
-    # 4. Atomic write.
-    write_json(arcs_path, {"version": 1, "arcs": arcs_to_write}, fsync=False)
+    # 4. Atomic write, with the chain the file's other writers keep (one chain per file, #838 spec 7.2).
+    write_json(arcs_path, {"version": 1, "arcs": arcs_to_write}, fsync=False, backups=dev_constants.BACKUP_COPIES)
 
     return arcs_to_write

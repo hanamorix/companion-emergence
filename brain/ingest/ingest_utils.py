@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from brain import tunables
+from brain import dev_constants, tunables
 from brain.health.json_io import read_json, write_json
 from brain.ingest.extract import format_transcript, format_turn_line
 from brain.utils.file_lock import file_lock
@@ -298,7 +298,10 @@ def mark_chunked_extraction(persona_dir: Path, session_id: str, first_row: datet
             if lenient_utc(entries.get(session_id)) is not None:
                 return
             entries[session_id] = since
-            write_json(path, {"sessions": entries})
+            # The shared backup chain (#838 spec 7.2). [#838 E4] A restore returns the marker file as it was before its last
+            # write: the newest session's marker is dropped and the next chunked pass records it again with a LATER first-row
+            # time, so rows between the two are planned for extraction again (whether that duplicates a memory is unchecked).
+            write_json(path, {"sessions": entries}, backups=dev_constants.BACKUP_COPIES)
     except OSError:
         logger.warning("could not record where chunked extraction began (%s); retrying on the next pass", path, exc_info=True)
 

@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from brain import app_config
+from brain import app_config, dev_constants
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.migrator.install_swap import install_over, refuse_if_in_use
 from brain.migrator.report import MigrationReport
@@ -209,7 +209,12 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
         "hebbian_edge_count": preflight["hebbian_edge_count"],
         "lived_age_hours_at_migration": _read_source_lived_age(args.input_dir),
     }
-    write_json(work_dir / "source-manifest.json", manifest, indent=2, fsync=False)
+    # The import record keeps the chain its fourth writer (migrator/report.py) keeps (#838 spec 7.2); the folder was
+    # copied from the input folder, so the chain is empty unless that folder already held a record. [#838 E3] The write
+    # also leaves `source-manifest.json.heal.lock` in the folder, which travels into the installed persona.
+    write_json(
+        work_dir / "source-manifest.json", manifest, indent=2, fsync=False, backups=dev_constants.BACKUP_COPIES
+    )
     install_over(target_dir, work_dir)  # raises PersonaInUseError while the start lock is held
 
     app_config.write_if_missing(args.install_as)

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from brain import process_identity
+from brain import dev_constants, process_identity
 from brain.emotion import vocabulary as _vocabulary
 from brain.emotion import vocabulary_file
 from brain.health.json_io import write_json
@@ -291,7 +291,13 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
             try:
                 soul_names = extract_soul_names_best_effort(args.input_dir)
                 og_interests = extract_interests_from_og(og_interests_path, soul_names=soul_names)
-                write_json(interests_target, {"version": 1, "interests": og_interests}, fsync=False)
+                # One chain per file: the interests file's other writers keep one (#838 spec 7.2).
+                write_json(
+                    interests_target,
+                    {"version": 1, "interests": og_interests},
+                    fsync=False,
+                    backups=dev_constants.BACKUP_COPIES,
+                )
                 interests_migrated = len(og_interests)
             except (OSError, json.JSONDecodeError, ValueError) as exc:
                 interests_skipped_reason = f"migrate_error: {exc}"

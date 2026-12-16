@@ -78,6 +78,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from brain import dev_constants
 from brain.health.json_io import read_json, write_json
 from brain.utils.file_lock import file_lock
 
@@ -121,8 +122,13 @@ def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
 
 
 def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:
-    """Atomic temp+replace write (never a torn read of a partial file)."""
-    write_json(_queue_path(persona_dir), items, indent=None, fsync=False)
+    """Atomic temp+replace write (never a torn read of a partial file), with the shared backup chain (#838 spec 7.2).
+
+    [#838 E4] A restore from the chain returns the queue as it was before its last write: the last enqueued item is lost
+    or the last popped one reappears (the module already accepts at-least-once). [#838 E6] Each write copies the whole
+    file and fsyncs the copy, on the reply path; the cost is measured in the step's records and is the owner's call (P10).
+    """
+    write_json(_queue_path(persona_dir), items, indent=None, fsync=False, backups=dev_constants.BACKUP_COPIES)
 
 
 def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:

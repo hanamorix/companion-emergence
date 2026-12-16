@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from brain import dev_constants
 from brain.health.json_io import Recovery, read_jsonl, write_jsonl
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import find_json_object_block
@@ -270,8 +271,18 @@ def _load_soul_candidates(persona_dir: Path) -> list[dict]:
 
 
 def _save_soul_candidates(persona_dir: Path, records: list[dict]) -> None:
-    """Write soul_candidates.jsonl atomically via temp file + rename."""
-    write_jsonl(persona_dir / "soul_candidates.jsonl", records, fsync=False, nonfinite="null")
+    """Write soul_candidates.jsonl atomically via temp file + rename, with the file's shared backup chain (#838 spec 7.2).
+
+    [#838 E4] A restore from the chain returns the file as it was before the last review rewrite: the candidates queued
+    since are lost and the last pass's decisions are undone, so a review can be judged again (accepting is idempotent).
+    """
+    write_jsonl(
+        persona_dir / "soul_candidates.jsonl",
+        records,
+        fsync=False,
+        nonfinite="null",
+        backups=dev_constants.BACKUP_COPIES,
+    )
 
 
 def _mark_candidate(record: dict, status: str, **extra: object) -> None:

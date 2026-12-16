@@ -145,3 +145,25 @@ def test_a_dry_run_does_not_touch_a_malformed_manifest(tmp_path):
 
     assert sorted(x.name for x in p.iterdir()) == before
     assert (p / "source-manifest.json").read_bytes() == b'{"a": '
+
+
+def test_the_manifest_keeps_the_shared_chain_across_recoveries_and_no_second_copy(tmp_path):
+    # #838 step 11 (spec 7.2): the live record is rewritten with its chain, so `.bak1` holds the record from before the last
+    # recovery; the first write makes no backup; the chain never passes its length; there is no sibling copy of the record (A-15).
+    from brain import dev_constants
+
+    n = dev_constants.BACKUP_COPIES
+    p, src = _persona(tmp_path), _source(tmp_path)
+    manifest = p / "source-manifest.json"
+    history: list[bytes] = []
+    for _ in range(n + 2):
+        run_recovery(p, source_dir=src, dry_run=False)
+        history.append(manifest.read_bytes())
+        for i, expected in enumerate(history[:-1][::-1][:n], 1):
+            assert (p / f"source-manifest.json.bak{i}").read_bytes() == expected
+        assert not (p / f"source-manifest.json.bak{min(len(history), n + 1)}").exists()
+    token = json.loads(history[-1])["migrated_at_utc"].encode()
+    own = {"source-manifest.json", "source-manifest.json.heal.lock", *(f"source-manifest.json.bak{i}" for i in range(1, n + 2))}
+    for f in p.iterdir():
+        if f.is_file() and f.name not in own:
+            assert token not in f.read_bytes(), f.name

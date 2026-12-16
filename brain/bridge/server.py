@@ -2721,7 +2721,11 @@ def build_app(
         # leaves the persona in a recoverable state: audit says
         # "replied_explicit", file unchanged. Hana can re-issue accept
         # after fixing the underlying disk error.
-        save_with_backup_text(voice_path, new_content, keep_backups=False)
+        # The shared text writer keeps the chain (`voice.md.bak1..N`, the file before this edit; #838 spec 7.4).
+        # [#838 E7] This endpoint takes no `voice.md.heal.lock`, so a heal of a damaged voice.md can restore `.bak1`
+        # while an accept writes; the heal's changed-file check narrows that window, and the accept's own audit row
+        # comes first (above), as before.
+        save_with_backup_text(voice_path, new_content)
 
         # Place 3: SoulStore voice_evolution.
         try:

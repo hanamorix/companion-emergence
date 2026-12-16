@@ -289,13 +289,27 @@ def _merge_into_year_archive(archive_path: Path, new_lines: list[str]) -> None:
             held[raw] -= 1
         else:
             to_add.append(raw)
+    if archive_path.exists() and not to_add:
+        # Nothing to add (an earlier tick already merged these rows and the active-log rewrite after it has not stuck):
+        # writing the same rows again would only rotate an identical copy into the backup chain, so each repeat would push
+        # an older version out of it.
+        return
     buf = io.BytesIO()
     with gzip.open(buf, "wt", encoding="utf-8", newline="\n") as gz:  # json-io: ok -- raw-line gz archive: lines pass through unchanged, json_io has no gz writer
         for raw in (*existing, *to_add):
             gz.write(raw + "\n")
     # The shared atomic writer: a unique temp, fsync, one retried replace; a failure at any step removes the temp
-    # and leaves the existing archive as it was.
-    save_bytes_atomic(archive_path, buf.getvalue())
+    # and leaves the existing archive as it was. The archive keeps the shared chain (`<archive>.bak1..N`, the archive as
+    # it was before this merge; #838 spec 7.3, count None = dev_constants.BACKUP_COPIES).
+    # [#838 E1] The chain save takes no `<name>.heal.lock` (that lock is json_io's, above the writer); step 16's archive
+    # repair owns it, spec 9.1.
+    # [#838 E2] A truncated or garbage live archive raises in the read above, before this writer. A zero-length one reads
+    # as empty with no error and is rotated into `.bak1` here (the earlier valid version moves to `.bak2`, not out). The
+    # chain copies the live file whether valid or not; spec 9.1 (step 16) writes the merged archive over a damaged one on
+    # purpose and decides what the chain then holds. Hand-offs for step 16: json_io decides gzip by `path.suffix == ".gz"`, so a
+    # backup named `<archive>.bak1` reads as plain bytes there and needs its own gzip decision; and the archive walk must
+    # anchor its pattern (`...jsonl.gz$`) so `<archive>.bak1` is not walked as an archive (the two audit listings already do).
+    save_bytes_atomic(archive_path, buf.getvalue(), keep_backups=True)
 
 
 # ---------------------------------------------------------------------------
