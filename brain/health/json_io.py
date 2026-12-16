@@ -23,6 +23,8 @@ to ``default()`` when nothing is valid. A file that merely cannot be *read* (kin
 never kept aside by any policy. A heal keeps the damaged bytes (and the corrupt backups it walks past) under
 ``damaged_files/<stamp>/`` of the persona folder it is given (``persona_dir=`` of ``read_json`` and ``read_json_result``; #838 5.1) and
 writes a row of that folder's alarm log (``brain.health.report``, spec 6.1); it keeps nothing and writes no row when it is given none.
+Every repair, a heal of damage and the restore of a missing file alike, first applies 5.1's root order: a file under neither the persona
+folder nor the data home is not repaired (``JsonFileError`` kind ``io``, the file left as it is).
 
 Writing: :func:`write_json` (atomic, optional ``.bak`` chain, optional verify-after-write),
 :func:`append_jsonl` (one write, torn-tail safe), :func:`write_jsonl`. Reading JSONL:
@@ -65,7 +67,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, NoReturn
 
 from brain.health.anomaly import BrainAnomaly
 from brain.health.jsonl_reader import (
@@ -363,10 +365,10 @@ def read_json_result(
     ``<persona_dir>/damaged_files/<stamp>/`` and a repair or a file that cannot be fixed is also a row of
     ``<persona_dir>/heartbeats.log.jsonl`` (``brain.health.report``); the returned ``JsonRead.anomaly`` is the same anomaly, so a site
     that passes it must not report that one itself. Without it nothing is kept aside and no row is written; the app's log says what
-    happened. A file the folder does not hold is a file of no persona: no copy kept, no row. Every heal of a DAMAGED file, with or
-    without the folder, refuses a file under neither the folder nor the data home (``JsonFileError`` kind ``io``, the file left as
-    it is, the app's log only); a MISSING file that ``Recovery.RESTORE`` puts back from its own backup is not a heal of damage and
-    is not asked (a reading of build answer B4Q1, reported).
+    happened. A file the folder does not hold is a file of no persona: no copy kept, no row. Every repair, with or without the
+    folder, refuses a file under neither the folder nor the data home (``JsonFileError`` kind ``io``, the file left as it is, the
+    app's log only): a heal of a DAMAGED file, and ``Recovery.RESTORE`` of an absent file that has a backup or fallback to put back
+    (build answer B5Q1; an absent file with nothing to restore from is no repair, so no check is made).
     """
     path = _as_path(path)
     fallbacks = tuple(_as_path(f) for f in fallbacks)
@@ -408,6 +410,11 @@ def _missing(path, default, recover, expect, validate, fallbacks, waited: bool, 
     RESTORE a valid backup is then restored instead of returning ``default()``: a fail-closed policy must
     never answer "no data yet" while a good copy exists. HEAL keeps ``attempt_heal``'s meaning (a deleted
     file is a reset, not a corruption).
+
+    The restore asks 5.1's root order (``_restore_missing``): a missing file under neither root that has a copy to restore from is
+    refused, not restored. Accepted edge (#838 5.1, P4): the wait below for a heal in progress takes a ``.heal.lock`` that already
+    exists, before that check; it installs and creates nothing, and the check still runs before any install. Moving the check ahead
+    of the wait would put it before the no-backup exit, which stays first (B5Q1).
     """
     if recover in (Recovery.RESTORE, Recovery.HEAL):
         if not waited and os.path.lexists(path.with_name(path.name + ".heal.lock")):
@@ -524,6 +531,21 @@ def _valid(path: Path, expect, validate) -> tuple[bool, bool, tuple[int, int, in
     return True, True, sig
 
 
+def _refuse_not_repaired(path: Path, state: str) -> NoReturn:
+    """5.1's refusal, for a damaged file and for a missing one with a copy to restore from: the file is left as it is, the app's log
+    says so (throttled per file), and the caller gets ``JsonFileError`` kind ``io``. No alarm-log row (spec 6.2, B3Q3: a file that
+    belongs to no persona is reported in the log)."""
+    warn_throttled(
+        logger,
+        f"json_io:{path}:not_repaired",
+        "%s is %s but inside neither the persona folder nor the data home: not repaired, left as it is",
+        path,
+        state,
+        exc_info=False,
+    )
+    raise JsonFileError(path, "io", "inside neither the persona folder nor the data home: not repaired")
+
+
 def _heal(
     path: Path,
     bad: _BadContentError,
@@ -545,15 +567,7 @@ def _heal(
     keep_root: Path | None = None
     decision = keep_aside_decision(path, persona_dir)
     if decision is KeepAside.NOT_REPAIRED:
-        # Reported in the app's log only, no alarm-log row (spec 6.2, B3Q3: a file that belongs to no persona is reported in the log).
-        warn_throttled(
-            logger,
-            f"json_io:{path}:not_repaired",
-            "%s is damaged but inside neither the persona folder nor the data home: not repaired, left as it is",
-            path,
-            exc_info=False,
-        )
-        raise JsonFileError(path, "io", "inside neither the persona folder nor the data home: not repaired")
+        _refuse_not_repaired(path, "damaged")
     if decision is KeepAside.PERSONA:
         keep_root = persona_dir
     with _heal_guard(path):
@@ -855,13 +869,19 @@ def _heal_locked(path, bad, sig, default, recover, expect, validate, fallbacks, 
 def _restore_missing(path, default, recover, expect, validate, fallbacks, *, persona_dir: Path | None = None) -> JsonRead | None:
     """RESTORE only: the file is absent; install a valid backup or fallback if there is one, else None.
 
-    Nothing is damaged here, so nothing is kept aside and 5.1's root check (a damaged file's) is not run; ``persona_dir`` decides
-    whether the restore is a row of that persona's alarm log, and is passed on to the re-read. (Accepted reading, B4Q1: the root
-    order guards ``_heal``; a missing RESTORE file under neither root is still restored from its own backup.)"""
+    Nothing is damaged here, so nothing is kept aside; the restore is still a repair, so 5.1's root order runs once, after the
+    no-backup exit and before the heal lock and any install (B5Q1): a file under neither the persona folder nor the data home is
+    refused (``JsonFileError`` kind ``io``, the file left missing, the backup untouched, as for a damaged file). ``persona_dir``,
+    when it holds the file, makes the restore a row of that persona's alarm log, and is passed on to the re-read.
+    Accepted edge (#838 5.1, P4): a persona folder that is a symlink out of the data home is refused by a site that passes no
+    persona folder, as its damaged file already is (step 9 passes the folder at every site)."""
     candidates = [path.with_name(f"{path.name}.bak{i}") for i in (1, 2, 3)] + list(fallbacks)
     if not any(c.exists() for c in candidates):
         return None  # nothing to restore from; do not create a sidecar (or directories) for a first run
-    root = _row_root(path, persona_dir)
+    decision = keep_aside_decision(path, persona_dir)
+    if decision is KeepAside.NOT_REPAIRED:
+        _refuse_not_repaired(path, "missing, with a copy to restore from,")
+    root = persona_dir if decision is KeepAside.PERSONA else None
     with _heal_guard(path):
         result, retry = _restore_missing_locked(path, expect, validate, fallbacks, root)
     if retry:  # outside the lock: the normal read path may need it

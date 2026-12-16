@@ -570,3 +570,147 @@ def test_a_persona_folder_that_is_a_symlink_out_of_the_home_is_refused_without_a
     with pytest.raises(jio.JsonFileError):
         _heal(p, link)
     assert [a["kind"] for a in _anomalies(link)] == ["json_parse_error", "io_fault"]
+
+
+# ---- step 4b (B5Q1): the missing-file restore runs 5.1's root order ----------------------------------------------------------------
+
+_NOT_REPAIRED = "inside neither the persona folder nor the data home: not repaired"
+
+
+def _no_artifacts(folder: Path) -> bool:
+    return not any(folder.rglob("*.heal.lock")) and not (folder / "damaged_files").exists() and not (folder / LOG).exists()
+
+
+@pytest.mark.parametrize("persona_arg", [False, True], ids=["no-persona", "persona"])
+@pytest.mark.parametrize("copy", ["bak1", "fallback"])
+def test_a_missing_file_under_neither_root_with_a_copy_is_not_restored(persona, elsewhere, caplog, persona_arg, copy):
+    p = elsewhere / "s.json"
+    source = elsewhere / ("s.json.bak1" if copy == "bak1" else "s.json.tmp")
+    source.write_bytes(b'{"b": 2}')
+    fallbacks = () if copy == "bak1" else (source,)
+    with caplog.at_level(logging.WARNING), pytest.raises(jio.JsonFileError) as exc:
+        jio.read_json_result(p, default=dict, recover=RESTORE, fallbacks=fallbacks, persona_dir=persona if persona_arg else None)
+    assert exc.value.kind == "io" and _NOT_REPAIRED in str(exc.value)
+    assert not p.exists() and source.read_bytes() == b'{"b": 2}'
+    assert _no_artifacts(elsewhere) and not (persona / LOG).exists()
+    assert any("not repaired" in rec.getMessage() and "missing" in rec.getMessage() for rec in caplog.records)
+
+
+def test_the_missing_and_the_damaged_neither_root_cases_give_the_caller_the_same_error(elsewhere):
+    damaged, missing = elsewhere / "d.json", elsewhere / "m.json"
+    damaged.write_bytes(b"{nope")
+    for p in (damaged, missing):
+        (elsewhere / f"{p.name}.bak1").write_bytes(b'{"b": 2}')
+    errors = []
+    for p in (damaged, missing):
+        with pytest.raises(jio.JsonFileError) as exc:
+            jio.read_json_result(p, default=dict, recover=RESTORE)
+        errors.append(exc.value)
+    assert errors[0].kind == errors[1].kind == "io"
+    assert str(errors[0]).replace("d.json", "X") == str(errors[1]).replace("m.json", "X")
+    assert not missing.exists() and damaged.read_bytes() == b"{nope"
+
+
+@pytest.mark.no_base_failure(reason="pins the order B5Q1 keeps: the no-backup exit stays first, so a first run under neither root is as before")
+@pytest.mark.parametrize("persona_arg", [False, True], ids=["no-persona", "persona"])
+def test_a_missing_file_under_neither_root_with_nothing_to_restore_is_the_default(persona, elsewhere, caplog, persona_arg):
+    p = elsewhere / "s.json"
+    with caplog.at_level(logging.WARNING):
+        r = jio.read_json_result(p, default=lambda: {"d": 1}, recover=RESTORE, persona_dir=persona if persona_arg else None)
+    assert r.outcome == "missing" and r.data == {"d": 1} and not p.exists()
+    assert not caplog.records and not any(elsewhere.iterdir())
+
+
+@pytest.mark.no_base_failure(reason="HEAL and DEFAULT never reach the restore; pins that they still return the default")
+@pytest.mark.parametrize("policy", [HEAL, jio.Recovery.DEFAULT], ids=["HEAL", "DEFAULT"])
+def test_a_missing_file_under_neither_root_is_the_default_under_policies_that_do_not_restore(elsewhere, policy):
+    p = elsewhere / "s.json"
+    (elsewhere / "s.json.bak1").write_bytes(b'{"b": 2}')
+    r = jio.read_json_result(p, default=lambda: {"d": 1}, recover=policy)
+    assert r.data == {"d": 1} and not p.exists()
+
+
+def test_a_neither_root_file_whose_copies_are_all_corrupt_is_refused_not_defaulted(elsewhere):
+    """B5Q1: the early exit is "no copy exists"; a copy that exists but is bad is still a restore attempt, so the order is asked."""
+    p = elsewhere / "s.json"
+    (elsewhere / "s.json.bak1").write_bytes(b"{nope")
+    with pytest.raises(jio.JsonFileError) as exc:
+        jio.read_json_result(p, default=dict, recover=RESTORE)
+    assert exc.value.kind == "io" and _NOT_REPAIRED in str(exc.value)
+    assert not p.exists() and _no_artifacts(elsewhere)
+
+
+@pytest.mark.no_base_failure(reason="pins the damaged case's warning text, which the shared refusal helper must keep")
+def test_the_refusal_texts_name_the_state_and_one_throttle_key_serves_both(elsewhere, caplog):
+    damaged, missing = elsewhere / "d.json", elsewhere / "m.json"
+    damaged.write_bytes(b"{nope")
+    for p in (damaged, missing):
+        (elsewhere / f"{p.name}.bak1").write_bytes(b'{"b": 2}')
+    with caplog.at_level(logging.WARNING):
+        for p in (damaged, missing):
+            with pytest.raises(jio.JsonFileError):
+                jio.read_json_result(p, default=dict, recover=RESTORE)
+    texts = [r.getMessage() for r in caplog.records if "not repaired" in r.getMessage()]
+    assert texts == [
+        f"{damaged} is damaged but inside neither the persona folder nor the data home: not repaired, left as it is",
+        f"{missing} is missing, with a copy to restore from, but inside neither the persona folder nor the data home: not repaired, left as it is",
+    ]
+
+
+def test_the_refusal_of_a_missing_file_is_one_throttled_warning(elsewhere, caplog):
+    p = elsewhere / "s.json"
+    (elsewhere / "s.json.bak1").write_bytes(b'{"b": 2}')
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            with pytest.raises(jio.JsonFileError):
+                jio.read_json_result(p, default=dict, recover=RESTORE)
+    assert len([r for r in caplog.records if "not repaired" in r.getMessage()]) == 1
+
+
+def test_the_root_order_of_a_missing_file_is_asked_once_before_any_lock_or_install(persona, home, elsewhere, monkeypatch):
+    calls: list[Path] = []
+    real = jio.keep_aside_decision
+
+    def counting(path, persona_dir):
+        calls.append(path)
+        return real(path, persona_dir)
+
+    monkeypatch.setattr(jio, "keep_aside_decision", counting)
+    (persona / "s.json.bak1").write_bytes(b'{"b": 2}')
+    (home / "h.json.bak1").write_bytes(b'{"b": 2}')
+    jio.read_json_result(persona / "s.json", default=dict, recover=RESTORE, persona_dir=persona)
+    assert len(calls) == 1
+    calls.clear()
+    jio.read_json_result(home / "h.json", default=dict, recover=RESTORE)
+    assert len(calls) == 1 and (home / "h.json").exists()
+    calls.clear()
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("the lock or the install was reached")
+
+    monkeypatch.setattr(jio, "_heal_guard", forbidden)
+    monkeypatch.setattr(jio, "_install", forbidden)
+    (elsewhere / "s.json.bak1").write_bytes(b'{"b": 2}')
+    with pytest.raises(jio.JsonFileError):
+        jio.read_json_result(elsewhere / "s.json", default=dict, recover=RESTORE)
+    assert len(calls) == 1
+
+
+@pytest.mark.no_base_failure(reason="pins that the persona folder, not the data home, decides the row: base wrote no row for this file either")
+def test_a_missing_file_under_the_home_but_outside_the_persona_folder_is_restored_with_no_row(home, persona):
+    p = home / "other" / "s.json"
+    p.parent.mkdir()
+    (home / "other" / "s.json.bak1").write_bytes(b'{"b": 2}')
+    r = jio.read_json_result(p, default=dict, recover=RESTORE, persona_dir=persona)
+    assert r.outcome == "restored" and p.exists()
+    assert not (persona / LOG).exists() and not (persona / "damaged_files").exists() and not (home / LOG).exists()
+
+
+def test_a_neither_root_file_with_a_heal_in_progress_marker_is_refused_after_the_wait(elsewhere):
+    """Accepted edge (json_io._missing): the wait takes an existing .heal.lock; the root order still runs before any install."""
+    p = elsewhere / "s.json"
+    (elsewhere / "s.json.bak1").write_bytes(b'{"b": 2}')
+    (elsewhere / "s.json.heal.lock").write_bytes(b"")
+    with pytest.raises(jio.JsonFileError) as exc:
+        jio.read_json_result(p, default=dict, recover=RESTORE)
+    assert exc.value.kind == "io" and not p.exists() and (elsewhere / "s.json.bak1").read_bytes() == b'{"b": 2}'
