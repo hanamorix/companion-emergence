@@ -7,11 +7,20 @@ import difflib
 import json
 import os
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 
 from brain import tunables
+from brain.file_store import open_stored_file, stored_blob_sha
 from brain.files.path_identity import unusable
 from brain.files.read_guard import PROTECTED, is_read_denied
+from brain.health.blob_repair import (
+    BlobCheck,
+    BlobDamagedError,
+    BlobState,
+    move_damaged_blob_aside,
+    read_blob_bytes,
+)
 from brain.health.json_io import append_jsonl
 from brain.images import media_type_to_ext, save_image_bytes, sniff_media_type
 from brain.tools.impls import _read_cache
@@ -61,6 +70,9 @@ _DEDUP_NOTE = (
     "read a different part with offset/max_lines, or ask again shortly to re-read it."
 )
 _DEDUP_NOTE_IMAGE = "this image was already returned less than 90 seconds ago, so it is not sent again."
+# #838 9.2: a stored file whose bytes no longer hash to its name. Placeholder wording in plain words; the owner's text goes last (I10).
+_DAMAGED_BLOB_MOVED = "The stored file's contents no longer match its name, so it is damaged. It was set aside and is not shown."
+_DAMAGED_BLOB_KEPT = "The stored file's contents no longer match its name, so it is damaged. It could not be set aside and is not shown."
 # The characters str.splitlines() breaks on, so streamed lines match it exactly.
 _LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85  "
 
@@ -263,6 +275,19 @@ def _scan_text(fh, window: _Window) -> None:
             return
 
 
+def _refuse_damaged_blob(persona_dir: Path, p: Path, *, raw: str, size: int, checked: BlobCheck) -> dict:
+    """The tool's answer for a stored blob whose bytes do not hash to its name (#838 9.2): it is moved aside and reported
+    (``blob_repair.move_damaged_blob_aside``, which keeps the root order), audited, and none of its content is returned.
+
+    [#838 s17 E6] Accepted edge: the tool marked this read in its 90-second dedup cache before it read the file, so a repeat read inside
+    that time of a blob that was refused but NOT moved (a persona-less outcome, a failed move) answers "already returned" for content
+    that was never returned. A moved blob is gone and answers "not a readable file".
+    """
+    moved = move_damaged_blob_aside(persona_dir, p, checked)
+    _audit(persona_dir, tool="read_file", path=raw, resolved=str(p), bytes_=size, ok=False, error="stored file does not match its name")
+    return {"error": _DAMAGED_BLOB_MOVED if moved else _DAMAGED_BLOB_KEPT}
+
+
 def _read_pdf(
     p: Path, *, raw: str, persona_dir: Path, max_lines: int | None, offset: int, char_offset: int = 0
 ) -> dict:
@@ -288,10 +313,22 @@ def _read_pdf(
         }
     _read_cache.mark(_dedup_key)
 
+    # A stored PDF (this persona's files/<sha>) is read once, hashed against its name, and given to pypdf as bytes (#838 9.2).
+    source: str | BytesIO = str(p)
+    if stored_blob_sha(persona_dir, p) is not None:
+        try:
+            data, checked = read_blob_bytes(p)
+        except OSError as exc:
+            _audit(persona_dir, tool="read_file", path=raw, resolved=str(p), bytes_=size, ok=False, error=str(exc))
+            return {"error": f"read failed: {exc}"}
+        if checked.state is not BlobState.OK:
+            return _refuse_damaged_blob(persona_dir, p, raw=raw, size=size, checked=checked)
+        source = BytesIO(data)
+
     try:
         from pypdf import PdfReader  # noqa: PLC0415 — only imported on the PDF path
 
-        reader = PdfReader(str(p))
+        reader = PdfReader(source)
         if reader.is_encrypted:
             try:
                 reader.decrypt("")  # owner-password-only PDFs open with the empty user password
@@ -448,14 +485,21 @@ def read_file(path: str, *, persona_dir: Path, max_lines: int | None = None,
                 "note": _DEDUP_NOTE_IMAGE,
             }
         _read_cache.mark(_dedup_key)
+        # A stored blob (this persona's images/<sha>.<ext> or files/<sha>) is hashed against its name as it is read (#838 9.2).
+        stored_sha = stored_blob_sha(persona_dir, p)
         try:
-            data = p.read_bytes()
+            if stored_sha is None:
+                data = p.read_bytes()
+            else:
+                data, checked = read_blob_bytes(p)
         except OSError as exc:
             _audit(
                 persona_dir, tool="read_file", path=raw, resolved=str(p),
                 bytes_=img_size, ok=False, error=str(exc),
             )
             return {"error": f"read failed: {exc}"}
+        if stored_sha is not None and checked.state is not BlobState.OK:
+            return _refuse_damaged_blob(persona_dir, p, raw=raw, size=img_size, checked=checked)
         # Content-address the opened image into the persona's image store so a
         # durable, hash-bearing handle (images/<sha>.<ext>) exists for it. This
         # is what lets a normal memory later bind to the image by content hash:
@@ -466,13 +510,18 @@ def read_file(path: str, *, persona_dir: Path, max_lines: int | None = None,
         # NEVER put base64 in the stored_image block (red-team G5 / C15).
         stored_image: dict | None = None
         try:
-            rec = save_image_bytes(persona_dir, data, sniffed)
-            ext = media_type_to_ext(rec.media_type)
-            stored_image = {
-                "sha": rec.sha,
-                "media_type": rec.media_type,
-                "rel_path": f"images/{rec.sha}.{ext}",
-            }
+            if stored_sha is not None and p.name == f"{stored_sha}.{media_type_to_ext(sniffed)}":
+                # Already this persona's stored image, and its bytes were just checked against its name: nothing to store (the
+                # second hash and the read of the existing blob that the content-addressed save would make buy nothing).
+                stored_image = {"sha": stored_sha, "media_type": sniffed, "rel_path": f"images/{p.name}"}
+            else:
+                rec = save_image_bytes(persona_dir, data, sniffed)
+                ext = media_type_to_ext(rec.media_type)
+                stored_image = {
+                    "sha": rec.sha,
+                    "media_type": rec.media_type,
+                    "rel_path": f"images/{rec.sha}.{ext}",
+                }
         except (ValueError, OSError):
             # Content-addressing is best-effort: a store failure must never
             # break the viewable-image return (she must still SEE the pixels).
@@ -536,8 +585,18 @@ def read_file(path: str, *, persona_dir: Path, max_lines: int | None = None,
         # if any of it is not UTF-8, as the old whole-file decode did; #735: only the
         # chunks that reach the window are split line by line.
         try:
-            with p.open("rb") as fh:
-                _scan_text(fh, window)
+            # A stored blob (this persona's files/<sha> or images/<sha>.<ext>) is hashed as the loop reads it and judged at the
+            # end of the stream (#838 9.2): no extra read. Content that is not UTF-8 stops the scan early, so finish() reads the
+            # rest and judges before the "binary file" note is returned; the BlobDamagedError it raises from this handler goes to
+            # the outer clause below, not to a sibling of the one that is handling the decode error.
+            with open_stored_file(persona_dir, p) as fh:
+                try:
+                    _scan_text(fh, window)
+                except UnicodeDecodeError:
+                    fh.finish()
+                    raise
+        except BlobDamagedError as bad:
+            return _refuse_damaged_blob(persona_dir, p, raw=raw, size=size, checked=bad.checked)
         except UnicodeDecodeError:
             _audit(
                 persona_dir,

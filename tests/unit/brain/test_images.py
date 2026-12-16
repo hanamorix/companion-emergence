@@ -10,6 +10,7 @@ import pytest
 from brain.images import (
     ImageRecord,
     compute_sha,
+    image_blob_sha,
     image_path,
     media_type_to_ext,
     read_image_bytes,
@@ -184,6 +185,33 @@ def test_read_image_bytes_missing_raises(tmp_path: Path) -> None:
 def test_read_image_bytes_validates_sha(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="image_sha"):
         read_image_bytes(tmp_path, "../escape", "image/png")
+
+
+def test_read_image_bytes_refuses_bytes_that_do_not_match_the_name(tmp_path: Path) -> None:
+    """#838 9.2: a damaged stored image reads as a missing one (the full cases are in test_blob_repair_838.py)."""
+    rec = save_image_bytes(tmp_path, _TINY_PNG, "image/png")
+    (tmp_path / "images" / f"{rec.sha}.png").write_bytes(_TINY_PNG + b"!")
+    with pytest.raises(FileNotFoundError):
+        read_image_bytes(tmp_path, rec.sha, "image/png")
+
+
+@pytest.mark.parametrize(
+    ("name", "sha"),
+    [
+        (f"{_TINY_PNG_SHA}.png", _TINY_PNG_SHA),
+        (f"{_TINY_PNG_SHA}.jpg", _TINY_PNG_SHA),
+        (f"{_TINY_PNG_SHA}.webp", _TINY_PNG_SHA),
+        (f"{_TINY_PNG_SHA}.gif", _TINY_PNG_SHA),
+        (f"{_TINY_PNG_SHA}.txt", None),
+        (f"{_TINY_PNG_SHA}.jpeg", None),
+        (_TINY_PNG_SHA, None),
+        (f"{_TINY_PNG_SHA.upper()}.png", None),
+        (f"{_TINY_PNG_SHA[:-1]}.png", None),
+    ],
+    ids=["png", "jpg", "webp", "gif", "txt", "jpeg", "no-ext", "upper", "short"],
+)
+def test_image_blob_sha_reads_exactly_the_names_this_module_writes(name: str, sha: str | None) -> None:
+    assert image_blob_sha(name) == sha
 
 
 # ---------------------------------------------------------------------------

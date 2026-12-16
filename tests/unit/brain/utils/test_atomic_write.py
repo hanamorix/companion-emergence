@@ -38,6 +38,11 @@ def _temps(directory: Path) -> list[str]:
     return sorted(p.name for p in directory.iterdir() if p.name.endswith(".new"))
 
 
+def _keep_existing(_target: Path) -> bool:
+    """The blob writer's check of an existing target (#838 9.2) in the tests that exercise the writer, not the check: it is fine."""
+    return True
+
+
 def _flaky_replace(monkeypatch, suffix: str, failures: int) -> dict:
     real = os.replace
     state = {"n": failures, "calls": 0}
@@ -248,15 +253,33 @@ def test_g3a_the_save_functions_call_fsync_dir_when_fsync_is_on(tmp_path, monkey
 
 def test_g4_blob_written_once_then_deduped_with_no_write_and_no_temp(tmp_path, monkeypatch):
     target = tmp_path / "sub" / "abc"
-    save_blob_once(target, b"data")
+    save_blob_once(target, b"data", on_existing=_keep_existing)
     assert target.read_bytes() == b"data" and _temps(target.parent) == []
     calls: list[Path] = []
     real = aw.save_bytes_atomic
     monkeypatch.setattr(
         aw, "save_bytes_atomic", lambda p, d, **k: (calls.append(p), real(p, d, **k))[1]
     )
-    save_blob_once(target, b"data")
+    save_blob_once(target, b"data", on_existing=_keep_existing)
     assert calls == []
+
+
+def test_g4_an_existing_target_the_check_refuses_is_written_over_and_the_check_is_required(tmp_path):
+    """#838 9.2: the dedup return is the caller's check; False means the target is not what its name says (here a stand-in)."""
+    target = tmp_path / "abc"
+    target.write_bytes(b"not the content")
+    asked: list[Path] = []
+
+    def not_this_one(t: Path) -> bool:
+        asked.append(t)
+        return False
+
+    save_blob_once(target, b"data", on_existing=not_this_one)
+    assert asked == [target] and target.read_bytes() == b"data" and _temps(tmp_path) == []
+    save_blob_once(tmp_path / "new", b"x", on_existing=not_this_one)  # nothing exists: the check is not asked
+    assert asked == [target]
+    with pytest.raises(TypeError):
+        save_blob_once(target, b"data")  # type: ignore[call-arg]  # the check is a required keyword: no caller can skip it
 
 
 def test_g4d_blob_failure_with_the_target_absent_propagates_and_leaves_no_temp(
@@ -270,7 +293,7 @@ def test_g4d_blob_failure_with_the_target_absent_propagates_and_leaves_no_temp(
 
     monkeypatch.setattr(os, "replace", boom)
     with pytest.raises(OSError):
-        save_blob_once(target, b"data")
+        save_blob_once(target, b"data", on_existing=_keep_existing)
     monkeypatch.setattr(os, "replace", real)
     assert not target.exists() and _temps(tmp_path) == []
 
@@ -288,7 +311,7 @@ def test_g4e_blob_failure_with_the_target_present_means_a_concurrent_writer_won(
         raise PermissionError(32, "held open")
 
     monkeypatch.setattr(os, "replace", competitor_then_denied)
-    save_blob_once(target, b"data")  # no error: the target exists with the same content
+    save_blob_once(target, b"data", on_existing=_keep_existing)  # no error: the target exists with the same content
     monkeypatch.setattr(os, "replace", real)
     assert target.read_bytes() == b"data" and _temps(tmp_path) == []
 
@@ -304,7 +327,7 @@ def test_g16a_threads_writing_one_blob_end_with_one_file_and_no_residue(tmp_path
     def work():
         try:
             barrier.wait()
-            save_blob_once(target, b"identical bytes")
+            save_blob_once(target, b"identical bytes", on_existing=_keep_existing)
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -325,7 +348,7 @@ def test_g16a_two_processes_writing_one_blob_end_with_one_file(tmp_path):
         f"sys.path.insert(0, {str(REPO)!r})\n"
         "from pathlib import Path\n"
         "from brain.utils.atomic_write import save_blob_once\n"
-        f"save_blob_once(Path({str(target)!r}), b'identical bytes')\n"
+        f"save_blob_once(Path({str(target)!r}), b'identical bytes', on_existing=lambda _t: True)\n"
     )
     procs = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(2)]
     assert [p.wait(timeout=60) for p in procs] == [0, 0]

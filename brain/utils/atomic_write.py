@@ -365,16 +365,20 @@ def save_bytes_atomic(
     )
 
 
-def save_blob_once(target: Path, data: bytes) -> None:
+def save_blob_once(target: Path, data: bytes, *, on_existing: Callable[[Path], bool]) -> None:
     """Write a content-addressed blob once: the one writer shared by ``brain.images`` and ``brain.file_store``.
 
-    The name is the content's hash, so a target that already exists holds these bytes and nothing is written (dedup by
-    name). Otherwise the bytes are saved atomically; if that fails but the target now exists, a concurrent writer of
-    the same content won the race (identical concurrent uploads end with one complete file and no error, b557882d) and
-    this is success; any other failure is re-raised with no temp left behind.
+    The name is the content's hash, so a target that already exists is expected to hold these bytes: ``on_existing(target)``
+    says whether it does. True: nothing is written (dedup by name). False: the target is not what its name says (it was damaged and
+    has been moved aside, #838 9.2) or is gone, and the bytes are written. The check is a callable, required, because the
+    damage handling (the move aside, the report) lives in ``brain.health``, which sits above this module and is never imported
+    here; the two callers pass ``brain.health.blob_repair.existing_blob_ok`` through ``save_blob_checked``. Otherwise the bytes are
+    saved atomically; if that fails but the target now exists, a concurrent writer of the same content won the race (identical
+    concurrent uploads end with one complete file and no error, b557882d) and this is success; any other failure is re-raised
+    with no temp left behind.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
+    if target.exists() and on_existing(target):
         return
     try:
         save_bytes_atomic(target, data)

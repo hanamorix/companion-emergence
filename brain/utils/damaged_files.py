@@ -1,7 +1,7 @@
 """Where a repair keeps a damaged file aside, and which folders of a persona folder the file walks skip (#838, spec 5.1, 5.4).
 
 One function builds the path of a kept-aside file: ``<persona>/damaged_files/<stamp>/<the file's path relative to the
-persona folder>``. The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
+persona folder>``; ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob). The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
 copy, a backup) are constants in ``brain.dev_constants`` (``DAMAGED_FILES_DIRNAME``, ``RECOVER_BACKUP_PREFIX``,
 ``BACKUPS_DIRNAME``), and ``is_skipped_dir_name`` is the one list the JSONL pass and the database walk read. Beside it,
 ``is_fail_closed_jsonl`` is the one list of the JSONL files in which the pass leaves a line the parser cannot load where it is
@@ -15,11 +15,14 @@ no folder of that name that the walks should read.
 from __future__ import annotations
 
 import enum
+import errno
+import os
 from pathlib import Path
 
 from brain import dev_constants
 from brain.files.path_identity import is_within_authorized
 from brain.paths import get_home
+from brain.utils.file_ops import replace_file
 from brain.utils.time import parse_filename_safe_timestamp
 
 
@@ -90,6 +93,25 @@ def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0)
     return destination
 
 
+def move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
+    """Move ``path`` to ``kept_aside_path(persona_dir, path, stamp)`` with one atomic rename; a taken name gets ``-<n>``.
+
+    The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups and a damaged blob
+    (``brain.health.blob_repair``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
+    its own repair needs: a name already taken in the stamp folder is skipped, so a clash with another event's folder is not
+    possible and a clash inside one event only happens for two files of one name. Raises ``FileNotFoundError`` when ``path`` is
+    gone (another process moved it first; the caller decides what that means) and ``OSError`` for any other failure.
+    The rename keeps whatever file is at ``path`` when it runs.
+    """
+    for attempt in range(100):
+        target = kept_aside_path(persona_dir, path, stamp, attempt)
+        if os.path.lexists(target):
+            continue
+        replace_file(path, target)  # atomic-write: ok -- moves a damaged file (a corrupt backup, a damaged blob) aside into damaged_files/, a rename of a finished file (a repair), not a write
+        return target
+    raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
+
+
 #: The persona-root JSONL files whose reader aborts on a line the parser cannot load and relies on that abort, because it rewrites,
 #: deletes or takes a safety set from what it reads (#646, spec 4.4, S75): ``soul_candidates.jsonl`` (the forgetting pass's and the
 #: dedup sweep's exemptions, the soul review's and ``soul_candidate_repair``'s rewrite), ``consolidation_archive.jsonl`` (the merge
@@ -120,7 +142,8 @@ def is_fail_closed_jsonl(parts: tuple[str, ...]) -> bool:
     takes a safety set from a JSONL file adds its name here.
 
     Accepted edge [#838 s14 E1] (spec 4.4, S75, #646): a valid-JSON line the parser cannot load (an integer of more than 4,300
-    digits, nesting past the recursion limit) stays in these files; an app-written file should never hold one. The audit that built
+    digits, nesting deeper than the parser accepts: a fixed C-level limit on CPython 3.12 and 3.13, the thread's C stack on 3.14) stays
+    in these files; an app-written file should never hold one. The audit that built
     the list read the context of each such read, not every downstream use of what it returns.
     """
     if len(parts) == 1:

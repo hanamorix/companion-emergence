@@ -35,7 +35,7 @@ Use these for every JSON/JSONL read or write; do not call json.load/open/os.repl
 | `write_jsonl_bytes` | brain/health/json_io.py | Atomically replace a JSONL file with bytes written exactly as given (lines kept as `iter_jsonl_raw` read them, valid UTF-8 or not); must end in a newline; takes the new file's permission bits (`mode`); raises on a fault with the file as it was. |
 | `rewrite_jsonl_lines` | brain/health/json_io.py | Replace a JSONL file with the lines a caller kept (text as `iter_jsonl_raw` yields it, each plus a newline, original bytes back): keeps the file's permission bits, returns False and creates nothing for a file that is gone; the one rewrite of the JSONL pass and of the emotion engine's change-log repair (spec 4.1 step 2, 4.6). |
 | `is_fail_closed_jsonl` | brain/utils/damaged_files.py | The one list of the JSONL files in which the JSONL pass leaves a line the parser cannot load in place (#646: their reader's abort is relied on); beside `is_skipped_dir_name`, the one list of folders the JSONL pass and the database walk skip. |
-| `LineVerdict.unloadable` | brain/health/jsonl_reader.py | Whether a `classify_line` verdict is a line that is valid JSON the parser cannot load (over-long integer, nesting past the recursion limit): the one test of the abort `_parse_lines` makes (#646) and of the lines the JSONL pass leaves in place in the fail-closed files. |
+| `LineVerdict.unloadable` | brain/health/jsonl_reader.py | Whether a `classify_line` verdict is a line that is valid JSON the parser cannot load (over-long integer, nesting deeper than the parser accepts): the one test of the abort `_parse_lines` makes (#646) and of the lines the JSONL pass leaves in place in the fail-closed files. |
 | `QUEUE_FILE_NAMES` | brain/memory/pending.py | The pending queue's four files at the persona root, one tuple: the JSONL pass skips each (the queue keeps its own damaged lines). |
 | `read_jsonl_from` | brain/health/json_io.py:1079 | Read a JSONL file from a line position: skip the first `start_line` complete lines, return each later complete line as a `JsonlRecord` (line number, object or bad-line reason) and `end_line`, the position to pass next time; a torn last line is left for the next read. Streams the file line by line (one pass; only the returned records are held). |
 | `JsonlRecord` (class) | brain/health/json_io.py:1059 | One line from read_jsonl_from: `line` (1-based), `data` (the object, or None for a bad line) and `reason` (why it is bad, never the line's content), and `text` (the line's content for a bad line only, so a caller can keep its bytes aside). |
@@ -60,6 +60,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 |---|---|---|
 | `retry_transient` | brain/utils/file_ops.py:32 | The one retry loop: call a function again after a Windows `PermissionError` (sharing violation) on a short growing sleep, and raise if it persists; `windows_only=True` makes one attempt elsewhere. |
 | `stat_key` | brain/utils/file_ops.py:64 | The `(inode, mtime_ns, size)` triple a cache compares to see that a file has not changed; the one definition. |
+| `handle_key` | brain/utils/file_ops.py | `stat_key` of the file an open handle holds, so the key of bytes just read compares with `stat_path(path).key` (used by `read_bytes_stat` and the blob check). |
 | `read_bytes_stat` | brain/utils/file_ops.py:75 | Read a whole file and return its bytes with the stat key taken from the open handle; retries a Windows sharing violation. |
 | `open_read` | brain/utils/file_ops.py:85 | Open a file for reading bytes (for a caller that streams it) with the read retry: a Windows sharing violation is retried, one attempt elsewhere; the caller closes it. |
 | `replace_file` | brain/utils/file_ops.py:95 | `os.replace` of a file or folder with the transient-failure retry. |
@@ -76,7 +77,20 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `fsync_dir` | brain/utils/atomic_write.py:224 | fsync a directory so a new or renamed entry is durable; POSIX only, best effort, never fails a save. |
 | `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. |
 | `save_bytes_atomic` | brain/utils/atomic_write.py:334 | Atomic raw-bytes save: unique temp in the same directory, optional mode and fsync, one retried replace; the .bak1..N chain of `save_with_backup_text` on request (`keep_backups`, `backup_count`, `backup_mode`), none by default. |
-| `save_blob_once` | brain/utils/atomic_write.py:350 | Write a content-addressed blob once; skips if the target exists and tolerates a concurrent writer of the same content (used by images and file_store). |
+| `save_blob_once` | brain/utils/atomic_write.py:368 | Write a content-addressed blob once; an existing target is skipped only when the required `on_existing(target)` check says its bytes hash to its name, and a concurrent writer of the same content is tolerated. Call it through `blob_repair.save_blob_checked` (used by images and file_store). |
+| `move_aside` | brain/utils/damaged_files.py | The one mover into `damaged_files/<stamp>/`: one atomic rename of a damaged file (a corrupt backup, a damaged blob) to `kept_aside_path`, a taken name gets `-<n>`; the caller has run `keep_aside_decision` first. |
+
+### `brain/health/blob_repair.py`
+
+A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sha256 of its bytes no longer equals its name (#838 spec 9.2). One comparison, `_judge`; a damaged blob is moved aside (not linked), reported, and reads as missing afterwards.
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `check_blob` | brain/health/blob_repair.py | Stream a blob and judge it: OK, MISMATCH, MISSING or UNREADABLE (also an error in the middle of the read), with the stat key of the bytes judged. |
+| `read_blob_bytes` | brain/health/blob_repair.py | The bytes of a blob and their verdict, for a caller that needs the bytes (`read_image_bytes`, the `read_file` tool). |
+| `CheckedReader` (class) | brain/health/blob_repair.py | A binary handle that hashes what is read through it and raises `BlobDamagedError` at the end of a stored blob that does not match its name; `file_store.open_stored_file` hands it to the `read_file` tool. |
+| `move_damaged_blob_aside` | brain/health/blob_repair.py | Keep a damaged blob aside for a persona folder (root decision first, a stat-key recheck, the shared mover, one `blob_moved_aside` row); True when its live path no longer holds the damaged bytes. |
+| `save_blob_checked` | brain/health/blob_repair.py | `save_blob_once` with the existing-target check: the one wrapper `images` and `file_store` call. |
 
 ### `brain/utils/file_lock.py`
 
@@ -127,6 +141,7 @@ The one writer of a persona's alarm log, `heartbeats.log.jsonl` (name: `dev_cons
 |---|---|---|
 | `report_row` | brain/health/report.py | Append one row to the alarm log at a given path through `append_jsonl`; with a `failure_key` a repeating failure is written once per interval per process; an illegal (kind, action) pair is warned about and written. |
 | `report_anomaly` | brain/health/report.py | Write a `BrainAnomaly` as a row of a persona folder's alarm log; a repair passes no `failure_of`, a failure passes its file's path and is throttled per kind and file; never raises into a repair. |
+| `report_io_fault` | brain/health/report.py | The one builder of the `io_fault` row of a file that could not be read or moved (throttled per file; the detail cut to json_io's anomaly cap); never raises. |
 
 ### `brain/health/parse_failures.py`
 

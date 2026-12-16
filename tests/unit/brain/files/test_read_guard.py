@@ -3,6 +3,7 @@
 Driven through the two tools' real entry points with a temp HOME and KINDLED_HOME
 (no mocked state files). The deny list always wins; ordinary files still read.
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -214,7 +215,8 @@ def test_process_environment_refused(env, path):
     "home/proj/.envrc.example.md",
     "home/.ssh_notes.txt",
     "home/proj/id_ed25519.pub",
-    "kindled/personas/canary/files/" + "a" * 64,  # a file the user shared in chat
+    # a file the user shared in chat: stored under the hash of its bytes (#838 step 17: a stored file whose bytes do not hash to its name is damaged)
+    "kindled/personas/canary/files/" + hashlib.sha256(b"hello").hexdigest(),
 ])
 def test_ordinary_files_still_read(env, rel):
     f = _plant(env["tmp"] / rel, b"hello")

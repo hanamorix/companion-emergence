@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from brain.health import json_io as jio
+from brain.utils import damaged_files
 from brain.utils.time import _filename_safe_timestamp
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
@@ -173,14 +174,14 @@ def test_a_failed_move_of_a_backup_leaves_the_backup_and_the_heal_succeeds(perso
     p.write_bytes(b"{nope")
     (persona / "s.json.bak1").write_bytes(b"corrupt one")
     (persona / "s.json.bak2").write_bytes(b'{"good": 2}')
-    real = jio.replace_file
+    real = damaged_files.replace_file  # the corrupt backup is moved by the shared mover, which binds its own replace_file
 
     def move(src, dst):
         if Path(src).name == "s.json.bak1":
             raise OSError(errno.EIO, "disk")
         return real(src, dst)
 
-    monkeypatch.setattr(jio, "replace_file", move)
+    monkeypatch.setattr(damaged_files, "replace_file", move)
     with caplog.at_level(logging.WARNING):
         r = _read(p, persona)
     assert r.data == {"good": 2}
@@ -195,14 +196,14 @@ def test_a_backup_a_writer_rotates_in_just_before_the_move_is_kept_whole_not_los
     p.write_bytes(b"{nope")
     (persona / "s.json.bak1").write_bytes(b"corrupt one")
     (persona / "s.json.bak2").write_bytes(b'{"good": 2}')
-    real = jio.replace_file
+    real = damaged_files.replace_file
 
     def rotate_then_move(src, dst):
         if Path(src).name == "s.json.bak1":
             Path(src).write_text('{"someone": "saved a backup"}')  # a writer rotates a new backup in right before the rename
         return real(src, dst)
 
-    monkeypatch.setattr(jio, "replace_file", rotate_then_move)
+    monkeypatch.setattr(damaged_files, "replace_file", rotate_then_move)
     assert _read(p, persona).data == {"good": 2}
     assert _kept(persona)["s.json.bak1"] == b'{"someone": "saved a backup"}'  # the bytes exist, whole
     assert not (persona / "s.json.bak1").exists()
@@ -213,14 +214,14 @@ def test_a_backup_that_vanishes_before_its_move_is_reported_as_changed_and_the_h
     p.write_bytes(b"{nope")
     (persona / "s.json.bak1").write_bytes(b"corrupt one")
     (persona / "s.json.bak2").write_bytes(b'{"good": 2}')
-    real = jio.replace_file
+    real = damaged_files.replace_file
 
     def vanish_then_move(src, dst):
         if Path(src).name == "s.json.bak1":
             Path(src).unlink()  # another process removed it right before the rename
         return real(src, dst)
 
-    monkeypatch.setattr(jio, "replace_file", vanish_then_move)
+    monkeypatch.setattr(damaged_files, "replace_file", vanish_then_move)
     with caplog.at_level(logging.WARNING):
         r = _read(p, persona)
     assert r.data == {"good": 2} and "s.json.bak1" not in _kept(persona)

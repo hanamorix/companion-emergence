@@ -192,6 +192,10 @@ _CYCLE_MODULES = (
     "brain.chat.voice",
     "brain.felt_time.state",
     "brain.utils.damaged_files",
+    "brain.health.blob_repair",  # #838 step 17: images and file_store import it; it imports report, json_io and the mover
+    "brain.images",
+    "brain.file_store",
+    "brain.tools.impls.read_file",
     "brain.health.sidecar_sweep",
     "brain.files.read_guard",
     "brain.files.write_guard",
@@ -325,3 +329,43 @@ def test_is_within_authorized_lives_in_path_identity_and_write_guard_still_expor
 
     assert path_identity.is_within_authorized.__module__ == "brain.files.path_identity"
     assert write_guard.is_within_authorized is path_identity.is_within_authorized
+
+
+# ---- #838 step 17: the one mover into damaged_files/ (a corrupt backup, a damaged blob) --------------------------------------
+
+
+def test_move_aside_renames_the_file_into_its_stamp_folder_and_leaves_nothing_behind(roots):
+    from brain.utils.damaged_files import move_aside
+
+    p = roots["persona"]
+    (p / "images").mkdir()
+    blob = p / "images" / "a.png"
+    blob.write_bytes(b"damaged")
+    blob.chmod(0o640)
+    kept = move_aside(blob, p, STAMP)
+    assert kept == p / "damaged_files" / STAMP / "images" / "a.png"
+    assert kept.read_bytes() == b"damaged" and not blob.exists()
+    if os.name != "nt":
+        assert kept.stat().st_mode & 0o777 == 0o640  # a rename keeps the mode
+
+
+def test_move_aside_gives_a_taken_name_a_numbered_one_and_keeps_both(roots):
+    from brain.utils.damaged_files import move_aside
+
+    p = roots["persona"]
+    names = []
+    for content in (b"one", b"two", b"three"):
+        (p / "s.json.bak1").write_bytes(content)
+        names.append(move_aside(p / "s.json.bak1", p, STAMP).name)
+    assert names == ["s.json.bak1", "s.json.bak1-1", "s.json.bak1-2"]
+    folder = p / "damaged_files" / STAMP
+    assert sorted(f.read_bytes() for f in folder.iterdir()) == [b"one", b"three", b"two"]
+
+
+def test_move_aside_of_a_file_that_is_gone_raises_file_not_found_and_moves_nothing(roots):
+    from brain.utils.damaged_files import move_aside
+
+    p = roots["persona"]
+    with pytest.raises(FileNotFoundError):
+        move_aside(p / "gone.json", p, STAMP)
+    assert not any((p / "damaged_files" / STAMP).glob("gone*"))

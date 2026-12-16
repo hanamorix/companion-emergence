@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import gzip
 import io
+import json
 import logging
 import pickle
 import sys
@@ -133,7 +134,28 @@ def test_an_empty_object_line_is_a_record(tmp_path: Path) -> None:
 # --- a line the JSON parser cannot load: the read stops with UnloadableJsonlLineError (#643, #646) ----------------------------
 
 _NEEDS_DIGIT_LIMIT = pytest.mark.skipif(sys.get_int_max_str_digits() == 0, reason="the interpreter's integer digit limit is off")
-_NEEDS_DEPTH_LIMIT = pytest.mark.skipif(sys.getrecursionlimit() > 100000, reason="needs a depth the parser rejects")
+
+# Nesting the JSON parser cannot load. How deep is "too deep" is not the same on every interpreter: CPython 3.12 and 3.13 stop at a fixed
+# C-level limit (not ``sys.getrecursionlimit()``), 3.14 measures the C stack of the calling thread, so a line nested 200,000 deep raises
+# ``RecursionError`` on a small stack and loads (as a list) on a large one. The tests therefore use a short valid line and the autouse
+# fixture below makes the parser raise the ``RecursionError`` the real parser raises for exactly that line; classification depends only on
+# the exception's type. The real deep line has ``test_a_really_deep_line_is_judged_the_way_this_interpreters_parser_answers``.
+# [#838 s17 E8] Accepted edge: on a large stack a line nested that deep loads, and every reader then judges it a non-object line.
+DEEP_MARKER = '[["deep-marker"]]'
+
+
+@pytest.fixture(autouse=True)
+def deep_is_unloadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes ``json.loads`` raise ``RecursionError`` for the line ``DEEP_MARKER`` (the whole stripped line) and behave as ever for every other text."""
+    real_loads = json.loads
+
+    def loads(text, *args, **kwargs):
+        decoded = text.decode("utf-8", "surrogateescape") if isinstance(text, (bytes, bytearray)) else text
+        if decoded.strip() == DEEP_MARKER:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
 
 
 def _huge_int_line() -> bytes:
@@ -141,13 +163,13 @@ def _huge_int_line() -> bytes:
 
 
 def _deep_line() -> bytes:
-    return b"[" * 200000 + b"]" * 200000 + b"\n"
+    return DEEP_MARKER.encode() + b"\n"
 
 
 # (line builder, the exact exception the JSON parser gives for it, which becomes the new error's __cause__)
 _UNLOADABLE = [
     pytest.param(_huge_int_line, ValueError, id="over-long-integer", marks=_NEEDS_DIGIT_LIMIT),
-    pytest.param(_deep_line, RecursionError, id="too-deeply-nested", marks=_NEEDS_DEPTH_LIMIT),
+    pytest.param(_deep_line, RecursionError, id="too-deeply-nested"),
 ]
 
 # Readers that stop on such a line. The ones that return a list give back nothing when they stop.
@@ -326,3 +348,32 @@ def test_iter_jsonl_raw_strict_raises_a_line_file_error_for_such_a_line(tmp_path
     with pytest.raises(jio.JsonFileError) as exc:
         list(jio.iter_jsonl_raw(path, strict=True))
     assert (exc.value.kind, exc.value.line) == ("line", 2)
+
+
+@pytest.mark.no_base_failure(reason="pins the tests' own fixture against the existing line classifier (#838 step 17 only changes the tests' example)")
+def test_the_marker_line_is_one_the_parser_cannot_load_because_of_a_recursion_error() -> None:
+    """The fixture is what the tests above rely on: a fixture that stopped raising would make them all fail loudly here first."""
+    verdict = jsonl_reader.classify_line(DEEP_MARKER)
+    assert verdict.kind == "json" and isinstance(verdict.exc, RecursionError)
+    assert jsonl_reader.classify_line('{"a": 1}').data == {"a": 1}  # every other text still goes to the real parser
+
+
+@pytest.mark.no_base_failure(reason="pins how the parsers already treat a line nested past the parser's limit (#838 step 17 only changes the tests' example)")
+def test_a_really_deep_line_is_judged_the_way_this_interpreters_parser_answers(tmp_path: Path) -> None:
+    """The real 200,000-deep line. Whether this interpreter's parser can load it depends on its version and, on CPython 3.14, on the
+    C stack of the calling thread, so the test asks the parser in this thread and checks that the readers go with that answer: a line the
+    parser cannot load stops ``iter_jsonl`` with the named error; a line that loads (as a list, so not an object) is skipped."""
+    deep = b"[" * 200000 + b"]" * 200000
+    try:
+        json.loads(deep)
+        loads = True
+    except RecursionError:
+        loads = False
+    path = _file(tmp_path, GOOD, deep + b"\n", GOOD)
+    if loads:
+        assert list(jio.iter_jsonl(path)) == [{"a": 1}, {"a": 1}]
+        assert [rec for _text, rec in jio.iter_jsonl_raw(path, bad_lines=True)] == [{"a": 1}, None, {"a": 1}]
+    else:
+        rows, exc, got = _run("iter_jsonl", tmp_path, GOOD + deep + b"\n" + GOOD, strict=False)
+        _assert_the_unloadable_line_error(exc, RecursionError, 2, got)
+        assert rows == [{"a": 1}]

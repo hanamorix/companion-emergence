@@ -3019,14 +3019,15 @@ def build_app(
 
         Resolves the on-disk file from ``<persona_dir>/images/<sha>.<ext>``.
         Returns the raw image bytes with the correct Content-Type header.
-        404 if the sha is unknown or the file is missing.
+        404 if the sha is unknown, the file is missing, or its bytes do not match its name (a damaged image is set aside).
         """
         s: BridgeAppState = app.state.bridge
         try:
             from brain.images import media_type_for_sha, read_image_bytes
 
             media_type = media_type_for_sha(s.persona_dir, sha)
-            data = read_image_bytes(s.persona_dir, sha, media_type)
+            # The read hashes the image against its name and may move a damaged one aside and write a row (#838 9.2): off the event loop.
+            data = await tracked_to_thread("serve image", read_image_bytes, s.persona_dir, sha, media_type)
         except (ValueError, FileNotFoundError):
             raise HTTPException(status_code=404, detail="image not found") from None
         return Response(content=data, media_type=media_type)

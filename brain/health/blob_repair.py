@@ -1,0 +1,245 @@
+"""Damaged stored blobs: the check, the move aside and the report (#838 spec 9.2, A-29).
+
+A stored blob is content-addressed: ``images/<sha256>.<ext>`` and ``files/<sha256>`` are named by the sha256 of their bytes
+(``brain.images``, ``brain.file_store``). It is damaged when the sha256 of its bytes no longer equals its name. One comparison,
+:func:`_judge`, decides it for every reader: :func:`check_blob` (streams a file), :func:`read_blob_bytes` (the bytes a caller needs),
+and :class:`CheckedReader` (the stream the ``read_file`` tool already reads).
+
+A damaged blob is MOVED aside, not linked: renamed into ``damaged_files/<stamp>/<path relative to the persona folder>`` with the
+shared mover (``damaged_files.move_aside``), so its live path is empty and a later read finds a missing file and does not rehash it;
+one ``blob_mismatch`` / ``blob_moved_aside`` row is written (spec 6.1, not throttled). The root decision (spec 5.1, build answer B3 Q3)
+runs first: only a persona folder that holds the blob keeps anything aside; any other outcome leaves the blob where it is and
+unreadable to the caller, reported in the app's log only. A blob that cannot be read, or cannot be moved, is an I/O fault: one
+throttled ``io_fault`` row per file, and the live file is left as it was.
+
+No chain is made for a blob (a file written once never forms one).
+
+Accepted edges (#838 9.2, P4):
+
+- [#838 s17 E1] The stat key of the bytes judged damaged is compared with the live file's just before the rename, so a good copy a
+  writer stored since the check is not moved; a replace inside the gap between that stat and the rename still moves the new file,
+  which then counts as missing until the same content is stored again (9.2's own result for a crash between the move and the rewrite).
+  When the re-check finds the blob good, a saver writes the same bytes over it once more, and the ``read_file`` refusal still says
+  "set aside": both harmless and rare.
+- [#838 s17 E2] Every save of content that is already stored (an upload of the same image twice, ``read_file`` of a file outside the
+  store) now reads and hashes the existing blob once: the spec's check of an existing target (9.2).
+- [#838 s17 E3] Nothing is put back from ``backups/uploads.zip``: the uploads backup is steps 29 and 30, and 9.2 says a blob counts
+  as missing until it exists.
+- [#838 s17 E4] A blob the ``read_file`` tool recognises by identity (a ``files/`` folder that is a symlink out of the persona folder,
+  a persona folder spelled in another case on a case-insensitive volume) but the root decision does not is refused and left where it is.
+- [#838 s17 E5] A rename that fails or is lost to another reader leaves the empty ``damaged_files/<stamp>/`` folders the path
+  function made; the reaper deletes them with the stamp folder.
+"""
+
+from __future__ import annotations
+
+import enum
+import hashlib
+import io
+import logging
+import re
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from typing import BinaryIO, NamedTuple
+
+from brain.health.anomaly import BrainAnomaly
+from brain.health.report import report_anomaly, report_io_fault
+from brain.utils.atomic_write import save_blob_once
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
+from brain.utils.file_ops import handle_key, open_read, read_bytes_stat, stat_path
+from brain.utils.log_throttle import warn_throttled
+from brain.utils.time import _filename_safe_timestamp
+
+logger = logging.getLogger(__name__)
+
+_NAME = re.compile(r"([0-9a-f]{64})(?:\.[A-Za-z0-9]+)?")
+
+
+class BlobState(enum.Enum):
+    OK = "ok"  # the bytes hash to the name
+    MISSING = "missing"  # no such file
+    MISMATCH = "mismatch"  # the bytes do not hash to the name: damaged
+    UNREADABLE = "unreadable"  # the bytes could not be read (an I/O fault, not damage)
+
+
+class BlobCheck(NamedTuple):
+    """The verdict on one blob. ``key`` is ``file_ops.stat_key`` of the bytes judged (None unless bytes were read); ``error`` the
+    ``OSError`` of an UNREADABLE blob."""
+
+    state: BlobState
+    error: OSError | None = None
+    key: tuple[int, int, int] | None = None
+
+
+class BlobDamagedError(Exception):
+    """A :class:`CheckedReader` reached the end of a stored blob whose bytes do not hash to its name."""
+
+    def __init__(self, checked: BlobCheck) -> None:
+        super().__init__("the stored file's bytes do not match its name")
+        self.checked = checked
+
+
+def name_sha(path: Path) -> str | None:
+    """The 64 hex digits a blob's file name carries (``<64hex>`` or ``<64hex>.<ext>``), else None."""
+    match = _NAME.fullmatch(path.name)
+    return None if match is None else match.group(1)
+
+
+def _judge(path: Path, digest: str, key: tuple[int, int, int] | None) -> BlobCheck:
+    """THE comparison: the sha256 hex ``digest`` of a blob's bytes against the name. OK or MISMATCH; ``ValueError`` for a name no blob has."""
+    expected = name_sha(path)
+    if expected is None:
+        raise ValueError(f"{path.name} is not a blob name (<64 hex>[.<ext>])")
+    return BlobCheck(BlobState.OK if digest == expected else BlobState.MISMATCH, None, key)
+
+
+def check_blob(path: Path) -> BlobCheck:
+    """Stream ``path`` and judge it: OK, MISMATCH, MISSING, or UNREADABLE (any ``OSError``, also one in the middle of the read)."""
+    if name_sha(path) is None:
+        raise ValueError(f"{path.name} is not a blob name (<64 hex>[.<ext>])")
+    try:
+        with open_read(path) as fh:
+            key = handle_key(fh)
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+    except FileNotFoundError:
+        return BlobCheck(BlobState.MISSING)
+    except OSError as exc:
+        return BlobCheck(BlobState.UNREADABLE, exc)
+    return _judge(path, digest, key)
+
+
+def read_blob_bytes(path: Path) -> tuple[bytes, BlobCheck]:
+    """The bytes of ``path`` and their verdict (OK or MISMATCH), for a caller that needs the bytes. ``FileNotFoundError`` for a missing
+    file and the ``OSError`` of an unreadable one are raised: the caller reports and refuses."""
+    data, key = read_bytes_stat(path)
+    return data, _judge(path, hashlib.sha256(data).hexdigest(), key)
+
+
+class CheckedReader:
+    """A binary handle that hashes what is read through it and judges the stored blob at the end of the stream.
+
+    ``read(n)`` returns what the wrapped handle returns; the first empty result for ``n != 0`` (or a read of the rest) decides the hash and
+    raises :class:`BlobDamagedError` on a mismatch. A caller that stops before the end because the content is not text (it fails to
+    decode) calls :meth:`finish` to read the rest and decide anyway. Built with no ``expected`` sha it is a plain pass-through. Leaving the
+    ``with`` closes the handle and never judges. This is the new read ``brain.file_store.open_stored_file`` hands the ``read_file`` tool: the
+    tool's own loop reads the file once, so the check costs no extra read (spec 9.2, 16).
+    """
+
+    def __init__(self, fh: BinaryIO, path: Path, expected: str | None) -> None:
+        self._fh = fh
+        self._path = path
+        self._hash = None if expected is None else hashlib.sha256()
+        self._key = None if expected is None else handle_key(fh)
+        self._verdict: BlobCheck | None = None
+
+    def __enter__(self) -> CheckedReader:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._fh.close()
+
+    def checked(self) -> BlobCheck | None:
+        """The verdict once the end of the stream was reached, else None."""
+        return self._verdict
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = self._fh.read(n)
+        if self._hash is not None and self._verdict is None:
+            self._hash.update(chunk)
+            if n is None or n < 0 or (not chunk and n != 0):
+                self._decide()
+        elif self._verdict is not None:
+            self._raise_if_damaged()
+        return chunk
+
+    def finish(self) -> None:
+        """Read the rest of the stream and decide, once; later calls repeat the verdict. Raises :class:`BlobDamagedError` on a mismatch."""
+        if self._hash is None:
+            return
+        while self._verdict is None:
+            self.read(io.DEFAULT_BUFFER_SIZE)
+        self._raise_if_damaged()
+
+    def _decide(self) -> None:
+        assert self._hash is not None
+        self._verdict = _judge(self._path, self._hash.hexdigest(), self._key)
+        self._raise_if_damaged()
+
+    def _raise_if_damaged(self) -> None:
+        if self._verdict is not None and self._verdict.state is BlobState.MISMATCH:
+            raise BlobDamagedError(self._verdict)
+
+
+def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -> bool:
+    """Keep the damaged blob ``path`` (judged ``checked``) aside for the persona folder ``persona_dir``; True when its live path no
+    longer holds the damaged bytes (moved, already gone, or replaced by a copy that now checks out).
+
+    Order: the root decision (``keep_aside_decision``) first: any outcome but ``PERSONA`` moves nothing, logs once in the app's log
+    and returns False. If the live file's stat key is no longer the one judged (a writer stored the content since), it is checked
+    again and moved only if it is still damaged. The move is ``damaged_files.move_aside``; one ``blob_mismatch`` row records it. An
+    ``OSError`` (a path past the Windows limit, 5.6) writes a throttled ``io_fault`` row, leaves the live file as it was and
+    returns False; another reader having moved it first is True with no row. Never raises.
+    """
+    if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
+        warn_throttled(
+            logger,
+            f"blob:not-kept:{path}",
+            "damaged stored file %s is not inside the persona folder %s; left where it is",
+            path,
+            persona_dir,
+            exc_info=False,
+        )
+        return False
+    try:
+        current = stat_path(path)
+        if current is None:
+            return True
+        if checked.key is not None and current.key != checked.key:
+            checked = check_blob(path)
+            if checked.state in (BlobState.OK, BlobState.MISSING):
+                return True
+            if checked.state is BlobState.UNREADABLE:
+                assert checked.error is not None
+                report_io_fault(persona_dir, path, checked.error)
+                return False
+        stamp = _filename_safe_timestamp(datetime.now(UTC))
+        kept = move_aside(path, persona_dir, stamp)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        report_io_fault(persona_dir, path, exc)
+        return False
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=path.name,
+            kind="blob_mismatch",
+            action="blob_moved_aside",
+            quarantine_path=kept.relative_to(persona_dir).as_posix(),
+            likely_cause="unknown",
+            detail="the sha256 of the bytes does not match the name",
+        ),
+    )
+    return True
+
+
+def existing_blob_ok(persona_dir: Path, target: Path) -> bool:
+    """What ``save_blob_once`` asks about a target that exists: True to leave it (it checks out, or it could not be read or moved: the
+    fault is reported and nothing is written over it), False to write (it was damaged and is now aside, or it vanished)."""
+    checked = check_blob(target)
+    if checked.state is BlobState.OK:
+        return True
+    if checked.state is BlobState.MISSING:
+        return False
+    if checked.state is BlobState.UNREADABLE:
+        assert checked.error is not None
+        report_io_fault(persona_dir, target, checked.error)
+        return True
+    return not move_damaged_blob_aside(persona_dir, target, checked)
+
+
+def save_blob_checked(persona_dir: Path, target: Path, data: bytes) -> None:
+    """``save_blob_once`` with the existing-target check of 9.2: the one wrapper ``brain.images`` and ``brain.file_store`` call."""
+    save_blob_once(target, data, on_existing=partial(existing_blob_ok, persona_dir))

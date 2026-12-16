@@ -38,7 +38,10 @@ class JsonlLineError(ValueError):
 
 
 class UnloadableJsonlLineError(ValueError):
-    """A line the JSON parser cannot load (an integer past the interpreter's digit limit, nesting past the recursion limit) stopped a read.
+    """A line the JSON parser cannot load (an integer past the interpreter's digit limit, nesting deeper than the parser accepts) stopped a read.
+
+    How deep is too deep depends on the interpreter: a fixed C-level limit on CPython 3.12 and 3.13 (it is not ``sys.getrecursionlimit()``),
+    the calling thread's C stack on 3.14. The parser raises ``RecursionError`` either way.
 
     ``code`` is the stable identifier (``"jsonl_unloadable_line"``); ``path`` is the file (or the ``source`` given to ``parse_jsonl``),
     ``line`` the 1-based line within the text the reader was given and ``reason`` the parser's message, never the line's content.
@@ -82,7 +85,7 @@ class LineVerdict(NamedTuple):
     @property
     def unloadable(self) -> bool:
         """Whether this is a line that is valid JSON the parser cannot load (an integer past the interpreter's digit limit, nesting
-        past the recursion limit): kind ``json`` whose exception is not a ``json.JSONDecodeError``. The one test of the abort
+        deeper than the parser accepts, see ``UnloadableJsonlLineError``): kind ``json`` whose exception is not a ``json.JSONDecodeError``. The one test of the abort
         ``_parse_lines`` makes on such a line (#646) and of the lines the JSONL pass leaves in place in the fail-closed files
         (#838 4.4), so the two cannot drift apart."""
         return self.kind == "json" and not isinstance(self.exc, json.JSONDecodeError)
@@ -142,7 +145,7 @@ def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) 
     :func:`classify_line`.
 
     One kind of line stops the read instead of being skipped, in strict mode too: a line the JSON parser
-    cannot load at all (an integer past the interpreter's digit limit, nesting past the recursion limit).
+    cannot load at all (an integer past the interpreter's digit limit, nesting deeper than the parser accepts).
     :class:`UnloadableJsonlLineError` comes out (the parser's own ``ValueError`` or ``RecursionError`` is its ``__cause__``),
     as the parser's bare exception did before the parsers shared :func:`classify_line` (#643, #646). With ``window=True`` the text is
     a window of a larger file (``read_jsonl_tail``), so that error has no ``line`` (None) and its reason names the position in the

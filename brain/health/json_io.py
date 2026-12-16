@@ -91,7 +91,7 @@ from brain.health.jsonl_reader import (
     classify_line,
 )
 from brain.utils.atomic_write import save_bytes_atomic, save_with_backup_text
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, kept_aside_path
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, kept_aside_path, move_aside
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, open_read, read_bytes_stat, replace_file, stat_path
 from brain.utils.log_throttle import warn_throttled
@@ -866,21 +866,13 @@ def _quarantine_copy(path: Path, persona_dir: Path, stamp: str) -> Path:
 
 
 def _move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
-    """Move a corrupt backup to ``kept_aside_path(persona_dir, path, stamp)``, one atomic rename; a taken name gets ``-<n>``.
-
-    The destination is a fresh name inside the heal's own stamp folder, so the existence check does not race another heal
-    (the heal lock is held); the rename keeps whatever file is at ``path`` when it runs.
-    """
-    for attempt in range(100):
-        target = kept_aside_path(persona_dir, path, stamp, attempt)
-        if os.path.lexists(target):
-            continue
-        try:
-            replace_file(path, target)  # atomic-write: ok -- moves a corrupt backup aside into damaged_files/, a rename of a finished file (the heal), not a write
-        except FileNotFoundError:
-            raise _ChangedError(f"{path} vanished") from None
-        return target
-    raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
+    """Move a corrupt backup into the kept-aside folder with the shared mover (``damaged_files.move_aside``); a backup that is
+    gone by then is a ``_ChangedError``, the heal's word for "someone else acted". The heal lock is held, so the destination
+    (a fresh name inside the heal's own stamp folder) does not race another heal."""
+    try:
+        return move_aside(path, persona_dir, stamp)
+    except FileNotFoundError:
+        raise _ChangedError(f"{path} vanished") from None
 
 
 def anomaly_kind_for(read_kind: str) -> str:

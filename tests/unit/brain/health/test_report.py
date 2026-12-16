@@ -221,6 +221,22 @@ def test_a_failure_row_does_not_throttle_a_repair_row_of_the_same_file(persona):
     assert len(_rows(persona)) == 2
 
 
+def test_report_io_fault_writes_one_throttled_row_per_file_with_the_detail_cut_to_json_ios_cap(persona):
+    """#838 step 17: the one builder of an I/O-fault row (a file that could not be read or moved)."""
+    from brain.health import json_io
+
+    path = persona / "images" / "a.png"
+    exc = OSError(5, "x" * (json_io._DETAIL + 100))
+    assert report_mod.report_io_fault(persona, path, exc) is True
+    assert report_mod.report_io_fault(persona, path, exc) is False  # the same file inside the interval: no second row
+    assert report_mod.report_io_fault(persona, persona / "files" / "b", exc) is True  # another file: its own slot
+    rows = _rows(persona)
+    assert len(rows) == 2
+    anomaly = rows[0]["anomalies"][0]
+    assert (anomaly["file"], anomaly["kind"], anomaly["action"], anomaly["quarantine_path"]) == ("a.png", "io_fault", "alarmed_unrecoverable", None)
+    assert anomaly["detail"] == str(exc)[: json_io._DETAIL]
+
+
 def test_report_anomaly_never_raises_for_an_unwritable_log(persona, caplog):
     (persona / LOG_NAME).mkdir()
     with caplog.at_level(logging.WARNING):
@@ -312,12 +328,15 @@ _REPORT_IMPORT = re.compile(
 )
 _WRITER_HOMES = ("brain/health/report.py", "brain/health/json_io.py")  # the one appender, and the module that defines the appenders
 # json_io (its repair rows), the heartbeat engine and the CLI (the old appenders), and the JSONL pass (#838 step 14: the failure row
-# of a file it could not repair, spec 6.1; its keep-aside rows are written by json_io)
+# of a file it could not repair, spec 6.1; its keep-aside rows are written by json_io), and the blob checks (#838 step 17: the repair
+# row of a damaged blob and the I/O-fault row of one that cannot be read, spec 9.2; `images.read_image_bytes` reports the fault of its own read)
 _MAY_IMPORT_REPORT = (
     "brain/health/json_io.py",
     "brain/engines/heartbeat.py",
     "brain/cli.py",
     "brain/health/jsonl_nul_repair.py",
+    "brain/health/blob_repair.py",
+    "brain/images.py",
 )
 
 

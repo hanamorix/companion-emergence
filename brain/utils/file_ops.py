@@ -66,9 +66,14 @@ def stat_key(st: os.stat_result) -> tuple[int, int, int]:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def handle_key(fh) -> tuple[int, int, int]:
+    """:func:`stat_key` of the file an open handle holds (``os.fstat``), so a key taken from the bytes read compares with ``stat_path(path).key``."""
+    return stat_key(os.fstat(fh.fileno()))
+
+
 def _read_once(path: str | Path) -> tuple[bytes, tuple[int, int, int]]:
     with open(path, "rb") as fh:
-        key = stat_key(os.fstat(fh.fileno()))
+        key = handle_key(fh)
         return fh.read(), key
 
 
