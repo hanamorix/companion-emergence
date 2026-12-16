@@ -1,98 +1,108 @@
-"""One-time repair of the NUL runs an unclean stop left in JSONL files (#618).
+"""The JSONL pass (#838 spec 4.1 to 4.4, which extends the NUL repair of #618).
 
-An append that was not fsynced could be cut short by a power loss or a hard kill, and the filesystem then handed back a
-run of ``\\0`` bytes where the tail should be. Such a run swallows the record after it (the reader sees one garbage
-line). This startup migration walks the persona folder, and for each ``.jsonl`` file (or rotated ``.jsonl.N``) that
-holds a NUL byte it keeps a ``.pre-618`` copy of the original and rewrites the file without the NULs, putting one
-newline where a run sat in the middle of a line so the record after it is whole again.
+A reader that meets a damaged JSONL line only skips it for that read. This pass, run at each run of the maintenance job, moves
+the line out of the file: for each file that holds one it keeps the line's exact bytes aside (``json_io.keep_lines_aside``, into
+``damaged_files/<stamp>/...``, one report row) and then rewrites the file from its good lines (``write_jsonl_bytes``). The order
+is the spec's: the keep-aside is on disk before the rewrite, and the rewrite is a re-read and a rewrite under the file's lock.
 
-Everything streams in ``chunk_size`` pieces (these logs can be large); the rewrite and the copy are atomic saves done
-under the file's own lock, so an append waits instead of landing in a file about to be replaced. A file that cannot be
-read or written, or a folder that cannot be listed, is listed in ``failed`` and no state file is written, so the next
-start tries again.
+The walk is the #618 repair's: every ``*.jsonl`` and rotated ``*.jsonl.N`` under the persona folder, symlinks skipped, the
+top-level ``state/`` folder left to the emotion engine (its queue is read by line position and appended under its own
+``state_lock``; its drain and ``read_changes`` repair their own lines, spec 4.6). New: the persona root's ``damaged_files/``,
+``backups/`` and ``recover-backup-<ts>/`` folders are skipped (``damaged_files.is_skipped_dir_name``, the one list, which holds
+copies that look live), and so are the pending queue's own files (the queue keeps its own damaged lines on every claim and drain).
 
-The file's ``file_lock(path)`` holds off the writers that go through ``append_jsonl``'s default lock. The emotion
-engine's change logs and queue under the top-level ``<persona_dir>/state/`` are appended under the engine's own
-``state_lock`` (and the queue is read by line position), so that folder is left to the engine and is not walked.
-Symlinked files are skipped, and a rewritten file and its backup keep the original's permission bits. State file
-``<persona_dir>/jsonl_nul_repair_state.json`` makes a finished repair a no-op.
+NUL step (4.2). A damaged line that holds NUL bytes is first cleared of them with the #618 filter (a run inside a line becomes one
+newline, so a record a run swallowed comes back whole). The pieces that then read replace the line; the whole original line is
+kept aside either way. [#838 s14 E4] The original bytes of every line the pass changes or removes are kept (4.2's last sentence,
+"keep-aside runs only when the line still fails after clearing", is not read as dropping the original of a repaired line).
+
+The fail-closed set (``damaged_files.is_fail_closed_jsonl``, #646, S75). In those files an ordinary damaged line is moved aside
+like anywhere else; a line that is valid JSON the parser cannot load is left in place, because the reader's abort on it is relied
+on by a caller that rewrites, deletes or takes a safety set from what it reads. That line's report is the reader's abort.
+
+Locks. The verdict is on a read under the file's append lock (so a line still being appended is never judged damaged), the
+keep-aside runs with NO persona-file lock held (its report row goes to ``heartbeats.log.jsonl``, which this pass also walks, and a
+file lock is not re-entrant), and the rewrite is a second locked re-read that must find only lines the keep-aside already holds.
+A session buffer (``active_conversations/<sid>.jsonl``) also needs the compaction marker, which compaction takes instead of the
+append lock, and the registry lock, in the order ``chat/rollover.py`` takes them: marker, registry lock, file lock. The marker is
+held across the three steps. A file whose marker another process holds, or that changed between the steps, is left for the next run.
+
+Accepted edges, each also in the commit message:
+- [#838 s14 E2] (4.1, A-25) a crash or a failed rewrite after the keep-aside leaves the damaged line in its file; the next run keeps
+  it aside again, into the file of its own stamp folder: one more folder, file, lock sidecar and row per run until the fault clears.
+- [#838 s14 E3] (4.4) a line damaged by an unclean stop is skipped by readers until the next completed maintenance run; each run
+  reads every candidate file and skips none because its size and modified time are unchanged (same-length damage the app did not
+  write would be missed by that test).
+- [#838 s14 E5] a rewritten file is normalised: blank and whitespace-only lines, a UTF-8 BOM and CRLF line ends go (the pass writes
+  the lines ``iter_jsonl_raw`` yields); no app writer writes them. The file keeps its permission bits.
+- [#838 s14 E6] a file whose filesystem refuses the lock or whose compaction marker is held is left for the next run: a persona
+  whose marker is always held, or whose filesystem refuses locks, is never repaired.
+- [#838 s14 E7] the change-log folder of spec 8.4 has no skip entry yet: its name constant arrives with the step that creates it.
+- [#838 s14 E9] a damaged file's lines are held in memory while it is rewritten (the #618 repair streamed in chunks), and the
+  unlocked scan of every candidate file runs on the maintenance thread with the pause hook asked between files only.
+- [#838 s14 E11] the keep-aside runs between two locked reads, so a file that changes in between is left for the next run, which
+  keeps the same lines aside again (the duplicate of E2).
+- [#838 s14 E12] while it reads, keeps aside and rewrites one damaged session buffer the pass holds the registry lock (a lock every
+  live-turn persist and rollover of every session takes); only a damaged session buffer reaches it, and the span is not bounded.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
-import stat
+from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO
 
-from brain.health.json_io import Recovery, read_json, write_json
-from brain.utils.atomic_write import save_stream_atomic
+from brain import dev_constants
+from brain.health.anomaly import BrainAnomaly
+from brain.health.json_io import Recovery, iter_jsonl_raw, keep_lines_aside, write_jsonl_bytes
+from brain.health.jsonl_reader import classify_line
+from brain.health.report import report_anomaly
+from brain.utils import file_ops
+from brain.utils.damaged_files import is_fail_closed_jsonl, is_skipped_dir_name
 from brain.utils.file_lock import file_lock
 
 logger = logging.getLogger(__name__)
-
-STATE_FILENAME = "jsonl_nul_repair_state.json"
-BACKUP_SUFFIX = ".pre-618"
 
 _ROTATED = re.compile(r".+\.jsonl\.\d+")
 _NL = 0x0A
 _NUL = re.compile(rb"\x00")
 _NOT_NUL = re.compile(rb"[^\x00]")
+_ACTIVE_FOLDER = "active_conversations"  # its files are the session buffers (compaction's marker, the registry lock)
+_FAILURE_DETAIL = 200
 
 
 @dataclass(frozen=True)
-class FileRepair:
-    runs: int
-    bytes_removed: int
-    backup: str  # posix path relative to the persona folder
+class PassReport:
+    """What one run did. ``kept_aside`` maps a file's path (relative to the persona folder, posix) to the number of its damaged lines
+    kept aside; ``failed`` lists files the pass could not repair (a folder that cannot be listed included), ``skipped`` files left
+    for the next run (a held compaction marker, a file that changed under the pass); ``paused`` is True when the pause hook
+    stopped the run, leaving the files after it for the next one."""
 
-
-@dataclass(frozen=True)
-class RepairReport:
     scanned: int
-    repaired: dict[str, FileRepair]
+    kept_aside: dict[str, int]
     failed: list[str]
-    done: bool
-
-
-def _open_for_read(path: Path) -> BinaryIO:
-    """The one place this module opens a file for reading (a seam for tests)."""
-    return path.open("rb")
-
-
-def _is_candidate(name: str) -> bool:
-    if BACKUP_SUFFIX in name or name.endswith(".gz"):
-        return False
-    return name.endswith(".jsonl") or _ROTATED.fullmatch(name) is not None
-
-
-def _has_nul(path: Path, chunk_size: int) -> bool:
-    with _open_for_read(path) as f:
-        while chunk := f.read(chunk_size):
-            if b"\0" in chunk:
-                return True
-    return False
+    skipped: list[str]
+    paused: bool
 
 
 class _NulFilter:
     """Streams bytes through, dropping NUL runs; the state carries across chunks."""
 
-    def __init__(self, out: BinaryIO) -> None:
+    def __init__(self, out: io.BytesIO) -> None:
         self._out = out
         self._last: int | None = None  # last byte written; None until something is
         self._before: int | None = None  # the byte before the current run
         self._in_run = False
         self._run_len = 0
-        self.runs = 0
-        self.bytes_removed = 0
 
     def _end_run(self, following: int | None, *, at_eof: bool) -> None:
-        self.runs += 1
-        self.bytes_removed += self._run_len
         self._in_run = False
         # A newline only where a run sat inside a line: not at the file start, not when a line break already borders it.
         if self._before is not None and self._before != _NL and (at_eof or following != _NL):
@@ -126,63 +136,174 @@ class _NulFilter:
             self._end_run(None, at_eof=True)
 
 
-def _backup_path(path: Path) -> Path:
-    candidate = path.with_name(path.name + BACKUP_SUFFIX)
-    n = 0
-    while candidate.exists():
-        n += 1
-        candidate = path.with_name(f"{path.name}{BACKUP_SUFFIX}.{n}")
-    return candidate
+def _is_candidate(name: str) -> bool:
+    return name.endswith(".jsonl") or _ROTATED.fullmatch(name) is not None
 
 
-def _repair_file(path: Path, chunk_size: int) -> tuple[int, int, Path]:
-    """Back up then rewrite ``path`` without its NULs, under its lock. Returns (runs, bytes_removed, backup)."""
-    stats = {"runs": 0, "removed": 0}
+def _clear_nul(text: str, failclosed: bool) -> list[str] | None:
+    """The NUL step (4.2) on one damaged line: the pieces of it that read after the NUL runs are cleared, in order (possibly none).
 
-    def copy_original(out: BinaryIO) -> None:
-        with _open_for_read(path) as src:
-            while chunk := src.read(chunk_size):
-                out.write(chunk)
-
-    def rewrite(out: BinaryIO) -> None:
-        flt = _NulFilter(out)
-        with _open_for_read(path) as src:
-            while chunk := src.read(chunk_size):
-                flt.feed(chunk)
-        flt.finish()
-        stats["runs"], stats["removed"] = flt.runs, flt.bytes_removed
-
-    with file_lock(path):
-        mode = stat.S_IMODE(os.stat(path).st_mode)
-        backup = _backup_path(path)
-        save_stream_atomic(backup, copy_original, mode=mode)
-        try:
-            save_stream_atomic(path, rewrite, mode=mode)
-        except OSError:
-            backup.unlink(missing_ok=True)  # a copy of a file that did not change
-            raise
-    return stats["runs"], stats["removed"], backup
+    ``None`` when a piece is a line the parser cannot load and the file is fail-closed: the caller leaves the whole line in place."""
+    out = io.BytesIO()
+    flt = _NulFilter(out)
+    flt.feed(text.encode("utf-8", "surrogateescape"))
+    flt.finish()
+    pieces: list[str] = []
+    for part in out.getvalue().split(b"\n"):
+        piece = part.decode("utf-8", "surrogateescape")
+        if not piece.strip():
+            continue
+        verdict = classify_line(piece)
+        if verdict.kind is None and verdict.data is not None:
+            pieces.append(piece)
+        elif failclosed and verdict.unloadable:
+            return None
+    return pieces
 
 
-def _state_path(persona_dir: Path) -> Path:
-    return persona_dir / STATE_FILENAME
+@dataclass(frozen=True)
+class _Plan:
+    kept: list[tuple[int, str]]  # (position among the lines read, text) of every line to keep aside: removed or replaced
+    out: list[str]  # the file's lines after the pass, in order
 
 
-def should_run_jsonl_nul_repair(persona_dir: Path) -> bool:
-    """False only when the state file reads as an object with ``"done": true``."""
+def _decide(lines: list[tuple[str, bool]], failclosed: bool) -> _Plan:
+    """What the pass does to a file read as ``(text, is_good)`` pairs: good lines stay; a damaged line is cleared of NUL bytes where
+    it has them, and kept aside (whole), its readable pieces taking its place; a line the parser cannot load stays where it is in a
+    fail-closed file."""
+    kept: list[tuple[int, str]] = []
+    out: list[str] = []
+    for position, (text, good) in enumerate(lines, start=1):
+        if good:
+            out.append(text)
+            continue
+        if failclosed and classify_line(text).unloadable:
+            out.append(text)  # [#838 s14 E1] #646: stays until its audit lands; the reader's abort is its report
+            continue
+        if "\0" in text:
+            pieces = _clear_nul(text, failclosed)
+            if pieces is None:
+                out.append(text)
+                continue
+            out.extend(pieces)
+        kept.append((position, text))
+    return _Plan(kept, out)
+
+
+def _read(path: Path) -> list[tuple[str, bool]]:
+    """Every line the reader yields, as ``(text, is_good)``; a read fault raises (a short list must never be rewritten)."""
+    return [(text, record is not None) for text, record in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True)]
+
+
+def _has_bad_line(path: Path) -> bool:
+    """The unlocked scan: whether any line is bad. It acts on nothing; a clean file takes no lock."""
+    return any(record is None for _text, record in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True))
+
+
+def _is_session_buffer(parts: tuple[str, ...]) -> bool:
+    return len(parts) == 2 and parts[0] == _ACTIVE_FOLDER and parts[1].endswith(".jsonl")
+
+
+@contextmanager
+def _marker(persona_dir: Path, parts: tuple[str, ...]) -> Iterator[bool]:
+    """The compaction marker of a session buffer, held for the file's whole step (compaction's rewrite takes this marker and not the
+    append lock). Yields False when another process holds it (the file is left for the next run). A name that is not a session id
+    has no compaction and takes no marker. Only a marker this call acquired is released: ``release_compaction_lock`` unlinks."""
+    if not _is_session_buffer(parts):
+        yield True
+        return
+    # lazy: brain.ingest.buffer pulls the ingest package
+    from brain.ingest.buffer import acquire_compaction_lock, release_compaction_lock
+
+    sid = parts[1][: -len(".jsonl")]
     try:
-        state = read_json(
-            _state_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
-        )
-    except Exception:  # noqa: BLE001 - an unreadable state means the repair has not provably finished
-        return True
-    return not (isinstance(state, dict) and state.get("done") is True)
+        got: bool | None = acquire_compaction_lock(persona_dir, sid)
+    except ValueError:
+        got = None  # not a session id
+    if got is None:
+        yield True
+        return
+    if not got:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        release_compaction_lock(persona_dir, sid)
 
 
-def run_jsonl_nul_repair(persona_dir: Path, *, chunk_size: int = 1 << 20) -> RepairReport:
-    scanned = 0
-    repaired: dict[str, FileRepair] = {}
-    failed: list[str] = []
+@contextmanager
+def _locked(path: Path, parts: tuple[str, ...]) -> Iterator[None]:
+    """The file's append lock (the ``file_lock`` sidecar every ``append_jsonl`` takes), the registry lock first for a session buffer
+    (``session_append_lock``'s documented order). Never the marker: that is held by the caller across all the steps."""
+    with ExitStack() as stack:
+        if _is_session_buffer(parts):
+            from brain.chat.session import registry_lock  # lazy: the chat package is heavy
+
+            stack.enter_context(registry_lock())
+        stack.enter_context(file_lock(path))
+        yield
+
+
+def _report_failure(persona_dir: Path, path: Path, exc: BaseException) -> None:
+    """One throttled failure row for a file the pass could not repair (spec 6.1); it never raises."""
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=path.name,
+            kind="io_fault",
+            action="alarmed_unrecoverable",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=f"{type(exc).__name__}: {exc}"[:_FAILURE_DETAIL],
+        ),
+        failure_of=path,
+    )
+
+
+def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[str, int]:
+    """One file's step. Returns ``(status, n)``: ``clean`` (nothing to do), ``repaired`` (``n`` damaged lines kept aside and the file
+    rewritten), ``skipped`` (left for the next run) or ``failed``."""
+    failclosed = is_fail_closed_jsonl(parts)
+    rowed = False
+    try:
+        if not _has_bad_line(path):
+            return "clean", 0
+        with _marker(persona_dir, parts) as free:
+            if not free:
+                return "skipped", 0
+            with _locked(path, parts):
+                plan = _decide(_read(path), failclosed)
+            if not plan.kept:
+                return "clean", 0  # only lines the pass leaves in place (#646), or the damage went while we waited
+            try:
+                keep_lines_aside(path, persona_dir, plan.kept)
+            except Exception:
+                rowed = True  # keep_lines_aside rows its own I/O faults (its refusal of a file outside the persona folder is unreachable here)
+                raise
+            with _locked(path, parts):
+                again = _decide(_read(path), failclosed)
+                if not again.kept:
+                    return "clean", 0  # nothing left to move, or the file is gone: nothing is written (a deleted file is not recreated)
+                if Counter(text for _p, text in again.kept) - Counter(text for _p, text in plan.kept):
+                    return "skipped", 0  # a damaged line that was not kept aside: not rewritten away, the next run takes it
+                st = file_ops.stat_path(path)
+                if st is None:
+                    return "clean", 0  # the file is gone: nothing is written (a deleted file is not recreated)
+                mode = st.mode  # the file keeps its permission bits, as the #618 repair kept them
+                data = "".join(line + "\n" for line in again.out).encode("utf-8", "surrogateescape")
+                write_jsonl_bytes(path, data, mode=mode)
+            return "repaired", len(plan.kept)
+    except Exception as exc:  # noqa: BLE001 - one file never stops the files after it; reported below, the locks are released
+        logger.warning("jsonl pass: cannot repair %s: %s", "/".join(parts), exc, exc_info=True)
+        if not rowed:
+            _report_failure(persona_dir, path, exc)
+        return "failed", 0
+
+
+def _candidates(persona_dir: Path, failed: list[str]) -> Iterator[Path]:
+    from brain.memory.pending import QUEUE_FILE_NAMES  # lazy: the queue module is heavy
 
     def unlistable(exc: OSError) -> None:
         folder = Path(exc.filename) if exc.filename else persona_dir
@@ -190,49 +311,50 @@ def run_jsonl_nul_repair(persona_dir: Path, *, chunk_size: int = 1 << 20) -> Rep
             rel = folder.relative_to(persona_dir).as_posix()
         except ValueError:
             rel = folder.as_posix()
-        logger.warning("jsonl_nul_repair: cannot list %s: %s", rel, exc)
+        logger.warning("jsonl pass: cannot list %s: %s", rel, exc)
         failed.append(rel)
 
     for root, dirs, files in os.walk(persona_dir, onerror=unlistable):
+        at_root = Path(root) == persona_dir
         dirs.sort()
-        if Path(root) == persona_dir and "state" in dirs:
-            dirs.remove("state")  # the emotion engine's own logs and queue: its state_lock, not ours
+        if at_root:
+            # the emotion engine's own logs and queue are its state_lock's, not ours (spec 4.6)
+            dirs[:] = [d for d in dirs if d != dev_constants.EMOTION_STATE_DIR and not is_skipped_dir_name(d)]
         for name in sorted(files):
-            if not _is_candidate(name):
+            if not _is_candidate(name) or (at_root and name in QUEUE_FILE_NAMES):
                 continue
-            path = Path(root) / name
-            if os.path.islink(path):
-                continue  # never follow or replace a link
-            rel = path.relative_to(persona_dir).as_posix()
-            scanned += 1
-            try:
-                if not _has_nul(path, chunk_size):
-                    continue
-                runs, removed, backup = _repair_file(path, chunk_size)
-            except OSError as exc:
-                logger.warning("jsonl_nul_repair: cannot repair %s: %s", rel, exc)
-                failed.append(rel)
-                continue
-            backup_rel = backup.relative_to(persona_dir).as_posix()
-            repaired[rel] = FileRepair(runs=runs, bytes_removed=removed, backup=backup_rel)
-            logger.info(
-                "jsonl_nul_repair: repaired %s (%d runs, %d bytes removed; original kept as %s)",
-                rel, runs, removed, backup_rel,
-            )
-    done = not failed
+            yield Path(root) / name
+
+
+def run_jsonl_nul_repair(persona_dir: Path, *, should_pause: Callable[[], bool] | None = None) -> PassReport:
+    """Run the pass over the persona folder (spec 4.4). ``should_pause`` is the maintenance job's pause hook, asked between files
+    (never before the first, and with no lock held); when it says stop the run ends there with ``paused`` set and the rest is left
+    for the next run."""
+    persona_dir = Path(persona_dir)
+    scanned = 0
+    kept_aside: dict[str, int] = {}
+    failed: list[str] = []
+    skipped: list[str] = []
+    paused = False
+    for path in _candidates(persona_dir, failed):
+        if os.path.islink(path):
+            continue  # never follow or replace a link
+        if scanned and should_pause is not None and should_pause():
+            paused = True
+            break
+        parts = path.relative_to(persona_dir).parts
+        rel = "/".join(parts)
+        scanned += 1
+        status, n = _repair_one(persona_dir, path, parts)
+        if status == "repaired":
+            kept_aside[rel] = n
+            logger.info("jsonl pass: repaired %s (%d damaged line(s) kept aside)", rel, n)
+        elif status == "failed":
+            failed.append(rel)
+        elif status == "skipped":
+            skipped.append(rel)
     logger.info(
-        "jsonl_nul_repair: scanned %d files, repaired %d, failed %d", scanned, len(repaired), len(failed)
+        "jsonl pass: scanned %d files, repaired %d, failed %d, skipped %d%s",
+        scanned, len(kept_aside), len(failed), len(skipped), ", paused" if paused else "",
     )
-    if done:
-        write_json(
-            _state_path(persona_dir),
-            {
-                "done": True,
-                "completed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "repaired": {
-                    rel: {"runs": r.runs, "bytes_removed": r.bytes_removed, "backup": r.backup}
-                    for rel, r in repaired.items()
-                },
-            },
-        )
-    return RepairReport(scanned=scanned, repaired=repaired, failed=failed, done=done)
+    return PassReport(scanned=scanned, kept_aside=kept_aside, failed=failed, skipped=skipped, paused=paused)

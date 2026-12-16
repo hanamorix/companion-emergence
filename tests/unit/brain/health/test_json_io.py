@@ -208,10 +208,12 @@ def test_cj3_parse_lines_default_still_skips(caplog) -> None:
     from brain.health.jsonl_reader import _parse_lines
 
     data = b'{"a": 1}\nnot json\n[1]\n{"b": "caf\xff"}\n{"c": 3}\n'
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG):
         got = list(_parse_lines(_wrap(data), Path("x.jsonl")))
     assert got == [{"a": 1}, {"c": 3}]
-    assert len(caplog.records) == 3
+    skipped = [r for r in caplog.records if "skipping" in r.getMessage()]
+    # #838 4.3: each bad line is logged, the first of the file as a WARNING and the rest at DEBUG (once per file per 6 hours)
+    assert [r.levelno for r in skipped] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -1898,11 +1900,14 @@ def test_cj1_bad_lines_are_skipped_one_warning_each_and_neighbours_survive(
     p.write_bytes(
         b'{"a": 1}\n\n   \nnot json\n[1, 2]\n{"b": "caf\xff"}\n' + long_bad + b'\n{"c": 3}\n'
     )
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG):
         got = jio.read_jsonl(p)
     assert got == [{"a": 1}, {"c": 3}]
-    msgs = [r.getMessage() for r in caplog.records]
+    skipped = [r for r in caplog.records if "skipping" in r.getMessage()]
+    msgs = [r.getMessage() for r in skipped]
     assert len(msgs) == 4
+    # #838 4.3: one WARNING per file per 6 hours, the other bad lines of the file at DEBUG
+    assert [r.levelno for r in skipped] == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.DEBUG]
     for needle in ("line 4", "line 5", "line 6", "line 7"):
         assert any(needle in m and str(p) in m for m in msgs), needle
     assert all(len(m) < 700 for m in msgs)  # previews are capped at 201 characters

@@ -1076,6 +1076,26 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
         scope=("brain/memory/pending.py",),
     ),
+    # --- the JSONL pass replaces the one-time NUL repair (#838 step 14) ----------------------------------------------------
+    Removed(
+        names=(
+            "should_run_jsonl_nul_repair",
+            "_jsonl_nul_repair_should_run",
+            "_jsonl_nul_repair_run",
+            "BACKUP_SUFFIX",
+            "_has_nul",
+            "_backup_path",
+            "jsonl_nul_repair_state",
+        ),
+        why="the #618 NUL repair ran once at start-up and kept a .pre-618 copy and a run-once marker; the JSONL pass (health/jsonl_nul_repair.run_jsonl_nul_repair) runs at each maintenance run, keeps a damaged line aside under damaged_files/ and has neither the copy nor the marker (files an older version left on disk are not touched)",
+        ref="#838 step 14 (draft PR #881), spec 4.4, A-5",
+    ),
+    Removed(
+        names=("save_stream_atomic",),
+        why="the streaming atomic save had one production caller, the #618 repair's .pre-618 copy and rewrite; the pass rewrites with json_io.write_jsonl_bytes, so the helper had no caller left",
+        ref="#838 step 14 (draft PR #881), spec 4.4",
+        kind="code",
+    ),
 )
 
 

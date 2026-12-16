@@ -19,6 +19,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+from brain.utils.log_throttle import warn_throttled
+
 logger = logging.getLogger(__name__)
 
 
@@ -76,6 +78,14 @@ class LineVerdict(NamedTuple):
     kind: str | None
     detail: str
     exc: BaseException | None
+
+    @property
+    def unloadable(self) -> bool:
+        """Whether this is a line that is valid JSON the parser cannot load (an integer past the interpreter's digit limit, nesting
+        past the recursion limit): kind ``json`` whose exception is not a ``json.JSONDecodeError``. The one test of the abort
+        ``_parse_lines`` makes on such a line (#646) and of the lines the JSONL pass leaves in place in the fail-closed files
+        (#838 4.4), so the two cannot drift apart."""
+        return self.kind == "json" and not isinstance(self.exc, json.JSONDecodeError)
 
     @property
     def reason(self) -> str | None:
@@ -144,7 +154,7 @@ def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) 
             if verdict.data is not None:
                 yield verdict.data
             continue
-        if verdict.kind == "json" and not isinstance(verdict.exc, json.JSONDecodeError):
+        if verdict.unloadable:
             # A known, deliberate abort, to be fixed later (#646): one such line stops the whole read. These readers
             # always stopped here; they now say so with a named error instead of the parser's bare exception.
             # Skipping the line is not safe yet: callers that rewrite, delete or take a safety set from what they
@@ -157,29 +167,42 @@ def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) 
             raise UnloadableJsonlLineError(line_index, reason, path) from verdict.exc
         if strict:
             raise JsonlLineError(line_index, verdict.reason or "", path) from verdict.exc
+        # [#838 s14 E8] each warning is at most once per file per 6 hours (spec 4.3), under one key per file that
+        # `json_io._stream_raw` shares; the other bad lines of the file go to DEBUG. An in-memory parse with the default source
+        # `<memory>` shares one key for all such parses.
+        key = f"jsonl:{path}:bad_line"
         if verdict.kind == "utf8":
-            logger.warning(
+            warn_throttled(
+                logger,
+                key,
                 "skipping malformed jsonl line %d in %s: invalid UTF-8 (%s) | content: %r",
                 line_index,
                 path,
                 verdict.detail,
                 raw.encode("utf-8", "surrogateescape").decode("utf-8", "replace")[:201],
+                exc_info=False,
             )
         elif verdict.kind == "json":
-            logger.warning(
+            warn_throttled(
+                logger,
+                key,
                 "skipping malformed jsonl line %d in %s: %s | content: %r",
                 line_index,
                 path,
                 verdict.detail,
                 verdict.text[:201],
+                exc_info=False,
             )
         else:
-            logger.warning(
+            warn_throttled(
+                logger,
+                key,
                 "skipping non-dict jsonl line %d in %s (value type=%s) | content: %r",
                 line_index,
                 path,
                 verdict.detail,
                 verdict.text[:201],
+                exc_info=False,
             )
 
 
@@ -195,10 +218,10 @@ def iter_jsonl_skipping_corrupt(path: Path) -> Iterator[dict]:
 
     Per-line resilience: a single corrupt line never invalidates the
     lines around it, except a line the JSON parser cannot load (see
-    :func:`_parse_lines`), which stops the read. Each skipped line emits a warning that includes
-    the line number, the file path, the parse exception, and a 200-
-    char preview of the bad content — enough for a human to find and
-    quarantine the line.
+    :func:`_parse_lines`), which stops the read. A skipped line is warned about, at most once
+    per file per 6 hours per process (the others of that file are logged at DEBUG); the warning
+    includes the line number, the file path, the parse exception, and a 200-char preview of the
+    bad content — enough for a human to find the line. The JSONL pass (#838 4.4) moves it out of the file.
 
     Non-dict JSON (lists, scalars, null) is skipped because the JSONL
     contract every caller assumes is "one dict per line." Audit

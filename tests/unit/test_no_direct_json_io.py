@@ -1129,7 +1129,6 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/felt_time/state.py",
         "brain/files/protected_memory.py",
         "brain/health/attempt_heal.py",
-        "brain/health/jsonl_nul_repair.py",
         "brain/health/soul_candidate_repair.py",
         "brain/health/walker.py",
         "brain/ingest/pipeline.py",

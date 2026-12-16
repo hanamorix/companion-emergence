@@ -32,7 +32,10 @@ Use these for every JSON/JSONL read or write; do not call json.load/open/os.repl
 | `iter_jsonl_reversed` | brain/health/json_io.py:1187 | Yield the dict records of a .jsonl file from the last line back, reading only as far back as the caller goes (for "the newest row that matches"); a bad line is skipped with a throttled warning naming its position from the end; a missing file yields nothing; a .gz path raises ValueError. |
 | `append_jsonl` | brain/health/json_io.py:1247 | Append dict records as JSONL in one write under the file lock; starts with a newline if the file ends in a torn line; returns bytes written. |
 | `write_jsonl` | brain/health/json_io.py:1314 | Atomically replace a JSONL file with the given records (same writer as write_json). |
-| `write_jsonl_bytes` | brain/health/json_io.py | Atomically replace a JSONL file with bytes written exactly as given (lines kept as `iter_jsonl_raw` read them, valid UTF-8 or not); must end in a newline; raises on a fault with the file as it was. |
+| `write_jsonl_bytes` | brain/health/json_io.py | Atomically replace a JSONL file with bytes written exactly as given (lines kept as `iter_jsonl_raw` read them, valid UTF-8 or not); must end in a newline; takes the new file's permission bits (`mode`); raises on a fault with the file as it was. |
+| `is_fail_closed_jsonl` | brain/utils/damaged_files.py | The one list of the JSONL files in which the JSONL pass leaves a line the parser cannot load in place (#646: their reader's abort is relied on); beside `is_skipped_dir_name`, the one list of folders the JSONL pass and the database walk skip. |
+| `LineVerdict.unloadable` | brain/health/jsonl_reader.py | Whether a `classify_line` verdict is a line that is valid JSON the parser cannot load (over-long integer, nesting past the recursion limit): the one test of the abort `_parse_lines` makes (#646) and of the lines the JSONL pass leaves in place in the fail-closed files. |
+| `QUEUE_FILE_NAMES` | brain/memory/pending.py | The pending queue's four files at the persona root, one tuple: the JSONL pass skips each (the queue keeps its own damaged lines). |
 | `read_jsonl_from` | brain/health/json_io.py:1079 | Read a JSONL file from a line position: skip the first `start_line` complete lines, return each later complete line as a `JsonlRecord` (line number, object or bad-line reason) and `end_line`, the position to pass next time; a torn last line is left for the next read. Streams the file line by line (one pass; only the returned records are held). |
 | `JsonlRecord` (class) | brain/health/json_io.py:1059 | One line from read_jsonl_from: `line` (1-based), `data` (the object, or None for a bad line) and `reason` (why it is bad, never the line's content). |
 | `JsonlRead` (class) | brain/health/json_io.py:1072 | Result of read_jsonl_from: `records` and `end_line` (the number of complete lines in the file). |
@@ -63,7 +66,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `delete_tree` | brain/utils/file_ops.py:121 | Delete a folder and its content with the retry; a missing folder is not an error; a file or a symbolic link is refused, never followed. |
 | `list_dir` | brain/utils/file_ops.py:131 | The sorted names of the entries in a folder; a missing folder is `[]` and is not created. |
 | `PathStat` (class) | brain/utils/file_ops.py:139 | One `os.stat` of a path: inode, mtime_ns, size, is_file, is_dir, and a `key` property equal to stat_key. |
-| `stat_path` | brain/utils/file_ops.py:154 | One `os.stat` of a path as a PathStat, or None if the path is missing; any other OSError raises. The accessor for exists, size, file-or-folder and a cache's currency key. |
+| `stat_path` | brain/utils/file_ops.py:154 | One `os.stat` of a path as a PathStat, or None if the path is missing; any other OSError raises. The accessor for exists, size, file-or-folder, the permission bits (`mode`) and a cache's currency key. |
 
 ### `brain/utils/atomic_write.py`
 
@@ -72,7 +75,6 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `fsync_dir` | brain/utils/atomic_write.py:224 | fsync a directory so a new or renamed entry is durable; POSIX only, best effort, never fails a save. |
 | `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. |
 | `save_bytes_atomic` | brain/utils/atomic_write.py:334 | Atomic raw-bytes save: unique temp in the same directory, optional mode and fsync, one retried replace; the .bak1..N chain of `save_with_backup_text` on request (`keep_backups`, `backup_count`, `backup_mode`), none by default. |
-| `save_stream_atomic` | brain/utils/atomic_write.py:332 | Atomic save of a payload a callback writes into the temp piece by piece (`write(fh)`), so a large file is never held in memory; same temp, fsync, retried replace and directory fsync as the bytes writer. |
 | `save_blob_once` | brain/utils/atomic_write.py:350 | Write a content-addressed blob once; skips if the target exists and tolerates a concurrent writer of the same content (used by images and file_store). |
 
 ### `brain/utils/file_lock.py`

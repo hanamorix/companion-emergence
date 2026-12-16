@@ -3,7 +3,9 @@
 One function builds the path of a kept-aside file: ``<persona>/damaged_files/<stamp>/<the file's path relative to the
 persona folder>``. The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
 copy, a backup) are constants in ``brain.dev_constants`` (``DAMAGED_FILES_DIRNAME``, ``RECOVER_BACKUP_PREFIX``,
-``BACKUPS_DIRNAME``), and ``is_skipped_dir_name`` is the one list the JSONL pass and the database walk read.
+``BACKUPS_DIRNAME``), and ``is_skipped_dir_name`` is the one list the JSONL pass and the database walk read. Beside it,
+``is_fail_closed_jsonl`` is the one list of the JSONL files in which the pass leaves a line the parser cannot load where it is
+(#646).
 
 Accepted edge (#838 5.1, P4): ``is_skipped_dir_name`` compares names folded to lower case on every filesystem, not only on
 case-insensitive ones, so a folder named ``Backups`` is skipped on a case-sensitive filesystem too. The persona folder holds
@@ -86,6 +88,44 @@ def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0)
         destination = destination.with_name(f"{destination.name}-{attempt}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     return destination
+
+
+#: The persona-root JSONL files whose reader aborts on a line the parser cannot load and relies on that abort, because it rewrites,
+#: deletes or takes a safety set from what it reads (#646, spec 4.4, S75): ``soul_candidates.jsonl`` (the forgetting pass's and the
+#: dedup sweep's exemptions, the soul review's and ``soul_candidate_repair``'s rewrite), ``consolidation_archive.jsonl`` (the merge
+#: targets that exempt a memory from forgetting), ``forgotten_memories.jsonl`` (the graveyard), ``removed_arcs.jsonl`` (the grace gate
+#: against re-creating a removed arc), ``initiate_audit.jsonl`` and
+#: ``initiate_candidates.jsonl`` (each rewritten whole from its read). The two folders are the ingest session buffers and archives
+#: (compaction rewrites from ``read_session``, ingest advances its cursor on it, a buffer that reads empty is deleted).
+_FAIL_CLOSED_ROOT_FILES = frozenset(
+    {
+        "soul_candidates.jsonl",
+        "consolidation_archive.jsonl",
+        "forgotten_memories.jsonl",
+        "removed_arcs.jsonl",
+        "initiate_audit.jsonl",
+        "initiate_candidates.jsonl",
+    }
+)
+_FAIL_CLOSED_FOLDERS = frozenset({"active_conversations", "archived_conversations"})
+
+
+def is_fail_closed_jsonl(parts: tuple[str, ...]) -> bool:
+    """Whether the JSONL file at this path (the parts of its path relative to the persona folder) is in the fail-closed set of the
+    JSONL pass (spec 4.4): in it the pass moves an ordinary damaged line aside like anywhere else, and leaves in place only a line
+    that is valid JSON the parser cannot load, so the reader's abort stays that line's report until #646's audit lands.
+
+    The set is one list, here beside the skip list. The builder's audit (#838 step 14) read the context of every
+    ``recover=Recovery.RAISE`` JSONL read under ``brain/`` and found these callers; a reader added later that rewrites, deletes or
+    takes a safety set from a JSONL file adds its name here.
+
+    Accepted edge [#838 s14 E1] (spec 4.4, S75, #646): a valid-JSON line the parser cannot load (an integer of more than 4,300
+    digits, nesting past the recursion limit) stays in these files; an app-written file should never hold one. The audit that built
+    the list read the context of each such read, not every downstream use of what it returns.
+    """
+    if len(parts) == 1:
+        return parts[0] in _FAIL_CLOSED_ROOT_FILES
+    return len(parts) == 2 and parts[0] in _FAIL_CLOSED_FOLDERS and parts[1].endswith(".jsonl")
 
 
 def is_skipped_dir_name(name: str) -> bool:

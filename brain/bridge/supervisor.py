@@ -86,13 +86,8 @@ from brain.engines import interest_sweep, research_recovery
 from brain.felt_time import FeltTime, TickContext
 from brain.felt_time.lived_age import IntensityDrivers
 from brain.forgetting import run_pass as forgetting_run_pass
+from brain.health import jsonl_nul_repair as _jsonl_pass
 from brain.health.json_io import Recovery, iter_jsonl
-from brain.health.jsonl_nul_repair import (
-    run_jsonl_nul_repair as _jsonl_nul_repair_run,
-)
-from brain.health.jsonl_nul_repair import (
-    should_run_jsonl_nul_repair as _jsonl_nul_repair_should_run,
-)
 from brain.health.log_rotation import (
     rotate_age_archive_yearly,
     rotate_rolling_size,
@@ -395,14 +390,6 @@ def run_folded(
         if pending_reconcile_interval_s is not None
         else None
     )
-
-    # One-shot startup (#618): remove the NUL runs an unclean stop left in JSONL
-    # files. Provider-free, and first so every later one-shot reads clean logs.
-    try:
-        if _jsonl_nul_repair_should_run(persona_dir):
-            _jsonl_nul_repair_run(persona_dir)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("jsonl NUL repair failed during startup: %s", exc)
 
     # One-shot startup: run the attunement backfill if this is a first-launch
     # (≥10 user turns + no completed backfill_state.json). Wrapped in
@@ -1389,6 +1376,21 @@ def _build_gated_jobs(
                 _sidecar_sweep.sweep_stale_sidecars(persona_dir, now=datetime.now(UTC))
             except Exception:
                 logger.exception("supervisor sidecar sweep raised")
+            # The JSONL pass (#838 4.4): moves the damaged lines readers skip out of the files, last so that a pause of it cannot skip
+            # the sweeps above, and inside a slot of its own because the pause hook runs the heartbeat hook with `holds_slot=True`.
+            # [#838 s14 E10] it has no resume position: a PAUSED job runs forgetting, narrative and the sweeps again next tick and
+            # the pass starts at its first file, so a persona whose files cannot be scanned in one idle window never advances the
+            # cadence until a window is long enough; with no slot free the job is PAUSED too.
+            with cli_throttle.background_slot() as pass_slot:
+                if not pass_slot:
+                    return JobOutcome.PAUSED
+                try:
+                    pass_report = _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
+                except Exception:
+                    logger.exception("supervisor JSONL pass raised")
+                    pass_report = None
+            if pass_report is not None and pass_report.paused:
+                return JobOutcome.PAUSED
             return JobOutcome.COMPLETED
 
         jobs.append(

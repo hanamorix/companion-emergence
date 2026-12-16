@@ -70,6 +70,9 @@ _SETTLED_FILENAME = "pending_candidates.settled.jsonl"
 # which the alarm still reads (6.3, a literal in alarm.py) and the JSONL pass skips; nothing writes the root file any more
 # ([#838 s13 E6]: neither read nor moved here).
 _DAMAGED_FILENAME = "pending_candidates.damaged.jsonl"
+# The queue's files at the persona root, as one list: the JSONL pass (#838 4.4) skips each of them, because the queue repairs its own
+# damaged lines on every claim and drain (the older root damaged file is among them: it is never read or moved).
+QUEUE_FILE_NAMES = (_QUEUE_FILENAME, _PROCESSING_FILENAME, _SETTLED_FILENAME, _DAMAGED_FILENAME)
 
 # Types that BYPASS the gate and are written straight to memories.db. Everything
 # else produced at an automatic write site is enqueued. Denylist (not allowlist)

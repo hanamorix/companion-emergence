@@ -41,13 +41,15 @@ def _file(tmp_path: Path, *lines: bytes) -> Path:
 
 
 def _messages(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    """Every skipped-line message, in order. #838 4.3 throttles them: the first of a file is a WARNING, the rest are DEBUG, so the
+    tests read at DEBUG level and the texts are what they pinned before."""
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("skipping")]
 
 
 @_PINNED
 def test_iter_jsonl_warning_texts(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     path = _file(tmp_path, GOOD, BAD_JSON, NOT_OBJECT, BAD_UTF8)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG):
         assert list(jio.iter_jsonl(path)) == [{"a": 1}]
     msgs = _messages(caplog)
     assert msgs == [
@@ -60,7 +62,7 @@ def test_iter_jsonl_warning_texts(tmp_path: Path, caplog: pytest.LogCaptureFixtu
 @_PINNED
 def test_skipping_corrupt_reader_has_the_same_warning_texts(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     path = _file(tmp_path, BAD_JSON, NOT_OBJECT, BAD_UTF8, GOOD)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG):
         assert list(iter_jsonl_skipping_corrupt(path)) == [{"a": 1}]
     assert len(_messages(caplog)) == 3
     assert "Expecting value" in _messages(caplog)[0] and "value type=list" in _messages(caplog)[1]
@@ -70,7 +72,7 @@ def test_skipping_corrupt_reader_has_the_same_warning_texts(tmp_path: Path, capl
 @_PINNED
 def test_iter_jsonl_raw_warning_texts(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     path = _file(tmp_path, BAD_JSON, NOT_OBJECT, BAD_UTF8, GOOD)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG):
         assert list(jio.iter_jsonl_raw(path)) == [('{"a": 1}', {"a": 1})]
     assert _messages(caplog) == [
         f"skipping malformed jsonl line 1 in {path}: malformed JSON (Expecting value: line 1 column 1 (char 0)) | content: 'nope'",

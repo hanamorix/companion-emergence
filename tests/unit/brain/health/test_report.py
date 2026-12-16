@@ -311,7 +311,14 @@ _REPORT_IMPORT = re.compile(
     re.MULTILINE,
 )
 _WRITER_HOMES = ("brain/health/report.py", "brain/health/json_io.py")  # the one appender, and the module that defines the appenders
-_MAY_IMPORT_REPORT = ("brain/health/json_io.py", "brain/engines/heartbeat.py", "brain/cli.py")
+# json_io (its repair rows), the heartbeat engine and the CLI (the old appenders), and the JSONL pass (#838 step 14: the failure row
+# of a file it could not repair, spec 6.1; its keep-aside rows are written by json_io)
+_MAY_IMPORT_REPORT = (
+    "brain/health/json_io.py",
+    "brain/engines/heartbeat.py",
+    "brain/cli.py",
+    "brain/health/jsonl_nul_repair.py",
+)
 
 
 def _appends_to_the_alarm_log(sources) -> list[str]:
@@ -342,7 +349,7 @@ def test_no_module_but_the_report_appends_to_the_alarm_log():
     assert _appends_to_the_alarm_log(brain_sources()) == []
 
 
-def test_only_the_three_callers_import_the_report():
+def test_only_the_named_callers_import_the_report():
     assert sorted(_imports_the_report(brain_sources())) == sorted(_MAY_IMPORT_REPORT)
 
 

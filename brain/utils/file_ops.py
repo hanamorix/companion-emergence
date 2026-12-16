@@ -145,13 +145,15 @@ def list_dir(folder: str | Path) -> list[str]:
 
 
 class PathStat(NamedTuple):
-    """One ``os.stat`` of a path: the three fields of :func:`stat_key` and whether it is a regular file or a folder."""
+    """One ``os.stat`` of a path: the three fields of :func:`stat_key`, whether it is a regular file or a folder, and its permission
+    bits (``mode``, ``stat.S_IMODE``; 0 only on a value built by hand without it)."""
 
     inode: int
     mtime_ns: int
     size: int
     is_file: bool
     is_dir: bool
+    mode: int = 0
 
     @property
     def key(self) -> tuple[int, int, int]:
@@ -169,4 +171,4 @@ def stat_path(path: str | Path) -> PathStat | None:
         st = os.stat(path)
     except FileNotFoundError:
         return None
-    return PathStat(*stat_key(st), stat.S_ISREG(st.st_mode), stat.S_ISDIR(st.st_mode))
+    return PathStat(*stat_key(st), stat.S_ISREG(st.st_mode), stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))

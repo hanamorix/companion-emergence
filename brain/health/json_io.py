@@ -39,7 +39,9 @@ Writing: :func:`write_json` (atomic, optional ``.bak`` chain, optional verify-af
 :func:`iter_jsonl`, :func:`read_jsonl`, :func:`read_jsonl_tail`, :func:`iter_jsonl_reversed` (rows from the last line back,
 for a reader that wants the newest matching row and stops there), :func:`parse_jsonl`. A reader that must not lose a damaged
 line because its caller rewrites the file uses :func:`read_keeping_damaged`, which keeps each damaged line aside under
-``damaged_files/<stamp>/`` of the persona folder first (:func:`keep_lines_aside`, #838 spec 4.1).
+``damaged_files/<stamp>/`` of the persona folder first (:func:`keep_lines_aside`, #838 spec 4.1). A plain read only skips a damaged
+line (the warning is throttled, once per file per 6 hours); the JSONL pass (``health/jsonl_nul_repair``, #838 4.4) moves such lines
+out of the files at each maintenance run, with the same step.
 
 Output is always UTF-8 and pure ASCII (``ensure_ascii``): a torn write cannot cut a
 multi-byte character (#433), a raw U+2028 cannot split a line for a ``splitlines()`` reader,
@@ -1300,7 +1302,7 @@ def iter_jsonl_raw(
     For a caller that re-writes the lines it read and must not re-serialise them (log rotation) or that must
     still see a line it cannot parse (``recall_diagnostics._prune`` removes it). Blank lines are never yielded.
     With ``bad_lines=True`` a line that cannot be used (malformed, invalid UTF-8, not an object) is yielded as
-    ``(text, None)`` after its usual warning; otherwise it is only skipped. ``strict`` and ``recover`` behave
+    ``(text, None)`` after its usual warning (at most once per file per 6 hours, #838 4.3); otherwise it is only skipped. ``strict`` and ``recover`` behave
     as in :func:`iter_jsonl`, except for a line the JSON parser cannot load: this reader skips it (strict: ``JsonFileError``).
     """
     path = _as_path(path)
@@ -1353,9 +1355,14 @@ def _stream_raw(
                 if verdict.kind == "utf8"
                 else verdict.text
             )
-            logger.warning(
+            # [#838 s14 E8] at most once per file per 6 hours (spec 4.3), under the key `_parse_lines` shares, so one file warns once
+            # however it is read; the pass moves the line aside at the next maintenance run.
+            warn_throttled(
+                logger,
+                f"jsonl:{source}:bad_line",
                 "skipping malformed jsonl line %d in %s: %s | content: %r",
                 line_index, source, reason, shown[:_PREVIEW],
+                exc_info=False,
             )
             if bad_lines:
                 yield verdict.text, None
@@ -1788,13 +1795,14 @@ def write_jsonl(
     )
 
 
-def write_jsonl_bytes(path: Path, data: bytes, *, fsync: bool = True) -> None:
+def write_jsonl_bytes(path: Path, data: bytes, *, fsync: bool = True, mode: int | None = None) -> None:
     """Atomically replace a JSONL file with ``data``, written exactly as given: bytes that need not be valid UTF-8.
 
     For a caller that rewrites a file's lines as :func:`iter_jsonl_raw` read them (a line it could not parse, kept in place):
     that text re-encoded with ``"utf-8", "surrogateescape"`` is the original bytes, which :func:`write_jsonl` would refuse
     (it decodes its payload as UTF-8). ``data`` must end with a newline (a half line would fuse with the next record). The
     replace is atomic and, with ``fsync``, durable; a failure raises ``OSError`` and leaves the file as it was. No backup chain.
-    Data that does not end with a newline raises ``ValueError`` before anything is written.
+    Data that does not end with a newline raises ``ValueError`` before anything is written. ``mode`` is the permission bits the
+    new file is created with (a caller replacing a file keeps the old file's bits by passing them); None leaves the default.
     """
-    save_bytes_atomic(_as_path(path), _payload(data), fsync=fsync)
+    save_bytes_atomic(_as_path(path), _payload(data), fsync=fsync, mode=mode)
