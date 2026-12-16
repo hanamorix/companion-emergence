@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from brain.bridge import cli_throttle
 from brain.chat import pass2_queue
 from tests.thread_support import finish_threads
@@ -228,6 +230,22 @@ class TestPersistence:
 
         on_disk = json.loads(path.read_text())
         assert on_disk == [record]
+
+    @pytest.mark.no_base_failure(reason="pin: the read and the unchained save are as before the backup chain was added, so this passes on origin/main by design")
+    def test_a_damaged_queue_file_reads_as_empty_and_the_next_save_replaces_it(self, tmp_path):
+        """The queue keeps no backup copy (#838 spec 7.2), so a torn file has nothing to restore from. What this pins, and any later repair
+        of a damaged file keeps: the queue reads as empty, the next save writes a valid file holding only the new item, and no ``.bak`` file appears."""
+        import json
+
+        path = tmp_path / "pass2_queue.json"
+        path.write_bytes(b'[{"id": "a", "kind": "x"}, {"id"')
+        assert pass2_queue.queue_length(tmp_path) == 0
+
+        record = {"id": pass2_queue.new_record_id(), "kind": "test_probe"}
+        pass2_queue.enqueue(record, persona_dir=tmp_path)
+
+        assert json.loads(path.read_bytes()) == [record]
+        assert list(tmp_path.glob("pass2_queue.json.bak*")) == []
 
     def test_item_removed_only_after_processing(self, tmp_path):
         """S64: peek shows the item present until AFTER it's dispatched."""

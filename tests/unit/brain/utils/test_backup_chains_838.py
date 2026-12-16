@@ -170,14 +170,27 @@ def test_c3_zero_with_a_backup_mode_still_sets_the_mode_on_the_one_backup(tmp_pa
 # --- the 7.2 writers --------------------------------------------------------------------------------------------------
 
 
-def test_c5_the_pass2_queue_keeps_the_chain_on_enqueue_and_on_pop(tmp_path: Path) -> None:
+def test_the_pass2_queue_save_makes_no_backup_file(tmp_path: Path) -> None:
+    """The owner chose no backup copy for the pass-2 queue (#838 spec 7.2): its save is on the reply path, so every save is the plain atomic write.
+
+    After each enqueue and after a pop the folder holds only the queue file and its lock sidecar: no ``.bak`` of any number and no copy under any other name.
+    """
     from brain.chat import pass2_queue
 
     path = tmp_path / "pass2_queue.json"
-    history = drive(path, lambda i: pass2_queue.enqueue({"id": f"r{i}", "kind": "probe"}, persona_dir=tmp_path))
+    allowed = {"pass2_queue.json", "pass2_queue.json.lock"}
+
+    def check(ids: list[str]) -> None:
+        assert {p.name for p in tmp_path.iterdir()} <= allowed
+        assert [r["id"] for r in json.loads(path.read_bytes())] == ids
+
+    ids: list[str] = []
+    for i in range(N + 2):
+        pass2_queue.enqueue({"id": f"r{i}", "kind": "probe"}, persona_dir=tmp_path)
+        ids.append(f"r{i}")
+        check(ids)
     pass2_queue._pop_by_id_locked(tmp_path, "r0")
-    history.append(path.read_bytes())
-    assert_chain(path, history)
+    check(ids[1:])
 
 
 def test_c6_a_pending_record_keeps_its_chain_and_the_listings_ignore_the_backups(tmp_path: Path) -> None:
