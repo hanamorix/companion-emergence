@@ -25,22 +25,40 @@ keep-aside runs with NO persona-file lock held (its report row goes to ``heartbe
 file lock is not re-entrant), and the rewrite is a second locked re-read that must find only lines the keep-aside already holds.
 A session buffer (``active_conversations/<sid>.jsonl``) also needs the compaction marker, which compaction takes instead of the
 append lock, and the registry lock, in the order ``chat/rollover.py`` takes them: marker, registry lock, file lock. The marker is
-held across the three steps. A file whose marker another process holds, or that changed between the steps, is left for the next run.
+held across the three steps. A file whose marker another process holds, or that changed between the steps, is left for the next cycle.
+
+The resume position [#838 B7 S14M]. The pass keeps a saved position through ``brain.bridge.job_progress`` (job ``jsonl_pass``, the
+file ``cadence/jsonl_pass_progress.json``, as forgetting keeps its own): after each file it has scanned it saves the file's path
+(relative, posix). The maintenance job stops the pass between files when chat is active and then reports COMPLETED, so its clock
+advances and forgetting, which ran before the pass, is not run again as a full new pass (each repeat adds one to a fading
+memory's ``consecutive_low_passes``, and at ``LOST_PASS_COUNT`` the memory is deleted). The next run resumes after the saved file;
+a persona too large for one quiet moment is walked one stretch per maintenance run. The order is the walk's own: the files of a
+folder (by name) before its sub-folders (by name), recursively (``_walk_key``), so the position is a keyset and stays meaningful
+when files appear or vanish. The position is cleared when a walk ends without a pause (a position past the last file ends one at
+once), so the next run starts again at the first file. A missing, corrupt or odd position starts at the first file. The position is
+saved after a file is done, so it is never ahead of the work: a crash between the save and the next file loses nothing, a crash
+inside a file does that file again (E2), and a failed save only resumes further back. A kill of the process does not advance the
+maintenance clock (nothing is written until the job returns), whatever the pass saved (issue #885 is the same repeat after a stop).
+A file skipped, failed, or created before the position waits for the next cycle (the walk's next start), not the next run.
 
 Accepted edges, each also in the commit message:
-- [#838 s14 E2] (4.1, A-25) a crash or a failed rewrite after the keep-aside leaves the damaged line in its file; the next run keeps
-  it aside again, into the file of its own stamp folder: one more folder, file, lock sidecar and row per run until the fault clears.
-- [#838 s14 E3] (4.4) a line damaged by an unclean stop is skipped by readers until the next completed maintenance run; each run
-  reads every candidate file and skips none because its size and modified time are unchanged (same-length damage the app did not
-  write would be missed by that test).
+- [#838 s14 E2] (4.1, A-25) a crash or a failed rewrite after the keep-aside leaves the damaged line in its file; the next time the pass
+  reaches the file (the next run after a crash, the next cycle after a failure) it keeps it aside again, into the file of its own
+  stamp folder: one more folder, file, lock sidecar and row each time until the fault clears.
+- [#838 s14 E3, changed by B7 S14M] (4.4) a line damaged by an unclean stop is skipped by readers until the pass reaches its file,
+  which for a persona too large for one stretch can take several maintenance runs; a run reads the candidate files after the saved
+  position and skips none because its size and modified time are unchanged (same-length damage the app did not write would be
+  missed by that test).
 - [#838 s14 E5] a rewritten file is normalised: blank and whitespace-only lines, a UTF-8 BOM and CRLF line ends go (the pass writes
   the lines ``iter_jsonl_raw`` yields); no app writer writes them. The file keeps its permission bits.
-- [#838 s14 E6] a file whose filesystem refuses the lock or whose compaction marker is held is left for the next run: a persona
+- [#838 s14 E6] a file whose filesystem refuses the lock or whose compaction marker is held is left for the next cycle: a persona
   whose marker is always held, or whose filesystem refuses locks, is never repaired.
 - [#838 s14 E7] the change-log folder of spec 8.4 has no skip entry yet: its name constant arrives with the step that creates it.
 - [#838 s14 E9] a damaged file's lines are held in memory while it is rewritten (the #618 repair streamed in chunks), and the
-  unlocked scan of every candidate file runs on the maintenance thread with the pause hook asked between files only.
-- [#838 s14 E11] the keep-aside runs between two locked reads, so a file that changes in between is left for the next run, which
+  unlocked scan of every candidate file runs on the maintenance thread with the pause hook asked between files only. [#838 B7 S14M]
+  The memory of one damaged file: a 7.5 MB file took 3.2 s and about 24 MB more at peak, measured on an SSD only; the hard-disk
+  figure is not measured. It is accepted because the pass runs only in the background, at quiet moments.
+- [#838 s14 E11] the keep-aside runs between two locked reads, so a file that changes in between is left for the next cycle, which
   keeps the same lines aside again (the duplicate of E2).
 - [#838 s14 E12] while it reads, keeps aside and rewrites one damaged session buffer the pass holds the registry lock (a lock every
   live-turn persist and rollover of every session takes); only a damaged session buffer reaches it, and the span is not bounded.
@@ -75,14 +93,16 @@ _NUL = re.compile(rb"\x00")
 _NOT_NUL = re.compile(rb"[^\x00]")
 _ACTIVE_FOLDER = "active_conversations"  # its files are the session buffers (compaction's marker, the registry lock)
 _FAILURE_DETAIL = 200
+_PROGRESS_JOB = "jsonl_pass"  # [#838 B7 S14M] the job name of the saved resume position (job_progress)
 
 
 @dataclass(frozen=True)
 class PassReport:
     """What one run did. ``kept_aside`` maps a file's path (relative to the persona folder, posix) to the number of its damaged lines
     kept aside; ``failed`` lists files the pass could not repair (a folder that cannot be listed included), ``skipped`` files left
-    for the next run (a held compaction marker, a file that changed under the pass); ``paused`` is True when the pause hook
-    stopped the run, leaving the files after it for the next one."""
+    for the next cycle (a held compaction marker, a file that changed under the pass); ``paused`` is True when the pause hook
+    stopped the run, leaving the files after it for the next one (the saved resume position). ``scanned`` counts the files this
+    run visited, not the files of the persona."""
 
     scanned: int
     kept_aside: dict[str, int]
@@ -206,7 +226,7 @@ def _is_session_buffer(parts: tuple[str, ...]) -> bool:
 @contextmanager
 def _marker(persona_dir: Path, parts: tuple[str, ...]) -> Iterator[bool]:
     """The compaction marker of a session buffer, held for the file's whole step (compaction's rewrite takes this marker and not the
-    append lock). Yields False when another process holds it (the file is left for the next run). A name that is not a session id
+    append lock). Yields False when another process holds it (the file is left for the next cycle). A name that is not a session id
     has no compaction and takes no marker. Only a marker this call acquired is released: ``release_compaction_lock`` unlinks."""
     if not _is_session_buffer(parts):
         yield True
@@ -263,7 +283,7 @@ def _report_failure(persona_dir: Path, path: Path, exc: BaseException) -> None:
 
 def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[str, int]:
     """One file's step. Returns ``(status, n)``: ``clean`` (nothing to do), ``repaired`` (``n`` damaged lines kept aside and the file
-    rewritten), ``skipped`` (left for the next run) or ``failed``."""
+    rewritten), ``skipped`` (left for the next cycle) or ``failed``."""
     failclosed = is_fail_closed_jsonl(parts)
     rowed = False
     try:
@@ -273,6 +293,9 @@ def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[
             if not free:
                 return "skipped", 0
             with _locked(path, parts):
+                # [#838 B7 S14M] accepted edge (P4): the whole file is read into memory here (E9): one 7.5 MB file took 3.2 s and
+                # about 24 MB more at peak, measured on an SSD only; the hard-disk figure is not measured. It runs in the
+                # background at quiet moments only.
                 plan = _decide(_read(path), failclosed)
             if not plan.kept:
                 return "clean", 0  # only lines the pass leaves in place (#646), or the damage went while we waited
@@ -286,7 +309,7 @@ def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[
                 if not again.kept:
                     return "clean", 0  # nothing left to move, or the file is gone: nothing is written (a deleted file is not recreated)
                 if Counter(text for _p, text in again.kept) - Counter(text for _p, text in plan.kept):
-                    return "skipped", 0  # a damaged line that was not kept aside: not rewritten away, the next run takes it
+                    return "skipped", 0  # a damaged line that was not kept aside: not rewritten away, the next cycle takes it
                 if not rewrite_jsonl_lines(path, again.out):  # the file keeps its permission bits, as the #618 repair kept them
                     return "clean", 0  # the file is gone: nothing is written (a deleted file is not recreated)
             return "repaired", len(plan.kept)
@@ -321,26 +344,51 @@ def _candidates(persona_dir: Path, failed: list[str]) -> Iterator[Path]:
             yield Path(root) / name
 
 
+def _walk_key(parts: tuple[str, ...]) -> tuple[tuple[int, str], ...]:
+    """The place of a file in the walk ``_candidates`` makes: the files of a folder (by name) before its sub-folders (by name),
+    recursively. Tuples compare level by level, a file (0) before a folder (1), so the order is the walk's own and does not depend
+    on which other files exist. Tests pin it against the real walk."""
+    return tuple((1, folder) for folder in parts[:-1]) + ((0, parts[-1]),)
+
+
+def _saved_position(persona_dir: Path) -> tuple[tuple[int, str], ...] | None:
+    """The key of the file the last run finished, or None (start at the first file) for a missing, corrupt or odd position."""
+    from brain.bridge import job_progress  # lazy: the bridge package is heavy
+
+    after = job_progress.load_progress(persona_dir, _PROGRESS_JOB).get("after")
+    if not isinstance(after, str) or not after:
+        return None
+    return _walk_key(tuple(after.split("/")))
+
+
 def run_jsonl_nul_repair(persona_dir: Path, *, should_pause: Callable[[], bool] | None = None) -> PassReport:
-    """Run the pass over the persona folder (spec 4.4). ``should_pause`` is the maintenance job's pause hook, asked between files
-    (never before the first, and with no lock held); when it says stop the run ends there with ``paused`` set and the rest is left
-    for the next run."""
+    """Run the pass over the persona folder (spec 4.4), from the saved resume position (the file the last run finished) to the end
+    of the walk or the first stop. ``should_pause`` is the maintenance job's pause hook, asked between files (never before the
+    first file of a run, with no lock held, so every run advances); when it says stop the run ends there with ``paused`` set and
+    the rest is left for the next run. [#838 B7 S14M] The position is saved after each file and cleared when the walk ends
+    without a stop."""
+    from brain.bridge import job_progress  # lazy, as in _saved_position
+
     persona_dir = Path(persona_dir)
     scanned = 0
     kept_aside: dict[str, int] = {}
     failed: list[str] = []
     skipped: list[str] = []
     paused = False
+    resume_after = _saved_position(persona_dir)
     for path in _candidates(persona_dir, failed):
         if os.path.islink(path):
             continue  # never follow or replace a link
+        parts = path.relative_to(persona_dir).parts
+        if resume_after is not None and _walk_key(parts) <= resume_after:
+            continue  # done by an earlier run of this cycle
         if scanned and should_pause is not None and should_pause():
             paused = True
             break
-        parts = path.relative_to(persona_dir).parts
         rel = "/".join(parts)
         scanned += 1
         status, n = _repair_one(persona_dir, path, parts)
+        job_progress.save_progress(persona_dir, _PROGRESS_JOB, {"after": rel})
         if status == "repaired":
             kept_aside[rel] = n
             logger.info("jsonl pass: repaired %s (%d damaged line(s) kept aside)", rel, n)
@@ -348,8 +396,11 @@ def run_jsonl_nul_repair(persona_dir: Path, *, should_pause: Callable[[], bool] 
             failed.append(rel)
         elif status == "skipped":
             skipped.append(rel)
+    if not paused:
+        job_progress.clear_progress(persona_dir, _PROGRESS_JOB)  # the walk ended: the next run starts at the first file
     logger.info(
-        "jsonl pass: scanned %d files, repaired %d, failed %d, skipped %d%s",
-        scanned, len(kept_aside), len(failed), len(skipped), ", paused" if paused else "",
+        "jsonl pass: scanned %d files, repaired %d, failed %d, skipped %d%s%s",
+        scanned, len(kept_aside), len(failed), len(skipped),
+        ", resumed" if resume_after is not None else "", ", paused" if paused else "",
     )
     return PassReport(scanned=scanned, kept_aside=kept_aside, failed=failed, skipped=skipped, paused=paused)

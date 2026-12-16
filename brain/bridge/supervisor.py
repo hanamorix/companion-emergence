@@ -1352,7 +1352,7 @@ def _build_gated_jobs(
                     return JobOutcome.PAUSED
                 if should_stop is not None and should_stop():
                     # #456 (D2): forgetting finished its last item with a stop requested: the narrative pass
-                    # (model calls) does not start; PAUSED keeps the maintenance cadence as it is.
+                    # (it makes no model call) does not start; PAUSED keeps the maintenance cadence as it is.
                     return JobOutcome.PAUSED
                 # Narrative-memory arc-update runs AFTER forgetting so a memory
                 # forgetting just dropped doesn't enter an arc born this tick.
@@ -1378,19 +1378,16 @@ def _build_gated_jobs(
                 logger.exception("supervisor sidecar sweep raised")
             # The JSONL pass (#838 4.4): moves the damaged lines readers skip out of the files, last so that a pause of it cannot skip
             # the sweeps above, and inside a slot of its own because the pause hook runs the heartbeat hook with `holds_slot=True`.
-            # [#838 s14 E10] it has no resume position: a PAUSED job runs forgetting, narrative and the sweeps again next tick and
-            # the pass starts at its first file, so a persona whose files cannot be scanned in one idle window never advances the
-            # cadence until a window is long enough; with no slot free the job is PAUSED too.
+            # [#838 B7 S14M] the pass keeps a saved resume position (job_progress), so its pause, or no free slot for it, does not
+            # make the job PAUSED: forgetting, narrative and the sweeps have completed by here, and a PAUSED job would run forgetting
+            # again as a full new pass at the next tick (each repeat adds one to a fading memory's consecutive_low_passes, and at
+            # LOST_PASS_COUNT the memory is deleted). The job COMPLETES, its clock advances, and the next run resumes the pass.
             with cli_throttle.background_slot() as pass_slot:
-                if not pass_slot:
-                    return JobOutcome.PAUSED
-                try:
-                    pass_report = _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
-                except Exception:
-                    logger.exception("supervisor JSONL pass raised")
-                    pass_report = None
-            if pass_report is not None and pass_report.paused:
-                return JobOutcome.PAUSED
+                if pass_slot:
+                    try:
+                        _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
+                    except Exception:
+                        logger.exception("supervisor JSONL pass raised")
             return JobOutcome.COMPLETED
 
         jobs.append(

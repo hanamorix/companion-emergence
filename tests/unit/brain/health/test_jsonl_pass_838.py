@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
+from brain.bridge import job_progress
 from brain.health import json_io, jsonl_nul_repair
 from brain.health.json_io import (
     append_jsonl,
@@ -817,7 +818,7 @@ def test_c7_no_hook_never_pauses(persona):
     assert not run_jsonl_nul_repair(persona).paused
 
 
-def test_c7b_every_run_scans_every_file_and_same_length_damage_with_the_old_size_and_time_is_found(persona, monkeypatch):
+def test_c7b_every_cycle_scans_every_file_and_same_length_damage_with_the_old_size_and_time_is_found(persona, monkeypatch):
     p = _write(persona, "x.jsonl", GOOD1, b'{"id": "b"}', GOOD3)
     scans: list[Path] = []
     real = jsonl_nul_repair._has_bad_line
@@ -835,6 +836,238 @@ def test_c7b_every_run_scans_every_file_and_same_length_damage_with_the_old_size
     report = run_jsonl_nul_repair(persona)
 
     assert report.kept_aside == {"x.jsonl": 1} and p.read_bytes() == GOOD1 + b"\n" + GOOD3 + b"\n"
+
+
+# ---- B7 S14M: the saved resume position ------------------------------------------------------------------------------------
+# A repair writes `heartbeats.log.jsonl` (its report row) into the persona folder, so tests name the files they expect repaired and
+# the position they expect saved; none of them counts files.
+
+PROGRESS = jsonl_nul_repair._PROGRESS_JOB
+
+
+def _position(persona: Path) -> dict:
+    return job_progress.load_progress(persona, PROGRESS)
+
+
+def _stop_after_the_first_file():
+    return lambda: True  # asked only before a file that is not the run's first
+
+
+def _damaged_tree(persona: Path) -> list[str]:
+    """Six files in the walk's order (files of a folder before its sub-folders), each with one damaged line."""
+    order = ["m.jsonl", "z.jsonl", "a/a1.jsonl", "a/q.jsonl", "a/b/d.jsonl", "k/x.jsonl"]
+    for rel in order:
+        _write(persona, rel, GOOD1, BAD_JSON)
+    return order
+
+
+def test_b7_c1_a_stopped_run_saves_the_file_it_finished_and_leaves_the_rest(persona):
+    a = _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+    b = _write(persona, "b.jsonl", GOOD1, BAD_JSON)
+    c = _write(persona, "c.jsonl", GOOD1, BAD_JSON)
+
+    report = run_jsonl_nul_repair(persona, should_pause=_stop_after_the_first_file())
+
+    assert report.paused and report.kept_aside == {"a.jsonl": 1}
+    assert _position(persona) == {"after": "a.jsonl"}
+    assert a.read_bytes() == GOOD1 + b"\n"
+    assert b.read_bytes() == GOOD1 + b"\n" + BAD_JSON + b"\n" and c.read_bytes() == GOOD1 + b"\n" + BAD_JSON + b"\n"
+    assert not (persona / "cadence" / "forgetting_progress.json").exists()  # its own job name, not forgetting's
+
+
+def test_b7_c2_the_next_run_starts_after_the_saved_file_and_clears_the_position_at_the_end(persona):
+    a = _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+    _write(persona, "b.jsonl", GOOD1, BAD_JSON)
+    c = _write(persona, "c.jsonl", GOOD1, BAD_JSON)
+    run_jsonl_nul_repair(persona, should_pause=_stop_after_the_first_file())
+    a.write_bytes(GOOD1 + b"\n" + BAD_JSON + b"\n")  # damaged again: a second visit to it would show
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert not report.paused and report.kept_aside == {"b.jsonl": 1, "c.jsonl": 1}
+    assert a.read_bytes() == GOOD1 + b"\n" + BAD_JSON + b"\n" and c.read_bytes() == GOOD1 + b"\n"
+    assert _position(persona) == {} and not (persona / "cadence" / f"{PROGRESS}_progress.json").exists()
+
+
+def test_b7_c3_the_key_is_the_real_walks_order(persona):
+    order = _damaged_tree(persona)
+
+    walked = [p.relative_to(persona).as_posix() for p in jsonl_nul_repair._candidates(persona, [])]
+    keys = [jsonl_nul_repair._walk_key(tuple(rel.split("/"))) for rel in walked]
+
+    assert walked == order  # files of a folder first, then its sub-folders, recursively
+    assert keys == sorted(keys) and len(set(keys)) == len(keys)
+    assert sorted(order) != order  # a plain sort of the paths is NOT this order (a/ before z.jsonl), so the key is not a path sort
+
+
+@pytest.mark.parametrize("anchor", range(6), ids=["m", "z", "a1", "q", "d", "x"])
+def test_b7_c3_a_run_resumed_after_any_file_visits_exactly_the_files_after_it(persona, anchor):
+    order = _damaged_tree(persona)
+    job_progress.save_progress(persona, PROGRESS, {"after": order[anchor]})
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert sorted(report.kept_aside) == sorted(order[anchor + 1 :])
+    assert _position(persona) == {}
+
+
+def test_b7_c3_a_run_stopped_inside_a_sub_folder_saves_its_whole_path_and_resumes_after_it(persona):
+    order = _damaged_tree(persona)
+    asked: list[bool] = []
+
+    def stop_before_the_fourth_file() -> bool:
+        asked.append(True)
+        return len(asked) == 3
+
+    first = run_jsonl_nul_repair(persona, should_pause=stop_before_the_fourth_file)
+
+    assert first.paused and sorted(first.kept_aside) == sorted(order[:3])
+    assert _position(persona) == {"after": "a/a1.jsonl"}
+    (persona / "a" / "a1.jsonl").write_bytes(GOOD1 + b"\n" + BAD_JSON + b"\n")  # damaged again: a second visit would show
+
+    second = run_jsonl_nul_repair(persona)
+
+    assert sorted(second.kept_aside) == sorted(order[3:])  # a/q, a/b/d, k/x: nothing before the saved file, nothing missed
+    assert (persona / "a" / "a1.jsonl").read_bytes() == GOOD1 + b"\n" + BAD_JSON + b"\n"
+
+
+def test_b7_c3_a_position_whose_file_is_gone_resumes_at_the_first_file_after_it(persona):
+    for name in ("a.jsonl", "h.jsonl", "k.jsonl"):
+        _write(persona, name, GOOD1, BAD_JSON)
+    job_progress.save_progress(persona, PROGRESS, {"after": "g.jsonl"})  # no such file
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert sorted(report.kept_aside) == ["h.jsonl", "k.jsonl"]
+
+
+def test_b7_c4_every_stopped_run_advances_and_the_last_one_clears(persona):
+    names = ["a.jsonl", "b.jsonl", "c.jsonl"]
+    for name in names:
+        _write(persona, name, GOOD1, BAD_JSON)
+    seen: list[str] = []
+
+    for _ in range(len(names) + 3):  # a bound, never reached
+        report = run_jsonl_nul_repair(persona, should_pause=lambda: True)
+        position = _position(persona).get("after")
+        if not report.paused:
+            break
+        assert report.scanned == 1  # the hook is never asked before a run's first file, so a run always advances
+        assert position is not None and (not seen or position > seen[-1])
+        seen.append(position)
+    else:
+        raise AssertionError("the runs never finished")
+
+    assert seen[:3] == names and _position(persona) == {}
+    assert all((persona / n).read_bytes() == GOOD1 + b"\n" for n in names)
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [{}, {"after": 5}, {"after": ""}, {"after": ["a.jsonl"]}, "not json{{{"],
+    ids=["empty", "number", "blank", "list", "garbage"],
+)
+def test_b7_c5_a_missing_or_odd_position_starts_at_the_first_file(persona, saved):
+    _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+    _write(persona, "b.jsonl", GOOD1, BAD_JSON)
+    path = persona / "cadence" / f"{PROGRESS}_progress.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(saved if isinstance(saved, str) else json.dumps(saved))
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert sorted(report.kept_aside) == ["a.jsonl", "b.jsonl"]
+
+
+def test_b7_c5_a_position_after_the_last_file_scans_nothing_and_clears_itself(persona):
+    a = _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+    job_progress.save_progress(persona, PROGRESS, {"after": "zzz.jsonl"})
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert report.scanned == 0 and not report.paused and a.read_bytes() == GOOD1 + b"\n" + BAD_JSON + b"\n"
+    assert _position(persona) == {}
+    assert run_jsonl_nul_repair(persona).kept_aside == {"a.jsonl": 1}  # the next run starts at the top
+
+
+def test_b7_c6_a_run_that_finishes_leaves_no_position(persona):
+    _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+    _write(persona, "b.jsonl", GOOD1)
+
+    run_jsonl_nul_repair(persona)
+    assert _position(persona) == {}
+    run_jsonl_nul_repair(persona, should_pause=lambda: False)
+    assert _position(persona) == {}
+
+
+def test_b7_c6_a_clean_file_and_a_failed_file_move_the_position_too(persona, monkeypatch):
+    _write(persona, "a.jsonl", GOOD1)  # clean: nothing is repaired
+    _write(persona, "b.jsonl", GOOD1, BAD_JSON)
+    _write(persona, "c.jsonl", GOOD1, BAD_JSON)
+    run_jsonl_nul_repair(persona, should_pause=lambda: True)
+    assert _position(persona) == {"after": "a.jsonl"}
+
+    def refuse(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(jsonl_nul_repair, "keep_lines_aside", refuse)
+    report = run_jsonl_nul_repair(persona, should_pause=lambda: True)  # b fails; the run stops before c
+
+    assert report.failed == ["b.jsonl"] and report.paused
+    assert _position(persona) == {"after": "b.jsonl"}
+
+
+def test_b7_c6_a_hook_that_raises_leaves_the_position_of_the_last_finished_file(persona):
+    _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+    _write(persona, "b.jsonl", GOOD1, BAD_JSON)
+
+    def boom() -> bool:
+        raise RuntimeError("the hook failed")
+
+    with pytest.raises(RuntimeError):
+        run_jsonl_nul_repair(persona, should_pause=boom)
+
+    assert _position(persona) == {"after": "a.jsonl"}  # nothing cleared, nothing saved past the finished file
+
+
+def test_b7_c6_a_crash_inside_a_file_saves_no_position_for_it(persona, monkeypatch):
+    _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+
+    def crash(*_a, **_k):
+        raise RuntimeError("the process died inside the file")
+
+    monkeypatch.setattr(jsonl_nul_repair, "_repair_one", crash)
+    with pytest.raises(RuntimeError):
+        run_jsonl_nul_repair(persona)
+
+    assert _position(persona) == {}  # the file was not finished, so a resume does it again
+
+
+def test_b7_c6_a_crash_in_a_resumed_run_leaves_the_saved_position_as_it_was(persona, monkeypatch):
+    _write(persona, "a.jsonl", GOOD1, BAD_JSON)
+    _write(persona, "b.jsonl", GOOD1, BAD_JSON)
+    job_progress.save_progress(persona, PROGRESS, {"after": "a.jsonl"})
+
+    def crash(*_a, **_k):
+        raise RuntimeError("the process died inside the file")
+
+    monkeypatch.setattr(jsonl_nul_repair, "_repair_one", crash)
+    with pytest.raises(RuntimeError):
+        run_jsonl_nul_repair(persona)
+
+    assert _position(persona) == {"after": "a.jsonl"}  # the run neither cleared nor moved it
+
+
+def test_b7_c6_a_file_left_for_the_next_cycle_still_moves_the_position_past_it(persona):
+    held = _write(persona, "active_conversations/s1.jsonl", GOOD1, BAD_JSON)
+    _write(persona, "active_conversations/s2.jsonl", GOOD1, BAD_JSON)
+    assert acquire_compaction_lock(persona, "s1")  # this live process stands in for compaction
+    before = _snapshot(held)
+
+    report = run_jsonl_nul_repair(persona, should_pause=lambda: True)
+
+    assert report.skipped == ["active_conversations/s1.jsonl"] and report.paused and _snapshot(held) == before
+    assert _position(persona) == {"after": "active_conversations/s1.jsonl"}  # the run moves on; the file waits for the next cycle
 
 
 # ---- C10 / C11: throttled warnings, the file's mode -------------------------------------------------------------------------

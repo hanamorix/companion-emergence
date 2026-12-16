@@ -1,7 +1,7 @@
 """Generic per-job pause/resume progress store (ram-spike-fix INC-10, spec §4).
 
 A pausable gated job that has no cursor/state file of its own (today: only
-the forgetting sub-step of the maintenance job — every other pausable job
+the forgetting sub-step and the JSONL pass of the maintenance job — every other pausable job
 reuses an existing cursor file named in 2-plan.md's S32 table, e.g.
 the embedding-backfill cursor, the
 ``calibration_log`` table itself, or a session's own extraction cursor)
