@@ -6,6 +6,7 @@ Synthetic files under a synthetic home (``KINDLED_HOME``) and persona "Nell"; no
 from __future__ import annotations
 
 import ast
+import io
 import json
 import logging
 import os
@@ -98,11 +99,11 @@ def test_each_damage_is_healed_from_the_newest_valid_copy(persona, name):
     p = persona / "identity.md"
     p.write_bytes(DAMAGED[name])
     (persona / "identity.md.bak1").write_bytes(b"\x00 not valid")
-    (persona / "identity.md.bak2").write_bytes(b"the good copy\r\n")
+    (persona / "identity.md.bak2").write_bytes(b"the good\rcopy\r\n")  # a lone CR: a rewrite in any newline mode would change these bytes
     res = _text(p)
-    assert (res.outcome, res.data, res.kind) == ("restored", "the good copy\r\n", DAMAGED_KIND[name])
+    assert (res.outcome, res.data, res.kind) == ("restored", "the good\ncopy\n", DAMAGED_KIND[name])  # translated; the file keeps its bytes
     assert res.anomaly is not None and res.anomaly.action == "restored_from_bak2" and res.anomaly.kind == "json_parse_error"
-    assert p.read_bytes() == b"the good copy\r\n"
+    assert p.read_bytes() == b"the good\rcopy\r\n"  # renamed into place: the file keeps the backup's own bytes
 
 
 DAMAGED_KIND = {"nul": "malformed", "bad_utf8": "encoding", "empty": "empty", "blank": "empty"}
@@ -128,14 +129,77 @@ def test_nul_and_bad_utf8_are_damaged_even_where_the_default_is_empty(persona, n
     assert p.read_bytes() == b""
 
 
-def test_a_healthy_file_is_returned_as_it_is_and_nothing_is_written(persona):
+def test_a_healthy_file_is_returned_translated_and_nothing_is_written(persona):
     p = persona / "identity.md"
     p.write_bytes("﻿line one\r\nline two\r\n".encode())
     before, listing = _stat(p), _names(persona)
     res = _text(p)
     assert res.outcome == "ok" and res.anomaly is None and res.sig is not None
-    assert res.data == "﻿line one\r\nline two\r\n"
-    assert _stat(p) == before and _names(persona) == listing
+    assert res.data == "﻿line one\nline two\n"  # the BOM stays, the newlines are translated
+    assert _stat(p) == before and _names(persona) == listing  # the file keeps its CRLF bytes
+
+
+# Every form of line break, written as bytes so the case is the same on Windows and POSIX. The expected text is the literal AND what
+# Python's universal-newline text decode gives (what ``Path.read_text`` returned): only CRLF and a lone CR are translated.
+NEWLINE_CASES = {
+    "crlf": (b"a\r\nb\r\n", "a\nb\n"),
+    "lone-cr": (b"a\rb\r", "a\nb\n"),
+    "mixed": (b"a\r\nb\rc\nd", "a\nb\nc\nd"),
+    "cr-crlf": (b"a\r\r\nb", "a\n\nb"),
+    "trailing-cr": (b"a\r", "a\n"),
+    "crlf-cr": (b"a\r\n\rb", "a\n\nb"),
+    "u2028": ("a b\r\n".encode(), "a b\n"),
+    "u2029": ("a b\r".encode(), "a b\n"),  # (the u2028 and u2029 cases hold the literal characters)
+    "u0085": ("a\x85b\r".encode(), "a\x85b\n"),
+    "vt-ff-fs": (b"a\x0bb\x0cc\x1cd\r\n", "a\x0bb\x0cc\x1cd\n"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(NEWLINE_CASES))
+def test_a_text_read_translates_every_newline_form(persona, name):
+    raw, expected = NEWLINE_CASES[name]
+    p = persona / "identity.md"
+    p.write_bytes(raw)
+    before, listing = _stat(p), _names(persona)
+    res = _text(p)
+    assert res.outcome == "ok" and res.anomaly is None and res.sig is not None
+    assert res.data == expected == io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()
+    assert _stat(p) == before and _names(persona) == listing  # a read never rewrites the file
+
+
+@pytest.mark.parametrize("raw", [b" \r\n\r ", b"\r", b"\r\n\r\n"], ids=["spaces", "lone-cr", "crlf"])
+def test_a_file_of_line_breaks_only_is_empty_where_the_default_is_not_and_healthy_where_it_is(persona, raw):
+    p = persona / "identity.md"
+    p.write_bytes(raw)
+    res = _text(p)  # a default that is not empty
+    assert (res.outcome, res.kind, res.data) == ("reset", "empty", DEFAULT)
+    p.write_bytes(raw)
+    res = _text(p, default="")
+    assert (res.outcome, res.anomaly, res.data) == ("ok", None, io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read())
+    assert p.read_bytes() == raw
+
+
+def test_the_first_and_later_loads_of_a_default_agree(persona):
+    p = persona / "identity.md"
+    first = _text(p)
+    assert (first.outcome, first.data) == ("missing", DEFAULT)
+    assert _text(p).data == DEFAULT  # read back from the file the first load wrote (platform newline mode)
+    p.write_bytes(DEFAULT.replace("\n", "\r\n").encode())  # what a platform-mode write of the default holds on Windows
+    assert _text(p).data == DEFAULT
+
+
+@pytest.mark.parametrize("path_taken", ["missing", "reset", "in-memory"])
+def test_a_default_with_a_cr_is_translated_on_every_path(persona, path_taken):
+    default = "a\rb\r\nc"
+    p = persona / "identity.md"
+    if path_taken != "missing":
+        p.write_bytes(DAMAGED["nul"])
+    res = _text(p, default=default, reset=path_taken != "in-memory")
+    assert res.data == "a\nb\nc"
+    if path_taken == "in-memory":
+        assert p.read_bytes() == DAMAGED["nul"]  # nothing is written: the damaged file stays as it is
+    else:
+        assert _text(p, default="other").data == "a\nb\nc"  # the next read returns what the first did
 
 
 def test_the_default_is_called_only_for_a_blank_file(persona):
@@ -348,6 +412,48 @@ def test_a_json_reset_and_a_json_fallback_install_write_a_unix_newline_and_no_ch
     assert writes == [("a.json", False, "\n"), ("b.json", False, "\n")]
 
 
+@pytest.fixture
+def installed_texts(monkeypatch):
+    """The text of every ``save_with_backup_text`` call json_io makes (each is passed through to the real writer)."""
+    seen: list[tuple[str, str]] = []
+    real = jio.save_with_backup_text
+
+    def spy(path, text, *args, **kwargs):
+        seen.append((Path(path).name, text))
+        return real(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(jio, "save_with_backup_text", spy)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"a\r\nb\rc\n", "﻿x\r\ny\r".encode()],
+    ids=["crlf-and-cr", "bom"],
+)
+def test_a_text_fallback_is_installed_as_the_translated_text(persona, installed_texts, raw):
+    p = persona / "t.md"
+    p.write_bytes(DAMAGED["nul"])
+    fb = persona / "t.md.tmp"
+    fb.write_bytes(raw)
+    res = jio._read(p, lambda: DEFAULT, HEAL, jio._text_kind(lambda: DEFAULT, True), (fb,), False, persona_dir=persona)
+    expected = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()
+    assert res.data == expected and "\r" not in res.data
+    assert installed_texts == [("t.md", expected)]  # what the read returned, so the installed file reads back the same (a BOM stays)
+    assert jio.read_text_result(p, default=lambda: DEFAULT).data == res.data
+
+
+@pytest.mark.no_base_failure(reason="pin: the JSON kind's fallback install is unchanged by B7, so this passes on the base; mutant M7 is its proof")
+def test_a_json_fallback_installs_the_decoded_text_without_a_bom_and_keeps_its_newlines(persona, installed_texts):
+    p = persona / "b.json"
+    p.write_bytes(b"{nope")
+    fb = persona / "b.json.tmp"
+    fb.write_bytes(b'\xef\xbb\xbf{"a":\r\n1}')
+    res = jio.read_json_result(p, default=dict, recover=HEAL, fallbacks=[fb])
+    assert res.data == {"a": 1}
+    assert installed_texts == [("b.json", '{"a":\r\n1}')]
+
+
 # ---------------------------------------------------------------------------------------------------------------------------
 # C6: the root order, an I/O fault
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -416,11 +522,11 @@ def test_a_text_file_changed_to_other_content_during_a_restore_is_judged_by_the_
 
     def seam(name: str, path: Path) -> None:
         if name == "before_install":
-            p.write_bytes(b"someone else wrote plain words")
+            p.write_bytes(b"someone else wrote\r\nplain words")
 
     monkeypatch.setattr(jio, "_seam", seam)
     res = _text(p, persona=persona)
-    assert (res.outcome, res.data) == ("ok", "someone else wrote plain words")
+    assert (res.outcome, res.data) == ("ok", "someone else wrote\nplain words")
     p.write_bytes(DAMAGED["nul"])
 
     def seam2(name: str, path: Path) -> None:

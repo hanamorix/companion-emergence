@@ -28,7 +28,8 @@ folder nor the data home is not repaired (``JsonFileError`` kind ``io``, the fil
 
 Reading a whole text file (``voice.md`` and the other plain-text files the app saves)::
 
-    read_text_result(path, default=lambda: "...")              # the same heal, for text: NUL, bad UTF-8, empty are damage
+    read_text_result(path, default=lambda: "...")              # the same heal, for text: NUL, bad UTF-8, empty are damage;
+                                                               # newlines read back as "\\n" (CRLF and lone CR), as read_text did
     read_text_result(path, default=f, reset=False)             # no valid copy: leave the file, return the default in memory
 
 The heal is one function for every kind of file: it takes the kind's check (what a valid copy is), the kind's reset text and the
@@ -338,9 +339,17 @@ def _check(
     return data
 
 
+def _translate_newlines(text: str) -> str:
+    """``text`` with every CRLF and every lone CR as ``\\n``: what the universal-newline decode of ``Path.read_text`` returned (and
+    only those two forms: U+2028, U+0085 and the other separators stay). The one place the text read does it (#838 B7, TXT)."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _check_text(raw: bytes, default: Callable[[], str]) -> str:
     """The text of a valid plain-text copy (#838 spec 2.2): UTF-8, no NUL byte, and not empty unless the reader's default is
-    empty. Whitespace-only counts as empty. No BOM is stripped (a U+FEFF stays in the text, as ``read_text`` kept it); ``default``
+    empty. Whitespace-only counts as empty. The damage is judged on the bytes' own text; the text returned has its newlines
+    translated as ``read_text`` did (CRLF and a lone CR read back as ``\\n``, B7 TXT), which changes no verdict (CR and LF are
+    both whitespace and neither is NUL). No BOM is stripped (a U+FEFF stays in the text, as ``read_text`` kept it); ``default``
     is called only for a blank file, never on a healthy read."""
     try:
         text = raw.decode("utf-8")
@@ -350,12 +359,20 @@ def _check_text(raw: bytes, default: Callable[[], str]) -> str:
         raise _BadContentError("malformed", ValueError("NUL byte in a text file"))
     if not text.strip() and default().strip():
         raise _BadContentError("empty", ValueError("empty text file"))
-    return text
+    return _translate_newlines(text)
+
+
+def _raw_text(raw: bytes, data: Any) -> str:
+    """The text a valid fallback is installed as, for a kind that installs the decoded bytes themselves (whole-file JSON): the
+    bytes decoded as UTF-8 with a BOM stripped, newlines untouched."""
+    return raw.decode("utf-8-sig")
 
 
 class _Kind(NamedTuple):
     """What the heal needs to know about one kind of file (#838 spec 3.1; the kind table of the 16 note): which bytes are a valid
-    copy, how the default is written when nothing is valid, how a copy is put in place, and whether the file may be reset.
+    copy, how the default is written when nothing is valid, how a copy is put in place, whether the file may be reset, and the
+    text a valid fallback is installed as (``fallback_text(raw, data)``: JSON installs the decoded bytes; plain text installs the
+    text its check returned, so the installed file reads back as this read did, B7 TXT).
 
     Whole-file JSON and plain text are the two kinds so far; the kinds that add a copy source or a guard reader (the key, blobs,
     archives, databases: steps 16 to 19) add them here. ``install`` takes text: the first bytes kind widens ``check`` and
@@ -365,6 +382,7 @@ class _Kind(NamedTuple):
     encode: Callable[[Any], str]  # a default value as the text a reset writes
     install: Callable[[Path, str], None]  # put this text over the file atomically, no chain (a reset or an installed fallback)
     reset: bool = True  # False: with no valid copy the file is left as it is and the default is used in memory
+    fallback_text: Callable[[bytes, Any], str] = _raw_text  # the text a valid fallback is installed as: (its bytes, what check returned)
 
 
 def _json_kind(expect: type | tuple[type, ...] | None, validate: Callable[[Any], None] | None) -> _Kind:
@@ -388,7 +406,12 @@ def _text_kind(default: Callable[[], str], reset: bool) -> _Kind:
         # the platform's text mode (newline=None), as the plain-text default write has always been; the JSON kind writes "\n"
         save_with_backup_text(path, text, keep_backups=False)
 
-    return _Kind(check, str, install, reset)
+    def fallback_text(raw: bytes, data: str) -> str:
+        # the translated text the check returned (a BOM stays, as a healthy read returns it), not the raw bytes: a CRLF fallback
+        # put through the platform-mode install above would otherwise get its CR doubled on Windows
+        return data
+
+    return _Kind(check, str, install, reset, fallback_text)
 
 
 def _backups(path: Path) -> tuple[Path, ...]:
@@ -473,6 +496,14 @@ def read_text_result(
     """Read a whole plain-text file the app saves and heal it as :func:`read_json_result` heals JSON (``Recovery.HEAL``; #838 spec
     3.10). The one text read; ``JsonRead.data`` is the text.
 
+    Newlines: the text read translates them on read as ``Path.read_text`` did, so a CRLF or a lone CR reads back as ``\\n`` (B7 TXT;
+    the damage check below runs on the bytes). The ``default()`` is translated the same way on every path (written, reset, or
+    returned in memory with ``reset=False``), so the first and later loads of a default agree. A healthy read rewrites nothing
+    (the file keeps its bytes), and a restored ``.bakN`` is renamed into place with its own bytes (CRLF stays in the file; the
+    text returned is translated). The writers keep the platform text mode (7.4); a valid fallback (reachable only
+    through ``_read``) is installed as the translated text in that mode, so a CRLF fallback ends as a platform-newline file and
+    a BOM at its start stays, as a read returns it.
+
     Damaged: not valid UTF-8, holds a NUL byte, or empty (whitespace only) where ``default()`` is not empty. A damaged file is
     healed by the one heal: the newest valid ``.bak1``..``.bak3``, else, with ``reset=True``, ``default()`` written over it (outcome
     ``restored`` / ``reset``). With ``reset=False`` (``voice.md``) and no valid copy the file is left as it is, nothing is written
@@ -490,8 +521,14 @@ def read_text_result(
     under the data home).
     """
     path = _as_path(path)
-    kind = _text_kind(default, reset)
-    res = _read(path, default, Recovery.HEAL, kind, (), waited=False, persona_dir=None if persona_dir is None else _as_path(persona_dir))
+
+    def translated_default() -> str:
+        return _translate_newlines(default())
+
+    kind = _text_kind(default, reset)  # the kind only asks whether the default is blank, which the translation cannot change
+    res = _read(
+        path, translated_default, Recovery.HEAL, kind, (), waited=False, persona_dir=None if persona_dir is None else _as_path(persona_dir)
+    )
     if res.outcome == "missing":
         # Unlocked and unchained on purpose (#511): a concurrent writer of real content between the read and this write can lose to
         # the default, as it could before; the shared atomic writer leaves the path absent or whole, never short.
@@ -808,7 +845,7 @@ def _install(path: Path, chosen_bak, chosen_fallback, kind: _Kind, detail: str):
         if chosen_fallback is not None:
             raw, _sig = read_bytes_stat(chosen_fallback)
             data = kind.check(raw)
-            kind.install(path, raw.decode("utf-8-sig"))
+            kind.install(path, kind.fallback_text(raw, data))
             try:
                 delete_file(chosen_fallback)
             except OSError as exc:

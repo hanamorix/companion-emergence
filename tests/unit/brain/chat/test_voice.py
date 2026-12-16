@@ -36,10 +36,25 @@ def test_load_voice_missing_file_returns_default_template(tmp_path: Path) -> Non
 def test_load_voice_well_formed_returns_content(tmp_path: Path) -> None:
     """Well-formed voice.md → returns content as-is, no anomaly."""
     expected = "# TestPersona\n\nHello world. This is my voice."
-    (tmp_path / "voice.md").write_bytes(expected.encode("utf-8"))  # bytes: write_text would make CRLF on Windows, and a read keeps them
+    (tmp_path / "voice.md").write_bytes(expected.encode("utf-8"))  # bytes: write_text would make CRLF on Windows
     content, anomaly = load_voice(tmp_path)
     assert content == expected
     assert anomaly is None
+
+
+@_KEPT  # passes on origin/main (read_text translated newlines); fails on the PR's step-8 head, which this change repairs
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(b"# Voice\r\n\r\nline two\r\n", "# Voice\n\nline two\n"), (b"# Voice\rline two\r", "# Voice\nline two\n")],
+    ids=["crlf", "lone-cr"],
+)
+def test_load_voice_translates_a_crlf_or_cr_file_and_leaves_it_untouched(tmp_path: Path, raw: bytes, expected: str) -> None:
+    """A voice.md an older build wrote with CRLF (Windows text mode) reads back with ``\\n``, as ``read_text`` returned it."""
+    (tmp_path / "voice.md").write_bytes(raw)
+    content, anomaly = load_voice(tmp_path)
+    assert content == expected
+    assert anomaly is None
+    assert (tmp_path / "voice.md").read_bytes() == raw  # the read rewrites nothing
 
 
 @_KEPT
