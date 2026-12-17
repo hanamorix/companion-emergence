@@ -12,21 +12,19 @@ must remain accessible.
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, write_jsonl
+from brain.health.log_rotation import read_year_archive, year_archives
 from brain.initiate import presence_state
 from brain.initiate.d_call_schema import DCallRow
 from brain.initiate.schemas import AuditRow, StateName
 from brain.utils.file_lock import file_lock
 
 logger = logging.getLogger(__name__)
-
-_ARCHIVE_PATTERN = re.compile(r"^initiate_audit\.(\d{4})\.jsonl\.gz$")
 
 # Decisions whose reply-lag matters for compute_user_presence's
 # response_lag_p50 signal (#225). Mirrors user_pattern._SEND_DECISIONS —
@@ -165,22 +163,16 @@ def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:
 
     Mirrors brain.soul.audit.iter_audit_full. Walks
     initiate_audit.YYYY.jsonl.gz archives oldest year -> newest year, then
-    the active file. Streaming via iter_jsonl so memory stays
-    bounded.
+    the active file. The active file streams via iter_jsonl; each yearly archive is read
+    whole, one at a time (``log_rotation.read_year_archive``: a damaged archive is repaired
+    first, #838 9.1).
     """
-    if persona_dir.exists():
-        archives: list[tuple[int, Path]] = []
-        for child in persona_dir.iterdir():
-            m = _ARCHIVE_PATTERN.match(child.name)
-            if m:
-                archives.append((int(m.group(1)), child))
-        archives.sort(key=lambda t: t[0])
-        for _year, archive_path in archives:
-            for raw in iter_jsonl(archive_path, recover=Recovery.RAISE):
-                try:
-                    yield AuditRow.from_dict(raw)
-                except (KeyError, TypeError):
-                    continue
+    for archive_path in year_archives(persona_dir, "initiate_audit"):
+        for _text, raw in read_year_archive(archive_path, persona_dir).rows:
+            try:
+                yield AuditRow.from_dict(raw)
+            except (KeyError, TypeError):
+                continue
     active = persona_dir / "initiate_audit.jsonl"
     for raw in iter_jsonl(active, recover=Recovery.RAISE):
         try:

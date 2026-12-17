@@ -136,7 +136,9 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `rotate_rolling_size` | brain/health/log_rotation.py:79 | Once a log exceeds max_bytes, gzip it to `<log>.1.gz`, shift older archives up (keeping archive_keep), truncate the live log; returns the new archive path or None. |
+| `rotate_rolling_size` | brain/health/log_rotation.py:97 | Once a log exceeds max_bytes, gzip it to `<log>.1.gz`, shift older archives up (keeping archive_keep), truncate the live log; returns the new archive path or None. |
+| `year_archives` | brain/health/log_rotation.py:347 | The yearly archives `<stem>.<YYYY>.jsonl.gz` of a persona folder, oldest year first (anchored: `<archive>.bak1` is not one); `is_year_archive_name` (:342) is the same test for one name (#838 spec 9.1). |
+| `read_year_archive` | brain/health/log_rotation.py:471 | The one read of a yearly archive: its good lines, a damaged archive repaired first (kept aside by hard link, rebuilt in one write from what reads plus the newest valid backup, bad lines kept aside); `repair=False` reads only for a dry run; `repair_year_archive` (:510) is the pass's step (#838 spec 9.1, A-28). |
 
 ### `brain/health/report.py`
 

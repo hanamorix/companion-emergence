@@ -3708,7 +3708,9 @@ def _run_log_rotation_tick(
     for log_name, ts_field in _YEARLY_ARCHIVE_LOGS:
         audit_path = persona_dir / log_name
         try:
-            archives = rotate_age_archive_yearly(audit_path, now=now, timestamp_field=ts_field)
+            archives = rotate_age_archive_yearly(
+                audit_path, now=now, timestamp_field=ts_field, persona_dir=persona_dir
+            )
         except Exception as exc:
             logger.exception("%s yearly rotation failed: %s", log_name, exc)
             event_bus.publish(

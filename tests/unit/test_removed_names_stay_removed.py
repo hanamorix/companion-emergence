@@ -1102,6 +1102,14 @@ REMOVED: tuple[Removed, ...] = (
         ref="#838 step 14 (draft PR #881), spec 4.4",
         kind="code",
     ),
+    # --- the yearly archives have one read and one walk (#838 step 16) ------------------------------------------------------
+    Removed(
+        names=("_ARCHIVE_PATTERN",),
+        why="the two audit modules each walked the persona folder for their yearly archives with their own pattern and read them with iter_jsonl; the one walk is log_rotation.year_archives and the one read (which repairs a damaged archive) is log_rotation.read_year_archive",
+        ref="#838 step 16 (draft PR #881), spec 9.1, A-28",
+        kind="code",
+        scope=("brain/soul/audit.py", "brain/initiate/audit.py"),
+    ),
 )
 
 

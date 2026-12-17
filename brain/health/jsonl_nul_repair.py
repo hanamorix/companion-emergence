@@ -10,6 +10,9 @@ top-level ``state/`` folder left to the emotion engine (its queue is read by lin
 ``state_lock``; its drain and ``read_changes`` repair their own lines, spec 4.6). New: the persona root's ``damaged_files/``,
 ``backups/`` and ``recover-backup-<ts>/`` folders are skipped (``damaged_files.is_skipped_dir_name``, the one list, which holds
 copies that look live), and so are the pending queue's own files (the queue keeps its own damaged lines on every claim and drain).
+Also walked (#838 spec 9.1, step 16): the yearly archives ``<stem>.<YYYY>.jsonl.gz`` (``log_rotation.is_year_archive_name``, anchored, so
+``<archive>.bak1`` and ``x.jsonl.1.gz`` are not), each repaired by ``log_rotation.repair_year_archive`` under its own heal lock and not read
+again in this process while its size and modified time are unchanged (``_CLEAN_ARCHIVES``).
 
 NUL step (4.2). A damaged line that holds NUL bytes is first cleared of them with the #618 filter (a run inside a line becomes one
 newline, so a record a run swallowed comes back whole). The pieces that then read replace the line; the whole original line is
@@ -81,9 +84,11 @@ from brain import dev_constants
 from brain.health.anomaly import BrainAnomaly
 from brain.health.json_io import Recovery, iter_jsonl_raw, keep_lines_aside, rewrite_jsonl_lines
 from brain.health.jsonl_reader import classify_line
+from brain.health.log_rotation import is_year_archive_name, repair_year_archive
 from brain.health.report import report_anomaly
 from brain.utils.damaged_files import is_fail_closed_jsonl, is_skipped_dir_name
 from brain.utils.file_lock import file_lock
+from brain.utils.file_ops import stat_path
 
 logger = logging.getLogger(__name__)
 
@@ -94,12 +99,16 @@ _NOT_NUL = re.compile(rb"[^\x00]")
 _ACTIVE_FOLDER = "active_conversations"  # its files are the session buffers (compaction's marker, the registry lock)
 _FAILURE_DETAIL = 200
 _PROGRESS_JOB = "jsonl_pass"  # [#838 B7 S14M] the job name of the saved resume position (job_progress)
+# [#838 s16 E7] The yearly archives (spec 9.1) the pass found clean, by path: the (size, mtime_ns) taken BEFORE the check, or after a repair
+# of it. An archive whose size and modified time are unchanged is not read again in this process (a restart checks each once more).
+# Accepted edge: damage of the same size that leaves the modified time alone is not seen until a restart.
+_CLEAN_ARCHIVES: dict[str, tuple[int, int]] = {}
 
 
 @dataclass(frozen=True)
 class PassReport:
     """What one run did. ``kept_aside`` maps a file's path (relative to the persona folder, posix) to the number of its damaged lines
-    kept aside; ``failed`` lists files the pass could not repair (a folder that cannot be listed included), ``skipped`` files left
+    kept aside (a yearly archive kept aside whole counts as one more); ``failed`` lists files the pass could not repair (a folder that cannot be listed included), ``skipped`` files left
     for the next cycle (a held compaction marker, a file that changed under the pass); ``paused`` is True when the pause hook
     stopped the run, leaving the files after it for the next one (the saved resume position). ``scanned`` counts the files this
     run visited, not the files of the persona."""
@@ -156,7 +165,7 @@ class _NulFilter:
 
 
 def _is_candidate(name: str) -> bool:
-    return name.endswith(".jsonl") or _ROTATED.fullmatch(name) is not None
+    return name.endswith(".jsonl") or _ROTATED.fullmatch(name) is not None or is_year_archive_name(name)
 
 
 def _clear_nul(text: str, failclosed: bool) -> list[str] | None:
@@ -281,9 +290,34 @@ def _report_failure(persona_dir: Path, path: Path, exc: BaseException) -> None:
     )
 
 
+def _repair_archive(persona_dir: Path, path: Path) -> tuple[str, int]:
+    """One yearly archive's step (spec 9.1, #838 s16): ``log_rotation.repair_year_archive`` under the archive's own heal lock, the one
+    repair the readers and the merge make too. ``n`` counts the damaged lines kept aside, plus one when the whole archive was."""
+    try:
+        before = stat_path(path)
+        if before is None:
+            return "clean", 0
+        if _CLEAN_ARCHIVES.get(str(path)) == (before.size, before.mtime_ns):
+            return "clean", 0
+        done = repair_year_archive(path, persona_dir)
+        if done is None:
+            _CLEAN_ARCHIVES[str(path)] = (before.size, before.mtime_ns)
+            return "clean", 0
+        after = stat_path(path)
+        if after is not None:
+            _CLEAN_ARCHIVES[str(path)] = (after.size, after.mtime_ns)
+        return "repaired", done.lines_kept + int(done.stream_damaged)
+    except Exception as exc:  # noqa: BLE001 - one file never stops the files after it; reported below, the lock is released
+        logger.warning("jsonl pass: cannot repair %s: %s", path.name, exc, exc_info=True)
+        _report_failure(persona_dir, path, exc)
+        return "failed", 0
+
+
 def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[str, int]:
     """One file's step. Returns ``(status, n)``: ``clean`` (nothing to do), ``repaired`` (``n`` damaged lines kept aside and the file
     rewritten), ``skipped`` (left for the next cycle) or ``failed``."""
+    if is_year_archive_name(path.name):
+        return _repair_archive(persona_dir, path)
     failclosed = is_fail_closed_jsonl(parts)
     rowed = False
     try:

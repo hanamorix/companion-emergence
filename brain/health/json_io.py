@@ -1308,8 +1308,12 @@ def iter_jsonl_raw(
     strict: bool = False,
     recover: Recovery = Recovery.DEFAULT,
     bad_lines: bool = False,
+    gzip_stream: bool | None = None,
 ) -> Iterator[tuple[str, dict | None]]:
     """Like :func:`iter_jsonl` but yields ``(line_text, record)``: the line without its terminator, exactly as read.
+
+    ``gzip_stream`` decides whether the file is a gzip stream: None (the default) by the ``.gz`` suffix as everywhere in this module,
+    True or False for a file whose name does not say (a ``<archive>.jsonl.gz.bak1`` backup copy is gzip, #838 9.1).
 
     For a caller that re-writes the lines it read and must not re-serialise them (log rotation) or that must
     still see a line it cannot parse (``recall_diagnostics._prune`` removes it). Blank lines are never yielded.
@@ -1319,8 +1323,9 @@ def iter_jsonl_raw(
     """
     path = _as_path(path)
     _check_jsonl_recover(recover)
+    is_gzip = path.suffix == ".gz" if gzip_stream is None else gzip_stream
     try:
-        opener = gzip.open(path, "rb") if path.suffix == ".gz" else open(path, "rb")
+        opener = gzip.open(path, "rb") if is_gzip else open(path, "rb")
     except FileNotFoundError:
         return
     except _JSONL_IO_ERRORS as exc:
