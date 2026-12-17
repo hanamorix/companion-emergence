@@ -446,8 +446,10 @@ def test_c13_a_merge_that_adds_no_row_writes_nothing_and_leaves_the_chain_alone(
     assert _archive_rows(archive) == [0, 1, 3, 4]
 
 
-def test_c13_a_zero_length_archive_reads_as_empty_and_is_rotated_in_as_it_is(tmp_path: Path) -> None:
-    """[#838 E2] Pinned as it is (step 16 owns the damaged-archive repair, spec 9.1): the earlier valid archive moves to ``.bak2``."""
+def test_c13_a_zero_length_archive_is_repaired_from_the_newest_valid_backup_and_the_chain_is_left_alone(tmp_path: Path) -> None:
+    """[#838 s16] Step 16 (spec 9.1) repairs it: a zero-length archive is damaged, the newest valid backup's rows come back with the
+    new row in ONE write that keeps no chain, so the valid backups stay where they were and the empty file is kept aside. (Step 11
+    pinned the earlier behaviour here: read as empty, rotated into ``.bak1``, the valid archive pushed to ``.bak2``.)"""
     from brain.health.log_rotation import rotate_age_archive_yearly
 
     log = tmp_path / "soul_audit.jsonl"
@@ -455,12 +457,13 @@ def test_c13_a_zero_length_archive_reads_as_empty_and_is_rotated_in_as_it_is(tmp
     now = datetime(2026, 6, 1, tzinfo=UTC)
     for start in (0, 3):  # two valid merges, so the chain holds the first archive as .bak1
         log.write_text(_rows(2024, 2, start=start), encoding="utf-8")
-        rotate_age_archive_yearly(log, now=now, timestamp_field="ts")
+        rotate_age_archive_yearly(log, now=now, timestamp_field="ts", persona_dir=tmp_path)
     valid = _bak(archive, 1).read_bytes()
     assert _archive_rows(archive) == [0, 1, 3, 4]
     archive.write_bytes(b"")
     log.write_text(_rows(2024, 1, start=7), encoding="utf-8")
-    rotate_age_archive_yearly(log, now=now, timestamp_field="ts")
-    assert _archive_rows(archive) == [7]
-    assert _bak(archive, 1).read_bytes() == b""
-    assert _bak(archive, 2).read_bytes() == valid
+    rotate_age_archive_yearly(log, now=now, timestamp_field="ts", persona_dir=tmp_path)
+    assert _archive_rows(archive) == [0, 1, 7]  # the valid .bak1's rows (0, 1), then the new one
+    assert _bak(archive, 1).read_bytes() == valid and not _bak(archive, 2).exists()
+    (kept,) = list((tmp_path / "damaged_files").glob("*/soul_audit.2024.jsonl.gz"))
+    assert kept.read_bytes() == b""

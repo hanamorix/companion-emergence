@@ -8,21 +8,18 @@ decision the brain made about its own soul.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_jsonl
+from brain.health.log_rotation import read_year_archive, year_archives
 
 if TYPE_CHECKING:
     from brain.soul.review import Decision
 
 logger = logging.getLogger(__name__)
-
-_ARCHIVE_PATTERN = re.compile(r"^soul_audit\.(\d{4})\.jsonl\.gz$")
-
 
 def append_audit_entry(
     persona_dir: Path,
@@ -91,19 +88,14 @@ def iter_audit_full(persona_dir: Path) -> Iterator[dict]:
     Hana's spec requirement (2026-05-11): every decision ever made about
     Nell's soul must remain reachable. This is the reader that honours
     that — used by ``nell soul audit --full`` and any future caller that
-    needs the full history. Streaming, so memory stays bounded regardless
-    of how many years have accumulated.
+    needs the full history. The active log streams; each yearly archive is read whole, one at a time
+    (``log_rotation.read_year_archive``: a damaged archive is repaired first, #838 9.1; an archive is
+    one year of a low-volume log).
     """
-    # 1. Yearly archives, oldest first.
-    if persona_dir.exists():
-        archives: list[tuple[int, Path]] = []
-        for child in persona_dir.iterdir():
-            m = _ARCHIVE_PATTERN.match(child.name)
-            if m:
-                archives.append((int(m.group(1)), child))
-        archives.sort(key=lambda t: t[0])
-        for _year, archive_path in archives:
-            yield from iter_jsonl(archive_path, recover=Recovery.RAISE)
+    # 1. Yearly archives, oldest first, each through the one archive read (a damaged one is repaired first, #838 9.1).
+    for archive_path in year_archives(persona_dir, "soul_audit"):
+        for _text, record in read_year_archive(archive_path, persona_dir).rows:
+            yield record
 
     # 2. Active log.
     yield from iter_jsonl(persona_dir / "soul_audit.jsonl", recover=Recovery.RAISE)
