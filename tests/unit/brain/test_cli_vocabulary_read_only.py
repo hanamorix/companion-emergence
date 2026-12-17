@@ -50,7 +50,7 @@ def test_the_read_only_load_writes_no_file_even_when_a_memory_names_a_feeling_he
     assert vocabulary.get("stray_zz_word") is None
 
 
-def test_the_read_only_load_registers_what_her_file_holds_and_a_file_it_may_not_repair_stays_as_found(tmp_path: Path) -> None:
+def test_the_read_only_load_registers_what_her_file_holds_and_leaves_a_damaged_file_as_it_is(tmp_path: Path) -> None:
     good = tmp_path / "good"
     good.mkdir()
     (good / "emotion_vocabulary.json").write_text(
@@ -64,6 +64,8 @@ def test_the_read_only_load_registers_what_her_file_holds_and_a_file_it_may_not_
     bad = tmp_path / "bad"
     bad.mkdir()
     (bad / "emotion_vocabulary.json").write_text("{not json", encoding="utf-8")
-    vocabulary_access.load_read_only(bad)  # warned, not raised: any process hands damage to the repair (#838 B6), which refuses a folder outside the data home
+    # warned, not raised. Any process hands damage to the repair (#838 B6); this folder is outside the data home, which the repair refuses
+    # (5.1's root order), so the file stays as found (a repair that may run is tested in test_dry_run_reads_838.py).
+    vocabulary_access.load_read_only(bad)
     assert (bad / "emotion_vocabulary.json").read_text(encoding="utf-8") == "{not json"
     assert sorted(p.name for p in bad.iterdir() if p.suffix != ".lock") == ["emotion_vocabulary.json"]  # not quarantined, not reset, no backup
