@@ -85,6 +85,8 @@ from brain.emotion import engine as emotion_engine
 from brain.engines import interest_sweep, research_recovery
 from brain.felt_time import FeltTime, TickContext
 from brain.felt_time.lived_age import IntensityDrivers
+from brain.forgetting import clear_completion_record as forgetting_clear_completion
+from brain.forgetting import completion_recorded as forgetting_completion_recorded
 from brain.forgetting import run_pass as forgetting_run_pass
 from brain.health import jsonl_nul_repair as _jsonl_pass
 from brain.health.json_io import Recovery, iter_jsonl
@@ -1333,13 +1335,19 @@ def _build_gated_jobs(
                     return JobOutcome.SKIPPED
                 forgetting_progress: dict[str, bool] = {}
                 try:
-                    forgetting_run_pass(
-                        persona_dir,
-                        event_bus=event_bus,
-                        intensity_drivers=intensity_drivers(),
-                        should_pause=_between_items,
-                        progress_out=forgetting_progress,
-                    )
+                    if forgetting_completion_recorded(persona_dir):
+                        # [#838 B9 Q1, issue 885] a pass already finished this cycle (a stop or a kill came after it): not
+                        # repeated, each pass counts toward deleting a fading memory. No event, no state touched; the record
+                        # is cleared when this job returns COMPLETED.
+                        logger.info("supervisor forgetting already completed this cycle; skipped")
+                    else:
+                        forgetting_run_pass(
+                            persona_dir,
+                            event_bus=event_bus,
+                            intensity_drivers=intensity_drivers(),
+                            should_pause=_between_items,
+                            progress_out=forgetting_progress,
+                        )
                 except Exception:
                     logger.exception("supervisor forgetting pass raised")
                 if forgetting_progress.get("paused"):
@@ -1352,7 +1360,8 @@ def _build_gated_jobs(
                     return JobOutcome.PAUSED
                 if should_stop is not None and should_stop():
                     # #456 (D2): forgetting finished its last item with a stop requested: the narrative pass
-                    # (it makes no model call) does not start; PAUSED keeps the maintenance cadence as it is.
+                    # (it makes no model call) does not start; PAUSED keeps the maintenance cadence as it is. Forgetting's
+                    # completion record stays, so the next run does not repeat it (#838 B9 Q1, issue 885).
                     return JobOutcome.PAUSED
                 # Narrative-memory arc-update runs AFTER forgetting so a memory
                 # forgetting just dropped doesn't enter an arc born this tick.
@@ -1378,16 +1387,26 @@ def _build_gated_jobs(
                 logger.exception("supervisor sidecar sweep raised")
             # The JSONL pass (#838 4.4): moves the damaged lines readers skip out of the files, last so that a pause of it cannot skip
             # the sweeps above, and inside a slot of its own because the pause hook runs the heartbeat hook with `holds_slot=True`.
-            # [#838 B7 S14M] the pass keeps a saved resume position (job_progress), so its pause, or no free slot for it, does not
-            # make the job PAUSED: forgetting, narrative and the sweeps have completed by here, and a PAUSED job would run forgetting
-            # again as a full new pass at the next tick (each repeat adds one to a fading memory's consecutive_low_passes, and at
-            # LOST_PASS_COUNT the memory is deleted). The job COMPLETES, its clock advances, and the next run resumes the pass.
+            # [#838 B9 Q2] a pause of the pass, or no free slot for it, makes the job PAUSED (its clock does not advance): the next
+            # quiet moment runs it again, skips forgetting (its completion record, B9 Q1), runs the steps above again (the
+            # narrative step makes no model call, the sweeps are age-based, the reconcile tick acts on stale commits only: each
+            # is safe to repeat) and the pass resumes from its saved position (job_progress). The jobs after this one wait while the
+            # pass keeps pausing; that is the behaviour from before the pass had a position (D2). The narrative step's grief handling
+            # of dropped memories is debounced by its own 2-hour rule, not by this cycle.
             with cli_throttle.background_slot() as pass_slot:
-                if pass_slot:
-                    try:
-                        _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
-                    except Exception:
-                        logger.exception("supervisor JSONL pass raised")
+                if not pass_slot:
+                    return JobOutcome.PAUSED
+                try:
+                    pass_report = _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
+                except Exception:
+                    logger.exception("supervisor JSONL pass raised")
+                    pass_report = None
+            if pass_report is not None and pass_report.paused:
+                return JobOutcome.PAUSED
+            # The cycle is complete: forgetting's record goes before the job returns, the cadence is written after. A kill between the
+            # two repeats forgetting once (milliseconds wide; closing it needs the cadence write inside this job, which the central
+            # cadence owns after the return).
+            forgetting_clear_completion(persona_dir)
             return JobOutcome.COMPLETED
 
         jobs.append(

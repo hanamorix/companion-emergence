@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from brain import forgetting
 from brain.bridge import job_progress, supervisor
 from brain.bridge.central_cadence import JobOutcome
 from brain.bridge.events import EventBus
@@ -94,9 +95,9 @@ def test_c8b_the_pass_runs_last_inside_a_slot_with_the_apps_pause_hook(tmp_path,
     assert callable(seen["hook"])
 
 
-def test_c8c_a_pass_that_pauses_completes_the_job_after_the_sweeps_have_run(tmp_path, steps, monkeypatch):
-    """[#838 B7 S14M] The pass keeps its own position, so its pause is not the job's: forgetting and the steps before the pass
-    are done, and a PAUSED job would run forgetting again as a full new pass at the next tick."""
+def test_c8c_a_pass_that_pauses_pauses_the_job_after_the_sweeps_have_run(tmp_path, steps, monkeypatch):
+    """[#838 B9 Q2] The job is PAUSED when the pass pauses (its clock does not advance); forgetting is not repeated by the
+    next run because of its completion record, and the pass keeps its saved position."""
     order, _slot = steps
     persona = _persona(tmp_path)
     monkeypatch.setattr(
@@ -104,11 +105,13 @@ def test_c8c_a_pass_that_pauses_completes_the_job_after_the_sweeps_have_run(tmp_
         "run_jsonl_nul_repair",
         lambda *a, **k: PassReport(scanned=1, kept_aside={}, failed=[], skipped=[], paused=True),
     )
+    job_progress.save_progress(persona, jsonl_nul_repair._PROGRESS_JOB, {"after": "a.jsonl"})
 
     outcome = _maintenance_job(persona).run()
 
-    assert outcome is JobOutcome.COMPLETED
+    assert outcome is JobOutcome.PAUSED
     assert order == ["forgetting", "narrative", "expiry", "reconcile", "sweep"]
+    assert job_progress.load_progress(persona, jsonl_nul_repair._PROGRESS_JOB) == {"after": "a.jsonl"}
 
 
 def test_c8c_a_chat_that_turns_active_pauses_the_real_pass_between_files_and_the_next_run_resumes(tmp_path, steps, monkeypatch):
@@ -121,7 +124,7 @@ def test_c8c_a_chat_that_turns_active_pauses_the_real_pass_between_files_and_the
 
     outcome = _maintenance_job(persona).run()
 
-    assert outcome is JobOutcome.COMPLETED
+    assert outcome is JobOutcome.PAUSED
     assert a.read_bytes() == GOOD  # the first file is always done
     assert b.read_bytes() == GOOD + BAD  # the second is left for the next run
     assert job_progress.load_progress(persona, jsonl_nul_repair._PROGRESS_JOB) == {"after": "a.jsonl"}
@@ -152,7 +155,7 @@ def test_c8c_a_forgetting_that_paused_keeps_the_job_paused_and_nothing_after_it_
     assert outcome is JobOutcome.PAUSED and order == ["forgetting"]
 
 
-def test_c8d_with_no_slot_for_the_pass_the_job_completes_and_the_pass_is_not_called(tmp_path, steps, monkeypatch):
+def test_c8d_with_no_slot_for_the_pass_the_job_is_paused_and_the_pass_is_not_called(tmp_path, steps, monkeypatch):
     order, _slot = steps
     persona = _persona(tmp_path)
     job_progress.save_progress(persona, jsonl_nul_repair._PROGRESS_JOB, {"after": "a.jsonl"})
@@ -167,7 +170,7 @@ def test_c8d_with_no_slot_for_the_pass_the_job_completes_and_the_pass_is_not_cal
 
     outcome = _maintenance_job(persona).run()
 
-    assert outcome is JobOutcome.COMPLETED and "pass" not in order and order[-1] == "sweep"
+    assert outcome is JobOutcome.PAUSED and "pass" not in order and order[-1] == "sweep"
     assert order.count("forgetting") == 1
     assert job_progress.load_progress(persona, jsonl_nul_repair._PROGRESS_JOB) == {"after": "a.jsonl"}  # the position is as it was
 
@@ -193,43 +196,161 @@ def _memory_state(persona: Path, memory_id: str) -> str | None:
     return None if row is None else row["state"]
 
 
-def test_c8h_a_paused_pass_does_not_run_forgetting_twice_and_the_next_run_resumes_it(tmp_path, steps, monkeypatch):
-    """[#838 B7 S14M] The real job table, the real forgetting pass (the narrative step and the sweeps are stood in for: they touch
+def _cycle_run(persona: Path, job) -> str:
+    """One central pass over an overdue maintenance job; the outcome the job returned (its decision after "run")."""
+    _seed(persona, "maintenance_cadence.json", NOW - timedelta(hours=1))
+    decisions = _pass(persona, [job])
+    assert decisions[0].action == "run"
+    return decisions[1].action
+
+
+def test_c8h_a_paused_pass_does_not_run_forgetting_twice_and_the_cycle_ends_when_the_walk_does(tmp_path, steps, monkeypatch):
+    """[#838 B9 Q1, Q2] The real job table, the real forgetting pass (the narrative step and the sweeps are stood in for: they touch
     no counter) and the real JSONL pass, driven by the central cadence. Forgetting fades the memory on its first run and deletes
-    it on its second; a job PAUSED by its pass would run forgetting a second time at the very next pass of the central
-    cadence, minutes after the first, and delete the memory."""
+    it on its second. The pass pauses on two consecutive runs: the job is PAUSED each time (its clock does not advance, so each run
+    is due at once), forgetting is not repeated (its completion record), and only when the walk ends does the job COMPLETE and clear
+    the record; the next cycle's run counts the second pass and deletes the memory."""
     persona = _persona(tmp_path)
     memory_id = _a_fading_memory(persona)
-    a, b = persona / "a.jsonl", persona / "b.jsonl"
-    a.write_bytes(GOOD + BAD)
-    b.write_bytes(GOOD + BAD)
+    files = [persona / "a.jsonl", persona / "b.jsonl", persona / "c.jsonl"]
+    for f in files:
+        f.write_bytes(GOOD + BAD)
     monkeypatch.setattr(supervisor, "forgetting_run_pass", forgetting_run_pass)  # the real one, after the fixture stood in for it
     chat = {"busy": True}
     job = {j.name: j for j in _real_jobs(persona, between_items=lambda: chat["busy"])}["maintenance"]
-    _seed(persona, "maintenance_cadence.json", NOW - timedelta(hours=1))
-
-    first = _pass(persona, [job])  # forgetting, then the pass, which the hook stops after its first file
-
-    assert [d.action for d in first] == ["run", JobOutcome.COMPLETED.value]
-    assert _memory_state(persona, memory_id) == "fading"
-    assert json.loads((persona / "forgetting_state.json").read_text()) == {memory_id: 1}  # one counted pass
-    assert a.read_bytes() == GOOD and b.read_bytes() == GOOD + BAD
-    assert job_progress.load_progress(persona, jsonl_nul_repair._PROGRESS_JOB) == {"after": "a.jsonl"}
-
-    second = _pass(persona, [job])  # the same instant: the clock advanced, so the job is not due
-
-    assert [d.action for d in second] == ["skip-not-due"]
-    assert _memory_state(persona, memory_id) == "fading"  # forgetting was not run a second time
-
-    chat["busy"] = False
-    a.write_bytes(GOOD + BAD)  # damaged again: a second visit to it would show
-    _seed(persona, "maintenance_cadence.json", NOW - timedelta(hours=1))
-    third = _pass(persona, [job])  # the next maintenance run: forgetting runs once more, the pass resumes after a
-
-    assert [d.action for d in third] == ["run", JobOutcome.COMPLETED.value]
-    assert _memory_state(persona, memory_id) is None  # the second counted pass deleted it: the count is a real count
-    assert b.read_bytes() == GOOD and a.read_bytes() == GOOD + BAD
+    paused = 0
+    outcome = None
+    for _ in range(8):
+        outcome = _cycle_run(persona, job)
+        if outcome == JobOutcome.COMPLETED.value:
+            break
+        assert outcome == JobOutcome.PAUSED.value
+        paused += 1
+        assert forgetting.completion_recorded(persona)  # kept at every PAUSED return
+        assert _memory_state(persona, memory_id) == "fading"  # forgetting was not run a second time
+        assert json.loads((persona / "forgetting_state.json").read_text()) == {memory_id: 1}  # one counted pass
+        if paused == 2:
+            chat["busy"] = False  # the third run finds chat idle and the walk ends
+    assert paused >= 2 and outcome == JobOutcome.COMPLETED.value
+    assert all(f.read_bytes() == GOOD for f in files)
+    assert not forgetting.completion_recorded(persona)  # cleared when the job returned COMPLETED
     assert job_progress.load_progress(persona, jsonl_nul_repair._PROGRESS_JOB) == {}
+    assert _memory_state(persona, memory_id) == "fading"
+
+    assert _cycle_run(persona, job) == JobOutcome.COMPLETED.value  # the next cycle: forgetting runs once more
+    assert _memory_state(persona, memory_id) is None  # the second counted pass deleted it: the count is a real count
+
+
+def test_b9q1_a_stop_after_forgetting_finished_does_not_repeat_forgetting_at_the_next_run(tmp_path, steps, monkeypatch):
+    """[#838 B9 Q1, issue 885] The stop case. The stop line returns PAUSED after forgetting finished; the next run skips forgetting
+    (the record), runs everything after it and completes; the run after that, a cycle later, deletes the memory."""
+    order, _slot = steps
+    persona = _persona(tmp_path)
+    memory_id = _a_fading_memory(persona)
+    monkeypatch.setattr(supervisor, "forgetting_run_pass", forgetting_run_pass)
+    stop = {"now": True}
+    job = {j.name: j for j in _real_jobs(persona, should_stop=lambda: stop["now"])}["maintenance"]
+
+    assert _cycle_run(persona, job) == JobOutcome.PAUSED.value  # forgetting ran, the stop line came after it
+    assert order == []  # narrative and the sweeps did not start
+    assert forgetting.completion_recorded(persona)
+    assert _memory_state(persona, memory_id) == "fading"
+
+    stop["now"] = False
+    state_bytes = (persona / "forgetting_state.json").read_bytes()
+    assert _cycle_run(persona, job) == JobOutcome.COMPLETED.value  # forgetting skipped; narrative, sweeps, pass ran
+    assert order == ["narrative", "expiry", "reconcile", "sweep"]
+    assert (persona / "forgetting_state.json").read_bytes() == state_bytes
+    assert _memory_state(persona, memory_id) == "fading"
+    assert not forgetting.completion_recorded(persona)
+
+    assert _cycle_run(persona, job) == JobOutcome.COMPLETED.value  # the next cycle counts the second pass
+    assert _memory_state(persona, memory_id) is None
+
+
+class _Killed(BaseException):
+    """A process kill: not an Exception, so nothing in the job catches it and the job never returns."""
+
+
+def test_b9q1_a_kill_after_forgetting_finished_does_not_repeat_forgetting_at_the_next_run(tmp_path, steps, monkeypatch):
+    """[#838 B9 Q1, issue 885] The kill case: the process dies after forgetting wrote its record and before the job returned, so
+    the cadence is not written (the job stays overdue). The next run skips forgetting."""
+    persona = _persona(tmp_path)
+    memory_id = _a_fading_memory(persona)
+    monkeypatch.setattr(supervisor, "forgetting_run_pass", forgetting_run_pass)
+
+    def killed(*_a, **_k):
+        raise _Killed
+
+    monkeypatch.setattr(supervisor, "_run_narrative_memory_pass", killed)
+    job = {j.name: j for j in _real_jobs(persona)}["maintenance"]
+
+    with pytest.raises(_Killed):
+        _cycle_run(persona, job)
+    assert forgetting.completion_recorded(persona)
+    assert _memory_state(persona, memory_id) == "fading"
+
+    monkeypatch.setattr(supervisor, "_run_narrative_memory_pass", lambda *a, **k: None)
+    assert _cycle_run(persona, job) == JobOutcome.COMPLETED.value  # skipped forgetting, completed, record cleared
+    assert _memory_state(persona, memory_id) == "fading"
+    assert not forgetting.completion_recorded(persona)
+    assert _cycle_run(persona, job) == JobOutcome.COMPLETED.value
+    assert _memory_state(persona, memory_id) is None
+
+
+@pytest.mark.parametrize("how", ["skipped", "forgetting_paused"])
+def test_b9q1_the_record_is_left_alone_unless_the_job_completes(tmp_path, steps, monkeypatch, how):
+    persona = _persona(tmp_path)
+    job_progress.save_progress(persona, "forgetting", {"completed": True})
+    if how == "skipped":
+
+        @contextmanager
+        def no_slot(*, now=None):  # noqa: ARG001
+            yield False
+
+        monkeypatch.setattr(supervisor.cli_throttle, "background_slot", no_slot)
+        expected = JobOutcome.SKIPPED
+    else:
+        monkeypatch.setattr(supervisor, "forgetting_completion_recorded", lambda _p: False)
+        monkeypatch.setattr(
+            supervisor, "forgetting_run_pass", lambda *_a, progress_out=None, **_k: progress_out.update(paused=True)
+        )
+        expected = JobOutcome.PAUSED
+
+    assert _maintenance_job(persona).run() is expected
+    assert forgetting.completion_recorded(persona)
+
+
+def test_b9q1_a_job_that_completes_clears_the_record_and_keeps_a_cursor(tmp_path, steps):
+    persona = _persona(tmp_path)
+    assert _maintenance_job(persona).run() is JobOutcome.COMPLETED  # no record: nothing to clear, no error
+    job_progress.save_progress(persona, "forgetting", {"completed": True})
+    assert _maintenance_job(persona).run() is JobOutcome.COMPLETED
+    assert job_progress.load_progress(persona, "forgetting") == {}
+    job_progress.save_progress(persona, "forgetting", {"last_id": "m1"})  # a cursor a pass left (nothing finished)
+    assert _maintenance_job(persona).run() is JobOutcome.COMPLETED
+    assert job_progress.load_progress(persona, "forgetting") == {"last_id": "m1"}
+
+
+def test_b9q1_a_skipped_forgetting_publishes_nothing_and_leaves_its_state_alone(tmp_path, steps, monkeypatch):
+    order, _slot = steps
+    persona = _persona(tmp_path)
+    (persona / "forgetting_state.json").write_text('{"m1": 1}')
+    job_progress.save_progress(persona, "forgetting", {"completed": True})
+    events: list = []
+
+    class Recorder:
+        publish = staticmethod(events.append)
+
+    bus = Recorder()
+    monkeypatch.setattr(supervisor, "forgetting_run_pass", forgetting_run_pass)
+    job = {j.name: j for j in _real_jobs(persona, event_bus=bus)}["maintenance"]
+
+    assert job.run() is JobOutcome.COMPLETED
+
+    assert order == ["narrative", "expiry", "reconcile", "sweep"]
+    assert (persona / "forgetting_state.json").read_text() == '{"m1": 1}'
+    assert not any(e.get("type") == "forgetting_pass" for e in events)
 
 
 def test_c8d_a_pass_that_raises_is_logged_and_the_job_still_completes(tmp_path, steps, monkeypatch, caplog):

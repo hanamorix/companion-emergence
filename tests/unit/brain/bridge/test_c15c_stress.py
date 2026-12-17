@@ -717,7 +717,8 @@ def test_stand_in_healthy_loop_passes_every_assertion(tmp_path: Path) -> None:
 
 
 def test_stand_in_clean_finish_shape_passes(tmp_path: Path) -> None:
-    """A forgetting pass that finished in the window clears its cursor but
+    """A forgetting pass that finished in the window leaves no cursor (the stand-in
+    writes none; the real pass leaves its completion record) but
     leaves forgetting_state.json and a non-active row: that is real work."""
     ready = threading.Event()
     _stress_body(

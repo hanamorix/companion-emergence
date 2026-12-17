@@ -29,17 +29,16 @@ held across the three steps. A file whose marker another process holds, or that 
 
 The resume position [#838 B7 S14M]. The pass keeps a saved position through ``brain.bridge.job_progress`` (job ``jsonl_pass``, the
 file ``cadence/jsonl_pass_progress.json``, as forgetting keeps its own): after each file it has scanned it saves the file's path
-(relative, posix). The maintenance job stops the pass between files when chat is active and then reports COMPLETED, so its clock
-advances and forgetting, which ran before the pass, is not run again as a full new pass (each repeat adds one to a fading
-memory's ``consecutive_low_passes``, and at ``LOST_PASS_COUNT`` the memory is deleted). The next run resumes after the saved file;
-a persona too large for one quiet moment is walked one stretch per maintenance run. The order is the walk's own: the files of a
+(relative, posix). The maintenance job stops the pass between files when chat is active and then reports PAUSED, so its clock
+does not advance; forgetting, which ran before the pass, is not run again as a full new pass because its job_progress file holds a
+completion record (each repeat adds one to a fading memory's ``consecutive_low_passes``, and at ``LOST_PASS_COUNT`` the memory is
+deleted; [#838 B9]). The next run, at the next quiet moment, resumes after the saved file; a persona too large for one quiet moment
+is walked one stretch per quiet moment until the walk ends. The order is the walk's own: the files of a
 folder (by name) before its sub-folders (by name), recursively (``_walk_key``), so the position is a keyset and stays meaningful
 when files appear or vanish. The position is cleared when a walk ends without a pause (a position past the last file ends one at
 once), so the next run starts again at the first file. A missing, corrupt or odd position starts at the first file. The position is
 saved after a file is done, so it is never ahead of the work: a crash between the save and the next file loses nothing, a crash
-inside a file does that file again (E2), and a failed save only resumes further back. A kill of the process does not advance the
-maintenance clock (nothing is written until the job returns), whatever the pass saved (issue #885 is the same repeat after a stop).
-A file skipped, failed, or created before the position waits for the next cycle (the walk's next start), not the next run.
+inside a file does that file again (E2), and a failed save only resumes further back. A file skipped, failed, or created before the position waits for the next cycle (the walk's next start), not the next run.
 
 Accepted edges, each also in the commit message:
 - [#838 s14 E2] (4.1, A-25) a crash or a failed rewrite after the keep-aside leaves the damaged line in its file; the next time the pass
