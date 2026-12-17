@@ -52,7 +52,7 @@ from brain.bridge.chat import (
 )
 from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier
 from brain.bridge.usage_log import log_usage
-from brain.health.json_io import append_jsonl
+from brain.health.json_io import append_jsonl, dry_kwargs
 from brain.utils.time import format_local, parse_iso_utc
 
 logger = logging.getLogger(__name__)
@@ -1130,7 +1130,11 @@ class ClaudeCliProvider(LLMProvider):
                 cmd.extend(["--system-prompt-file", sp_path])
 
             # #799: count the model start (it never raises or blocks), right before it happens.
-            count_model_start(model, persona_dir if persona_dir is not None else getattr(self, "_usage_persona_dir", None))
+            count_model_start(
+                model,
+                persona_dir if persona_dir is not None else getattr(self, "_usage_persona_dir", None),
+                **dry_kwargs(getattr(self, "_usage_dry_reads", None)),  # a --dry-run command's collector (#838 B11 Q4)
+            )
             try:
                 try:
                     result = subprocess.run(
@@ -2051,6 +2055,7 @@ class ClaudeCliSession:
             count_model_start(
                 _argv_model(self._live.cmd) or "",
                 persona_dir if persona_dir is not None else getattr(self._provider, "_usage_persona_dir", None),
+                **dry_kwargs(getattr(self._provider, "_usage_dry_reads", None)),
             )
             frame = self._ask(prompt)
             assert self._live is not None
@@ -3166,7 +3171,8 @@ class OllamaProvider(LLMProvider):
         if system:
             messages.append(ChatMessage(role="system", content=system))
         messages.append(ChatMessage(role="user", content=prompt))
-        count_model_start(self._model, getattr(self, "_usage_persona_dir", None))  # #799: right before the model starts
+        dry = dry_kwargs(getattr(self, "_usage_dry_reads", None))  # a --dry-run command's collector (#838 B11 Q4)
+        count_model_start(self._model, getattr(self, "_usage_persona_dir", None), **dry)  # #799: right before the model starts
         response = self.chat(messages)
         return response.content
 

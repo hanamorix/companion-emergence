@@ -150,40 +150,31 @@ def test_the_loaders_heal_branch_leaves_the_copy_matching_the_repaired_file(path
 # ----------------------------------------------------------------------------------------------------------------
 
 _DAMAGE = [
-    pytest.param(b"", "json_parse_error", id="empty"),
-    pytest.param(b"{ not json", "json_parse_error", id="malformed"),
-    pytest.param(b"\xff\xfe\x00bad", "json_parse_error", id="encoding"),
-    pytest.param(b"[1, 2]", "schema_mismatch", id="schema-not-a-dict"),
-    pytest.param(b'{"version": 1, "emotions": 3}', "schema_mismatch", id="schema-no-list"),
+    pytest.param(b"", id="empty"),
+    pytest.param(b"{ not json", id="malformed"),
+    pytest.param(b"\xff\xfe\x00bad", id="encoding"),
+    pytest.param(b"[1, 2]", id="schema-not-a-dict"),
+    pytest.param(b'{"version": 1, "emotions": 3}', id="schema-no-list"),
 ]
 
 
-@pytest.mark.parametrize(("damaged", "kind"), _DAMAGE)
-def test_a_process_that_is_not_the_owner_reports_the_damage_as_an_alarm_and_writes_nothing(persona, path, damaged, kind):
+@pytest.mark.parametrize("damaged", _DAMAGE)
+def test_a_process_that_is_not_the_owner_repairs_the_damage_where_it_reads_the_file(persona, path, damaged):
+    """#838 B6 (S99): any process hands a damaged vocabulary file to `vocabulary_file.repair`. The walk's reflex-arc load reads her
+    vocabulary for the default arcs' trigger names, so the file is repaired there (reset: no backup) before `_read_vocabulary` looks."""
     assert not vocabulary.is_bridge_owner()
     path.write_bytes(damaged)
-    before = (path.read_bytes(), path.stat().st_mtime_ns)
-    names_before = sorted(p.name for p in persona.iterdir() if p.name.startswith(VOCAB))
-    anomalies = [a for a in walk_persona(persona) if a.file == VOCAB]
-    assert len(anomalies) == 1
-    assert anomalies[0].action == "alarmed_unrecoverable"
-    assert anomalies[0].kind == kind
-    assert anomalies[0].quarantine_path is None
-    assert (path.read_bytes(), path.stat().st_mtime_ns) == before  # no write
-    assert sorted(p.name for p in persona.iterdir() if p.name.startswith(VOCAB)) == names_before  # no quarantine file, no backup, no lock sidecar left behind
+    assert [a for a in walk_persona(persona) if a.file == VOCAB] == []
+    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
 
 
-def test_nell_health_check_beside_a_running_bridge_reports_the_alarm_exits_2_and_writes_nothing(monkeypatch, tmp_path, persona, path, capsys):
+def test_nell_health_check_beside_a_running_bridge_finds_the_vocabulary_file_already_repaired(monkeypatch, tmp_path, persona, path, capsys):
     monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
     assert not vocabulary.is_bridge_owner()  # the checking process is not the bridge
     path.write_text("{ not json", encoding="utf-8")
-    before = (path.read_bytes(), path.stat().st_mtime_ns)
-    rc = main(["health", "check", "--persona", "testpersona"])
-    out = capsys.readouterr().out
-    assert rc == 2
-    assert VOCAB in out and "unrecoverable" in out
-    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
-    assert not [p for p in persona.iterdir() if "corrupt" in p.name or ".bak" in p.name or p.name.endswith(".heal.lock")]
+    main(["health", "check", "--persona", "testpersona"])
+    assert "unrecoverable" not in capsys.readouterr().out
+    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
 
 
 def test_a_healthy_or_missing_file_gives_a_process_that_is_not_the_owner_no_anomaly(persona, path):

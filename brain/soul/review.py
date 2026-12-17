@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -530,8 +531,9 @@ def review_pending_candidates(
     # appends block briefly during review instead of getting clobbered
     # when _save_soul_candidates rewrites the file. Review takes
     # seconds to minutes per candidate — short enough that blocking
-    # the queue is preferable to silent data loss.
-    with file_lock(persona_dir / "soul_candidates.jsonl"):
+    # the queue is preferable to silent data loss. A dry run takes no lock: it never rewrites the file, and the lock would create
+    # `soul_candidates.jsonl.lock`, a file written by a command whose only allowed writes are its audit rows (#838 B11 Q1).
+    with nullcontext() if dry_run else file_lock(persona_dir / "soul_candidates.jsonl"):
         return _review_pending_candidates_locked(
             persona_dir,
             store=store,
@@ -559,8 +561,8 @@ def _review_pending_candidates_locked(
 ) -> ReviewReport:
     """Read-modify-rewrite body of :func:`review_pending_candidates`.
 
-    Caller must hold the soul_candidates.jsonl file lock; concurrent
-    queue appends would otherwise race the rewrite.
+    Caller must hold the soul_candidates.jsonl file lock unless this is a dry run, which never rewrites the file;
+    concurrent queue appends would otherwise race the rewrite.
     """
     # local import: avoids a circular dependency on brain.bridge
     from brain.bridge import cli_throttle
@@ -693,7 +695,8 @@ def _review_pending_candidates_locked(
             decision = parse_decision(raw, candidate_id)
             if decision.parse_error:
                 report.parse_failures += 1
-                record_parse_failure(persona_dir, site="soul_review", raw=raw, error=decision.parse_error)
+                if not dry_run:  # a dry run's audit row carries `parse_error`; the parse-failure row is a second write (#838 B11 Q1)
+                    record_parse_failure(persona_dir, site="soul_review", raw=raw, error=decision.parse_error)
 
             # Confidence rail: low confidence forces defer regardless of decision
             if decision.confidence < confidence_threshold and decision.decision != "defer":

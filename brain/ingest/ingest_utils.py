@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from brain import dev_constants, tunables
-from brain.health.json_io import read_json, write_json
+from brain.health.json_io import DryRunReads, read_json, write_json
 from brain.ingest.extract import format_transcript, format_turn_line
 from brain.utils.file_lock import file_lock
 from brain.utils.log_throttle import warn_throttled
@@ -274,9 +274,10 @@ def load_emotion_vocab() -> str:
 CHUNKED_SINCE_FILE = "extraction_chunked_since.json"
 
 
-def _chunked_since_entries(path: Path) -> dict[str, str] | None:
-    """The raw ``{"sessions": {sid: iso}}`` map, or None when the file is missing or damaged."""
-    data = read_json(path, default=lambda: None, expect=dict) if path.is_file() else None
+def _chunked_since_entries(path: Path, dry_reads: DryRunReads | None = None) -> dict[str, str] | None:
+    """The raw ``{"sessions": {sid: iso}}`` map, or None when the file is missing or damaged. ``dry_reads`` (a dry run's collector)
+    makes the read the read-only walk and records a damaged file; a yes then resets it to ``{}``, which reads as no entries."""
+    data = read_json(path, default=dict, expect=dict, dry_reads=dry_reads) if path.is_file() else None
     sessions = data.get("sessions") if isinstance(data, dict) else None
     return sessions if isinstance(sessions, dict) else None
 
@@ -306,8 +307,8 @@ def mark_chunked_extraction(persona_dir: Path, session_id: str, first_row: datet
         logger.warning("could not record where chunked extraction began (%s); retrying on the next pass", path, exc_info=True)
 
 
-def chunked_extraction_since(persona_dir: Path) -> dict[str, datetime]:
+def chunked_extraction_since(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> dict[str, datetime]:
     """Each session's marker time (sessions with an unreadable entry, or all of them when the file is missing or damaged, are
-    absent). Read-only: writes nothing, takes no lock."""
-    entries = _chunked_since_entries(persona_dir / CHUNKED_SINCE_FILE) or {}
+    absent). Read-only: writes nothing, takes no lock. ``dry_reads``: see ``_chunked_since_entries``."""
+    entries = _chunked_since_entries(persona_dir / CHUNKED_SINCE_FILE, dry_reads) or {}
     return {sid: ts for sid, raw in entries.items() if isinstance(sid, str) and (ts := lenient_utc(raw)) is not None}

@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from brain.health.adaptive import compute_treatment
-from brain.health.json_io import Recovery, read_json_result, write_json
+from brain.health.json_io import DryRunReads, Recovery, read_json_result, write_json
 from brain.state_compat import from_known_fields
 
 logger = logging.getLogger(__name__)
@@ -140,17 +140,19 @@ def _protect_state_dir(path: Path) -> None:
         logger.warning("failed to chmod bridge state dir %s: %s", path.parent, exc)
 
 
-def read(persona_dir: Path) -> BridgeState | None:
+def read(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> BridgeState | None:
     """Read bridge.json. Returns None if file does not exist.
 
     If the file exists but is corrupt, the heal restores from .bak rotation
     and returns the recovered data. If all backups are corrupt, returns the
     default-factory output (treated as 'not running, clean shutdown').
+    With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is healed: the read walks the file and its backups and a
+    damaged file is recorded in the collector (#838 S99).
     """
     path = _state_path(persona_dir)
     if not path.exists():
         return None
-    res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL)
+    res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL, dry_reads=dry_reads)
     data, anomaly = res.data, res.anomaly
     if anomaly is not None:
         logger.warning(

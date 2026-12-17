@@ -66,9 +66,9 @@ def _load_vocabulary(persona_dir: Path) -> None:
     """Register the persona's own emotion names in this process before any tool runs (#689).
 
     The brain tools (record_monologue, add_memory, the emotion reads) run in this per-turn process, and the registry is
-    per process; without this every name outside the baseline is unknown here. Read-only: nothing is written on a
-    turn's path, and a corrupt file is left as it is (logged, baseline names only) for the bridge's start-up load to
-    repair, since that load has the store and rebuilds from memories. Fail-soft: the tools must still serve.
+    per process; without this every name outside the baseline is unknown here. No store, so no rebuild from memories and no
+    clean-up of core entries; a corrupt file is repaired like any other read of it (`vocabulary_file.repair`, #838 B6), and one
+    that cannot be read is left as it is (logged, baseline names only). Fail-soft: the tools must still serve.
     """
     try:
         from brain.emotion.persona_loader import load_persona_vocabulary

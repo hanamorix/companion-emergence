@@ -19,7 +19,14 @@ from brain.bridge.provider import LLMProvider
 from brain.emotion import engine
 from brain.emotion.vocabulary import canonical_name, pool_by_canonical_name
 from brain.emotion.vocabulary import get as registered_emotion
-from brain.health.json_io import Recovery, read_json, read_json_result, write_json
+from brain.health.json_io import (
+    DryRunReads,
+    Recovery,
+    dry_kwargs,
+    read_json,
+    read_json_result,
+    write_json,
+)
 from brain.memory.store import Memory, MemoryStore
 from brain.utils.emotion import format_emotion_summary
 from brain.utils.memory import days_since_human
@@ -177,7 +184,9 @@ class ReflexResult:
 # ---------- Storage ----------
 
 
-def _arcs_with_known_names(arcs: list[ReflexArc], persona_dir: Path) -> tuple[ReflexArc, ...]:
+def _arcs_with_known_names(
+    arcs: list[ReflexArc], persona_dir: Path, dry_reads: DryRunReads | None = None
+) -> tuple[ReflexArc, ...]:
     """The arcs whose trigger names her vocabulary can hold (spec section 6: trigger names are checked when read), in one batch.
 
     A name her vocabulary has passes; reading a trigger adds no name (`names_known`: a default arc names a feeling a persona may
@@ -187,7 +196,9 @@ def _arcs_with_known_names(arcs: list[ReflexArc], persona_dir: Path) -> tuple[Re
     """
     from brain.emotion import vocabulary_access
 
-    used = vocabulary_access.names_known(persona_dir, [name for arc in arcs for name in arc.trigger])
+    used = vocabulary_access.names_known(
+        persona_dir, [name for arc in arcs for name in arc.trigger], **dry_kwargs(dry_reads)
+    )
     kept: list[ReflexArc] = []
     for arc in arcs:
         refused = sorted(name for name in arc.trigger if used.get(name) is None)
@@ -206,9 +217,12 @@ class ReflexArcSet:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, default_path: Path
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None
     ) -> tuple[ReflexArcSet, BrainAnomaly | None]:
         """Load arcs with self-healing from .bak rotation if corrupt.
+
+        With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is healed (the anomaly is None), a damaged file is recorded in
+        the collector, and the reads of ``bridge.json`` and her vocabulary file the trigger names need are read without repair.
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
@@ -237,7 +251,7 @@ class ReflexArcSet:
             anomaly = None
         else:
             _res = read_json_result(
-                path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator
+                path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
             )
             data, anomaly = _res.data, _res.anomaly
 
@@ -248,12 +262,12 @@ class ReflexArcSet:
             except (KeyError, ValueError, TypeError) as exc:
                 logger.warning("reflex arc %r failed to load: %s", raw.get("name"), exc)
                 continue
-        return cls(arcs=_arcs_with_known_names(arcs, path.parent)), anomaly
+        return cls(arcs=_arcs_with_known_names(arcs, path.parent, dry_reads)), anomaly
 
     @classmethod
-    def load(cls, path: Path, *, default_path: Path) -> ReflexArcSet:
-        """Load arcs from path; on corrupt file, heal (restore or reset), log WARNING."""
-        instance, anomaly = cls.load_with_anomaly(path, default_path=default_path)
+    def load(cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None) -> ReflexArcSet:
+        """Load arcs from path; on corrupt file, heal (restore or reset), log WARNING. ``dry_reads``: see ``load_with_anomaly``."""
+        instance, anomaly = cls.load_with_anomaly(path, default_path=default_path, dry_reads=dry_reads)
         if anomaly is not None:
             logger.warning(
                 "ReflexArcSet anomaly detected: %s action=%s file=%s",
@@ -277,8 +291,9 @@ class ReflexLog:
     fires: tuple[ArcFire, ...] = field(default_factory=tuple)
 
     @classmethod
-    def load(cls, path: Path) -> ReflexLog:
-        """Load the log; heal from .bak rotation if corrupt, log WARNING."""
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> ReflexLog:
+        """Load the log; heal from .bak rotation if corrupt, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
+        nothing is healed: the walk's copy is read and a damaged file is recorded in the collector."""
         def _default_factory() -> dict:
             return {"version": 1, "fires": []}
 
@@ -286,7 +301,9 @@ class ReflexLog:
             if not isinstance(data, dict) or not isinstance(data.get("fires"), list):
                 raise ValueError("reflex log schema invalid: missing 'fires' list")
 
-        _res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator)
+        _res = read_json_result(
+            path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
+        )
         data, anomaly = _res.data, _res.anomaly
         if anomaly is not None:
             logger.warning(
@@ -339,12 +356,16 @@ class ReflexEngine:
     log_path: Path
     default_arcs_path: Path
 
-    def run_tick(self, *, trigger: str = "manual", dry_run: bool = False) -> ReflexResult:
-        """Evaluate arcs against current state, fire at most one per tick."""
+    def run_tick(
+        self, *, trigger: str = "manual", dry_run: bool = False, dry_reads: DryRunReads | None = None
+    ) -> ReflexResult:
+        """Evaluate arcs against current state, fire at most one per tick. A dry run reads without repairing (#838 S99):
+        ``dry_reads`` is the command's collector (a dry run called without one makes its own)."""
         now = datetime.now(UTC)
+        reads = DryRunReads.of(dry_run, dry_reads, self.log_path.parent)
 
-        arc_set = ReflexArcSet.load(self.arcs_path, default_path=self.default_arcs_path)
-        log = ReflexLog.load(self.log_path)
+        arc_set = ReflexArcSet.load(self.arcs_path, default_path=self.default_arcs_path, **dry_kwargs(reads))
+        log = ReflexLog.load(self.log_path, **dry_kwargs(reads))
 
         if not arc_set.arcs:
             return ReflexResult(

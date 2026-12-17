@@ -21,7 +21,6 @@ brain/chat/engine.py::skip::1   # held: #838 level 2
 brain/chat/prompt.py::skip::1   # held: #838 level 2
 brain/chat/reflection_gate.py::recover:_load::1   # held: #838 level 2
 brain/emotion/engine_files.py::skip::2   # held: #838 level 2
-brain/emotion/persona_loader.py::recover:_load_followed::1   # held: #838 level 2
 brain/emotion/vocabulary_file.py::recover:_note_written_key::1   # held: #838 level 2
 brain/emotion/vocabulary_file.py::recover:_transact::1   # held: #838 level 2
 brain/emotion/vocabulary_file.py::recover:remove_core_entries::1   # held: #838 level 2

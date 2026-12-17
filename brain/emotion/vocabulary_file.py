@@ -40,6 +40,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -47,8 +48,15 @@ from brain import dev_constants
 from brain.emotion import vocab_heal_marker, vocabulary
 from brain.emotion.vocabulary import Emotion
 from brain.health.adaptive import compute_treatment
-from brain.health.json_io import JsonFileError, JsonRead, Recovery, read_json_result, write_json
-from brain.utils import file_lock
+from brain.health.json_io import (
+    DryRunReads,
+    JsonFileError,
+    JsonRead,
+    Recovery,
+    read_json_result,
+    write_json,
+)
+from brain.utils import file_lock, file_ops
 from brain.utils.log_throttle import warn_throttled
 
 if TYPE_CHECKING:
@@ -97,22 +105,29 @@ def validate_schema(data: object) -> None:
         raise ValueError("emotion_vocabulary schema invalid: missing 'emotions' list")
 
 
-def read(path: Path, *, recover: Recovery = Recovery.HEAL) -> JsonRead:
+def read(path: Path, *, recover: Recovery = Recovery.HEAL, dry_reads: DryRunReads | None = None) -> JsonRead:
     """Read her vocabulary file under a recovery policy (see `json_io.read_json_result`); a missing file reads as no entries.
 
     HEAL (the default) is `repair`: the one way a damaged file of hers is repaired. Every other policy reads and writes nothing.
+    ``dry_reads`` (a ``--dry-run`` command's collector) makes the read the read-only walk whatever the policy, and a damaged file is
+    recorded in it with this module's ``repair`` as what a yes does.
     """
-    if recover is Recovery.HEAL:
+    if dry_reads is None and recover is Recovery.HEAL:
         return repair(path)[0]
-    return read_json_result(path, default=default_vocabulary, recover=recover, validate=validate_schema)
+    res = read_json_result(path, default=default_vocabulary, recover=recover, validate=validate_schema, dry_reads=dry_reads)
+    if dry_reads is not None:
+        dry_reads.use_repair(path, partial(repair, path, persona_dir=dry_reads.persona_dir))  # the file's own accessor, not a generic heal
+    return res
 
 
-def repair(path: Path) -> tuple[JsonRead, int]:
+def repair(path: Path, *, persona_dir: Path | None = None) -> tuple[JsonRead, int]:
     """Repair a damaged vocabulary file through this module (#803 step 16, VC1): json_io's own heal for the file, whole (keep the
     bad file, restore a good backup or reset to the default), run under this file's lock and ending with the copy matching the file.
 
-    Only the owner calls this (the bridge: the loader's HEAL read, the growth scheduler, `walk_persona`, the owner's reload); a process
-    that is not the owner reads with `Recovery.RAISE` or `Recovery.CONTENT` and never repairs.
+    Any process calls this for a file whose content is bad (the bridge: the loader's HEAL read, the growth scheduler, `walk_persona`,
+    the reload; a `nell` command's reload and first load; a dry run's yes), as spec 3.9 and #838 B6 say; a file that cannot be read (kind
+    io) is never repaired. ``persona_dir`` is the persona folder the damaged bytes are kept under (``damaged_files/``); the caller that
+    holds it passes it (the dry run's yes now; every other caller at step 9), and without it nothing is kept aside.
 
     A healthy or missing file is returned as read: no lock, no write. A file whose content is bad takes the file lock with the bounded
     wait, and inside it json_io's heal runs (it re-validates under its own `<name>.heal.lock`, so a file another actor fixed in between
@@ -132,7 +147,9 @@ def repair(path: Path) -> tuple[JsonRead, int]:
             raise
     try:
         with file_lock.locked_within(path, dev_constants.EMOTION_VOCABULARY_LOCK_WAIT_S), vocabulary.suspended():
-            res = read_json_result(path, default=default_vocabulary, recover=Recovery.HEAL, validate=validate_schema)
+            res = read_json_result(
+                path, default=default_vocabulary, recover=Recovery.HEAL, validate=validate_schema, persona_dir=persona_dir
+            )
             if res.anomaly is not None:
                 # A restored or reset file may lack names her memories use: the next store-carrying load heals again (#784 A4 item 2).
                 vocab_heal_marker.clear(path)
@@ -242,7 +259,7 @@ def reload_entries(data: dict) -> int:
         return _match_registry(data)
 
 
-def reload(path: Path) -> tuple[int, JsonRead]:
+def reload(path: Path, *, dry_reads: DryRunReads | None = None) -> tuple[int, JsonRead]:
     """Read her file (never repairing it: `Recovery.RAISE`) and make the registry match it exactly, in ONE critical section under
     `_REGISTRY_LOCK`; then note the stat key of the bytes read (from the same open handle) as the key the copy matches.
 
@@ -251,10 +268,19 @@ def reload(path: Path) -> tuple[int, JsonRead]:
     noted key is None. Lock order: the registry lock only (json_io's own read takes no file lock under RAISE); the writers take the file
     lock and then the registry lock, so there is no cycle. The registry lock is held across the file read, so on Windows a read that
     has to retry a sharing violation can make a writer's registry step wait for a moment.
+
+    ``dry_reads`` (a ``--dry-run`` command's collector): the file is read by the read-only walk instead (the first valid of the file
+    and its backups, else no entries; it never raises for bad content) and the key noted is the file's own, taken before the read,
+    never a backup's, so a changed file is read again.
     """
     with _REGISTRY_LOCK, vocabulary.suspended():
-        res = read(path, recover=Recovery.RAISE)  # json-io: ok -- 3.9 (reload, spec line 90)
-        key = _key_of(res)  # before the sync: a read with no key raises with the registry untouched
+        if dry_reads is None:
+            res = read(path, recover=Recovery.RAISE)  # json-io: ok -- 3.9 (reload, spec line 90)
+            key = _key_of(res)  # before the sync: a read with no key raises with the registry untouched
+        else:
+            seen = file_ops.stat_path(path)
+            res = read(path, recover=Recovery.RAISE, dry_reads=dry_reads)  # json-io: ok -- 3.9 (reload, a dry run's walk)
+            key = None if seen is None else seen.key
         count = _match_registry(res.data)
         vocabulary.note_copy_key(path, key)
     return count, res

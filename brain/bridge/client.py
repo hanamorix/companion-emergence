@@ -12,9 +12,12 @@ from typing import Any
 import httpx
 
 from brain.bridge import state_file
+from brain.health.json_io import DryRunReads, dry_kwargs
 
 
-def post_to_bridge(persona_dir: Path, route: str, body: dict[str, Any], *, timeout: float) -> Any:
+def post_to_bridge(
+    persona_dir: Path, route: str, body: dict[str, Any], *, timeout: float, dry_reads: DryRunReads | None = None
+) -> Any:
     """POST `body` as JSON to `route` of the bridge serving `persona_dir`; the bridge's JSON answer, unchanged on a 200.
 
     The bridge's port and bearer token come from `state_file.read(persona_dir)` (the same auth `/health` uses). Outcomes:
@@ -23,8 +26,9 @@ def post_to_bridge(persona_dir: Path, route: str, body: dict[str, Any], *, timeo
       - a response that is not a 200 -> ``{"error": "bridge error <status>"}``.
 
     Any other exception (for example a malformed 200 body from ``resp.json()``) is not caught here; the caller decides.
+    ``dry_reads``: a ``--dry-run`` command's collector; ``bridge.json`` is then read without repair.
     """
-    state = state_file.read(persona_dir)
+    state = state_file.read(persona_dir, **dry_kwargs(dry_reads))
     if state is None or state.port is None:
         return {"error": "bridge unreachable"}
     headers = {"Authorization": f"Bearer {state.auth_token}"} if state.auth_token else {}

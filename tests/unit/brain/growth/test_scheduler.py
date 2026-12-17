@@ -146,17 +146,17 @@ def test_run_growth_tick_in_another_process_with_no_bridge_adds_nothing_and_leav
     assert vocabulary.get("lingering") is None
 
 
-def test_run_growth_tick_in_another_process_does_not_heal_a_damaged_file(persona_dir: Path, store: MemoryStore) -> None:
-    """The health read of the names heals (quarantines and resets) a damaged file, which only the bridge may do."""
+def test_run_growth_tick_in_another_process_repairs_a_damaged_file_through_the_lookup(persona_dir: Path, store: MemoryStore) -> None:
+    """#838 B6 (S99): the tick makes no health read of its own in a process that is not the bridge (no anomaly), but the lookup of the
+    names reloads her file, and any process hands a damaged file to `vocabulary_file.repair` there."""
     path = persona_dir / "emotion_vocabulary.json"
     path.write_text("{corrupt{{", encoding="utf-8")
     vocabulary.set_bridge_owner(False)
     anomalies: list = []
     with patch("brain.growth.scheduler.crystallize_vocabulary", return_value=[]):
         run_growth_tick(persona_dir, store, datetime.now(UTC), anomalies_collector=anomalies)
-    assert path.read_text(encoding="utf-8") == "{corrupt{{"
+    assert json.loads(path.read_text(encoding="utf-8"))["emotions"] == []
     assert anomalies == []
-    assert list(persona_dir.glob("emotion_vocabulary.json.corrupt-*")) == []
 
 
 def test_run_growth_tick_in_another_process_adds_through_the_bridge(

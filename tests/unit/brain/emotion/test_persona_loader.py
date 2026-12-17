@@ -475,14 +475,12 @@ def test_the_rebuild_of_a_corrupt_file_for_a_persona_with_only_core_feelings_wri
         store.close()
 
 
-@pytest.mark.no_base_failure(reason="the loader already refused a bad schema on a read-only load; the check only moved into the shared validator, so this pins that behaviour through the refactor")
-def test_a_read_only_load_of_a_file_without_an_emotions_list_raises(tmp_path: Path):
-    from brain.health.json_io import JsonFileError
-
+def test_a_read_only_load_of_a_file_without_an_emotions_list_repairs_it(tmp_path: Path):
+    """#838 B6: a read-only load (no store) repairs a damaged file like every load, through `vocabulary_file.repair`."""
     path = tmp_path / "emotion_vocabulary.json"
     path.write_text(json.dumps({"version": 1, "emotions": "no"}), encoding="utf-8")
-    with pytest.raises(JsonFileError):
-        load_persona_vocabulary(path, read_only=True)
+    load_persona_vocabulary(path, read_only=True)
+    assert isinstance(json.loads(path.read_text(encoding="utf-8"))["emotions"], list)
 
 
 def test_the_first_store_load_heals_and_writes_the_marker_and_a_later_load_leaves_a_new_orphan_alone(tmp_path: Path):

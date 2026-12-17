@@ -20,12 +20,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from brain.emotion import vocab_heal_marker, vocabulary, vocabulary_file
-from brain.health.json_io import JsonFileError, Recovery
+from brain.health.json_io import JsonFileError, dry_kwargs
 from brain.memory.store import MemoryStore
 from brain.utils import file_ops
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
+    from brain.health.json_io import DryRunReads
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +76,13 @@ def load_persona_vocabulary_with_anomaly(
         return _load_followed(path, store=store, read_only=read_only)
 
 
-def adopt_copy(path: Path, *, stale: bool = False) -> None:
-    """Make this process's copy follow `path` (a no-op when it already does, unless `stale` forces a reload at the next check)."""
-    if stale or vocabulary.followed_path() != Path(path):
-        vocabulary.set_file_copy(path, partial(reload_copy, path))
+def adopt_copy(path: Path, *, stale: bool = False, dry_reads: DryRunReads | None = None) -> None:
+    """Make this process's copy follow `path` (a no-op when it already does, unless `stale` forces a reload at the next check).
+
+    A ``--dry-run`` command's ``dry_reads`` is always adopted (the copy reloads at the next check, through the read-only walk with
+    that command's collector): a followed copy that kept an earlier command's collector would report into a collector nobody reads."""
+    if stale or dry_reads is not None or vocabulary.followed_path() != Path(path):
+        vocabulary.set_file_copy(path, partial(reload_copy, path, **dry_kwargs(dry_reads)))
 
 
 def _rebuild_missing_file(path: Path, store: MemoryStore) -> int:
@@ -121,22 +125,25 @@ def _log_anomaly(anomaly: BrainAnomaly | None) -> None:
         )
 
 
-def reload_copy(path: Path) -> None:
+def reload_copy(path: Path, dry_reads: DryRunReads | None = None) -> None:
     """What `vocabulary.follow_file` runs when the file changed under this process's copy: make the copy match the file again.
 
     Everyone: read the file without repairing it (`Recovery.RAISE`) and match the registry to it exactly (`vocabulary_file.reload`).
     A file that cannot be read leaves the copy as it was, is logged once, and the saved key becomes the key of the file as found
     (stat taken BEFORE the read, the safe direction), so it is not read and logged again until it changes. A stat that fails cannot
-    say which file was found: no key is saved. The owner repairs a damaged file (bad content, not an io error) through
-    `vocabulary_file.repair` (VC1: restore a backup or reset to the default, under the file's lock, ending with the copy
-    matching the file), logs the anomaly as the start-up load does, and goes on with the steps below on what the repair left; a repair
-    that fails is logged and the file and the copy stay as they were. After a RESET the owner's reload does not rebuild names from
-    memories (the start-up load does); the heartbeat's explicit load heals names that memories reference.
+    say which file was found: no key is saved. Any process, the owner or not, repairs a damaged file (bad content, not an io error)
+    through `vocabulary_file.repair` (VC1: restore a backup or reset to the default, under the file's lock, ending with the copy
+    matching the file; #838 B6), logs the anomaly as the start-up load does, and goes on with the steps below on what the repair left;
+    a repair that fails is logged and the file and the copy stay as they were. After a RESET the owner's reload does not rebuild names
+    from memories (the start-up load does); the heartbeat's explicit load heals names that memories reference.
+
+    ``dry_reads`` (a ``--dry-run`` command's collector): the read is the read-only walk, which never raises for bad content, so a
+    damaged file is recorded in the collector and no repair is made; the copy matches the walk's data.
 
     Owner only, after a successful read: an absent file with a `memories.db` beside it takes the start-up's missing-file path with a
     short-lived store (opened here, closed when done, none kept); a file holding a core name or twins gets the start-up clean-up
-    (`vocabulary_file.clean_owner_file`). A process that is not the owner only reads: no write, no clean-up, no repair; a core entry in
-    the file stays the framework's, the first twin wins.
+    (`vocabulary_file.clean_owner_file`). A process that is not the owner reads (and repairs a damaged file, above): no other write, no
+    clean-up; a core entry in the file stays the framework's, the first twin wins.
 
     The owner's reload may wait on the file lock (up to `EMOTION_VOCABULARY_LOCK_WAIT_S`) on the thread that did the read. The store's
     open runs `executescript(_SCHEMA)` with IF NOT EXISTS, which takes no write lock on existing tables, so a wait on a write transaction
@@ -151,15 +158,15 @@ def reload_copy(path: Path) -> None:
         found_key, found_known = None, False
     try:
         try:
-            _count, res = vocabulary_file.reload(path)
+            _count, res = vocabulary_file.reload(path, **dry_kwargs(dry_reads))
         except JsonFileError as damaged:
-            if not owner or damaged.kind == "io":
+            if damaged.kind == "io":
                 raise
             # Accepted edge (#803 step 16, Q1): after a RESET the copy matches the reset file, which holds none of her own feeling names.
             # The names her memories use come back at the supervisor heartbeat's next explicit load (every 900 s by default, skipped while
             # a reply is in flight; the soul-review load, every 6 hours when its cadence is clean, re-adds them too). Until then her own
             # names are missing from the copy.
-            res, _changes = vocabulary_file.repair(path)  # the owner repairs; it logged and raised if it could not
+            res, _changes = vocabulary_file.repair(path)  # it logged and raised if it could not
             _log_anomaly(res.anomaly)
     except (OSError, ValueError) as exc:  # JsonFileError is both
         logger.warning(
@@ -200,12 +207,9 @@ def _load_followed(path: Path, *, store: MemoryStore | None, read_only: bool) ->
             registered += _rebuild_missing_file(path, store)
         return registered, None
 
-    if read_only:
-        _res, registered = vocabulary_file.read(path, recover=Recovery.RAISE), 0
-    else:
-        # The owner's load repairs a damaged file through the accessor, which ends with the registry matching the repaired file;
-        # its count of registry changes is part of this load's count.
-        _res, registered = vocabulary_file.repair(path)
+    # Every process's load repairs a damaged file through the accessor (#838 B6), which ends with the registry matching the repaired
+    # file; its count of registry changes is part of this load's count. `read_only` only means no store and no owner clean-up.
+    _res, registered = vocabulary_file.repair(path)
     data, anomaly = _res.data, _res.anomaly
 
     # Reconstruct from memories when reset_to_default fires on vocabulary.
@@ -281,8 +285,8 @@ def load_persona_vocabulary(
     names referenced in memories but absent from the vocabulary — registering
     each as a persona_extension and persisting — rather than warning.
 
-    `read_only=True` writes nothing and takes no `store` (ValueError): a corrupt file raises `JsonFileError` instead of being
-    quarantined and reset, so a process that cannot rebuild from memories leaves the repair to one that can.
+    `read_only=True` takes no `store` (ValueError) and no owner clean-up: it rebuilds nothing from memories and cleans no core entry
+    out of the file. A corrupt file is repaired as for any load (`vocabulary_file.repair`; #838 B6); a file that cannot be read still raises.
     """
     count, _anomaly = load_persona_vocabulary_with_anomaly(path, store=store, read_only=read_only)
     return count

@@ -49,6 +49,9 @@ def _read_vocabulary(path: Path) -> BrainAnomaly | None:
     `alarmed_unrecoverable` (the file is damaged and this process does not repair it), with the kind json_io's heal gives the same
     damage. The bridge repairs it at its next read of its copy or at its next start. A file that cannot be read at all (kind io)
     builds no anomaly: it is logged and the walk goes on.
+
+    Since #838 B6 any process's lookup of her vocabulary (the reflex arcs' trigger names, the growth tick) repairs a damaged file
+    through the accessor before this runs, so a non-owner's walk usually finds it repaired already; this branch is step 6's to move.
     """
     from brain.emotion import vocabulary, vocabulary_file
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
 
 def _seed_persona(tmp_path: Path) -> Path:
@@ -112,15 +114,13 @@ def test_run_server_loads_the_persona_vocabulary_before_serving_tools(tmp_path: 
     assert seen == {"registered": True}
 
 
-@pytest.mark.no_base_failure(reason="base never reads the vocabulary; bites when the MCP load heals (quarantines and resets) a corrupt file")
-def test_run_server_leaves_a_corrupt_vocabulary_file_untouched(tmp_path: Path) -> None:
-    """The MCP load reads only. A heal here would quarantine the file and reset it to empty with no memory-based
-    rebuild, losing her vocabulary while the bridge runs; the bridge's own load (which has the store) repairs it."""
+def test_run_server_repairs_a_corrupt_vocabulary_file_through_the_accessor(tmp_path: Path, home_is_tmp_path) -> None:  # noqa: F811
+    """#838 S99, B6: the MCP load has no store (no rebuild from memories), but a damaged vocabulary file it reads is repaired like
+    any other read of it, by `vocabulary_file.repair` (here: reset, no backup)."""
     from brain.mcp_server import run_server
 
     persona = _seed_persona(tmp_path)
     (persona / "emotion_vocabulary.json").write_bytes(b"{not json")
-    before = {p.name: p.read_bytes() for p in persona.iterdir() if p.is_file()}
 
     class _FakeStdio:
         async def __aenter__(self):
@@ -138,13 +138,7 @@ def test_run_server_leaves_a_corrupt_vocabulary_file_untouched(tmp_path: Path) -
         patch("mcp.server.Server.run", _fake_run),
     ):
         run_server(persona)
-    after = {
-        p.name: p.read_bytes()
-        for p in persona.iterdir()
-        if p.is_file() and not p.name.startswith(("memories.db", "hebbian.db"))
-    }
-    before = {k: v for k, v in before.items() if not k.startswith(("memories.db", "hebbian.db"))}
-    assert after == before
+    assert json.loads((persona / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"] == []
 
 
 @pytest.mark.no_base_failure(reason="base never loads the vocabulary; bites when the load's failure stops being caught")

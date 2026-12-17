@@ -13,6 +13,8 @@ Reading a whole file::
     read_json_result(path, default=f, recover=Recovery.HEAL)   # keep the damaged bytes aside + restore + anomaly
     read_json_walk(path, expect=dict, validate=check)          # read-only: path, then .bak1-.bak3; says which copy won
     read_json(path, default=dict, recover=Recovery.RESTORE)    # restore from a good backup, else raise
+    read_json_result(path, default=f, recover=..., dry_reads=r)  # a --dry-run command's read: the same walk, nothing written;
+                                                               # r (DryRunReads) collects the files found damaged (#838 S99)
 
 Recovery policies: DEFAULT returns ``default()`` and leaves the file (an I/O fault too); CONTENT does the same for bad
 content but raises on an I/O fault; RAISE raises
@@ -70,6 +72,7 @@ import io
 import json
 import logging
 import os
+import threading
 import time
 import zlib
 from collections import deque
@@ -77,6 +80,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, NoReturn
@@ -429,6 +433,7 @@ def read_json(
     validate: Callable[[Any], None] | None = None,
     fallbacks: Iterable[Path] = (),
     persona_dir: Path | str | None = None,
+    dry_reads: DryRunReads | None = None,
 ) -> Any:
     """The data of ``path``; see :func:`read_json_result` for the arguments."""
     return read_json_result(
@@ -439,6 +444,7 @@ def read_json(
         validate=validate,
         fallbacks=fallbacks,
         persona_dir=persona_dir,
+        dry_reads=dry_reads,
     ).data
 
 
@@ -451,8 +457,15 @@ def read_json_result(
     validate: Callable[[Any], None] | None = None,
     fallbacks: Iterable[Path] = (),
     persona_dir: Path | str | None = None,
+    dry_reads: DryRunReads | None = None,
 ) -> JsonRead:
     """Read a whole JSON file under a recovery policy and say what happened.
+
+    ``dry_reads`` is the per-call read-only argument of a ``--dry-run`` command (#838 S99): with it the read is :func:`read_json_walk`'s
+    walk whatever ``recover`` says (the first valid of the main and its backups, else ``default()``), nothing is written or kept
+    aside, and a present main that was not usable is recorded in the collector with the copy that was read, for the command's report
+    and its offer to repair. Its yes-repair is this read under ``Recovery.HEAL`` with the collector's persona folder. A caller that
+    repairs passes none.
 
     ``default`` is a zero-argument factory (called per use). It is required for DEFAULT, RESTORE
     and HEAL; under RAISE it applies only to a missing file. ``expect`` is a type (or tuple) the
@@ -475,6 +488,19 @@ def read_json_result(
     if recover is not Recovery.RAISE and default is _NO_DEFAULT:
         raise TypeError(f"read_json: recover={recover.name} needs a default factory")
     _check_fallbacks(path, fallbacks)
+    if dry_reads is not None:
+        repair = partial(
+            read_json_result,
+            path,
+            default=default,
+            recover=Recovery.HEAL,
+            expect=expect,
+            validate=validate,
+            fallbacks=fallbacks,
+            persona_dir=dry_reads.persona_dir,
+        )
+        heals = recover in (Recovery.HEAL, Recovery.RESTORE)
+        return _read_dry(path, default, _json_kind(expect, validate), dry_reads, repair, heals)
     return _read(
         path,
         default,
@@ -492,9 +518,11 @@ def read_text_result(
     default: Callable[[], str],
     reset: bool = True,
     persona_dir: Path | str | None = None,
+    dry_reads: DryRunReads | None = None,
 ) -> JsonRead:
     """Read a whole plain-text file the app saves and heal it as :func:`read_json_result` heals JSON (``Recovery.HEAL``; #838 spec
-    3.10). The one text read; ``JsonRead.data`` is the text.
+    3.10). The one text read; ``JsonRead.data`` is the text. With ``dry_reads`` (a ``--dry-run`` command's collector, as for
+    :func:`read_json_result`) it is the read-only walk and writes nothing, not even the default of a missing file.
 
     Newlines: the text read translates them on read as ``Path.read_text`` did, so a CRLF or a lone CR reads back as ``\\n`` (B7 TXT;
     the damage check below runs on the bytes). The ``default()`` is translated the same way on every path (written, reset, or
@@ -526,6 +554,9 @@ def read_text_result(
         return _translate_newlines(default())
 
     kind = _text_kind(default, reset)  # the kind only asks whether the default is blank, which the translation cannot change
+    if dry_reads is not None:
+        repair = partial(read_text_result, path, default=default, reset=reset, persona_dir=dry_reads.persona_dir)
+        return _read_dry(path, translated_default, kind, dry_reads, repair, True)
     res = _read(
         path, translated_default, Recovery.HEAL, kind, (), waited=False, persona_dir=None if persona_dir is None else _as_path(persona_dir)
     )
@@ -798,6 +829,9 @@ class JsonWalk:
     source: Literal["main", "bak1", "bak2", "bak3"] | None
     problem: Literal["missing", "unreadable"] | None
     signature: tuple[int, int, int] | None
+    # What the main file itself was: "ok" (it served), "missing", "unreadable" (it exists and could not be read), "damaged"
+    # (its bytes were read and the kind's check rejected them). A dry run reports the last two (#838 B11 Q2).
+    main: Literal["ok", "missing", "unreadable", "damaged"] = "ok"
 
 
 def read_json_walk(
@@ -817,8 +851,14 @@ def read_json_walk(
     silent. A ``validate`` that raises anything but ValueError/TypeError is the validator's bug and propagates, as in
     :func:`read_json`.
     """
-    path = _as_path(path)
+    return _walk(_as_path(path), _json_kind(expect, validate))
+
+
+def _walk(path: Path, kind: _Kind) -> JsonWalk:
+    """The read-only walk of ``path`` and its backups under ``kind``'s check (:func:`read_json_walk` is this for whole-file JSON; the
+    dry-run read of a text file is this for text). Also says what the main file was (``JsonWalk.main``)."""
     found = False
+    main: Literal["ok", "missing", "unreadable", "damaged"] = "missing"
     copies = (("main", path), *((bak.name.rsplit(".", 1)[1], bak) for bak in _backups(path)))  # the label is the name's own suffix
     for source, candidate in copies:
         try:
@@ -827,16 +867,133 @@ def read_json_walk(
             continue
         except OSError as exc:
             found = True
+            if source == "main":
+                main = "unreadable"
             _report(candidate, "io", exc, "read-only walk: trying the next copy")
             continue
         found = True
         try:
-            data = _check(raw, expect, validate)
+            data = kind.check(raw)
         except _BadContentError as bad:
+            if source == "main":
+                main = "damaged"
             _report(candidate, bad.kind, bad.cause, "read-only walk: trying the next copy")
             continue
-        return JsonWalk(data, source, None, sig)
-    return JsonWalk(None, None, "unreadable" if found else "missing", None)
+        return JsonWalk(data, source, None, sig, "ok" if source == "main" else main)
+    return JsonWalk(None, None, "unreadable" if found else "missing", None, main)
+
+
+@dataclass(frozen=True)
+class DamagedRead:
+    """One file a dry run's read found with a present main it could not use (#838 S99, B11 Q2).
+
+    ``state`` is ``"damaged"`` (the main's bytes were read and its kind's check rejected them) or ``"unreadable"`` (an I/O fault).
+    ``copy`` is the copy the walk read instead (``"bak1"``..), or None when none was valid and the caller's default stood in.
+    ``repair`` is what a yes does: the repairing read of that file, as its own reader makes it, or None when nothing a yes can do
+    (an unreadable main). ``heals`` says the repair is the file's own heal read (a reader's CONTENT or DEFAULT read is recorded too,
+    but a later heal read of the same file replaces it, so a yes resets to the loader's own default, never a raw-keys default)."""
+
+    path: Path
+    state: Literal["damaged", "unreadable"]
+    copy: str | None
+    repair: Callable[[], Any] | None
+    heals: bool = True
+
+
+class DryRunReads:
+    """What the reads of one dry run found damaged, collected for the report and the offer at the command's end.
+
+    The per-call read-only argument of #838 S99: a read given this walks the file and its backups (:func:`_walk`) and writes nothing;
+    it records here every file whose main was present and not usable. A collector, not state shared with any writer: one per
+    command run, written by that run's reads, read by the offer after they end. Its lock guards ``record`` and the hand-over of
+    the repairs; the repairs themselves run outside it."""
+
+    def __init__(self, persona_dir: Path | str) -> None:
+        self.persona_dir = _as_path(persona_dir)
+        self._lock = threading.Lock()
+        self._found: dict[Path, DamagedRead] = {}
+        self._notes: list[str] = []
+
+    def note(self, text: str) -> None:
+        """A line the command's output carries at its end beside the damaged files (what a dry run skipped, and why)."""
+        with self._lock:
+            if text not in self._notes:
+                self._notes.append(text)
+
+    @property
+    def notes(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._notes)
+
+    @classmethod
+    def of(cls, dry_run: bool, given: DryRunReads | None, persona_dir: Path | str) -> DryRunReads | None:
+        """The collector a dry run reads with: the one handed in, else a fresh one; None for a run that repairs."""
+        if not dry_run:
+            return None
+        return given if given is not None else cls(persona_dir)
+
+    @property
+    def damaged(self) -> tuple[DamagedRead, ...]:
+        with self._lock:
+            return tuple(self._found.values())
+
+    def record(
+        self,
+        path: Path,
+        state: Literal["damaged", "unreadable"],
+        copy: str | None,
+        repair: Callable[[], Any] | None,
+        *,
+        heals: bool = True,
+    ) -> None:
+        with self._lock:
+            old = self._found.get(path)
+            if old is None or (heals and not old.heals):
+                self._found[path] = DamagedRead(path, state, copy, repair, heals)
+
+    def use_repair(self, path: Path, repair: Callable[[], Any]) -> None:
+        """Replace what a yes does for ``path`` (the file's own accessor: the vocabulary's ``repair``), when it was recorded."""
+        with self._lock:
+            old = self._found.get(path)
+            if old is not None and old.repair is not None:
+                self._found[path] = DamagedRead(path, old.state, old.copy, repair, True)
+
+    def repair(self) -> list[tuple[DamagedRead, Any]]:
+        """Run each recorded repair once and clear the record: ``(what was found, the repairing read's result or the OSError it
+        raised)``. A file with no repair (unreadable) is skipped, and stays out of the result."""
+        with self._lock:
+            taken = list(self._found.values())
+            self._found.clear()
+        out: list[tuple[DamagedRead, Any]] = []
+        for found in taken:
+            if found.repair is None:
+                continue
+            try:
+                out.append((found, found.repair()))
+            except OSError as exc:
+                out.append((found, exc))
+        return out
+
+
+def dry_kwargs(reads: DryRunReads | None) -> dict[str, DryRunReads]:
+    """``{"dry_reads": reads}`` for a dry run, ``{}`` for a run that repairs: a call site passes ``**dry_kwargs(reads)`` so a real
+    run's call is the call it always was (no new argument for a loader or a test's stand-in to meet)."""
+    return {} if reads is None else {"dry_reads": reads}
+
+
+def _read_dry(
+    path: Path, default: Callable[[], Any], kind: _Kind, reads: DryRunReads, repair: Callable[[], Any], heals: bool
+) -> JsonRead:
+    """A read that writes nothing: the walk's answer (#838 S5Q5, B11 Q2). A present main that was not usable is recorded in
+    ``reads`` (never a missing one: a missing file is not damage). Nothing is kept aside, rotated or reported to the alarm log."""
+    walk = _walk(path, kind)
+    if walk.main in ("damaged", "unreadable"):
+        reads.record(path, walk.main, walk.source, repair if walk.main == "damaged" else None, heals=heals)
+    if walk.source is not None:
+        return JsonRead(walk.data, "ok", sig=walk.signature if walk.source == "main" else None)
+    if walk.main == "missing" and walk.problem == "missing":
+        return JsonRead(default(), "missing")
+    return JsonRead(default(), "defaulted", "io" if walk.main == "unreadable" else "malformed")
 
 
 def _install(path: Path, chosen_bak, chosen_fallback, kind: _Kind, detail: str):
