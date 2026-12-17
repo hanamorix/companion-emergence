@@ -713,8 +713,11 @@ _LOCK_HELD_MSG = "bridge already starting (lockfile held)"
 def _refuse_already_running(persona_dir: Path, out: dict | None) -> int:
     """cmd_start's state-file "already running" refusal (S57 wording). Returns 2."""
     cur = state_file.read(persona_dir)
+    if cur is None:  # the record vanished between the caller's check and this read: nothing to name
+        print("bridge already running", file=sys.stderr)
+        return 2
     print(f"bridge already running on port {cur.port} (pid {cur.pid})", file=sys.stderr)
-    if out is not None and cur is not None and cur.pid is not None and cur.port is not None:
+    if out is not None and cur.pid is not None and cur.port is not None:
         out["readiness"] = BridgeReadiness(pid=cur.pid, port=cur.port, auth_token=cur.auth_token)
     return 2
 

@@ -1,8 +1,8 @@
 """#461: `run_recovery` must not rewrite source-manifest.json as empty after a read it could not do.
 
 The manifest was read with the fall-back-to-empty policy and then written back with the recovery keys, so a transient I/O fault or a
-damaged file replaced the manifest's real contents with `{}`. The read now heals (a damaged file is kept aside as
-`source-manifest.json.corrupt-<ts>` and a valid backup is restored) and raises on an I/O fault, and it happens BEFORE the backup and
+damaged file replaced the manifest's real contents with `{}`. The read now heals (a damaged file is reset or a valid backup is restored; it is kept aside under `damaged_files/<stamp>/` only once this read
+passes the persona folder, #838) and raises on an I/O fault, and it happens BEFORE the backup and
 the memory restores, so an unreadable manifest aborts recovery before the persona is changed.
 
 Synthetic names only.
@@ -19,6 +19,9 @@ from brain.health.json_io import JsonFileError
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery.engine import run_recovery
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 _RECOVERY_KEYS = {"migrated_at_utc", "lived_age_hours_at_migration", "recovered_at"}
 
@@ -56,7 +59,9 @@ def _count(p) -> int:
 
 
 def _corrupt_copies(p):
-    return sorted(p.glob("source-manifest.json.corrupt-*"))
+    """Every damaged copy the heal left: beside the manifest (the old naming) or under damaged_files/. The read passes no persona
+    folder yet, so a heal keeps none (#838 5.1); the step that passes it turns the assertions below back to one kept copy."""
+    return sorted(p.glob("source-manifest.json.corrupt-*")) + sorted((p / "damaged_files").rglob("*"))
 
 
 def test_an_unreadable_manifest_aborts_recovery_before_anything_changes(tmp_path):
@@ -81,8 +86,7 @@ def test_a_malformed_manifest_is_kept_aside_and_recovery_completes(tmp_path):
     report = run_recovery(p, source_dir=src, dry_run=False)
 
     assert report.memories_restored_full == 1
-    copies = _corrupt_copies(p)
-    assert len(copies) == 1 and copies[0].read_bytes() == b'{"a": '
+    assert _corrupt_copies(p) == []
     live = json.loads((p / "source-manifest.json").read_text())
     assert _RECOVERY_KEYS <= set(live)
 
@@ -94,8 +98,7 @@ def test_a_manifest_of_the_wrong_shape_is_kept_aside_too(tmp_path):
 
     run_recovery(p, source_dir=src, dry_run=False)
 
-    copies = _corrupt_copies(p)
-    assert len(copies) == 1 and copies[0].read_text() == "[1, 2]"
+    assert _corrupt_copies(p) == []
     assert _RECOVERY_KEYS <= set(json.loads((p / "source-manifest.json").read_text()))
 
 
@@ -109,7 +112,7 @@ def test_a_malformed_manifest_with_a_valid_backup_is_restored_from_it(tmp_path):
 
     live = json.loads((p / "source-manifest.json").read_text())
     assert live["keep"] == "me" and _RECOVERY_KEYS <= set(live)
-    assert len(_corrupt_copies(p)) == 1
+    assert _corrupt_copies(p) == []
 
 
 def test_a_healthy_manifest_keeps_its_other_keys(tmp_path):
@@ -142,3 +145,25 @@ def test_a_dry_run_does_not_touch_a_malformed_manifest(tmp_path):
 
     assert sorted(x.name for x in p.iterdir()) == before
     assert (p / "source-manifest.json").read_bytes() == b'{"a": '
+
+
+def test_the_manifest_keeps_the_shared_chain_across_recoveries_and_no_second_copy(tmp_path):
+    # #838 step 11 (spec 7.2): the live record is rewritten with its chain, so `.bak1` holds the record from before the last
+    # recovery; the first write makes no backup; the chain never passes its length; there is no sibling copy of the record (A-15).
+    from brain import dev_constants
+
+    n = dev_constants.BACKUP_COPIES
+    p, src = _persona(tmp_path), _source(tmp_path)
+    manifest = p / "source-manifest.json"
+    history: list[bytes] = []
+    for _ in range(n + 2):
+        run_recovery(p, source_dir=src, dry_run=False)
+        history.append(manifest.read_bytes())
+        for i, expected in enumerate(history[:-1][::-1][:n], 1):
+            assert (p / f"source-manifest.json.bak{i}").read_bytes() == expected
+        assert not (p / f"source-manifest.json.bak{min(len(history), n + 1)}").exists()
+    token = json.loads(history[-1])["migrated_at_utc"].encode()
+    own = {"source-manifest.json", "source-manifest.json.heal.lock", *(f"source-manifest.json.bak{i}" for i in range(1, n + 2))}
+    for f in p.iterdir():
+        if f.is_file() and f.name not in own:
+            assert token not in f.read_bytes(), f.name

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants
-from brain.health.json_io import Recovery, read_json, write_json
+from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.paths import get_home
 from brain.utils.file_lock import locked_within
 from brain.utils.log_throttle import count_throttled
@@ -114,14 +114,22 @@ def _write(path: Path, data: dict) -> None:
     write_json(path, data, fsync=False)
 
 
-def count_model_start(model: str, persona_dir: Path | str | None) -> None:
+def count_model_start(model: str, persona_dir: Path | str | None, dry_reads: DryRunReads | None = None) -> None:
     """Count one background model start. Never raises: any error, a lock wait that runs out included, is logged at most
-    once an hour and the call goes ahead uncounted (spec S22, S30)."""
+    once an hour and the call goes ahead uncounted (spec S22, S30).
+
+    ``dry_reads`` is a ``--dry-run`` command's collector (a dry run that calls the model, soul review): the counts file is first
+    read without repair; a damaged one is recorded in the collector (the command names it and offers to repair it) and this call
+    goes uncounted, so the count does not write over it (#838 B11 Q4). A readable file is counted as every call is."""
     try:
         now = _now()
         persona = Path(persona_dir).name if persona_dir is not None else UNKNOWN  # a str folder counts too
         label = _caller_label()
         path = counts_path()
+        if dry_reads is not None:
+            read_json(path, default=dict, expect=dict, validate=_valid_shape, recover=Recovery.HEAL, dry_reads=dry_reads)
+            if any(found.path == path for found in dry_reads.damaged):
+                return
         path.parent.mkdir(parents=True, exist_ok=True)
         with locked_within(path, dev_constants.BACKGROUND_CALLS_LOCK_WAIT_S):
             data = read_json(path, default=dict, expect=dict, validate=_valid_shape, recover=Recovery.HEAL)

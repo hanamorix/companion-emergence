@@ -54,6 +54,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from brain import dev_constants
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
@@ -93,7 +94,7 @@ def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
         if not path.is_file():
             continue
         try:
-            data = read_json(path, recover=Recovery.RAISE)
+            data = read_json(path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (migration source)
         except JsonFileError as exc:
             if exc.kind == "io":
                 raise  # an unreadable file propagated before; it still does
@@ -367,4 +368,5 @@ def _write_kit_source_manifest(
             "personality_copied": personality_copied,
         },
     }
-    write_json(path, payload, indent=2, fsync=False, on_error="log")
+    # The import record keeps the chain its fourth writer (migrator/report.py) keeps (#838 spec 7.2).
+    write_json(path, payload, indent=2, fsync=False, on_error="log", backups=dev_constants.BACKUP_COPIES)

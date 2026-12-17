@@ -85,14 +85,11 @@ from brain.emotion import engine as emotion_engine
 from brain.engines import interest_sweep, research_recovery
 from brain.felt_time import FeltTime, TickContext
 from brain.felt_time.lived_age import IntensityDrivers
+from brain.forgetting import clear_completion_record as forgetting_clear_completion
+from brain.forgetting import completion_recorded as forgetting_completion_recorded
 from brain.forgetting import run_pass as forgetting_run_pass
+from brain.health import jsonl_nul_repair as _jsonl_pass
 from brain.health.json_io import Recovery, iter_jsonl
-from brain.health.jsonl_nul_repair import (
-    run_jsonl_nul_repair as _jsonl_nul_repair_run,
-)
-from brain.health.jsonl_nul_repair import (
-    should_run_jsonl_nul_repair as _jsonl_nul_repair_should_run,
-)
 from brain.health.log_rotation import (
     rotate_age_archive_yearly,
     rotate_rolling_size,
@@ -395,14 +392,6 @@ def run_folded(
         if pending_reconcile_interval_s is not None
         else None
     )
-
-    # One-shot startup (#618): remove the NUL runs an unclean stop left in JSONL
-    # files. Provider-free, and first so every later one-shot reads clean logs.
-    try:
-        if _jsonl_nul_repair_should_run(persona_dir):
-            _jsonl_nul_repair_run(persona_dir)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("jsonl NUL repair failed during startup: %s", exc)
 
     # One-shot startup: run the attunement backfill if this is a first-launch
     # (≥10 user turns + no completed backfill_state.json). Wrapped in
@@ -1346,13 +1335,19 @@ def _build_gated_jobs(
                     return JobOutcome.SKIPPED
                 forgetting_progress: dict[str, bool] = {}
                 try:
-                    forgetting_run_pass(
-                        persona_dir,
-                        event_bus=event_bus,
-                        intensity_drivers=intensity_drivers(),
-                        should_pause=_between_items,
-                        progress_out=forgetting_progress,
-                    )
+                    if forgetting_completion_recorded(persona_dir):
+                        # [#838 B9 Q1, issue 885] a pass already finished this cycle (a stop or a kill came after it): not
+                        # repeated, each pass counts toward deleting a fading memory. No event, no state touched; the record
+                        # is cleared when this job returns COMPLETED.
+                        logger.info("supervisor forgetting already completed this cycle; skipped")
+                    else:
+                        forgetting_run_pass(
+                            persona_dir,
+                            event_bus=event_bus,
+                            intensity_drivers=intensity_drivers(),
+                            should_pause=_between_items,
+                            progress_out=forgetting_progress,
+                        )
                 except Exception:
                     logger.exception("supervisor forgetting pass raised")
                 if forgetting_progress.get("paused"):
@@ -1365,7 +1360,8 @@ def _build_gated_jobs(
                     return JobOutcome.PAUSED
                 if should_stop is not None and should_stop():
                     # #456 (D2): forgetting finished its last item with a stop requested: the narrative pass
-                    # (model calls) does not start; PAUSED keeps the maintenance cadence as it is.
+                    # (it makes no model call) does not start; PAUSED keeps the maintenance cadence as it is. Forgetting's
+                    # completion record stays, so the next run does not repeat it (#838 B9 Q1, issue 885).
                     return JobOutcome.PAUSED
                 # Narrative-memory arc-update runs AFTER forgetting so a memory
                 # forgetting just dropped doesn't enter an arc born this tick.
@@ -1382,13 +1378,35 @@ def _build_gated_jobs(
                 logger.exception("supervisor pending-write sweep raised")
             # Resolve writes a crash stranded in 'committing' (#344). Own try/except inside.
             _run_pending_reconcile_tick(persona_dir)
-            # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176).
+            # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176) and the aged stamp folders of damaged_files/ (#838).
             try:
                 from brain.health import sidecar_sweep as _sidecar_sweep
 
                 _sidecar_sweep.sweep_stale_sidecars(persona_dir, now=datetime.now(UTC))
             except Exception:
                 logger.exception("supervisor sidecar sweep raised")
+            # The JSONL pass (#838 4.4): moves the damaged lines readers skip out of the files, last so that a pause of it cannot skip
+            # the sweeps above, and inside a slot of its own because the pause hook runs the heartbeat hook with `holds_slot=True`.
+            # [#838 B9 Q2] a pause of the pass, or no free slot for it, makes the job PAUSED (its clock does not advance): the next
+            # quiet moment runs it again, skips forgetting (its completion record, B9 Q1), runs the steps above again (the
+            # narrative step makes no model call, the sweeps are age-based, the reconcile tick acts on stale commits only: each
+            # is safe to repeat) and the pass resumes from its saved position (job_progress). The jobs after this one wait while the
+            # pass keeps pausing; that is the behaviour from before the pass had a position (D2). The narrative step's grief handling
+            # of dropped memories is debounced by its own 2-hour rule, not by this cycle.
+            with cli_throttle.background_slot() as pass_slot:
+                if not pass_slot:
+                    return JobOutcome.PAUSED
+                try:
+                    pass_report = _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
+                except Exception:
+                    logger.exception("supervisor JSONL pass raised")
+                    pass_report = None
+            if pass_report is not None and pass_report.paused:
+                return JobOutcome.PAUSED
+            # The cycle is complete: forgetting's record goes before the job returns, the cadence is written after. A kill between the
+            # two repeats forgetting once (milliseconds wide; closing it needs the cadence write inside this job, which the central
+            # cadence owns after the return).
+            forgetting_clear_completion(persona_dir)
             return JobOutcome.COMPLETED
 
         jobs.append(
@@ -2149,7 +2167,7 @@ def _run_heartbeat_tick(
             state_path=persona_dir / "heartbeat_state.json",
             config_path=persona_dir / "heartbeat_config.json",
             dream_log_path=persona_dir / "dreams.log.jsonl",
-            heartbeat_log_path=persona_dir / "heartbeats.log.jsonl",
+            heartbeat_log_path=persona_dir / dev_constants.HEARTBEAT_LOG_NAME,
             reflex_arcs_path=persona_dir / "reflex_arcs.json",
             reflex_log_path=persona_dir / "reflex_log.json",
             reflex_default_arcs_path=default_arcs_path,
@@ -3631,7 +3649,7 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
 
 
 _ROLLING_LOG_POLICIES: tuple[tuple[str, int], ...] = (
-    ("heartbeats.log.jsonl", 3),
+    (dev_constants.HEARTBEAT_LOG_NAME, 3),
     ("dreams.log.jsonl", 5),
     ("emotion_growth.log.jsonl", 5),
     ("chat_usage.jsonl", 5),
@@ -3709,7 +3727,9 @@ def _run_log_rotation_tick(
     for log_name, ts_field in _YEARLY_ARCHIVE_LOGS:
         audit_path = persona_dir / log_name
         try:
-            archives = rotate_age_archive_yearly(audit_path, now=now, timestamp_field=ts_field)
+            archives = rotate_age_archive_yearly(
+                audit_path, now=now, timestamp_field=ts_field, persona_dir=persona_dir
+            )
         except Exception as exc:
             logger.exception("%s yearly rotation failed: %s", log_name, exc)
             event_bus.publish(

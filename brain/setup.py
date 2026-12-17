@@ -31,6 +31,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from brain.paths import validate_persona_name as validate_persona_name
+from brain.utils.atomic_write import save_with_backup_text
 
 VOICE_TEMPLATE_DEFAULT = "default"
 VOICE_TEMPLATE_NELL_EXAMPLE = "nell-example"
@@ -139,7 +140,10 @@ def install_voice_template(
                 "Nell voice example not packaged with this install of brain. "
                 "Reinstall from a recent wheel, or use template='default'."
             ) from exc
-        voice_path.write_text(content, encoding="utf-8")
+        # The shared atomic text writer with its chain, so a voice.md that is already there (a re-run of `nell init`) is
+        # kept as `voice.md.bak1` (#838 spec 7.4). Same bytes as the old `write_text` (utf-8, platform newlines).
+        # [#838 E9] A symlinked voice.md is replaced by a regular file, as the bridge's accept endpoint has done since #477.
+        save_with_backup_text(voice_path, content)
         return voice_path
 
     # Defensive — the membership check above should make this unreachable

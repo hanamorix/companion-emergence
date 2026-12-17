@@ -54,7 +54,7 @@ from pathlib import Path
 from brain.bridge import central_cadence, cli_throttle
 from brain.bridge.central_cadence import GatedJob, JobOutcome
 from brain.bridge.provider import LLMProvider
-from brain.health.json_io import read_json, read_jsonl, write_json
+from brain.health.json_io import DryRunReads, read_json, read_jsonl, write_json
 from brain.ingest.extract import format_turn_line
 from brain.ingest.ingest_utils import (
     chunk_turns,
@@ -130,11 +130,11 @@ def _read_cursor(persona_dir: Path, sid: str) -> datetime | None:
         return None
 
 
-def _rolled_to(persona_dir: Path, sid: str) -> str | None:
+def _rolled_to(persona_dir: Path, sid: str, dry_reads: DryRunReads | None = None) -> str | None:
     path = _active_dir(persona_dir) / f"{sid}.rolled_to"
     if not path.is_file():
         return None
-    data = read_json(path, default=dict, expect=dict)
+    data = read_json(path, default=dict, expect=dict, dry_reads=dry_reads)
     succ = data.get("successor")
     return succ if isinstance(succ, str) and succ else None
 
@@ -176,18 +176,21 @@ def _rows_of(persona_dir: Path, sid: str, cutoff: datetime) -> list[dict]:
     return out
 
 
-def _user_name(persona_dir: Path) -> str | None:
+def _user_name(persona_dir: Path, dry_reads: DryRunReads | None = None) -> str | None:
     """``persona_config.json``'s ``user_name``, read without the config loader's heal (which may write): a plan and a dry
-    run write nothing."""
+    run write nothing. ``dry_reads`` (a dry run's collector) makes the read the read-only walk and records a damaged file."""
     path = persona_dir / "persona_config.json"
     if not path.is_file():
         return None
-    name = read_json(path, default=dict, expect=dict).get("user_name")
+    # Accepted edge (#838 B11, P4): a dry run's yes on a damaged persona_config.json with no valid backup resets it to `{}` here (the
+    # config loader's own default is richer); every other command's read of this file repairs through the loader, and step 10 moves
+    # this read onto it.
+    name = read_json(path, default=dict, expect=dict, dry_reads=dry_reads).get("user_name")
     return name if isinstance(name, str) and name else None
 
 
-def _labels(persona_dir: Path) -> tuple[str | None, str]:
-    return _user_name(persona_dir), persona_dir.name
+def _labels(persona_dir: Path, dry_reads: DryRunReads | None = None) -> tuple[str | None, str]:
+    return _user_name(persona_dir, dry_reads), persona_dir.name
 
 
 # ---------------------------------------------------------------------------
@@ -249,11 +252,11 @@ def _target(sid: str, rows: list[dict], cutoff_ts: str | None = None) -> dict:
     }
 
 
-def _plan_labels(persona_dir: Path) -> tuple[str, str]:
+def _plan_labels(persona_dir: Path, dry_reads: DryRunReads | None = None) -> tuple[str, str]:
     """The labels the heads planner measures with: the LONGEST plausible ones (the longer of ``user`` and the configured user
     name; of ``assistant`` and the persona dir name). Longer labels only lengthen every suffix, so the set of rows "cut" can
     only grow."""
-    user_name, assistant_name = _labels(persona_dir)
+    user_name, assistant_name = _labels(persona_dir, dry_reads)
     return max(("user", user_name or ""), key=len), max(("assistant", assistant_name), key=len)
 
 
@@ -262,10 +265,12 @@ def _session_cutoff(cutoff_ts: str, session_cutoffs: dict[str, str] | None, sid:
     return (session_cutoffs or {}).get(sid, cutoff_ts)
 
 
-def plan_heads(persona_dir: Path, cutoff_ts: str, session_cutoffs: dict[str, str] | None = None) -> list[dict]:
+def plan_heads(
+    persona_dir: Path, cutoff_ts: str, session_cutoffs: dict[str, str] | None = None, dry_reads: DryRunReads | None = None
+) -> list[dict]:
     """Mode ``heads``: one target per inferred historical span whose head the old cap cut (see the module docstring). A
     session's rows are planned up to its own cutoff (``session_cutoffs``, else ``cutoff_ts``)."""
-    user_label, assistant_label = _plan_labels(persona_dir)
+    user_label, assistant_label = _plan_labels(persona_dir, dry_reads)
     targets = []
     for sid in _session_ids(persona_dir):
         cutoff = _session_cutoff(cutoff_ts, session_cutoffs, sid)
@@ -290,14 +295,17 @@ def plan_all(persona_dir: Path, cutoff_ts: str, session_cutoffs: dict[str, str] 
     return targets
 
 
-def _plan(persona_dir: Path, mode: str, cutoff_ts: str, session_cutoffs: dict[str, str] | None = None) -> list[dict]:
+def _plan(
+    persona_dir: Path, mode: str, cutoff_ts: str, session_cutoffs: dict[str, str] | None = None, dry_reads: DryRunReads | None = None
+) -> list[dict]:
     if mode not in MODES:
         raise ValueError(f"unknown backfill mode {mode!r}")
-    planner = plan_heads if mode == "heads" else plan_all
-    return planner(persona_dir, cutoff_ts, session_cutoffs)
+    if mode == "heads":  # only the heads planner reads a file of its own (the labels); `plan_all` reads none
+        return plan_heads(persona_dir, cutoff_ts, session_cutoffs, dry_reads)
+    return plan_all(persona_dir, cutoff_ts, session_cutoffs)
 
 
-def _target_rows(persona_dir: Path, target: dict, cutoff_ts: str) -> list[dict]:
+def _target_rows(persona_dir: Path, target: dict, cutoff_ts: str, dry_reads: DryRunReads | None = None) -> list[dict]:
     """The rows of ``target`` not yet extracted, looked up under its sid and then along the ``rolled_to`` chain (a rollover
     carries the last rows into the successor with the same ts); a row found twice counts once."""
     cutoff = lenient_utc(target.get("cutoff_ts") or cutoff_ts)  # the session's own cutoff when the plan recorded one
@@ -315,7 +323,7 @@ def _target_rows(persona_dir: Path, target: dict, cutoff_ts: str) -> list[dict]:
             if lo <= ts <= hi and (done is None or ts > done) and key not in seen:
                 seen.add(key)
                 rows.append(row)
-        sid = _rolled_to(persona_dir, sid)
+        sid = _rolled_to(persona_dir, sid, dry_reads)
     rows.sort(key=lambda r: lenient_utc(r.get("ts")))
     return rows
 
@@ -353,11 +361,12 @@ def update_state(
         return new
 
 
-def _session_cutoffs(persona_dir: Path, now: datetime) -> dict[str, str]:
+def _session_cutoffs(persona_dir: Path, now: datetime, dry_reads: DryRunReads | None = None) -> dict[str, str]:
     """Each session's cutoff: the earlier of ``now`` (the plan's creation) and the ts of the first
     row the chunked code extracted in that session (``ingest_utils.chunked_extraction_since``). That session's rows from there on
     were extracted in full: neither mode plans them. A session the chunked code has not touched is planned up to ``now``."""
-    return {sid: (since if since < now else now).isoformat() for sid, since in chunked_extraction_since(persona_dir).items()}
+    since_by_sid = chunked_extraction_since(persona_dir, dry_reads=dry_reads)
+    return {sid: (since if since < now else now).isoformat() for sid, since in since_by_sid.items()}
 
 
 def _new_state(persona_dir: Path, mode: str) -> dict:
@@ -858,13 +867,15 @@ def planned_calls(persona_dir: Path, mode: str, *, restart: bool = False) -> int
     return sum(_calls_for_rows(_target_rows(persona_dir, t, cutoff), *labels) for t in targets)
 
 
-def dry_run_text(persona_dir: Path) -> str:
+def dry_run_text(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> str:
     """Both modes' plans, built in memory: per session the targets, characters, chunks (= model calls) and date range.
-    No model call, no file or directory created, no lock taken."""
+    No model call, no file or directory created, no lock taken. ``dry_reads`` is the command's collector: its whole-file reads
+    (``persona_config.json``, the chunked-since marker file, the ``.rolled_to`` files) are the read-only walk and a damaged one
+    is recorded in it. The ``.cursor`` files are plain text read as they are (no repair, nothing written)."""
     now = datetime.now(UTC)
     cutoff = now.isoformat()
-    session_cutoffs = _session_cutoffs(persona_dir, now)
-    user_name, assistant_name = _labels(persona_dir)
+    session_cutoffs = _session_cutoffs(persona_dir, now, dry_reads)
+    user_name, assistant_name = _labels(persona_dir, dry_reads)
     max_chars = extraction_chunk_chars()
     lines = [
         f"dry run (cutoff {cutoff}; {len(session_cutoffs)} session(s) stop earlier, where chunked extraction began in them; "
@@ -872,8 +883,8 @@ def dry_run_text(persona_dir: Path) -> str:
     ]
     for mode in MODES:
         per_sid: dict[str, list[int | str]] = {}
-        for target in _plan(persona_dir, mode, cutoff, session_cutoffs):
-            rows = _target_rows(persona_dir, target, cutoff)
+        for target in _plan(persona_dir, mode, cutoff, session_cutoffs, dry_reads):
+            rows = _target_rows(persona_dir, target, cutoff, dry_reads)
             text = "\n".join(format_turn_line(r, user_name or "user", assistant_name) for r in rows)
             calls = _calls_for_rows(rows, user_name, assistant_name)
             entry = per_sid.setdefault(target["sid"], [0, 0, 0, target["from_ts"], target["to_ts"]])

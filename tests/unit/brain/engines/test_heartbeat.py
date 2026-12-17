@@ -20,6 +20,9 @@ from brain.engines.heartbeat import (
 )
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _find_repo_root() -> Path:
@@ -1851,8 +1854,8 @@ def test_heartbeat_config_load_corrupt_file_quarantines_and_resets(tmp_path: Pat
     assert cfg.emit_memory == "conditional"
     assert anomaly is not None
     assert anomaly.kind == "json_parse_error"
-    corrupt_files = list(tmp_path.glob("heartbeat_config.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("heartbeat_config.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
 
 
 def test_heartbeat_config_load_corrupt_file_restores_from_bak(tmp_path: Path) -> None:
@@ -1883,8 +1886,7 @@ def test_heartbeat_state_load_corrupt_file_quarantines_and_resets(tmp_path: Path
     assert state is None
     assert anomaly is not None
     assert anomaly.kind == "json_parse_error"
-    corrupt_files = list(tmp_path.glob("heartbeat_state.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    assert not list(tmp_path.glob("heartbeat_state.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()  # as above
 
     public = tmp_path / "public" / "heartbeat_state.json"
     public.parent.mkdir()

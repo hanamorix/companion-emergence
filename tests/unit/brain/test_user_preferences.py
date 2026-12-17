@@ -4,17 +4,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from brain.user_preferences import (
     DEFAULT_DREAM_EVERY_HOURS,
     UserPreferences,
     read_raw_keys,
 )
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 # ---- Task 9: json_io HEAL wiring ----
 
 
 def test_user_preferences_load_corrupt_file_quarantines_and_resets(tmp_path: Path, caplog) -> None:
-    """Corrupt JSON → defaults returned + quarantine file present; the public `load` returns the defaults too and
+    """Corrupt JSON → defaults returned, no damaged copy kept until a persona folder is passed; the public `load` returns the defaults too and
     logs the anomaly."""
     path = tmp_path / "user_preferences.json"
     path.write_text("{not json at all", encoding="utf-8")
@@ -24,8 +29,8 @@ def test_user_preferences_load_corrupt_file_quarantines_and_resets(tmp_path: Pat
     assert prefs.dream_every_hours == DEFAULT_DREAM_EVERY_HOURS
     assert anomaly is not None
     assert anomaly.kind == "json_parse_error"
-    corrupt_files = list(tmp_path.glob("user_preferences.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("user_preferences.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
 
     public = tmp_path / "public" / "user_preferences.json"
     public.parent.mkdir()

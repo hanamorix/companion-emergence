@@ -165,6 +165,27 @@ REBUILD_NOTICE_FILENAME: str = "rebuild_notice.json"
 # the PERSONA directory, written at the command's start and removed at its exit, so a start can find and end a command that
 # runs (`engine_files.register_command_run`, `live_command_runs`, `kill.kill_command`).
 COMMAND_RUNS_DIRNAME: str = "command_runs"
+# Folders of the PERSONA directory that hold copies that look live (a kept-aside database set, a plain `.jsonl` copy, a backup),
+# so the JSONL pass and the database walk skip them (#838 spec 5.1, 5.4; `brain.utils.damaged_files`). `damaged_files` holds one
+# subfolder per repair event; `recover-backup-<ts>` is what `nell recover` makes before it restores (a prefix, kept lower case:
+# `is_skipped_dir_name` compares a folded name with it); `backups` holds the daily and weekly copies (#838 spec 7.8).
+DAMAGED_FILES_DIRNAME: str = "damaged_files"
+# The persona-folder lock a damaged blob's move holds (`brain.health.blob_repair.move_damaged_blob_aside`): the file name `file_lock`
+# turns into the sidecar `<persona folder>/damaged_blob.move.lock`. One lock per persona folder, so two movers of one blob take turns
+# (#838 spec 9.2: one move, one row; on Windows two overlapping renames of one path can both succeed).
+DAMAGED_BLOB_MOVE_LOCK_NAME: str = "damaged_blob.move"
+RECOVER_BACKUP_PREFIX: str = "recover-backup-"
+BACKUPS_DIRNAME: str = "backups"
+# The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
+# A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).
+DATABASE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-journal", "-wal", "-shm")
+# The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
+# backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.
+HEARTBEAT_LOG_NAME: str = "heartbeats.log.jsonl"
+# The length of a file's `.bak1`..`.bakN` chain: how many backups a saver with no recent damage keeps (`adaptive.compute_treatment`, the
+# vocabulary file's fallback) and how many `json_io._backups` reads back when it walks, picks and restores (#838 spec 3.11: one
+# function builds the names).
+BACKUP_COPIES: int = 3
 
 # --- the one-time x10 fix of small feelings (emotion rework, Engine 6, #584) ------------------------------------------
 # Three memory types hold feelings stored below 1, not on the 0-10 scale: reach-outs and notes (`initiate_outbound`, small

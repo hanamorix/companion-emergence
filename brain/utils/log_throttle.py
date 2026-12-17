@@ -5,7 +5,8 @@ signal, a pending-write record) run on every poll or tick. Logging each failure
 at WARNING floods the runtime log; logging at DEBUG hides it, since the runtime
 handler is INFO. ``warn_throttled`` warns with the active traceback at most
 once per key per ``INTERVAL_S`` and logs at DEBUG in between, so a persistent
-failure is reported a few times a day and a later re-break warns again.
+failure is reported a few times a day and a later re-break warns again. ``due_throttled`` is the same interval for a
+caller that needs the yes or no (whether to write a report row) instead of a log line.
 """
 
 from __future__ import annotations
@@ -33,6 +34,17 @@ def _due(key: str, interval_s: float) -> bool:
         _last[key] = now
         return True
     return False
+
+
+def due_throttled(key: str) -> bool:
+    """True (and restart the interval) if ``key`` has not been due within ``INTERVAL_S``; the callable form of ``_due`` for a
+    caller that decides whether to act at all, not only how loudly to log (#838: a repeating failure is one alarm-log row per
+    file per interval, ``brain.health.report``).
+
+    Takes the lock itself. Its keys are their own namespace ("due:"), as the warn and count keys are, so a key used here never
+    throttles a log line and a log line never throttles it."""
+    with _lock:
+        return _due("due:" + key, INTERVAL_S)
 
 
 def warn_throttled(

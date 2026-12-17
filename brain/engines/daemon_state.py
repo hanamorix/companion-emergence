@@ -268,7 +268,7 @@ def load_daemon_state(
 
     Returns (state, anomaly).
       - Missing file → (DaemonState(), None) silently (first-ever tick path).
-      - Corrupt JSON → quarantine + restore from .bak1/.bak2/.bak3; if all
+      - Corrupt JSON → restore from .bak1/.bak2/.bak3 (kept under damaged_files/ once a persona folder is passed); if all
         baks are also corrupt, returns (DaemonState(), anomaly).
     """
     path = persona_dir / _STATE_FILENAME

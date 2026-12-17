@@ -194,7 +194,7 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         "builds the path for `persona_loader.refresh_if_changed`, which does not exist, so `_refresh_vocabulary` is a no-op that reads nothing "
         "(BYCATCH medium, step 15: the dead hook can go)",
     ),
-    ("emotion/vocabulary_access.py", "persona_loader.adopt_copy(vocabulary_file.vocabulary_path(persona_dir))"): (
+    ("emotion/vocabulary_access.py", "persona_loader.adopt_copy(vocabulary_file.vocabulary_path(persona_dir), **dry_kwargs(dry_reads))"): (
         1,
         "the no-bridge read-only path: the loader adopts the copy of her file",
     ),
@@ -216,11 +216,10 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the placeholder check's read: json_io `read_json` with `Recovery.CONTENT` (no repair, no write)",
     ),
-    ("health/walker.py", 'VOCABULARY_FILENAME: {"version": 1, "emotions": []},'): (1, "the walker's table of default file contents (" + _NAME_LIST + ")"),
     ("health/walker.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("health/walker.py", "if name == VOCABULARY_FILENAME:"): (
+    ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)"): (
         1,
-        "picks her file out of the walker's list: it goes to `_read_vocabulary`, which repairs only in the owner, through vocabulary_file",
+        "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs only in the owner, through vocabulary_file",
     ),
     ("mcp_server/__init__.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (1, _IMPORT),
     ("mcp_server/__init__.py", "load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True)"): (
@@ -592,7 +591,7 @@ TIDIER_HITS: dict[tuple[str, str], tuple[int, str]] = {
     ("engines/research_notes.py", '_SAFE = re.compile(r"[^A-Za-z0-9._-]")'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("engines/research_notes.py", 'safe = _SAFE.sub("_", interest_id) or "_"'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("update/install.py", 'return re.sub(r"[-_.]+", "-", name).lower()'): (1, "not a feeling name: normalizes a pip requirement name (PEP 503 form)"),
-    ("health/attempt_heal.py", 'return iso_utc(now).replace(":", "-")'): (1, "not a feeling name: a timestamp made safe for a quarantine file name"),
+    ("utils/time.py", 'return iso_utc(now).replace(":", "-")'): (1, "not a feeling name: a timestamp made safe for a quarantine file name"),
     ("memory/known_names.py", "if ch.isalnum():"): (1, "not a feeling name: the text as the full-text index's tokenizer sees it (words of letters and digits), for the known-names search"),
     ("memory/store.py", 'pieces = [p for token in query for p in re.split(r"[^A-Za-z0-9]+", token)]'): (1, "not a feeling name: splits a recall search query into words"),
     ("memory/store.py", 'pieces = re.split(r"[^A-Za-z0-9]+", query)'): (1, "not a feeling name: splits a recall search query into words"),

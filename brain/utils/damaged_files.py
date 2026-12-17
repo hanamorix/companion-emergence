@@ -1,0 +1,209 @@
+"""Where a repair keeps a damaged file aside, and which folders of a persona folder the file walks skip (#838, spec 5.1, 5.4).
+
+One function builds the path of a kept-aside file: ``<persona>/damaged_files/<stamp>/<the file's path relative to the
+persona folder>``; ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob, a damaged database set) and
+``link_aside`` the one that keeps a file aside WITHOUT moving it (a hard link, a copy where links are unsupported: the live path is
+never absent). The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
+copy, a backup) are constants in ``brain.dev_constants`` (``DAMAGED_FILES_DIRNAME``, ``RECOVER_BACKUP_PREFIX``,
+``BACKUPS_DIRNAME``), and ``is_skipped_dir_name`` is the one list the JSONL pass and the database walk read. Beside it,
+``is_fail_closed_jsonl`` is the one list of the JSONL files in which the pass leaves a line the parser cannot load where it is
+(#646).
+
+Accepted edge (#838 5.1, P4): ``is_skipped_dir_name`` compares names folded to lower case on every filesystem, not only on
+case-insensitive ones, so a folder named ``Backups`` is skipped on a case-sensitive filesystem too. The persona folder holds
+no folder of that name that the walks should read.
+"""
+
+from __future__ import annotations
+
+import enum
+import errno
+import os
+import shutil
+from pathlib import Path
+
+from brain import dev_constants
+from brain.files.path_identity import is_within_authorized
+from brain.paths import get_home
+from brain.utils.file_ops import replace_file
+from brain.utils.time import parse_filename_safe_timestamp
+
+
+class KeepAside(enum.Enum):
+    """What a repair does with a damaged file's bytes (spec 5.1's root-decision order)."""
+
+    PERSONA = "persona"  # keep it aside under the persona folder passed
+    NONE = "none"  # keep nothing aside; the repair still restores or resets the file
+    NOT_REPAIRED = "not_repaired"  # the file is under no known root: report only, leave the live file as it is
+
+
+def relative_to_persona(persona_dir: Path, path: Path) -> Path:
+    """``path`` relative to ``persona_dir`` (both resolved, the file's own last component not followed); ``ValueError`` if it is not inside.
+
+    The one definition of "the file's path relative to the persona folder": the kept-aside path is built from it and the report rows
+    that name a file by it (spec 6.2, B5 Q4) use it too."""
+    if path.name in ("", ".", ".."):
+        raise ValueError(f"{path} is not a file inside {persona_dir}")
+    try:
+        relative = (path.parent.resolve() / path.name).relative_to(persona_dir.resolve())
+    except ValueError:
+        raise ValueError(f"{path} is not inside {persona_dir}") from None
+    if relative == Path("."):
+        raise ValueError(f"{path} is the persona folder {persona_dir}, not a file inside it")
+    return relative
+
+
+def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
+    """Spec 5.1's order, the one check every caller of :func:`kept_aside_path` runs first: ``PERSONA`` when the persona folder the
+    caller passes holds the file; else ``NONE`` when the file is under ``get_home()`` (it belongs to no persona, so no keep-aside);
+    else ``NOT_REPAIRED``. A persona folder that does not hold the file counts as no persona for it. Ask ``kept_aside_path``
+    for a path only on ``PERSONA``. Containment under the home is by file identity with both sides resolved
+    (``path_identity.is_within_authorized``).
+
+    Accepted edges (#838 5.1, P4): the persona test is by the spelled path with its parent folder resolved, so a symlink FILE
+    inside the persona folder is ``PERSONA`` whatever it points at, and its kept copy is a second name for the target's bytes;
+    the persona test is ``Path.relative_to``, case-sensitive, so on a case-insensitive volume a persona folder and a file spelled
+    in different case fail it and fall to the home test, which is by file identity (``NONE`` there: nothing is kept aside, the
+    repair still runs). Callers derive both from one persona folder, so they agree.
+    """
+    if persona_dir is not None:
+        try:
+            relative_to_persona(persona_dir, path)
+            return KeepAside.PERSONA
+        except ValueError:
+            pass
+    return KeepAside.NONE if is_within_authorized(path, get_home()) else KeepAside.NOT_REPAIRED
+
+
+def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0) -> Path:
+    """The place ``path`` is kept aside at: ``persona_dir/damaged_files/<stamp>/<path relative to persona_dir>``.
+
+    Makes the folders down to the file's parent and nothing else; the file itself is the caller's to link, copy or move.
+    ``attempt`` > 0 appends ``-<attempt>`` to the file name, for a caller that loops on ``FileExistsError`` because the name
+    is taken (a path function cannot reserve a name). ``stamp`` must be a ``_filename_safe_timestamp`` stamp. Raises
+    ``ValueError``, creating nothing, for a stamp that is not one, a negative ``attempt``, a ``path`` that is the persona
+    folder or ends in ``.`` or ``..``, or a path that is not inside the persona folder once the folders are resolved
+    (``Path.relative_to``, case-sensitive: a persona folder and a file spelled in different case on a case-insensitive
+    volume are refused; callers derive both from one persona folder, so they agree).
+
+    The persona folder is expected to exist. Whether to keep a file aside at all is :func:`keep_aside_decision`'s, run first by the caller.
+    """
+    parse_filename_safe_timestamp(stamp)
+    if attempt < 0:
+        raise ValueError(f"attempt must not be negative: {attempt}")
+    relative = relative_to_persona(persona_dir, path)
+    destination = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp / relative
+    if attempt:
+        destination = destination.with_name(f"{destination.name}-{attempt}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    return destination
+
+
+def move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
+    """Move ``path`` to ``kept_aside_path(persona_dir, path, stamp)`` with one atomic rename; a taken name gets ``-<n>``.
+
+    The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups, a damaged blob
+    (``brain.health.blob_repair``) and the files of a damaged database set (``sqlite_open.move_database_aside``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
+    its own repair needs: a name already taken in the stamp folder is skipped, so a clash with another event's folder is not
+    possible and a clash inside one event only happens for two files of one name. Raises ``FileNotFoundError`` when ``path`` is
+    gone (another process moved it first; the caller decides what that means) and ``OSError`` for any other failure.
+    The rename keeps whatever file is at ``path`` when it runs. Two movers of one path that overlap CAN BOTH succeed on Windows (seen in
+    CI as two rows for one move; the likely mechanism, reasoned and not confirmed there: the rename opens the source and renames the
+    open file, so the second renames the file the first already moved and the first's kept path no longer holds it); on POSIX the second
+    gets ``FileNotFoundError``. A caller whose readers can overlap serialises them with a lock (``blob_repair.move_damaged_blob_aside``
+    does, ``dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME``).
+    """
+    for attempt in range(100):
+        target = kept_aside_path(persona_dir, path, stamp, attempt)
+        if os.path.lexists(target):
+            continue
+        replace_file(path, target)  # atomic-write: ok -- moves a damaged file (a corrupt backup, a damaged blob) aside into damaged_files/, a rename of a finished file (a repair), not a write
+        return target
+    raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
+
+
+def link_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
+    """Keep ``path``'s bytes at ``kept_aside_path(persona_dir, path, stamp)`` WITHOUT moving the live file; a taken name gets ``-<n>``.
+
+    A hard link (a copy, with its times and mode, where links are unsupported): the live path is never absent, so a reader that
+    arrives mid-repair sees either the damaged file or its replacement, never "missing", and a failed install leaves the live file
+    where the next read will repair it again. The caller has run :func:`keep_aside_decision` and got ``PERSONA``. Raises
+    ``FileNotFoundError`` when ``path`` is gone and ``OSError`` for any other failure; a half-written copy is removed.
+    """
+    for attempt in range(100):
+        # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
+        target = kept_aside_path(persona_dir, path, stamp, attempt)
+        try:
+            os.link(path, target)
+            return target
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            raise
+        except OSError:
+            pass  # links unsupported or refused: fall back to a copy
+        try:
+            with open(path, "rb") as src, open(target, "xb") as dst:
+                shutil.copyfileobj(src, dst)
+            shutil.copystat(path, target)
+            return target
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            target.unlink(missing_ok=True)
+            raise
+        except OSError:
+            target.unlink(missing_ok=True)  # never leave a half-written kept-aside file behind
+            raise
+    raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
+
+
+#: The persona-root JSONL files whose reader aborts on a line the parser cannot load and relies on that abort, because it rewrites,
+#: deletes or takes a safety set from what it reads (#646, spec 4.4, S75): ``soul_candidates.jsonl`` (the forgetting pass's and the
+#: dedup sweep's exemptions, the soul review's and ``soul_candidate_repair``'s rewrite), ``consolidation_archive.jsonl`` (the merge
+#: targets that exempt a memory from forgetting), ``forgotten_memories.jsonl`` (the graveyard), ``removed_arcs.jsonl`` (the grace gate
+#: against re-creating a removed arc), ``initiate_audit.jsonl`` and
+#: ``initiate_candidates.jsonl`` (each rewritten whole from its read). The two folders are the ingest session buffers and archives
+#: (compaction rewrites from ``read_session``, ingest advances its cursor on it, a buffer that reads empty is deleted).
+_FAIL_CLOSED_ROOT_FILES = frozenset(
+    {
+        "soul_candidates.jsonl",
+        "consolidation_archive.jsonl",
+        "forgotten_memories.jsonl",
+        "removed_arcs.jsonl",
+        "initiate_audit.jsonl",
+        "initiate_candidates.jsonl",
+    }
+)
+_FAIL_CLOSED_FOLDERS = frozenset({"active_conversations", "archived_conversations"})
+
+
+def is_fail_closed_jsonl(parts: tuple[str, ...]) -> bool:
+    """Whether the JSONL file at this path (the parts of its path relative to the persona folder) is in the fail-closed set of the
+    JSONL pass (spec 4.4): in it the pass moves an ordinary damaged line aside like anywhere else, and leaves in place only a line
+    that is valid JSON the parser cannot load, so the reader's abort stays that line's report until #646's audit lands.
+
+    The set is one list, here beside the skip list. The builder's audit (#838 step 14) read the context of every
+    ``recover=Recovery.RAISE`` JSONL read under ``brain/`` and found these callers; a reader added later that rewrites, deletes or
+    takes a safety set from a JSONL file adds its name here.
+
+    Accepted edge [#838 s14 E1] (spec 4.4, S75, #646): a valid-JSON line the parser cannot load (an integer of more than 4,300
+    digits, nesting deeper than the parser accepts: a fixed C-level limit on CPython 3.12 and 3.13, the thread's C stack on 3.14) stays
+    in these files; an app-written file should never hold one. The audit that built
+    the list read the context of each such read, not every downstream use of what it returns.
+    """
+    if len(parts) == 1:
+        return parts[0] in _FAIL_CLOSED_ROOT_FILES
+    return len(parts) == 2 and parts[0] in _FAIL_CLOSED_FOLDERS and parts[1].endswith(".jsonl")
+
+
+def is_skipped_dir_name(name: str) -> bool:
+    """Whether a child of the persona folder with this name is one the JSONL pass and the database walk skip.
+
+    ``damaged_files`` and ``backups`` by exact name, ``recover-backup-<ts>`` by prefix, all compared folded to lower case.
+    Names only: the caller applies it to the persona folder's own children.
+    """
+    folded = name.casefold()
+    return folded in (dev_constants.DAMAGED_FILES_DIRNAME, dev_constants.BACKUPS_DIRNAME) or folded.startswith(
+        dev_constants.RECOVER_BACKUP_PREFIX
+    )

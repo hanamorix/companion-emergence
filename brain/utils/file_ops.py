@@ -66,9 +66,14 @@ def stat_key(st: os.stat_result) -> tuple[int, int, int]:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def handle_key(fh) -> tuple[int, int, int]:
+    """:func:`stat_key` of the file an open handle holds (``os.fstat``), so a key taken from the bytes read compares with ``stat_path(path).key``."""
+    return stat_key(os.fstat(fh.fileno()))
+
+
 def _read_once(path: str | Path) -> tuple[bytes, tuple[int, int, int]]:
     with open(path, "rb") as fh:
-        key = stat_key(os.fstat(fh.fileno()))
+        key = handle_key(fh)
         return fh.read(), key
 
 
@@ -145,13 +150,15 @@ def list_dir(folder: str | Path) -> list[str]:
 
 
 class PathStat(NamedTuple):
-    """One ``os.stat`` of a path: the three fields of :func:`stat_key` and whether it is a regular file or a folder."""
+    """One ``os.stat`` of a path: the three fields of :func:`stat_key`, whether it is a regular file or a folder, and its permission
+    bits (``mode``, ``stat.S_IMODE``; 0 only on a value built by hand without it)."""
 
     inode: int
     mtime_ns: int
     size: int
     is_file: bool
     is_dir: bool
+    mode: int = 0
 
     @property
     def key(self) -> tuple[int, int, int]:
@@ -169,4 +176,4 @@ def stat_path(path: str | Path) -> PathStat | None:
         st = os.stat(path)
     except FileNotFoundError:
         return None
-    return PathStat(*stat_key(st), stat.S_ISREG(st.st_mode), stat.S_ISDIR(st.st_mode))
+    return PathStat(*stat_key(st), stat.S_ISREG(st.st_mode), stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))

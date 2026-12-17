@@ -413,10 +413,36 @@ REMOVED: tuple[Removed, ...] = (
     # --- json io, atomic writer ---------------------------------------------------------------------------------------------
     Removed(
         names=("attempt_heal", "_heal_from_baks", "_load_and_validate", "__all__"),
-        why="the load-and-heal functions were replaced by the shared JSON reader (#439); attempt_heal_text and save_with_backup stay, with no __all__ shim",
+        why="the load-and-heal functions were replaced by the shared JSON reader (#439); save_with_backup stays, with no __all__ shim",
         ref=_JSON_REF,
         kind="code",
         scope=("brain/health/attempt_heal.py",),
+    ),
+    Removed(
+        names=("attempt_heal_text", "_heal_text_from_baks"),
+        why="the plain-text heal was replaced by json_io's shared text read, one heal for JSON and text (#838 step 8, spec 3.10)",
+        ref="#838 step 8: the heal takes the kind of file; the text read; attempt_heal_text deleted",
+        kind="code",
+    ),
+    Removed(
+        names=("_rename_aside",),
+        why="known_names's own mover was replaced by the one database mover in sqlite_open.py, which moves the whole set into damaged_files/ (#838 step 19, spec 8.1); no second mover",
+        ref="#838 step 19: the generic database operations and the mover in sqlite_open.py",
+        kind="code",
+    ),
+    Removed(
+        names=("_WALK_SOURCES",),
+        why="the walk's copy names come from json_io._backups, the one function that builds the .bakN names (#838 step 8, spec 3.11)",
+        ref="#838 step 8: the .bakN function",
+        kind="code",
+        scope=("brain/health/json_io.py",),
+    ),
+    Removed(
+        names=("_DEFAULTS",),
+        why="the walker reads each JSON file through that file's own loader; its table of default contents is gone (#838 step 8, spec 3.11, L2-7)",
+        ref="#838 step 8: the walker through its loaders",
+        kind="code",
+        scope=("brain/health/walker.py",),
     ),
     Removed(
         names=("read_jsonl_skipping_corrupt", "iter_jsonl_streaming", "read_last_n_jsonl_lines"),
@@ -1039,6 +1065,50 @@ REMOVED: tuple[Removed, ...] = (
         ref="#650 bug round step 7, S79 (draft PR #655)",
         kind="code",
         scope=("brain/attunement/detector.py",),
+    ),
+    # --- one containment-by-identity function, in path_identity (#838 step 3) ---------------------------------------------
+    Removed(
+        names=("_real",),
+        why="write_guard's private realpath helper: it moved to brain/files/path_identity.py as real_path, together with is_within_authorized, so utils/damaged_files.py can use them without importing write_guard (a cycle through protected_memory and json_io); write_guard imports both back",
+        ref="#838 step 3 (draft PR #881)",
+        kind="code",
+        scope=("brain/files/write_guard.py",),
+    ),
+    # --- one keep-aside step for damaged JSONL lines, in json_io (#838 step 13) -------------------------------------------
+    Removed(
+        names=("_read_keeping_damaged", "damaged_path"),
+        why="the pending queue's own keep-aside method and the root path it appended to: the step moved to json_io.read_keeping_damaged (with keep_lines_aside), which keeps a damaged line under damaged_files/<stamp>/ of the persona folder and writes the alarm-log row; the queue calls it and holds no copy",
+        ref="#838 step 13 (draft PR #881), spec 4.1",
+        kind="code",
+        scope=("brain/memory/pending.py",),
+    ),
+    # --- the JSONL pass replaces the one-time NUL repair (#838 step 14) ----------------------------------------------------
+    Removed(
+        names=(
+            "should_run_jsonl_nul_repair",
+            "_jsonl_nul_repair_should_run",
+            "_jsonl_nul_repair_run",
+            "BACKUP_SUFFIX",
+            "_has_nul",
+            "_backup_path",
+            "jsonl_nul_repair_state",
+        ),
+        why="the #618 NUL repair ran once at start-up and kept a .pre-618 copy and a run-once marker; the JSONL pass (health/jsonl_nul_repair.run_jsonl_nul_repair) runs at each maintenance run, keeps a damaged line aside under damaged_files/ and has neither the copy nor the marker (files an older version left on disk are not touched)",
+        ref="#838 step 14 (draft PR #881), spec 4.4, A-5",
+    ),
+    Removed(
+        names=("save_stream_atomic",),
+        why="the streaming atomic save had one production caller, the #618 repair's .pre-618 copy and rewrite; the pass rewrites with json_io.write_jsonl_bytes, so the helper had no caller left",
+        ref="#838 step 14 (draft PR #881), spec 4.4",
+        kind="code",
+    ),
+    # --- the yearly archives have one read and one walk (#838 step 16) ------------------------------------------------------
+    Removed(
+        names=("_ARCHIVE_PATTERN",),
+        why="the two audit modules each walked the persona folder for their yearly archives with their own pattern and read them with iter_jsonl; the one walk is log_rotation.year_archives and the one read (which repairs a damaged archive) is log_rotation.read_year_archive",
+        ref="#838 step 16 (draft PR #881), spec 9.1, A-28",
+        kind="code",
+        scope=("brain/soul/audit.py", "brain/initiate/audit.py"),
     ),
 )
 

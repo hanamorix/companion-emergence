@@ -236,7 +236,7 @@ class FeltTime:
             (a for a in all_anchors if a.type == "arc" and (_arc_log_index(a) or 0) > folded_upto),
             key=lambda a: _arc_log_index(a) or 0,  # log order, so the cap evicts the oldest-appended
         )
-        # Positions can shift down: #618's one-time NUL repair restores a record a NUL run
+        # Positions can shift down: the JSONL pass's NUL step (#618, #838) restores a record a NUL run
         # swallowed, so every row after it moves down one. A row already folded then shows
         # up again past folded_upto; skip any event identical to one already held (a copy
         # carries nothing new). The restored record itself sits below folded_upto and is

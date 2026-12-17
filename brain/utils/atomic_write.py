@@ -5,13 +5,14 @@ A write is a unique per-save temp in the target's directory, flushed and fsynced
 temp is removed if the save fails. This module holds the text writer with its optional ``.bak`` chain
 (:func:`save_with_backup_text`, which ``brain.health.json_io`` writes through), the bytes variant
 (:func:`save_bytes_atomic`), the one directory fsync (:func:`fsync_dir`) and the content-addressed blob writer shared by
-images and file_store (:func:`save_blob_once`). The healing readers stay in ``brain.health.attempt_heal``.
+images and file_store (:func:`save_blob_once`). The healing readers are in ``brain.health.json_io``.
 
 Exclusive-create cases (the machine id, model blobs) and plain moves of finished files do not belong here; they carry an
 ``# atomic-write: ok -- <why>`` marker that ``tests/unit/test_no_hand_rolled_atomic_write.py`` requires.
 
-This module imports only the standard library and ``brain.utils.file_ops`` (the one retry for the sharing violation) at
-module level and never ``brain.health``: it sits below it, so every module may call it without an import cycle.
+This module imports only the standard library, ``brain.utils.file_ops`` (the one retry for the sharing violation) and the
+leaf ``brain.dev_constants`` (the chain length) at module level and never ``brain.health``: it sits below it, so every
+module may call it without an import cycle.
 """
 
 from __future__ import annotations
@@ -27,8 +28,8 @@ import threading
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO
 
+from brain import dev_constants
 from brain.utils.file_ops import replace_file, retry_transient
 
 
@@ -173,7 +174,7 @@ def _save_payload(
     *,
     fsync: bool,
     keep_backups: bool = False,
-    backup_count: int = 3,
+    backup_count: int | None = None,
     backup_mode: int | None = None,
 ) -> None:
     """The one save engine under the text and bytes writers.
@@ -181,10 +182,13 @@ def _save_payload(
     ``write_temp(new_path)`` creates the save's own temp with the payload, flushed and (when ``fsync``) fsynced; it
     is the only part that differs between text and bytes (and it applies the file's own ``mode``). Everything else is
     shared: the per-save temp scope, the retried replace that publishes the temp and the directory fsync. The backup
-    chain is optional: with ``keep_backups`` the live file is copied and ``.bak1`` .. ``.bak{backup_count}`` are
-    rotated before the publish, and ``backup_mode`` (when given) is set on every rotated backup (a token file's
-    backups must never be wider than the file). The bytes writer uses none of the chain.
+    chain is optional and the same for text and bytes: with ``keep_backups`` the live file is copied and ``.bak1`` ..
+    ``.bak{backup_count}`` are rotated before the publish, and ``backup_mode`` (when given) is set on every rotated
+    backup (a token file's backups must never be wider than the file). ``backup_count=None`` is the chain length,
+    ``dev_constants.BACKUP_COPIES``, read when the save runs (a default frozen at definition time would be a second
+    spelling of it, #838 spec 3.11); an explicit count, 0 included, is used as given.
     """
+    count = dev_constants.BACKUP_COPIES if backup_count is None else backup_count
     bak1 = path.with_name(f"{path.name}.bak1")
     with _temp_scope(path) as (new_path, bak1_new):
         write_temp(new_path)
@@ -195,9 +199,12 @@ def _save_payload(
 
         # Rotate: drop oldest first, then walk down toward live. A step whose
         # source another saver just moved is skipped, not an error.
+        # [#838 E5] The rotation runs before the publish below, so a publish that still fails after its retries leaves the
+        # chain shifted with `.bak1` a copy of the live file that stayed in place; repeated failures fill the chain with
+        # copies of it. Accepted: it is how the text chain has always behaved, and the new chains inherit it.
         if keep_backups:
-            path.with_name(f"{path.name}.bak{backup_count}").unlink(missing_ok=True)
-            for i in range(backup_count - 1, 0, -1):
+            path.with_name(f"{path.name}.bak{count}").unlink(missing_ok=True)
+            for i in range(count - 1, 0, -1):
                 src = path.with_name(f"{path.name}.bak{i}")
                 dst = path.with_name(f"{path.name}.bak{i + 1}")
                 if src.exists():
@@ -211,7 +218,7 @@ def _save_payload(
         replace_file(new_path, path)
 
         if backup_mode is not None and keep_backups:
-            for i in range(1, max(backup_count, 1) + 1):
+            for i in range(1, max(count, 1) + 1):
                 try:
                     os.chmod(path.with_name(f"{path.name}.bak{i}"), backup_mode)
                 except OSError:
@@ -282,7 +289,7 @@ def _write_temp_file(
 def save_with_backup_text(
     path: Path,
     text: str,
-    backup_count: int = 3,
+    backup_count: int | None = None,
     *,
     keep_backups: bool = True,
     mode: int | None = None,
@@ -315,6 +322,7 @@ def save_with_backup_text(
     fsync (the backup copy is still fsynced); ``newline`` is passed to the
     temp file's open (``"\n"`` gives the same bytes on every platform);
     ``encoding`` is the text encoding (default utf-8; the Windows task XML is UTF-16).
+    ``backup_count=None`` is the chain length, ``dev_constants.BACKUP_COPIES``, read when the save runs.
     """
     write_temp = partial(_write_temp_file, payload=text, mode=mode, fsync=fsync, encoding=encoding, newline=newline)
     _save_payload(
@@ -322,55 +330,55 @@ def save_with_backup_text(
     )
 
 
-def save_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None, fsync: bool = True) -> None:
-    """Atomic raw-bytes save: the bytes variant of :func:`save_with_backup_text` (no backup chain).
+def save_bytes_atomic(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    fsync: bool = True,
+    keep_backups: bool = False,
+    backup_count: int | None = None,
+    backup_mode: int | None = None,
+) -> None:
+    """Atomic raw-bytes save: the bytes variant of :func:`save_with_backup_text`.
 
     A unique per-save temp in ``path``'s directory is written (created with ``mode`` when given, so a secret is never
     wider than ``mode`` even for an instant, subject to the umask), flushed and, when ``fsync``, fsynced; one retried
     atomic replace publishes it and the directory is fsynced. A failure leaves ``path`` as it was (absent stays absent)
     and removes the save's own temp. For binary payloads: the identity key, uploaded blobs, a copied legacy file, a gzip
     archive.
+
+    The backup chain is the text writer's, through the same engine (#838 spec 7.3): ``keep_backups=True`` rotates
+    ``<path>.bak1`` .. ``.bak{backup_count}`` (``None`` is ``dev_constants.BACKUP_COPIES``) and ``backup_mode`` is set on
+    each backup; with the defaults no backup is made and an existing chain is left alone. [#838 E1] A chain save takes no
+    ``<name>.heal.lock``: that lock belongs to ``brain.health.json_io``, which sits above this module; a caller that needs
+    it holds it around the call.
     """
     write_temp = partial(_write_temp_file, payload=data, mode=mode, fsync=fsync)
-    _save_payload(path, write_temp, fsync=fsync)
+    _save_payload(
+        path,
+        write_temp,
+        fsync=fsync,
+        keep_backups=keep_backups,
+        backup_count=backup_count,
+        backup_mode=backup_mode,
+    )
 
 
-def save_stream_atomic(
-    path: Path, write: Callable[[BinaryIO], None], *, mode: int | None = None, fsync: bool = True
-) -> None:
-    """Atomic save of a payload produced by ``write(fh)``: the streaming variant of :func:`save_bytes_atomic`.
-
-    ``write`` fills the save's own temp (opened ``"wb"``, created with ``mode`` when given, as in
-    :func:`save_bytes_atomic`) piece by piece, so a large file is never held in memory; the temp is then flushed,
-    fsynced when ``fsync``, and published with the same retried replace and directory fsync. A failure (including one
-    raised by ``write``) leaves ``path`` as it was and removes the temp.
-    """
-
-    def write_temp(new_path: Path) -> None:
-        if mode is None:
-            new_file = new_path.open("wb")
-        else:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-            new_file = os.fdopen(os.open(new_path, flags, mode), "wb")
-        with new_file as f:
-            write(f)
-            f.flush()
-            if fsync:
-                os.fsync(f.fileno())
-
-    _save_payload(path, write_temp, fsync=fsync)
-
-
-def save_blob_once(target: Path, data: bytes) -> None:
+def save_blob_once(target: Path, data: bytes, *, on_existing: Callable[[Path], bool]) -> None:
     """Write a content-addressed blob once: the one writer shared by ``brain.images`` and ``brain.file_store``.
 
-    The name is the content's hash, so a target that already exists holds these bytes and nothing is written (dedup by
-    name). Otherwise the bytes are saved atomically; if that fails but the target now exists, a concurrent writer of
-    the same content won the race (identical concurrent uploads end with one complete file and no error, b557882d) and
-    this is success; any other failure is re-raised with no temp left behind.
+    The name is the content's hash, so a target that already exists is expected to hold these bytes: ``on_existing(target)``
+    says whether it does. True: nothing is written (dedup by name). False: the target is not what its name says (it was damaged and
+    has been moved aside, #838 9.2) or is gone, and the bytes are written. The check is a callable, required, because the
+    damage handling (the move aside, the report) lives in ``brain.health``, which sits above this module and is never imported
+    here; the two callers pass ``brain.health.blob_repair.existing_blob_ok`` through ``save_blob_checked``. Otherwise the bytes are
+    saved atomically; if that fails but the target now exists, a concurrent writer of the same content won the race (identical
+    concurrent uploads end with one complete file and no error, b557882d) and this is success; any other failure is re-raised
+    with no temp left behind.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
+    if target.exists() and on_existing(target):
         return
     try:
         save_bytes_atomic(target, data)

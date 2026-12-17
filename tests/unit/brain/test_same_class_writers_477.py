@@ -161,9 +161,32 @@ def test_voice_accept_retries_a_transient_permission_error(tmp_path, monkeypatch
     assert r.status_code == 200, r.text
     assert state["n"] == 0
     assert "new line" in (persona / "voice.md").read_text()
-    assert not [p.name for p in persona.iterdir() if p.name.startswith("voice.md.")]
+    # No leftover temp: the backup chain (`voice.md.bak1..`, #838 step 11) is the only other thing named after the file.
+    assert not [p.name for p in persona.iterdir() if p.name.startswith("voice.md.") and not p.name.startswith("voice.md.bak")]
     row = next(r for r in iter_initiate_audit_full(persona) if r.audit_id == "ia_ve_477")
     assert row.delivery["current_state"] == "replied_explicit"
+
+
+def test_voice_accept_keeps_the_file_before_each_edit_in_the_chain(tmp_path):
+    """#838 step 11 (spec 7.4): the accept writes through the shared text writer WITH its chain: `.bak1` is the file as it was
+    before the latest edit (the first edit's result, after the second), and the first edit's own prior file is `.bak2`."""
+    persona = tmp_path / "p"
+    persona.mkdir()
+    voice = persona / "voice.md"
+    voice.write_text("line A\nold line\nline C\n")
+    original = voice.read_bytes()
+    _seed_voice_edit(persona, "ia_ve_838a", "old line", "new line")
+    _seed_voice_edit(persona, "ia_ve_838b", "new line", "newer line")
+    app = build_app(persona_dir=persona, client_origin="tests")
+    with TestClient(app) as client:
+        assert client.post("/initiate/voice-edit/accept", json={"audit_id": "ia_ve_838a", "with_edits": None}).status_code == 200
+        after_first = voice.read_bytes()
+        assert voice.with_name("voice.md.bak1").read_bytes() == original
+        assert not voice.with_name("voice.md.bak2").exists()
+        assert client.post("/initiate/voice-edit/accept", json={"audit_id": "ia_ve_838b", "with_edits": None}).status_code == 200
+    assert b"newer line" in voice.read_bytes()
+    assert voice.with_name("voice.md.bak1").read_bytes() == after_first
+    assert voice.with_name("voice.md.bak2").read_bytes() == original
 
 
 def test_the_tick_appender_waits_for_the_logs_lock(tmp_path):

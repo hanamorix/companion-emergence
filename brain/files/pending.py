@@ -7,6 +7,7 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from brain import dev_constants
 from brain.health.json_io import read_json, write_json
 from brain.utils.file_lock import file_lock
 from brain.utils.log_throttle import warn_throttled
@@ -15,6 +16,12 @@ from brain.utils.time import lenient_utc
 logger = logging.getLogger(__name__)
 
 _DIR = "pending_writes"
+# Each record keeps the shared backup chain (`<rid>.json.bak1..N`, #838 spec 7.2); the listings glob `*.json`, which a
+# `.bak` name does not match. [#838 E3] A record's chain and its `<rid>.json.heal.lock` sidecar are never reaped (the
+# records themselves are never deleted either); the sidecar travels with a copied folder. [#838 E4] A restore from the
+# chain returns a record as it was before its last write, so a record marked `committing` can read as `pending` again
+# (the #344 claim) until the next write, and a restored `pending` record can be committed a second time, appending its
+# block to the user's file twice (see `mark`); accepted: it needs a damaged record file.
 _TTL_HOURS = 24.0
 _MAX_PENDING = 10
 
@@ -57,7 +64,7 @@ def create(persona_dir: Path, *, op: str, resolved_path: str, content: str,
            "content_sha": hashlib.sha256(content.encode()).hexdigest(),
            "proposed_at": now.isoformat(), "status": "pending", "making_id": making_id}
     with _lock(persona_dir):
-        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False)
+        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False, backups=dev_constants.BACKUP_COPIES)
     return rid
 
 
@@ -150,7 +157,7 @@ def mark(persona_dir: Path, rid: str, *, status: str, expect: str | None = None,
             return False
         rec["status"] = status
         rec.update(extra)
-        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False)
+        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False, backups=dev_constants.BACKUP_COPIES)
         return True
 
 

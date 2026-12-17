@@ -14,6 +14,9 @@ from brain.emotion.persona_loader import (
     load_persona_vocabulary_with_anomaly,
 )
 from brain.memory.store import Memory, MemoryStore
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _cleanup_emotion(name: str) -> None:
@@ -164,8 +167,8 @@ def test_load_persona_vocabulary_corrupt_quarantines_restores_from_bak(tmp_path:
         assert "bak1" in anomaly.action
         assert count == 1
         assert vocabulary.get("test_heal_bak_a") is not None
-        corrupt_files = list(tmp_path.glob("emotion_vocabulary.json.corrupt-*"))
-        assert len(corrupt_files) == 1
+        # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+        assert not list(tmp_path.glob("emotion_vocabulary.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
     finally:
         _cleanup_emotion("test_heal_bak_a")
 
@@ -472,14 +475,12 @@ def test_the_rebuild_of_a_corrupt_file_for_a_persona_with_only_core_feelings_wri
         store.close()
 
 
-@pytest.mark.no_base_failure(reason="the loader already refused a bad schema on a read-only load; the check only moved into the shared validator, so this pins that behaviour through the refactor")
-def test_a_read_only_load_of_a_file_without_an_emotions_list_raises(tmp_path: Path):
-    from brain.health.json_io import JsonFileError
-
+def test_a_read_only_load_of_a_file_without_an_emotions_list_repairs_it(tmp_path: Path):
+    """#838 B6: a read-only load (no store) repairs a damaged file like every load, through `vocabulary_file.repair`."""
     path = tmp_path / "emotion_vocabulary.json"
     path.write_text(json.dumps({"version": 1, "emotions": "no"}), encoding="utf-8")
-    with pytest.raises(JsonFileError):
-        load_persona_vocabulary(path, read_only=True)
+    load_persona_vocabulary(path, read_only=True)
+    assert isinstance(json.loads(path.read_text(encoding="utf-8"))["emotions"], list)
 
 
 def test_the_first_store_load_heals_and_writes_the_marker_and_a_later_load_leaves_a_new_orphan_alone(tmp_path: Path):

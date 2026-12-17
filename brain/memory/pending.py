@@ -26,13 +26,13 @@ dedup needs immediate DB visibility) bypass the gate and commit directly.
 The gate takes its batch with ``claim`` (not ``drain``): the batch is kept in
 ``pending_candidates.processing.jsonl`` until each item is settled (recorded in
 ``pending_candidates.settled.jsonl``), so a kill or an exception mid-run loses nothing; the next
-claim recovers what is left. A damaged line found in either file is kept aside in
-``pending_candidates.damaged.jsonl`` (raw bytes, with evidence), never skipped and rewritten away.
+claim recovers what is left. A damaged line found in either file is kept aside (raw bytes, with evidence) by
+``json_io.read_keeping_damaged`` in ``damaged_files/<stamp>/pending_candidates.damaged.jsonl`` of the persona folder (#838 4.1),
+never skipped and rewritten away.
 """
 
 from __future__ import annotations
 
-import base64
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -45,6 +45,7 @@ from brain.health.json_io import (
     encode_jsonl,
     iter_jsonl_raw,
     read_jsonl,
+    read_keeping_damaged,
     write_jsonl,
     write_jsonl_bytes,
 )
@@ -64,7 +65,14 @@ logger = logging.getLogger(__name__)
 _QUEUE_FILENAME = "pending_candidates.jsonl"
 _PROCESSING_FILENAME = "pending_candidates.processing.jsonl"
 _SETTLED_FILENAME = "pending_candidates.settled.jsonl"
+# The name of the file a damaged line is kept aside in, inside ``damaged_files/<stamp>/`` (#838 4.1): both queue files share it, the
+# record's ``from`` field names the source. It is also the name of the older file at the persona ROOT that earlier versions wrote,
+# which the alarm still reads (6.3, a literal in alarm.py) and the JSONL pass skips; nothing writes the root file any more
+# ([#838 s13 E6]: neither read nor moved here).
 _DAMAGED_FILENAME = "pending_candidates.damaged.jsonl"
+# The queue's files at the persona root, as one list: the JSONL pass (#838 4.4) skips each of them, because the queue repairs its own
+# damaged lines on every claim and drain (the older root damaged file is among them: it is never read or moved).
+QUEUE_FILE_NAMES = (_QUEUE_FILENAME, _PROCESSING_FILENAME, _SETTLED_FILENAME, _DAMAGED_FILENAME)
 
 # Types that BYPASS the gate and are written straight to memories.db. Everything
 # else produced at an automatic write site is enqueued. Denylist (not allowlist)
@@ -138,10 +146,10 @@ class PendingQueue:
     """Append-only JSONL queue of pending candidates for one persona."""
 
     def __init__(self, persona_dir: str | Path) -> None:
-        self.path = Path(persona_dir) / _QUEUE_FILENAME
-        self.processing_path = Path(persona_dir) / _PROCESSING_FILENAME
-        self.settled_path = Path(persona_dir) / _SETTLED_FILENAME
-        self.damaged_path = Path(persona_dir) / _DAMAGED_FILENAME
+        self.persona_dir = Path(persona_dir)
+        self.path = self.persona_dir / _QUEUE_FILENAME
+        self.processing_path = self.persona_dir / _PROCESSING_FILENAME
+        self.settled_path = self.persona_dir / _SETTLED_FILENAME
 
     def enqueue(self, mem: Memory, *, source: str) -> None:
         """Append a candidate (the Memory serialised + provenance) under lock."""
@@ -196,46 +204,6 @@ class PendingQueue:
             return []
         settled = {r.get("id") for r in read_jsonl(self.settled_path)} if self.settled_path.exists() else set()
         return [e for e in read_jsonl(self.processing_path) if e.get("_claim_id") not in settled]
-
-    def _read_keeping_damaged(self, path: Path) -> tuple[list[dict], bool]:
-        """Read a queue-shaped JSONL file; an I/O fault raises. A damaged line is KEPT ASIDE, not skipped.
-
-        A plain read skips a damaged line, and the caller then rewrites the file without it: the line, the only copy of a
-        claimed entry, would be gone. Here each damaged line is appended to ``pending_candidates.damaged.jsonl`` (its raw bytes
-        base64-encoded, plus the file it came from, its position among the non-blank lines and a timestamp) BEFORE the
-        caller changes anything; if that append fails the read raises and nothing has changed. Returns the good entries and
-        whether any line was damaged: a file whose only content was damaged lines must still be emptied by the caller once
-        they are kept aside, or every tick would keep the same lines aside again.
-        """
-        entries: list[dict] = []
-        damaged: list[tuple[int, str]] = []
-        for position, (text, record) in enumerate(
-            iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True), start=1
-        ):
-            if record is None:
-                damaged.append((position, text))
-            else:
-                entries.append(record)
-        if damaged:
-            now = datetime.now(UTC).isoformat()
-            records = []
-            for position, text in damaged:
-                raw = text.encode("utf-8", "surrogateescape")
-                records.append(
-                    {
-                        "kept_at": now,
-                        "from": path.name,
-                        "line": position,
-                        "raw": raw.decode("utf-8", "replace"),
-                        "raw_b64": base64.b64encode(raw).decode("ascii"),
-                    }
-                )
-            append_jsonl(self.damaged_path, records, nonfinite="null")
-            logger.warning(
-                "pending queue: %d damaged line(s) in %s kept aside in %s (positions %s)",
-                len(records), path.name, self.damaged_path.name, ", ".join(str(r["line"]) for r in records),
-            )
-        return entries, bool(damaged)
 
     def enqueue_reappraisal(self, memory_id: str, *, source: str) -> None:
         """Enqueue an existing-memory importance re-appraise request (P3
@@ -310,7 +278,7 @@ class PendingQueue:
             return []
         with file_lock(self.path):
             # RAISE: the file is emptied right after this read, so a failed read must raise, not drain nothing.
-            rows, _ = self._read_keeping_damaged(self.path)
+            rows, _ = read_keeping_damaged(self.path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
             write_jsonl(self.path, [], fsync=False)  # empty the data file (the lock sidecar is separate)
         return rows
 
@@ -340,9 +308,13 @@ class PendingQueue:
                     if self.settled_path.exists()
                     else set()
                 )
-                kept, _ = self._read_keeping_damaged(self.processing_path)
+                kept, _ = read_keeping_damaged(self.processing_path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
                 leftovers = [e for e in kept if e.get("_claim_id") not in settled]
-            queued, queue_damaged = self._read_keeping_damaged(self.path) if self.path.exists() else ([], False)
+            queued, queue_damaged = (
+                read_keeping_damaged(self.path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
+                if self.path.exists()
+                else ([], False)
+            )
             # One re-appraise item per memory id, here and nowhere else (the hot-path enqueue only appends): an outage piles
             # them up (every recall enqueues them) and each tick would otherwise re-stamp and rewrite the whole pile. A
             # duplicate is dropped from the processing file this claim rewrites and from the queue file it empties, so it is

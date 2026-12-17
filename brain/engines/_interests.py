@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from brain.health.json_io import Recovery, read_json, read_json_result, write_json
+from brain.health.json_io import DryRunReads, Recovery, read_json, read_json_result, write_json
 from brain.utils.file_lock import file_lock
 from brain.utils.time import iso_utc, parse_iso_utc
 
@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
 
 logger = logging.getLogger(__name__)
+
+# The interests file shipped with the package: a persona with none starts from it, and a reset of a damaged one writes it. The
+# health walker passes it to `InterestSet.load_with_anomaly` (#838 step 8; the older spellings of this path are not moved).
+DEFAULT_INTERESTS_PATH = Path(__file__).parent / "default_interests.json"
 
 _VALID_SCOPES = ("internal", "external", "either")
 Scope = Literal["internal", "external", "either"]
@@ -133,25 +137,26 @@ class InterestSet:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, default_path: Path
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None
     ) -> tuple[InterestSet, BrainAnomaly | None]:
-        """Load with self-healing from .bak rotation if corrupt.
+        """Load with self-healing from .bak rotation if corrupt. With ``dry_reads`` (a ``--dry-run`` command's collector) nothing
+        is healed: the walk's copy is read and a damaged file is recorded in the collector.
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
-          - Corrupt file → quarantine, restore from .bak1/.bak2/.bak3 or write
+          - Corrupt file → (kept under damaged_files/ once a persona folder is passed), restore from .bak1/.bak2/.bak3 or write
             default; parse the result with existing per-entry coercion.
         """
         def _default_factory() -> dict:
             # The bundled default: an absent or corrupt package file is an install bug, so it raises.
-            return read_json(default_path, recover=Recovery.RAISE)
+            return read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
 
         def _schema_validator(data: object) -> None:
             if not isinstance(data, dict) or not isinstance(data.get("interests"), list):
                 raise ValueError("interests schema invalid: missing 'interests' list")
 
         res = read_json_result(
-            path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator
+            path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
         )
         data, anomaly = res.data, res.anomaly
 
@@ -165,15 +170,15 @@ class InterestSet:
         return cls(interests=tuple(out)), anomaly
 
     @classmethod
-    def load(cls, path: Path, *, default_path: Path) -> InterestSet:
-        """Load interests; on corrupt file, quarantine + heal, log WARNING."""
+    def load(cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None) -> InterestSet:
+        """Load interests; on corrupt file, heal (restore or reset), log WARNING. ``dry_reads``: see ``load_with_anomaly``."""
         source_path = path if path.exists() else default_path
         if source_path != path:
             logger.info(
                 "interests file %s not found, using defaults (created automatically as the persona evolves)",
                 path,
             )
-            data = read_json(default_path, recover=Recovery.RAISE)
+            data = read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
             out: list[Interest] = []
             for raw in data.get("interests", []):
                 try:
@@ -183,7 +188,7 @@ class InterestSet:
                     continue
             return cls(interests=tuple(out))
 
-        instance, anomaly = cls.load_with_anomaly(path, default_path=default_path)
+        instance, anomaly = cls.load_with_anomaly(path, default_path=default_path, dry_reads=dry_reads)
         if anomaly is not None:
             logger.warning(
                 "InterestSet anomaly detected: %s action=%s file=%s",

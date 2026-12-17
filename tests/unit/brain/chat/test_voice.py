@@ -1,109 +1,112 @@
-"""Tests for brain.chat.voice — voice.md loader + attempt_heal_text."""
+"""Tests for brain.chat.voice: the voice.md loader, which reads through json_io's shared text read (#838 step 8, spec 3.10).
+
+The text read itself (every kind of damage, the reset and the leave-as-it-is branch, the missing-file default write) is tested in
+tests/unit/brain/health/test_json_io_text.py.
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from brain.chat.voice import load_voice
-from brain.health.attempt_heal import attempt_heal_text
+from brain.health.json_io import JsonFileError
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
 # The template's wording is held by tests/unit/test_persona_wording_snapshot.py.
 
+# A heal applies 5.1's root order: these personas are folders under tmp_path, so tmp_path is the data home.
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")
 
-# ── load_voice — healthy paths ────────────────────────────────────────────────
+_KEPT = pytest.mark.no_base_failure(reason="behaviour kept through the move from attempt_heal_text to the shared text read")
 
 
+@_KEPT
 def test_load_voice_missing_file_returns_default_template(tmp_path: Path) -> None:
     """Missing voice.md → creates file + returns default template, no anomaly."""
     content, anomaly = load_voice(tmp_path)
     assert anomaly is None
     assert "## 1. Who you are" in content
-    # persona_name substituted
-    assert tmp_path.name in content
-    # File written for next load
-    assert (tmp_path / "voice.md").exists()
+    assert tmp_path.name in content  # persona_name substituted
+    assert (tmp_path / "voice.md").read_text(encoding="utf-8") == content  # written for the next load
 
 
+@_KEPT
 def test_load_voice_well_formed_returns_content(tmp_path: Path) -> None:
     """Well-formed voice.md → returns content as-is, no anomaly."""
     expected = "# TestPersona\n\nHello world. This is my voice."
-    (tmp_path / "voice.md").write_text(expected, encoding="utf-8")
+    (tmp_path / "voice.md").write_bytes(expected.encode("utf-8"))  # bytes: write_text would make CRLF on Windows
     content, anomaly = load_voice(tmp_path)
     assert content == expected
     assert anomaly is None
 
 
-def test_load_voice_corrupt_empty_quarantines_and_uses_bak(tmp_path: Path) -> None:
-    """Empty voice.md → quarantine, restore from .bak1, return anomaly."""
-    voice_path = tmp_path / "voice.md"
-    bak_path = tmp_path / "voice.md.bak1"
-    good_content = "# Persona\n\nGood backup content."
-    voice_path.write_text("", encoding="utf-8")  # empty = corrupt
-    bak_path.write_text(good_content, encoding="utf-8")
+@_KEPT  # passes on origin/main (read_text translated newlines); fails on the PR's step-8 head, which this change repairs
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(b"# Voice\r\n\r\nline two\r\n", "# Voice\n\nline two\n"), (b"# Voice\rline two\r", "# Voice\nline two\n")],
+    ids=["crlf", "lone-cr"],
+)
+def test_load_voice_translates_a_crlf_or_cr_file_and_leaves_it_untouched(tmp_path: Path, raw: bytes, expected: str) -> None:
+    """A voice.md an older build wrote with CRLF (Windows text mode) reads back with ``\\n``, as ``read_text`` returned it."""
+    (tmp_path / "voice.md").write_bytes(raw)
+    content, anomaly = load_voice(tmp_path)
+    assert content == expected
+    assert anomaly is None
+    assert (tmp_path / "voice.md").read_bytes() == raw  # the read rewrites nothing
 
+
+@_KEPT
+@pytest.mark.parametrize("damage", [b"", b"  \n"], ids=["empty", "blank"])
+def test_load_voice_empty_restores_the_freshest_valid_backup(tmp_path: Path, damage: bytes) -> None:
+    good_content = "# Persona\n\nGood backup content."
+    (tmp_path / "voice.md").write_bytes(damage)
+    (tmp_path / "voice.md.bak1").write_bytes(good_content.encode("utf-8"))
     content, anomaly = load_voice(tmp_path)
     assert content == good_content
-    assert anomaly is not None
-    assert anomaly.action == "restored_from_bak1"
-    # Quarantine file created
-    quarantines = list(tmp_path.glob("voice.md.corrupt-*"))
-    assert len(quarantines) == 1
+    assert anomaly is not None and anomaly.action == "restored_from_bak1"
+    assert (tmp_path / "voice.md").read_bytes() == good_content.encode("utf-8")  # the copy itself, byte for byte
 
 
-def test_load_voice_all_baks_missing_resets_to_default(tmp_path: Path) -> None:
-    """Empty voice.md + no baks → reset to default template + return anomaly."""
-    voice_path = tmp_path / "voice.md"
-    voice_path.write_text("", encoding="utf-8")
-
+@pytest.mark.parametrize("damage", [b"my \x00 voice", b"caf\xe9"], ids=["nul", "bad_utf8"])
+def test_load_voice_damaged_restores_the_freshest_valid_backup(tmp_path: Path, damage: bytes) -> None:
+    good_content = "# Persona\n\nGood backup content."
+    (tmp_path / "voice.md").write_bytes(damage)
+    (tmp_path / "voice.md.bak1").write_bytes(good_content.encode("utf-8"))
     content, anomaly = load_voice(tmp_path)
-    assert anomaly is not None
-    assert anomaly.action == "reset_to_default"
-    assert "## 1. Who you are" in content
+    assert content == good_content
+    assert anomaly is not None and anomaly.action == "restored_from_bak1"
+    assert (tmp_path / "voice.md").read_bytes() == good_content.encode("utf-8")  # the copy itself, byte for byte
 
 
-# ── attempt_heal_text — unit tests ────────────────────────────────────────────
+@pytest.mark.parametrize("damage", [b"", b"my \x00 voice", b"caf\xe9"], ids=["empty", "nul", "bad_utf8"])
+def test_load_voice_damaged_with_no_valid_backup_leaves_the_file_and_uses_the_template(tmp_path: Path, damage: bytes) -> None:
+    """The persona's own writing is never written over (spec 3.10): the starter template is used in memory and the file is left."""
+    voice = tmp_path / "voice.md"
+    voice.write_bytes(damage)
+    (tmp_path / "voice.md.bak1").write_bytes(b"\x00 also damaged")
+    content, anomaly = load_voice(tmp_path)
+    assert "## 1. Who you are" in content and tmp_path.name in content
+    assert anomaly is not None and anomaly.action == "alarmed_unrecoverable"
+    assert voice.read_bytes() == damage
+    assert (tmp_path / "voice.md.bak1").read_bytes() == b"\x00 also damaged"
 
 
-def test_attempt_heal_text_missing_writes_default(tmp_path: Path) -> None:
-    """Missing file → writes default, returns (default, None)."""
-    path = tmp_path / "identity.txt"
-    content, anomaly = attempt_heal_text(path, default_factory=lambda: "DEFAULT")
-    assert content == "DEFAULT"
-    assert anomaly is None
-    assert path.read_text(encoding="utf-8") == "DEFAULT"
+def test_load_voice_on_a_damaged_file_under_neither_root_raises_io(tmp_path: Path) -> None:
+    """The root order runs for every heal (B4Q1): production personas sit under the data home, so only a stray folder meets it.
 
-
-def test_attempt_heal_text_well_formed_returns_content(tmp_path: Path) -> None:
-    """Non-empty file → returns content, no anomaly."""
-    path = tmp_path / "identity.txt"
-    path.write_text("Hello there.", encoding="utf-8")
-    content, anomaly = attempt_heal_text(path, default_factory=lambda: "DEFAULT")
-    assert content == "Hello there."
-    assert anomaly is None
-
-
-def test_attempt_heal_text_empty_restores_from_bak(tmp_path: Path) -> None:
-    """Empty primary + good bak1 → restore bak1, return anomaly."""
-    path = tmp_path / "identity.txt"
-    bak = tmp_path / "identity.txt.bak1"
-    path.write_text("", encoding="utf-8")
-    bak.write_text("good backup", encoding="utf-8")
-
-    content, anomaly = attempt_heal_text(path, default_factory=lambda: "DEFAULT")
-    assert content == "good backup"
-    assert anomaly is not None
-    assert "bak1" in anomaly.action
-
-
-def test_attempt_heal_text_all_baks_empty_resets(tmp_path: Path) -> None:
-    """Empty primary + empty baks → reset to default, return anomaly."""
-    path = tmp_path / "identity.txt"
-    path.write_text("", encoding="utf-8")
-    # All baks also empty
-    for i in (1, 2, 3):
-        (tmp_path / f"identity.txt.bak{i}").write_text("", encoding="utf-8")
-
-    content, anomaly = attempt_heal_text(path, default_factory=lambda: "RESET")
-    assert content == "RESET"
-    assert anomaly is not None
-    assert anomaly.action == "reset_to_default"
+    ``KINDLED_HOME`` is moved by a patch of this test's own that is undone before the test returns. The ``monkeypatch`` fixture is
+    not used for it: it is set up before ``home_is_tmp_path`` (an autouse fixture asks for it), so it is torn down AFTER it and put
+    back the value ``home_is_tmp_path`` had set, which left this test's folder as the data home for every later test on the worker.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    stray = tmp_path / "stray"
+    stray.mkdir()
+    (stray / "voice.md").write_bytes(b"\x00")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("KINDLED_HOME", str(home))
+        with pytest.raises(JsonFileError) as exc:
+            load_voice(stray)
+    assert exc.value.kind == "io" and (stray / "voice.md").read_bytes() == b"\x00"

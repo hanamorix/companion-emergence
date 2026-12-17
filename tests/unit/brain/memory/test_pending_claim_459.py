@@ -259,9 +259,20 @@ def _good_line(content: str, claim_id: str | None = None) -> bytes:
     return json.dumps(entry).encode("utf-8")
 
 
+def _stamp_folders(tmp_path) -> list:
+    """The stamp folders under ``damaged_files/`` (#838 4.1), in name (time) order."""
+    folder = tmp_path / "damaged_files"
+    return sorted(folder.iterdir()) if folder.exists() else []
+
+
 def _kept_aside(tmp_path) -> list[dict]:
-    p = tmp_path / _DAMAGED
-    return read_jsonl(p) if p.exists() else []
+    """Every record kept aside in ``damaged_files/<stamp>/pending_candidates.damaged.jsonl``, oldest folder first (#838 4.1)."""
+    out: list[dict] = []
+    for stamp in _stamp_folders(tmp_path):
+        p = stamp / _DAMAGED
+        if p.exists():
+            out.extend(read_jsonl(p))
+    return out
 
 
 def _decoded(record: dict) -> bytes:
@@ -289,7 +300,14 @@ def test_claim_keeps_a_damaged_line_aside_with_evidence(tmp_path, caplog, where)
     assert len(kept) == 1 and _decoded(kept[0]) == _BAD_LINE
     assert kept[0]["from"] == (_PROCESSING if where == "processing" else "pending_candidates.jsonl")
     assert kept[0]["kept_at"] and kept[0]["line"] == 2
-    assert _DAMAGED in caplog.text or "damaged" in caplog.text
+    assert "damaged" in caplog.text
+    # #838 4.1: the line is kept in ONE stamp folder under damaged_files/, and nothing is written at the persona root any more
+    from brain.utils.time import parse_filename_safe_timestamp
+
+    (stamp,) = _stamp_folders(tmp_path)
+    parse_filename_safe_timestamp(stamp.name)
+    assert (stamp / _DAMAGED).exists()
+    assert not (tmp_path / _DAMAGED).exists()
 
 
 def test_drain_keeps_a_damaged_line_aside_too(tmp_path):
@@ -301,27 +319,157 @@ def test_drain_keeps_a_damaged_line_aside_too(tmp_path):
     assert _contents(got) == ["alpha"]
     kept = _kept_aside(tmp_path)
     assert len(kept) == 1 and _decoded(kept[0]) == _BAD_LINE and kept[0]["from"] == "pending_candidates.jsonl"
+    assert len(_stamp_folders(tmp_path)) == 1 and not (tmp_path / _DAMAGED).exists()
 
 
 def test_a_keep_aside_write_failure_makes_claim_raise_before_changing_anything(tmp_path, monkeypatch):
-    import brain.memory.pending as pending_mod
+    import brain.health.json_io as json_io_mod
 
     q = PendingQueue(tmp_path)
     q.path.write_bytes(_good_line("alpha") + b"\n" + _BAD_LINE + b"\n")
     before = q.path.read_bytes()
-    real = pending_mod.append_jsonl
+    real = json_io_mod.append_jsonl
 
     def flaky(path, *a, **k):
         if str(path).endswith(_DAMAGED):
             raise OSError("read-only")
         return real(path, *a, **k)
 
-    monkeypatch.setattr(pending_mod, "append_jsonl", flaky)
+    monkeypatch.setattr(json_io_mod, "append_jsonl", flaky)
 
     with pytest.raises(OSError):
         q.claim()
 
     assert q.path.read_bytes() == before and not (tmp_path / _PROCESSING).exists()
+
+
+def test_the_older_root_file_is_neither_read_nor_changed_by_a_keep_aside(tmp_path):
+    # #838 row 13: "the root file stays". An older version's records are still counted by the alarm (6.3) and are not moved.
+    root = tmp_path / _DAMAGED
+    root.write_bytes(b'{"kept_at": "2026-10-01T00:00:00+00:00", "from": "pending_candidates.jsonl", "line": 1}\n')
+    before = (root.read_bytes(), root.stat().st_mtime_ns)
+    q = PendingQueue(tmp_path)
+    q.path.write_bytes(_good_line("alpha") + b"\n" + _BAD_LINE + b"\n")
+
+    q.claim()
+
+    assert (root.read_bytes(), root.stat().st_mtime_ns) == before
+    assert len(_kept_aside(tmp_path)) == 1
+
+
+def test_a_claim_with_damage_in_both_files_keeps_each_aside_and_reports_each(tmp_path):
+    # #838 4.1, 6.1: the two legs of a claim are two keep-asides, one report row each, named by their own source file.
+    q = PendingQueue(tmp_path)
+    (tmp_path / _PROCESSING).write_bytes(_good_line("alpha", "c1") + b"\n" + _BAD_LINE + b"\n")
+    q.path.write_bytes(_BAD_LINE + b"\n" + _good_line("beta") + b"\n")
+
+    batch = q.claim()
+
+    assert _contents(batch.entries) == ["alpha", "beta"]
+    assert sorted(r["from"] for r in _kept_aside(tmp_path)) == ["pending_candidates.jsonl", _PROCESSING]
+    rows = read_jsonl(tmp_path / "heartbeats.log.jsonl")
+    assert sorted(r["anomalies"][0]["file"] for r in rows) == ["pending_candidates.jsonl", _PROCESSING]
+    assert {(r["anomalies"][0]["kind"], r["anomalies"][0]["action"]) for r in rows} == {("json_parse_error", "kept_aside")}
+
+
+@pytest.mark.parametrize("call", ["claim", "drain"])
+def test_the_queue_hands_each_file_to_the_shared_step_with_its_persona_folder_and_name(tmp_path, monkeypatch, call):
+    # The queue holds no copy of the keep-aside step (#838 4.1): every read goes to json_io.read_keeping_damaged with the persona
+    # folder the queue was made with and the shared kept-aside file name.
+    import brain.memory.pending as pending_mod
+
+    seen: list[tuple[str, object, object]] = []
+    real = pending_mod.read_keeping_damaged
+
+    def spy(path, persona_dir, **kwargs):
+        seen.append((path.name, persona_dir, kwargs.get("damaged_name")))
+        return real(path, persona_dir, **kwargs)
+
+    monkeypatch.setattr(pending_mod, "read_keeping_damaged", spy)
+    q = PendingQueue(tmp_path)
+    (tmp_path / _PROCESSING).write_bytes(_good_line("alpha", "c1") + b"\n")
+    q.path.write_bytes(_good_line("beta") + b"\n")
+
+    getattr(q, call)()
+
+    expected = [("pending_candidates.jsonl", tmp_path, _DAMAGED)]
+    if call == "claim":
+        expected = [(_PROCESSING, tmp_path, _DAMAGED), *expected]
+    assert seen == expected
+    assert not hasattr(q, "damaged_path") and not hasattr(q, "_read_keeping_damaged")
+
+
+def test_a_claim_whose_second_leg_fails_to_keep_aside_stops_with_the_first_legs_row_and_repeats_that_leg_next_time(
+    tmp_path, monkeypatch
+):
+    # [#838 s13 E1], C4's last sentence: the processing leg keeps its line aside and reports it; the queue leg's keep-aside then fails,
+    # so the claim raises with both files unchanged; the next claim keeps the processing leg's line aside again (the accepted duplicate).
+    import brain.health.json_io as json_io_mod
+
+    q = PendingQueue(tmp_path)
+    processing = _good_line("alpha", "c1") + b"\n" + _BAD_LINE + b"\n"
+    queue_body = _BAD_LINE + b"\n" + _good_line("beta") + b"\n"
+    (tmp_path / _PROCESSING).write_bytes(processing)
+    q.path.write_bytes(queue_body)
+    real = json_io_mod.append_jsonl
+    calls = {"n": 0}
+
+    def flaky(path, *a, **k):
+        if str(path).endswith(_DAMAGED):
+            calls["n"] += 1
+            if calls["n"] == 2:  # the queue leg's append
+                raise OSError("read-only")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(json_io_mod, "append_jsonl", flaky)
+    with pytest.raises(OSError):
+        q.claim()
+
+    assert (tmp_path / _PROCESSING).read_bytes() == processing and q.path.read_bytes() == queue_body
+    actions = [(r["anomalies"][0]["file"], r["anomalies"][0]["action"]) for r in read_jsonl(tmp_path / "heartbeats.log.jsonl")]
+    assert actions == [(_PROCESSING, "kept_aside"), ("pending_candidates.jsonl", "alarmed_unrecoverable")]
+    assert [r["from"] for r in _kept_aside(tmp_path)] == [_PROCESSING]
+
+    monkeypatch.setattr(json_io_mod, "append_jsonl", real)
+    batch = q.claim()
+
+    assert _contents(batch.entries) == ["alpha", "beta"]
+    assert sorted(r["from"] for r in _kept_aside(tmp_path)) == [
+        "pending_candidates.jsonl", _PROCESSING, _PROCESSING,
+    ]  # fmt: skip
+
+
+def test_a_failed_write_after_the_keep_aside_repeats_it_at_the_next_claim_one_duplicate(tmp_path, monkeypatch):
+    # [#838 s13 E1] (spec 4.1, acceptance A-25 "one duplicate, pinned"): the damaged line is kept aside BEFORE the claim's writes; a
+    # failed write leaves the line in its file, and the next claim keeps it aside again into the file of its own stamp folder.
+    import brain.health.json_io as json_io_mod
+    import brain.memory.pending as pending_mod
+
+    stamps = iter(["2026-12-16T05-00-00.000000Z", "2026-12-16T05-00-01.000000Z"])  # two calls can tie on a coarse clock
+    monkeypatch.setattr(json_io_mod, "_filename_safe_timestamp", lambda _now: next(stamps))
+    q = PendingQueue(tmp_path)
+    q.path.write_bytes(_good_line("alpha") + b"\n" + _BAD_LINE + b"\n")
+    before = q.path.read_bytes()
+    real = pending_mod.write_jsonl
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("injected")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pending_mod, "write_jsonl", flaky)
+    with pytest.raises(OSError):
+        q.claim()
+    assert q.path.read_bytes() == before and len(_kept_aside(tmp_path)) == 1
+
+    batch = q.claim()
+
+    assert _contents(batch.entries) == ["alpha"]
+    kept = _kept_aside(tmp_path)
+    assert len(kept) == 2 and _decoded(kept[0]) == _decoded(kept[1]) == _BAD_LINE
+    assert [f.name for f in _stamp_folders(tmp_path)] == ["2026-12-16T05-00-00.000000Z", "2026-12-16T05-00-01.000000Z"]
 
 
 # ---------------------------------------------------------------------------
@@ -371,7 +519,7 @@ def test_enqueue_reappraisals_reads_neither_the_queue_nor_the_processing_file(tm
     for name in ("read_jsonl", "iter_jsonl_raw"):
         monkeypatch.setattr(pending_mod, name, _boom)
     monkeypatch.setattr(PendingQueue, "_unsettled_processing", _boom)
-    monkeypatch.setattr(PendingQueue, "_read_keeping_damaged", _boom)
+    monkeypatch.setattr(pending_mod, "read_keeping_damaged", _boom)
 
     reads: list[str] = []
     real_open = io.open

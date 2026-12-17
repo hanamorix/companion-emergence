@@ -14,6 +14,9 @@ from brain.emotion.vocabulary_file import NameResult
 from brain.health.json_io import JsonFileError, Recovery
 from brain.health.reconstruct import PLACEHOLDER_DECAY_DAYS, PLACEHOLDER_DESCRIPTION
 from brain.utils import file_lock
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _entry(name: str, desc: str = "a real description", half: float | None = 45.0) -> dict:
@@ -250,7 +253,7 @@ def test_backup_count_is_the_adaptive_count_and_falls_back_to_the_default(tmp_pa
         raise JsonFileError(path, "io", "no")
 
     monkeypatch.setattr(vocabulary_file, "compute_treatment", unreadable)
-    assert vocabulary_file.backup_count(path) == adaptive.DEFAULT_BACKUP_COUNT
+    assert vocabulary_file.backup_count(path) == dev_constants.BACKUP_COPIES
 
 
 def test_a_lock_held_past_the_wait_is_cannot_write_and_writes_nothing(tmp_path: Path, monkeypatch, writes) -> None:

@@ -195,12 +195,14 @@ def test_430_c4b_torn_archive_lines_are_skipped_with_a_warning(tmp_path, caplog)
     good = _archive_line(_merge_row("cand-d", "target-d", "naïve"))
     (tmp_path / _ARCHIVE_FILENAME).write_bytes(cut_json + cut_char + fused + good)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG):
         got = merge_target_map(tmp_path)
 
     assert got == {"cand-d": {"target-d"}}
-    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-    assert len([m for m in warnings if "skipping malformed jsonl line" in m]) == 2, warnings
+    # #838 4.3: the first skipped line of a file is a WARNING, the others of it DEBUG; both are logged
+    skipped = [r for r in caplog.records if "skipping malformed jsonl line" in r.getMessage()]
+    assert len(skipped) == 2, [r.getMessage() for r in skipped]
+    assert skipped[0].levelno == logging.WARNING
 
 
 def test_430_c4c_only_merge_rows_of_soul_linked_ids_redirect(tmp_path):

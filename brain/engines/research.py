@@ -22,7 +22,7 @@ from brain.engines._interests import Interest, InterestSet, interests_lock, spaw
 from brain.engines.heartbeat import HeartbeatConfig
 from brain.engines.research_notes import append_session_notes, read_notes_tail
 from brain.engines.research_session import extract_felt_lines, parse_session_output
-from brain.health.json_io import Recovery, read_json_result, write_json
+from brain.health.json_io import DryRunReads, Recovery, dry_kwargs, read_json_result, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import Memory, MemoryStore
 from brain.search.base import WebSearcher
@@ -33,6 +33,10 @@ from brain.utils.spline import monotone_spline
 from brain.utils.time import iso_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
+
+# What a dry run says when it skipped the first-tick seeding of interests (a model call that writes interests.json).
+# wording: owner, end of build
+_SEEDING_SKIPPED_NOTE = "No interests are defined, so the first real run would seed some from voice.md. A dry run does not, so none are shown."
 
 # Stamped onto every research memory's metadata as "schema_version".
 # 1 (implicit — the key is ABSENT) = the pre-redesign engine, whose "memory" was
@@ -195,23 +199,32 @@ class ResearchEngine:
         dry_run: bool = False,
         emotion_state_override=None,
         days_since_human_override: float | None = None,
+        dry_reads: DryRunReads | None = None,
     ) -> ResearchResult:
         """Evaluate triggers, select an interest, fire (or report would_fire).
 
         The brain owns topic selection — there is no force-research-this-topic
         bypass. Per principle audit 2026-04-25: the user can't tell the brain
         what to research; the brain decides from its own developed pull.
+
+        A dry run reads without repairing (#838 S99): ``dry_reads`` is the command's collector (a dry run called without one makes
+        its own). It also does not seed interests from voice.md (a model call that writes ``interests.json``; B11 Q3): the
+        collector carries a note that says so.
         """
         now = datetime.now(UTC)
+        reads = DryRunReads.of(dry_run, dry_reads, self.interests_path.parent)
 
-        interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
+        interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path, **dry_kwargs(reads))
         # Load existing log so new fires append cumulatively (rather than
         # clobbering prior fire history on save). Cooldown logic is driven by
         # Interest.last_researched_at, not this log — the log is audit-trail only.
-        log = ResearchLog.load(self.research_log_path)
+        log = ResearchLog.load(self.research_log_path, **dry_kwargs(reads))
 
         if not interests.interests:
-            if self._seed_interests_from_voice():
+            if dry_run:
+                if reads is not None and (self.interests_path.parent / "voice.md").exists():
+                    reads.note(_SEEDING_SKIPPED_NOTE)
+            elif self._seed_interests_from_voice():
                 interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
         if not interests.interests:
             return ResearchResult(
@@ -905,8 +918,9 @@ class ResearchLog:
     fires: tuple[ResearchFire, ...] = ()
 
     @classmethod
-    def load(cls, path: Path) -> ResearchLog:
-        """Load the log; heal from .bak rotation if corrupt, log WARNING."""
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> ResearchLog:
+        """Load the log; heal from .bak rotation if corrupt, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
+        nothing is healed: the walk's copy is read and a damaged file is recorded in the collector."""
         def _default_factory() -> dict:
             return {"version": 1, "fires": []}
 
@@ -914,7 +928,9 @@ class ResearchLog:
             if not isinstance(data, dict) or not isinstance(data.get("fires"), list):
                 raise ValueError("research log schema invalid: missing 'fires' list")
 
-        _res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator)
+        _res = read_json_result(
+            path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
+        )
         data, anomaly = _res.data, _res.anomaly
         if anomaly is not None:
             logger.warning(

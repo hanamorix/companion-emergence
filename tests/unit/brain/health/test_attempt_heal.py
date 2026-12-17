@@ -1,6 +1,6 @@
-"""Tests for the healing readers in brain.health.attempt_heal and for the atomic save helpers they sit beside,
+"""Tests for the JSON heal these tests were written against (now json_io's) and for the atomic save helpers it sits beside,
 which live in brain.utils.atomic_write (the ``heal`` alias below). The newer writer tests are in
-tests/unit/brain/utils/test_atomic_write.py."""
+tests/unit/brain/utils/test_atomic_write.py. The plain-text read is tested in test_json_io_text.py."""
 
 from __future__ import annotations
 
@@ -43,22 +43,26 @@ def _default() -> dict:
 
 
 def test_quarantine_filename_has_no_colons(tmp_path: Path) -> None:
-    """Quarantine filenames must use Windows-safe characters.
+    """The kept-aside path must use Windows-safe characters.
 
-    `os.replace` with a filename containing `:` raises WinError 123 on Windows.
-    The quarantine timestamp swaps colons for hyphens to round-trip across
-    POSIX + Windows.
+    A name containing `:` raises WinError 123 on Windows. The stamp folder's
+    timestamp swaps colons for hyphens to round-trip across POSIX + Windows.
     """
+    from brain.health import json_io
+
     p = tmp_path / "x.json"
     p.write_text("{not json", encoding="utf-8")
-    _, anomaly = attempt_heal(p, _default)
+    # the heal as a site that passes its persona folder runs it (json_io's ``persona_dir`` keyword, which the public reads feed)
+    res = json_io._read(p, _default, Recovery.HEAL, json_io._json_kind(None, None), (), False, persona_dir=tmp_path)
+    anomaly = res.anomaly
     assert anomaly is not None
-    assert ":" not in anomaly.quarantine_path
-    # Verify the quarantine file actually exists on disk (would have failed
-    # to create on Windows if the filename were illegal).
-    quarantines = list(tmp_path.glob("x.json.corrupt-*"))
+    assert ":" not in anomaly.quarantine_path  # the whole relative path: damaged_files/<stamp>/x.json
+    # Verify the kept-aside file actually exists on disk (would have failed
+    # to create on Windows if the folder or file name were illegal).
+    quarantines = list(tmp_path.glob("damaged_files/*/x.json"))
     assert len(quarantines) == 1
-    assert ":" not in quarantines[0].name
+    assert quarantines[0] == tmp_path / anomaly.quarantine_path
+    assert ":" not in str(quarantines[0].relative_to(tmp_path))
 
 
 # ---- #387: the live path must never be absent while a save rotates the backups ----

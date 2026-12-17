@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import Literal
 
 from brain.utils.time import iso_utc, parse_iso_utc
 
-AnomalyKind = Literal["json_parse_error", "schema_mismatch", "sqlite_integrity_fail"]
+# What was found. `io_fault` is a file or database whose bytes could not be read (not damage: nothing is repaired); `blob_mismatch` a
+# stored blob whose hash differs from its name; `key_invalid` the link key (#838 spec 6.1, 9.2, 9.3).
+AnomalyKind = Literal[
+    "json_parse_error",
+    "schema_mismatch",
+    "sqlite_integrity_fail",
+    "io_fault",
+    "blob_mismatch",
+    "key_invalid",
+]
+# What was done. The first seven are what the app has always recorded; the rest are the names #838 spec 6.1 lists, one per thing it
+# lists (names are the builder's, spec 6.5): `kept_aside` (damaged lines kept aside, 4.1, and a damaged database set kept aside by
+# `sqlite_open.move_database_aside`, 8.1, which writes it under kind `sqlite_integrity_fail`), the database actions (8.5 to 8.11), the
+# `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside (9.2) and the key restore (9.3). Nothing emits the
+# new names until the step that builds the thing they name.
 AnomalyAction = Literal[
     "restored_from_bak1",
     "restored_from_bak2",
@@ -17,8 +33,71 @@ AnomalyAction = Literal[
     "reconstructed_from_memories",
     "alarmed_unrecoverable",
     "verify_after_write_failed",
+    "kept_aside",
+    "database_restored",
+    "database_replayed",
+    "app_stopped",
+    "repair_retried",
+    "salvage_offered",
+    "salvage_agreed",
+    "restored_without_replay",
+    "add_back_offered",
+    "add_back_answered",
+    "voice_offered",
+    "voice_answered",
+    "new_key_offered",
+    "new_key_answered",
+    "rebuildable_put_back",
+    "rebuildable_rebuilt",
+    "database_unfixable",
+    "blob_moved_aside",
+    "key_restored",
 ]
 LikelyCause = Literal["user_edit", "disk", "unknown"]
+
+_FILE_ACTIONS = frozenset(
+    {
+        "restored_from_bak1",
+        "restored_from_bak2",
+        "restored_from_bak3",
+        "reset_to_default",
+        "reconstructed_from_memories",
+        "alarmed_unrecoverable",
+        "verify_after_write_failed",
+        "kept_aside",
+    }
+)
+_DATABASE_ACTIONS = frozenset(
+    {
+        "database_restored",
+        "database_replayed",
+        "app_stopped",
+        "repair_retried",
+        "salvage_offered",
+        "salvage_agreed",
+        "restored_without_replay",
+        "add_back_offered",
+        "add_back_answered",
+        "rebuildable_put_back",
+        "rebuildable_rebuilt",
+        "database_unfixable",
+    }
+)
+# The one table of which actions may go with which kind (#838 spec 6.1, "their legal pairs"). `brain.health.report` warns about a row
+# whose pair is not here and still writes it, so a naming slip never loses a row; a test pins this table to the two Literals above.
+# The alarm's other rules apply to every kind (`alarm.py`): a kind of `sqlite_integrity_fail` fires it on ONE row, so every database action
+# (an offer or an answer too) is an alarm until acknowledged; `reset_to_default` on an identity file fires it on one row; six rows of any
+# kind for one file inside seven days fire it; an acknowledgement names a file, so it clears every kind of that file's name.
+LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "json_parse_error": _FILE_ACTIONS | {"voice_offered", "voice_answered"},
+        "schema_mismatch": _FILE_ACTIONS,
+        "sqlite_integrity_fail": frozenset({"alarmed_unrecoverable", "kept_aside"}) | _DATABASE_ACTIONS,
+        "io_fault": frozenset({"alarmed_unrecoverable"}),
+        "blob_mismatch": frozenset({"blob_moved_aside", "alarmed_unrecoverable"}),
+        "key_invalid": frozenset({"key_restored", "new_key_offered", "new_key_answered", "alarmed_unrecoverable"}),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -27,7 +106,7 @@ class BrainAnomaly:
     file: str
     kind: AnomalyKind
     action: AnomalyAction
-    quarantine_path: str | None
+    quarantine_path: str | None  # the kept-aside copy, relative to the persona folder (damaged_files/<stamp>/...); None if none was kept
     likely_cause: LikelyCause
     detail: str
 

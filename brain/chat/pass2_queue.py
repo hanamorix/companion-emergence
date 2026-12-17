@@ -121,7 +121,11 @@ def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
 
 
 def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:
-    """Atomic temp+replace write (never a torn read of a partial file)."""
+    """Atomic temp+replace write (never a torn read of a partial file).
+
+    The file keeps no backup copy, by the owner's choice (#838 spec 7.2): ``enqueue`` saves through this and runs on the reply
+    path (inside the tool loop), and a backup would copy the whole file and fsync the copy on every save.
+    """
     write_json(_queue_path(persona_dir), items, indent=None, fsync=False)
 
 

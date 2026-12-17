@@ -26,10 +26,11 @@ def append_session_notes(persona_dir: Path, interest_id: str, notes: str, *, now
     block = f"## Session {now:%Y-%m-%d}\n\n{notes.strip()}\n\n"
     # Read, add one block, replace: under the file's lock so two sessions finishing together
     # cannot drop a block, and through the shared atomic text writer (unique temp, retried
-    # replace, fsync) (#477).
+    # replace, fsync) (#477). The writer keeps the chain (`<id>.md.bak1..N`, the notes before this block; #838 spec 7.4).
+    # [#838 E4] A restore from it returns the notes as they were before the last block, so one session's block can be lost.
     with file_lock(path):
         existing = path.read_text(encoding="utf-8") if path.exists() else ""
-        save_with_backup_text(path, existing + block, keep_backups=False, newline="\n")
+        save_with_backup_text(path, existing + block, newline="\n")
 
 
 def read_notes_tail(persona_dir: Path, interest_id: str, *, max_chars: int = 4000) -> str:

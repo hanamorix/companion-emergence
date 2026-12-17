@@ -29,7 +29,7 @@ def test_no_command_loads_her_vocabulary_with_a_store() -> None:
 
 def test_the_commands_load_through_the_read_only_helper() -> None:
     text = (REPO / "brain" / "cli.py").read_text(encoding="utf-8")
-    assert text.count("vocabulary_access.load_read_only(persona_dir)") == 7
+    assert text.count("vocabulary_access.load_read_only(persona_dir") == 7
 
 
 @pytest.fixture
@@ -64,6 +64,8 @@ def test_the_read_only_load_registers_what_her_file_holds_and_leaves_a_damaged_f
     bad = tmp_path / "bad"
     bad.mkdir()
     (bad / "emotion_vocabulary.json").write_text("{not json", encoding="utf-8")
-    vocabulary_access.load_read_only(bad)  # warned, not raised
+    # warned, not raised. Any process hands damage to the repair (#838 B6); this folder is outside the data home, which the repair refuses
+    # (5.1's root order), so the file stays as found (a repair that may run is tested in test_dry_run_reads_838.py).
+    vocabulary_access.load_read_only(bad)
     assert (bad / "emotion_vocabulary.json").read_text(encoding="utf-8") == "{not json"
-    assert sorted(p.name for p in bad.iterdir()) == ["emotion_vocabulary.json"]  # not quarantined, not reset, no backup
+    assert sorted(p.name for p in bad.iterdir() if p.suffix != ".lock") == ["emotion_vocabulary.json"]  # not quarantined, not reset, no backup

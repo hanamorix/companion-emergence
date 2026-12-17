@@ -16,6 +16,7 @@ released by a barrier file. All data is synthetic, in ``tmp_path``.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import shutil
@@ -30,6 +31,7 @@ import pytest
 from brain import dev_constants
 from brain.memory import known_names as kn
 from brain.memory.recall_stopwords import RECALL_STOPWORDS
+from brain.utils import damaged_files, sqlite_open
 
 T0 = datetime(2026, 9, 29, 12, 0, 0, tzinfo=UTC)
 
@@ -63,7 +65,16 @@ def _counter(path: Path) -> int:
 
 
 def _aside(persona: Path) -> list[Path]:
-    return sorted(p for p in persona.iterdir() if ".corrupt-" in p.name)
+    """Every file kept aside by a repair of this persona folder (#838 spec 5.1: ``damaged_files/<stamp>/<relative path>``)."""
+    return sorted(p for p in (persona / dev_constants.DAMAGED_FILES_DIRNAME).rglob("*") if p.is_file())
+
+
+def _rows_of_kind(persona: Path, action: str) -> list[dict]:
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
+        return []
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [a for row in rows for a in row["anomalies"] if a["action"] == action]
 
 
 @pytest.fixture
@@ -414,14 +425,31 @@ def test_a_corrupt_file_reads_as_empty_and_is_left_alone_by_the_reader(persona: 
     assert _aside(persona) == []
 
 
+@pytest.mark.no_base_failure(reason="pins what the move must keep: a reader never moves or reports a corrupt file; the old code passes it (its rename was the writer's too)")
+def test_no_reader_moves_a_corrupt_file_or_writes_a_row(persona: Path) -> None:
+    """Spec 8.9 and the old behaviour: only a WRITER keeps a corrupt file aside; the three readers log and read as empty."""
+    _db(persona).write_bytes(_GARBAGE)
+    assert kn.load_known_names(persona).names == frozenset()
+    assert kn.listed_display_forms(persona, "pretzel and wren") == []
+    kn.note_tool_call(persona, "search_memories", {}, add_tool_name="add_name")
+    assert _db(persona).read_bytes() == _GARBAGE
+    assert _aside(persona) == [] and not (persona / dev_constants.HEARTBEAT_LOG_NAME).exists()
+
+
 def test_the_first_write_renames_a_corrupt_file_aside_and_recreates_it(persona: Path) -> None:
     _db(persona).write_bytes(_GARBAGE)
     assert _names(persona) == set()
     assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
     aside = _aside(persona)
-    assert len(aside) == 1 and aside[0].name.startswith(_db(persona).name + ".corrupt-")
+    # #838 spec 5.1 and 8.1: under damaged_files/<stamp>/ with its own name, not beside the original as `<name>.corrupt-<ts>`
+    assert len(aside) == 1 and aside[0].name == _db(persona).name
+    assert aside[0].parent.parent == persona / dev_constants.DAMAGED_FILES_DIRNAME
     assert aside[0].read_bytes() == _GARBAGE  # never deleted, never altered
+    assert [p for p in persona.iterdir() if ".corrupt-" in p.name] == []
     assert _names(persona) == {"pretzel"}  # the writer's rename changed the signature
+    (row,) = _rows_of_kind(persona, "kept_aside")  # one row (spec 6.1), naming the live file (B5 Q4)
+    assert row["kind"] == "sqlite_integrity_fail" and row["file"] == _db(persona).name
+    assert row["quarantine_path"] == aside[0].relative_to(persona).as_posix()
 
 
 def test_repeated_corruption_keeps_every_renamed_file(persona: Path) -> None:
@@ -429,7 +457,9 @@ def test_repeated_corruption_keeps_every_renamed_file(persona: Path) -> None:
     kn.admit_names(persona, ["pretzel"], "tool")
     _db(persona).write_bytes(_GARBAGE + b"second")
     kn.admit_names(persona, ["wren"], "tool")
-    assert len(_aside(persona)) == 2
+    # counted by the kept files, not by stamp folders: a coarse clock may give two events one stamp (the second then takes `-1`)
+    assert sorted(p.read_bytes() for p in _aside(persona)) == sorted([_GARBAGE, _GARBAGE + b"second"])
+    assert len(_rows_of_kind(persona, "kept_aside")) == 2
     assert _names(persona) == {"wren"}
 
 
@@ -461,12 +491,17 @@ def test_a_rename_aside_that_cannot_happen_skips_the_write_and_keeps_the_file(
     def refuse(src: object, dst: object) -> None:
         raise PermissionError("in use")
 
-    monkeypatch.setattr(kn.os, "replace", refuse)
-    with caplog.at_level(logging.WARNING, logger=kn.logger.name):
+    monkeypatch.setattr(damaged_files, "replace_file", refuse)  # the shared mover's one rename
+    with caplog.at_level(logging.WARNING):
         assert kn.admit_names(persona, ["pretzel"], "tool") == []
     assert _db(persona).read_bytes() == _GARBAGE
     assert _aside(persona) == []
-    assert any("could not rename" in r.message for r in caplog.records)
+    assert any("could not keep corrupt" in r.message and "write skipped" in r.message for r in caplog.records)
+    assert not any("rejected the write" in r.message for r in caplog.records)  # the write was not even tried on the corrupt file again
+    assert any("could not keep database" in r.message for r in caplog.records)
+    (row,) = _rows_of_kind(persona, "alarmed_unrecoverable")  # the failed move is reported once (6.1), by relative path
+    assert row["kind"] == "io_fault" and row["file"] == _db(persona).name
+    assert _rows_of_kind(persona, "kept_aside") == []
     assert _names(persona) == set()  # still reads as empty, no crash
 
 
@@ -863,13 +898,14 @@ def test_a_file_the_reader_cannot_get_past_warns_once_but_plain_busy_does_not(
     assert len(warnings) == 1 and "cannot be read now" in warnings[0].message
 
 
-def test_renaming_a_corrupt_file_aside_takes_its_journal_sidecar_with_it(persona: Path) -> None:
-    # Called directly: on a real write SQLite itself disposes of an unusable
-    # journal before the rename is reached, so the sidecar branch is exercised here.
+def test_moving_a_corrupt_file_aside_takes_its_journal_sidecar_with_it(persona: Path) -> None:
+    # Called through the shared mover directly: on a real write SQLite itself disposes of an unusable
+    # journal before the move is reached, so the sidecar branch is exercised here.
     journal = Path(str(_db(persona)) + "-journal")
     _db(persona).write_bytes(_GARBAGE)
     journal.write_bytes(b"stale journal bytes")
-    assert kn._rename_aside(_db(persona)) is True
+    kept = sqlite_open.move_database_aside(_db(persona), persona, replacement_follows=False)
+    assert kept is not None
     assert not _db(persona).exists() and not journal.exists()
     aside = _aside(persona)
     assert len(aside) == 2
@@ -877,6 +913,7 @@ def test_renaming_a_corrupt_file_aside_takes_its_journal_sidecar_with_it(persona
     assert moved.read_bytes() == b"stale journal bytes"
     (db_aside,) = [p for p in aside if not p.name.endswith("-journal")]
     assert db_aside.read_bytes() == _GARBAGE
+    assert db_aside == kept and moved.parent == db_aside.parent  # one stamp folder for the set
     assert moved.name == db_aside.name + "-journal"
 
 

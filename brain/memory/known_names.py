@@ -33,9 +33,10 @@ Concurrency:
   one short ``BEGIN IMMEDIATE`` transaction. The file uses the rollback journal
   (``journal_mode=DELETE``), never WAL, so a committed write changes the file's
   modification time AND the SQLite header's file change counter (S49, S66). A
-  writer renames the file aside (never deletes it) only when SQLite reports a
+  writer moves the file (and its journal) aside into ``damaged_files/`` under the
+  persona folder (never deletes it; the shared mover, #838 spec 8.1) only when SQLite reports a
   non-busy ``DatabaseError`` and ``PRAGMA quick_check`` confirms the file is not a
-  healthy database; a busy or locked file is never renamed.
+  healthy database; a busy or locked file is never moved.
 * The reader (:func:`load_known_names`) is on the recall hot path: it reads the
   rows once per process and re-reads only when the file's signature changes.
   The signature is ``(st_mtime_ns, st_size, st_ino, change_counter)`` and is
@@ -90,6 +91,7 @@ from brain.memory.name_rules import (
     is_stopword_name,
     stopword_name_occurrence_ok,
 )
+from brain.utils import sqlite_open
 from brain.utils.file_lock import file_lock
 
 logger = logging.getLogger(__name__)
@@ -772,10 +774,20 @@ def _with_recovery(path: Path, attempt):  # noqa: ANN001, ANN202
     """Run ``attempt()`` (a write under the caller's lock); ``(True, value)`` on
     success, ``(False, None)`` when the write was skipped.
 
-    A busy or locked file (``OperationalError``) skips the write and never renames
+    A busy or locked file (``OperationalError``) skips the write and never moves
     anything. Only a non-Operational ``DatabaseError`` that ``PRAGMA quick_check``
     confirms sends the file aside, after which the write is retried once against a
-    fresh file.
+    fresh file. "Aside" is the shared database mover (#838 spec 8.1,
+    ``sqlite_open.move_database_aside``): the file and its journal go into one
+    folder of ``damaged_files/`` under the persona folder, kept 14 days, with one
+    ``kept_aside`` row in the alarm log. The set is renamed, not linked, because
+    SQLite makes the fresh file at the now absent path. A mover that moved nothing
+    skips the write. Accepted edges [#838 s19 E2, E5, P4]: the alarm now fires for a
+    corrupt ``known_names.db`` (the rename used to be a log line only), and an
+    acknowledgement of that file silences a later corruption for the rest of the
+    alarm's 7-day window; the live path is absent between the move and the write that
+    recreates it. Step 25 (spec 8.9) replaces this whole policy with the shared
+    damage path (the stop and the restore from the hourly copy).
     """
     for try_no in range(2):
         try:
@@ -785,7 +797,8 @@ def _with_recovery(path: Path, attempt):  # noqa: ANN001, ANN202
             return False, None
         except sqlite3.DatabaseError as exc:
             if try_no == 0 and _confirmed_corrupt(path):
-                if not _rename_aside(path):
+                if sqlite_open.move_database_aside(path, path.parent, replacement_follows=False) is None:
+                    logger.warning("known names: could not keep corrupt %s aside; write skipped", path)
                     return False, None
                 continue
             logger.warning("known names: %s rejected the write (%s); write skipped", path, exc)
@@ -1041,34 +1054,3 @@ def _confirmed_corrupt(path: Path) -> bool:
         if conn is not None:
             conn.close()
     return row is None or str(row[0]).lower() != "ok"
-
-
-def _rename_aside(path: Path) -> bool:
-    """Move a confirmed-corrupt file (and its journal) to ``<name>.corrupt-<UTC ts>``.
-
-    Never deletes. The journal goes first, and with the file, so a stale hot
-    journal cannot be replayed into the fresh database that replaces it. An
-    OS error (Windows open-file semantics, permissions) is logged and returns
-    False: the write is skipped and nothing crashes. The rejects list and any
-    pending question go aside with the file (a known limit).
-    """
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    target = path.with_name(f"{path.name}.corrupt-{stamp}")
-    n = 0
-    while target.exists():
-        n += 1
-        target = path.with_name(f"{path.name}.corrupt-{stamp}-{n}")
-    journal = path.with_name(path.name + "-journal")
-    try:
-        if journal.exists():
-            os.replace(journal, target.with_name(target.name + "-journal"))  # atomic-write: ok -- moves a corrupt database's journal aside, a rename of a finished file, not a write
-        os.replace(path, target)  # atomic-write: ok -- moves a corrupt database aside, a rename of a finished file, not a write
-    except OSError as exc:
-        logger.warning(
-            "known names: could not rename corrupt %s aside (%s); write skipped", path, exc
-        )
-        return False
-    logger.warning(
-        "known names: %s was not a healthy database; renamed to %s and recreated", path, target.name
-    )
-    return True
