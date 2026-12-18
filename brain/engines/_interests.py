@@ -8,6 +8,7 @@ inside research.py.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -280,6 +281,30 @@ class InterestSet:
         return InterestSet(interests=tuple(out))
 
 
+_KEYWORD_MAX = 5
+_KEYWORD_MIN_LEN = 4  # the bump matches by substring: a 3-letter word ("sea", "art") would hit inside longer words
+# Letter runs: splits hyphens and possessives ("lighthouse-keepers", "maine's"). Pinned in the vocabulary bypass guard.
+_WORD = re.compile(r"[^\W\d_]+")
+
+
+def derive_topic_keywords(topic: str) -> tuple[str, ...]:
+    """Keywords for an interest that was given none: the topic's content words, lowercased, in order, at most five.
+
+    Mechanical, no model call (#592). Without keywords the heartbeat's bump can never raise an interest's pull, so a
+    research tangent would sit at its seed pull, below the research threshold, for good.
+    """
+    from brain.memory.recall_stopwords import RECALL_STOPWORDS
+
+    out: list[str] = []
+    for word in _WORD.findall(topic.casefold()):
+        if len(word) < _KEYWORD_MIN_LEN or word in RECALL_STOPWORDS or word in out:
+            continue
+        out.append(word)
+        if len(out) == _KEYWORD_MAX:
+            break
+    return tuple(out)
+
+
 def spawn_interest(
     interests: InterestSet,
     *,
@@ -311,7 +336,7 @@ def spawn_interest(
         topic=topic.strip(),
         pull_score=pull_threshold - 1.0,
         scope="either",
-        related_keywords=tuple(k.strip() for k in keywords if k.strip())[:5],
+        related_keywords=tuple(k.strip() for k in keywords if k.strip())[:_KEYWORD_MAX] or derive_topic_keywords(topic),
         notes=why.strip()[:280],
         first_seen=now, last_fed=now, last_researched_at=None,
         feed_count=0, source_types=(origin,), status="active", origin=origin,

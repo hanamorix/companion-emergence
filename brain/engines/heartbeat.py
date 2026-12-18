@@ -518,9 +518,6 @@ class HeartbeatEngine:
         # Hebbian decay + GC
         edges_pruned = self._apply_hebbian_decay_and_gc(config, elapsed_seconds, dry_run=dry_run)
 
-        # Interest ingestion hook (zero LLM — keyword match bumps existing interests)
-        interests_bumped = self._try_bump_interests(state, now, config, dry_run)
-
         # Resolve persona_dir once — used for daemon_state writes later.
         if self.interests_path is not None:
             persona_dir = self.interests_path.parent
@@ -531,18 +528,24 @@ class HeartbeatEngine:
         # idle cycle consolidates the accumulated pending-candidate queue before
         # the generative engines produce the next cycle's candidates. Fault-
         # isolated: a gate failure must not abort the tick. TEMP (Root 2 stopgap).
+        committed_ids: list[str] = []
         if not dry_run:
             try:
                 from brain.engines.consolidation import run_consolidation
 
-                run_consolidation(
+                committed_ids = run_consolidation(
                     self.store,
                     persona_dir=persona_dir,
                     provider=build_tier_provider(persona_dir, TIER_BACKGROUND_CLASSIFIER),
                     hebbian=self.hebbian,
-                )
+                ).committed_ids
             except Exception:  # noqa: BLE001
                 logger.exception("consolidation gate raised; continuing tick")
+
+        # Interest ingestion hook (zero LLM — keyword match bumps existing interests). After the consolidation gate, and
+        # fed the rows it just committed (#592): chat memories reach memories.db through the pending queue keeping their
+        # original created_at, so neither a bump before the gate nor a created-since-last-tick window saw them.
+        interests_bumped = self._try_bump_interests(state, now, config, dry_run, committed_ids=committed_ids)
 
         # Reflex evaluation (runs before dream gate so reflex outputs can seed dreams)
         reflex_fired, reflex_skipped_count, reflex_error = self._try_fire_reflex(
@@ -803,18 +806,22 @@ class HeartbeatEngine:
         now: datetime,
         config: HeartbeatConfig,
         dry_run: bool,
+        committed_ids: list[str] | tuple[str, ...] = (),
     ) -> int:
-        """Scan conversation memories since last tick, bump pull_scores on
+        """Scan conversation memories new since last tick, bump pull_scores on
         keyword matches against existing interests. Zero LLM calls.
         Returns count of interests touched.
+
+        "New" is two routes (#592): rows created since the last tick (direct writes), and ``committed_ids``, the rows
+        this tick's consolidation gate just committed from the pending queue, whose created_at can be far older.
         """
         if dry_run:
             return 0
         if self.interests_path is None:
             return 0
 
-        from brain.engines._interests import InterestSet, interests_lock
-        from brain.utils.memory import list_conversation_memories
+        from brain.engines._interests import InterestSet, derive_topic_keywords, interests_lock
+        from brain.utils.memory import is_conversation_derived, list_conversation_memories
 
         # Pass 2's spawn runs on its own thread: the read..save is one locked step (no model call inside it).
         with interests_lock(self.interests_path):
@@ -824,6 +831,14 @@ class HeartbeatEngine:
 
             all_convos = list_conversation_memories(self.store, active_only=True, limit=50)
             recent = [m for m in all_convos if m.created_at >= state.last_tick_at]
+            seen = {m.id for m in recent}
+            for mid in committed_ids:
+                if mid in seen:
+                    continue
+                mem = self.store.get(mid, bump=False)  # bump=False: reading it here is not a recall
+                if mem is not None and mem.active and is_conversation_derived(mem):
+                    recent.append(mem)
+                    seen.add(mid)
             if not recent:
                 return 0
 
@@ -834,7 +849,8 @@ class HeartbeatEngine:
                 for interest in current.interests:
                     if interest.topic in touched:
                         continue
-                    for kw in interest.related_keywords:
+                    # An interest saved with no keywords (research tangents before #592) matches its topic's words.
+                    for kw in interest.related_keywords or derive_topic_keywords(interest.topic):
                         if kw.lower() in content_lower:
                             current = current.bump(
                                 interest.topic,
