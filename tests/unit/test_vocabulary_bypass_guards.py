@@ -589,6 +589,7 @@ def tidier_hits(trees: Mapping[str, ast.Module], exempt: frozenset[str]) -> list
 # (file relative to brain/, stripped line) -> (count, reason): today's hits, none of them a tidier of a feeling name.
 TIDIER_HITS: dict[tuple[str, str], tuple[int, str]] = {
     ("cli.py", 'name = value.replace("_", "-")'): (1, "not a feeling name: the job name of a model-tier argument (`background_generative` or `background-generative`)"),
+    ("engines/_interests.py", '_WORD = re.compile(r"[^\\W\\d_]+")'): (1, "not a feeling name: splits an interest's topic into words for its keywords (#592)"),
     ("engines/research_notes.py", '_SAFE = re.compile(r"[^A-Za-z0-9._-]")'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("engines/research_notes.py", 'safe = _SAFE.sub("_", interest_id) or "_"'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("update/install.py", 'return re.sub(r"[-_.]+", "-", name).lower()'): (1, "not a feeling name: normalizes a pip requirement name (PEP 503 form)"),
