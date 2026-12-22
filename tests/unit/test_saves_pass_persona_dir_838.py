@@ -1,7 +1,8 @@
 """Every production save of a file with backups passes its persona folder to the save's check (#838 spec 7.1, row 4a).
 
 Without the folder a damaged current file cannot be set aside, so it becomes ``.bak1``. Checked here: each call of a shared
-saver that keeps a chain, and each call of a function that only passes the folder on to one, has ``persona_dir=``.
+saver that keeps a chain, and each call of a function that only passes the folder on to one, has ``persona_dir=``; a bytes
+save that keeps a chain also has ``damage_of=``, without which nothing is checked.
 """
 
 from __future__ import annotations
@@ -13,8 +14,6 @@ from tests.source_tree import brain_trees
 
 #: (file, enclosing function) of the chained saves that pass no folder, each with why.
 ALLOWED = {
-    ("brain/health/log_rotation.py", "_write_archive"): "the yearly archive: temporary, until spec section 15 row 16a "
-    "builds the archive's own check",
     ("brain/health/attempt_heal.py", "save_with_backup"): "felt-time's save: until step 31 puts it on write_json",
 }
 
@@ -22,8 +21,10 @@ ALLOWED = {
 PASSES_ON = {
     "_heal_referenced_but_unregistered",
     "_load_followed",
+    "_merge_into_year_archive",
     "_rebuild_from_memories",
     "_rebuild_missing_file",
+    "_write_archive",
     "_write_kit_source_manifest",
     "adopt_copy",
     "clean_owner_file",
@@ -31,6 +32,7 @@ PASSES_ON = {
     "load_persona_vocabulary_with_anomaly",
     "remove_core_entries",
     "reload_copy",
+    "rotate_age_archive_yearly",
     "write_source_manifest",
 }
 #: The vocabulary writers whose names are too common to match alone: matched as ``vocabulary_file.<name>`` and, inside that
@@ -85,7 +87,12 @@ def _missing(path: str, tree: ast.AST) -> list[tuple[str, str, int]]:
     for function, call in _calls(tree):
         given = {k.arg: k.value for k in call.keywords}.get("persona_dir")
         no_folder = given is None or (isinstance(given, ast.Constant) and given.value is None)
-        if no_folder and _needs_folder(path, call):
+        unjudged = (
+            _name(call.func) == "save_bytes_atomic"
+            and _keeps_chain("save_bytes_atomic", call)
+            and "damage_of" not in {k.arg for k in call.keywords}
+        )
+        if unjudged or (no_folder and _needs_folder(path, call)):
             out.append((path, function, call.lineno))
     return out
 

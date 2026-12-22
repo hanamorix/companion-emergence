@@ -63,7 +63,7 @@ from brain.health.json_io import (
     write_jsonl,
 )
 from brain.health.report import report_anomaly, report_io_fault
-from brain.utils.atomic_write import fsync_dir, save_bytes_atomic
+from brain.utils.atomic_write import BadContentError, fsync_dir, save_bytes_atomic
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import list_dir, replace_file, stat_path
@@ -271,7 +271,7 @@ def _rotate_yearly_locked(
     new_archives: list[Path] = []
     for year in cold_years:
         archive_path = log_path.parent / f"{log_path.stem}.{year}{log_path.suffix}.gz"
-        _merge_into_year_archive(archive_path, by_year[year], persona_dir)
+        _merge_into_year_archive(archive_path, by_year[year], persona_dir=persona_dir)
         new_archives.append(archive_path)
 
     # Rewrite the active log with only current-year (+ future, defensive)
@@ -421,14 +421,28 @@ def _may_repair(archive: Path, persona_dir: Path | None) -> bool:
     return persona_dir is not None and keep_aside_decision(archive, persona_dir) is KeepAside.PERSONA
 
 
-def _write_archive(archive: Path, lines: Sequence[str], *, keep_backups: bool) -> None:
+def _archive_damage(snapshot: Path) -> BadContentError | None:
+    """The shared save's check of the archive it is about to rotate (#838 7.1): 9.1's read, of the save's copy (whose name does
+    not end in ``.gz``). Damaged: the stream does not decompress (zero bytes too) or a line is bad."""
+    stream = _read_stream(snapshot, gz=True)
+    if stream.error is not None:
+        return BadContentError("malformed", stream.error.__cause__ or stream.error)
+    if stream.bad:
+        return BadContentError("malformed", ValueError(f"{len(stream.bad)} damaged line(s)"))
+    return None
+
+
+def _write_archive(archive: Path, lines: Sequence[str], *, keep_backups: bool, persona_dir: Path | None) -> None:
     """Compress ``lines`` in memory and write them as ``archive`` through the shared atomic writer (a unique temp, fsync, one
-    retried replace; a failure at any step removes the temp and leaves the archive as it was)."""
+    retried replace; a failure at any step removes the temp and leaves the archive as it was). With ``keep_backups`` the
+    writer checks the current archive first and sets a damaged one aside under ``persona_dir`` instead of rotating it."""
     buf = io.BytesIO()
     with gzip.open(buf, "wt", encoding="utf-8", newline="\n") as gz:  # json-io: ok -- raw-line gz archive: lines pass through unchanged, json_io has no gz writer
         for raw in lines:
             gz.write(raw + "\n")
-    save_bytes_atomic(archive, buf.getvalue(), keep_backups=keep_backups)
+    save_bytes_atomic(
+        archive, buf.getvalue(), keep_backups=keep_backups, persona_dir=persona_dir, damage_of=_archive_damage
+    )
 
 
 def _repair(archive: Path, persona_dir: Path, a: _Archive, extra: Sequence[str] = ()) -> ArchiveRepair:
@@ -440,8 +454,8 @@ def _repair(archive: Path, persona_dir: Path, a: _Archive, extra: Sequence[str] 
 
     [#838 s16 E3, 9.1 builder note 16] The write keeps NO chain: the damaged bytes are already kept aside, and the shared save
     rotates the chain BEFORE it publishes (atomic_write), so a write that fails at the publish and is retried by each reader call or
-    pass would fill the chain with copies of the damaged archive and push the newest valid backup out. This departs from 9.1 (2)'s "with
-    its chain" for the repair write only; a merge into a clean archive keeps the chain.
+    pass would fill the chain with copies of the damaged archive and push the newest valid backup out (9.1 (2), build answer B12); a
+    merge into a clean archive keeps the chain.
     [#838 s16 E4] A crash or a failed write after step (0) leaves one more stamp folder at the next run; an archive with a damaged
     stream AND damaged lines makes two (the lines' keep-aside makes its own folder and row)."""
     stamp = _filename_safe_timestamp(datetime.now(UTC))
@@ -450,7 +464,7 @@ def _repair(archive: Path, persona_dir: Path, a: _Archive, extra: Sequence[str] 
         kept_as = link_aside(archive, persona_dir, stamp).relative_to(persona_dir).as_posix()
     if a.bad:
         keep_lines_aside(archive, persona_dir, a.bad)
-    _write_archive(archive, [text for text, _record in a.rows] + list(extra), keep_backups=False)
+    _write_archive(archive, [text for text, _record in a.rows] + list(extra), keep_backups=False, persona_dir=persona_dir)
     if a.error is not None:
         source = "no valid backup" if a.backup is None else f"{a.from_backup} row(s) from {a.backup.name}"
         report_anomaly(
@@ -537,7 +551,8 @@ def _merge_into_year_archive(archive_path: Path, new_lines: list[str], persona_d
     A damaged archive is repaired by this same write (spec 9.1: ONE write holds what read, the backup's missing rows and the
     new rows): see :func:`_repair`. With no persona folder to keep the damage aside in, a damaged archive raises and nothing is
     written, so the active log keeps its rows. A clean archive's write keeps the shared chain (``<archive>.bak1..N``, the archive as
-    it was before this merge; spec 7.3, count None = dev_constants.BACKUP_COPIES)."""
+    it was before this merge; spec 7.3, count None = dev_constants.BACKUP_COPIES); an archive that went bad after the read above
+    is set aside by that write instead of becoming ``.bak1`` (7.1)."""
     with _heal_guard(archive_path):
         a = _load_archive(archive_path) if stat_path(archive_path) is not None else None
         rows = [] if a is None else [text for text, _record in a.rows]
@@ -558,7 +573,7 @@ def _merge_into_year_archive(archive_path: Path, new_lines: list[str], persona_d
             # writing the same rows again would only rotate an identical copy into the backup chain, so each repeat would push
             # an older version out of it.
             return
-        _write_archive(archive_path, [*rows, *to_add], keep_backups=True)
+        _write_archive(archive_path, [*rows, *to_add], keep_backups=True, persona_dir=persona_dir)
 
 
 # ---------------------------------------------------------------------------

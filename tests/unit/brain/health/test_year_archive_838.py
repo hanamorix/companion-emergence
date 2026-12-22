@@ -502,3 +502,76 @@ def test_c12_the_rotation_tick_passes_the_persona_folder(persona):
 
     _run_log_rotation_tick(persona, Bus(), now=NOW)
     assert _ns(persona / NAME) == [0, 1, 2, 10] and len(_stamp_folders(persona)) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# step 16a: the shared save's check of the archive (spec 7.1, A-28)
+# ---------------------------------------------------------------------------------------------------------------------------
+
+
+def _merge_over_an_archive_that_goes_bad(persona: Path, monkeypatch, damaged: bytes | None, folder: Path | None):
+    """Two clean merges (so ``.bak1`` exists), then a third during which ``damaged`` (None: nothing) replaces the archive after
+    the merge's read and before its write. Returns the archive and ``.bak1``'s bytes before that third merge, then those of the
+    archive the third merge found."""
+    archive = persona / NAME
+    log_rotation._merge_into_year_archive(archive, [_row(0), _row(1)], persona_dir=persona)
+    log_rotation._merge_into_year_archive(archive, [_row(2)], persona_dir=persona)
+    older, current = (persona / (BAK + "1")).read_bytes(), archive.read_bytes()
+    real = log_rotation._load_archive
+
+    def load_then_damage(path):
+        loaded = real(path)
+        if damaged is not None:
+            path.write_bytes(damaged)
+        return loaded
+
+    monkeypatch.setattr(log_rotation, "_load_archive", load_then_damage)
+    log_rotation._merge_into_year_archive(archive, [_row(3)], persona_dir=folder)
+    monkeypatch.setattr(log_rotation, "_load_archive", real)
+    return archive, older, current
+
+
+_BAD_LINE = gzip.compress((_row(0) + "\nnot json\n").encode())
+
+
+@pytest.mark.parametrize(
+    "damaged, held",
+    [
+        (None, True),
+        (_damaged("truncated"), True),
+        (_damaged("zero"), True),
+        (_BAD_LINE, True),
+        (_damaged("truncated"), False),
+    ],
+    ids=["healthy", "truncated", "zero", "bad-line", "no-persona-folder"],
+)
+def test_s16a_a_merge_never_rotates_an_archive_that_went_bad_into_the_backups(persona, monkeypatch, damaged, held):
+    archive, older, current = _merge_over_an_archive_that_goes_bad(persona, monkeypatch, damaged, persona if held else None)
+
+    assert _ns(archive) == [0, 1, 2, 3]
+    bak1 = (persona / (BAK + "1")).read_bytes()
+    kept = [p.read_bytes() for folder in _stamp_folders(persona) for p in folder.iterdir()]
+    rows = [(r["file"], r["action"]) for r in _rows_of_alarm_log(persona)]
+    if damaged is None:
+        assert (bak1, kept, rows) == (current, [], [])
+    elif held:
+        assert (bak1, kept, rows) == (older, [damaged], [(NAME, "kept_aside")])
+        assert not (persona / (BAK + "3")).exists()
+    else:  # nowhere to keep it: it rotates, as every chained save does (7.1)
+        assert (bak1, kept, rows) == (damaged, [], [])
+
+
+@pytest.mark.parametrize(
+    "target, name",
+    [(log_rotation, "_archive_damage"), (atomic_write, "move_aside")],
+    ids=["check", "set-aside"],
+)
+def test_s16a_the_merge_is_written_when_the_check_or_the_set_aside_raises(persona, monkeypatch, target, name):
+    def boom(*_args, **_kwargs):
+        raise OSError("injected")
+
+    monkeypatch.setattr(target, name, boom)
+    archive, _older, _current = _merge_over_an_archive_that_goes_bad(persona, monkeypatch, _damaged("truncated"), persona)
+
+    assert _ns(archive) == [0, 1, 2, 3]
+    assert (persona / (BAK + "1")).read_bytes() == _damaged("truncated")
