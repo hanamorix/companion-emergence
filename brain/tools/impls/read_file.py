@@ -281,9 +281,12 @@ def _refuse_damaged_blob(persona_dir: Path, p: Path, *, raw: str, size: int, che
 
     [#838 s17 E6] Accepted edge: the tool marked this read in its 90-second dedup cache before it read the file, so a repeat read inside
     that time of a blob that was refused but NOT moved (a persona-less outcome, a failed move) answers "already returned" for content
-    that was never returned. A moved blob is gone and answers "not a readable file".
+    that was never returned. A moved blob is gone and answers "not a readable file"; one put back from the uploads backup is
+    forgotten by the cache, so it can be read.
     """
     moved = move_damaged_blob_aside(persona_dir, p, checked)
+    if moved and p.exists():
+        _read_cache.forget(os.path.normcase(os.path.realpath(str(p))))
     _audit(persona_dir, tool="read_file", path=raw, resolved=str(p), bytes_=size, ok=False, error="stored file does not match its name")
     return {"error": _DAMAGED_BLOB_MOVED if moved else _DAMAGED_BLOB_KEPT}
 

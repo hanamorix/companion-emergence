@@ -49,6 +49,7 @@ from brain.ingest.buffer import (
     delete_backoff,
     delete_cursor,
     delete_session_buffer,
+    keep_damaged_turns_aside,
     read_cursor,
     read_session,
     release_compaction_lock,
@@ -213,6 +214,11 @@ def perform_rollover(
     now = now or datetime.now(UTC)
     persona_dir = Path(persona_dir)
 
+    # The old buffer's damaged lines are kept aside before anything reads it to rewrite or delete it (#838 4.1), so that a
+    # record recovered from one is extracted and carried like any other.
+    if keep_damaged_turns_aside(persona_dir, old_sid) is None:
+        return None
+
     # 1. Final memory extraction of the old buffer. Advances the
     #    cursor so the carried tail's extraction state is current (C18).
     if store is not None and hebbian is not None and provider is not None:
@@ -270,6 +276,8 @@ def perform_rollover(
                 # unlink below: a row an appender that does not go through the registry adds between this
                 # read and the unlink waits instead of being deleted unseen.
                 buffer_guard.enter_context(session_append_lock(persona_dir, old_sid))
+                if keep_damaged_turns_aside(persona_dir, old_sid, marker_held=True, lock_held=True) is None:
+                    return None
                 turns = read_session(persona_dir, old_sid)
                 summary_row, raw = _split_summary_and_raw(turns)
                 not_carried: list[dict] = []  # raw turns the seed leaves out; archived below

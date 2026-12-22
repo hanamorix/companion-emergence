@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from brain.health.blob_repair import (
+    BlobCheck,
     BlobState,
     move_damaged_blob_aside,
     name_sha,
@@ -205,8 +206,8 @@ def read_image_bytes(persona_dir: Path, sha: str, media_type: str) -> bytes:
     """Read image bytes for ``sha`` from ``persona_dir/images/``.
 
     The bytes are hashed against the name (one hash of one file). A damaged image is moved aside and reported
-    (:mod:`brain.health.blob_repair`, #838 9.2), then raises ``FileNotFoundError`` like a missing one, so a later read does
-    not hash it again.
+    (:mod:`brain.health.blob_repair`, #838 9.2) and, when the uploads backup holds it, put back and returned. Without a copy it
+    raises ``FileNotFoundError`` like a missing one, so a later read does not hash it again.
 
     Raises
     ------
@@ -229,5 +230,10 @@ def read_image_bytes(persona_dir: Path, sha: str, media_type: str) -> bytes:
         raise
     if checked.state is not BlobState.OK:
         move_damaged_blob_aside(persona_dir, target, checked)
-        raise FileNotFoundError(f"the image at {target} does not match its name")
+        try:
+            data, checked = read_blob_bytes(target)  # put back from the uploads backup, when it holds it
+        except FileNotFoundError:
+            checked = BlobCheck(BlobState.MISSING)
+        if checked.state is not BlobState.OK:
+            raise FileNotFoundError(f"the image at {target} does not match its name")
     return data

@@ -36,6 +36,7 @@ from brain.bridge.provider import LLMProvider
 from brain.ingest.buffer import (
     acquire_compaction_lock,
     archive_once,
+    keep_damaged_turns_aside,
     read_cursor,
     read_session,
     release_compaction_lock,
@@ -497,6 +498,9 @@ def compact_conversation(
     # reap happened, so surface it via the lock module if needed later. Keep
     # False — reaping is logged inside acquire on the rare path.
     try:
+        # Before the first read, so that a record recovered from a damaged line (a summary too) is in it.
+        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
+            return CompactionResult(False, 0, 0, False, reaped, reason="damaged_lines")
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -662,6 +666,8 @@ def compact_conversation(
         # summarize to the µs between this re-read and os.replace. (`ingest_turn`
         # takes no compaction lock by design — appends must stay fast.)
         archived_ids: list[tuple] = [turn_identity(t) for t in removable]
+        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
+            return CompactionResult(False, 0, summary_gen(existing_summary), fell_soft, reaped, reason="damaged_lines")
         current = read_session(persona_dir, session_id)
         _, current_raw = _split_buffer(current)
         retained_now: list[dict] = []
@@ -853,7 +859,8 @@ def _install_cascade_row(
 ) -> int | None:
     """Archive (removed raw + old summary) BEFORE rewrite, then install the new
     sectioned summary row + retained tail in ONE atomic rewrite. Returns the new
-    gen, or ``None`` on an archive failure (buffer left untouched)."""
+    gen, or ``None`` when the buffer was left untouched (an archive failure, or a damaged
+    line that could not be kept aside)."""
     new_gen = summary_gen(existing_summary) + 1
     all_untils = [_parse_ts(s.get("covers_until_ts")) for s in new_sections.values()]
     covers_until = _iso_seconds(max([u for u in all_untils if u], default=now))
@@ -889,6 +896,8 @@ def _install_cascade_row(
     # Atomic single write: re-read the live buffer and subtract the archived raw by
     # identity so a concurrent append during the slow fold is not clobbered.
     archived_ids: list[tuple] = [turn_identity(t) for t in removable]
+    if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
+        return None
     current = read_session(persona_dir, session_id)
     _, current_raw = _split_buffer(current)
     retained_now: list[dict] = []
@@ -927,6 +936,8 @@ def cascade_conversation(
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
         return CascadeResult(False, 0, 0, reason="locked")
     try:
+        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
+            return CascadeResult(False, 0, 0, reason="damaged_lines")
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -1063,6 +1074,8 @@ def emergency_fold_24h(
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
         return CascadeResult(False, 0, 0, reason="locked")
     try:
+        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
+            return CascadeResult(False, 0, 0, reason="damaged_lines")
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 

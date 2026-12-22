@@ -37,6 +37,7 @@ from brain.chat.compaction import compact_conversation
 from brain.health.json_io import write_json
 from brain.ingest.buffer import (
     acquire_compaction_lock,
+    keep_damaged_turns_aside,
     list_active_sessions,
     read_cursor,
     read_session,
@@ -307,6 +308,8 @@ def _migrate_one_session_sections(
     if not acquire_compaction_lock(persona_dir, session_id):
         return _SectionsOutcome.CONTENDED
     try:
+        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
+            return _SectionsOutcome.CONTENDED
         turns = read_session(persona_dir, session_id)
         summary_idx: int | None = None
         for i, t in enumerate(turns):
@@ -344,6 +347,8 @@ def _migrate_one_session_sections(
         # swap only that row, keeping every fresh raw turn — so the append survives
         # migration's whole-file rewrite. (ingest_turn is append-only and never
         # touches the summary row, so the stale-computed new_row is still valid.)
+        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
+            return _SectionsOutcome.CONTENDED
         fresh_turns = read_session(persona_dir, session_id)
         fresh_idx: int | None = None
         for i, t in enumerate(fresh_turns):

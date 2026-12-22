@@ -175,6 +175,11 @@ DAMAGED_FILES_DIRNAME: str = "damaged_files"
 DAMAGED_BLOB_MOVE_LOCK_NAME: str = "damaged_blob.move"
 RECOVER_BACKUP_PREFIX: str = "recover-backup-"
 BACKUPS_DIRNAME: str = "backups"
+# The two zips inside it (#838 7.8, 7.9) and the weekly job that fills them (`brain.health.weekly_backup`).
+CONVERSATIONS_BACKUP_ZIP: str = "conversations.zip"
+UPLOADS_BACKUP_ZIP: str = "uploads.zip"
+WEEKLY_BACKUP_CADENCE_FILE: str = "weekly_backup_cadence.json"
+BACKUP_ZIP_INTERVAL_HOURS: float = 168.0
 # The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
 # A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).
 DATABASE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-journal", "-wal", "-shm")

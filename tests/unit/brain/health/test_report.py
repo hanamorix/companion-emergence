@@ -344,6 +344,7 @@ _MAY_IMPORT_REPORT = (
     "brain/health/jsonl_nul_repair.py",
     "brain/health/log_rotation.py",
     "brain/health/blob_repair.py",
+    "brain/health/weekly_backup.py",
     "brain/images.py",
     "brain/utils/sqlite_open.py",
 )

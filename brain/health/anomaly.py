@@ -23,8 +23,8 @@ AnomalyKind = Literal[
 # What was done. The first seven are what the app has always recorded; the rest are the names #838 spec 6.1 lists, one per thing it
 # lists (names are the builder's, spec 6.5): `kept_aside` (damaged lines kept aside, 4.1, and a damaged database set kept aside by
 # `sqlite_open.move_database_aside`, 8.1, which writes it under kind `sqlite_integrity_fail`), the database actions (8.5 to 8.11), the
-# `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside (9.2), the key restore (9.3) and the records put back
-# from a log's daily copy (7.7). Nothing emits the
+# `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside and put-back (9.2), the key restore (9.3) and the
+# records put back from a file's daily copy (7.7, 7.8). Nothing emits the
 # new names until the step that builds the thing they name.
 AnomalyAction = Literal[
     "restored_from_bak1",
@@ -52,6 +52,7 @@ AnomalyAction = Literal[
     "rebuildable_rebuilt",
     "database_unfixable",
     "blob_moved_aside",
+    "blob_put_back",
     "key_restored",
     "records_put_back",
 ]
@@ -96,7 +97,7 @@ LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
         "schema_mismatch": _FILE_ACTIONS,
         "sqlite_integrity_fail": frozenset({"alarmed_unrecoverable", "kept_aside"}) | _DATABASE_ACTIONS,
         "io_fault": frozenset({"alarmed_unrecoverable"}),
-        "blob_mismatch": frozenset({"blob_moved_aside", "alarmed_unrecoverable"}),
+        "blob_mismatch": frozenset({"blob_moved_aside", "blob_put_back", "alarmed_unrecoverable"}),
         "key_invalid": frozenset({"key_restored", "new_key_offered", "new_key_answered", "alarmed_unrecoverable"}),
     }
 )

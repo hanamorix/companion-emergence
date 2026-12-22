@@ -88,7 +88,7 @@ from brain.felt_time.lived_age import IntensityDrivers
 from brain.forgetting import clear_completion_record as forgetting_clear_completion
 from brain.forgetting import completion_recorded as forgetting_completion_recorded
 from brain.forgetting import run_pass as forgetting_run_pass
-from brain.health import db_copy
+from brain.health import db_copy, weekly_backup
 from brain.health import jsonl_nul_repair as _jsonl_pass
 from brain.health.json_io import Recovery, iter_jsonl
 from brain.health.log_rotation import (
@@ -267,6 +267,7 @@ def run_folded(
     vocab_repair_interval_s: float | None = 6 * 3600.0,
     pending_reconcile_interval_s: float | None = 900.0,
     db_copy_interval_s: float | None = 3600.0,
+    weekly_backup_interval_s: float | None | Literal["dev_constant"] = "dev_constant",
     is_session_busy: Callable[[str], bool] | None = None,
     bridge_started_at: datetime | None = None,
     activity: Callable[[str | None], None] | None = None,
@@ -291,6 +292,9 @@ def run_folded(
 
     ``db_copy_interval_s=None`` disables the hourly database copy (#838 spec 8.3,
     ``brain.health.db_copy``). Default 3600s.
+
+    ``weekly_backup_interval_s=None`` disables the weekly backup zips (#838 spec 7.8, 7.9,
+    ``brain.health.weekly_backup``). Default ``dev_constants.BACKUP_ZIP_INTERVAL_HOURS``.
 
     ``finalize_interval_s=None`` disables the autonomous finalize
     cadence. Default 3600s (1 hour) with a 24h silence threshold — the
@@ -344,6 +348,8 @@ def run_folded(
     # The judge self-tune default is read here, not frozen at definition (#602); None stays "disabled".
     if judge_selftune_interval_s == "dev_constant":
         judge_selftune_interval_s = dev_constants.JUDGE_TUNE_INTERVAL_HOURS * 3600.0
+    if weekly_backup_interval_s == "dev_constant":
+        weekly_backup_interval_s = dev_constants.BACKUP_ZIP_INTERVAL_HOURS * 3600.0
     logger.info(
         "supervisor folded persona=%s tick=%.2fs heartbeat=%s soul_review=%s finalize=%s",
         persona_dir.name,
@@ -609,6 +615,7 @@ def run_folded(
         judge_selftune_interval_s=judge_selftune_interval_s,
         clustering_interval_s=clustering_interval_s,
         db_copy_interval_s=db_copy_interval_s,
+        weekly_backup_interval_s=weekly_backup_interval_s,
         intensity_drivers=lambda: _last_intensity_drivers,
         tick_stats=tick_stats,
         tick_ctx=tick_ctx,
@@ -943,7 +950,9 @@ def _snapshot_has_work(persona_dir: Path) -> bool:
     readable turns — the sweep cleans it up) or holds turns past its
     extraction cursor (summary blocks excluded, as the snapshot itself
     excludes them). No age check: the job only runs on an idle pass, so
-    every session's last turn is at least the lull old (S72/S83)."""
+    every session's last turn is at least the lull old (S72/S83). A ghost the
+    clean-up may not delete (an emptied buffer with a daily copy) is not work."""
+    from brain.health.daily_copy import ghost_is_work
     from brain.ingest.buffer import (
         list_active_sessions,
         read_cursor,
@@ -954,7 +963,9 @@ def _snapshot_has_work(persona_dir: Path) -> bool:
     for sid in list_active_sessions(persona_dir):
         try:
             if not read_session(persona_dir, sid):
-                return True
+                if ghost_is_work(persona_dir, sid):
+                    return True
+                continue
             after = read_session_after(persona_dir, sid, read_cursor(persona_dir, sid))
             if any(t.get("speaker") != "summary" for t in after):
                 return True
@@ -986,6 +997,7 @@ def _build_gated_jobs(
     between_items: Callable[[], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
     db_copy_interval_s: float | None = None,
+    weekly_backup_interval_s: float | None = None,
 ) -> list[GatedJob]:
     """The job table of the central cadence function (INC-9, S16/S55/S70).
 
@@ -1613,6 +1625,22 @@ def _build_gated_jobs(
                 run=_initiate_review_run,
                 cadence_file="initiate_review_cadence.json",
                 interval_s=initiate_review_interval_s,
+            )
+        )
+
+    # The weekly backup zips (#838 spec 7.8, 7.9). No model call, so no background slot is taken.
+    if weekly_backup_interval_s is not None:
+
+        def _weekly_backup_run() -> JobOutcome:
+            weekly_backup.run_weekly_backups(persona_dir)
+            return JobOutcome.COMPLETED
+
+        jobs.append(
+            GatedJob(
+                "weekly_backup",
+                run=_weekly_backup_run,
+                cadence_file=dev_constants.WEEKLY_BACKUP_CADENCE_FILE,
+                interval_s=weekly_backup_interval_s,
             )
         )
 
@@ -2938,9 +2966,10 @@ def _run_compaction_tick(
     is_session_busy: Callable[[str], bool] | None = None,
     should_pause: Callable[[], bool] | None = None,
 ) -> bool:
-    """Make the daily copy of each append-only log, putting back what a log lost (#838 7.7,
-    ``health.daily_copy``), before anything is compacted. Then run the age-gated cascade on each
-    active conversation, then check the weekly
+    """Make the daily copy of each conversation file and append-only log, putting back what a
+    file lost (#838 7.7, 7.8, ``health.daily_copy``), before anything is compacted. Then run the
+    age-gated cascade on each active conversation (not one whose files the step could not
+    settle), then check the weekly
     session-rollover (1c-B) — cascade-fold FIRST, then rollover, so a swap seeds from
     the just-updated tiers (M2). Per-session failures are logged and do not stop the
     sweep — autonomous-behaviour recipe: defer cleanly, don't fail loudly.
@@ -2981,7 +3010,7 @@ def _run_compaction_tick(
     from brain.health.daily_copy import run_daily_copies
     from brain.ingest.buffer import list_active_sessions
 
-    run_daily_copies(persona_dir)
+    unsettled = run_daily_copies(persona_dir)
     persona_name = persona_dir.name
     session_ids = list(list_active_sessions(persona_dir))
     with ExitStack() as stack:
@@ -2996,6 +3025,9 @@ def _run_compaction_tick(
             # its cascade AND its rollover defer to the next idle tick. Compaction
             # is thus startup/idle-only, never mid-exchange.
             if is_session_busy is not None and is_session_busy(session_id):
+                continue
+            # A put-back that waits must not be overtaken: a new summary written now would hide a lost one (#838 7.8).
+            if session_id in unsettled:
                 continue
             try:
                 cascade_conversation(persona_dir, session_id, provider=provider, now=now)

@@ -74,7 +74,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -232,7 +232,7 @@ def _is_session_buffer(parts: tuple[str, ...]) -> bool:
 
 
 @contextmanager
-def _marker(persona_dir: Path, parts: tuple[str, ...]) -> Iterator[bool]:
+def compaction_marker(persona_dir: Path, parts: tuple[str, ...]) -> Iterator[bool]:
     """The compaction marker of a session buffer, held for the file's whole step (compaction's rewrite takes this marker and not the
     append lock). Yields False when another process holds it (the file is left for the next cycle). A name that is not a session id
     has no compaction and takes no marker. Only a marker this call acquired is released: ``release_compaction_lock`` unlinks."""
@@ -260,16 +260,16 @@ def _marker(persona_dir: Path, parts: tuple[str, ...]) -> Iterator[bool]:
 
 
 @contextmanager
-def _locked(path: Path, parts: tuple[str, ...]) -> Iterator[None]:
+def append_locks(path: Path, parts: tuple[str, ...], *, blocking: bool = True, raise_refusal: bool = False) -> Iterator[bool]:
     """The file's append lock (the ``file_lock`` sidecar every ``append_jsonl`` takes), the registry lock first for a session buffer
-    (``session_append_lock``'s documented order). Never the marker: that is held by the caller across all the steps."""
+    (``session_append_lock``'s documented order). Never the marker: that is held by the caller across all the steps. Yields what
+    ``file_lock`` yields; ``blocking`` and ``raise_refusal`` are its arguments (the registry lock is always waited for)."""
     with ExitStack() as stack:
         if _is_session_buffer(parts):
             from brain.chat.session import registry_lock  # lazy: the chat package is heavy
 
             stack.enter_context(registry_lock())
-        stack.enter_context(file_lock(path))
-        yield
+        yield stack.enter_context(file_lock(path, blocking=blocking, raise_refusal=raise_refusal))
 
 
 def _report_failure(persona_dir: Path, path: Path, exc: BaseException) -> None:
@@ -317,40 +317,68 @@ def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[
     rewritten), ``skipped`` (left for the next cycle) or ``failed``."""
     if is_year_archive_name(path.name):
         return _repair_archive(persona_dir, path)
-    failclosed = is_fail_closed_jsonl(parts)
-    rowed = False
+    rowed: list[bool] = []
     try:
-        if not _has_bad_line(path):
-            return "clean", 0
-        with _marker(persona_dir, parts) as free:
-            if not free:
-                return "skipped", 0
-            with _locked(path, parts):
-                # [#838 B7 S14M] accepted edge (P4): the whole file is read into memory here (E9): one 7.5 MB file took 3.2 s and
-                # about 24 MB more at peak, measured on an SSD only; the hard-disk figure is not measured. It runs in the
-                # background at quiet moments only.
-                plan = decide_lines(_read(path), failclosed)
-            if not plan.kept:
-                return "clean", 0  # only lines the pass leaves in place (#646), or the damage went while we waited
-            try:
-                keep_lines_aside(path, persona_dir, plan.kept)
-            except Exception:
-                rowed = True  # keep_lines_aside rows its own I/O faults (its refusal of a file outside the persona folder is unreachable here)
-                raise
-            with _locked(path, parts):
-                again = decide_lines(_read(path), failclosed)
-                if not again.kept:
-                    return "clean", 0  # nothing left to move, or the file is gone: nothing is written (a deleted file is not recreated)
-                if Counter(text for _p, text in again.kept) - Counter(text for _p, text in plan.kept):
-                    return "skipped", 0  # a damaged line that was not kept aside: not rewritten away, the next cycle takes it
-                if not rewrite_jsonl_lines(path, again.out):  # the file keeps its permission bits, as the #618 repair kept them
-                    return "clean", 0  # the file is gone: nothing is written (a deleted file is not recreated)
-            return "repaired", len(plan.kept)
+        n = keep_damaged_lines(persona_dir, path, rowed=rowed)
     except Exception as exc:  # noqa: BLE001 - one file never stops the files after it; reported below, the locks are released
         logger.warning("jsonl pass: cannot repair %s: %s", "/".join(parts), exc, exc_info=True)
         if not rowed:
             _report_failure(persona_dir, path, exc)
         return "failed", 0
+    if n is None:
+        return "skipped", 0
+    return ("repaired", n) if n else ("clean", 0)
+
+
+def keep_damaged_lines(
+    persona_dir: Path,
+    path: Path,
+    *,
+    marker_held: bool = False,
+    lock_held: bool = False,
+    rowed: list[bool] | None = None,
+) -> int | None:
+    """Keep the damaged lines of one JSONL file aside and rewrite it from the rest (#838 4.1, 4.2): the pass's step for a file, and
+    the step every caller that rewrites or deletes a conversation file from what it could read takes first.
+
+    Returns the number of lines kept aside (0: nothing to do, the file then untouched), or None when the file must not be touched
+    now: another process holds its compaction marker, or a damaged line arrived that was not kept aside. A caller that gets None
+    neither rewrites nor deletes the file. ``marker_held``: the caller holds the session's compaction marker. ``lock_held``: the
+    caller holds the file's append lock, and keeps it. ``rowed`` gets an entry when the raised error already has its alarm row.
+    Raises when the file cannot be read, the lines cannot be kept aside, or the rewrite fails; the file is then as it was."""
+    if not _has_bad_line(path):
+        return 0
+    parts = path.relative_to(persona_dir).parts
+    failclosed = is_fail_closed_jsonl(parts)
+
+    def locks() -> AbstractContextManager[object]:
+        return nullcontext() if lock_held else append_locks(path, parts)
+
+    with nullcontext(True) if marker_held else compaction_marker(persona_dir, parts) as free:
+        if not free:
+            return None
+        with locks():
+            # [#838 B7 S14M] accepted edge (P4): the whole file is read into memory here (E9): one 7.5 MB file took 3.2 s and
+            # about 24 MB more at peak, measured on an SSD only; the hard-disk figure is not measured. In the pass it runs in
+            # the background at quiet moments only.
+            plan = decide_lines(_read(path), failclosed)
+        if not plan.kept:
+            return 0  # only lines the pass leaves in place (#646), or the damage went while we waited
+        try:
+            keep_lines_aside(path, persona_dir, plan.kept)
+        except Exception:
+            if rowed is not None:
+                rowed.append(True)  # keep_lines_aside rows its own I/O faults (its refusal of a file outside the persona folder is unreachable here)
+            raise
+        with locks():
+            again = decide_lines(_read(path), failclosed)
+            if not again.kept:
+                return 0  # nothing left to move, or the file is gone: nothing is written (a deleted file is not recreated)
+            if Counter(text for _p, text in again.kept) - Counter(text for _p, text in plan.kept):
+                return None  # a damaged line that was not kept aside: not rewritten away, the next cycle takes it
+            if not rewrite_jsonl_lines(path, again.out):  # the file keeps its permission bits, as the #618 repair kept them
+                return 0  # the file is gone: nothing is written (a deleted file is not recreated)
+    return len(plan.kept)
 
 
 def _candidates(persona_dir: Path, failed: list[str]) -> Iterator[Path]:

@@ -184,6 +184,18 @@ def _copy_for_backup(src: Path, dst: Path) -> bool:
         raise
 
 
+def copy_synced(src: Path, dst: Path) -> bool:
+    """Copy ``src`` to ``dst`` (the caller's own temp name), fsynced, for a caller that goes on to change the copy and publish it:
+    the backup chain's copy (:func:`_copy_for_backup`), which says what it keeps and returns."""
+    return _copy_for_backup(src, dst)
+
+
+def fsync_file(path: Path) -> None:
+    """fsync a finished file written by a writer that does not fsync itself (a zip), before it is published by rename."""
+    with open(path, "rb+") as fh:
+        os.fsync(fh.fileno())
+
+
 # Per-writer temp files (#389). Two savers of one path used to share one
 # ``<name>.new`` and one ``<name>.bak1.new``, so one could unlink or replace the
 # other's in-flight temp and the loser raised FileNotFoundError. Every save now

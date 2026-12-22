@@ -53,8 +53,9 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # own mover `_rename_aside` when the one database mover of sqlite_open.py replaced it, which moves through
 # `damaged_files.move_aside`: 18 - 2 = 16, #838 step 19, spec 8.1.) Plus one for the hourly database copy, which renames a
 # finished, checked copy onto `<name>.bak1` (brain/health/db_copy.py, #838 step 20, spec 8.3). Plus one for the daily copy of a
-# log, which renames a finished, read-back copy into `backups/` (brain/health/daily_copy.py, #838 step 28, spec 7.7).
-EXPECTED_MARKERS = 18
+# log, which renames a finished, read-back copy into `backups/` (brain/health/daily_copy.py, #838 step 28, spec 7.7). Plus one
+# for the backup zips, which renames a finished, tested copy of a zip onto it (brain/health/backup_zip.py, #838 step 29, 7.9).
+EXPECTED_MARKERS = 19
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:
