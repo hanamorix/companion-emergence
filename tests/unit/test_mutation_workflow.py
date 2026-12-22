@@ -41,6 +41,18 @@ def test_a_failed_clean_pass_is_retried_like_a_failed_stats_pass() -> None:
     assert "Failed to run clean test" in loop_exit
 
 
+@pytest.mark.no_base_failure(reason=_REASON)
+def test_each_mutant_drops_the_temp_dirs_of_its_passing_tests() -> None:
+    """mutmut's forked children end with os._exit, so pytest's at-exit cleanup of its numbered temp dirs never runs.
+
+    Under the default retention ("all") every mutant's tmp_path dirs stay on disk: about 2 GB per 1000 mutants of
+    brain/memory, whose runner died near 5000 (#882). "failed" deletes a passing test's dir at teardown."""
+    workflow = _workflow()
+    config = workflow[workflow.index("write_config() {") :]
+    config = config[: config.index("\n          }")]
+    assert "'    -o' '    tmp_path_retention_policy=failed'" in config
+
+
 def _item(nodeid: str, marks: list[dict]) -> SimpleNamespace:
     own = [SimpleNamespace(name="reads_source", kwargs=m) for m in marks]
     return SimpleNamespace(nodeid=nodeid, own_markers=own, iter_markers=lambda name: own if name == "reads_source" else [])
