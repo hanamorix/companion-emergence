@@ -238,7 +238,7 @@ def articulate(gap: Gap, *, provider: Any, persona_dir: Path) -> str | None:
     if gap.magnitude < _GAP_THRESHOLD:
         return None
 
-    # 2. Daily budget gate (R-D1). Read-only here; the call is charged below once it was not refused (#473).
+    # 2. Daily budget gate (R-D1). Not charged here; the call is charged below once it was not refused (#473).
     if not _budget_allows(persona_dir):
         log.debug("self_model articulate: daily budget exhausted — skipping")
         return None

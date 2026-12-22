@@ -54,7 +54,7 @@ def _save(persona_dir: Path, state: dict) -> None:
 
 @contextmanager
 def lock(persona_dir: Path) -> Iterator[None]:
-    """Hold the budget across one model call, from the read-only check (``get_remaining``) to the charge
+    """Hold the budget across one model call, from the uncharged check (``get_remaining``) to the charge
     (``consume_call``) after a call that was not refused (#473, D24): no other caller, in this process or another,
     can check and charge in between, so the day's cap cannot be overshot. Not re-entrant: take it once, and call
     ``get_remaining`` / ``consume_call`` inside it."""

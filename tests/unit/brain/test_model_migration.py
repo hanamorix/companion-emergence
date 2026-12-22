@@ -507,6 +507,11 @@ def test_clearing_a_damaged_persona_file_leaves_it_and_does_not_raise() -> None:
     (bad / "persona_config.json").write_text("{not json", encoding="utf-8")
     model_migration._clear_persona(bad, True, frozenset())
     assert (bad / "persona_config.json").read_text() == "{not json"
+    # an I/O fault is not damage: it still raises
+    (bad / "persona_config.json").unlink()
+    (bad / "persona_config.json").mkdir()
+    with pytest.raises(OSError):
+        model_migration._clear_persona(bad, True, frozenset())
 
 
 def test_a_persisting_io_fault_is_skipped_with_a_warning_naming_the_persona(monkeypatch, caplog) -> None:
