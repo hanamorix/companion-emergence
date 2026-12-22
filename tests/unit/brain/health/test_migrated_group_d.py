@@ -217,6 +217,7 @@ def test_group_d_attunement_budget_unreadable_file_propagates(tmp_path: Path) ->
         budget.get_remaining(tmp_path, now=NOW, cap=5)
 
 
+@pytest.mark.no_base_failure(reason="behaviour kept: split out of the old restore test; an I/O fault raised before the move to HEAL too")
 def test_group_d_articulate_budget_unreadable_file_propagates(tmp_path: Path) -> None:
     from brain.self_model import articulate
 
