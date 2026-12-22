@@ -102,7 +102,7 @@ def write(persona_dir: Path, state: BridgeState) -> None:
         logger.warning("compute_treatment failed; defaulting to backup_count=3")
         backup_count = 3
     # mode=0o600 applies to the file and to every rotated backup (the token must never be wider).
-    write_json(path, asdict(state), backups=backup_count, mode=0o600)
+    write_json(path, asdict(state), backups=backup_count, mode=0o600, persona_dir=persona_dir)
     _protect_state_dir(path)
 
 

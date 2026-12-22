@@ -65,7 +65,7 @@ def migrate_soul_candidates(
         migrated_records.append(new)
 
     if migrated_records:
-        write_jsonl(persona_dir / "soul_candidates.jsonl", migrated_records, backups=3)
+        write_jsonl(persona_dir / "soul_candidates.jsonl", migrated_records, backups=3, persona_dir=persona_dir)
 
     return (len(migrated_records), skipped_missing_memory_id)
 

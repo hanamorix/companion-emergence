@@ -316,7 +316,7 @@ class ReflexLog:
         fires = tuple(ArcFire.from_dict(f) for f in fires_raw if isinstance(f, dict))
         return cls(fires=fires)
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
         payload = {
@@ -324,7 +324,7 @@ class ReflexLog:
             "fires": [f.to_dict() for f in self.fires],
         }
         treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count)
+        write_json(path, payload, backups=treatment.backup_count, persona_dir=persona_dir)
 
     def last_fire_for_arc(self, arc_name: str) -> datetime | None:
         """Return the most recent fired_at for the given arc, or None."""
@@ -435,7 +435,7 @@ class ReflexEngine:
             recent_memories = self.store.list_active(limit=_MEMORY_SUMMARY_COUNT)
             fire = self._fire(winner, emotions, days_since, recent_memories, now)
             new_log = log.appended(fire)
-            new_log.save(self.log_path)
+            new_log.save(self.log_path, persona_dir=self.log_path.parent)
 
             return ReflexResult(
                 arcs_fired=(fire,),

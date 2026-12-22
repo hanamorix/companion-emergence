@@ -258,7 +258,7 @@ _STATE_FILENAME = "daemon_state.json"
 def save_daemon_state(persona_dir: Path, state: DaemonState) -> None:
     """Atomic-write a DaemonState to daemon_state.json via json_io.write_json (.bak rotation)."""
     path = persona_dir / _STATE_FILENAME
-    write_json(path, state.to_dict(), backups=3)
+    write_json(path, state.to_dict(), backups=3, persona_dir=persona_dir)
 
 
 def load_daemon_state(
@@ -331,7 +331,7 @@ def update_daemon_state(
     )
 
     path = persona_dir / _STATE_FILENAME
-    write_json(path, updated.to_dict(), backups=3)
+    write_json(path, updated.to_dict(), backups=3, persona_dir=persona_dir)
 
     return updated
 

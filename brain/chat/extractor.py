@@ -464,7 +464,7 @@ def _apply_interest_candidate(candidate: InterestCandidate, persona_dir: Path) -
             now=now,
         )
         if created:
-            interests.save(interests_path)
+            interests.save(interests_path, persona_dir=persona_dir)
     if created:
         state["count"] = int(state.get("count", 0)) + 1
         write_json(state_path, state, indent=None, fsync=False)

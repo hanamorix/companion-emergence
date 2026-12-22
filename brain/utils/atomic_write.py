@@ -7,18 +7,24 @@ temp is removed if the save fails. This module holds the text writer with its op
 (:func:`save_bytes_atomic`), the one directory fsync (:func:`fsync_dir`) and the content-addressed blob writer shared by
 images and file_store (:func:`save_blob_once`). The healing readers are in ``brain.health.json_io``.
 
+A text save with a backup chain checks the current file before it rotates it (#838 7.1): a damaged one is set aside under the
+persona folder's ``damaged_files/`` and does not become ``.bak1``. The parse-only tests of a damaged file
+(:func:`parse_json_bytes`, :func:`decode_text`) live here, and ``json_io``'s readers use the same two.
+
 Exclusive-create cases (the machine id, model blobs) and plain moves of finished files do not belong here; they carry an
 ``# atomic-write: ok -- <why>`` marker that ``tests/unit/test_no_hand_rolled_atomic_write.py`` requires.
 
-This module imports only the standard library, ``brain.utils.file_ops`` (the one retry for the sharing violation) and the
-leaf ``brain.dev_constants`` (the chain length) at module level and never ``brain.health``: it sits below it, so every
-module may call it without an import cycle.
+At module level this module imports only the standard library, ``brain.dev_constants``, and the ``brain.utils`` modules
+``file_ops``, ``damaged_files`` and ``time``, never ``brain.health``: it sits below it, so every module may call it without
+an import cycle. The save check imports from ``brain.health`` inside the function that needs it.
 """
 
 from __future__ import annotations
 
 import contextlib
 import glob
+import json
+import logging
 import os
 import re
 import secrets
@@ -26,11 +32,114 @@ import shutil
 import stat
 import threading
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from typing import Any, Literal
 
 from brain import dev_constants
-from brain.utils.file_ops import replace_file, retry_transient
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
+from brain.utils.file_ops import read_bytes_stat, replace_file, retry_transient
+from brain.utils.time import _filename_safe_timestamp
+
+logger = logging.getLogger(__name__)
+
+# JSONDecodeError is a ValueError, and so is the error for an integer of more than 4300 digits (the interpreter's limit).
+JSON_PARSE_ERRORS = (ValueError, RecursionError)
+_BOM = b"\xef\xbb\xbf"
+
+#: What a saved file holds, for the check before the rotation.
+FileContent = Literal["json", "jsonl", "text"]
+
+
+class BadContentError(Exception):
+    """The bytes of a file are not usable. ``kind`` is empty, malformed, encoding, shape or schema; ``cause`` says why."""
+
+    def __init__(self, kind: str, cause: BaseException) -> None:
+        super().__init__(kind)
+        self.kind = kind
+        self.cause = cause
+
+
+def parse_json_bytes(raw: bytes) -> Any:
+    """The value of a JSON file's bytes (UTF-8, a BOM allowed); :class:`BadContentError` (encoding, empty, malformed)."""
+    if raw.startswith(_BOM):
+        raw = raw[len(_BOM) :]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BadContentError("encoding", exc) from exc
+    try:
+        return json.loads(text)
+    except JSON_PARSE_ERRORS as exc:
+        raise BadContentError("empty" if not text.strip() else "malformed", exc) from exc
+
+
+def decode_text(raw: bytes, encoding: str = "utf-8") -> str:
+    """The text of a text file's bytes: decodable and with no NUL; else :class:`BadContentError` (encoding, malformed)."""
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise BadContentError("encoding", exc) from exc
+    if "\x00" in text:
+        raise BadContentError("malformed", ValueError("NUL byte in a text file"))
+    return text
+
+
+def _damage_of(raw: bytes, content: FileContent, encoding: str) -> BadContentError | None:
+    """Why ``raw`` is a damaged file of this kind, or None. Parse-only: a reader's stricter rules (shape, schema) are not
+    asked. An empty JSON file is damaged; an empty text or JSON-lines file is not (only its reader knows its default)."""
+    try:
+        if content == "json":
+            parse_json_bytes(raw)
+        elif content == "text":
+            decode_text(raw, encoding)
+        else:
+            # here, not at the top: this module never imports brain.health at import time
+            from brain.health.jsonl_reader import first_damaged_line
+
+            line = first_damaged_line(raw)
+            if line is not None:
+                return BadContentError("encoding" if line.kind == "utf8" else "malformed", line.exc)
+    except BadContentError as bad:
+        return bad
+    return None
+
+
+def _set_damaged_aside(
+    path: Path,
+    snapshot: Path,
+    *,
+    content: FileContent,
+    encoding: str,
+    persona_dir: Path | None,
+    keep_no_copy: Callable[[], bool] | None,
+) -> tuple[bool, Callable[[], None] | None]:
+    """Judge the current file of ``path`` by ``snapshot``, the copy of it that would become ``.bak1`` (#838 7.1).
+
+    Returns (set aside, report). A damaged one is moved under ``persona_dir``'s ``damaged_files/`` when that folder holds
+    ``path``, so the kept bytes are the judged bytes and the caller must not rotate. Otherwise (no folder, a folder that does
+    not hold the file, ``keep_no_copy()`` true, or a healthy file) the caller rotates. ``report`` is what to call after the
+    publish for a damaged file. Never raises: a check or a set-aside that fails is logged and the save goes on, rotating.
+
+    [#838 s4a E1] A publish that fails after the set-aside leaves the damaged file in place with a kept copy and no report; the
+    next save judges it again, keeps another copy and reports.
+    """
+    try:
+        bad = _damage_of(read_bytes_stat(snapshot)[0], content, encoding)
+        if bad is None:
+            return False, None
+        from brain.health.json_io import report_damaged_at_save
+
+        kept = None
+        if keep_no_copy is None or not keep_no_copy():
+            if keep_aside_decision(path, persona_dir) is KeepAside.PERSONA:
+                stamp = _filename_safe_timestamp(datetime.now(UTC))
+                kept = move_aside(path, persona_dir, stamp, source=snapshot)
+    except Exception:  # a save never fails because of the check
+        logger.warning("%s: the current file could not be checked or set aside; saving as usual", path, exc_info=True)
+        return False, None
+    return kept is not None, partial(report_damaged_at_save, path, bad, persona_dir, kept)
 
 
 def _copy_for_backup(src: Path, dst: Path) -> bool:
@@ -176,6 +285,7 @@ def _save_payload(
     keep_backups: bool = False,
     backup_count: int | None = None,
     backup_mode: int | None = None,
+    check: Callable[[Path, Path], tuple[bool, Callable[[], None] | None]] | None = None,
 ) -> None:
     """The one save engine under the text and bytes writers.
 
@@ -187,6 +297,9 @@ def _save_payload(
     backup (a token file's backups must never be wider than the file). ``backup_count=None`` is the chain length,
     ``dev_constants.BACKUP_COPIES``, read when the save runs (a default frozen at definition time would be a second
     spelling of it, #838 spec 3.11); an explicit count, 0 included, is used as given.
+
+    ``check(path, snapshot)`` judges the copy of the current file before anything rotates (:func:`_set_damaged_aside`); when
+    it has set that copy aside, nothing rotates, and its report runs after the publish.
     """
     count = dev_constants.BACKUP_COPIES if backup_count is None else backup_count
     bak1 = path.with_name(f"{path.name}.bak1")
@@ -196,13 +309,14 @@ def _save_payload(
         # The slow, failure-prone copy happens before anything is rotated: if it
         # fails (disk full) the live file and the whole chain are untouched.
         backed_up = _copy_for_backup(path, bak1_new) if keep_backups else False
+        set_aside, report = check(path, bak1_new) if check is not None and backed_up else (False, None)
 
         # Rotate: drop oldest first, then walk down toward live. A step whose
         # source another saver just moved is skipped, not an error.
         # [#838 E5] The rotation runs before the publish below, so a publish that still fails after its retries leaves the
         # chain shifted with `.bak1` a copy of the live file that stayed in place; repeated failures fill the chain with
         # copies of it. Accepted: it is how the text chain has always behaved, and the new chains inherit it.
-        if keep_backups:
+        if keep_backups and not set_aside:
             path.with_name(f"{path.name}.bak{count}").unlink(missing_ok=True)
             for i in range(count - 1, 0, -1):
                 src = path.with_name(f"{path.name}.bak{i}")
@@ -212,10 +326,15 @@ def _save_payload(
                         replace_file(src, dst)
                     except FileNotFoundError:
                         pass
-        if backed_up:
+        if backed_up and not set_aside:
             replace_file(bak1_new, bak1)
 
         replace_file(new_path, path)
+        if report is not None:
+            try:
+                report()
+            except Exception:  # the save is done; a report must never fail it
+                logger.warning("%s: the damaged file found before this save could not be reported", path, exc_info=True)
 
         if backup_mode is not None and keep_backups:
             for i in range(1, max(count, 1) + 1):
@@ -296,6 +415,9 @@ def save_with_backup_text(
     fsync: bool = True,
     newline: str | None = None,
     encoding: str = "utf-8",
+    persona_dir: Path | str | None = None,
+    content: FileContent | None = None,
+    keep_no_copy: Callable[[], bool] | None = None,
 ) -> None:
     """Atomic raw-text save with .bak rotation.
 
@@ -323,10 +445,31 @@ def save_with_backup_text(
     temp file's open (``"\n"`` gives the same bytes on every platform);
     ``encoding`` is the text encoding (default utf-8; the Windows task XML is UTF-16).
     ``backup_count=None`` is the chain length, ``dev_constants.BACKUP_COPIES``, read when the save runs.
+
+    With a chain, the current file is checked before it is rotated (#838 7.1): ``content`` says what it holds (None: by the
+    suffix, ``.json``, ``.jsonl``, else text). A damaged one is set aside under ``persona_dir``'s ``damaged_files/`` and the
+    chain is left as it is; when ``persona_dir`` is None or does not hold ``path`` it rotates into ``.bak1`` and the damage is
+    logged. ``keep_no_copy`` is asked only for a damaged file: True means keep nothing aside and rotate (the emotion state
+    with no usable copy, S78).
     """
     write_temp = partial(_write_temp_file, payload=text, mode=mode, fsync=fsync, encoding=encoding, newline=newline)
+    if content is None:
+        content = {".json": "json", ".jsonl": "jsonl"}.get(path.suffix, "text")
+    check = partial(
+        _set_damaged_aside,
+        content=content,
+        encoding=encoding,
+        persona_dir=None if persona_dir is None else Path(persona_dir),
+        keep_no_copy=keep_no_copy,
+    )
     _save_payload(
-        path, write_temp, fsync=fsync, keep_backups=keep_backups, backup_count=backup_count, backup_mode=mode
+        path,
+        write_temp,
+        fsync=fsync,
+        keep_backups=keep_backups,
+        backup_count=backup_count,
+        backup_mode=mode,
+        check=check,
     )
 
 
@@ -350,7 +493,8 @@ def save_bytes_atomic(
 
     The backup chain is the text writer's, through the same engine (#838 spec 7.3): ``keep_backups=True`` rotates
     ``<path>.bak1`` .. ``.bak{backup_count}`` (``None`` is ``dev_constants.BACKUP_COPIES``) and ``backup_mode`` is set on
-    each backup; with the defaults no backup is made and an existing chain is left alone. [#838 E1] A chain save takes no
+    each backup; with the defaults no backup is made and an existing chain is left alone. The current file is not checked
+    before this chain rotates (the text writer's is): the yearly archive's own check is spec section 15 row 16a. [#838 E1] A chain save takes no
     ``<name>.heal.lock``: that lock belongs to ``brain.health.json_io``, which sits above this module; a caller that needs
     it holds it around the call.
     """

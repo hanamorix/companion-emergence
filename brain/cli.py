@@ -329,7 +329,7 @@ def _supervisor_rebuild_handler(args: argparse.Namespace) -> int:
         # nothing else to her vocabulary. A failure is logged and the rebuild goes on: the engine takes a core feeling's half-life
         # from the framework whether or not the file still holds an entry for it, and the next start retries the removal.
         try:
-            vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir))
+            vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir)
         except Exception as exc:  # noqa: BLE001 - a bug in the removal must not stop the rebuild
             logging.getLogger(__name__).warning(
                 "the removal of core feelings from her vocabulary file stopped on %s: %s; the rebuild goes on", type(exc).__name__, exc, exc_info=True
@@ -1482,7 +1482,7 @@ def _interest_list_handler(args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"No persona directory at {persona_dir}")
     # Listing only needs the names (#708): no store, so no rebuild from memories; a corrupt vocabulary file is repaired like any other read (#838 S99).
     try:
-        load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True)
+        load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)
     except JsonFileError as exc:
         print(f"Warning: the emotion vocabulary could not be read and was left as it is ({exc}).", file=sys.stderr)
     interests = InterestSet.load(

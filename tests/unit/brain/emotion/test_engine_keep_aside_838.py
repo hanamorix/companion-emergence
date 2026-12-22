@@ -289,7 +289,9 @@ def test_c2_the_direct_apply_and_a_failed_catch_up_keep_nothing_aside_and_the_dr
     finally:
         store.close()
     assert state_of(persona).reset_at == D[8]  # the catch-up ran
-    assert not (persona / dev_constants.DAMAGED_FILES_DIRNAME).exists() and _rows(persona) == []
+    # no queue line is kept here; the save of the state over its damaged main file sets that file aside (#838 7.1)
+    assert _kept_files(persona) == []
+    assert {a["file"] for r in _rows(persona) for a in r["anomalies"]} == {dev_constants.EMOTION_STATE_FILENAME}
 
     persona2, engine2 = _backup_persona(tmp_path / "second", live=False)
     _put(persona2, _good(showing("m1", D[7], {"joy": 6.0})), BAD_JSON + b"\n")

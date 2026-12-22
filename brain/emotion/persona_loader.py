@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _rebuild_from_memories(path: Path, recon_data: dict) -> tuple[int, bool]:
+def _rebuild_from_memories(path: Path, recon_data: dict, *, persona_dir: Path | None = None) -> tuple[int, bool]:
     """Write the reconstructed entries through the shared writer.
 
     The reconstructed entries are persona extensions only (a core feeling is never written to her file). Returns (count newly
@@ -41,6 +41,7 @@ def _rebuild_from_memories(path: Path, recon_data: dict) -> tuple[int, bool]:
     results = vocabulary_file.add(
         path,
         [(entry["name"], {k: v for k, v in entry.items() if k != "name"}) for entry in recon_data["emotions"]],
+        persona_dir=persona_dir,
     )
     written = not any(r.outcome == "cannot_write" for r in results)
     if written:
@@ -53,6 +54,7 @@ def load_persona_vocabulary_with_anomaly(
     *,
     store: MemoryStore | None = None,
     read_only: bool = False,
+    persona_dir: Path | None = None,
 ) -> tuple[int, BrainAnomaly | None]:
     """Load persona vocabulary with self-healing from .bak rotation if corrupt.
 
@@ -70,22 +72,24 @@ def load_persona_vocabulary_with_anomaly(
     # fails (a damaged file at a read-only first load) still leaves a followed copy: the next read's reload logs it once and notes
     # the key. One persona's registry per process: an exact load of persona B removes persona A's names (production has one persona
     # per process).
-    adopt_copy(path, stale=True)
+    adopt_copy(path, stale=True, persona_dir=persona_dir)
     # The whole load runs with the check switched off in this thread: its own reads of the registry must not reload it again.
     with vocabulary.suspended():
-        return _load_followed(path, store=store, read_only=read_only)
+        return _load_followed(path, store=store, read_only=read_only, persona_dir=persona_dir)
 
 
-def adopt_copy(path: Path, *, stale: bool = False, dry_reads: DryRunReads | None = None) -> None:
+def adopt_copy(
+    path: Path, *, stale: bool = False, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
+) -> None:
     """Make this process's copy follow `path` (a no-op when it already does, unless `stale` forces a reload at the next check).
 
     A ``--dry-run`` command's ``dry_reads`` is always adopted (the copy reloads at the next check, through the read-only walk with
     that command's collector): a followed copy that kept an earlier command's collector would report into a collector nobody reads."""
     if stale or dry_reads is not None or vocabulary.followed_path() != Path(path):
-        vocabulary.set_file_copy(path, partial(reload_copy, path, **dry_kwargs(dry_reads)))
+        vocabulary.set_file_copy(path, partial(reload_copy, path, persona_dir=persona_dir, **dry_kwargs(dry_reads)))
 
 
-def _rebuild_missing_file(path: Path, store: MemoryStore) -> int:
+def _rebuild_missing_file(path: Path, store: MemoryStore, *, persona_dir: Path | None = None) -> int:
     """The missing-file branch: rebuild the file from the memories that name feelings outside the framework. Returns the count registered.
 
     Recover-dropped-vocab self-heal: `nell recover` backs up only memories.db + hebbian.db, so a grown emotion_vocabulary.json is
@@ -100,7 +104,7 @@ def _rebuild_missing_file(path: Path, store: MemoryStore) -> int:
     extensions = [e for e in recon_data["emotions"] if e["category"] == "persona_extension"]
     if not extensions:
         return 0
-    registered, written = _rebuild_from_memories(path, recon_data)
+    registered, written = _rebuild_from_memories(path, recon_data, persona_dir=persona_dir)
     if written:
         logger.warning(
             "emotion_vocabulary.json was missing but memories reference "
@@ -125,7 +129,7 @@ def _log_anomaly(anomaly: BrainAnomaly | None) -> None:
         )
 
 
-def reload_copy(path: Path, dry_reads: DryRunReads | None = None) -> None:
+def reload_copy(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir: Path | None = None) -> None:
     """What `vocabulary.follow_file` runs when the file changed under this process's copy: make the copy match the file again.
 
     Everyone: read the file without repairing it (`Recovery.RAISE`) and match the registry to it exactly (`vocabulary_file.reload`).
@@ -184,16 +188,18 @@ def reload_copy(path: Path, dry_reads: DryRunReads | None = None) -> None:
         if file_ops.stat_path(db) is not None:
             store = MemoryStore(db, integrity_check=False)
             try:
-                _rebuild_missing_file(path, store)
+                _rebuild_missing_file(path, store, persona_dir=persona_dir)
             finally:
                 store.close()
     else:
         # Accepted edge (#803 step 15, D6 m3): a clean-up that could not be written (the lock wait ran out) is not retried by a later read,
         # because the reload has noted the file's key; it is retried when the file changes or by the owner's next explicit load.
-        vocabulary_file.clean_owner_file(path, res.data)
+        vocabulary_file.clean_owner_file(path, res.data, persona_dir=persona_dir)
 
 
-def _load_followed(path: Path, *, store: MemoryStore | None, read_only: bool) -> tuple[int, BrainAnomaly | None]:
+def _load_followed(
+    path: Path, *, store: MemoryStore | None, read_only: bool, persona_dir: Path | None = None
+) -> tuple[int, BrainAnomaly | None]:
     """The body of `load_persona_vocabulary_with_anomaly`, run with the check off and the copy already followed (stale)."""
     try:
         present = file_ops.stat_path(path) is not None
@@ -204,7 +210,7 @@ def _load_followed(path: Path, *, store: MemoryStore | None, read_only: bool) ->
         registered = vocabulary_file.reload_entries(vocabulary_file.default_vocabulary())
         vocabulary.note_copy_key(path, None)
         if store is not None:
-            registered += _rebuild_missing_file(path, store)
+            registered += _rebuild_missing_file(path, store, persona_dir=persona_dir)
         return registered, None
 
     # Every process's load repairs a damaged file through the accessor (#838 B6), which ends with the registry matching the repaired
@@ -221,7 +227,7 @@ def _load_followed(path: Path, *, store: MemoryStore | None, read_only: bool) ->
         from brain.health.reconstruct import reconstruct_vocabulary_from_memories
 
         recon_data = reconstruct_vocabulary_from_memories(store)
-        rebuilt, written = _rebuild_from_memories(path, recon_data)
+        rebuilt, written = _rebuild_from_memories(path, recon_data, persona_dir=persona_dir)
         if written:
             registered += rebuilt
             data = recon_data
@@ -255,12 +261,12 @@ def _load_followed(path: Path, *, store: MemoryStore | None, read_only: bool) ->
     # The owner's clean-up on what was just read (core entries out, twins merged), so a load that sees a hand edit first does not
     # record its key with a core name or twin left in the file. After the key above, so the clean-up's own write advances it.
     if vocabulary.is_bridge_owner() and not read_only:
-        vocabulary_file.clean_owner_file(path, data)
+        vocabulary_file.clean_owner_file(path, data, persona_dir=persona_dir)
 
     # The memory heal runs once, behind a marker (#784 A4 item 2): since #803 every memory write checks its names, so only a file
     # that was rebuilt or repaired can lose names, and every rebuild or repair deletes the marker.
     if store is not None and not vocab_heal_marker.is_healed(path):
-        registered += _heal_referenced_but_unregistered(path, store)
+        registered += _heal_referenced_but_unregistered(path, store, persona_dir=persona_dir)
 
     return registered, anomaly
 
@@ -270,6 +276,7 @@ def load_persona_vocabulary(
     *,
     store: MemoryStore | None = None,
     read_only: bool = False,
+    persona_dir: Path | None = None,
 ) -> int:
     """Load persona vocabulary from JSON file and make the registry match it.
 
@@ -288,11 +295,13 @@ def load_persona_vocabulary(
     `read_only=True` takes no `store` (ValueError) and no owner clean-up: it rebuilds nothing from memories and cleans no core entry
     out of the file. A corrupt file is repaired as for any load (`vocabulary_file.repair`; #838 B6); a file that cannot be read still raises.
     """
-    count, _anomaly = load_persona_vocabulary_with_anomaly(path, store=store, read_only=read_only)
+    count, _anomaly = load_persona_vocabulary_with_anomaly(
+        path, store=store, read_only=read_only, persona_dir=persona_dir
+    )
     return count
 
 
-def _heal_referenced_but_unregistered(path: Path, store: MemoryStore) -> int:
+def _heal_referenced_but_unregistered(path: Path, store: MemoryStore, *, persona_dir: Path | None = None) -> int:
     """Register + persist emotions referenced in active memories but absent from
     the vocabulary — e.g. extractor-minted channel names the growth crystallizer
     never added. Returns the count healed.
@@ -323,7 +332,7 @@ def _heal_referenced_but_unregistered(path: Path, store: MemoryStore) -> int:
         vocab_heal_marker.mark_healed(path, 0)
         return 0
 
-    results = vocabulary_file.add(path, [(name, None) for name in names])
+    results = vocabulary_file.add(path, [(name, None) for name in names], persona_dir=persona_dir)
     healed = sum(1 for r in results if r.changed)
     if not any(r.outcome == "cannot_write" for r in results):
         vocab_heal_marker.mark_healed(path, healed)  # a heal that could not write leaves no marker, so the next load tries again

@@ -139,7 +139,7 @@ def run_vocab_repair(
     # file is not rewritten and the repair runs again at the next start; a description batch it could not
     # write raises into Step 2's fail-soft handler (placeholders kept, retried at the next start).
     # ------------------------------------------------------------------
-    merge_result = vocabulary_file.merge(vocab_path)
+    merge_result = vocabulary_file.merge(vocab_path, persona_dir=persona_dir)
     if merge_result.cannot_write:
         raise OSError(f"vocab_repair: the twin merge could not be written to {vocab_path.name}")
     if merge_result.pairs:
@@ -182,7 +182,7 @@ def run_vocab_repair(
 
     repaired = 0
     if bumps:
-        results = vocabulary_file.replace_fields(vocab_path, bumps, only_if=_is_old_stub)
+        results = vocabulary_file.replace_fields(vocab_path, bumps, only_if=_is_old_stub, persona_dir=persona_dir)
         if any(r.outcome == "cannot_write" for r in results):
             raise OSError(f"vocab_repair: the half-life bump could not be written to {vocab_path.name}")
         repaired = sum(1 for r in results if r.changed)
@@ -384,7 +384,9 @@ def _describe_stubs(
                     changes[name] = {"description": desc.strip()}
             patched = 0
             if changes:
-                results = vocabulary_file.replace_fields(vocab_path, changes, only_if=_is_placeholder)
+                results = vocabulary_file.replace_fields(
+                    vocab_path, changes, only_if=_is_placeholder, persona_dir=persona_dir
+                )
                 if any(r.outcome == "cannot_write" for r in results):
                     raise OSError(f"vocab_repair: the descriptions could not be written to {vocab_path.name}")
                 patched = sum(1 for r in results if r.changed)

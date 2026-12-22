@@ -56,7 +56,7 @@ def save_state(persona_dir: Path, state: ArcsState) -> None:
         "recently_closed": [_arc_to_dict(arc) for arc in state.recently_closed],
         "last_pass_ts_iso": state.last_pass_ts_iso,
     }
-    write_json(persona_dir / STATE_FILENAME, payload, backups=3)
+    write_json(persona_dir / STATE_FILENAME, payload, backups=3, persona_dir=persona_dir)
 
 
 def _arc_to_dict(arc: Arc) -> dict[str, Any]:

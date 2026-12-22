@@ -2182,7 +2182,7 @@ def _run_heartbeat_tick(
             from brain.emotion.persona_loader import load_persona_vocabulary
             from brain.emotion.vocabulary_file import vocabulary_path
 
-            load_persona_vocabulary(vocabulary_path(persona_dir), store=store)
+            load_persona_vocabulary(vocabulary_path(persona_dir), store=store, persona_dir=persona_dir)
         except Exception:
             logger.exception("supervisor heartbeat: vocabulary load skipped")
 
@@ -2294,7 +2294,7 @@ def _run_soul_review_tick(
             from brain.emotion.persona_loader import load_persona_vocabulary
             from brain.emotion.vocabulary_file import vocabulary_path
 
-            load_persona_vocabulary(vocabulary_path(persona_dir), store=store)
+            load_persona_vocabulary(vocabulary_path(persona_dir), store=store, persona_dir=persona_dir)
         except Exception:
             logger.exception("supervisor soul-review: vocabulary load skipped")
 

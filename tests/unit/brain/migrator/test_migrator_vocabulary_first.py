@@ -171,7 +171,7 @@ def test_a_name_the_gate_refuses_is_dropped_from_the_migrated_row(home, tmp_path
     assert _stored_names(persona) == {"m1": ["held_word_vx"]}
 
 
-def _cannot_write(path, items):
+def _cannot_write(path, items, **_kwargs):
     return [vocabulary_file.NameResult(raw, None, "cannot_write") for raw, _fields in items]
 
 
@@ -197,7 +197,7 @@ def test_a_vocabulary_that_cannot_be_written_still_checks_the_rows_and_keeps_the
 
 
 def test_the_count_is_the_entries_written_when_only_some_names_could_not_be_written(home, tmp_path, monkeypatch) -> None:
-    def one_written_one_not(path, items):
+    def one_written_one_not(path, items, **_kwargs):
         written = vocabulary_file.NameResult(items[0][0], items[0][0], "used", True)
         return [written] + [vocabulary_file.NameResult(raw, None, "cannot_write") for raw, _fields in items[1:]]
 

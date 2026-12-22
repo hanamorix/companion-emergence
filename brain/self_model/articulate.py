@@ -178,7 +178,7 @@ def _load_budget(persona_dir: Path) -> dict:
 
 
 def _save_budget(persona_dir: Path, state: dict) -> None:
-    write_json(_budget_path(persona_dir), state, backups=1, indent=None, fsync=False)
+    write_json(_budget_path(persona_dir), state, backups=1, indent=None, fsync=False, persona_dir=persona_dir)
 
 
 def _budget_allows(persona_dir: Path) -> bool:

@@ -273,7 +273,14 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
     for key in legacy:
         del data[key]
     treatment = compute_treatment(path.parent, path.name)
-    write_json(path, data, indent=2, backups=treatment.backup_count, verify=treatment.verify_after_write)
+    write_json(
+        path,
+        data,
+        indent=2,
+        backups=treatment.backup_count,
+        verify=treatment.verify_after_write,
+        persona_dir=persona_dir,
+    )
     try:
         paths.cadence_state_path(persona_dir, _STALE_STAMP).unlink(missing_ok=True)
     except OSError:

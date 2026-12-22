@@ -13,12 +13,14 @@ raw text plus the list of split lines).
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+from brain.utils.atomic_write import JSON_PARSE_ERRORS
 from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
@@ -62,9 +64,6 @@ class UnloadableJsonlLineError(ValueError):
     def __reduce__(self):
         return (type(self), (self.line, self.reason, self.path))
 
-
-# JSONDecodeError is a ValueError, and so is the error for an integer of more than 4300 digits.
-_JSON_PARSE_ERRORS = (ValueError, RecursionError)
 
 
 class LineVerdict(NamedTuple):
@@ -122,11 +121,23 @@ def classify_line(raw: str) -> LineVerdict:
         return LineVerdict(raw, text, None, None, "", None)
     try:
         data = json.loads(text)
-    except _JSON_PARSE_ERRORS as exc:
+    except JSON_PARSE_ERRORS as exc:
         return LineVerdict(raw, text, None, "json", str(exc), exc)
     if isinstance(data, dict):
         return LineVerdict(raw, text, data, None, "", None)
     return LineVerdict(raw, text, None, "shape", type(data).__name__, None)
+
+
+def first_damaged_line(raw: bytes) -> LineVerdict | None:
+    """The first line of a JSONL file's bytes that cannot be parsed (kind ``utf8`` or ``json``), or None.
+
+    Parse-only, for the check before a save rotates the file (#838 7.1): a line that is JSON but not an object is a reader's
+    stricter rule and does not count."""
+    for line in io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", errors="surrogateescape", newline="\n"):
+        verdict = classify_line(line)
+        if verdict.kind in ("utf8", "json"):
+            return verdict
+    return None
 
 
 def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) -> Iterator[dict]:

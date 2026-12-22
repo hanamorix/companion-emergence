@@ -87,13 +87,15 @@ class UserPreferences:
             )
         return instance
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
 
         payload = {"dream_every_hours": self.dream_every_hours}
         treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
+        write_json(
+            path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write, persona_dir=persona_dir
+        )
 
 
 def read_raw_keys(path: Path, *, dry_reads: DryRunReads | None = None) -> set[str]:

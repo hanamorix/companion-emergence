@@ -94,7 +94,9 @@ def load_read_only(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -
     """
     from brain.emotion import persona_loader
 
-    persona_loader.adopt_copy(vocabulary_file.vocabulary_path(persona_dir), **dry_kwargs(dry_reads))
+    persona_loader.adopt_copy(
+        vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir, **dry_kwargs(dry_reads)
+    )
     vocabulary.follow_file()
 
 
@@ -270,7 +272,9 @@ def add_local(persona_dir: Path, items: Sequence[tuple[str, Mapping[str, Any] | 
         warn_throttled(logger, "vocabulary_access:invalid_fields", "vocabulary: an add carried an entry field that is not valid; that name is refused", exc_info=False)
     results = [NameResult(raw, None, "refused") for raw, _fields in kept]
     if valid_at:
-        written = vocabulary_file.add(vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at])
+        written = vocabulary_file.add(
+            vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at], persona_dir=persona_dir
+        )
         for i, result in zip(valid_at, written, strict=True):
             results[i] = result
     return results

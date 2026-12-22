@@ -38,7 +38,8 @@ The heal is one function for every kind of file: it takes the kind's check (what
 kind's install (``_Kind``); whole-file JSON and plain text are the two kinds so far (#838 spec 3.1, 3.10).
 
 Writing: :func:`write_json` (atomic, optional ``.bak`` chain, optional verify-after-write),
-:func:`append_jsonl` (one write, torn-tail safe), :func:`write_jsonl`. Reading JSONL:
+:func:`append_jsonl` (one write, torn-tail safe), :func:`write_jsonl`. A save with a chain checks the current file before it
+rotates it and sets a damaged one aside under the folder given as ``persona_dir=``, so a chained save passes it (#838 7.1). Reading JSONL:
 :func:`iter_jsonl`, :func:`read_jsonl`, :func:`read_jsonl_tail`, :func:`iter_jsonl_reversed` (rows from the last line back,
 for a reader that wants the newest matching row and stops there), :func:`parse_jsonl`. A reader that must not lose a damaged
 line because its caller rewrites the file uses :func:`read_keeping_damaged`, which keeps each damaged line aside under
@@ -88,12 +89,18 @@ from typing import Any, Literal, NamedTuple, NoReturn
 from brain import dev_constants
 from brain.health.anomaly import BrainAnomaly
 from brain.health.jsonl_reader import (
-    _JSON_PARSE_ERRORS,
     JsonlLineError,
     _parse_lines,
     classify_line,
 )
-from brain.utils.atomic_write import save_bytes_atomic, save_with_backup_text
+from brain.utils.atomic_write import (
+    BadContentError,
+    FileContent,
+    decode_text,
+    parse_json_bytes,
+    save_bytes_atomic,
+    save_with_backup_text,
+)
 from brain.utils.damaged_files import (
     KeepAside,
     keep_aside_decision,
@@ -309,37 +316,19 @@ def _io_fault(path: Path, exc: BaseException, root: Path | None) -> JsonFileErro
 # --------------------------------------------------------------------------------------------------
 
 
-class _BadContentError(Exception):
-    """Internal: the bytes were read but are not usable. Never escapes this module."""
-
-    def __init__(self, kind: str, cause: BaseException) -> None:
-        super().__init__(kind)
-        self.kind = kind
-        self.cause = cause
-
-
 def _check(
     raw: bytes,
     expect: type | tuple[type, ...] | None,
     validate: Callable[[Any], None] | None,
 ) -> Any:
-    if raw.startswith(_BOM):
-        raw = raw[len(_BOM) :]
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _BadContentError("encoding", exc) from exc
-    try:
-        data = json.loads(text)
-    except _JSON_PARSE_ERRORS as exc:
-        raise _BadContentError("empty" if not text.strip() else "malformed", exc) from exc
+    data = parse_json_bytes(raw)
     if expect is not None and not isinstance(data, expect):
-        raise _BadContentError("shape", TypeError(f"expected {expect}, got {type(data).__name__}"))
+        raise BadContentError("shape", TypeError(f"expected {expect}, got {type(data).__name__}"))
     if validate is not None:
         try:
             validate(data)
         except (ValueError, TypeError) as exc:  # a validator rejects with these; anything else is its bug and propagates
-            raise _BadContentError("schema", exc) from exc
+            raise BadContentError("schema", exc) from exc
     return data
 
 
@@ -355,14 +344,9 @@ def _check_text(raw: bytes, default: Callable[[], str]) -> str:
     translated as ``read_text`` did (CRLF and a lone CR read back as ``\\n``, B7 TXT), which changes no verdict (CR and LF are
     both whitespace and neither is NUL). No BOM is stripped (a U+FEFF stays in the text, as ``read_text`` kept it); ``default``
     is called only for a blank file, never on a healthy read."""
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _BadContentError("encoding", exc) from exc
-    if "\x00" in text:
-        raise _BadContentError("malformed", ValueError("NUL byte in a text file"))
+    text = decode_text(raw)
     if not text.strip() and default().strip():
-        raise _BadContentError("empty", ValueError("empty text file"))
+        raise BadContentError("empty", ValueError("empty text file"))
     return _translate_newlines(text)
 
 
@@ -382,7 +366,7 @@ class _Kind(NamedTuple):
     archives, databases: steps 16 to 19) add them here. ``install`` takes text: the first bytes kind widens ``check`` and
     ``install`` to bytes (3.1 says "text or bytes")."""
 
-    check: Callable[[bytes], Any]  # the parsed value of a valid copy; raises _BadContentError
+    check: Callable[[bytes], Any]  # the parsed value of a valid copy; raises BadContentError
     encode: Callable[[Any], str]  # a default value as the text a reset writes
     install: Callable[[Path, str], None]  # put this text over the file atomically, no chain (a reset or an installed fallback)
     reset: bool = True  # False: with no valid copy the file is left as it is and the default is used in memory
@@ -583,7 +567,7 @@ def _read(path, default, recover, kind: _Kind, fallbacks, waited: bool, *, perso
         raise fault from exc
     try:
         return JsonRead(kind.check(raw), "ok", sig=sig)
-    except _BadContentError as bad:
+    except BadContentError as bad:
         if recover in (Recovery.DEFAULT, Recovery.CONTENT):
             _report(path, bad.kind, bad.cause, "using the default")
             return JsonRead(default(), "defaulted", bad.kind)
@@ -686,7 +670,7 @@ def _expect_absent(path: Path) -> None:
         raise _ChangedError(f"{path} appeared")
 
 
-def _after_change(path: Path, kind: _Kind, original: _BadContentError, keep_root: Path | None = None) -> JsonRead:
+def _after_change(path: Path, kind: _Kind, original: BadContentError, keep_root: Path | None = None) -> JsonRead:
     """A competing actor touched the file while we healed: report what is there now, destroy nothing.
 
     Accepted edge (#838 6.1, P4): a file that vanished, or that someone else changed to bad content, raises without an alarm-log row
@@ -699,7 +683,7 @@ def _after_change(path: Path, kind: _Kind, original: _BadContentError, keep_root
         raise _io_fault(path, exc, keep_root) from exc
     try:
         return JsonRead(kind.check(raw), "ok")
-    except _BadContentError as bad:
+    except BadContentError as bad:
         raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
 
 
@@ -715,7 +699,7 @@ def _valid(path: Path, kind: _Kind) -> tuple[bool, bool, tuple[int, int, int] | 
         return False, False, None
     try:
         kind.check(raw)
-    except _BadContentError:
+    except BadContentError:
         return True, False, sig
     return True, True, sig
 
@@ -741,7 +725,7 @@ def _refuse_not_repaired(
 
 def _heal(
     path: Path,
-    bad: _BadContentError,
+    bad: BadContentError,
     sig: tuple[int, int, int],
     default: Callable[[], Any],
     recover: Recovery,
@@ -781,7 +765,7 @@ def _heal(
                 raise _io_fault(path, exc, keep_root) from exc
             try:
                 return JsonRead(kind.check(raw), "ok")
-            except _BadContentError as still_bad:
+            except BadContentError as still_bad:
                 bad = still_bad
         try:
             return _heal_locked(path, bad, sig, default, recover, kind, fallbacks, keep_root)
@@ -874,7 +858,7 @@ def _walk(path: Path, kind: _Kind) -> JsonWalk:
         found = True
         try:
             data = kind.check(raw)
-        except _BadContentError as bad:
+        except BadContentError as bad:
             if source == "main":
                 main = "damaged"
             _report(candidate, bad.kind, bad.cause, "read-only walk: trying the next copy")
@@ -1021,7 +1005,7 @@ def _install(path: Path, chosen_bak, chosen_fallback, kind: _Kind, detail: str):
         data = kind.check(raw)
         replace_file(bak, path)  # atomic-write: ok -- restores a finished backup file over the live one, a rename of a finished file (the heal), not a write
         return data, f"restored_from_bak{index}", detail
-    except (FileNotFoundError, _BadContentError):
+    except (FileNotFoundError, BadContentError):
         # the candidate was rotated away or rewritten (a save that took no heal sidecar): someone else acted
         raise _ChangedError("candidate vanished or changed") from None
 
@@ -1220,6 +1204,32 @@ def _short_detail(exc: object) -> str:
     return str(exc)[:_DETAIL]
 
 
+def report_damaged_at_save(path: Path, bad: BadContentError, persona_dir: Path | None, kept: Path | None) -> None:
+    """Report a damaged current file that the shared save found before it rotated it (#838 7.1): the app-log warning and,
+    when the file was set aside (``kept``), one row of the persona's alarm log. Called after the save published."""
+    kept_as = None if kept is None else kept.relative_to(persona_dir).as_posix()
+    _report(
+        path,
+        bad.kind,
+        bad.cause,
+        "the save rotated it into the first backup" if kept_as is None else f"kept aside as {kept_as} before the save",
+    )
+    if kept is None:
+        return
+    _write_row(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=path.name,
+            kind=anomaly_kind_for(bad.kind),  # type: ignore[arg-type]
+            action="kept_aside",
+            quarantine_path=kept_as,
+            likely_cause=_classify_cause(kept),  # type: ignore[arg-type]
+            detail=_short_detail(bad.cause),
+        ),
+    )
+
+
 def _classify_cause(path: Path) -> str:
     """Heuristic: hand-edit vs disk vs unknown.
 
@@ -1256,6 +1266,8 @@ def write_json(
     if_missing: bool = False,
     on_error: Literal["raise", "log"] = "raise",
     nonfinite: Nonfinite = "raise",
+    persona_dir: Path | str | None = None,
+    keep_no_copy: Callable[[], bool] | None = None,
 ) -> bool:
     """Atomically write ``data`` as JSON. True if written, False if skipped or (``on_error="log"``) failed.
 
@@ -1267,6 +1279,8 @@ def write_json(
     (False if it does). ``on_error="log"`` turns an ``OSError`` into a throttled warning and False.
     ``nonfinite="null"`` writes NaN/Infinity as null instead of raising (for a best-effort writer whose
     payload can carry a computed float); the default raises ValueError before anything is touched.
+    ``persona_dir`` and ``keep_no_copy`` go to the check of the current file before the rotation
+    (``atomic_write.save_with_backup_text``, #838 7.1): pass the persona folder for every file that keeps a chain.
     """
     text = (
         _dumps(
@@ -1274,7 +1288,9 @@ def write_json(
         )
         + "\n"
     )
-    return _save_text(_as_path(path), text, backups, fsync, mode, verify, if_missing, on_error)
+    return _save_text(
+        _as_path(path), text, backups, fsync, mode, verify, if_missing, on_error, "json", persona_dir, keep_no_copy
+    )
 
 
 def _save_text(
@@ -1286,6 +1302,9 @@ def _save_text(
     verify: bool,
     if_missing: bool,
     on_error: str,
+    content: FileContent,
+    persona_dir: Path | str | None,
+    keep_no_copy: Callable[[], bool] | None = None,
 ) -> bool:
     guarded = (backups > 0 or if_missing) and _SAVE_TAKES_HEAL_LOCK
     try:
@@ -1301,6 +1320,9 @@ def _save_text(
                 mode=mode,
                 fsync=fsync,
                 newline="\n",
+                persona_dir=persona_dir,
+                content=content,
+                keep_no_copy=keep_no_copy,
             )
             if not verify:
                 return True
@@ -1964,11 +1986,12 @@ def write_jsonl(
     mode: int | None = None,
     on_error: Literal["raise", "log"] = "raise",
     nonfinite: Nonfinite = "raise",
+    persona_dir: Path | str | None = None,
 ) -> bool:
-    """Atomically replace a JSONL file with ``records`` (same writer as :func:`write_json`)."""
+    """Atomically replace a JSONL file with ``records`` (same writer as :func:`write_json`; ``persona_dir`` as there)."""
     payload = _payload(records, nonfinite)
     return _save_text(
-        _as_path(path), payload.decode("utf-8"), backups, fsync, mode, False, False, on_error
+        _as_path(path), payload.decode("utf-8"), backups, fsync, mode, False, False, on_error, "jsonl", persona_dir
     )
 
 

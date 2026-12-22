@@ -186,7 +186,7 @@ class HeartbeatConfig:
             )
         return cfg
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (json_io.write_json).
 
         A crash mid-write leaves either the previous valid file or the new
@@ -209,7 +209,9 @@ class HeartbeatConfig:
             "growth_every_hours": self.growth_every_hours,
         }
         treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
+        write_json(
+            path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write, persona_dir=persona_dir
+        )
 
 
 @dataclass
@@ -297,7 +299,7 @@ class HeartbeatState:
             last_trigger=trigger,
         )
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
 
@@ -310,7 +312,9 @@ class HeartbeatState:
             "last_trigger": self.last_trigger,
         }
         treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
+        write_json(
+            path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write, persona_dir=persona_dir
+        )
 
 
 @dataclass(frozen=True)
@@ -489,7 +493,7 @@ class HeartbeatEngine:
 
                 if not dry_run:
                     fresh = HeartbeatState.fresh(trigger=trigger)
-                    fresh.save(self.state_path)
+                    fresh.save(self.state_path, persona_dir=self.state_path.parent)
                     self._append_log(
                         {
                             "timestamp": iso_utc(now),
@@ -643,7 +647,7 @@ class HeartbeatEngine:
             state.last_tick_at = now
             state.tick_count += 1
             state.last_trigger = trigger
-            state.save(self.state_path)
+            state.save(self.state_path, persona_dir=self.state_path.parent)
 
             self._append_log(
                 {
@@ -866,7 +870,7 @@ class HeartbeatEngine:
                             break
 
             if touched:
-                current.save(self.interests_path)
+                current.save(self.interests_path, persona_dir=self.interests_path.parent)
             return len(touched)
 
     def _try_run_growth(

@@ -89,4 +89,4 @@ def save_creative_dna(persona_dir: Path, data: dict[str, Any]) -> None:
         backup_count = treatment.backup_count
     except Exception:  # noqa: BLE001
         backup_count = 3
-    write_json(path, data, backups=backup_count)
+    write_json(path, data, backups=backup_count, persona_dir=persona_dir)

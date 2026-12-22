@@ -109,7 +109,7 @@ def write_arc_snapshot(
         "arcs": [arc.to_dict() for arc in arcs],
     }
     treatment = compute_treatment(persona_dir, SNAPSHOT_FILENAME)
-    write_json(path, payload, backups=treatment.backup_count)
+    write_json(path, payload, backups=treatment.backup_count, persona_dir=persona_dir)
 
 
 def read_arc_snapshot(persona_dir: Path) -> list[ReflexArc] | None:

@@ -67,7 +67,10 @@ def migrate_reflex_log(
 
     if migrated_fires:
         write_json(
-            persona_dir / "reflex_log.json", {"version": 1, "fires": migrated_fires}, backups=3
+            persona_dir / "reflex_log.json",
+            {"version": 1, "fires": migrated_fires},
+            backups=3,
+            persona_dir=persona_dir,
         )
 
     return len(migrated_fires)

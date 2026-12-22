@@ -64,7 +64,8 @@ def create(persona_dir: Path, *, op: str, resolved_path: str, content: str,
            "content_sha": hashlib.sha256(content.encode()).hexdigest(),
            "proposed_at": now.isoformat(), "status": "pending", "making_id": making_id}
     with _lock(persona_dir):
-        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False, backups=dev_constants.BACKUP_COPIES)
+        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False, backups=dev_constants.BACKUP_COPIES,
+                   persona_dir=persona_dir)
     return rid
 
 
@@ -157,7 +158,8 @@ def mark(persona_dir: Path, rid: str, *, status: str, expect: str | None = None,
             return False
         rec["status"] = status
         rec.update(extra)
-        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False, backups=dev_constants.BACKUP_COPIES)
+        write_json(_dir(persona_dir) / f"{rid}.json", rec, indent=None, fsync=False, backups=dev_constants.BACKUP_COPIES,
+                   persona_dir=persona_dir)
         return True
 
 

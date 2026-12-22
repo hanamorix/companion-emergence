@@ -344,7 +344,7 @@ def _replace_registered(entry: dict) -> None:
 _Mutation = Callable[[dict], tuple[Any, "Callable[[], None] | None"]]
 
 
-def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
+def _transact(path: Path, mutate: _Mutation, action: str, *, persona_dir: Path | None = None) -> tuple[Any, bool]:
     """Lock, re-read, mutate, write verified, then run the registry step. Returns (payload, ok); ok False = `cannot_write`.
 
     The copy follows the file (#803 step 15): before anything else the owner's copy is checked against the file
@@ -367,7 +367,7 @@ def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
             data = res.data
             payload, registry_step = mutate(data)
             if registry_step is not None:
-                if not write_json(path, data, backups=count, verify=True):
+                if not write_json(path, data, backups=count, verify=True, persona_dir=persona_dir):
                     raise OSError("the write did not verify (the previous file was restored)")
                 # Still inside the file lock, so two writers' registry changes follow their file changes in the same order.
                 # A registry error is kept apart from the file errors handled below: the file is written, so it is not a
@@ -441,7 +441,9 @@ def _writable_key(raw: str) -> str | None:
     return key
 
 
-def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> list[NameResult]:
+def add(
+    path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]], *, persona_dir: Path | None = None
+) -> list[NameResult]:
     """Add names to her vocabulary file: one result per `(raw_name, fields_or_None)` item, in order.
 
     A name the gate refuses, and a core feeling, is `refused`. A name whose tidied form is already in the FILE is `used` under the spelling there and
@@ -484,7 +486,7 @@ def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> li
             return results, None
         return results, lambda: [_register_new(e) for e in new_entries]
 
-    by_index, ok = _transact(path, mutate, "add")
+    by_index, ok = _transact(path, mutate, "add", persona_dir=persona_dir)
     out: list[NameResult] = []
     for i, (raw, key, _fields) in enumerate(gated):
         if key is None:
@@ -501,6 +503,7 @@ def replace_fields(
     changes: Mapping[str, Mapping[str, Any]],
     *,
     only_if: Callable[[dict], bool] | None = None,
+    persona_dir: Path | None = None,
 ) -> list[NameResult]:
     """Change fields of existing entries: `changes` maps a raw name to the fields to set; one result per name, one locked write.
 
@@ -537,7 +540,7 @@ def replace_fields(
             return results, None
         return results, lambda: [_replace_registered(e) for e in touched]
 
-    by_raw, ok = _transact(path, mutate, "replace_fields")
+    by_raw, ok = _transact(path, mutate, "replace_fields", persona_dir=persona_dir)
     out: list[NameResult] = []
     for raw, key, _fields in gated:
         if key is None:
@@ -604,7 +607,7 @@ def merge_twin_entries(data: dict, only: set[str] | None = None) -> list[tuple[s
     return dropped
 
 
-def merge(path: Path, names: Iterable[str] | None = None) -> MergeResult:
+def merge(path: Path, names: Iterable[str] | None = None, *, persona_dir: Path | None = None) -> MergeResult:
     """Merge twin entries in her vocabulary file (the rule of `merge_twin_entries`); `names` limits it to those names.
 
     Nothing is written when there is no twin. The registered entry of each merged name becomes the merged entry. A core feeling is
@@ -620,11 +623,11 @@ def merge(path: Path, names: Iterable[str] | None = None) -> MergeResult:
         kept = [index[k] for k in {vocabulary.canonical_name(spelling) for _dropped, spelling in pairs} if k in index]
         return pairs, lambda: [_replace_registered(e) for e in kept]
 
-    pairs, ok = _transact(path, mutate, "merge")
+    pairs, ok = _transact(path, mutate, "merge", persona_dir=persona_dir)
     return MergeResult(pairs or [], cannot_write=not ok)
 
 
-def remove(path: Path, name: str) -> NameResult:
+def remove(path: Path, name: str, *, persona_dir: Path | None = None) -> NameResult:
     """Remove every entry whose name tidies to `name` from her vocabulary file, with a verified write.
 
     The registry entry goes too, except a framework (baseline) entry, which stays registered. A name that tidies to nothing is
@@ -633,13 +636,15 @@ def remove(path: Path, name: str) -> NameResult:
     key = vocabulary.canonical_name(name)
     if not key:
         return NameResult(name, None, "refused")
-    removed, ok = _remove_where(path, lambda tidied: tidied == key, "remove")
+    removed, ok = _remove_where(path, lambda tidied: tidied == key, "remove", persona_dir=persona_dir)
     if not ok:
         return NameResult(name, None, "cannot_write")
     return NameResult(name, key, "used", True) if removed else NameResult(name, None, "missing")
 
 
-def _remove_where(path: Path, wanted: Callable[[str], bool], action: str) -> tuple[list[str], bool]:
+def _remove_where(
+    path: Path, wanted: Callable[[str], bool], action: str, *, persona_dir: Path | None = None
+) -> tuple[list[str], bool]:
     """The one removal: drop every dict entry whose tidied name satisfies `wanted`, in one verified locked write.
 
     Returns (the spellings removed, ok); ok False = `cannot_write`. Entries that are not dicts, have no "name" key (`_entry_name`)
@@ -668,7 +673,7 @@ def _remove_where(path: Path, wanted: Callable[[str], bool], action: str) -> tup
 
         return gone, registry_step
 
-    gone, ok = _transact(path, mutate, action)
+    gone, ok = _transact(path, mutate, action, persona_dir=persona_dir)
     return (gone if ok else []), ok
 
 
@@ -683,7 +688,7 @@ class CoreRemoval:
     cannot_write: bool = False
 
 
-def remove_core_entries(path: Path) -> CoreRemoval:
+def remove_core_entries(path: Path, *, persona_dir: Path | None = None) -> CoreRemoval:
     """Remove every entry her file holds for a core feeling (#801 section 8), with a verified write; run at each bridge start-up and
     in the rebuild step. After the first run it finds nothing and writes nothing.
 
@@ -702,7 +707,7 @@ def remove_core_entries(path: Path) -> CoreRemoval:
         return CoreRemoval([], cannot_write=True)
     if not _holds_core_entry(emotions):
         return CoreRemoval([])
-    removed, ok = _remove_where(path, vocabulary.is_baseline, "remove core entries")
+    removed, ok = _remove_where(path, vocabulary.is_baseline, "remove core entries", persona_dir=persona_dir)
     if removed:
         logger.warning("vocabulary: removed core feeling entries %s from %s (the framework holds their definitions)", sorted(removed), path.name)
     return CoreRemoval(removed, cannot_write=not ok)
@@ -722,7 +727,7 @@ def owner_file_needs_cleanup(data: dict) -> bool:
     return bool(merge_twin_entries(copy.deepcopy(data)))
 
 
-def clean_owner_file(path: Path, data: dict) -> OwnerCleanup:
+def clean_owner_file(path: Path, data: dict, *, persona_dir: Path | None = None) -> OwnerCleanup:
     """The owner's start-up steps on her file (#801 sections 3 and 8), run at the bridge's start-up and by every owner load or reload
     that finds a core name or twins in `data` (what was just read): remove any entry for a core feeling, then merge twins under the
     first spelling, both through the shared writer. Nothing is run, and no lock taken, when `data` holds neither.
@@ -737,11 +742,11 @@ def clean_owner_file(path: Path, data: dict) -> OwnerCleanup:
     core: CoreRemoval | None = None
     merged: MergeResult | None = None
     try:
-        core = remove_core_entries(path)  # through the module name: callers and tests may replace it
+        core = remove_core_entries(path, persona_dir=persona_dir)  # through the module name: callers and tests may replace it
     except Exception:
         logger.exception("vocabulary: the removal of core feelings from %s stopped; the twin merge goes on", path.name)
     try:
-        merged = merge(path)
+        merged = merge(path, persona_dir=persona_dir)
         if merged.cannot_write:
             logger.warning("vocabulary: the twin merge of %s could not be written (the writer logged why); the twins stay until the next load", path.name)
         if merged.pairs:

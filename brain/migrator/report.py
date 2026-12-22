@@ -201,6 +201,7 @@ def write_source_manifest(
     *,
     migrated_at_utc: str | None = None,
     lived_age_hours_at_migration: float = 0.0,
+    persona_dir: Path | None = None,
 ) -> None:
     """Write source-manifest.json with every FileManifest entry + a generation timestamp."""
     payload = {
@@ -217,4 +218,4 @@ def write_source_manifest(
             for m in manifest
         ],
     }
-    write_json(path, payload, backups=3)
+    write_json(path, payload, backups=3, persona_dir=persona_dir)

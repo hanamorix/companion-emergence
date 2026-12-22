@@ -1470,7 +1470,9 @@ def test_the_files_are_written_with_the_modes_the_design_names(
 
     monkeypatch.setattr(engine_files, "write_json", spy)
     engine_files.save_state(tmp_path, _full_state())
-    assert calls == [("emotion_state.json", {"backups": 3, "indent": None, "verify": False})]
+    [(name, kwargs)] = calls
+    kwargs.pop("keep_no_copy")  # the S78 question, tested by its behaviour in test_save_state_damaged_838.py
+    assert (name, kwargs) == ("emotion_state.json", {"backups": 3, "indent": None, "verify": False, "persona_dir": tmp_path})
 
 
 # --- is_live() ---------------------------------------------------------------------------------

@@ -1005,8 +1005,20 @@ def save_state(persona_dir: Path, state: EngineState, *, verify: bool = False) -
     Does not change `state`. Serialization is strict: a non-finite number fails before any file is touched. With `verify=True`
     the file is read back under the same lock as the write and `.bak1` is put back if it is not what was written; the result is
     False then (the rebuild treats that as a failed check). Without it the result is True once the write is done.
+
+    A damaged current file is set aside like any other (#838 7.1), except when `read_state`'s walk finds no usable copy at
+    all: then nothing is kept aside and it moves into the backup slots (S78).
     """
-    return write_json(state_path(persona_dir), state_to_json(state), backups=_BACKUPS, indent=None, verify=verify)
+    path = state_path(persona_dir)
+    return write_json(
+        path,
+        state_to_json(state),
+        backups=_BACKUPS,
+        indent=None,
+        verify=verify,
+        persona_dir=persona_dir,
+        keep_no_copy=lambda: read_json_walk(path, expect=dict, validate=validate_state).source is None,
+    )
 
 
 class LoadedState(NamedTuple):

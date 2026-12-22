@@ -49,6 +49,7 @@ Use these for every JSON/JSONL read or write; do not call json.load/open/os.repl
 | `UnloadableJsonlLineError` (class) | brain/health/jsonl_reader.py:38 | ValueError (stable `code` "jsonl_unloadable_line", plus `path`, `line`, `reason`; `line` is None for `read_jsonl_tail` on a plain file, whose `reason` gives the position in the window of the last lines) that stops a read at a line the JSON parser cannot load (integer past the digit limit, nesting too deep); a known abort, see #646. |
 | `classify_line` | brain/health/jsonl_reader.py:92 | The one place a JSONL line is judged: a usable object, a blank line, or a bad line (invalid UTF-8, unparsable JSON, not an object) with the reason; every JSONL reader calls it. |
 | `LineVerdict` (class) | brain/health/jsonl_reader.py:65 | What classify_line returns: the line's text, its object, the kind of fault and a `reason` property. |
+| `first_damaged_line` | brain/health/jsonl_reader.py | The first unparsable line (invalid UTF-8 or not JSON) of a JSONL file's bytes, or None; the shared save's check before a rotation. |
 
 ## File access: atomic writes, locks, TOML, SQLite
 
@@ -75,7 +76,8 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | function | where (path:line) | what it is for |
 |---|---|---|
 | `fsync_dir` | brain/utils/atomic_write.py:224 | fsync a directory so a new or renamed entry is durable; POSIX only, best effort, never fails a save. |
-| `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. |
+| `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. A damaged current file is set aside under `persona_dir`'s `damaged_files/` instead of being rotated, so pass `persona_dir`. |
+| `parse_json_bytes`, `decode_text`, `BadContentError` (class) | brain/utils/atomic_write.py | The parse-only tests of a damaged file: a JSON file's bytes to its value, a text file's bytes to text with no NUL; the error says which kind (`encoding`, `empty`, `malformed`). `json_io`'s readers and the save's check use them. |
 | `save_bytes_atomic` | brain/utils/atomic_write.py:334 | Atomic raw-bytes save: unique temp in the same directory, optional mode and fsync, one retried replace; the .bak1..N chain of `save_with_backup_text` on request (`keep_backups`, `backup_count`, `backup_mode`), none by default. |
 | `save_blob_once` | brain/utils/atomic_write.py:368 | Write a content-addressed blob once; an existing target is skipped only when the required `on_existing(target)` check says its bytes hash to its name, and a concurrent writer of the same content is tolerated. Call it through `blob_repair.save_blob_checked` (used by images and file_store). |
 | `move_aside` | brain/utils/damaged_files.py | The one mover into `damaged_files/<stamp>/`: one atomic rename of a damaged file (a corrupt backup, a damaged blob, a damaged database set via `sqlite_open.move_database_aside`) to `kept_aside_path`, a taken name gets `-<n>`; the caller has run `keep_aside_decision` first. |
