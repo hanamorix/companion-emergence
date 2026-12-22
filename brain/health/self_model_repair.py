@@ -36,7 +36,7 @@ def _failed_attempts(persona_dir: Path) -> int | None:
     else, reads as over, as its mere presence did before #737; so does every shape for a brain older than #737, which
     checks only that the file exists.
     """
-    res = read_json_result(persona_dir / _MARKER_FILENAME, default=lambda: None, expect=dict)
+    res = read_json_result(persona_dir / _MARKER_FILENAME, default=dict, expect=dict)
     if res.outcome == "missing":
         return 0
     data = res.data

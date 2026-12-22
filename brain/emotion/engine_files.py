@@ -221,7 +221,7 @@ def progress_record(
 def read_progress(persona_dir: Path) -> dict[str, Any] | None:
     """The record as written, or None when missing or unreadable as a JSON object (like ``shutdown_progress.read_record``)."""
     try:
-        return read_json(progress_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+        return read_json(progress_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict) or None
     except Exception:  # noqa: BLE001 - an unreadable display record is "no record"
         return None
 
@@ -381,10 +381,10 @@ def rebuild_notice_record(*, pid: int, pid_token: str | None, reason: str) -> di
 def read_rebuild_notice(persona_dir: Path) -> dict[str, Any] | None:
     """The notice as written, or None when missing, unreadable as a JSON object, or without a text ``reason``. Never raises."""
     try:
-        record = read_json(rebuild_notice_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+        record = read_json(rebuild_notice_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict)
     except Exception:  # noqa: BLE001 - an unreadable display record is "no notice"
         return None
-    reason = record.get("reason") if isinstance(record, dict) else None
+    reason = record.get("reason")
     return record if isinstance(reason, str) and reason else None
 
 
@@ -516,7 +516,7 @@ def register_command_run(persona_dir: Path) -> None:
 
 def _read_command_run(path: Path) -> dict[str, Any] | None:
     """The record as written; None when its content is not a JSON object (or the file is gone). An I/O fault raises."""
-    return read_json(path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+    return read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict) or None
 
 
 def _remove_own_command_run(persona_dir: Path) -> None:

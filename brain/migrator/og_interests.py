@@ -62,9 +62,7 @@ def extract_soul_names_best_effort(og_dir: Path) -> set[str]:
     for path in candidates:
         if path.exists():
             # CONTENT: corrupt content is an empty set (best-effort); an unreadable file still raises.
-            data = read_json(path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
-            if data is None:
-                return set()
+            data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict)
             names: set[str] = set()
             for c in data.get("crystallizations", []):
                 who = c.get("who_or_what", "")

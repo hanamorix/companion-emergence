@@ -120,7 +120,7 @@ def _fold(legacy: Path, complete_registry: bool) -> None:
     tunables.sync_file()  # the TOML exists with every default and its recorded default before anything is applied
     try:
         res = read_json_result(legacy, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 10.1 (legacy source)
-    except JsonFileError as exc:
+    except JsonFileError as exc:  # json-io: ok -- 10.1 (legacy source: named by its failing line, never written over)
         if exc.kind == "missing":
             return  # folded by another process meanwhile
         if exc.kind == "empty":

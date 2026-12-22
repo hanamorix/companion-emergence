@@ -75,10 +75,10 @@ def _state_path(persona_dir: Path) -> Path:
     return persona_dir / _STATE_FILE
 
 
-def _load_state(persona_dir: Path) -> dict | None:
-    # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is "no state".
+def _load_state(persona_dir: Path) -> dict:
+    # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is {}, no state.
     return read_json(
-        _state_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict
     )
 
 
@@ -116,7 +116,7 @@ def should_run_soul_candidate_repair(persona_dir: Path) -> bool:
     Targets: auto_pending candidates with session_id=="monologue".
     """
     existing = _load_state(persona_dir)
-    if existing is not None and existing.get("status") == "complete":
+    if existing.get("status") == "complete":
         return False
 
     records = read_jsonl(persona_dir / _CANDIDATES_FILE)
@@ -142,7 +142,7 @@ def run_soul_candidate_repair(
         Open MemoryStore for memory content lookup.  Provider-free — no LLM calls.
     """
     existing = _load_state(persona_dir)
-    if existing is not None and existing.get("status") == "complete":
+    if existing.get("status") == "complete":
         return SoulCandidateRepairReport(
             repaired=existing.get("repaired", 0),
             expired=existing.get("expired", 0),

@@ -8,7 +8,7 @@ and the daily budget has not been exhausted.
 Budget: _DAILY_ARTICULATE_BUDGET calls/day, midnight-local reset, stored in
   <persona_dir>/self_model/daily_articulate_budget.json
   Mirrors brain/attunement/budget.py exactly in shape.
-  Fail-safe-permissive: a corrupt/unreadable file -> allow the call.
+  A damaged file is restored from its backup, else read as empty and saved fresh (#838 3.4).
 
 Throttle: requests the shared cli_throttle background slot — the single
   registered chat-idle lull (cli_throttle.is_chat_idle, default 600s), same
@@ -42,7 +42,7 @@ from typing import Any
 from brain import prompt_strings
 from brain.bridge import cli_throttle
 from brain.bridge.usage_log import log_usage
-from brain.health.json_io import JsonFileError, Recovery, append_jsonl, read_json, write_json
+from brain.health.json_io import Recovery, append_jsonl, read_json, write_json
 from brain.self_model.gap import Gap
 
 log = logging.getLogger(__name__)
@@ -157,24 +157,22 @@ def _today_local() -> str:
 
 
 def _load_budget(persona_dir: Path) -> dict:
-    """Return raw budget dict. MISSING → {}. CORRUPT → raises ValueError."""
+    """Return raw budget dict; {} is "no record yet".
+
+    A damaged file is restored from the previous save (or a legacy .tmp sibling); with no good copy it is read as
+    empty, the work runs, and a fresh count is saved (#838 3.4). An unreadable file raises ``OSError``.
+    """
     path = _budget_path(persona_dir)
-    try:
-        # RESTORE: a corrupt file is restored from the previous save (or a legacy .tmp sibling); with no good
-        # copy it raises and the caller keeps its fail-safe-permissive policy.
-        return read_json(
-            path,
-            default=dict,
-            recover=Recovery.RESTORE,
-            expect=dict,
-            fallbacks=(path.with_suffix(".tmp"),),
-        )
-    except JsonFileError as exc:
-        if exc.kind == "io":
-            # An unreadable file propagated as an OSError before; JsonFileError is also a ValueError, which
-            # the caller treats as "corrupt: allow", so re-raise the original OSError instead.
-            raise (exc.__cause__ if isinstance(exc.__cause__, OSError) else OSError(str(exc))) from exc
-        raise ValueError("corrupt budget file") from exc
+    # Accepted (#838 3.4): on the day of damage the cap can be used up to twice. A deleted file is a fresh count
+    # even when a backup exists (a missing file is not damage, #838 2.2).
+    return read_json(
+        path,
+        default=dict,
+        recover=Recovery.HEAL,
+        expect=dict,
+        fallbacks=(path.with_suffix(".tmp"),),
+        persona_dir=persona_dir,
+    )
 
 
 def _save_budget(persona_dir: Path, state: dict) -> None:
@@ -182,31 +180,19 @@ def _save_budget(persona_dir: Path, state: dict) -> None:
 
 
 def _budget_allows(persona_dir: Path) -> bool:
-    """Read-only budget check (#473: checked before the call, charged after a call that was not refused).
+    """Budget check without a charge (#473: checked before the call, charged after a call that was not refused).
 
-    Same fail-safe-permissive rule as ``_budget_check_and_consume``: a corrupt file allows.
+    The read repairs a damaged file (``_load_budget``).
     """
-    try:
-        state = _load_budget(persona_dir)
-    except ValueError:
-        return True
+    state = _load_budget(persona_dir)
     if state.get("date") != _today_local():
         return True
     return int(state.get("count", 0)) < _DAILY_ARTICULATE_BUDGET
 
 
 def _budget_check_and_consume(persona_dir: Path) -> bool:
-    """Return True (and increment) if a call is permitted; False if cap reached.
-
-    Fail-safe-permissive: corrupt file → allow (return True without incrementing —
-    we can't reliably track so we let it through rather than silently blocking).
-    """
-    try:
-        state = _load_budget(persona_dir)
-    except ValueError:
-        log.warning("self_model articulate: corrupt budget file — allowing (fail-safe-permissive)")
-        return True
-
+    """Return True (and increment) if a call is permitted; False if cap reached."""
+    state = _load_budget(persona_dir)
     today = _today_local()
     if state.get("date") != today:
         state = {"date": today, "count": 0}
@@ -252,7 +238,7 @@ def articulate(gap: Gap, *, provider: Any, persona_dir: Path) -> str | None:
     if gap.magnitude < _GAP_THRESHOLD:
         return None
 
-    # 2. Daily budget gate (R-D1). Read-only here; the call is charged below once it was not refused (#473).
+    # 2. Daily budget gate (R-D1). Not charged here; the call is charged below once it was not refused (#473).
     if not _budget_allows(persona_dir):
         log.debug("self_model articulate: daily budget exhausted — skipping")
         return None

@@ -282,8 +282,8 @@ def _backoff_path(persona_dir: Path, session_id: str) -> Path:
 def read_backoff(persona_dir: Path, session_id: str) -> dict | None:
     """Return the backoff state ({failures: int, first_failure_at: str}, plus ``failing_end_ts`` when the failing chunk's end
     was recorded) or None if the file is missing, empty, or malformed."""
-    data = read_json(_backoff_path(persona_dir, session_id), default=lambda: None, expect=dict)
-    if data is None or "failures" not in data or "first_failure_at" not in data:
+    data = read_json(_backoff_path(persona_dir, session_id), default=dict, expect=dict)
+    if "failures" not in data or "first_failure_at" not in data:
         return None
     try:
         # Validate ts parses

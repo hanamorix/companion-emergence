@@ -48,9 +48,9 @@ def extract_crystallizations_from_og(
     """
     # CONTENT: a missing, corrupt or non-object file is ([], []) (the module warns); an unreadable one raises.
     data = read_json(
-        og_data_dir / "nell_soul.json", default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        og_data_dir / "nell_soul.json", default=dict, recover=Recovery.CONTENT, expect=dict
     )
-    if data is None:
+    if not data:
         return [], []
 
     crystals_raw = data.get("crystallizations") or []

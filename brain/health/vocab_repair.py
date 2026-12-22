@@ -66,10 +66,10 @@ def _state_path(persona_dir: Path) -> Path:
     return persona_dir / _STATE_FILE
 
 
-def _load_state(persona_dir: Path) -> dict | None:
-    # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is "no state".
+def _load_state(persona_dir: Path) -> dict:
+    # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is {}, no state.
     return read_json(
-        _state_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict
     )
 
 
@@ -111,7 +111,7 @@ def run_vocab_repair(
     Returns a RepairReport whether or not work was done.
     """
     existing = _load_state(persona_dir)
-    prior_complete = existing is not None and existing.get("status") == "complete"
+    prior_complete = existing.get("status") == "complete"
     prior_repaired = int(existing.get("repaired", 0)) if prior_complete else 0
     prior_described = int(existing.get("described", 0)) if prior_complete else 0
 

@@ -1107,7 +1107,6 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
     # A closed set: a new `held:` entry (or a new in-site marker file) is a decision, so it changes this test too.
     held = {rel for (rel, kind), entry in allow.items() if entry.tag.startswith("held:")}
     assert held == {
-        "brain/attunement/budget.py",
         "brain/body/energy_inputs.py",
         "brain/bridge/call_counter.py",
         "brain/bridge/cli_throttle.py",
@@ -1119,7 +1118,6 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/bridge/supervisor.py",
         "brain/chat/engine.py",
         "brain/chat/prompt.py",
-        "brain/chat/reflection_gate.py",
         "brain/emotion/engine_files.py",
         "brain/emotion/vocabulary_file.py",
         "brain/engines/consolidation.py",
@@ -1143,10 +1141,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/model_migration.py",
         "brain/notes/runner.py",
         "brain/recovery/cli.py",
-        "brain/self_model/articulate.py",
         "brain/self_model/resolve.py",
-        "brain/tunables.py",
-        "brain/tunables_migration.py",
     }, held
     from tests.source_tree import brain_sources
 
@@ -1167,6 +1162,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/migrator/og.py",
         "brain/migrator/og_interests.py",
         "brain/migrator/og_reflex.py",
+        "brain/tunables.py",  # #838 step 7 (10.1): the settings reader's handlers
         "brain/tunables_migration.py",
         "brain/update/overlay_hook.py",
     }, marked
