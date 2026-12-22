@@ -13,8 +13,11 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
+from brain.engines.heartbeat import HeartbeatState
 from brain.health import json_io
+from brain.migrator.report import write_source_manifest
 from brain.paths import get_home
+from brain.persona_config import PersonaConfig
 from brain.utils import atomic_write, damaged_files, log_throttle
 
 SUFFIX = {"json": "f.json", "jsonl": "f.jsonl", "text": "f.md"}
@@ -125,6 +128,25 @@ def test_with_no_folder_that_holds_the_file_it_rotates_and_warns(tmp_path, caplo
     assert b"9" in path.read_bytes()
     assert not _kept(tmp_path) and not _kept(get_home())
     assert any("f.json" in r.getMessage() and "first backup" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "name, save",
+    [
+        ("persona_config.json", lambda path, folder: PersonaConfig().save(path, persona_dir=folder)),
+        ("heartbeat_state.json", lambda path, folder: HeartbeatState.fresh("manual").save(path, persona_dir=folder)),
+        ("source-manifest.json", lambda path, folder: write_source_manifest(path, [], persona_dir=folder)),
+    ],
+    ids=["class-save-config", "class-save-state", "migrator-manifest"],
+)
+def test_a_save_that_passes_the_folder_on_sets_the_damaged_file_aside(tmp_path, name, save):
+    path = tmp_path / name
+    save(path, tmp_path)
+    path.write_bytes(b"{cut")
+
+    save(path, tmp_path)
+
+    assert [p.read_bytes() for p in _kept(tmp_path)] == [b"{cut"]
 
 
 def test_keep_no_copy_rotates_the_damaged_file(tmp_path):

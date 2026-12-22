@@ -21,6 +21,7 @@ ALLOWED = {
 #: Functions whose ``persona_dir`` only reaches a chained save through them, so every caller must give it.
 PASSES_ON = {
     "_heal_referenced_but_unregistered",
+    "_load_followed",
     "_rebuild_from_memories",
     "_rebuild_missing_file",
     "_write_kit_source_manifest",
