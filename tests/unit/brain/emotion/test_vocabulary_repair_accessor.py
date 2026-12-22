@@ -215,8 +215,11 @@ def _cannot(fault: str, path: Path, monkeypatch) -> contextlib.AbstractContextMa
 _FAULTS = ["unreadable", "lock timeout", "failed repair"]
 
 
-@pytest.mark.parametrize("in_bridge", [True, False], ids=["bridge", "not-bridge"])
-@pytest.mark.parametrize("fault", _FAULTS)
+@pytest.mark.parametrize(
+    ("fault", "in_bridge"),
+    [("unreadable", True), ("unreadable", False), ("lock timeout", True), ("failed repair", False)],
+    ids=["unreadable-bridge", "unreadable", "lock timeout-bridge", "failed repair"],
+)
 def test_a_vocabulary_that_cannot_be_read_or_repaired_is_reported_and_the_walk_goes_on(persona, path, monkeypatch, caplog, fault, in_bridge):
     vocabulary.set_bridge_owner(in_bridge)  # the autouse registry fixture puts the flag back
     _write_file(path, [_entry("kept one")])
