@@ -101,6 +101,7 @@ from brain.health.soul_candidate_repair import (
 from brain.health.soul_candidate_repair import (
     should_run_soul_candidate_repair as _soul_candidate_repair_should_run,
 )
+from brain.health.unreadable import run_unreadable_pass
 from brain.health.vocab_repair import (
     run_vocab_repair as _vocab_repair_run,
 )
@@ -1404,6 +1405,13 @@ def _build_gated_jobs(
                 _sidecar_sweep.sweep_stale_sidecars(persona_dir, now=datetime.now(UTC))
             except Exception:
                 logger.exception("supervisor sidecar sweep raised")
+            # Files a read could not get the bytes of (#838 2.3): one more read, then each file's class decides.
+            try:
+                offers = run_unreadable_pass(persona_dir)
+                if offers:
+                    logger.warning("supervisor: %d data-loss file(s) cannot be read and were left as they are", len(offers))
+            except Exception:
+                logger.exception("supervisor unreadable-file pass raised")
             # The JSONL pass (#838 4.4): moves the damaged lines readers skip out of the files, last so that a pause of it cannot skip
             # the sweeps above, and inside a slot of its own because the pause hook runs the heartbeat hook with `holds_slot=True`.
             # [#838 B9 Q2] a pause of the pass, or no free slot for it, makes the job PAUSED (its clock does not advance): the next

@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from brain.health.report import reporting_io_fault
 from brain.utils.atomic_write import save_bytes_atomic
 from brain.utils.file_lock import file_lock
 
@@ -61,14 +62,18 @@ class KindledIdentity:
     def load_or_create(cls, persona_dir: Path) -> KindledIdentity:
         key_path = persona_dir / _KEY_DIRNAME / _KEY_FILENAME
         if key_path.exists():
-            return cls(Ed25519PrivateKey.from_private_bytes(key_path.read_bytes()))
+            with reporting_io_fault(persona_dir, key_path):
+                raw = key_path.read_bytes()
+            return cls(Ed25519PrivateKey.from_private_bytes(raw))
         key_path.parent.mkdir(parents=True, exist_ok=True)
         # Two callers can make the identity for the first time together (the bridge start and the supervisor both do). The
         # check-and-create runs under the key's lock, and the loser loads the winner's key instead of returning the keypair it
         # generated, which would not be the one on disk (#483).
         with file_lock(key_path):
             if key_path.exists():
-                return cls(Ed25519PrivateKey.from_private_bytes(key_path.read_bytes()))
+                with reporting_io_fault(persona_dir, key_path):
+                    raw = key_path.read_bytes()
+                return cls(Ed25519PrivateKey.from_private_bytes(raw))
             return cls._create_locked(key_path)
 
     @classmethod

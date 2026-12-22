@@ -147,7 +147,7 @@ def test_each_item_of_the_6_1_list_is_a_legal_pair_that_round_trips(item: str) -
         ("json_parse_error", "database_restored"),
         ("blob_mismatch", "key_restored"),
         ("key_invalid", "blob_moved_aside"),
-        ("io_fault", "reset_to_default"),
+        ("io_fault", "database_restored"),
         ("sqlite_integrity_fail", "reset_to_default"),
         ("schema_mismatch", "voice_offered"),
     ],

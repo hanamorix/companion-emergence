@@ -139,7 +139,7 @@ def test_an_illegal_pair_is_warned_once_and_the_row_is_still_written(tmp_path, c
 
 def test_each_illegal_pair_warns_on_its_own(tmp_path, caplog):
     log = tmp_path / LOG_NAME
-    one = {"anomalies": [{"kind": "io_fault", "action": "reset_to_default"}]}
+    one = {"anomalies": [{"kind": "io_fault", "action": "database_restored"}]}
     two = {"anomalies": [{"kind": "key_invalid", "action": "blob_moved_aside"}]}
     with caplog.at_level(logging.DEBUG, logger=report_mod.logger.name):
         for entry in (one, two, one, two):
@@ -347,6 +347,13 @@ _MAY_IMPORT_REPORT = (
     "brain/health/weekly_backup.py",
     "brain/images.py",
     "brain/utils/sqlite_open.py",
+    "brain/health/unreadable.py",
+    # the plain reads of a saved file report their own I/O fault (spec 2.3)
+    "brain/works/storage.py",
+    "brain/engines/research_notes.py",
+    "brain/engines/research_recovery.py",
+    "brain/initiate/draft.py",
+    "brain/kindled_link/identity.py",
 )
 
 
