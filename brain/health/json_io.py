@@ -19,8 +19,8 @@ Reading a whole file::
 Recovery policies: DEFAULT returns ``default()`` and leaves the file (an I/O fault too); CONTENT does the same for bad
 content but raises on an I/O fault; RAISE raises
 :class:`JsonFileError`; RESTORE restores the freshest valid backup (or a valid ``fallbacks``
-sibling) and otherwise raises, leaving the corrupt file exactly where it is (a corrupt budget
-file must keep failing closed, never reset to an empty counter); HEAL is RESTORE that resets
+sibling) and otherwise raises, leaving the corrupt file exactly where it is (for a file whose
+default would mean "deny"); HEAL is RESTORE that resets
 to ``default()`` when nothing is valid. A file that merely cannot be *read* (kind ``io``) is
 never kept aside by any policy. A heal keeps the damaged bytes (and the corrupt backups it walks past) under
 ``damaged_files/<stamp>/`` of the persona folder it is given (``persona_dir=`` of ``read_json`` and ``read_json_result``; #838 5.1) and

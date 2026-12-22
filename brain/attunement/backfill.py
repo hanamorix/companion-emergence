@@ -135,9 +135,9 @@ def _load_state(persona_dir: Path):  # -> BackfillState | None
 
     # CONTENT: an unreadable file still raises (as it always did); a missing or corrupt one is "no state".
     raw = read_json(
-        _state_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict
     )
-    if raw is None:
+    if not raw:
         return None
     try:
         return from_known_fields(BackfillState, raw)

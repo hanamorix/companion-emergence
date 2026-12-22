@@ -45,8 +45,8 @@ def maybe_write_pronoun_nudge(persona_dir: Path, *, companion_name: str) -> bool
 def build_pronoun_nudge_entries(persona_dir: Path) -> list:
     """Feed source: one entry if the marker exists. Fault-isolated."""
     from brain.bridge.feed import TYPE_OPENER, FeedEntry
-    data = read_json(persona_dir / _MARKER, default=lambda: None, expect=dict)
-    if data is None:  # no marker, or one that cannot be read
+    data = read_json(persona_dir / _MARKER, default=dict, expect=dict)
+    if not data:  # no marker, or one that cannot be read
         return []
     name = data.get("companion_name") or "your companion"
     return [

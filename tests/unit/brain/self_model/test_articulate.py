@@ -118,18 +118,6 @@ def test_daily_budget_exhausted_returns_none_no_call(tmp_path):
     assert len(provider.calls) == 0
 
 
-def test_corrupt_budget_file_still_allows_call(tmp_path):
-    """Corrupt budget file → fail-safe-permissive: call is allowed (infra error ≠ deny)."""
-    budget_path = tmp_path / "self_model" / "daily_articulate_budget.json"
-    budget_path.parent.mkdir(parents=True, exist_ok=True)
-    budget_path.write_text("NOT VALID JSON {{{{")
-    provider = _CountingProvider(response="Something shifts.")
-    gap = _gap(magnitude=_GAP_THRESHOLD + 0.5)
-    result = articulate(gap, provider=provider, persona_dir=tmp_path)
-    assert result == "Something shifts."
-    assert len(provider.calls) == 1
-
-
 # ---------------------------------------------------------------------------
 # Routing regression: the articulate note must run the self-model-articulate
 # job's model (haiku by default), not whatever provider/model the caller happens

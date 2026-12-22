@@ -246,7 +246,7 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
     path = persona_dir / "persona_config.json"
     if not path.exists():
         return
-    data = read_json(path, recover=Recovery.RAISE, expect=dict)
+    data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict)
     legacy = {k: data[k] for k in LEGACY_MODEL_KEYS if k in data}
     if not legacy:
         return

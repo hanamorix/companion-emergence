@@ -22,8 +22,9 @@ _SUPPRESS_LOG_INTERVAL_S = 3600.0
 
 
 def _load(persona_dir: Path) -> dict:
-    # RAISE: a corrupt or unreadable file raises, and the caller fails open; a missing one is {}.
-    return read_json(persona_dir / "reflection_state.json", default=dict, recover=Recovery.RAISE)
+    # CONTENT: a missing, corrupt or non-object file is {}; an unreadable one raises, and the caller fails open.
+    # A bad entry under one kind (not an object, a bad or zone-less stamp) still fails open each turn: it waits for the per-entry repair design (#838).
+    return read_json(persona_dir / "reflection_state.json", default=dict, recover=Recovery.CONTENT, expect=dict)
 
 
 def _atomic_write(persona_dir: Path, state: dict) -> None:

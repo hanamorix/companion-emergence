@@ -45,9 +45,9 @@ def read_current_read(persona_dir: Path) -> CurrentRead | None:
     """Return the latest current-read snapshot, or None if missing/corrupt."""
     # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is "no snapshot".
     payload = read_json(
-        _current_read_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        _current_read_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict
     )
-    if payload is None:
+    if not payload:
         return None
     try:
         return from_known_fields(CurrentRead, payload)
