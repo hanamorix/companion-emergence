@@ -23,7 +23,8 @@ AnomalyKind = Literal[
 # What was done. The first seven are what the app has always recorded; the rest are the names #838 spec 6.1 lists, one per thing it
 # lists (names are the builder's, spec 6.5): `kept_aside` (damaged lines kept aside, 4.1, and a damaged database set kept aside by
 # `sqlite_open.move_database_aside`, 8.1, which writes it under kind `sqlite_integrity_fail`), the database actions (8.5 to 8.11), the
-# `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside (9.2) and the key restore (9.3). Nothing emits the
+# `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside (9.2), the key restore (9.3) and the records put back
+# from a log's daily copy (7.7). Nothing emits the
 # new names until the step that builds the thing they name.
 AnomalyAction = Literal[
     "restored_from_bak1",
@@ -52,6 +53,7 @@ AnomalyAction = Literal[
     "database_unfixable",
     "blob_moved_aside",
     "key_restored",
+    "records_put_back",
 ]
 LikelyCause = Literal["user_edit", "disk", "unknown"]
 
@@ -90,7 +92,7 @@ _DATABASE_ACTIONS = frozenset(
 # kind for one file inside seven days fire it; an acknowledgement names a file, so it clears every kind of that file's name.
 LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
-        "json_parse_error": _FILE_ACTIONS | {"voice_offered", "voice_answered"},
+        "json_parse_error": _FILE_ACTIONS | {"voice_offered", "voice_answered", "records_put_back"},
         "schema_mismatch": _FILE_ACTIONS,
         "sqlite_integrity_fail": frozenset({"alarmed_unrecoverable", "kept_aside"}) | _DATABASE_ACTIONS,
         "io_fault": frozenset({"alarmed_unrecoverable"}),

@@ -44,11 +44,12 @@ import logging
 import re
 import shutil
 import zlib
-from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections import deque
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from operator import itemgetter
 from pathlib import Path
 from typing import NamedTuple
 
@@ -62,9 +63,15 @@ from brain.health.json_io import (
     keep_lines_aside,
     write_jsonl,
 )
+from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault
 from brain.utils.atomic_write import BadContentError, fsync_dir, save_bytes_atomic
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
+from brain.utils.damaged_files import (
+    KeepAside,
+    is_fail_closed_jsonl,
+    keep_aside_decision,
+    link_aside,
+)
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import list_dir, replace_file, stat_path
 from brain.utils.log_throttle import warn_throttled
@@ -223,8 +230,13 @@ def rotate_age_archive_yearly(
     Defaults to ``"at"`` (the convention used by the supervisor's tick
     events); soul_audit uses ``"ts"`` so callers must pass that.
 
-    Malformed lines are skipped with a warning — the rotation must never
-    abort on one bad row. Lines without the timestamp field are bucketed
+    Malformed lines are warned about — the rotation must never abort on one
+    bad row — and handled as the JSONL pass handles them (``decide_lines``,
+    #838 4.2): the readable records of a NUL-damaged line are recovered, and
+    the original bytes of every line removed or replaced are kept aside before
+    the active log is rewritten (``keep_lines_aside``); if that fails the
+    rotation stops and the log is left alone. A line the parser cannot load
+    stays in the active log of a fail-closed file (#646, S75). Lines without the timestamp field are bucketed
     with the current year (treated as undated → kept in active).
 
     The active log is rewritten to contain only current-year entries.
@@ -255,17 +267,28 @@ def _rotate_yearly_locked(
     # Bucket entries by year. We read the whole file once into year buckets;
     # for soul_audit (low volume) this is fine, and the alternative
     # (multi-pass) is more complex than the file is worth.
+    from brain.health.jsonl_nul_repair import decide_lines  # lazy: that module imports this one
+
     by_year: dict[int, list[str]] = {}
     # RAISE: the active log is rewritten below from what was read, so a failed read must stop the
-    # rotation (and leave the log alone), never rewrite it with only the prefix. Corrupt lines are
-    # skipped with a warning by the module; the line text is kept exactly as read.
-    for line, entry in iter_jsonl_raw(log_path, recover=Recovery.RAISE):
-        year = _entry_year(entry, timestamp_field, fallback=current_year)
+    # rotation (and leave the log alone), never rewrite it with only the prefix. The line text is kept
+    # exactly as read.
+    lines = iter_jsonl_raw(log_path, recover=Recovery.RAISE, bad_lines=True)
+    # The pass's own line handling (#838 4.2, S75): the readable records of a NUL-damaged line take its place, and a line the
+    # parser cannot load stays in a fail-closed file.
+    plan = decide_lines([(line, entry is not None) for line, entry in lines], is_fail_closed_jsonl((log_path.name,)))
+    for line in plan.out:
+        entry = classify_line(line).data  # None: a line left in place, which stays in the active log
+        year = current_year if entry is None else _entry_year(entry, timestamp_field, fallback=current_year)
         by_year.setdefault(year, []).append(line)
 
     cold_years = sorted(y for y in by_year if y < current_year)
     if not cold_years:
         return []
+
+    # The rewrite below drops or replaces the damaged lines, so their bytes are kept aside first (#838 4.1). Both audit logs
+    # sit at the persona root.
+    keep_lines_aside(log_path, persona_dir or log_path.parent, plan.kept)
 
     # Write each cold-year archive atomically; one that already exists is merged into, never replaced.
     new_archives: list[Path] = []
@@ -380,6 +403,26 @@ def _read_stream(path: Path, *, gz: bool | None = None) -> _Stream:
     return _Stream(good, bad, None)
 
 
+def match_held[T](held: Sequence[T], offered: Sequence[T], keys: Sequence[Callable[[T], Hashable | None]]) -> list[int | None]:
+    """For each item of ``offered``, the index of the item of ``held`` that is the same record, or None when ``held`` lacks it.
+
+    Count-aware: a held item answers for one offered item, so two identical records need two. ``keys`` are tried in order over
+    all of ``offered`` (an earlier key's matches are never taken by a later one); a key that gives None matches nothing. The one
+    comparison of the yearly archive's merge and repair and of the daily copy of a log (#838 spec 7.7)."""
+    found: list[int | None] = [None] * len(offered)
+    taken: set[int] = set()
+    for key in keys:
+        free: dict[Hashable, deque[int]] = {}
+        for i, item in enumerate(held):
+            if i not in taken and (value := key(item)) is not None:
+                free.setdefault(value, deque()).append(i)
+        for j, item in enumerate(offered):
+            if found[j] is None and (value := key(item)) is not None and free.get(value):
+                found[j] = free[value].popleft()
+                taken.add(found[j])
+    return found
+
+
 def _load_archive(archive: Path) -> _Archive:
     """Read ``archive`` once. A damaged stream is merged in memory with the newest valid backup's rows (spec 9.1 (1)): the lines that
     still decompress first, then the backup's rows they lack, count-aware as the merge's rule is. The backup is the first of
@@ -392,7 +435,6 @@ def _load_archive(archive: Path) -> _Archive:
     if stream.error is None:
         return _Archive(stream.good, stream.bad, None, None, 0)
     rows = list(stream.good)
-    held = Counter(text for text, _record in stream.good)
     used: Path | None = None
     added = 0
     for backup in _backups(archive):
@@ -403,12 +445,10 @@ def _load_archive(archive: Path) -> _Archive:
         if copy.error is not None:
             continue
         used = backup
-        for text, record in copy.good:
-            if held[text] > 0:
-                held[text] -= 1
-            else:
-                rows.append((text, record))
-                added += 1
+        found = match_held(stream.good, copy.good, [itemgetter(0)])
+        missing = [row for row, i in zip(copy.good, found, strict=True) if i is None]
+        rows.extend(missing)
+        added = len(missing)
         break
     return _Archive(rows, stream.bad, stream.error, used, added)
 
@@ -555,13 +595,8 @@ def _merge_into_year_archive(archive_path: Path, new_lines: list[str], persona_d
     with _heal_guard(archive_path):
         a = _load_archive(archive_path) if stat_path(archive_path) is not None else None
         rows = [] if a is None else [text for text, _record in a.rows]
-        held = Counter(rows)
-        to_add: list[str] = []
-        for raw in new_lines:
-            if held[raw] > 0:
-                held[raw] -= 1
-            else:
-                to_add.append(raw)
+        found = match_held(rows, new_lines, [str])
+        to_add = [raw for raw, i in zip(new_lines, found, strict=True) if i is None]
         if a is not None and a.damaged:
             if persona_dir is None or not _may_repair(archive_path, persona_dir):
                 raise a.error or JsonFileError(archive_path, "line", "damaged lines and no persona folder to keep them in")

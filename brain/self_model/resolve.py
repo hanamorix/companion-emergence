@@ -37,6 +37,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from brain import dev_constants
 from brain.health.json_io import read_json, write_json
 from brain.self_model.gap import Gap
 from brain.utils.file_lock import LockTimeoutError, locked_within
@@ -78,7 +79,17 @@ def load_audit(persona_dir: Path) -> dict:
 
 
 def _save_audit(persona_dir: Path, audit: dict) -> None:
-    write_json(_audit_path(persona_dir), audit, indent=None, fsync=False, on_error="log")
+    # The chain (#838 7.7) makes this save take the file's heal lock, which waits without a bound. Accepted: only a save
+    # or a heal of this one file takes it, and the saves already take turns under the counter's own (bounded) lock.
+    write_json(
+        _audit_path(persona_dir),
+        audit,
+        indent=None,
+        fsync=False,
+        on_error="log",
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=persona_dir,
+    )
 
 
 def _increment(persona_dir: Path, key: str) -> None:
@@ -89,8 +100,6 @@ def _increment(persona_dir: Path, key: str) -> None:
     here) never nests one lock path inside itself. The wait is bounded like the state's (``SELF_MODEL_LOCK_WAIT_S``):
     a counter must never hang a chat turn, so a lock that does not come drops this one count, with a throttled warning.
     """
-    from brain import dev_constants
-
     try:
         with locked_within(_audit_path(persona_dir), dev_constants.SELF_MODEL_LOCK_WAIT_S):
             audit = load_audit(persona_dir)

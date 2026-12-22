@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from brain.memory.store import MemoryStore
 
+from brain import dev_constants
 from brain.health.json_io import (
     JsonFileError,
     Recovery,
@@ -284,5 +285,12 @@ def _build_text(old_text: str, content: str) -> str:
 
 
 def _save_candidates(candidates_path: Path, records: list[dict]) -> None:
-    """Atomic write of soul_candidates.jsonl (the caller holds the file lock)."""
-    write_jsonl(candidates_path, records, fsync=False, nonfinite="null")
+    """Atomic write of soul_candidates.jsonl with the shared backup chain (#838 7.7); the caller holds the file lock."""
+    write_jsonl(
+        candidates_path,
+        records,
+        fsync=False,
+        nonfinite="null",
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=candidates_path.parent,
+    )

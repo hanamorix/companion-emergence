@@ -1567,6 +1567,13 @@ def _stream_raw(
             wrapper.detach()
 
 
+def split_jsonl(raw: bytes, source: Path) -> list[tuple[str, dict | None]]:
+    """``(line_text, record)`` for every line of JSONL bytes already in hand, as ``iter_jsonl_raw(bad_lines=True)`` yields a file's
+    (a bad line, a line the parser cannot load included, has record None; blank lines are left out). ``source`` names the file in
+    the bad-line warning."""
+    return list(_stream_raw(io.BytesIO(raw), source, False, True))
+
+
 def _damaged_lines_name(path: Path) -> str:
     """The name of a log's kept-aside lines file (spec 4.1): ``<stem>.damaged.jsonl`` for ``<stem>.jsonl``, and
     ``<file>.damaged.jsonl`` for a rotated ``<stem>.jsonl.N`` (so ``x.jsonl.2`` gives ``x.jsonl.2.damaged.jsonl``)."""
@@ -2020,13 +2027,20 @@ def rewrite_jsonl_lines(path: Path | str, lines: Iterable[str]) -> bool:
     this rewrite.
     """
     path = _as_path(path)
+    data = jsonl_lines_bytes(lines)
+    st = stat_path(path)
+    if st is None:
+        return False
+    write_jsonl_bytes(path, data, mode=st.mode)
+    return True
+
+
+def jsonl_lines_bytes(lines: Iterable[str]) -> bytes:
+    """``lines`` (text as :func:`iter_jsonl_raw` yields it) as the bytes of a JSONL file, each followed by a newline:
+    ``encode("utf-8", "surrogateescape")`` gives back the original bytes. A line that holds a newline raises ``ValueError``."""
     body = []
     for line in lines:
         if "\n" in line:
             raise ValueError("a line to write holds a newline")
         body.append(line + "\n")
-    st = stat_path(path)
-    if st is None:
-        return False
-    write_jsonl_bytes(path, "".join(body).encode("utf-8", "surrogateescape"), mode=st.mode)
-    return True
+    return "".join(body).encode("utf-8", "surrogateescape")

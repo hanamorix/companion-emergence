@@ -72,6 +72,7 @@ def test_alarm_entry_is_frozen() -> None:
 # 6.1's list, one item to the (kind, action) pairs that name it (the names are the builder's, spec 6.5)
 SPEC_6_1 = {
     "I/O fault": [("io_fault", "alarmed_unrecoverable")],
+    "records put back from a daily copy": [("json_parse_error", "records_put_back")],
     "keep-aside": [("json_parse_error", "kept_aside")],
     "database restore": [("sqlite_integrity_fail", "database_restored")],
     "replay": [("sqlite_integrity_fail", "database_replayed")],

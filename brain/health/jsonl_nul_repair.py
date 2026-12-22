@@ -194,7 +194,7 @@ class _Plan:
     out: list[str]  # the file's lines after the pass, in order
 
 
-def _decide(lines: list[tuple[str, bool]], failclosed: bool) -> _Plan:
+def decide_lines(lines: list[tuple[str, bool]], failclosed: bool) -> _Plan:
     """What the pass does to a file read as ``(text, is_good)`` pairs: good lines stay; a damaged line is cleared of NUL bytes where
     it has them, and kept aside (whole), its readable pieces taking its place; a line the parser cannot load stays where it is in a
     fail-closed file."""
@@ -329,7 +329,7 @@ def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[
                 # [#838 B7 S14M] accepted edge (P4): the whole file is read into memory here (E9): one 7.5 MB file took 3.2 s and
                 # about 24 MB more at peak, measured on an SSD only; the hard-disk figure is not measured. It runs in the
                 # background at quiet moments only.
-                plan = _decide(_read(path), failclosed)
+                plan = decide_lines(_read(path), failclosed)
             if not plan.kept:
                 return "clean", 0  # only lines the pass leaves in place (#646), or the damage went while we waited
             try:
@@ -338,7 +338,7 @@ def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[
                 rowed = True  # keep_lines_aside rows its own I/O faults (its refusal of a file outside the persona folder is unreachable here)
                 raise
             with _locked(path, parts):
-                again = _decide(_read(path), failclosed)
+                again = decide_lines(_read(path), failclosed)
                 if not again.kept:
                     return "clean", 0  # nothing left to move, or the file is gone: nothing is written (a deleted file is not recreated)
                 if Counter(text for _p, text in again.kept) - Counter(text for _p, text in plan.kept):
