@@ -22,6 +22,16 @@ function renderStep(chatModel: string, overrides: Partial<Parameters<typeof Step
   return props;
 }
 
+describe("StepVoiceTemplate starter names", () => {
+  afterEach(cleanup);
+
+  it("sends the example template's own name, not one persona's (#853)", () => {
+    const p = renderStep("");
+    fireEvent.click(screen.getByText("Original Brain example"));
+    expect(p.onTemplateChange).toHaveBeenCalledWith("example");
+  });
+});
+
 describe("StepVoiceTemplate — optional Claude model (#441)", () => {
   afterEach(cleanup);
 

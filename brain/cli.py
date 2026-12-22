@@ -45,6 +45,7 @@ from brain.persona_config import PersonaConfig
 from brain.search.factory import get_searcher
 from brain.setup import (
     VOICE_TEMPLATES,
+    current_voice_template_name,
     install_voice_template,
     validate_persona_name,
     write_persona_config,
@@ -2737,6 +2738,7 @@ def _init_handler(args: argparse.Namespace) -> int:
         for key, desc in VOICE_TEMPLATES.items():
             print(f"  {key}: {desc}")
         voice_template = _prompt("voice template", default="default")
+    voice_template = current_voice_template_name(voice_template)
     if voice_template not in VOICE_TEMPLATES:
         print(
             f"error: unknown voice template {voice_template!r} — must be "
@@ -2820,10 +2822,8 @@ def _init_handler(args: argparse.Namespace) -> int:
         model_saved = _init_save_model(model)
     if voice_path is not None:
         print(f"  - {voice_path.name}: copied from '{voice_template}' template")
-        if voice_template == "nell-example":
-            print(
-                "    edit it before chatting — replace Nell-specific identity content with your own"
-            )
+        if voice_template == "example":
+            print("    edit it before chatting: replace the example identity content with your own")
     else:
         print("  - voice.md: not written; framework's DEFAULT_VOICE_TEMPLATE applies on first chat")
     if migrate_from:
@@ -3092,6 +3092,7 @@ def _build_parser() -> argparse.ArgumentParser:
     init_sub.add_argument(
         "--voice-template",
         default=None,
+        type=current_voice_template_name,  # runs before the choices check, so a former name is accepted
         choices=sorted(VOICE_TEMPLATES.keys()),
         help="Voice.md starter. Prompts if omitted.",
     )
