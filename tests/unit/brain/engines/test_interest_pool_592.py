@@ -94,8 +94,9 @@ def _chat_memory(content: str, *, created_at: datetime | None = None) -> Memory:
         tags=["auto_ingest", "conversation", "fact"],
         metadata={"source_summary": "conversation:sess-592"},
     )
-    if created_at is not None:
-        mem.created_at = created_at
+    # Default: a minute ago, after the last tick and before this one. The bump's window ends at the tick's start, and
+    # Windows' ~15 ms clock can give a row made just before run_tick the tick's own timestamp.
+    mem.created_at = created_at or datetime.now(UTC) - timedelta(minutes=1)
     return mem
 
 
@@ -210,18 +211,21 @@ def test_research_tangent_becomes_researchable_through_the_heartbeat(
         ("the stars were out", True),  # a plural is the same word
         ("a star, low on the horizon", True),
         ("we kept talking about the night sky", True),  # a keyword of several words matches them in a row
-        ("the sky at night", False),
+        ("the sky at night, starting late", False),  # neither "night sky" in a row nor "star" as a word
         ("the night skyline", False),
     ],
 )
 def test_the_bump_matches_whole_words_not_substrings(tmp_path: Path, content: str, bumped: bool) -> None:
-    """ToT's review of #887: the bump was a substring test, so a keyword hit inside any longer word ("star" in "start")."""
+    """ToT's review of #887: the bump was a substring test, so a keyword hit inside any longer word ("star" in "start").
+
+    The memory is written straight to the store (a direct write the created-since-last-tick window sees), so each
+    no-bump case also fails on main's substring match."""
     _setup(tmp_path, [_interest("i1", "star charts", 5.0, ["star", "night sky"])])
     store = MemoryStore(tmp_path / "memories.db")
     hm = HebbianMatrix(":memory:")
     try:
         _set_last_tick(tmp_path, datetime.now(UTC) - timedelta(hours=1))
-        route_write(store, _chat_memory(content), source="ingest")
+        store.create(_chat_memory(content), fold=False)
 
         result = _engine(tmp_path, store, hm, FakeProvider()).run_tick(trigger="manual", dry_run=False)
 
@@ -291,6 +295,10 @@ def test_a_memory_committed_from_the_queue_bumps_once_not_every_tick(tmp_path: P
         hm.close()
 
 
+@pytest.mark.no_base_failure(
+    reason="guards the double count #887's first commit introduced by moving the bump after the gate; main bumps "
+    "before the gate, so it cannot count a row the gate touches twice"
+)
 def test_a_memory_the_gate_touches_mid_tick_bumps_once_across_ticks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
