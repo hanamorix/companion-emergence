@@ -384,7 +384,7 @@ def _read_stream(path: Path, *, gz: bool | None = None) -> _Stream:
     an empty stream without an error, which would rewrite a forever archive as empty. ``recover=RAISE`` is used so the lines read
     before the error stay in hand (the result the spec's ``DEFAULT`` read gives) while the error itself is seen."""
     st = stat_path(path)
-    if st is not None and st.size == 0:
+    if st is not None and st.is_file and st.size == 0:  # Windows gives a folder size 0; that one cannot be read (2.3)
         return _Stream([], [], JsonFileError(path, "io", "the file is zero bytes long"))
     good: list[tuple[str, dict]] = []
     bad: list[tuple[int, str]] = []

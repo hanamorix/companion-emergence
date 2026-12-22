@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
+from brain.health import log_rotation
 from brain.health.daily_copy import run_daily_copies
 from brain.health.jsonl_reader import UnloadableJsonlLineError
 from brain.health.log_rotation import rotate_age_archive_yearly
@@ -208,13 +209,22 @@ def test_lost_records_are_put_back_and_the_old_copy_kept(persona, name, before, 
     assert (log.read_bytes(), _actions(persona), len(_kept(persona, name))) == (_body(*expected), rows, 1)
 
 
-@pytest.mark.parametrize("unreadable", ["log", "copy", "archive"])
-def test_a_file_that_cannot_be_read_changes_nothing_and_the_other_logs_go_on(persona, unreadable):
+@pytest.mark.parametrize("unreadable", ["log", "copy", "archive", "archive-sized-zero"])
+def test_a_file_that_cannot_be_read_changes_nothing_and_the_other_logs_go_on(persona, monkeypatch, unreadable):
     log, copy = persona / "soul_audit.jsonl", _copy_of(persona, "soul_audit.jsonl")
     log.write_bytes(_body(ONE, TWO))
     run_daily_copies(persona)
     log.write_bytes(_body(ONE))  # TWO looks lost
     # a folder in a file's place: it is there and cannot be read
+    if unreadable == "archive-sized-zero":  # as Windows stats a folder
+        real = log_rotation.stat_path
+
+        def sized(path):
+            st = real(path)
+            return st._replace(size=0) if st is not None and st.is_dir else st
+
+        monkeypatch.setattr(log_rotation, "stat_path", sized)
+        unreadable = "archive"
     broken = {"log": log, "copy": copy, "archive": persona / "soul_audit.2025.jsonl.gz"}[unreadable]
     if broken.exists():
         broken.unlink()
