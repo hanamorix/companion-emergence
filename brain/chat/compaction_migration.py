@@ -114,6 +114,9 @@ def _drain_session(
     summary — never the whole backlog. Returns True iff drained (no transient miss
     / ceiling / error).
     """
+    # Before it is judged to have nothing to fold: lost turns come back first, and a conversation that waits is not drained.
+    if isinstance(keep_damaged_turns_aside(persona_dir, session_id), NotNow):
+        return False
     cursor = read_cursor(persona_dir, session_id)
     if cursor is None:
         # Nothing extracted yet → genuinely nothing foldable; a drained no-op.
@@ -156,7 +159,7 @@ def _drain_session(
             result.total_compacted += res.compacted_n
             continue
         if res.reason not in _DRAINED_REASONS:
-            # locked / archive_failed → transient: stop, withhold marker, retry.
+            # locked / not_now / archive_failed: stop, withhold marker, retry at the next start.
             return False
         # nothing_aged for this cohort (an empty step) → continue to the next.
     return True

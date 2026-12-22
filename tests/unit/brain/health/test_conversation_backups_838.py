@@ -221,6 +221,12 @@ def _segment_folder(persona: Path, sid: str = SID) -> str:
     return f"archived_conversations/{sid}.000.jsonl"
 
 
+def _copy_folder(persona: Path) -> str:
+    """A folder where the buffer's copy is read. Returns its persona-relative path."""
+    (persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl").mkdir(parents=True)
+    return f"backups/active_conversations/{SID}.jsonl"
+
+
 def _rows(persona: Path) -> list[dict]:
     log = persona / dev_constants.HEARTBEAT_LOG_NAME
     if not log.exists():
@@ -261,54 +267,85 @@ def _backlog(persona: Path) -> None:
     run_backlog_migration(persona, provider=_Provider())
 
 
-# Each path that rewrites, rolls over or closes a conversation, and whether it changes this small one when nothing is held.
+# Each path that rewrites, rolls over or closes a conversation.
 PATHS = {
-    "tick": (_tick, False),
-    "weekly-rollover": (_weekly, True),
-    "launch-rollover": (_stale, True),
-    "reply-fold": (_reply_fold, True),
-    "compaction": (_compact, True),
-    "cascade": (_cascade, True),
-    "compact-history": (_history, False),
-    "sections-migration": (_sections, True),
-    "backlog-migration": (_backlog, False),
-    "close": (_close, True),
-    "ghost": (lambda p: _delete_ghost_buffer(p, SID), False),
+    "tick": _tick,
+    "weekly-rollover": _weekly,
+    "launch-rollover": _stale,
+    "reply-fold": _reply_fold,
+    "compaction": _compact,
+    "cascade": _cascade,
+    "compact-history": _history,
+    "sections-migration": _sections,
+    "backlog-migration": _backlog,
+    "close": _close,
+    "ghost": lambda p: _delete_ghost_buffer(p, SID),
 }
+
+# More turns than the 40 a fold keeps, all extracted and days old, so that every path but the ghost clean-up rewrites them.
+LONG = (SUMMARY, *[_row(f"turn {i}", i) for i in range(1, 46)])
+
+
+def _long_conversation(persona: Path, path: str) -> tuple[dict, ...]:
+    rows = (SUMMARY,) if path == "ghost" else LONG
+    _write(persona, *rows)
+    write_cursor(persona, SID, LONG[-1]["ts"])
+    return rows
 
 
 @pytest.mark.parametrize("path", PATHS)
 def test_a_path_leaves_a_conversation_it_cannot_judge(persona: Path, path: str) -> None:
-    rows = () if path == "ghost" else (SUMMARY, ONE, TWO, THREE, FOUR)
-    _write(persona, *rows)
-    write_cursor(persona, SID, FOUR["ts"])
-    segment = _segment_folder(persona)
+    rows = _long_conversation(persona, path)
+    if path == "ghost":
+        rows = ()
+        _write(persona)
+    unreadable = _copy_folder(persona)  # only the daily step reads the copy: nothing else stops the path
 
-    PATHS[path][0](persona)
+    PATHS[path](persona)
 
     assert _buffer(persona).read_bytes() == _body(*rows)
     assert list_active_sessions(persona) == [SID]
-    assert _held_reports(persona) == [segment]
+    assert _held_reports(persona) == [unreadable]
     assert not list((persona / "archived_conversations").glob(".*_migrated"))
 
 
 @pytest.mark.parametrize("path", PATHS)
 def test_a_path_puts_a_lost_summary_back_before_it_goes_on(persona: Path, path: str) -> None:
-    rewrites = PATHS[path][1]
-    rows = (SUMMARY,) if path == "ghost" else (SUMMARY, ONE, TWO, THREE, FOUR)
-    _write(persona, *rows)
-    write_cursor(persona, SID, FOUR["ts"])
+    rows = _long_conversation(persona, path)
     run_daily_copies(persona)
     _write(persona, *rows[1:])  # the summary is lost
 
-    PATHS[path][0](persona)
+    PATHS[path](persona)
 
     assert _actions(persona).count("records_put_back") == 1
     assert _held_reports(persona) == []
     changed = not _buffer(persona).exists() or _buffer(persona).read_bytes() != _body(*rows)
-    assert changed is rewrites
-    if path == "ghost":
-        assert _buffer(persona).exists()
+    assert changed is (path != "ghost")
+
+
+def test_a_backlog_migration_with_nothing_to_fold_is_not_finished_while_a_conversation_waits(persona: Path) -> None:
+    _write(persona, ONE)  # no cursor: nothing could be folded
+    _segment_folder(persona)
+
+    assert run_backlog_migration(persona, provider=_Provider()).marker_written is False
+
+
+@pytest.mark.parametrize("folder", ["active_conversations", "archived_conversations"])
+def test_a_conversation_folder_linked_elsewhere_is_backed_up_and_shortened(
+    persona: Path, tmp_path: Path, requires_symlinks, folder: str
+) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    if (persona / folder).exists():
+        (persona / folder).rmdir()
+    (persona / folder).symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    _write(persona, SUMMARY, ONE, TWO, THREE, FOUR)
+    append_archive(persona, SID, [_row("earlier", 0)])
+
+    _compact(persona)
+
+    assert "one" not in _texts(persona)
+    assert _held_reports(persona) == []
+    assert (persona / dev_constants.BACKUPS_DIRNAME / folder).is_dir()
 
 
 @pytest.mark.parametrize("cause", ["live", "copy", "segment", "pointer", "successor", "folder", "file-over-busy"])
@@ -632,3 +669,4 @@ def test_the_ghost_clean_up_deletes_only_a_really_empty_buffer(persona: Path, le
     _delete_ghost_buffer(persona, SID)
 
     assert _buffer(persona).exists() is stays
+    assert (persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl").exists() is copied

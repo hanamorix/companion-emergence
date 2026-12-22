@@ -49,7 +49,6 @@ from __future__ import annotations
 
 import itertools
 import logging
-import os
 from collections import deque
 from collections.abc import Callable, Hashable, Sequence
 from contextlib import nullcontext
@@ -80,7 +79,7 @@ from brain.ingest.buffer import (
     turn_identity,
 )
 from brain.utils.atomic_write import save_bytes_atomic
-from brain.utils.damaged_files import is_fail_closed_jsonl, link_aside, relative_to_persona
+from brain.utils.damaged_files import is_fail_closed_jsonl, link_aside
 from brain.utils.file_ops import (
     list_dir,
     make_dirs,
@@ -162,18 +161,32 @@ def run_daily_copies(persona_dir: Path) -> None:
 
 def _note(persona_dir: Path, sid: str) -> str | None:
     """:data:`NOT_SHORTENED` for a conversation with a live buffer; an ended one is not shortened anyway."""
-    return NOT_SHORTENED if os.path.exists(persona_dir / ACTIVE_FOLDER / f"{sid}.jsonl") else None
+    return NOT_SHORTENED if _there(persona_dir / ACTIVE_FOLDER / f"{sid}.jsonl") else None
 
 
 def _at_fault(exc: BaseException, path: Path) -> Path:
     """The file or folder ``exc`` names, when it is there; else ``path``, the one being looked at (a temp file is gone by now)."""
     name = getattr(exc, "path", None) or getattr(exc, "filename", None)
-    return Path(name) if name is not None and os.path.exists(name) else path
+    return Path(name) if name is not None and _there(Path(name)) else path
+
+
+def _there(path: Path) -> bool:
+    """Whether ``path`` exists; one that cannot be looked at does."""
+    try:
+        return stat_path(path) is not None
+    except OSError:
+        return True
+
+
+def _relative(persona_dir: Path, path: Path) -> Path:
+    """``path``, built from ``persona_dir``, as spelled below it. No link is followed: a conversation folder linked to another
+    place is backed up and judged like any other."""
+    return path.relative_to(persona_dir)
 
 
 def _held(persona_dir: Path, path: Path, exc: BaseException, note: str | None) -> NotNow:
     """Report that ``path`` is at fault and return the answer that names it."""
-    relative = relative_to_persona(persona_dir, path).as_posix()
+    relative = _relative(persona_dir, path).as_posix()
     report_io_fault(persona_dir, path, exc, file=None if note is None else relative, note=note)
     return NotNow(relative)
 
@@ -214,7 +227,7 @@ def _settle_file(
     except Exception as exc:  # noqa: BLE001 - one file never stops the others, nor the compaction after this step
         logger.exception("daily copy: %s failed", path.name)
         if note is None:
-            return NotNow(relative_to_persona(persona_dir, path).as_posix()), False
+            return NotNow(_relative(persona_dir, path).as_posix()), False
         return _held(persona_dir, path, exc, note), False
     return (None if done else NotNow(None)), False
 
@@ -397,8 +410,8 @@ def daily_copy(
     only when the file does not hold every record of the copy; ``head`` marks the row that stands first and whose text the app
     replaces, so only its absence from an existing file counts. Raises ``OSError`` when the file, the copy or a moved line's file
     cannot be read or written."""
-    relative = relative_to_persona(persona_dir, path)
-    copy = persona_dir / dev_constants.BACKUPS_DIRNAME / relative
+    relative = _relative(persona_dir, path)
+    copy =persona_dir / dev_constants.BACKUPS_DIRNAME / relative
     copy_st, live_st = stat_path(copy), stat_path(path)
     if copy_st is not None and live_st is not None and (live_st.size, live_st.mtime_ns) == (copy_st.size, copy_st.mtime_ns):
         return True
@@ -407,7 +420,7 @@ def daily_copy(
         data, key = read_bytes_stat(path)  # the bytes judged are the bytes copied; the time is the one they were read at
         live = (data, key[1], live_st.mode)
     if copy_st is None:
-        if live is not None:
+        if live is not None and live[0]:  # an empty file holds nothing to lose: no copy of it is made
             _write_copy(copy, *live)
         return True
     copy_data = read_bytes_stat(copy)[0]
@@ -469,7 +482,7 @@ def _put_back(
     ``lock_held``) is not taken again; a held append lock counts as held also where the filesystem refuses locks and
     ``session_append_lock`` runs on without it, as every append does there."""
     moved = cache(moved)  # read once under the locks: a chat turn may be waiting for them
-    parts = relative_to_persona(persona_dir, path).parts
+    parts = _relative(persona_dir, path).parts
     with nullcontext(True) if marker_held else compaction_marker(persona_dir, parts) as free:
         if not free:
             logger.info("daily copy: %s is being compacted, the put-back waits for the next run", path.name)
