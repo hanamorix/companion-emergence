@@ -282,22 +282,62 @@ class InterestSet:
 
 
 _KEYWORD_MAX = 5
-_KEYWORD_MIN_LEN = 4  # the bump matches by substring: a 3-letter word ("sea", "art") would hit inside longer words
 # Letter runs: splits hyphens and possessives ("lighthouse-keepers", "maine's"). Pinned in the vocabulary bypass guard.
 _WORD = re.compile(r"[^\W\d_]+")
+
+# Words a topic is phrased with that say nothing about what it is about, on top of the recall stopwords (articles,
+# pronouns, auxiliaries, prepositions, conjunctions). A keyword is matched against every new chat memory, so one of
+# these would bump its interest on nearly any conversation (#887 review): question words, place and time adverbs,
+# degree and quantity words, negation, and the light verbs topics are phrased with ("what happens when", "why we see").
+_TOPIC_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        "how", "when", "where", "why", "wherever", "whenever", "however",
+        "here", "there", "then", "now", "today", "ever", "never", "always", "often", "sometimes", "still", "again",
+        "once", "already", "soon", "later",
+        "more", "most", "less", "least", "much", "many", "few", "fewer", "lot", "lots", "very", "too", "also", "just",
+        "really", "quite", "rather", "even", "almost", "enough", "else", "instead", "not",
+        "thing", "things", "something", "anything", "everything", "nothing", "someone", "anyone", "everyone",
+        "way", "ways", "kind", "kinds", "sort", "one", "ones",
+        "like", "get", "gets", "got", "getting", "make", "makes", "made", "making", "go", "goes", "went", "going",
+        "come", "comes", "came", "take", "takes", "took", "see", "sees", "saw", "seen",
+        "happen", "happens", "happened", "become", "becomes", "became", "seem", "seems", "use", "used", "using",
+    }
+)
+
+
+def text_words(text: str) -> tuple[str, ...]:
+    """A text's words, casefolded, in order: what `keyword_in_words` matches a keyword against."""
+    return tuple(_WORD.findall(text.casefold()))
+
+
+def keyword_in_words(keyword: str, words: tuple[str, ...]) -> bool:
+    """True when ``keyword`` appears in ``words`` (from `text_words`) as whole words, its last word also as a plural.
+
+    Whole words, not a substring (#887 review): "star" must not hit inside "start". A keyword of several words
+    ("night sky") matches them in a row. The plural allowance is an "s"/"es" ending on the last word only.
+    """
+    kw = text_words(keyword)
+    if not kw:
+        return False
+    head, last, n = list(kw[:-1]), kw[-1], len(kw)
+    return any(
+        list(words[i : i + n - 1]) == head and words[i + n - 1] in (last, last + "s", last + "es")
+        for i in range(len(words) - n + 1)
+    )
 
 
 def derive_topic_keywords(topic: str) -> tuple[str, ...]:
     """Keywords for an interest that was given none: the topic's content words, lowercased, in order, at most five.
 
     Mechanical, no model call (#592). Without keywords the heartbeat's bump can never raise an interest's pull, so a
-    research tangent would sit at its seed pull, below the research threshold, for good.
+    research tangent would sit at its seed pull, below the research threshold, for good. No length floor: the bump
+    matches whole words (`keyword_in_words`), so a short word ("sea") does not hit inside a longer one ("season").
     """
     from brain.memory.recall_stopwords import RECALL_STOPWORDS
 
     out: list[str] = []
     for word in _WORD.findall(topic.casefold()):
-        if len(word) < _KEYWORD_MIN_LEN or word in RECALL_STOPWORDS or word in out:
+        if word in RECALL_STOPWORDS or word in _TOPIC_FUNCTION_WORDS or word in out:
             continue
         out.append(word)
         if len(out) == _KEYWORD_MAX:

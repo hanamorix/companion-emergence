@@ -131,6 +131,23 @@ def test_spawn_interest_with_no_keywords_derives_them_from_the_topic() -> None:
     assert len(kws) <= 5
 
 
+@pytest.mark.parametrize(
+    ("topic", "expected"),
+    [
+        ("what happens to memory when we sleep", ("memory", "sleep")),
+        ("where rivers go underground", ("rivers", "underground")),
+        ("why there are more stars than we see", ("stars",)),
+        ("the sea and its art", ("sea", "art")),
+    ],
+)
+def test_derived_keywords_leave_out_words_that_match_any_conversation(topic: str, expected: tuple[str, ...]) -> None:
+    """ToT's review of #887: "when", "where", "there", "more" would bump an interest on nearly any chat. Short content
+    words stay: the match is by whole word, so "sea" no longer needs a length floor to keep it out of "season"."""
+    from brain.engines._interests import derive_topic_keywords
+
+    assert derive_topic_keywords(topic) == expected
+
+
 def test_research_tangent_becomes_researchable_through_the_heartbeat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -181,6 +198,35 @@ def test_research_tangent_becomes_researchable_through_the_heartbeat(
 
         assert fired == [None, "lighthouse keepers"]
         assert _pull(tmp_path, "lighthouse keepers") == pytest.approx(6.0)
+    finally:
+        store.close()
+        hm.close()
+
+
+@pytest.mark.parametrize(
+    ("content", "bumped"),
+    [
+        ("let's start over tomorrow", False),  # "star" inside "start": not a mention
+        ("the stars were out", True),  # a plural is the same word
+        ("a star, low on the horizon", True),
+        ("we kept talking about the night sky", True),  # a keyword of several words matches them in a row
+        ("the sky at night", False),
+        ("the night skyline", False),
+    ],
+)
+def test_the_bump_matches_whole_words_not_substrings(tmp_path: Path, content: str, bumped: bool) -> None:
+    """ToT's review of #887: the bump was a substring test, so a keyword hit inside any longer word ("star" in "start")."""
+    _setup(tmp_path, [_interest("i1", "star charts", 5.0, ["star", "night sky"])])
+    store = MemoryStore(tmp_path / "memories.db")
+    hm = HebbianMatrix(":memory:")
+    try:
+        _set_last_tick(tmp_path, datetime.now(UTC) - timedelta(hours=1))
+        route_write(store, _chat_memory(content), source="ingest")
+
+        result = _engine(tmp_path, store, hm, FakeProvider()).run_tick(trigger="manual", dry_run=False)
+
+        assert result.interests_bumped == int(bumped)
+        assert _pull(tmp_path, "star charts") == pytest.approx(5.5 if bumped else 5.0)
     finally:
         store.close()
         hm.close()
@@ -239,6 +285,40 @@ def test_a_memory_committed_from_the_queue_bumps_once_not_every_tick(tmp_path: P
 
         assert engine.run_tick(trigger="manual", dry_run=False).interests_bumped == 1
         assert engine.run_tick(trigger="manual", dry_run=False).interests_bumped == 0
+        assert _pull(tmp_path, "lispector") == pytest.approx(5.5)
+    finally:
+        store.close()
+        hm.close()
+
+
+def test_a_memory_the_gate_touches_mid_tick_bumps_once_across_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ToT's review of #887: a recalled memory's queued re-appraisal makes the gate move its created_at to now, after the
+    tick started. The bump's window must end at the tick's start, or the row counts in this tick and again in the next."""
+    from brain.engines.consolidation import Reappraisal
+    from brain.memory.pending import PendingQueue
+    from tests.unit.brain.emotion._engine_support import make_live
+
+    monkeypatch.setattr(
+        "brain.engines.consolidation._make_haiku_reappraiser",
+        lambda sessions, persona_dir=None: lambda memory: Reappraisal(importance=memory.importance),
+    )
+    make_live(tmp_path, datetime(2030, 1, 1, tzinfo=UTC))
+    _setup(tmp_path, [_interest("i1", "lispector", 5.0, ["lispector"])])
+    store = MemoryStore(tmp_path / "memories.db")
+    hm = HebbianMatrix(":memory:")
+    try:
+        old = _chat_memory("we talked about lispector", created_at=datetime.now(UTC) - timedelta(days=30))
+        store.create(old, fold=False)
+        _set_last_tick(tmp_path, datetime.now(UTC) - timedelta(minutes=15))
+        PendingQueue(tmp_path).enqueue_reappraisal(old.id, source="recall")
+        engine = _engine(tmp_path, store, hm, FakeProvider())
+
+        bumped = [engine.run_tick(trigger="manual", dry_run=False).interests_bumped for _ in range(3)]
+
+        assert store.get(old.id, bump=False).created_at > datetime.now(UTC) - timedelta(minutes=5)  # the gate touched it
+        assert sum(bumped) == 1, bumped
         assert _pull(tmp_path, "lispector") == pytest.approx(5.5)
     finally:
         store.close()

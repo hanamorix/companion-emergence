@@ -820,7 +820,13 @@ class HeartbeatEngine:
         if self.interests_path is None:
             return 0
 
-        from brain.engines._interests import InterestSet, derive_topic_keywords, interests_lock
+        from brain.engines._interests import (
+            InterestSet,
+            derive_topic_keywords,
+            interests_lock,
+            keyword_in_words,
+            text_words,
+        )
         from brain.utils.memory import is_conversation_derived, list_conversation_memories
 
         # Pass 2's spawn runs on its own thread: the read..save is one locked step (no model call inside it).
@@ -830,13 +836,17 @@ class HeartbeatEngine:
                 return 0
 
             all_convos = list_conversation_memories(self.store, active_only=True, limit=50)
-            recent = [m for m in all_convos if m.created_at >= state.last_tick_at]
+            # The window ends at this tick's start (`now`, saved as the next tick's last_tick_at). A row written or touched
+            # during the tick (the gate's re-appraisal write-back moves created_at to the moment it runs) falls in the next
+            # tick's window, once; without the end it counted in this tick and the next.
+            recent = [m for m in all_convos if state.last_tick_at <= m.created_at < now]
             seen = {m.id for m in recent}
             for mid in committed_ids:
                 if mid in seen:
                     continue
                 mem = self.store.get(mid, bump=False)  # bump=False: reading it here is not a recall
-                if mem is not None and mem.active and is_conversation_derived(mem):
+                # created_at at or after `now`: the next tick's window counts it, so it is left for that tick.
+                if mem is not None and mem.active and is_conversation_derived(mem) and mem.created_at < now:
                     recent.append(mem)
                     seen.add(mid)
             if not recent:
@@ -845,13 +855,13 @@ class HeartbeatEngine:
             touched: set[str] = set()
             current = interests
             for mem in recent:
-                content_lower = mem.content.lower()
+                words = text_words(mem.content)
                 for interest in current.interests:
                     if interest.topic in touched:
                         continue
                     # An interest saved with no keywords (research tangents before #592) matches its topic's words.
                     for kw in interest.related_keywords or derive_topic_keywords(interest.topic):
-                        if kw.lower() in content_lower:
+                        if keyword_in_words(kw, words):  # whole words: "star" is not in "start" (#887 review)
                             current = current.bump(
                                 interest.topic,
                                 amount=config.interest_bump_per_match,
