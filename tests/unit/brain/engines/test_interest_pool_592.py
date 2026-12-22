@@ -139,6 +139,11 @@ def test_spawn_interest_with_no_keywords_derives_them_from_the_topic() -> None:
         ("where rivers go underground", ("rivers", "underground")),
         ("why there are more stars than we see", ("stars",)),
         ("the sea and its art", ("sea", "art")),
+        ("let's map the tides", ("map", "tides")),
+        # A piece of a possessive ("s") would match "it's" and "that's" in any chat.
+        ("Maine's lighthouse keepers", ("maine", "lighthouse", "keepers")),
+        ("why cats don\u2019t swim", ("cats", "swim")),  # a contraction is a function word
+        ("3D maps of world war 2 in 1944", ("3d", "maps", "world", "war", "1944")),  # digits count; a lone "2" says nothing
     ],
 )
 def test_derived_keywords_leave_out_words_that_match_any_conversation(topic: str, expected: tuple[str, ...]) -> None:
@@ -219,6 +224,7 @@ _STILL_MATCHES = pytest.mark.no_base_failure(
         pytest.param("we kept talking about the night sky", True, marks=_STILL_MATCHES),
         ("the sky at night, starting late", False),  # neither "night sky" in a row nor "star" as a word
         ("the night skyline", False),
+        pytest.param("reading 1984 again", True, marks=_STILL_MATCHES),  # a number is a word too
     ],
 )
 def test_the_bump_matches_whole_words_not_substrings(tmp_path: Path, content: str, bumped: bool) -> None:
@@ -226,7 +232,7 @@ def test_the_bump_matches_whole_words_not_substrings(tmp_path: Path, content: st
 
     The memory is written straight to the store (a direct write the created-since-last-tick window sees), so each
     no-bump case also fails on main's substring match."""
-    _setup(tmp_path, [_interest("i1", "star charts", 5.0, ["star", "night sky"])])
+    _setup(tmp_path, [_interest("i1", "star charts", 5.0, ["star", "night sky", "1984"])])
     store = MemoryStore(tmp_path / "memories.db")
     hm = HebbianMatrix(":memory:")
     try:

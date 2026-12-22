@@ -282,8 +282,12 @@ class InterestSet:
 
 
 _KEYWORD_MAX = 5
-# Letter runs: splits hyphens and possessives ("lighthouse-keepers", "maine's"). Pinned in the vocabulary bypass guard.
-_WORD = re.compile(r"[^\W\d_]+")
+# Runs of letters and digits, split at hyphens but not at an inner apostrophe: the "s" of "maine's" or the "t" of "don't"
+# must not become a word of its own, which nearly any chat contains. Pinned in the vocabulary bypass guard.
+_WORD = re.compile(r"[^\W_]+(?:['\u2019][^\W_]+)*")
+
+# "don't", "we're", "I've", "they'll", "she'd", "I'm": function words, left out of derived keywords.
+_CONTRACTION_ENDINGS = ("n't", "'re", "'ve", "'ll", "'d", "'m")
 
 # Words a topic is phrased with that say nothing about what it is about, on top of the recall stopwords (articles,
 # pronouns, auxiliaries, prepositions, conjunctions). A keyword is matched against every new chat memory, so one of
@@ -298,7 +302,7 @@ _TOPIC_FUNCTION_WORDS: frozenset[str] = frozenset(
         "really", "quite", "rather", "even", "almost", "enough", "else", "instead", "not",
         "thing", "things", "something", "anything", "everything", "nothing", "someone", "anyone", "everyone",
         "way", "ways", "kind", "kinds", "sort", "one", "ones",
-        "like", "get", "gets", "got", "getting", "make", "makes", "made", "making", "go", "goes", "went", "going",
+        "like", "let", "get", "gets", "got", "getting", "make", "makes", "made", "making", "go", "goes", "went", "going",
         "come", "comes", "came", "take", "takes", "took", "see", "sees", "saw", "seen",
         "happen", "happens", "happened", "become", "becomes", "became", "seem", "seems", "use", "used", "using",
     }
@@ -307,7 +311,7 @@ _TOPIC_FUNCTION_WORDS: frozenset[str] = frozenset(
 
 def text_words(text: str) -> tuple[str, ...]:
     """A text's words, casefolded, in order: what `keyword_in_words` matches a keyword against."""
-    return tuple(_WORD.findall(text.casefold()))
+    return tuple(w.replace("\u2019", "'").removesuffix("'s") for w in _WORD.findall(text.casefold()))
 
 
 def keyword_in_words(keyword: str, words: tuple[str, ...]) -> bool:
@@ -336,8 +340,10 @@ def derive_topic_keywords(topic: str) -> tuple[str, ...]:
     from brain.memory.recall_stopwords import RECALL_STOPWORDS
 
     out: list[str] = []
-    for word in _WORD.findall(topic.casefold()):
+    for word in text_words(topic):
         if word in RECALL_STOPWORDS or word in _TOPIC_FUNCTION_WORDS or word in out:
+            continue
+        if len(word) == 1 or word.endswith(_CONTRACTION_ENDINGS):
             continue
         out.append(word)
         if len(out) == _KEYWORD_MAX:
