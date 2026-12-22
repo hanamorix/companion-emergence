@@ -7,6 +7,7 @@ Synthetic conversations in a synthetic persona folder only.
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -289,6 +290,33 @@ def test_a_line_damaged_while_the_step_runs_is_kept_aside_too(persona: Path, ste
 
     kept = b"".join(p.read_bytes() for p in _kept(persona, f"{SID}.damaged.jsonl"))
     assert base64.b64encode(b"{torn late") in kept
+
+
+@pytest.mark.parametrize(
+    ("step", "slow_part"),
+    [(_migrate, "brain.chat.compaction._render_sections"), (_rollover, "brain.chat.rollover.cascade_conversation")],
+    ids=["migration", "rollover"],
+)
+def test_a_record_damaged_between_the_first_look_and_the_rewrite_survives(persona: Path, monkeypatch, step, slow_part: str) -> None:
+    """The NUL-damaged record arrives while the step's slow part runs, so only the look just before the rewrite or delete sees it."""
+    late = b"\x00\x00" + json.dumps(_row("late", 9)).encode()
+    module_name, name = slow_part.rsplit(".", 1)
+    real = getattr(importlib.import_module(module_name), name)
+
+    def then_damage(*args, **kwargs):
+        result = real(*args, **kwargs)
+        with _buffer(persona).open("ab") as fh:
+            fh.write(late + b"\n")
+        return result
+
+    monkeypatch.setattr(slow_part, then_damage)
+    _write(persona, SUMMARY, ONE, TWO, THREE, FOUR)
+
+    step(persona)
+
+    kept = b"".join(p.read_bytes() for p in _kept(persona, f"{SID}.damaged.jsonl"))
+    assert base64.b64encode(late) in kept
+    assert {"one", "two", "three", "four", "late"} <= _everywhere(persona)
 
 
 def test_a_pointer_that_cannot_be_read_leaves_the_segments_looked_after(persona: Path) -> None:
