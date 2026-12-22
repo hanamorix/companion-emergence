@@ -20,10 +20,10 @@ _BRAIN_ENGINES = Path(__file__).resolve().parents[1] / "brain" / "engines"
 
 def folder_listing(root: Path) -> list[tuple[str, int, bytes | None, int | None]]:
     """Every name under ``root`` with, for a file, its size, bytes and ``st_mtime_ns``: two equal listings mean nothing was added,
-    removed or changed (a directory is listed by name only)."""
+    removed or changed (a directory is listed by name only). Names are spelled with ``/`` on every OS."""
     out: list[tuple[str, int, bytes | None, int | None]] = []
     for p in sorted(root.rglob("*")):
-        rel = str(p.relative_to(root))
+        rel = p.relative_to(root).as_posix()
         if p.is_dir():
             out.append((rel, -1, None, None))
         else:

@@ -106,7 +106,7 @@ def test_bootstrap_result_not_no_interests_defined(tmp_path: Path):
     # Act — trigger gate override so we get past the gate check
     result = engine.run_tick(
         trigger="manual",
-        dry_run=True,  # dry_run avoids the full LLM + memory write path
+        dry_run=False,  # only a real run seeds interests from voice.md
         days_since_human_override=5.0,  # forces gate open
     )
 
