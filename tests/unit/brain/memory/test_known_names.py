@@ -680,6 +680,11 @@ def test_the_reader_opens_read_only_and_never_waits_on_a_lock(
     database, kwargs = seen[0]
     assert database.startswith("file:") and database.endswith("?mode=ro")
     assert kwargs["uri"] is True and kwargs["timeout"] == 0
+    # the two other readers open read-only too
+    assert kn.listed_display_forms(persona, "alpha") == ["alpha"]
+    assert kn._read_pending(_db(persona)) is None
+    assert len(seen) == 3
+    assert all(name.endswith("?mode=ro") and kw["uri"] is True for name, kw in seen)
 
 
 def test_a_reader_with_no_previous_list_does_not_cache_an_error_as_empty(persona: Path) -> None:

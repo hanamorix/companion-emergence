@@ -45,11 +45,10 @@ from __future__ import annotations
 MEMORIES_DB_BUSY_TIMEOUT_S: float = 30.0
 
 # --- busy timeout of the other SQLite stores (consolidation C9) -------------
-# The 5 s that hebbian.db, soul.db, kindled_link's store and works.db have
-# always run on (Python's own default `timeout`), applied at connect and as
-# `PRAGMA busy_timeout` by `brain.utils.sqlite_open.open_store_connection`.
-# Written out as 5000 in each store until the open sequence was consolidated.
-# `brain/initiate/resonance.py` still carries its own literal until it migrates.
+# The 5 s that hebbian.db, soul.db, kindled_link's store, works.db (its store and
+# its legacy merge) and memory_activation_baseline.db have always run on (Python's
+# own default `timeout`), applied at connect and as `PRAGMA busy_timeout` by
+# `brain.utils.sqlite_open.open_store_connection`.
 SQLITE_STORE_BUSY_TIMEOUT_S: float = 5.0
 
 # --- known-names file name (name-recall fix N1, S26) -------------------------

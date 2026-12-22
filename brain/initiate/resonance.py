@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from brain import dev_constants
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.new_sources import (
     GateThresholds,
@@ -28,6 +27,7 @@ from brain.initiate.new_sources import (
 from brain.initiate.schemas import SemanticContext
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.utils.sqlite_open import open_store_connection, strict_wal_profile
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -56,15 +56,20 @@ class MemoryActivationBaseline:
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
-        self._conn.row_factory = sqlite3.Row
-        # WAL + busy_timeout — mirror MemoryStore/HebbianMatrix. This DB is
-        # opened + written every heartbeat tick (~15 min) and can contend with
-        # the bridge's MemoryStore writer; WAL removes the reader/writer lock.
-        if ":memory:" not in str(self._db_path):
-            self._conn.execute("PRAGMA journal_mode = WAL")
-            self._conn.execute(f"PRAGMA busy_timeout = {int(dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S * 1000)}")
-        self._conn.execute(
+        # WAL + busy_timeout, as MemoryStore/HebbianMatrix. This DB is opened and written every
+        # heartbeat tick (~15 min) and can contend with the bridge's MemoryStore writer; WAL removes
+        # the reader/writer lock.
+        self._conn = open_store_connection(
+            self._db_path,
+            caller="MemoryActivationBaseline",
+            integrity_check=False,
+            profile=strict_wal_profile(),
+            setup=self._create_schema,
+        )
+
+    def _create_schema(self, conn: sqlite3.Connection) -> None:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS memory_activation_baseline (
                 memory_id TEXT PRIMARY KEY,
@@ -75,7 +80,7 @@ class MemoryActivationBaseline:
             )
             """
         )
-        self._conn.commit()
+        conn.commit()
 
     def close(self) -> None:
         self._conn.close()

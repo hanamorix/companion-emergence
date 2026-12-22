@@ -71,8 +71,8 @@ def test_a_profile_has_no_default_timeout_of_its_own() -> None:
         OpenProfile()  # type: ignore[call-arg]
 
 
-def test_the_profile_is_two_fields_frozen_and_sourced_from_the_constant() -> None:
-    assert [f.name for f in dataclasses.fields(OpenProfile)] == ["busy_timeout_s", "wal_fallback"]
+def test_the_module_profiles_use_wal_are_frozen_and_read_the_constant() -> None:
+    assert default_profile().journal_mode == strict_wal_profile().journal_mode == "WAL"
     assert default_profile() == OpenProfile(dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S, True)
     assert strict_wal_profile() == OpenProfile(dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S, False)
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -223,6 +223,53 @@ def test_a_failing_setup_closes_the_connection_and_propagates_the_same_exception
 def test_the_in_memory_database_opens_with_the_default_profile() -> None:
     conn = open_store_connection(":memory:", caller="TestStore", integrity_check=True)
     assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"journal_mode": "DELETE"}, id="delete-failure-ignored"),
+        pytest.param({"journal_mode": None}, id="leave-failure-ignored"),
+        pytest.param({"journal_mode": "MEMORY", "wal_fallback": False}, id="unlisted-mode"),
+        pytest.param({"journal_mode": "WAL; DROP TABLE t", "wal_fallback": False}, id="sql-text"),
+        pytest.param({"journal_mode": "wal"}, id="other-spelling"),
+        pytest.param({"read_only": True}, id="read-only-with-a-mode"),
+    ],
+)
+def test_a_profile_outside_the_closed_set_cannot_be_built(settings) -> None:
+    with pytest.raises(ValueError):
+        OpenProfile(5.0, **settings)
+
+
+@pytest.mark.parametrize("before, journal_mode, after", [("WAL", "DELETE", "delete"), ("DELETE", None, "delete"), ("WAL", None, "wal")])
+def test_the_journal_mode_is_the_profiles(tmp_path, before, journal_mode, after) -> None:
+    """None leaves the file's journal mode as the connection finds it."""
+    seed = sqlite3.connect(tmp_path / "a.db")
+    seed.execute(f"PRAGMA journal_mode = {before}")
+    seed.execute("CREATE TABLE t (x)")
+    seed.close()
+    conn = open_store_connection(
+        tmp_path / "a.db",
+        caller="TestStore",
+        integrity_check=False,
+        profile=OpenProfile(None, wal_fallback=False, journal_mode=journal_mode, autocommit=True),
+    )
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == after
+    assert conn.isolation_level is None
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000  # None: SQLite's own default wait
+    conn.close()
+
+
+def test_a_read_only_open_neither_writes_nor_creates_the_file(tmp_path) -> None:
+    profile = OpenProfile(None, wal_fallback=False, journal_mode=None, read_only=True)
+    with pytest.raises(sqlite3.OperationalError):
+        open_store_connection(tmp_path / "absent.db", caller="TestStore", integrity_check=False, profile=profile)
+    assert not (tmp_path / "absent.db").exists()
+    sqlite3.connect(tmp_path / "a.db").execute("CREATE TABLE t (x)").connection.close()
+    conn = open_store_connection(tmp_path / "a.db", caller="TestStore", integrity_check=False, profile=profile)
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        conn.execute("INSERT INTO t VALUES (1)")
     conn.close()
 
 

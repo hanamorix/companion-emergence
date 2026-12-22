@@ -20,12 +20,11 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.utils.file_lock import file_lock
-from brain.utils.sqlite_open import database_copy_path
+from brain.utils.sqlite_open import OpenProfile, database_copy_path, open_store_connection
 
 WORKS_DB_FILENAME = "works.db"
 _LEGACY_SUBDIR = "data"
 _RETIRED_SUFFIX = ".migrated"
-_BUSY_TIMEOUT_SECONDS = 5.0
 
 # Old files whose merge failed in this process: warned about once, not retried on every resolve.
 _FAILED: set[str] = set()
@@ -55,6 +54,15 @@ def retire_guard(persona_dir: Path, db_path: Path) -> AbstractContextManager[obj
     return nullcontext()
 
 
+def _open(path: Path) -> sqlite3.Connection:
+    """The merge's and the retirement's connection: autocommit (they start their own transaction) and the file's journal mode
+    left as it is (``_retire`` changes it itself, after its checkpoint)."""
+    profile = OpenProfile(
+        dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S, wal_fallback=False, journal_mode=None, autocommit=True
+    )
+    return open_store_connection(path, caller="works merge", integrity_check=False, profile=profile)
+
+
 def _merge_legacy(live: Path, legacy: Path) -> None:
     # The lock is inside the try: a folder that can't hold the lock sidecar (read-only) warns and skips the merge,
     # like any other failure here, instead of raising out of works_db_path into every caller.
@@ -78,7 +86,7 @@ def _copy_rows(live: Path, legacy: Path) -> None:
     from brain.works.store import WorksStore
 
     WorksStore(live)  # the live schema (and its v1 → v2 columns) exists before anything is copied into it
-    conn = sqlite3.connect(str(live), timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None)
+    conn = _open(live)
     try:
         conn.execute("ATTACH DATABASE ? AS old", (str(legacy),))
         old_tables = {r[0] for r in conn.execute("SELECT name FROM old.sqlite_master WHERE type = 'table'")}
@@ -125,7 +133,7 @@ def _retire(legacy: Path) -> None:
 
     Its hourly copy is renamed with it, and first, so that a retired file is not read as a missing database whose copy is there
     (#838 build answer B14)."""
-    conn = sqlite3.connect(str(legacy), timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None)
+    conn = _open(legacy)
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         try:

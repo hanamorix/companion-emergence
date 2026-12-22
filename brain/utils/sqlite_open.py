@@ -4,16 +4,19 @@ MemoryStore, SoulStore, HebbianMatrix, KindledLinkStore and WorksStore each used
 to carry their own copy of the same open sequence. It lives here once, in the
 order the stores have always run it:
 
-    connect -> integrity check (optional) -> WAL -> busy_timeout -> store setup
+    connect -> integrity check (optional) -> journal mode -> busy_timeout -> store setup
 
 The order is semantic. The pragmas come after the integrity check so that a
 corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
-A named `OpenProfile` holds the two things that differ between stores: the busy
-timeout and whether a WAL failure is swallowed. Whether to run the integrity
-check is NOT part of a profile: it is a required keyword on every call, so this
-module decides no check cadence (each store passes its own, as it always did).
+A named `OpenProfile` holds what differs between callers: the busy timeout, the
+journal mode and its failure policy, autocommit and read-only. The connections
+that are not a store's own schema open (known_names, the memory activation
+baseline, the works merge, the FTS health check) come through here too, each with
+its own profile. Whether to run the integrity check is NOT part of a profile: it
+is a required keyword on every call, so this module decides no check cadence
+(each caller passes its own).
 
 Each store keeps its schema, migrations and `row_factory`; it hands them over as
 the `setup` callable, which runs inside the close guard. If anything after the
@@ -78,14 +81,33 @@ from brain.utils.time import _filename_safe_timestamp
 logger = logging.getLogger(__name__)
 
 
+# The only journal-mode statements this module runs: the profile picks one by name, so no other text reaches the PRAGMA.
+_JOURNAL_STATEMENTS = {"WAL": "PRAGMA journal_mode = WAL", "DELETE": "PRAGMA journal_mode = DELETE"}
+# (journal_mode, wal_fallback) pairs a profile may hold. Only a failing WAL statement may be ignored; None leaves the file's
+# journal mode as it is.
+_JOURNAL_POLICIES = frozenset({("WAL", True), ("WAL", False), ("DELETE", False), (None, False)})
+
+
 @dataclass(frozen=True)
 class OpenProfile:
-    """What differs between stores: the busy timeout and the WAL-failure policy."""
+    """What differs between callers of the shared open."""
 
-    busy_timeout_s: float
+    # None: no timeout argument and no busy_timeout pragma, so SQLite's own default wait applies.
+    busy_timeout_s: float | None
     # True: a failing `PRAGMA journal_mode = WAL` is ignored (in-memory databases
     # reject WAL). False: the failure propagates.
     wal_fallback: bool = True
+    journal_mode: str | None = "WAL"
+    # True: `isolation_level=None`, so the caller starts its own transactions.
+    autocommit: bool = False
+    # True: a `mode=ro` URI, which never creates the file. It sets no journal mode.
+    read_only: bool = False
+
+    def __post_init__(self) -> None:
+        if (self.journal_mode, self.wal_fallback) not in _JOURNAL_POLICIES:
+            raise ValueError(f"no such journal policy: {(self.journal_mode, self.wal_fallback)!r}")
+        if self.read_only and self.journal_mode is not None:
+            raise ValueError("a read-only open sets no journal mode")
 
 
 # Built when a store opens, not at import, so the dev constant is read on every open (#528), as
@@ -178,21 +200,37 @@ def open_store_connection(
     """
     if profile is None:
         profile = default_profile()
-    conn = sqlite3.connect(str(db_path), timeout=profile.busy_timeout_s)
+    target = str(db_path)
+    options: dict[str, object] = {}
+    if profile.busy_timeout_s is not None:
+        options["timeout"] = profile.busy_timeout_s
+    if profile.autocommit:
+        options["isolation_level"] = None
+    if profile.read_only:
+        target = _read_only_uri(db_path)
+        options["uri"] = True
+    conn = sqlite3.connect(target, **options)
     with close_on_error(conn):
         if integrity_check:
             check_integrity(conn, db_path, caller=caller)
-        if profile.wal_fallback:
-            try:
-                conn.execute("PRAGMA journal_mode = WAL")
-            except sqlite3.OperationalError:
-                pass
-        else:
-            conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute(f"PRAGMA busy_timeout = {int(profile.busy_timeout_s * 1000)}")
+        if profile.journal_mode is not None:
+            statement = _JOURNAL_STATEMENTS[profile.journal_mode]
+            if profile.wal_fallback:
+                try:
+                    conn.execute(statement)
+                except sqlite3.OperationalError:
+                    pass
+            else:
+                conn.execute(statement)
+        if profile.busy_timeout_s is not None:
+            conn.execute(f"PRAGMA busy_timeout = {int(profile.busy_timeout_s * 1000)}")
         if setup is not None:
             setup(conn)
     return conn
+
+
+def _read_only_uri(db_path: str | Path) -> str:
+    return Path(db_path).absolute().as_uri() + "?mode=ro"
 
 
 def reindex(conn: sqlite3.Connection) -> None:
@@ -217,8 +255,9 @@ def remove_database_files(path: Path) -> None:
 def open_copy_source(db_path: str | Path) -> sqlite3.Connection:
     """A connection to copy ``db_path`` from: read-only and in autocommit, so it writes nothing, never creates a missing file, and
     its ``PRAGMA data_version`` is read with no transaction open. No pragma is set (the store's journal mode stays as it is)."""
-    uri = Path(db_path).absolute().as_uri() + "?mode=ro"
-    return sqlite3.connect(uri, uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s)
+    return sqlite3.connect(
+        _read_only_uri(db_path), uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s
+    )
 
 
 def check_database_file(path: str | Path, *, caller: str) -> None:

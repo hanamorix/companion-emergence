@@ -509,6 +509,20 @@ def _signature(path: Path) -> _Signature | None:
     return (st.st_mtime_ns, st.st_size, st.st_ino, counter)
 
 
+# How this module opens known_names.db through the shared open. It stays in the rollback journal (DELETE), because the signature
+# above reads the header's change counter; writers start their own transaction and wait SQLite's own default time (S88:
+# memories.db's 30 s constant is sized for its clustering writes and does not apply to this file). Every open here passes
+# integrity_check=False.
+_WRITE_PROFILE = sqlite_open.OpenProfile(None, wal_fallback=False, journal_mode="DELETE", autocommit=True)
+_READ_PROFILE = sqlite_open.OpenProfile(None, wal_fallback=False, journal_mode=None, read_only=True)
+# The recall path's read: no busy wait.
+_NO_WAIT_READ_PROFILE = sqlite_open.OpenProfile(0.0, wal_fallback=False, journal_mode=None, read_only=True)
+
+
+def _open(path: Path, profile: sqlite_open.OpenProfile) -> sqlite3.Connection:
+    return sqlite_open.open_store_connection(path, caller="known_names", integrity_check=False, profile=profile)
+
+
 def _is_locked(exc: sqlite3.OperationalError) -> bool:
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int):
@@ -526,10 +540,9 @@ def _read_rows(path: Path) -> KnownNames:
     empty list; a file SQLite reports as corrupt (a non-Operational
     ``DatabaseError``) is an empty list.
     """
-    uri = path.absolute().as_uri() + "?mode=ro"
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0)
+        conn = _open(path, _NO_WAIT_READ_PROFILE)
         rows = conn.execute("SELECT name_lower FROM known_names").fetchall()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
@@ -611,7 +624,7 @@ def listed_display_forms(persona_dir: Path | str | None, text: str) -> list[str]
         if not lowers:
             return []
         path = known_names_path(persona_dir)
-        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+        conn = _open(path, _READ_PROFILE)
         try:
             display: dict[str, str] = {}
             for lower in lowers:
@@ -681,11 +694,9 @@ def _transact(path: Path, op):  # noqa: ANN001, ANN202 - op(conn) -> any
     """Open the file, keep it in the rollback journal, make the tables, and run
     ``op(conn)`` inside one ``BEGIN IMMEDIATE`` transaction (rolled back on error).
     Caller holds the file lock."""
-    # No timeout argument: SQLite's own default busy wait (S88). memories.db's 30 s
-    # constant is sized for its clustering writes and does not apply to this file.
-    conn = sqlite3.connect(str(path), isolation_level=None)
+    conn = _open(path, _WRITE_PROFILE)
     try:
-        mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
         if mode is None or str(mode[0]).lower() != "delete":
             logger.warning(
                 "known names: %s is in journal mode %r, not delete; the change-counter signature may not hold",
@@ -978,7 +989,7 @@ def confirm_readd(
 def _read_pending(path: Path) -> str | None:
     """The pending S137 question's name, read-only (never creates the file); None
     when there is none (no table, no row)."""
-    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    conn = _open(path, _READ_PROFILE)
     try:
         try:
             row = conn.execute("SELECT name_lower FROM pending_readd WHERE slot = 1").fetchone()

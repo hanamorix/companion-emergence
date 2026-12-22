@@ -344,7 +344,7 @@ REMOVED: tuple[Removed, ...] = (
     ),
     Removed(
         names=("busy_timeout = 5000",),
-        why="the memories.db open sequence and the other stores' busy timeout come from brain/utils/sqlite_open.py and dev_constants, not a written-out 5000; brain/initiate/resonance.py still has its own literal and a store is added here in the commit that migrates it (#465 C9)",
+        why="the memories.db open sequence and the other stores' busy timeout come from brain/utils/sqlite_open.py and dev_constants, not a written-out 5000; a store is added here in the commit that migrates it (#465 C9)",
         ref="25004f83 refactor: open WorksStore through the shared SQLite helper (#465 C9)",
         scope=(
             "brain/memory/hebbian.py",
@@ -353,6 +353,7 @@ REMOVED: tuple[Removed, ...] = (
             "brain/memory/store.py",
             "brain/works/store.py",
             "brain/memory/embedding_matrix.py",
+            "brain/initiate/resonance.py",
         ),
     ),
     Removed(

@@ -32,7 +32,7 @@ import numpy as np
 from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
-from brain.utils.sqlite_open import OpenProfile, close_on_error, open_store_connection
+from brain.utils.sqlite_open import OpenProfile, open_store_connection
 from brain.utils.time import lenient_utc
 
 if TYPE_CHECKING:
@@ -1261,7 +1261,7 @@ class MemoryStore:
     # MemoryStore exists for the persona: constructing one would run the integrity
     # check (raising instead of classifying) and create the schema (hiding the
     # `no_schema` and `fts_missing_backfilled` outcomes). So these are static, take
-    # that raw connection, and hold the SQL; db_health decides what the result
+    # that bare connection, and hold the SQL; db_health decides what the result
     # means and when to end the transaction.
 
     @staticmethod
@@ -1269,11 +1269,12 @@ class MemoryStore:
         """Open `db_path` for the FTS health check: the long memories busy timeout at
         connect and as a pragma, and nothing else (no integrity check, no schema, no WAL
         change). The connection is closed if the pragma raises."""
-        timeout_s = dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S
-        conn = sqlite3.connect(str(db_path), timeout=timeout_s)
-        with close_on_error(conn):
-            conn.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)}")
-        return conn
+        return open_store_connection(
+            db_path,
+            caller="MemoryStore",
+            integrity_check=False,
+            profile=replace(memories_profile(), wal_fallback=False, journal_mode=None),
+        )
 
     @staticmethod
     def fts_integrity_check(conn: sqlite3.Connection) -> None:
