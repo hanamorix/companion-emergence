@@ -203,10 +203,9 @@ def is_fail_closed_jsonl(parts: tuple[str, ...]) -> bool:
 def is_skipped_dir_name(name: str) -> bool:
     """Whether a child of the persona folder with this name is one the JSONL pass and the database walk skip.
 
-    ``damaged_files`` and ``backups`` by exact name, ``recover-backup-<ts>`` by prefix, all compared folded to lower case.
-    Names only: the caller applies it to the persona folder's own children.
+    ``damaged_files``, ``backups`` and ``change_log`` by exact name, ``recover-backup-<ts>`` by prefix, all compared folded to
+    lower case. Names only: the caller applies it to the persona folder's own children.
     """
     folded = name.casefold()
-    return folded in (dev_constants.DAMAGED_FILES_DIRNAME, dev_constants.BACKUPS_DIRNAME) or folded.startswith(
-        dev_constants.RECOVER_BACKUP_PREFIX
-    )
+    skipped = (dev_constants.DAMAGED_FILES_DIRNAME, dev_constants.BACKUPS_DIRNAME, dev_constants.CHANGE_LOG_DIRNAME)
+    return folded in skipped or folded.startswith(dev_constants.RECOVER_BACKUP_PREFIX)

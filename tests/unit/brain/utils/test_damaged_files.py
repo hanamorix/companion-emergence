@@ -159,7 +159,7 @@ def test_a_symlinked_subfolder_is_judged_by_where_it_really_is(tmp_path, require
 
 @pytest.mark.parametrize(
     "name",
-    ["damaged_files", "Damaged_Files", "DAMAGED_FILES", "recover-backup-20261215T120000", "recover-backup-", "RECOVER-BACKUP-1", "backups", "BACKUPS", "Backups"],
+    ["damaged_files", "Damaged_Files", "DAMAGED_FILES", "recover-backup-20261215T120000", "recover-backup-", "RECOVER-BACKUP-1", "backups", "BACKUPS", "Backups", "change_log", "Change_Log"],
 )
 def test_the_skip_list_names_the_folders_that_hold_copies_that_look_live(name):
     assert is_skipped_dir_name(name) is True

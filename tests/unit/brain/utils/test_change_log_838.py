@@ -1,0 +1,426 @@
+"""#838 step 21 (spec 8.4, 8.6; build answers B15Q, B15LOG; acceptance A-40, A-41): the change log of a database, its counter and
+the compare at open.
+
+Synthetic databases only. The reader of the log here is the smallest one the tests need; the product's replay is a later step.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from brain import dev_constants
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.store import Memory, MemoryStore
+from brain.utils import sqlite_open
+from brain.utils.sqlite_open import (
+    OpenProfile,
+    copy_database,
+    open_copy_source,
+    open_store_connection,
+    stored_counter,
+)
+
+RECORDED = OpenProfile(5.0, record_changes=True)
+
+
+def _open(path: Path, setup=None, profile: OpenProfile = RECORDED) -> sqlite3.Connection:
+    return open_store_connection(path, caller="test", integrity_check=False, profile=profile, setup=setup)
+
+
+def _run(path: Path, *statements: str) -> None:
+    """Statements through one recording open, each committed."""
+    with closing(_open(path)) as conn:
+        for statement in statements:
+            conn.execute(statement)
+            conn.commit()
+
+
+def _raw(path: Path, *statements: str) -> list[tuple]:
+    """Statements through a plain connection (nothing is recorded); the last one's rows."""
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        rows: list[tuple] = []
+        for statement in statements:
+            rows = conn.execute(statement).fetchall()
+        return rows
+
+
+def _log_path(db: Path) -> Path:
+    return db.parent / dev_constants.CHANGE_LOG_DIRNAME / f"{db.stem}_changes.db"
+
+
+def _typed(conn: sqlite3.Connection, table: str, columns: list[str], where: str = "1") -> list[tuple]:
+    """Each row as (storage class, value) pairs; text comes back as its bytes, so nothing is decoded."""
+    conn.text_factory = bytes
+    picked = ", ".join(f'typeof("{c}"), "{c}"' for c in columns)
+    rows = conn.execute(f'SELECT {picked} FROM "{table}" WHERE {where} ORDER BY rowid').fetchall()
+    return [tuple((row[i].decode(), row[i + 1]) for i in range(0, len(row), 2)) for row in rows]
+
+
+def _log(db: Path) -> list[dict]:
+    log = f"{db.stem}_changes"
+    with closing(sqlite3.connect(_log_path(db))) as conn:
+        layouts = {
+            row[0]: (row[1], json.loads(row[2]), json.loads(row[3]))
+            for row in conn.execute(f"SELECT id, tbl, keys, cols FROM {db.stem}_layouts")
+        }
+        entries = []
+        for seq, op, layout, at in conn.execute(f"SELECT seq, op, layout, at FROM {log} ORDER BY seq").fetchall():
+            table, keys, columns = layouts[layout]
+            key = _typed(conn, log, [f"k{i}" for i in range(len(keys))], f"seq = {seq}")[0]
+            new = None
+            if op != "delete":
+                new = dict(zip(columns, _typed(conn, log, [f"v{i}" for i in range(len(columns))], f"seq = {seq}")[0], strict=True))
+            conn.text_factory = str
+            entries.append({"seq": seq, "op": op, "table": table, "key": dict(zip(keys, key, strict=True)), "row": new, "at": at})
+    return entries
+
+
+def _counter(db: Path) -> int:
+    return _raw(db, "SELECT seq FROM change_counter")[0][0]
+
+
+def _rows(persona: Path) -> list[tuple[str, str]]:
+    """(kind, file) of every anomaly row."""
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
+        return []
+    return [(a["kind"], a["file"]) for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
+
+
+def test_every_row_change_of_every_ordinary_table_is_one_log_row_and_moves_the_counter(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(
+        db,
+        "CREATE TABLE named (id TEXT PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE pairs (a TEXT, b TEXT, w REAL, PRIMARY KEY (a, b))",
+        "CREATE TABLE bare (x TEXT)",
+        "CREATE VIRTUAL TABLE words USING fts5(content)",
+    )
+    _run(
+        db,
+        "INSERT INTO named VALUES ('one', 1)",
+        "UPDATE named SET id = 'two', n = 2 WHERE id = 'one'",
+        "INSERT OR REPLACE INTO named VALUES ('two', 3)",
+        "INSERT INTO pairs VALUES ('p', 'q', 0.5)",
+        "DELETE FROM pairs",
+        "INSERT INTO bare VALUES ('r')",
+        "UPDATE bare SET x = 's'",
+        "INSERT INTO words VALUES ('not recorded')",
+    )
+    entries = _log(db)
+    assert [(e["op"], e["table"], [v for _, v in e["key"].values()]) for e in entries] == [
+        ("insert", "named", [b"one"]),
+        ("update", "named", [b"one"]),  # the old key, so that a changed key replays
+        ("delete", "named", [b"two"]),  # INSERT OR REPLACE is a delete and an insert
+        ("insert", "named", [b"two"]),
+        ("insert", "pairs", [b"p", b"q"]),
+        ("delete", "pairs", [b"p", b"q"]),
+        ("insert", "bare", [1]),  # no primary key: rowid
+        ("update", "bare", [1]),
+    ]
+    assert entries[1]["row"] == {"id": ("text", b"two"), "n": ("integer", 2)}
+    assert [e["at"] is not None for e in entries] == [e["op"] == "delete" for e in entries]
+    assert [e["seq"] for e in entries] == list(range(1, 9))
+    assert _counter(db) == 8
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("real_col", "0.1 + 0.2"),
+        ("real_col", "4.9e-324"),
+        ("real_col", "1.7976931348623157e308"),
+        ("real_col", "3.0"),
+        ("real_col", "9e999"),
+        ("int_col", "9007199254740993"),
+        ("text_col", "CAST(x'610062' AS TEXT)"),
+        ("text_col", "CAST(x'fffe' AS TEXT)"),
+        ("blob_col", "x''"),
+        ("blob_col", "NULL"),
+        ("text_col", "x'00ff'"),
+        ("int_col", "'not a number'"),
+        ("untyped", "42"),
+    ],
+    ids=[
+        "sum", "tiny", "huge", "whole", "infinity", "big-int", "nul-text", "not-utf8", "empty-blob", "null", "blob-in-text",
+        "text-in-int", "untyped",
+    ],
+)
+def test_the_log_gives_back_the_storage_class_and_value_the_database_holds(tmp_path, column, value):
+    db = tmp_path / "data.db"
+    columns = ["id", "real_col", "int_col", "text_col", "blob_col", "untyped"]
+    _raw(db, "CREATE TABLE t (id TEXT PRIMARY KEY, real_col REAL, int_col INTEGER, text_col TEXT, blob_col BLOB, untyped)")
+    _run(db, f"INSERT INTO t (id, {column}) VALUES ('a', {value})", f"UPDATE t SET {column} = {value}")
+    with closing(sqlite3.connect(db)) as conn:
+        held = dict(zip(columns, _typed(conn, "t", columns)[0], strict=True))
+    assert [entry["row"] for entry in _log(db)] == [held, held]
+
+
+def test_a_blob_key_two_blob_columns_and_a_column_added_later_are_logged(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(db, "CREATE TABLE t (k BLOB PRIMARY KEY, a BLOB, b BLOB)")
+    _run(db, "INSERT INTO t VALUES (x'01', x'02', x'03')")
+    _raw(db, "ALTER TABLE t ADD COLUMN later REAL")
+    _run(db, "UPDATE t SET later = 0.1")
+    first, second = _log(db)
+    assert first["row"] == {"k": ("blob", b"\x01"), "a": ("blob", b"\x02"), "b": ("blob", b"\x03")}
+    assert second["key"] == {"k": ("blob", b"\x01")}
+    assert second["row"]["later"] == ("real", 0.1)
+
+
+def test_both_stores_and_the_fts_health_connection_record_their_writes(tmp_path):
+    with closing(MemoryStore(tmp_path / "memories.db")) as store:
+        memory_id = store.create(Memory.create_new("a note", "fact", "self"))
+    with closing(HebbianMatrix(tmp_path / "hebbian.db")) as matrix:
+        matrix.strengthen("a", "b")
+    with closing(MemoryStore.connect_for_fts_health(tmp_path / "memories.db")) as conn:
+        conn.execute("UPDATE memories SET content = 'changed'")
+        conn.commit()
+    memories = [(e["op"], e["table"], e["key"]["id"][1]) for e in _log(tmp_path / "memories.db") if e["table"] == "memories"]
+    assert memories[0] == ("insert", "memories", memory_id.encode())
+    assert memories[-1] == ("update", "memories", memory_id.encode())
+    assert [e["table"] for e in _log(tmp_path / "hebbian.db")] == ["hebbian_edges"]
+    assert _rows(tmp_path) == []
+
+
+def test_the_seeding_of_a_column_the_store_has_just_added_is_logged_with_its_value(tmp_path):
+    db = tmp_path / "memories.db"
+    with closing(MemoryStore(db)) as store:
+        memory_id = store.create(Memory.create_new("a note", "fact", "self"))
+    _raw(db, """UPDATE memories SET emotions_json = '{"joy": 7.0}'""", "ALTER TABLE memories DROP COLUMN peak_emotion_intensity")
+    MemoryStore(db).close()
+    last = _log(db)[-1]
+    assert (last["op"], last["key"]["id"][1]) == ("update", memory_id.encode())
+    assert last["row"]["peak_emotion_intensity"] == ("real", 7.0)
+
+
+def test_a_log_row_that_cannot_be_written_aborts_the_data_write(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(db, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    _run(db, "INSERT INTO t VALUES (1)")
+    _raw(_log_path(db), "CREATE TRIGGER refuse BEFORE INSERT ON data_changes BEGIN SELECT RAISE(ABORT, 'no room'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="no room"):
+        _run(db, "INSERT INTO t VALUES (2)")
+    assert _raw(db, "SELECT id FROM t") == [(1,)]
+
+
+def test_an_open_with_nothing_to_create_does_not_wait_for_a_writer(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(db, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    _run(db, "INSERT INTO t VALUES (1)")
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        _open(db, profile=OpenProfile(0.05, record_changes=True)).close()  # "database is locked" if it needed to write
+
+
+def _three_changes(persona: Path) -> Path:
+    db = persona / "memories.db"
+    _raw(db, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    _run(db, "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
+    return db
+
+
+def _write_record(persona: Path, memories: dict, hebbian: dict) -> None:
+    record = {"memories.db": memories, "hebbian.db": hebbian}
+    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text(json.dumps(record), encoding="utf-8")
+
+
+LOG_ROW = ("io_fault", "change_log/memories_changes.db")
+DAMAGE_ROW = ("sqlite_integrity_fail", "memories.db")
+
+
+@pytest.mark.parametrize(
+    ("counter", "log", "record", "expected"),
+    [
+        (3, "whole", None, []),
+        (2, "whole", None, [DAMAGE_ROW, LOG_ROW]),  # the log is ahead; the next open meets the break left past it
+        (4, "whole", None, []),  # ahead by one: a crash between the two commits
+        (5, "whole", None, [LOG_ROW]),
+        (3, "cleared", None, []),  # the high-water outlives the clearing
+        (3, "missing", None, [LOG_ROW]),
+        (3, "whole", ({"counter": 3}, {"counter": 0}), []),
+        (3, "whole", ({"counter": 4}, {"counter": 0}), [DAMAGE_ROW]),  # behind the newest copy
+        (3, "whole", ({"counter": 4}, {"size": 1}), []),  # a record without both counters is no pair
+        (6, "whole", ({"counter": 5}, {"counter": 0}), []),  # a break the newest copy covers is none
+        (7, "whole", ({"counter": 5}, {"counter": 0}), [LOG_ROW]),
+    ],
+    ids=[
+        "equal", "log-ahead", "ahead-by-1", "ahead-by-2", "cleared", "missing", "copy-equal", "behind-copy", "no-counter",
+        "copy-covers", "past-the-copy",
+    ],
+)
+def test_the_open_reports_by_direction_and_changes_nothing(tmp_path, counter, log, record, expected):
+    db = _three_changes(tmp_path)
+    _raw(db, f"UPDATE change_counter SET seq = {counter}")
+    if log == "cleared":
+        _raw(_log_path(db), "DELETE FROM memories_changes")
+    elif log == "missing":
+        for path in _log_path(db).parent.iterdir():
+            path.unlink()
+    if record is not None:
+        _write_record(tmp_path, *record)
+    _open(db).close()
+    _open(db).close()  # one row per finding, however often the database is opened
+    assert _rows(tmp_path) == expected
+    assert _counter(db) == (5 if counter == 2 else counter)  # only a log that is ahead moves the counter, past itself
+
+
+def test_a_new_pair_record_is_read_at_the_next_open(tmp_path):
+    db = _three_changes(tmp_path)
+    _write_record(tmp_path, {"counter": 3}, {"counter": 0})
+    _open(db).close()
+    assert _rows(tmp_path) == []
+    _write_record(tmp_path, {"counter": 40}, {"counter": 0})
+    _open(db).close()
+    assert _rows(tmp_path) == [DAMAGE_ROW]
+
+
+def _garbage(log: Path) -> None:
+    log.write_bytes(b"not a database " * 100)
+
+
+def _folder_at_the_log(log: Path) -> None:
+    log.unlink()
+    log.mkdir()
+
+
+def _file_at_the_folder(log: Path) -> None:
+    for path in log.parent.iterdir():
+        path.unlink()
+    log.parent.rmdir()
+    log.parent.write_bytes(b"")
+
+
+def _read_only(log: Path) -> None:
+    os.chmod(log, 0o444)
+
+
+@pytest.mark.parametrize("break_log", [_garbage, _folder_at_the_log, _file_at_the_folder, _read_only])
+def test_a_log_that_cannot_be_used_leaves_the_database_open_and_counting_by_two(tmp_path, break_log):
+    db = _three_changes(tmp_path)
+    break_log(_log_path(db))
+    _run(db, "INSERT INTO t VALUES (4)")
+    _run(db, "INSERT INTO t VALUES (5)")
+    assert _raw(db, "SELECT count(*) FROM t") == [(5,)]
+    assert _counter(db) == 3 + 2 + 2
+    assert _rows(tmp_path) == [LOG_ROW]
+
+
+def test_a_log_held_by_another_process_past_the_wait_does_not_fail_the_open(tmp_path):
+    db = _three_changes(tmp_path)
+    _raw(_log_path(db), "PRAGMA journal_mode = DELETE")  # in WAL mode a holder stops only writers, so the open would not wait
+    with closing(sqlite3.connect(_log_path(db), isolation_level=None)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        with closing(_open(db, profile=OpenProfile(0.05, record_changes=True))) as conn:
+            conn.execute("INSERT INTO t VALUES (4)")  # the log is off this connection, so its lock does not stop the write
+            conn.commit()
+    assert _counter(db) == 5
+
+
+def test_a_full_disk_at_the_log_does_not_fail_the_open(tmp_path, monkeypatch):
+    db = _three_changes(tmp_path)
+
+    def full(folder):
+        raise OSError(errno.ENOSPC, "No space left on device", str(folder))
+
+    monkeypatch.setattr(sqlite_open, "ensure_dir", full)
+    _run(db, "INSERT INTO t VALUES (4)")
+    assert _counter(db) == 5
+    assert _rows(tmp_path) == [LOG_ROW]
+
+
+def test_a_database_that_cannot_be_written_opens_though_no_counter_can_be_made(tmp_path):
+    db = tmp_path / "memories.db"
+    _raw(db, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    os.chmod(db, 0o444)
+    with closing(_open(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
+
+
+def test_a_log_holding_numbers_above_the_counter_is_passed_with_a_break_and_no_write_fails(tmp_path):
+    db = _three_changes(tmp_path)
+    _raw(db, "UPDATE change_counter SET seq = 1")  # as a database put back by hand
+    _run(db, "INSERT INTO t VALUES (4)")
+    assert (_counter(db), [e["seq"] for e in _log(db)]) == (6, [1, 2, 3, 6])
+
+
+# The second process: its change log cannot be used (no folder can be made for it), so it counts and does not record.
+_UNRECORDED_WRITER = """
+import sys
+from brain.utils import sqlite_open
+
+def refuse(folder):
+    raise PermissionError(13, "not writable", str(folder))
+
+sqlite_open.ensure_dir = refuse
+profile = sqlite_open.OpenProfile(5.0, record_changes=True)
+conn = sqlite_open.open_store_connection(sys.argv[1], caller="test", integrity_check=False, profile=profile)
+conn.execute("INSERT INTO t VALUES (5)")
+conn.commit()
+conn.close()
+"""
+
+
+def test_a_recording_and_an_unrecorded_process_leave_a_break_that_stays_through_a_copy(tmp_path):
+    db = _three_changes(tmp_path)
+    with closing(_open(db)) as recording:
+        recording.execute("INSERT INTO t VALUES (4)")
+        recording.commit()
+        subprocess.run([sys.executable, "-c", _UNRECORDED_WRITER, str(db)], check=True, timeout=60)  # while the first is open
+        recording.execute("INSERT INTO t VALUES (6)")
+        recording.commit()
+        with closing(open_copy_source(db)) as source:
+            copy_database(source, tmp_path / "copy.db")
+        recording.execute("INSERT INTO t VALUES (7)")
+        recording.commit()
+    assert stored_counter(tmp_path / "copy.db") == 7
+    assert [e["seq"] for e in _log(db)] == [1, 2, 3, 4, 7, 8]  # the break of the unrecorded change stays; later rows are past the copy
+
+
+def test_a_counter_that_could_not_be_made_at_first_is_made_after_the_setup(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(db, "PRAGMA journal_mode = WAL", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        with closing(_open(db, setup=lambda conn: holder.execute("ROLLBACK"), profile=OpenProfile(0.05, record_changes=True))) as conn:
+            conn.execute("INSERT INTO t VALUES (1)")
+            conn.commit()
+    assert [e["seq"] for e in _log(db)] == [1]
+
+
+def test_a_change_log_folder_that_leads_out_of_the_persona_folder_does_not_fail_the_open(tmp_path):
+    persona = tmp_path / "bob"
+    persona.mkdir()
+    db = _three_changes(persona)
+    (persona / "change_log").rename(tmp_path / "elsewhere")
+    os.symlink(tmp_path / "gone", persona / "change_log", target_is_directory=True)  # an unmounted disk, say
+    _run(db, "INSERT INTO t VALUES (4)")
+    assert _counter(db) == 5
+
+
+def test_a_difference_met_while_another_process_writes_waits_for_a_later_open(tmp_path):
+    db = _three_changes(tmp_path)
+    _raw(db, "UPDATE change_counter SET seq = 5")
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        _open(db, profile=OpenProfile(0.05, record_changes=True)).close()
+        assert _rows(tmp_path) == []
+    _open(db).close()
+    assert _rows(tmp_path) == [LOG_ROW]
+
+
+def test_the_fts_health_connection_opens_a_file_that_is_not_a_database(tmp_path):
+    db = tmp_path / "memories.db"
+    db.write_bytes(b"not a database " * 100)
+    with closing(MemoryStore.connect_for_fts_health(db)) as conn:
+        with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+            MemoryStore.fts_integrity_check(conn)

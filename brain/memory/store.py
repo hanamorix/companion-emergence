@@ -32,7 +32,7 @@ import numpy as np
 from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
-from brain.utils.sqlite_open import OpenProfile, open_store_connection
+from brain.utils.sqlite_open import OpenProfile, install_change_recording, open_store_connection
 from brain.utils.time import lenient_utc
 
 if TYPE_CHECKING:
@@ -1084,12 +1084,12 @@ def _ordering_sql(sql: str) -> str:
 
 
 def memories_profile() -> OpenProfile:
-    """The open profile of memories.db: the long busy timeout (S48, S58).
+    """The open profile of memories.db: the long busy timeout (S48, S58), and every row change recorded (#838 spec 8.4).
 
     Built on every open, not once at import, because the constant is read at each
     construction (tests and tuning change it).
     """
-    return OpenProfile(busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S)
+    return OpenProfile(busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S, record_changes=True)
 
 
 class BacklogRow(NamedTuple):
@@ -1156,6 +1156,7 @@ class MemoryStore:
             # v0.0.12) use ``emotions`` not ``emotions_json`` — skip seeding
             # entirely if the column is absent; rows keep DEFAULT 0.0.
             if "emotions_json" in existing:
+                install_change_recording(conn)  # the triggers must list the column just added, or the seeding is logged without it
                 try:
                     for row in self._conn.execute(
                         "SELECT id, emotions_json FROM memories"
@@ -1267,8 +1268,9 @@ class MemoryStore:
     @staticmethod
     def connect_for_fts_health(db_path: str | Path) -> sqlite3.Connection:
         """Open `db_path` for the FTS health check: the long memories busy timeout at
-        connect and as a pragma, and nothing else (no integrity check, no schema, no WAL
-        change). The connection is closed if the pragma raises."""
+        connect and as a pragma, and change recording; no integrity check, no schema, no WAL
+        change. A damaged database is still opened (without triggers), so the check can
+        classify it."""
         return open_store_connection(
             db_path,
             caller="MemoryStore",

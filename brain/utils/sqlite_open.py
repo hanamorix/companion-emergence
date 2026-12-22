@@ -4,14 +4,15 @@ MemoryStore, SoulStore, HebbianMatrix, KindledLinkStore and WorksStore each used
 to carry their own copy of the same open sequence. It lives here once, in the
 order the stores have always run it:
 
-    connect -> integrity check (optional) -> journal mode -> busy_timeout -> store setup
+    connect -> integrity check (optional) -> journal mode -> busy_timeout -> change recording (by profile) -> store setup
+    -> change recording again if the setup changed the schema
 
 The order is semantic. The pragmas come after the integrity check so that a
 corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
 A named `OpenProfile` holds what differs between callers: the busy timeout, the
-journal mode and its failure policy, autocommit and read-only. The connections
+journal mode and its failure policy, autocommit, read-only and change recording. The connections
 that are not a store's own schema open (known_names, the memory activation
 baseline, the works merge, the FTS health check) come through here too, each with
 its own profile. Whether to run the integrity check is NOT part of a profile: it
@@ -28,6 +29,27 @@ keeps a damaged database set under `damaged_files/`). Each store passes its own 
 
 The hourly copy job (`brain.health.db_copy`, spec 8.3) looks at each database with `database_file_state` before it connects, opens
 its sources with `open_copy_source` and checks each copy with `check_database_file`.
+
+Change recording (spec 8.4) and the compare at open (spec 8.6), as build answer B17 sets them. A profile with `record_changes`
+(memories.db, hebbian.db) attaches `<folder>/change_log/<name>_changes.db` and installs TEMP triggers on every ordinary table,
+before the store's setup and again after it (`install_change_recording`, which a setup also calls before a data write to a column
+it has just added). Each row change raises the database's one-row `change_counter` and is one row of `<name>_changes` under that
+number: the operation, a layout id (`<name>_layouts`: table, key columns, columns), the key `k0..` (the OLD key of an update or
+delete, the new key of an insert) and the new row `v0..`; a delete holds the key and the time. The log columns have no declared
+type, so SQLite keeps each value's storage class and value and nothing is encoded. A connection that cannot record installs
+triggers that only raise the counter, by 2, which leaves a break in the log's numbers. The open never fails because of the log.
+The compare at open only REPORTS.
+
+Accepted edges of change recording (#838 step 21, P4):
+- [S42, S43, B17] changes made without a log row cannot be replayed: until the next good copy a damaged database can be restored
+  only from its last copy. A database and its log that both lose their newest changes, and the one change a crash between the two
+  commits leaves unlogged, are not seen.
+- A connection that began without recording stays so until it closes.
+- The first recorded open of a database that is read-only, or held by another writer past the lock wait through the whole open
+  (both passes), gets no counter and no triggers: its changes are neither logged nor counted.
+- The log grows until step 22 clears it.
+- A log that another process locks after the open, or that is damaged past the pages an open reads, fails the data write that
+  meets it (spec 8.4: a connection that records never changes a row without its log row).
 
 Accepted edges of `copy_database`: `Connection.backup` retries a locked source without a bound (a stuck holder stalls the thread that
 called it); the copy of a WAL database is itself flagged WAL, so while it is open it makes `-wal` and `-shm` files beside it, which the
@@ -57,6 +79,7 @@ from __future__ import annotations
 
 import enum
 import errno
+import json
 import logging
 import sqlite3
 from collections.abc import Callable, Iterator
@@ -74,7 +97,7 @@ from brain.utils.damaged_files import (
     move_aside,
     relative_to_persona,
 )
-from brain.utils.file_ops import delete_file, stat_path
+from brain.utils.file_ops import delete_file, ensure_dir, is_writable, stat_path
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import _filename_safe_timestamp
 
@@ -86,6 +109,19 @@ _JOURNAL_STATEMENTS = {"WAL": "PRAGMA journal_mode = WAL", "DELETE": "PRAGMA jou
 # (journal_mode, wal_fallback) pairs a profile may hold. Only a failing WAL statement may be ignored; None leaves the file's
 # journal mode as it is.
 _JOURNAL_POLICIES = frozenset({("WAL", True), ("WAL", False), ("DELETE", False), (None, False)})
+
+# The two databases that are recorded, compared at open and copied and restored together (spec 8.3, 8.4, S14).
+PAIR_DATABASES = ("memories.db", "hebbian.db")
+_LOG_SCHEMA = "chg_log"  # the name the log file is attached as
+_COUNTER_TABLE = "change_counter"
+_TRIGGER_PREFIX = "chg_"
+_RECORDING_MARK = "chg_recording"  # a TEMP table: this connection asked for its changes to be recorded
+# The first statement of every trigger: what one row change adds to the counter.
+_COUNT_RECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 1"
+_COUNT_UNRECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 2"
+# The pair record's counters, per record path, with the stat key of the bytes they came from (read once per process, and again when
+# the file changes).
+_pair_counters: dict[str, tuple[object, dict[str, int]]] = {}
 
 
 @dataclass(frozen=True)
@@ -102,12 +138,16 @@ class OpenProfile:
     autocommit: bool = False
     # True: a `mode=ro` URI, which never creates the file. It sets no journal mode.
     read_only: bool = False
+    # True: every row change is written to the database's change log and the compare of spec 8.6 runs at open.
+    record_changes: bool = False
 
     def __post_init__(self) -> None:
         if (self.journal_mode, self.wal_fallback) not in _JOURNAL_POLICIES:
             raise ValueError(f"no such journal policy: {(self.journal_mode, self.wal_fallback)!r}")
         if self.read_only and self.journal_mode is not None:
             raise ValueError("a read-only open sets no journal mode")
+        if self.read_only and self.record_changes:
+            raise ValueError("a read-only open records no changes")
 
 
 # Built when a store opens, not at import, so the dev constant is read on every open (#528), as
@@ -195,7 +235,7 @@ def open_store_connection(
 
     `caller` names the store in the integrity-retry log line. `integrity_check` has
     no default on purpose (see the module docstring). `setup(conn)` is the store's own
-    tail (row factory, schema, migrations, commits) and runs last, inside the guard.
+    tail (row factory, schema, migrations, commits) and runs inside the guard, after the recording triggers are installed.
     No `profile` means `default_profile()`, built now.
     """
     if profile is None:
@@ -224,9 +264,443 @@ def open_store_connection(
                 conn.execute(statement)
         if profile.busy_timeout_s is not None:
             conn.execute(f"PRAGMA busy_timeout = {int(profile.busy_timeout_s * 1000)}")
+        recording = profile.record_changes and str(db_path) != ":memory:"
+        if recording:
+            _start_change_recording(conn, Path(db_path))
+            installed_for = _schema_version(conn)
         if setup is not None:
             setup(conn)
+        # Again after the store's own schema step, for the tables and columns it added, and when the first pass could install
+        # nothing (no counter could be made); an unchanged schema with its triggers in place needs no second pass.
+        if recording:
+            version = _schema_version(conn)
+            if version is not None and (version != installed_for or not _has_recording_triggers(conn)):
+                install_change_recording(conn)
     return conn
+
+
+def _schema_version(conn: sqlite3.Connection) -> int | None:
+    """The database's schema version, None when it cannot be read (the connection's own statements then meet the fault)."""
+    try:
+        return conn.execute("PRAGMA main.schema_version").fetchone()[0]
+    except sqlite3.DatabaseError:
+        return None
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+@contextmanager
+def _write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """A write transaction over the database and its log, taken up front so that two processes creating the same thing take turns.
+    Inside a transaction that is already open nothing is begun or ended here."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _attached_log(conn: sqlite3.Connection) -> Path | None:
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if row[1] == _LOG_SCHEMA:
+            return Path(row[2])
+    return None
+
+
+def _reported_name(folder: Path, path: Path) -> str:
+    """The persona-relative name of an alarm-log row; the plain name for a path that leads out of the folder (a linked
+    ``change_log``), because a report never fails an open."""
+    try:
+        return relative_to_persona(folder, path).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _report_unrecorded(db_path: Path, faulty: Path, exc: BaseException) -> None:
+    """Changes made by this connection get no log row: one throttled warning and one throttled alarm-log row (spec 6.1)."""
+    from brain.health.report import report_io_fault
+
+    warn_throttled(
+        logger,
+        f"change-log:{faulty}",
+        "changes to %s are not recorded: %s cannot be used (%s)",
+        db_path,
+        faulty,
+        exc,
+        exc_info=False,
+    )
+    report_io_fault(db_path.parent, faulty, exc, file=_reported_name(db_path.parent, faulty))
+
+
+def _detach_log(conn: sqlite3.Connection) -> None:
+    """Take an unusable log off the connection, so that no later write transaction locks it. Its triggers go first."""
+    _drop_recording_triggers(conn)
+    if _attached_log(conn) is not None and not conn.in_transaction:
+        try:
+            conn.execute(f"DETACH DATABASE {_LOG_SCHEMA}")
+        except sqlite3.Error:
+            logger.debug("could not detach the unusable change log", exc_info=True)
+
+
+def _start_change_recording(conn: sqlite3.Connection, db_path: Path) -> None:
+    """Attach the database's change log, compare the two (before this connection writes anything) and install the triggers.
+
+    The open never fails because of the log (#838 build answer B17): after the usual lock wait it goes on without recording,
+    whatever the fault. While changes are made without a log row, a damaged database can be restored only from its last good
+    copy, with no replay in full, so everything since that copy is at risk; and if the unrecorded changes are the last ones made
+    and the damaged file's counter cannot be read, the replay leaves them out unseen (two failures lining up, S42, accepted)."""
+    log_path = db_path.parent / dev_constants.CHANGE_LOG_DIRNAME / f"{db_path.stem}_changes.db"
+    try:
+        conn.execute(f"CREATE TEMP TABLE {_RECORDING_MARK} (x)")  # reads the schema, so a file that is no database fails here
+    except sqlite3.DatabaseError as exc:
+        _report_unrecorded(db_path, db_path, exc)  # the connection's own statements meet the same fault
+        return
+    try:
+        ensure_dir(log_path.parent)
+        for path in (log_path.parent, log_path, Path(f"{log_path}-wal"), Path(f"{log_path}-shm")):
+            if not is_writable(path):
+                raise PermissionError(errno.EACCES, "not writable", str(path))
+        conn.execute(f"ATTACH DATABASE ? AS {_LOG_SCHEMA}", (str(log_path),))
+        conn.execute(f"SELECT count(*) FROM {_LOG_SCHEMA}.sqlite_master").fetchone()
+        try:
+            conn.execute(f"PRAGMA {_LOG_SCHEMA}.journal_mode = WAL")
+        except sqlite3.OperationalError:
+            pass  # another connection holds it; the mode is a property of the file and a later open sets it
+    except (sqlite3.Error, OSError) as exc:
+        _report_unrecorded(db_path, log_path, exc)
+        _detach_log(conn)
+    _compare_change_counter(conn, db_path, log_path)
+    install_change_recording(conn)
+
+
+def install_change_recording(conn: sqlite3.Connection) -> None:
+    """(Re)create this connection's one full set of triggers from the database's own table and column lists (spec 8.4, build
+    answer B17): recording ones, or, when the log cannot be used, ones that only move the counter. Nothing on a connection that
+    did not ask for recording. The shared open calls it before and after a store's setup, and a setup calls it again before it
+    writes data into a column it has just added. Nothing is written to either file when all it needs already exists.
+
+    The triggers name the columns, so a later ``DROP COLUMN`` on a recorded table would have to drop them first.
+    """
+    if conn.execute("SELECT 1 FROM temp.sqlite_master WHERE name = ?", (_RECORDING_MARK,)).fetchone() is None:
+        return
+    db_path = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+    try:
+        # With recursive triggers an INSERT OR REPLACE fires the delete trigger of the row it replaces too.
+        conn.execute("PRAGMA recursive_triggers = ON")
+        tables = _recorded_tables(conn)
+        _create_counter(conn)
+    except sqlite3.Error as exc:
+        # The database itself cannot be read or written. With no counter there is nothing new to install (triggers of an earlier
+        # pass stay); the shared open tries again after the store's setup.
+        _report_unrecorded(db_path, db_path, exc)
+        return
+    log_path = _attached_log(conn)
+    layout_ids: dict[str, int] | None = None
+    if log_path is not None:
+        try:
+            layout_ids = _prepare_log(conn, log_path.stem, f"{db_path.stem}_layouts", tables)
+            # Read the log first: a write that lands between the two reads can then only raise the counter.
+            if _log_high_water(conn, log_path.stem) > _database_counter(conn):
+                _raise_counter_past_log(conn, log_path.stem)
+        except (sqlite3.Error, OSError) as exc:
+            layout_ids = None
+            _report_unrecorded(db_path, log_path, exc)
+            _detach_log(conn)
+    _drop_recording_triggers(conn)
+    for table, keys, columns in tables:
+        if layout_ids is None:
+            _create_counting_triggers(conn, table)
+        else:
+            _create_recording_triggers(conn, log_path.stem, table, keys, columns, layout_ids[table])
+
+
+def _recorded_tables(conn: sqlite3.Connection) -> list[tuple[str, list[str], list[str]]]:
+    """(table, key columns, all columns) of every ordinary table: not virtual, not an FTS shadow table, not SQLite's own and not
+    the counter. A table without a primary key is keyed by ``rowid``."""
+    tables = []
+    for row in conn.execute("PRAGMA main.table_list").fetchall():
+        name, kind = row[1], row[2]
+        if kind != "table" or name.startswith("sqlite_") or name == _COUNTER_TABLE:
+            continue
+        info = conn.execute(f"PRAGMA main.table_info({_quoted(name)})").fetchall()
+        keys = [column[1] for column in sorted(info, key=lambda column: column[5]) if column[5]]
+        tables.append((name, keys or ["rowid"], [column[1] for column in info]))
+    return tables
+
+
+def _prepare_log(
+    conn: sqlite3.Connection, log: str, layouts: str, tables: list[tuple[str, list[str], list[str]]]
+) -> dict[str, int]:
+    """Make the log hold every table's row (columns are only ever added) and return each table's layout id. Writes only when
+    something is missing, so an ordinary open takes no write lock."""
+    keys_wanted = max((len(keys) for _, keys, _ in tables), default=0)
+    values_wanted = max((len(columns) for _, _, columns in tables), default=0)
+    wanted = [f"k{i}" for i in range(keys_wanted)] + [f"v{i}" for i in range(values_wanted)]
+    wanted_layouts = {
+        table: (table, json.dumps(keys), json.dumps(columns))  # two text columns of the log's layout table
+        for table, keys, columns in tables
+    }
+
+    def present() -> tuple[set[str], dict[tuple[str, str, str], int]]:
+        columns = {row[1] for row in conn.execute(f"PRAGMA {_LOG_SCHEMA}.table_info({_quoted(log)})").fetchall()}
+        ids: dict[tuple[str, str, str], int] = {}
+        if conn.execute(f"PRAGMA {_LOG_SCHEMA}.table_info({_quoted(layouts)})").fetchone() is not None:
+            for row in conn.execute(f"SELECT id, tbl, keys, cols FROM {_LOG_SCHEMA}.{_quoted(layouts)}").fetchall():
+                ids[(row[1], row[2], row[3])] = row[0]
+        return columns, ids
+
+    columns, ids = present()
+    if not columns or not set(wanted) <= columns or not set(wanted_layouts.values()) <= ids.keys():
+        with _write_transaction(conn):
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {_LOG_SCHEMA}.{_quoted(log)} "
+                "(seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, layout INTEGER, at TEXT)"
+            )
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {_LOG_SCHEMA}.{_quoted(layouts)} "
+                "(id INTEGER PRIMARY KEY, tbl TEXT NOT NULL, keys TEXT NOT NULL, cols TEXT NOT NULL, UNIQUE (tbl, keys, cols))"
+            )
+            columns, _ = present()
+            for column in wanted:
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE {_LOG_SCHEMA}.{_quoted(log)} ADD COLUMN {column}")  # no type: values are kept as they are
+            for layout in wanted_layouts.values():
+                conn.execute(f"INSERT OR IGNORE INTO {_LOG_SCHEMA}.{_quoted(layouts)} (tbl, keys, cols) VALUES (?, ?, ?)", layout)
+        _, ids = present()
+    return {table: ids[layout] for table, layout in wanted_layouts.items()}
+
+
+_EVENTS = (("insert", "INSERT", "NEW"), ("update", "UPDATE", "OLD"), ("delete", "DELETE", "OLD"))
+
+
+def _create_trigger(conn: sqlite3.Connection, op: str, event: str, table: str, body: str) -> None:
+    conn.execute(
+        f"CREATE TEMP TRIGGER {_quoted(f'{_TRIGGER_PREFIX}{op}_{table}')} AFTER {event} ON main.{_quoted(table)} "
+        f"BEGIN {body} END"
+    )
+
+
+def _create_counting_triggers(conn: sqlite3.Connection, table: str) -> None:
+    for op, event, _ in _EVENTS:
+        _create_trigger(conn, op, event, table, f"{_COUNT_UNRECORDED};")
+
+
+def _create_recording_triggers(
+    conn: sqlite3.Connection, log: str, table: str, keys: list[str], columns: list[str], layout: int
+) -> None:
+    # The log and the counter are written unqualified (SQLite allows no schema name in a TEMP trigger's body); the log's name is
+    # unique across the attached files. The counter moves first and the log row takes its new value as the row's number.
+    for op, event, key_row in _EVENTS:
+        names = ["seq", "op", "layout"] + [f"k{i}" for i in range(len(keys))]
+        values = [f"(SELECT seq FROM {_COUNTER_TABLE})", f"'{op}'", str(int(layout))]
+        values += [f"{key_row}.{_quoted(key)}" for key in keys]
+        if op == "delete":
+            names.append("at")
+            values.append("strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+        else:
+            names += [f"v{i}" for i in range(len(columns))]
+            values += [f"NEW.{_quoted(column)}" for column in columns]
+        insert = f"INSERT INTO {_quoted(log)} ({', '.join(names)}) VALUES ({', '.join(values)});"  # noqa: S608 (own schema)
+        _create_trigger(conn, op, event, table, f"{_COUNT_RECORDED}; {insert}")
+
+
+def _has_recording_triggers(conn: sqlite3.Connection) -> bool:
+    found = conn.execute("SELECT name FROM temp.sqlite_master WHERE type = 'trigger'").fetchall()
+    return any(row[0].startswith(_TRIGGER_PREFIX) for row in found)
+
+
+def _drop_recording_triggers(conn: sqlite3.Connection) -> None:
+    found = conn.execute("SELECT name FROM temp.sqlite_master WHERE type = 'trigger'").fetchall()
+    for row in found:
+        if row[0].startswith(_TRIGGER_PREFIX):
+            conn.execute(f"DROP TRIGGER temp.{_quoted(row[0])}")
+
+
+# ---- The numbering (#838 build answer B17): the database gives the numbers, inside each write --------------------------------
+# A recorded change raises the counter by 1 and takes the new value as its log row's number; an unrecorded one raises it by 2
+# and leaves a break in the log's numbers. So a row's number is the counter at its change, whichever connections are open, and
+# nothing ever restarts the numbering. The log column is AUTOINCREMENT only so that its stored highest number
+# (``sqlite_sequence``) outlives a clearing.
+
+
+def _create_counter(conn: sqlite3.Connection) -> None:
+    if _has_counter(conn) and conn.execute(f"SELECT 1 FROM main.{_COUNTER_TABLE}").fetchone() is not None:
+        return
+    with _write_transaction(conn):
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS main.{_COUNTER_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)"
+        )
+        conn.execute(f"INSERT OR IGNORE INTO main.{_COUNTER_TABLE} (id, seq) VALUES (1, 0)")
+
+
+def _has_counter(conn: sqlite3.Connection) -> bool:
+    found = conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?", (_COUNTER_TABLE,))
+    return found.fetchone() is not None
+
+
+def _database_counter(conn: sqlite3.Connection) -> int:
+    """The number the database's counter holds; 0 for a database that was never recorded."""
+    if not _has_counter(conn):
+        return 0
+    row = conn.execute(f"SELECT seq FROM main.{_COUNTER_TABLE}").fetchone()
+    return 0 if row is None else row[0]
+
+
+def stored_counter(path: str | Path) -> int:
+    """The counter held in a database file, read with no write (the copy job records it for each copy of the pair)."""
+    with closing(open_copy_source(path)) as conn:
+        return _database_counter(conn)
+
+
+def _log_high_water(conn: sqlite3.Connection, log: str) -> int:
+    """The highest number the log ever gave out (``sqlite_sequence``, which outlives a clearing); 0 with no log."""
+    if _attached_log(conn) is None:
+        return 0
+    if conn.execute(f"SELECT 1 FROM {_LOG_SCHEMA}.sqlite_master WHERE name = 'sqlite_sequence'").fetchone() is None:
+        return 0
+    row = conn.execute(f"SELECT seq FROM {_LOG_SCHEMA}.sqlite_sequence WHERE name = ?", (log,)).fetchone()
+    return 0 if row is None else row[0]
+
+
+def _newest_copy_counter(db_path: Path) -> int | None:
+    """The counter the newest good copy of this database holds, from the pair record; None when there is no usable record (a
+    database outside the pair, a missing, empty or damaged record, or one without both counters)."""
+    if db_path.name not in PAIR_DATABASES:
+        return None
+    record = db_path.parent / dev_constants.DB_PAIR_RECORD_FILENAME
+    found = stat_path(record)
+    if found is None:
+        return None
+    cached = _pair_counters.get(str(record))
+    if cached is None or cached[0] != found[:3]:
+        from brain.health.json_io import Recovery, read_json
+
+        data = read_json(record, default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=db_path.parent)
+        counters = {
+            name: entry["counter"]
+            for name, entry in data.items()
+            if isinstance(entry, dict) and type(entry.get("counter")) is int
+        }
+        cached = _pair_counters[str(record)] = (found[:3], counters)
+    counters = cached[1]
+    return counters.get(db_path.name) if all(name in counters for name in PAIR_DATABASES) else None
+
+
+def _raise_counter_past_log(conn: sqlite3.Connection, log: str) -> None:
+    """The log has given out numbers the counter has not reached (a database put back to an earlier state, which the compare has
+    just reported). Raise the counter to two past the log's highest number before recording: every write would otherwise fail on
+    a used number or, once the counter caught up, hide the changes made meanwhile. The break it leaves says changes are missing;
+    nothing is renumbered or removed."""
+    with _write_transaction(conn):
+        highest = _log_high_water(conn, log)
+        if highest > _database_counter(conn):
+            conn.execute(f"UPDATE main.{_COUNTER_TABLE} SET seq = ?", (highest + 2,))
+
+
+def _finding(database: int, log: int | None, copy: int | None) -> str | None:
+    """Spec 8.6 and build answer B17, by direction; ``log`` is None for a connection that cannot record. A database ahead by
+    exactly one is a crash between the two commits. How far it is ahead is measured from the larger of the log's stored highest
+    number and the newest copy's counter: a break the copy already covers is none."""
+    if log is not None and log > database:
+        return "log_ahead"
+    if copy is not None and database < copy:
+        return "behind_copy"
+    if log is not None and database - max(log, copy or 0) > 1:
+        return "log_behind"
+    return None
+
+
+def _compare_change_counter(conn: sqlite3.Connection, db_path: Path, log_path: Path) -> None:
+    """Compare the database's counter with its log and with its newest copy, and report what is wrong. Nothing else: the stop,
+    the repair and the copy made due are step 24's. A database that cannot be read here is left to the connection's own
+    statements and the integrity check."""
+
+    def look() -> str | None:
+        copy = _newest_copy_counter(db_path)  # first: a copy published meanwhile cannot then be newer than the counter
+        log = None
+        if _attached_log(conn) is not None:
+            try:
+                log = _log_high_water(conn, log_path.stem)  # before the counter: a write in between cannot look like "ahead"
+            except sqlite3.Error as exc:
+                _report_unrecorded(db_path, log_path, exc)
+                _detach_log(conn)
+        return _finding(_database_counter(conn), log, copy)
+
+    try:
+        if look() is None:
+            return
+        # A write can land between the two files' commits or reads: look again while nobody can write either. No wait: with a
+        # writer there, a later open compares.
+        wait_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            return
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {int(wait_ms)}")
+        try:
+            finding = look()
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+    except sqlite3.Error:
+        logger.debug("could not compare %s with its change log", db_path, exc_info=True)
+        return
+    except OSError as exc:  # the pair record cannot be looked at or read: no compare, and the open goes on
+        from brain.health.report import report_io_fault
+
+        report_io_fault(db_path.parent, db_path.parent / dev_constants.DB_PAIR_RECORD_FILENAME, exc)
+        return
+    if finding is not None:
+        _report_finding(db_path, log_path, finding)
+
+
+def _report_finding(db_path: Path, log_path: Path, finding: str) -> None:
+    from brain.health.anomaly import BrainAnomaly
+    from brain.health.report import report_anomaly, report_io_fault
+
+    folder = db_path.parent
+    warn_throttled(
+        logger,
+        f"change-counter:{db_path}:{finding}",
+        "change counter of %s against its log and copy: %s",
+        db_path,
+        finding,
+        exc_info=False,
+    )
+    if finding == "log_behind":  # the database is intact: changes are missing from the log
+        report_io_fault(
+            folder,
+            log_path,
+            RuntimeError("the change log holds fewer changes than the database"),
+            file=_reported_name(folder, log_path),
+        )
+        return
+    detail = {
+        "log_ahead": "the database is behind its change log: it lost committed changes",
+        "behind_copy": "the database is behind its newest copy: it was rolled back",
+    }[finding]  # wording: owner, end of build
+    report_anomaly(
+        folder,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=_reported_name(folder, db_path),
+            kind="sqlite_integrity_fail",
+            action="alarmed_unrecoverable",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=detail,
+        ),
+        failure_of=db_path,
+    )
 
 
 def _read_only_uri(db_path: str | Path) -> str:

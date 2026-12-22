@@ -129,6 +129,8 @@ def test_every_database_gets_a_checked_copy_and_the_pair_is_recorded(persona, wr
     writers.append(writer)
     writer.execute("PRAGMA wal_autocheckpoint = 0")
     writer.execute("INSERT INTO t VALUES ('only in the log')")
+    writer.execute("CREATE TABLE change_counter (id INTEGER PRIMARY KEY, seq INTEGER)")
+    writer.execute("INSERT INTO change_counter VALUES (1, 7)")
     for suffix in ("", "-wal"):
         (persona / f"crystallizations.db.bak1.tmp{suffix}").write_bytes(b"left by a killed run")
 
@@ -139,6 +141,8 @@ def test_every_database_gets_a_checked_copy_and_the_pair_is_recorded(persona, wr
         assert _values(_bak(persona, name)) == expected, name
     record = _record(persona)
     assert sorted(record) == ["hebbian.db", "memories.db"]
+    # each copy's change counter: the number the copied file holds, 0 for one that was never recorded
+    assert (record["memories.db"]["counter"], record["hebbian.db"]["counter"]) == (7, 0)
     for name, entry in record.items():
         assert entry["size"] == _bak(persona, name).stat().st_size
         assert entry["copied_at"].endswith("Z")

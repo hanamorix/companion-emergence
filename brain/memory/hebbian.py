@@ -20,10 +20,11 @@ import logging
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from brain.utils.log_throttle import count_throttled
-from brain.utils.sqlite_open import open_store_connection
+from brain.utils.sqlite_open import default_profile, open_store_connection
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class HebbianMatrix:
             db_path,
             caller="HebbianMatrix",
             integrity_check=integrity_check,
+            profile=replace(default_profile(), record_changes=True),  # every row change is logged (#838 spec 8.4)
             setup=self._finish_open,
         )
 

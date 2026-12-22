@@ -23,7 +23,9 @@ import pytest
 
 from brain import dev_constants
 from brain.memory import db_health
+from brain.memory import store as memory_store
 from brain.memory.store import Memory, MemoryStore
+from brain.utils.sqlite_open import OpenProfile
 from tests.thread_support import finish_threads, release_at_teardown
 
 
@@ -409,6 +411,9 @@ def test_non_corruption_database_error_end_to_end_logs_but_does_not_rebuild(tmp_
     second call)."""
     persona = tmp_home.name
     fake = _FakeConnRaisingOnIntegrityCheck("disk I/O error")
+    # The fake connection stands for SQLite's, which change recording would attach a log to: recording is left out here.
+    profile = OpenProfile(dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S)
+    monkeypatch.setattr(memory_store, "memories_profile", lambda: profile)
     monkeypatch.setattr(db_health.sqlite3, "connect", lambda *a, **kw: fake)
 
     db_health.run_fts_health_check_once(tmp_home / "memories.db")
