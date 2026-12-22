@@ -260,15 +260,25 @@ def compaction_marker(persona_dir: Path, parts: tuple[str, ...]) -> Iterator[boo
 
 
 @contextmanager
-def append_locks(path: Path, parts: tuple[str, ...], *, blocking: bool = True, raise_refusal: bool = False) -> Iterator[bool]:
+def append_locks(
+    path: Path, parts: tuple[str, ...], *, blocking: bool = True, raise_refusal: bool = False, wait_registry: bool = True
+) -> Iterator[bool]:
     """The file's append lock (the ``file_lock`` sidecar every ``append_jsonl`` takes), the registry lock first for a session buffer
     (``session_append_lock``'s documented order). Never the marker: that is held by the caller across all the steps. Yields what
-    ``file_lock`` yields; ``blocking`` and ``raise_refusal`` are its arguments (the registry lock is always waited for)."""
+    ``file_lock`` yields; ``blocking`` and ``raise_refusal`` are its arguments. The registry lock is waited for unless
+    ``wait_registry`` is False (a caller that already holds an append lock must not wait for it); busy, it yields False."""
     with ExitStack() as stack:
         if _is_session_buffer(parts):
             from brain.chat.session import registry_lock  # lazy: the chat package is heavy
 
-            stack.enter_context(registry_lock())
+            registry = registry_lock()
+            if wait_registry:
+                stack.enter_context(registry)
+            elif registry.acquire(blocking=False):
+                stack.callback(registry.release)
+            else:
+                yield False
+                return
         yield stack.enter_context(file_lock(path, blocking=blocking, raise_refusal=raise_refusal))
 
 

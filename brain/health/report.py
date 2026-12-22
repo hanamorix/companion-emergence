@@ -95,13 +95,16 @@ def report_anomaly(persona_dir: Path, anomaly: BrainAnomaly, *, failure_of: Path
     return report_row(Path(persona_dir) / dev_constants.HEARTBEAT_LOG_NAME, row, failure_key=key, on_error="log")
 
 
-def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: str | None = None) -> bool:
+def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: str | None = None, note: str | None = None) -> bool:
     """Write the row of a file that could not be read or moved (kind ``io_fault``, action ``alarmed_unrecoverable``, spec 6.1) and
     return True if a row was written. Throttled per kind and file, as :func:`report_anomaly` does for ``failure_of``; never raises.
 
     The detail is cut to json_io's anomaly cap (``_short_detail``), the one definition. The row names the file by ``file`` when the
     caller has a better name than ``path.name`` (a database is named by its path relative to the persona folder, build answer B5 Q4:
     ``kindled_link/kindled_link.db``, not ``kindled_link.db``). The blob checks (#838 step 17) and the database mover (step 19) call it.
+
+    ``note`` says what follows from the fault. It stands ahead of the error in the detail, so the cut never takes it, and its row
+    is throttled on its own, so another reporter's earlier row of the same file does not swallow it.
     """
     return report_anomaly(
         persona_dir,
@@ -112,7 +115,7 @@ def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: 
             action="alarmed_unrecoverable",
             quarantine_path=None,
             likely_cause="unknown",
-            detail=_short_detail(exc),
+            detail=_short_detail(exc if note is None else f"{note}: {exc}"),
         ),
-        failure_of=path,
+        failure_of=path if note is None else f"{path}:{note}",
     )

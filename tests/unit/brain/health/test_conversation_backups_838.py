@@ -9,32 +9,44 @@ from __future__ import annotations
 import base64
 import importlib
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from brain import dev_constants
-from brain.bridge import supervisor
+from brain.bridge import server, supervisor
 from brain.bridge.chat import ChatResponse
-from brain.chat.compaction import cascade_conversation, compact_conversation
-from brain.chat.compaction_migration import _migrate_one_session_sections
-from brain.chat.rollover import perform_rollover
+from brain.chat import compaction, rollover
+from brain.chat.compaction import cascade_conversation, compact_conversation, emergency_fold_24h
+from brain.chat.compaction_migration import (
+    _migrate_one_session_sections,
+    run_backlog_migration,
+    run_sections_migration,
+)
+from brain.chat.rollover import maybe_weekly_rollover, perform_rollover
+from brain.chat.session import registry_lock
 from brain.health import daily_copy
 from brain.health.daily_copy import run_daily_copies
 from brain.health.json_io import split_jsonl
 from brain.ingest.buffer import (
+    NotNow,
     acquire_compaction_lock,
     append_archive,
     ingest_turn,
+    keep_damaged_turns_aside,
+    list_active_sessions,
     read_archive,
     read_session,
+    session_append_lock,
     write_cursor,
     write_rolled_to,
 )
 from brain.ingest.pipeline import _delete_ghost_buffer, close_session
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.tools.impls.compact_history import compact_history
 from brain.utils import log_throttle
 
 SID = "sess_one"
@@ -141,7 +153,7 @@ def test_what_the_app_does_itself_is_not_a_loss(persona: Path, change) -> None:
     run_daily_copies(persona)
     change(persona)
 
-    assert run_daily_copies(persona) == set()
+    assert daily_copy.run_conversation_copies(persona) == daily_copy.Unsettled({}, set())
     assert "records_put_back" not in _actions(persona)
     live = _buffer(persona)
     if live.exists():
@@ -203,34 +215,270 @@ def test_a_cut_segment_is_repaired_before_the_buffer_is_judged(persona: Path) ->
     assert _texts(persona) == ["what came before", "three"]
 
 
-@pytest.mark.parametrize("unreadable", ["segment", "pointer"])
-def test_a_file_that_cannot_be_read_stops_the_buffer_and_its_compaction(persona: Path, monkeypatch, unreadable: str) -> None:
-    _write(persona, ONE, TWO)
-    run_daily_copies(persona)
-    _write(persona)
-    if unreadable == "segment":
-        (persona / "archived_conversations").mkdir()
-        (persona / "archived_conversations" / f"{SID}.000.jsonl").mkdir()  # a folder where a file is read: an OSError
-    else:
-        (persona / "active_conversations" / f"{SID}.rolled_to").write_text("{torn", encoding="utf-8")
-    folded: list[str] = []
-    monkeypatch.setattr("brain.chat.compaction.cascade_conversation", lambda _p, sid, **kw: folded.append(sid))
+def _segment_folder(persona: Path, sid: str = SID) -> str:
+    """A folder where an archive segment is read: the daily step cannot read it. Returns its persona-relative path."""
+    (persona / "archived_conversations" / f"{sid}.000.jsonl").mkdir(parents=True)
+    return f"archived_conversations/{sid}.000.jsonl"
 
+
+def _rows(persona: Path) -> list[dict]:
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
+        return []
+    return [a for line in log.read_text().splitlines() for a in json.loads(line)["anomalies"]]
+
+
+def _held_reports(persona: Path) -> list[str]:
+    """The files named by the rows that say a conversation is not being shortened."""
+    return [a["file"] for a in _rows(persona) if daily_copy.NOT_SHORTENED in (a["detail"] or "")]
+
+
+def _tick(persona: Path) -> None:
     supervisor._run_compaction_tick(persona, _Provider())
 
-    assert _buffer(persona).read_bytes() == b""
-    assert folded == []
-    assert "alarmed_unrecoverable" in _actions(persona)
+
+def _weekly(persona: Path) -> None:
+    maybe_weekly_rollover(persona, SID, "Bob", weekly_age=timedelta(0), quiet_gap=timedelta(0), provider=_Provider())
 
 
-def test_a_held_compaction_marker_leaves_the_put_back_for_the_next_run(persona: Path) -> None:
+def _stale(persona: Path) -> None:
+    perform_rollover(persona, SID, "Bob", seed_mode="summary_only", provider=_Provider())
+
+
+def _reply_fold(persona: Path) -> None:
+    emergency_fold_24h(persona, SID, provider=_Provider(), min_keep_tail=1)
+
+
+def _history(persona: Path) -> None:
+    compact_history(0, persona_dir=persona, session_id=SID)
+
+
+def _sections(persona: Path) -> None:
+    run_sections_migration(persona)
+
+
+def _backlog(persona: Path) -> None:
+    run_backlog_migration(persona, provider=_Provider())
+
+
+# Each path that rewrites, rolls over or closes a conversation, and whether it changes this small one when nothing is held.
+PATHS = {
+    "tick": (_tick, False),
+    "weekly-rollover": (_weekly, True),
+    "launch-rollover": (_stale, True),
+    "reply-fold": (_reply_fold, True),
+    "compaction": (_compact, True),
+    "cascade": (_cascade, True),
+    "compact-history": (_history, False),
+    "sections-migration": (_sections, True),
+    "backlog-migration": (_backlog, False),
+    "close": (_close, True),
+    "ghost": (lambda p: _delete_ghost_buffer(p, SID), False),
+}
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_path_leaves_a_conversation_it_cannot_judge(persona: Path, path: str) -> None:
+    rows = () if path == "ghost" else (SUMMARY, ONE, TWO, THREE, FOUR)
+    _write(persona, *rows)
+    write_cursor(persona, SID, FOUR["ts"])
+    segment = _segment_folder(persona)
+
+    PATHS[path][0](persona)
+
+    assert _buffer(persona).read_bytes() == _body(*rows)
+    assert list_active_sessions(persona) == [SID]
+    assert _held_reports(persona) == [segment]
+    assert not list((persona / "archived_conversations").glob(".*_migrated"))
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_path_puts_a_lost_summary_back_before_it_goes_on(persona: Path, path: str) -> None:
+    rewrites = PATHS[path][1]
+    rows = (SUMMARY,) if path == "ghost" else (SUMMARY, ONE, TWO, THREE, FOUR)
+    _write(persona, *rows)
+    write_cursor(persona, SID, FOUR["ts"])
+    run_daily_copies(persona)
+    _write(persona, *rows[1:])  # the summary is lost
+
+    PATHS[path][0](persona)
+
+    assert _actions(persona).count("records_put_back") == 1
+    assert _held_reports(persona) == []
+    changed = not _buffer(persona).exists() or _buffer(persona).read_bytes() != _body(*rows)
+    assert changed is rewrites
+    if path == "ghost":
+        assert _buffer(persona).exists()
+
+
+@pytest.mark.parametrize("cause", ["live", "copy", "segment", "pointer", "successor", "folder", "file-over-busy"])
+def test_what_cannot_be_told_is_not_now_and_names_the_file(persona: Path, cause: str) -> None:
+    _write(persona, ONE, TWO)
+    run_daily_copies(persona)
+    copy = persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl"
+    if cause == "live":
+        _buffer(persona).unlink()
+        _buffer(persona).mkdir()
+        fault = f"active_conversations/{SID}.jsonl"
+    elif cause == "copy":
+        _write(persona, ONE)
+        copy.unlink()
+        copy.mkdir()
+        fault = f"backups/active_conversations/{SID}.jsonl"
+    elif cause == "segment":
+        fault = _segment_folder(persona)
+    elif cause == "pointer":
+        (persona / "active_conversations" / f"{SID}.rolled_to").write_text("{torn", encoding="utf-8")
+        fault = f"active_conversations/{SID}.rolled_to"
+    elif cause == "successor":
+        _write(persona, THREE, sid=NEXT)
+        write_rolled_to(persona, SID, NEXT)
+        fault = _segment_folder(persona, NEXT)
+    elif cause == "folder":
+        (persona / "archived_conversations").write_bytes(b"x")  # a file where a folder is listed
+        fault = "archived_conversations"
+    else:  # the conversation that continued it is busy, this one has a file at fault
+        _write(persona, THREE, sid=NEXT)
+        write_rolled_to(persona, SID, NEXT)
+        run_daily_copies(persona)
+        _write(persona, sid=NEXT)
+        assert acquire_compaction_lock(persona, NEXT)
+        fault = _segment_folder(persona)
+
+    assert keep_damaged_turns_aside(persona, SID) == NotNow(fault)
+    assert fault in _held_reports(persona)
+
+
+def test_a_busy_conversation_is_not_now_and_is_not_reported(persona: Path) -> None:
     _write(persona, ONE, TWO)
     run_daily_copies(persona)
     _write(persona, ONE)
     assert acquire_compaction_lock(persona, SID)
 
-    assert run_daily_copies(persona) == {SID}
+    assert keep_damaged_turns_aside(persona, SID) == NotNow(None)
     assert _texts(persona) == ["one"]
+    assert _rows(persona) == []
+
+
+def test_under_a_held_append_lock_nothing_waits_for_the_registry_lock(persona: Path) -> None:
+    """The close's second look holds the append lock while another thread may hold the registry lock and wait for it."""
+    _write(persona, THREE)
+    _write(persona, ONE, TWO, sid=NEXT)
+    write_rolled_to(persona, SID, NEXT)
+    run_daily_copies(persona)
+    _write(persona, sid=NEXT)  # its put-back takes the registry lock
+    answered: list[object] = []
+
+    def look() -> None:
+        with session_append_lock(persona, SID):
+            answered.append(keep_damaged_turns_aside(persona, SID, lock_held=True))
+
+    worker = threading.Thread(target=look, daemon=True)
+    with registry_lock():
+        worker.start()
+        worker.join(timeout=10)
+        waited = worker.is_alive()
+    worker.join(timeout=10)
+
+    assert not waited
+    assert answered == [NotNow(None)]
+
+
+@pytest.mark.parametrize("fails", ["the-copy", "keeping-the-old-copy"])
+def test_only_the_new_copy_failing_does_not_stop_the_rewrite(persona: Path, monkeypatch, fails: str) -> None:
+    _write(persona, SUMMARY, ONE, TWO, THREE, FOUR)
+    run_daily_copies(persona)
+    if fails == "the-copy":
+        (persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl.next").mkdir()
+        _write(persona, SUMMARY, ONE, TWO, THREE, FOUR, _row("five", 5))  # the copy is older than the file
+    else:
+        def refuse(*args, **kwargs):
+            raise OSError("no permission")
+
+        monkeypatch.setattr(daily_copy, "link_aside", refuse)
+        _write(persona, ONE, TWO, THREE, FOUR)
+
+    assert keep_damaged_turns_aside(persona, SID) == 0
+    assert _texts(persona)[0] == "what came before"
+    assert _held_reports(persona) == []
+    if fails == "the-copy":
+        assert daily_copy.run_conversation_copies(persona) == daily_copy.Unsettled({}, {SID})
+        assert "alarmed_unrecoverable" in _actions(persona)
+        _compact(persona)
+        assert "one" not in _texts(persona)
+
+
+@pytest.mark.parametrize("step", ["compaction", "close", "rollover"])
+def test_turns_lost_during_a_slow_part_come_back_under_the_locks_the_step_holds(persona: Path, monkeypatch, step: str) -> None:
+    """The second look runs with the marker (compaction), the append lock (close) or both (rollover) already held."""
+    left = {"compaction": (SUMMARY, ONE, TWO, THREE), "close": (), "rollover": (SUMMARY, ONE)}[step]
+    cut = lambda: _write(persona, *left)  # noqa: E731
+
+    class _Cutting(_Provider):
+        def generate(self, prompt: str, *, system: str | None = None, **kw) -> str:
+            cut()
+            return super().generate(prompt, system=system)
+
+    _write(persona, SUMMARY, ONE, TWO, THREE, FOUR)
+    if step == "compaction":
+        write_cursor(persona, SID, FOUR["ts"])
+        compact_conversation(persona, SID, older_than=timedelta(0), fold_existing_summary=True, provider=_Cutting(), min_keep_tail=1)
+        assert "four" in _texts(persona)
+    elif step == "close":
+        store, hebbian = MemoryStore(persona / "memories.db"), HebbianMatrix(persona / "hebbian.db")
+        try:
+            assert close_session(persona, SID, store=store, hebbian=hebbian, provider=_Cutting()).reached_end
+        finally:
+            store.close()
+            hebbian.close()
+        assert not _buffer(persona).exists()
+    else:
+        real = rollover.cascade_conversation
+        monkeypatch.setattr(rollover, "cascade_conversation", lambda *a, **k: (real(*a, **k), cut())[0])
+        _rollover(persona)
+
+    assert "records_put_back" in _actions(persona)
+    assert {"one", "two", "three", "four"} <= _everywhere(persona)
+
+
+@pytest.mark.parametrize(
+    ("fault", "opens_old"),
+    [("segment", True), ("fold-only", True), ("continuation", False), ("another-reason", False)],
+)
+def test_the_launch_opens_the_old_conversation_when_it_cannot_be_rewritten_now(
+    persona: Path, monkeypatch, fault: str, opens_old: bool
+) -> None:
+    _write(persona, ONE, TWO, THREE)
+    if fault == "segment":
+        _segment_folder(persona)
+    elif fault == "fold-only":  # the fold is told "not now" and leaves nothing to seed
+        held = compaction.CompactionResult(False, 0, 0, False, False, reason="not_now", not_now=NotNow(None))
+        monkeypatch.setattr(rollover, "compact_conversation", lambda *a, **k: held)
+    elif fault == "continuation":
+        write_rolled_to(persona, SID, NEXT)
+        _buffer(persona, NEXT).mkdir()
+    else:
+        monkeypatch.setattr(rollover, "_extraction_allows_rollover", lambda *a, **k: False)
+
+    answer = server._sessions_active_blocking(persona, "Bob", _Provider())
+
+    assert answer == {"session_id": SID if opens_old else None}
+    assert _buffer(persona).read_bytes() == _body(ONE, TWO, THREE)
+
+
+@pytest.mark.parametrize("why", ["busy", "file"])
+def test_the_tool_says_why_it_folded_nothing(persona: Path, why: str) -> None:
+    _write(persona, ONE, TWO)
+    if why == "busy":
+        assert acquire_compaction_lock(persona, SID)
+        expected = "busy"
+    else:
+        expected = _segment_folder(persona)
+
+    result = compact_history(0, persona_dir=persona, session_id=SID)
+
+    assert result["compacted"] is False
+    assert expected in result["reason"]
 
 
 def test_the_conversation_that_continued_is_made_whole_first(persona: Path) -> None:
@@ -261,7 +509,7 @@ def test_a_waiting_continuation_holds_its_predecessor_back(persona: Path, only) 
     _write(persona, sid=NEXT)
     assert acquire_compaction_lock(persona, NEXT)
 
-    assert daily_copy.run_conversation_copies(persona, only=only) == {SID, NEXT}
+    assert daily_copy.run_conversation_copies(persona, only=only).held == {SID: NotNow(None), NEXT: NotNow(None)}
     assert not _buffer(persona).exists()
 
 
@@ -327,7 +575,7 @@ def test_a_pointer_that_cannot_be_read_leaves_the_segments_looked_after(persona:
     segment = persona / "archived_conversations" / f"{SID}.000.jsonl"
     segment.write_bytes(b"")
 
-    assert run_daily_copies(persona) == {SID}
+    assert set(daily_copy.run_conversation_copies(persona).held) == {SID}
     assert [r["text"] for r in read_archive(persona, SID)] == ["one", "two"]
 
 

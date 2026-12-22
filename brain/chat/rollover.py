@@ -44,6 +44,7 @@ from brain.chat.compaction import (
 )
 from brain.chat.session import create_session, registry_lock, remove_session
 from brain.ingest.buffer import (
+    NotNow,
     acquire_compaction_lock,
     archive_once,
     delete_backoff,
@@ -75,6 +76,11 @@ def _split_summary_and_raw(turns: list[dict]) -> tuple[dict | None, list[dict]]:
         else:
             raw.append(t)
     return summary, raw
+
+
+def _say_why(not_now: list[NotNow] | None, why: NotNow) -> None:
+    if not_now is not None:
+        not_now.append(why)
 
 
 def _extraction_allows_rollover(
@@ -190,9 +196,12 @@ def perform_rollover(
     store=None,
     hebbian=None,
     config: dict | None = None,
+    not_now: list[NotNow] | None = None,
 ) -> str | None:
     """Roll ``old_sid`` over into a fresh session. Returns the new session id, or
-    None if there is nothing to seed / the session is busy.
+    None if there is nothing to seed, the session is busy, or it cannot be rewritten now.
+    ``not_now`` gets the reason of the last (``keep_damaged_turns_aside``; the launch
+    opens the old conversation on it).
 
     ``seed_mode`` is ``"summary_only"`` (1c-A) or ``"tiers_plus_tail"`` (1c-B).
     Memory extraction of the old buffer runs first when ``store`` + ``hebbian`` are supplied: every
@@ -216,7 +225,9 @@ def perform_rollover(
 
     # The old buffer's damaged lines are kept aside before anything reads it to rewrite or delete it (#838 4.1), so that a
     # record recovered from one is extracted and carried like any other.
-    if keep_damaged_turns_aside(persona_dir, old_sid) is None:
+    kept = keep_damaged_turns_aside(persona_dir, old_sid)
+    if isinstance(kept, NotNow):
+        _say_why(not_now, kept)
         return None
 
     # 1. Final memory extraction of the old buffer. Advances the
@@ -236,11 +247,13 @@ def perform_rollover(
     comp_provider = build_compaction_provider(persona_dir)
     if seed_mode == "summary_only":
         # Fold everything (a >24h-old "recent 40" is not recent).
-        compact_conversation(
+        fold = compact_conversation(
             persona_dir, old_sid,
             older_than=timedelta(0), fold_existing_summary=True,
             provider=comp_provider, min_keep_tail=0, now=now,
         )
+        if fold.not_now is not None:  # it may leave nothing to seed below
+            _say_why(not_now, fold.not_now)
     elif seed_mode == "tiers_plus_tail":
         # Bring the 3 tiers current (post-extraction), keeping the 40-msg raw tail.
         cascade_conversation(
@@ -276,7 +289,9 @@ def perform_rollover(
                 # unlink below: a row an appender that does not go through the registry adds between this
                 # read and the unlink waits instead of being deleted unseen.
                 buffer_guard.enter_context(session_append_lock(persona_dir, old_sid))
-                if keep_damaged_turns_aside(persona_dir, old_sid, marker_held=True, lock_held=True) is None:
+                kept = keep_damaged_turns_aside(persona_dir, old_sid, marker_held=True, lock_held=True)
+                if isinstance(kept, NotNow):
+                    _say_why(not_now, kept)
                     return None
                 turns = read_session(persona_dir, old_sid)
                 summary_row, raw = _split_summary_and_raw(turns)

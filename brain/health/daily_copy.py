@@ -18,8 +18,12 @@ What a record is, and where the app moves it:
   replaces it), but a buffer without one whose copy has one has lost it and gets it back, first in the file. A missing buffer
   takes the same test: every turn held elsewhere is the normal end of a conversation.
 
-A conversation is judged after the conversation that continued it, and its buffer after its segments: when one of those is not
-settled, the buffer waits, so no turn is put back twice. A file whose copy is already a member of ``backups/conversations.zip``
+A conversation is judged after the conversation that continued it, and its buffer after its segments: when one of those waits,
+the buffer waits, so no turn is put back twice. The step runs for every conversation in the compaction tick, and for one
+conversation before every rewrite, rollover, close or delete of its buffer (``ingest.buffer.keep_damaged_turns_aside``), so a
+summary written meanwhile cannot hide a lost one. Its answer (:class:`Unsettled`) keeps two things apart: something is lost
+and not put back, or that cannot be told (the conversation waits); nothing is lost and only the new copy could not be written
+(it does not wait). A file whose copy is already a member of ``backups/conversations.zip``
 is not copied again. Only lines the line judge accepts are taken from a copy. A damaged line in the live file is kept aside
 before the rewrite, as the JSONL pass does it (``jsonl_nul_repair.decide_lines``).
 
@@ -34,15 +38,21 @@ Accepted edges (P4), each also in the commit message:
 - the process stopping between the rewrite of a file and the report row loses that row and the old copy (the file already
   holds its records);
 - a buffer or segment written again under the sid of a conversation whose file is already in the zip gets no copy (7.8's rule
-  for a member already held).
+  for a member already held);
+- while a copy cannot be written (a full disk, no permission) its conversation is still shortened, so a summary written
+  meanwhile has no copy until the fault is gone; holding it back would protect nothing that is lost;
+- two processes running the step for one conversation share the name of the unfinished copy, so one of them can fail to write
+  its copy; the bytes published are still one whole judged read.
 """
 
 from __future__ import annotations
 
 import itertools
 import logging
+import os
 from collections import deque
 from collections.abc import Callable, Hashable, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import cache, partial
 from pathlib import Path
@@ -63,6 +73,7 @@ from brain.health.jsonl_reader import classify_line
 from brain.health.log_rotation import match_held, read_year_archive, year_archives
 from brain.health.report import report_anomaly, report_io_fault
 from brain.ingest.buffer import (
+    NotNow,
     archive_files,
     conversation_file_session,
     successor_chain,
@@ -87,6 +98,18 @@ Key = Callable[[Line], Hashable | None]
 
 ACTIVE_FOLDER = "active_conversations"
 ARCHIVE_FOLDER = "archived_conversations"
+NOT_SHORTENED = "this conversation is not being shortened until this file is fixed"  # wording: owner, end of build
+
+
+class Unsettled(NamedTuple):
+    """What the step could not finish, by conversation."""
+
+    held: dict[str, NotNow]  # something is lost and not put back, or that cannot be told
+    stale: set[str]  # nothing is lost: only the new copy could not be written
+
+
+class _CopyNotWrittenError(OSError):
+    """The file has lost nothing; its new copy could not be made."""
 
 
 class _Log(NamedTuple):
@@ -122,24 +145,37 @@ def _turn(line: Line) -> str | None:
     return None if line[1] is None or _is_summary(line) else repr(turn_identity(line[1]))
 
 
-def run_daily_copies(persona_dir: Path) -> set[str]:
+def run_daily_copies(persona_dir: Path) -> None:
     """The daily step for every conversation file and every log of :data:`DAILY_COPY_LOGS`, by name, so a missing file whose copy
-    exists is found. Returns the sids of the conversations it could not settle (a put-back waits, or a file cannot be read).
+    exists is found.
 
     A file, copy or moved-to file that cannot be read leaves that file as it is and is reported; the other files go on."""
-    unsettled: set[str] = set()
     try:
-        unsettled = run_conversation_copies(persona_dir)
-    except OSError as exc:  # a folder that cannot be listed; the logs, and the compaction after this step, go on
-        logger.warning("daily copy: the conversation files cannot be listed: %s", exc, exc_info=True)
-        report_io_fault(persona_dir, persona_dir / ACTIVE_FOLDER, exc)
-    except Exception:  # noqa: BLE001 - as above
+        run_conversation_copies(persona_dir)
+    except Exception:  # noqa: BLE001 - the logs, and the compaction after this step, go on
         logger.exception("daily copy: the conversation files failed")
     for name, log in DAILY_COPY_LOGS.items():
         keys: list[Key] = [_text] if log.id_field is None else [_text, partial(_record_id, log.id_field)]
         moved = list if log.archive_stem is None else partial(_archived_lines, persona_dir, log.archive_stem)
         _settle_file(persona_dir, persona_dir / name, keys=keys, moved=moved)
-    return unsettled
+
+
+def _note(persona_dir: Path, sid: str) -> str | None:
+    """:data:`NOT_SHORTENED` for a conversation with a live buffer; an ended one is not shortened anyway."""
+    return NOT_SHORTENED if os.path.exists(persona_dir / ACTIVE_FOLDER / f"{sid}.jsonl") else None
+
+
+def _at_fault(exc: BaseException, path: Path) -> Path:
+    """The file or folder ``exc`` names, when it is there; else ``path``, the one being looked at (a temp file is gone by now)."""
+    name = getattr(exc, "path", None) or getattr(exc, "filename", None)
+    return Path(name) if name is not None and os.path.exists(name) else path
+
+
+def _held(persona_dir: Path, path: Path, exc: BaseException, note: str | None) -> NotNow:
+    """Report that ``path`` is at fault and return the answer that names it."""
+    relative = relative_to_persona(persona_dir, path).as_posix()
+    report_io_fault(persona_dir, path, exc, file=None if note is None else relative, note=note)
+    return NotNow(relative)
 
 
 def _settle_file(
@@ -149,16 +185,38 @@ def _settle_file(
     keys: Sequence[Key],
     moved: Callable[[], Sequence[Line]],
     head: Callable[[Line], bool] | None = None,
-) -> bool:
-    """:func:`daily_copy` for one file of a run: an error is reported or logged, never raised, and reads as not settled."""
+    note: str | None = None,
+    marker_held: bool = False,
+    lock_held: bool = False,
+    wait_registry: bool = True,
+) -> tuple[NotNow | None, bool]:
+    """:func:`daily_copy` for one file of a run; an error is reported or logged, never raised. Returns why the file waits (None:
+    it does not) and whether only its new copy could not be written. ``note`` marks a conversation file: its report names the
+    file at fault and says what follows."""
     try:
-        return daily_copy(persona_dir, path, keys=keys, moved=moved, head=head)
+        done = daily_copy(
+            persona_dir,
+            path,
+            keys=keys,
+            moved=moved,
+            head=head,
+            marker_held=marker_held,
+            lock_held=lock_held,
+            wait_registry=wait_registry,
+        )
+    except _CopyNotWrittenError as exc:
+        logger.warning("daily copy: the copy of %s is not written: %s", path.name, exc, exc_info=True)
+        report_io_fault(persona_dir, path, exc)
+        return None, True
     except OSError as exc:
         logger.warning("daily copy: %s left as it is: %s", path.name, exc, exc_info=True)
-        report_io_fault(persona_dir, path, exc)
-    except Exception:  # noqa: BLE001 - one file never stops the others, nor the compaction after this step
+        return _held(persona_dir, path if note is None else _at_fault(exc, path), exc, note), False
+    except Exception as exc:  # noqa: BLE001 - one file never stops the others, nor the compaction after this step
         logger.exception("daily copy: %s failed", path.name)
-    return False
+        if note is None:
+            return NotNow(relative_to_persona(persona_dir, path).as_posix()), False
+        return _held(persona_dir, path, exc, note), False
+    return (None if done else NotNow(None)), False
 
 
 def _conversation_files(persona_dir: Path, folder: str) -> dict[str, list[str]]:
@@ -173,9 +231,14 @@ def _conversation_files(persona_dir: Path, folder: str) -> dict[str, list[str]]:
     return {sid: [name for _rank, name in sorted(ranked)] for sid, ranked in found.items()}
 
 
-def run_conversation_copies(persona_dir: Path, only: set[str] | None = None) -> set[str]:
+def run_conversation_copies(
+    persona_dir: Path, only: set[str] | None = None, *, marker_held: bool = False, lock_held: bool = False
+) -> Unsettled:
     """The daily step for the conversation files (7.8), for every conversation or for those of ``only`` (with the conversations
-    that continued them). Returns the sids it could not settle."""
+    that continued them).
+
+    ``marker_held`` and ``lock_held``: the caller holds the compaction marker or the append lock of the buffers of ``only`` (not
+    of the conversations that continued them). With ``lock_held`` no put-back waits for the registry lock."""
     zip_path = persona_dir / dev_constants.BACKUPS_DIRNAME / dev_constants.CONVERSATIONS_BACKUP_ZIP
     try:
         zipped = member_names(zip_path)
@@ -189,44 +252,83 @@ def run_conversation_copies(persona_dir: Path, only: set[str] | None = None) -> 
         kept = {sid: [n for n in names if f"{folder}/{n}" not in zipped] for sid, names in files.items()}
         return {sid: names for sid, names in kept.items() if names}
 
-    buffers, segments = unzipped(ACTIVE_FOLDER), unzipped(ARCHIVE_FOLDER)
-    settled: dict[str, bool] = {}
+    try:
+        buffers, segments = unzipped(ACTIVE_FOLDER), unzipped(ARCHIVE_FOLDER)
+    except OSError as exc:  # a folder that cannot be listed: what any conversation has lost cannot be told
+        logger.warning("daily copy: the conversation files cannot be listed: %s", exc, exc_info=True)
+        why = _held(persona_dir, _at_fault(exc, persona_dir / ACTIVE_FOLDER), exc, NOT_SHORTENED)
+        return Unsettled(dict.fromkeys(only or (), why), set())
+    judged: dict[str, NotNow | None] = {}
+    stale: set[str] = set()
     for sid in sorted(buffers.keys() | segments.keys()):
         if only is not None and sid not in only:
             continue
         chain = [sid]
-        ready = True
+        waiting: NotNow | None = None
         if sid in buffers:
             try:
                 chain.extend(successor_chain(persona_dir, sid, recover=Recovery.RAISE))  # json-io: ok -- 2.3: reported, left
             except (OSError, ValueError) as exc:  # the buffer waits; the segments are still looked after
                 logger.warning("daily copy: the conversation that continued %s cannot be told: %s", sid, exc)
-                report_io_fault(persona_dir, persona_dir / ACTIVE_FOLDER / buffers[sid][0], exc)
-                chain, ready = [sid], False
+                fault = _at_fault(exc, persona_dir / ACTIVE_FOLDER / buffers[sid][0])
+                chain, waiting = [sid], _held(persona_dir, fault, exc, _note(persona_dir, sid))
         for link in reversed(chain):  # the live end first: a turn is judged against a conversation that is already whole
-            if link not in settled:
-                settled[link] = _settle_conversation(persona_dir, link, buffers, segments, ready)
-            ready = settled[link]
-    return {sid for sid, ok in settled.items() if not ok}
+            if link not in judged:
+                here = only is not None and link in only
+                judged[link] = _settle_conversation(
+                    persona_dir,
+                    link,
+                    buffers,
+                    segments,
+                    waiting,
+                    stale,
+                    marker_held=marker_held and here,
+                    lock_held=lock_held and here,
+                    wait_registry=not lock_held,
+                )
+            waiting = judged[link]
+    return Unsettled({sid: why for sid, why in judged.items() if why is not None}, stale)
 
 
 def _settle_conversation(
-    persona_dir: Path, sid: str, buffers: dict[str, list[str]], segments: dict[str, list[str]], ready: bool
-) -> bool:
-    """One conversation's files: the segments first, then the buffer, which waits unless they and (``ready``) the conversation
-    that continued it are settled, or an archived turn could end up in both."""
-    ok = True
+    persona_dir: Path,
+    sid: str,
+    buffers: dict[str, list[str]],
+    segments: dict[str, list[str]],
+    waiting: NotNow | None,
+    stale: set[str],
+    *,
+    marker_held: bool,
+    lock_held: bool,
+    wait_registry: bool,
+) -> NotNow | None:
+    """One conversation's files: the segments first, then the buffer, which waits when they or the conversation that continued it
+    (``waiting``) do, or an archived turn could end up in both. Returns why it waits, a reason that names a file first, and adds
+    ``sid`` to ``stale`` when a copy could not be written."""
+    note = _note(persona_dir, sid)
+    reasons = [] if waiting is None else [waiting]
+
+    def settle(path: Path, **how) -> None:
+        why, unwritten = _settle_file(persona_dir, path, note=note, **how)
+        if why is not None:
+            reasons.append(why)
+        if unwritten:
+            stale.add(sid)
+
     for name in segments.get(sid, []):
-        ok = _settle_file(persona_dir, persona_dir / ARCHIVE_FOLDER / name, keys=[_text], moved=list) and ok
+        settle(persona_dir / ARCHIVE_FOLDER / name, keys=[_text], moved=list)
     for name in buffers.get(sid, []):
-        ok = ok and ready and _settle_file(
-            persona_dir,
-            persona_dir / ACTIVE_FOLDER / name,
-            keys=[_turn],
-            moved=partial(_moved_turns, persona_dir, sid),
-            head=_is_summary,
-        )
-    return ok and ready
+        if not reasons:
+            settle(
+                persona_dir / ACTIVE_FOLDER / name,
+                keys=[_turn],
+                moved=partial(_moved_turns, persona_dir, sid),
+                head=_is_summary,
+                marker_held=marker_held,
+                lock_held=lock_held,
+                wait_registry=wait_registry,
+            )
+    return next((why for why in reasons if why.file is not None), reasons[0]) if reasons else None
 
 
 def _file_lines(path: Path) -> list[Line]:
@@ -285,8 +387,12 @@ def daily_copy(
     keys: Sequence[Key],
     moved: Callable[[], Sequence[Line]],
     head: Callable[[Line], bool] | None = None,
+    marker_held: bool = False,
+    lock_held: bool = False,
+    wait_registry: bool = True,
 ) -> bool:
-    """The daily step for one file; False when a put-back waits for the next run. ``keys`` say how a record is known, tried in order
+    """The daily step for one file; False when a put-back waits for the next run (``marker_held``, ``lock_held``,
+    ``wait_registry``: as :func:`_put_back` takes them). ``keys`` say how a record is known, tried in order
     (:func:`~brain.health.log_rotation.match_held`); ``moved`` gives the lines the app itself moved out of the file, and is called
     only when the file does not hold every record of the copy; ``head`` marks the row that stands first and whose text the app
     replaces, so only its absence from an existing file counts. Raises ``OSError`` when the file, the copy or a moved line's file
@@ -311,7 +417,18 @@ def daily_copy(
         head_row, body = _split_head(copy_lines, head)
         headless = live is not None and head_row is not None and not any(head(line) for line in lines)
         if headless or None in _matches(lines, body, keys, moved):
-            return _put_back(persona_dir, path, copy, copy_lines, keys, moved, head)
+            return _put_back(
+                persona_dir,
+                path,
+                copy,
+                copy_lines,
+                keys,
+                moved,
+                head,
+                marker_held=marker_held,
+                lock_held=lock_held,
+                wait_registry=wait_registry,
+            )
     if live is not None:
         _write_copy(copy, *live)
     return True
@@ -342,16 +459,23 @@ def _put_back(
     keys: Sequence[Key],
     moved: Callable[[], Sequence[Line]],
     head: Callable[[Line], bool] | None,
+    *,
+    marker_held: bool,
+    lock_held: bool,
+    wait_registry: bool,
 ) -> bool:
     """Under the file's locks: judge again, keep damaged lines aside, rewrite the file with the lost records, keep the old copy in
-    ``damaged_files/``, report, make the new copy. False when the file is busy."""
+    ``damaged_files/``, report, make the new copy. False when the file is busy. A lock the caller holds (``marker_held``,
+    ``lock_held``) is not taken again; a held append lock counts as held also where the filesystem refuses locks and
+    ``session_append_lock`` runs on without it, as every append does there."""
     moved = cache(moved)  # read once under the locks: a chat turn may be waiting for them
     parts = relative_to_persona(persona_dir, path).parts
-    with compaction_marker(persona_dir, parts) as free:
+    with nullcontext(True) if marker_held else compaction_marker(persona_dir, parts) as free:
         if not free:
             logger.info("daily copy: %s is being compacted, the put-back waits for the next run", path.name)
             return False
-        with append_locks(path, parts, blocking=False, raise_refusal=True) as locked:
+        locks = append_locks(path, parts, blocking=False, raise_refusal=True, wait_registry=wait_registry)
+        with nullcontext(True) if lock_held else locks as locked:
             if not locked:
                 logger.info("daily copy: %s is locked, the put-back waits for the next run", path.name)
                 return False
@@ -380,6 +504,8 @@ def _put_back(
             old = None
             try:
                 old = link_aside(copy, persona_dir, _filename_safe_timestamp(datetime.now(UTC)))
+            except OSError as exc:  # the old copy stays where it is; only the new one is not made
+                raise _CopyNotWrittenError(f"{copy}: the old copy cannot be kept aside: {exc}") from exc
             finally:  # the file is already repaired: the row is written even when the old copy cannot be kept aside
                 report_anomaly(
                     persona_dir,
@@ -415,14 +541,18 @@ def _merge(lines: Sequence[str], copy_lines: Sequence[Line], found: Sequence[int
 
 
 def _write_copy(copy: Path, data: bytes, mtime_ns: int, mode: int) -> None:
-    """Write ``data`` beside the copy, read it back, give it the file's modified time and only then replace the copy."""
-    make_dirs(copy.parent)
+    """Write ``data`` beside the copy, read it back, give it the file's modified time and only then replace the copy. Called only
+    for a file that has lost nothing, so a failure (:class:`_CopyNotWrittenError`) does not make its conversation wait."""
     staged = copy.with_name(f"{copy.name}.next")
-    save_bytes_atomic(staged, data, mode=mode)
-    if read_bytes_stat(staged)[0] != data:
-        raise OSError(f"{staged}: the copy read back differs from what was written")
-    set_mtime_ns(staged, mtime_ns)
-    replace_file(staged, copy)  # atomic-write: ok -- publishes the finished, read-back copy by rename
+    try:
+        make_dirs(copy.parent)
+        save_bytes_atomic(staged, data, mode=mode)
+        if read_bytes_stat(staged)[0] != data:
+            raise OSError(f"{staged}: the copy read back differs from what was written")
+        set_mtime_ns(staged, mtime_ns)
+        replace_file(staged, copy)  # atomic-write: ok -- publishes the finished, read-back copy by rename
+    except OSError as exc:
+        raise _CopyNotWrittenError(str(exc)) from exc
 
 
 def _archived_lines(persona_dir: Path, stem: str) -> list[Line]:

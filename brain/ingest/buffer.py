@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from brain.health.json_io import (
     Recovery,
@@ -333,13 +334,30 @@ def delete_backoff(persona_dir: Path, session_id: str) -> None:
     delete_file(path)
 
 
-def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held: bool = False, lock_held: bool = False) -> int | None:
-    """Keep the buffer's damaged lines aside before it is read to be rewritten or deleted (#838 4.1), the readable records of a
-    damaged line taking its place: ``jsonl_nul_repair.keep_damaged_lines`` (its arguments and result) on the buffer. None means
-    the buffer must not be rewritten or deleted now."""
-    return keep_damaged_lines(
-        Path(persona_dir), _session_path(persona_dir, session_id), marker_held=marker_held, lock_held=lock_held
-    )
+class NotNow(NamedTuple):
+    """Why a conversation must not be rewritten, rolled over or deleted now: the persona-relative path of the file or folder at
+    fault, or None for a busy lock."""
+
+    file: str | None
+
+
+def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held: bool = False, lock_held: bool = False) -> int | NotNow:
+    """The call every path makes before it rewrites, rolls over or deletes a conversation's buffer (#838 4.1, 7.8).
+
+    First the daily step for this one conversation puts back what it lost (``daily_copy.run_conversation_copies``); then the
+    buffer's damaged lines are kept aside, the readable records of a damaged line taking its place
+    (``jsonl_nul_repair.keep_damaged_lines``, whose arguments and count these are). ``NotNow`` when something is lost and not
+    put back, or that cannot be told, or the file is busy: the caller then neither rewrites nor deletes. ``marker_held`` and
+    ``lock_held`` name the locks the caller holds for this conversation."""
+    # lazy: that module imports this one
+    from brain.health.daily_copy import run_conversation_copies
+
+    persona_dir = Path(persona_dir)
+    held = run_conversation_copies(persona_dir, only={session_id}, marker_held=marker_held, lock_held=lock_held).held
+    if held:
+        return held.get(session_id) or next(iter(held.values()))
+    kept = keep_damaged_lines(persona_dir, _session_path(persona_dir, session_id), marker_held=marker_held, lock_held=lock_held)
+    return NotNow(None) if kept is None else kept  # None: another holds the marker, or a damaged line arrived meanwhile
 
 
 def rewrite_session_atomic(persona_dir: Path, session_id: str, turns: list[dict]) -> None:

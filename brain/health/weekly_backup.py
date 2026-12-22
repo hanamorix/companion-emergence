@@ -10,6 +10,7 @@ settle keeps its loose copies.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -25,12 +26,16 @@ from brain.utils.file_ops import delete_file, list_dir, read_bytes_stat, stat_pa
 logger = logging.getLogger(__name__)
 
 
-def run_weekly_backups(persona_dir: Path) -> None:
-    """Both halves; one that fails is reported or logged and does not stop the other."""
+def run_weekly_backups(persona_dir: Path, should_stop: Callable[[], bool] | None = None) -> None:
+    """Both halves; one that fails is reported or logged and does not stop the other. ``should_stop`` ends the uploads half
+    between two files, leaving its zip as it was.
+
+    Accepted edge (P4): a stopped run starts again from nothing, so a first uploads run longer than the app ever stays open
+    does not finish."""
     backups = persona_dir / dev_constants.BACKUPS_DIRNAME
     for step, zip_name in (
         (_sweep_conversations, dev_constants.CONVERSATIONS_BACKUP_ZIP),
-        (_back_up_uploads, dev_constants.UPLOADS_BACKUP_ZIP),
+        (partial(_back_up_uploads, should_stop=should_stop), dev_constants.UPLOADS_BACKUP_ZIP),
     ):
         try:
             step(persona_dir, backups / zip_name)
@@ -57,7 +62,8 @@ def _sweep_conversations(persona_dir: Path, zip_path: Path) -> None:
     ended = set(_ended_copies(persona_dir))
     if not ended:
         return
-    unsettled = run_conversation_copies(persona_dir, only=ended)
+    result = run_conversation_copies(persona_dir, only=ended)
+    unsettled = result.held.keys() | result.stale  # a copy that was not written is older than its file
     # Listed again: the refresh may have made a copy, and a put-back may have brought a buffer back.
     names = [name for sid, names in _ended_copies(persona_dir).items() if sid in ended - unsettled for name in names]
     copies = persona_dir / dev_constants.BACKUPS_DIRNAME
@@ -101,7 +107,7 @@ def _upload_bytes(persona_dir: Path, path: Path) -> bytes | None:
     return data
 
 
-def _back_up_uploads(persona_dir: Path, zip_path: Path) -> None:
+def _back_up_uploads(persona_dir: Path, zip_path: Path, *, should_stop: Callable[[], bool] | None) -> None:
     held = member_names(zip_path)  # names are content hashes: a member is never compared again
     new = [name for name in _uploads(persona_dir) if name not in held]
-    add_to_zip(zip_path, ((name, partial(_upload_bytes, persona_dir, persona_dir / name)) for name in new))
+    add_to_zip(zip_path, ((name, partial(_upload_bytes, persona_dir, persona_dir / name)) for name in new), should_stop=should_stop)

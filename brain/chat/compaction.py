@@ -34,6 +34,7 @@ from brain import prompt_strings
 from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider
 from brain.ingest.buffer import (
+    NotNow,
     acquire_compaction_lock,
     archive_once,
     keep_damaged_turns_aside,
@@ -425,6 +426,7 @@ class CompactionResult:
     fell_soft: bool          # provider failed → deterministic note used
     reaped_stale_lock: bool  # a crashed predecessor's lock was reaped
     reason: str = ""         # why a no-op happened (for the log)
+    not_now: NotNow | None = None  # the conversation cannot be rewritten now: busy, or the file at fault
 
 
 def _parse_ts(raw: object) -> datetime | None:
@@ -493,14 +495,15 @@ def compact_conversation(
 
     reaped = False
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
-        return CompactionResult(False, 0, 0, False, False, reason="locked")
+        return CompactionResult(False, 0, 0, False, False, reason="locked", not_now=NotNow(None))
     # We acquired (possibly after reaping); we can't cheaply tell here whether a
     # reap happened, so surface it via the lock module if needed later. Keep
     # False — reaping is logged inside acquire on the rare path.
     try:
         # Before the first read, so that a record recovered from a damaged line (a summary too) is in it.
-        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
-            return CompactionResult(False, 0, 0, False, reaped, reason="damaged_lines")
+        kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True)
+        if isinstance(kept, NotNow):
+            return CompactionResult(False, 0, 0, False, reaped, reason="not_now", not_now=kept)
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -666,8 +669,9 @@ def compact_conversation(
         # summarize to the µs between this re-read and os.replace. (`ingest_turn`
         # takes no compaction lock by design — appends must stay fast.)
         archived_ids: list[tuple] = [turn_identity(t) for t in removable]
-        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
-            return CompactionResult(False, 0, summary_gen(existing_summary), fell_soft, reaped, reason="damaged_lines")
+        kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True)
+        if isinstance(kept, NotNow):
+            return CompactionResult(False, 0, summary_gen(existing_summary), fell_soft, reaped, reason="not_now", not_now=kept)
         current = read_session(persona_dir, session_id)
         _, current_raw = _split_buffer(current)
         retained_now: list[dict] = []
@@ -856,11 +860,11 @@ def _install_cascade_row(
     existing_summary: dict | None,
     removable: list[dict],
     now: datetime,
-) -> int | None:
+) -> int | NotNow | None:
     """Archive (removed raw + old summary) BEFORE rewrite, then install the new
     sectioned summary row + retained tail in ONE atomic rewrite. Returns the new
-    gen, or ``None`` when the buffer was left untouched (an archive failure, or a damaged
-    line that could not be kept aside)."""
+    gen; the buffer is left untouched when this returns ``None`` (an archive failure) or
+    ``NotNow`` (``keep_damaged_turns_aside``)."""
     new_gen = summary_gen(existing_summary) + 1
     all_untils = [_parse_ts(s.get("covers_until_ts")) for s in new_sections.values()]
     covers_until = _iso_seconds(max([u for u in all_untils if u], default=now))
@@ -896,8 +900,9 @@ def _install_cascade_row(
     # Atomic single write: re-read the live buffer and subtract the archived raw by
     # identity so a concurrent append during the slow fold is not clobbered.
     archived_ids: list[tuple] = [turn_identity(t) for t in removable]
-    if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
-        return None
+    kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True)
+    if isinstance(kept, NotNow):
+        return kept
     current = read_session(persona_dir, session_id)
     _, current_raw = _split_buffer(current)
     retained_now: list[dict] = []
@@ -936,8 +941,8 @@ def cascade_conversation(
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
         return CascadeResult(False, 0, 0, reason="locked")
     try:
-        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
-            return CascadeResult(False, 0, 0, reason="damaged_lines")
+        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, marker_held=True), NotNow):
+            return CascadeResult(False, 0, 0, reason="not_now")
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -1033,6 +1038,8 @@ def cascade_conversation(
             new_sections=new_sections, existing_summary=existing_summary,
             removable=removable, now=now,
         )
+        if isinstance(new_gen, NotNow):
+            return CascadeResult(False, 0, summary_gen(existing_summary), reason="not_now")
         if new_gen is None:
             return CascadeResult(
                 False, 0, summary_gen(existing_summary), reason="archive_failed"
@@ -1074,8 +1081,8 @@ def emergency_fold_24h(
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
         return CascadeResult(False, 0, 0, reason="locked")
     try:
-        if keep_damaged_turns_aside(persona_dir, session_id, marker_held=True) is None:
-            return CascadeResult(False, 0, 0, reason="damaged_lines")
+        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, marker_held=True), NotNow):
+            return CascadeResult(False, 0, 0, reason="not_now")
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -1126,6 +1133,8 @@ def emergency_fold_24h(
             new_sections=new_sections, existing_summary=existing_summary,
             removable=removable, now=now,
         )
+        if isinstance(new_gen, NotNow):
+            return CascadeResult(False, 0, summary_gen(existing_summary), reason="not_now")
         if new_gen is None:
             return CascadeResult(
                 False, 0, summary_gen(existing_summary), reason="archive_failed"

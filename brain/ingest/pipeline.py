@@ -34,6 +34,7 @@ from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider
 from brain.health.json_io import append_jsonl
 from brain.ingest.buffer import (
+    NotNow,
     archive_once,
     delete_backoff,
     delete_cursor,
@@ -488,7 +489,7 @@ def _close_session_locked(
     cfg = config or {}
     report = IngestReport(session_id=session_id)
 
-    if keep_damaged_turns_aside(persona_dir, session_id) is None:
+    if isinstance(keep_damaged_turns_aside(persona_dir, session_id), NotNow):
         return report
     cursor = read_cursor(persona_dir, session_id)
     turns = [t for t in read_session_after(persona_dir, session_id, cursor) if t.get("speaker") != "summary"]
@@ -536,6 +537,10 @@ def _close_session_locked(
     # The buffer's append lock (the one ``ingest_turn`` takes) is held from the late-rows check to the removal, so a row an
     # appender adds in between waits and cannot be removed unseen; it lands in a freshly created buffer afterwards.
     with session_append_lock(persona_dir, session_id):
+        # Before the late-rows read, so that a row put back here that the pass never saw keeps the buffer.
+        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, lock_held=True), NotNow):
+            report.reached_end = False
+            return report
         # The pass took one or more model calls; a row persisted meanwhile is after the cursor and was never
         # extracted. The rows the pass itself extracted are excluded by identity, so a failed cursor write cannot hold a buffer.
         seen = {_row_key(t) for t in turns}
@@ -551,9 +556,6 @@ def _close_session_locked(
             )
             return report
 
-        if keep_damaged_turns_aside(persona_dir, session_id, lock_held=True) is None:
-            report.reached_end = False
-            return report
         archived = _archive_buffer(persona_dir, session_id)
         # A writer that takes no append lock (compaction's whole-file rewrite) may have changed the buffer since the archive read.
         if read_session(persona_dir, session_id) != archived:

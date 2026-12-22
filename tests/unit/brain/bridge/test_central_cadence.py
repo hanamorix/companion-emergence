@@ -433,6 +433,14 @@ def test_the_emotion_recovery_job_is_due_while_the_engine_needs_recovery_and_map
     assert job.run() is JobOutcome.SKIPPED
 
 
+@pytest.mark.parametrize(("stopping", "outcome"), [(False, JobOutcome.COMPLETED), (True, JobOutcome.PAUSED)])
+def test_a_weekly_backup_run_the_app_stops_is_not_counted_as_done(tmp_path, monkeypatch, stopping, outcome):
+    monkeypatch.setattr(supervisor.weekly_backup, "run_weekly_backups", lambda _pd, _should_stop: None)
+    job = next(j for j in _real_jobs(_persona(tmp_path), should_stop=lambda: stopping) if j.name == "weekly_backup")
+
+    assert job.run() is outcome
+
+
 def test_c15a_idle_flip_real_table_stops_before_calibration(tmp_path, stubs):
     persona_dir = _persona(tmp_path)
     _seed_all_overdue(persona_dir)

@@ -1632,8 +1632,9 @@ def _build_gated_jobs(
     if weekly_backup_interval_s is not None:
 
         def _weekly_backup_run() -> JobOutcome:
-            weekly_backup.run_weekly_backups(persona_dir)
-            return JobOutcome.COMPLETED
+            weekly_backup.run_weekly_backups(persona_dir, should_stop)
+            # A run the stop may have ended early is not done: its cadence stays, and the next run starts it again.
+            return JobOutcome.PAUSED if should_stop is not None and should_stop() else JobOutcome.COMPLETED
 
         jobs.append(
             GatedJob(
@@ -2968,8 +2969,8 @@ def _run_compaction_tick(
 ) -> bool:
     """Make the daily copy of each conversation file and append-only log, putting back what a
     file lost (#838 7.7, 7.8, ``health.daily_copy``), before anything is compacted. Then run the
-    age-gated cascade on each active conversation (not one whose files the step could not
-    settle), then check the weekly
+    age-gated cascade on each active conversation (the cascade and the rollover take that step
+    again for their own conversation and leave one that waits), then check the weekly
     session-rollover (1c-B) — cascade-fold FIRST, then rollover, so a swap seeds from
     the just-updated tiers (M2). Per-session failures are logged and do not stop the
     sweep — autonomous-behaviour recipe: defer cleanly, don't fail loudly.
@@ -3010,7 +3011,7 @@ def _run_compaction_tick(
     from brain.health.daily_copy import run_daily_copies
     from brain.ingest.buffer import list_active_sessions
 
-    unsettled = run_daily_copies(persona_dir)
+    run_daily_copies(persona_dir)
     persona_name = persona_dir.name
     session_ids = list(list_active_sessions(persona_dir))
     with ExitStack() as stack:
@@ -3025,9 +3026,6 @@ def _run_compaction_tick(
             # its cascade AND its rollover defer to the next idle tick. Compaction
             # is thus startup/idle-only, never mid-exchange.
             if is_session_busy is not None and is_session_busy(session_id):
-                continue
-            # A put-back that waits must not be overtaken: a new summary written now would hide a lost one (#838 7.8).
-            if session_id in unsettled:
                 continue
             try:
                 cascade_conversation(persona_dir, session_id, provider=provider, now=now)

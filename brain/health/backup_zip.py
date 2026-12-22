@@ -11,11 +11,11 @@ import lzma
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from brain.utils.atomic_write import copy_synced, fsync_dir, fsync_file
-from brain.utils.file_ops import make_dirs, replace_file, stat_path
+from brain.utils.file_ops import delete_file, make_dirs, replace_file, stat_path
 
 # What zipfile raises for a zip or a member that cannot be read (a damaged compression method or encryption flag included:
 # ``LZMAError``, ``RuntimeError``); a caller sees one OSError.
@@ -51,49 +51,65 @@ def read_member(zip_path: Path, name: str, check: Callable[[bytes], bool] | None
     return data if check is None or check(data) else None
 
 
-def add_to_zip(zip_path: Path, sources: Iterable[tuple[str, Callable[[], bytes | None]]]) -> dict[str, bool]:
+def add_to_zip(
+    zip_path: Path,
+    sources: Iterable[tuple[str, Callable[[], bytes | None]]],
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, bool]:
     """Add each ``(name, read)`` of ``sources`` whose name the zip lacks; ``read`` gives the bytes, or None to leave it out.
 
     Returns, per name read: True when the zip now holds exactly those bytes (added, or already there and read back with a
     matching CRC), False when it holds different bytes under that name (neither replaced nor removed). One file's bytes are
-    held at a time. ``OSError`` when the zip cannot be read or written; it is then as it was."""
+    held at a time. ``OSError`` when the zip cannot be read or written. ``should_stop`` is asked before each file; a stop
+    returns ``{}``. After an error or a stop the zip is as it was and no unfinished copy of it is left."""
     held: dict[str, bool] = {}
     existing: dict[str, int] = {}
-    with _as_os_error(zip_path):
-        if stat_path(zip_path) is not None:
-            # Read mode first: append mode takes a file that is no zip and writes a new archive behind it.
-            with zipfile.ZipFile(zip_path) as zf:
-                existing = {info.filename: info.CRC for info in zf.infolist()}
-        staged = zip_path.with_name(f"{zip_path.name}.next")
-        added: dict[str, int] = {}
-        out: zipfile.ZipFile | None = None
-        try:
-            for name, read in sources:
-                data = read()
-                if data is None:
-                    continue
-                crc = zlib.crc32(data)
-                if name in existing:
-                    held[name] = existing[name] == crc and read_member(zip_path, name) is not None
-                    continue
-                if out is None:
-                    make_dirs(zip_path.parent)
-                    if existing:
-                        copy_synced(zip_path, staged)
-                    out = zipfile.ZipFile(staged, "a" if existing else "w", compression=zipfile.ZIP_BZIP2)
-                out.writestr(name, data)
-                added[name] = crc
-        finally:
-            if out is not None:
-                out.close()
-        if out is None:
-            return held
-        with zipfile.ZipFile(staged) as zf:
-            bad = zf.testzip()
-            names = {info.filename: info.CRC for info in zf.infolist()}
-        if bad is not None or any(names.get(name) != crc for name, crc in {**existing, **added}.items()):
-            raise OSError(f"{staged} failed its test (member {bad}); {zip_path.name} is left as it was")
-    fsync_file(staged)
-    replace_file(staged, zip_path)  # atomic-write: ok -- publishes the finished, tested zip by rename
+    staged = zip_path.with_name(f"{zip_path.name}.next")
+    unfinished = False  # whether `staged` was begun and has not taken the zip's place
+    try:
+        with _as_os_error(zip_path):
+            if stat_path(zip_path) is not None:
+                # Read mode first: append mode takes a file that is no zip and writes a new archive behind it.
+                with zipfile.ZipFile(zip_path) as zf:
+                    existing = {info.filename: info.CRC for info in zf.infolist()}
+            added: dict[str, int] = {}
+            out: zipfile.ZipFile | None = None
+            try:
+                for name, read in sources:
+                    if should_stop is not None and should_stop():
+                        return {}
+                    data = read()
+                    if data is None:
+                        continue
+                    crc = zlib.crc32(data)
+                    if name in existing:
+                        held[name] = existing[name] == crc and read_member(zip_path, name) is not None
+                        continue
+                    if out is None:
+                        make_dirs(zip_path.parent)
+                        unfinished = True
+                        if existing:
+                            copy_synced(zip_path, staged)
+                        out = zipfile.ZipFile(staged, "a" if existing else "w", compression=zipfile.ZIP_BZIP2)
+                    out.writestr(name, data)
+                    added[name] = crc
+            finally:
+                if out is not None:
+                    out.close()
+            if out is None:
+                return held
+            with zipfile.ZipFile(staged) as zf:
+                bad = zf.testzip()
+                names = {info.filename: info.CRC for info in zf.infolist()}
+            if bad is not None or any(names.get(name) != crc for name, crc in {**existing, **added}.items()):
+                raise OSError(f"{staged} failed its test (member {bad}); {zip_path.name} is left as it was")
+        fsync_file(staged)
+        replace_file(staged, zip_path)  # atomic-write: ok -- publishes the finished, tested zip by rename
+        unfinished = False
+    finally:
+        if unfinished:
+            with suppress(OSError):  # the error that ended the run is the one raised
+                delete_file(staged)
     fsync_dir(zip_path.parent)  # the loose copies are deleted next
     return held | dict.fromkeys(added, True)

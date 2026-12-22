@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
+from brain.health.backup_zip import add_to_zip
 from brain.health.daily_copy import run_daily_copies
 from brain.health.weekly_backup import run_weekly_backups
 from brain.images import read_image_bytes, save_image_bytes
@@ -118,6 +119,48 @@ def test_a_zip_that_cannot_take_a_copy_is_left_and_the_copy_stays(persona: Path,
         assert target.read_bytes() == before and _copy(persona, BUFFER_NAME).exists()
     else:
         assert _members(persona, "conversations.zip")[SEGMENT_NAME] == b"something else\n"
+
+
+@pytest.mark.parametrize("ends", ["a-failed-read", "a-stop"])
+def test_an_uploads_run_that_ends_early_leaves_the_old_zip_and_nothing_unfinished(persona: Path, ends: str) -> None:
+    target = _zip(persona, "uploads.zip")
+    add_to_zip(target, [("files/old", lambda: b"old")])
+    before = target.read_bytes()
+    asked: list[str] = []
+
+    def second() -> bytes:
+        raise OSError("the disk failed")
+
+    def stop() -> bool:
+        asked.append("asked")
+        return len(asked) > 1  # between the first file and the second
+
+    sources = [("files/one", lambda: b"one"), ("files/two", second)]
+    if ends == "a-stop":
+        assert add_to_zip(target, sources, should_stop=stop) == {}
+    else:
+        with pytest.raises(OSError, match="the disk failed"):
+            add_to_zip(target, sources)
+
+    assert target.read_bytes() == before
+    assert sorted(p.name for p in target.parent.iterdir()) == ["uploads.zip"]
+
+
+def test_the_weekly_run_passes_the_stop_to_the_uploads(persona: Path) -> None:
+    save_image_bytes(persona, PNG, "image/png")
+
+    run_weekly_backups(persona, lambda: True)
+
+    assert not _zip(persona, "uploads.zip").exists()
+
+
+def test_a_conversation_whose_copy_cannot_be_written_keeps_its_loose_copies(persona: Path) -> None:
+    _ended_conversation(persona)  # the segment is newer than its copy
+    (persona / dev_constants.BACKUPS_DIRNAME / f"{SEGMENT_NAME}.next").mkdir()
+
+    run_weekly_backups(persona)
+
+    assert _copy(persona, SEGMENT_NAME).exists() and _copy(persona, BUFFER_NAME).exists()
 
 
 def test_uploads_are_added_once_and_a_damaged_one_is_not(persona: Path) -> None:

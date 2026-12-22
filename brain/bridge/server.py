@@ -745,7 +745,8 @@ def _stream_keepalive_seconds() -> float:
 
 # GET /sessions/active: a session whose last turn is younger than this is attach-eligible. 24 hours mirrors the supervisor's
 # ``finalize_after_hours`` default (deliberately hardcoded rather than wired through a config knob): an older buffer is rolled
-# over instead of attached, so the renderer never attaches to a session the finalize tick is about to act on.
+# over instead of attached. One that cannot be rewritten now (#838 B19) is attached as it is; the finalize tick may act on it
+# then, which only extracts from it and never deletes the buffer, and a new turn makes it young again.
 _ATTACH_MAX_AGE_HOURS = 24.0
 
 
@@ -757,7 +758,9 @@ def _sessions_active_blocking(persona_dir: Path, persona: str, provider: LLMProv
     the lexicographically-largest sid, so the choice is deterministic) is rolled over (1c-A): its extraction runs to the end,
     chunk by chunk (a launch after a long never-extracted evening is slower, so that the new session still opens with the
     summary of the old one), then everything is folded and archived, the old buffer is
-    deleted, and the NEW session id (seeded with the summary alone) is returned. Otherwise ``{"session_id": None}``.
+    deleted, and the NEW session id (seeded with the summary alone) is returned. When that rollover stops because the old
+    conversation cannot be rewritten now (``NotNow``, #838 B19) and it can still be opened, its own id is returned.
+    Otherwise ``{"session_id": None}``.
 
     Everything that reads a file or opens SQLite happens here, off the event loop; the memory store and Hebbian matrix are
     opened and closed in this thread (no SQLite object crosses threads). Any exception, ``ShutdownDeferred`` and
@@ -766,6 +769,7 @@ def _sessions_active_blocking(persona_dir: Path, persona: str, provider: LLMProv
     from contextlib import ExitStack
 
     from brain.chat.rollover import perform_rollover
+    from brain.chat.session import resolve_successor
     from brain.ingest.buffer import list_active_sessions, read_session
 
     stale_sid: str | None = None
@@ -813,11 +817,15 @@ def _sessions_active_blocking(persona_dir: Path, persona: str, provider: LLMProv
             stack.callback(store.close)
             hebbian = HebbianMatrix(persona_dir / "hebbian.db")
             stack.callback(hebbian.close)
+            not_now: list = []
             new_sid = perform_rollover(
                 persona_dir, stale_sid, persona,
                 seed_mode="summary_only", now=now, provider=provider,
-                store=store, hebbian=hebbian,
+                store=store, hebbian=hebbian, not_now=not_now,
             )
+        # Only when a send could read it: the buffer a send resolves to. One that cannot be read raises, answered below.
+        if new_sid is None and not_now and read_session(persona_dir, resolve_successor(persona_dir, stale_sid) or stale_sid):
+            return {"session_id": stale_sid}
         return {"session_id": new_sid}
     except Exception:
         logger.exception("sessions_active: launch decision failed stale_sid=%s", stale_sid)
