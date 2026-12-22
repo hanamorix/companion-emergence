@@ -230,11 +230,13 @@ def rotate_age_archive_yearly(
     Defaults to ``"at"`` (the convention used by the supervisor's tick
     events); soul_audit uses ``"ts"`` so callers must pass that.
 
-    Malformed lines are skipped with a warning — the rotation must never
-    abort on one bad row — and, before the active log is rewritten, kept
-    aside (``keep_lines_aside``, #838 4.1); if that fails the rotation stops
-    and the log is left alone. A line the parser cannot load stays in the
-    active log of a fail-closed file (#646, S75). Lines without the timestamp field are bucketed
+    Malformed lines are warned about — the rotation must never abort on one
+    bad row — and handled as the JSONL pass handles them (``decide_lines``,
+    #838 4.2): the readable records of a NUL-damaged line are recovered, and
+    the original bytes of every line removed or replaced are kept aside before
+    the active log is rewritten (``keep_lines_aside``); if that fails the
+    rotation stops and the log is left alone. A line the parser cannot load
+    stays in the active log of a fail-closed file (#646, S75). Lines without the timestamp field are bucketed
     with the current year (treated as undated → kept in active).
 
     The active log is rewritten to contain only current-year entries.
@@ -265,31 +267,28 @@ def _rotate_yearly_locked(
     # Bucket entries by year. We read the whole file once into year buckets;
     # for soul_audit (low volume) this is fine, and the alternative
     # (multi-pass) is more complex than the file is worth.
+    from brain.health.jsonl_nul_repair import decide_lines  # lazy: that module imports this one
+
     by_year: dict[int, list[str]] = {}
-    damaged: list[tuple[int, str]] = []
-    failclosed = is_fail_closed_jsonl((log_path.name,))
     # RAISE: the active log is rewritten below from what was read, so a failed read must stop the
-    # rotation (and leave the log alone), never rewrite it with only the prefix. Corrupt lines are
-    # warned about by the module and kept aside below; the line text is kept exactly as read.
-    for position, (line, entry) in enumerate(iter_jsonl_raw(log_path, recover=Recovery.RAISE, bad_lines=True), start=1):
-        if entry is None:
-            if failclosed and classify_line(line).unloadable:
-                by_year.setdefault(current_year, []).append(line)  # #646, S75: stays where it is
-            else:
-                damaged.append((position, line))
-            continue
-        year = _entry_year(entry, timestamp_field, fallback=current_year)
+    # rotation (and leave the log alone), never rewrite it with only the prefix. The line text is kept
+    # exactly as read.
+    lines = iter_jsonl_raw(log_path, recover=Recovery.RAISE, bad_lines=True)
+    # The pass's own line handling (#838 4.2, S75): the readable records of a NUL-damaged line take its place, and a line the
+    # parser cannot load stays in a fail-closed file.
+    plan = decide_lines([(line, entry is not None) for line, entry in lines], is_fail_closed_jsonl((log_path.name,)))
+    for line in plan.out:
+        entry = classify_line(line).data  # None: a line left in place, which stays in the active log
+        year = current_year if entry is None else _entry_year(entry, timestamp_field, fallback=current_year)
         by_year.setdefault(year, []).append(line)
 
     cold_years = sorted(y for y in by_year if y < current_year)
     if not cold_years:
         return []
 
-    # The rewrite below drops the damaged lines, so they are kept aside first (#838 4.1). A NUL-damaged line is kept whole and
-    # not cleared here: the JSONL pass recovers its readable pieces only when it reaches the line first. A record dropped here
-    # stays in damaged_files/ for 14 days, and the daily copy puts it back if it was copied before the damage (step 28).
-    # Both audit logs sit at the persona root.
-    keep_lines_aside(log_path, persona_dir or log_path.parent, damaged)
+    # The rewrite below drops or replaces the damaged lines, so their bytes are kept aside first (#838 4.1). Both audit logs
+    # sit at the persona root.
+    keep_lines_aside(log_path, persona_dir or log_path.parent, plan.kept)
 
     # Write each cold-year archive atomically; one that already exists is merged into, never replaced.
     new_archives: list[Path] = []

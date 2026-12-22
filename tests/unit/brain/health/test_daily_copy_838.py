@@ -299,10 +299,11 @@ def test_a_state_change_keeps_a_damaged_line_aside_before_it_rewrites(persona, m
         assert [json.loads(k)["raw"] for k in _kept(persona, "initiate_audit.damaged.jsonl")] == [BAD.decode()]
 
 
-def test_a_state_change_leaves_a_file_with_an_unloadable_line_as_it_is(persona):
+@pytest.mark.parametrize("unloadable", [BIG_INT, b"\0\0" + BIG_INT], ids=["bare", "behind-nul-bytes"])
+def test_a_state_change_leaves_a_file_with_an_unloadable_line_as_it_is(persona, unloadable):
     """#646, S75: the rewrite would drop the line, so it does not happen."""
     log = persona / "initiate_audit.jsonl"
-    before = _body(_audit_row("a1"), BIG_INT, BAD)
+    before = _body(_audit_row("a1"), unloadable, BAD)
     log.write_bytes(before)
 
     with pytest.raises(UnloadableJsonlLineError):
@@ -328,6 +329,31 @@ def test_the_yearly_rotation_keeps_damaged_lines_aside(persona, name, unloadable
     assert aside == ([BAD.decode()] if unloadable_stays else [BAD.decode(), BIG_INT.decode()])
     with gzip.open(persona / name.replace(".jsonl", ".2025.jsonl.gz")) as archive:
         assert archive.read() == _body(old)
+
+
+def test_a_state_change_recovers_the_record_inside_a_nul_damaged_line(persona):
+    log = persona / "initiate_audit.jsonl"
+    damaged = b"\0\0\0" + _audit_row("a1")
+    log.write_bytes(_body(damaged, _audit_row("a2")))
+
+    _change_state(persona, log)
+
+    rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+    assert [(r["audit_id"], r["delivery"]["current_state"]) for r in rows] == [("a1", "dismissed"), ("a2", "pending")]
+    assert [json.loads(k)["raw"] for k in _kept(persona, "initiate_audit.damaged.jsonl")] == [damaged.decode()]
+
+
+def test_a_rotation_recovers_the_record_inside_a_nul_damaged_line(persona):
+    log = persona / "soul_audit.jsonl"
+    old, current = b'{"ts": "2025-03-01T10:00:00+00:00"}', b'{"ts": "2026-03-01T10:00:00+00:00"}'
+    log.write_bytes(_body(b"\0\0\0" + old, current))
+
+    _rotate(persona, log)
+
+    assert log.read_bytes() == _body(current)
+    with gzip.open(persona / "soul_audit.2025.jsonl.gz") as archive:
+        assert archive.read() == _body(old)
+    assert [json.loads(k)["raw"] for k in _kept(persona, "soul_audit.damaged.jsonl")] == [(b"\0\0\0" + old).decode()]
 
 
 def test_a_rotation_that_cannot_keep_a_damaged_line_leaves_the_log(persona):
