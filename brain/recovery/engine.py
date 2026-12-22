@@ -196,7 +196,9 @@ def run_recovery(
     # The import record keeps the chain its fourth writer (migrator/report.py) keeps (#838 spec 7.2): `.bak1` holds the
     # record from before this recovery. [#838 E4] A restore from it returns the earlier `migrated_at_utc` and
     # `lived_age_hours_at_migration`, which ends the grace this write just refreshed; the spec accepts that cost (7.2).
-    write_json(p_manifest, mdata, indent=2, fsync=False, backups=dev_constants.BACKUP_COPIES)
+    write_json(
+        p_manifest, mdata, indent=2, fsync=False, backups=dev_constants.BACKUP_COPIES, persona_dir=persona_dir
+    )
 
     return RecoveryReport(
         persona=persona_dir.name, mode=plan.mode,

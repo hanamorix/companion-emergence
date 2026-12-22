@@ -309,6 +309,7 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationRep
         memories_skipped=len(skipped),
         crystallizations_imported=crystals_imported,
         personality_copied=personality_copied,
+        persona_dir=work_dir,
     )
 
     if finalise_target is not None:
@@ -353,6 +354,7 @@ def _write_kit_source_manifest(
     memories_skipped: int,
     crystallizations_imported: int,
     personality_copied: bool,
+    persona_dir: Path | None = None,
 ) -> None:
     """Forensic record of the import: which kit, which dir, what landed."""
     payload = {
@@ -369,4 +371,6 @@ def _write_kit_source_manifest(
         },
     }
     # The import record keeps the chain its fourth writer (migrator/report.py) keeps (#838 spec 7.2).
-    write_json(path, payload, indent=2, fsync=False, on_error="log", backups=dev_constants.BACKUP_COPIES)
+    write_json(
+        path, payload, indent=2, fsync=False, on_error="log", backups=dev_constants.BACKUP_COPIES, persona_dir=persona_dir
+    )

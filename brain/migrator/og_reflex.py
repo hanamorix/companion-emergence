@@ -151,6 +151,12 @@ def migrate_reflex_arcs(
         arcs_to_write.append(arc_dict)
 
     # 4. Atomic write, with the chain the file's other writers keep (one chain per file, #838 spec 7.2).
-    write_json(arcs_path, {"version": 1, "arcs": arcs_to_write}, fsync=False, backups=dev_constants.BACKUP_COPIES)
+    write_json(
+        arcs_path,
+        {"version": 1, "arcs": arcs_to_write},
+        fsync=False,
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=persona_dir,
+    )
 
     return arcs_to_write

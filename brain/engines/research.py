@@ -445,7 +445,7 @@ class ResearchEngine:
                         now=now,
                         pull_threshold=self.pull_threshold,
                     )
-                interests.save(self.interests_path)
+                interests.save(self.interests_path, persona_dir=self.interests_path.parent)
 
             # Append log
             fire = ResearchFire(
@@ -457,7 +457,7 @@ class ResearchEngine:
                 web_result_count=len(web_results),
                 output_memory_id=mem_id,
             )
-            log.appended(fire).save(self.research_log_path)
+            log.appended(fire).save(self.research_log_path, persona_dir=self.research_log_path.parent)
 
             # The session ran, so the memories in its prompt were in front of her: one recall each (#587). After the
             # writes above and fail-soft, so a store error here can't cost the fire it follows.
@@ -620,7 +620,9 @@ class ResearchEngine:
                 current = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
                 if current.interests:
                     return False
-                InterestSet(interests=tuple(new_interests)).save(self.interests_path)
+                InterestSet(interests=tuple(new_interests)).save(
+                    self.interests_path, persona_dir=self.interests_path.parent
+                )
             logger.info(
                 "research bootstrap: seeded %d interests from voice.md", len(new_interests)
             )
@@ -942,12 +944,12 @@ class ResearchLog:
         fires_raw = data.get("fires", [])
         return cls(fires=tuple(ResearchFire.from_dict(f) for f in fires_raw if isinstance(f, dict)))
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
         payload = {"version": 1, "fires": [f.to_dict() for f in self.fires]}
         treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count)
+        write_json(path, payload, backups=treatment.backup_count, persona_dir=persona_dir)
 
     def appended(self, fire: ResearchFire) -> ResearchLog:
         return ResearchLog(fires=self.fires + (fire,))

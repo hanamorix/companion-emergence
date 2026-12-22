@@ -213,7 +213,12 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
     # copied from the input folder, so the chain is empty unless that folder already held a record. [#838 E3] The write
     # also leaves `source-manifest.json.heal.lock` in the folder, which travels into the installed persona.
     write_json(
-        work_dir / "source-manifest.json", manifest, indent=2, fsync=False, backups=dev_constants.BACKUP_COPIES
+        work_dir / "source-manifest.json",
+        manifest,
+        indent=2,
+        fsync=False,
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=work_dir,
     )
     install_over(target_dir, work_dir)  # raises PersonaInUseError while the start lock is held
 

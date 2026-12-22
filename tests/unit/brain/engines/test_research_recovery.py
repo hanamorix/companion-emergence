@@ -250,11 +250,11 @@ def test_a_crash_between_the_queue_write_and_the_link_resumes_without_duplicates
     real_save = ResearchLog.save
     state = {"raise": True}
 
-    def flaky_save(self, path):
+    def flaky_save(self, path, **kwargs):
         if state["raise"]:
             state["raise"] = False
             raise OSError("disk went away")
-        return real_save(self, path)
+        return real_save(self, path, **kwargs)
 
     monkeypatch.setattr(ResearchLog, "save", flaky_save)
     with pytest.raises(OSError):
@@ -281,11 +281,11 @@ def test_a_candidate_the_gate_already_promoted_is_linked_not_written_twice(tmp_p
     real_save = ResearchLog.save
     state = {"raise": True}
 
-    def flaky_save(self, path):
+    def flaky_save(self, path, **kwargs):
         if state["raise"]:
             state["raise"] = False
             raise OSError("crash")
-        return real_save(self, path)
+        return real_save(self, path, **kwargs)
 
     monkeypatch.setattr(ResearchLog, "save", flaky_save)
     with pytest.raises(OSError):
@@ -303,11 +303,11 @@ def test_a_candidate_the_gate_dropped_is_not_enqueued_again(tmp_path, store, mon
     real_save = ResearchLog.save
     state = {"raise": True}
 
-    def flaky_save(self, path):
+    def flaky_save(self, path, **kwargs):
         if state["raise"]:
             state["raise"] = False
             raise OSError("crash")
-        return real_save(self, path)
+        return real_save(self, path, **kwargs)
 
     monkeypatch.setattr(ResearchLog, "save", flaky_save)
     with pytest.raises(OSError):

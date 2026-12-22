@@ -60,7 +60,7 @@ def _load(persona_dir: Path) -> dict:
 
 
 def _save(persona_dir: Path, state: dict) -> None:
-    write_json(_budget_path(persona_dir), state, backups=1, indent=None, fsync=False)
+    write_json(_budget_path(persona_dir), state, backups=1, indent=None, fsync=False, persona_dir=persona_dir)
 
 
 @contextmanager

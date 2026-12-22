@@ -232,7 +232,7 @@ def save(persona_dir: Path, state: SelfModelState, *, windowed_peak_cleared: boo
     }
     if windowed_peak_cleared or _cleared_on_disk(persona_dir):
         payload[_CLEARED_KEY] = True
-    write_json(_state_path(persona_dir), payload, backups=3)
+    write_json(_state_path(persona_dir), payload, backups=3, persona_dir=persona_dir)
 
 
 # ── Gap transition helper ─────────────────────────────────────────────────────

@@ -570,7 +570,7 @@ def test_the_kinds_check_judges_every_candidate_and_its_install_runs_on_a_reset_
     def check(raw: bytes) -> str:
         checked.append(raw)
         if b"bad" in raw:
-            raise jio._BadContentError("malformed", ValueError("bad"))
+            raise jio.BadContentError("malformed", ValueError("bad"))
         return raw.decode()
 
     def install(path: Path, text: str) -> None:

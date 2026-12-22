@@ -99,10 +99,13 @@ def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0)
     return destination
 
 
-def move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
+def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None) -> Path:
     """Move ``path`` to ``kept_aside_path(persona_dir, path, stamp)`` with one atomic rename; a taken name gets ``-<n>``.
 
-    The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups, a damaged blob
+    ``source`` is the file moved when it is not ``path`` itself (a save's copy of the current file, kept under ``path``'s name).
+
+    The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups, the shared save's
+    damaged current file (``atomic_write``), a damaged blob
     (``brain.health.blob_repair``) and the files of a damaged database set (``sqlite_open.move_database_aside``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
     its own repair needs: a name already taken in the stamp folder is skipped, so a clash with another event's folder is not
     possible and a clash inside one event only happens for two files of one name. Raises ``FileNotFoundError`` when ``path`` is
@@ -117,7 +120,7 @@ def move_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
         target = kept_aside_path(persona_dir, path, stamp, attempt)
         if os.path.lexists(target):
             continue
-        replace_file(path, target)  # atomic-write: ok -- moves a damaged file (a corrupt backup, a damaged blob) aside into damaged_files/, a rename of a finished file (a repair), not a write
+        replace_file(source or path, target)  # atomic-write: ok -- moves a damaged file (a corrupt backup, a damaged blob) aside into damaged_files/, a rename of a finished file (a repair), not a write
         return target
     raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
 

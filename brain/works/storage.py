@@ -97,7 +97,7 @@ def write_markdown(persona_dir: Path, work: Work, *, content: str) -> Path:
         "",
         content,
     ]
-    save_with_backup_text(dest, "\n".join(fm_lines), backup_count=_BACKUP_COUNT)
+    save_with_backup_text(dest, "\n".join(fm_lines), backup_count=_BACKUP_COUNT, persona_dir=persona_dir)
     return dest
 
 

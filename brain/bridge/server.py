@@ -182,7 +182,7 @@ def ensure_persona_vocabulary_loaded(persona_dir: Path, *, store: MemoryStore) -
         from brain.emotion.persona_loader import load_persona_vocabulary_with_anomaly
 
         path = vocabulary_file.vocabulary_path(persona_dir)
-        _count, anomaly = load_persona_vocabulary_with_anomaly(path, store=store)
+        _count, anomaly = load_persona_vocabulary_with_anomaly(path, store=store, persona_dir=persona_dir)
         loaded = anomaly is None or anomaly.action != "reset_to_default"
     except Exception:
         logger.exception("startup persona-vocabulary load skipped")
@@ -1478,7 +1478,7 @@ def build_app(
             cfg_path = persona_dir / "persona_config.json"
             _cfg = PersonaConfig.load(cfg_path)
             _cfg.touch_last_opened()
-            _cfg.save(cfg_path)
+            _cfg.save(cfg_path, persona_dir=persona_dir)
             logger.debug("last_opened_at touched persona=%s", persona_dir.name)
         except Exception as _exc:  # noqa: BLE001
             logger.warning("could not touch last_opened_at: %s", _exc)
@@ -2193,7 +2193,7 @@ def build_app(
         own_relay = cfg.kindled_relay_url or DEFAULT_KINDLED_RELAY_URL
         if cfg.kindled_relay_url != own_relay:
             cfg = dc_replace(cfg, kindled_relay_url=own_relay)
-            cfg.save(cfg_path)
+            cfg.save(cfg_path, persona_dir=persona_dir)
 
         import binascii
         pub = binascii.unhexlify(invite["body"]["identity_pub"])
@@ -2385,7 +2385,7 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
         updated = dc_replace(PersonaConfig.load(config_path), user_pronouns=stored)
-        updated.save(config_path)
+        updated.save(config_path, persona_dir=s.persona_dir)
         return {"ok": True, "pronouns": stored}
 
     # ── POST /persona/config/notes — autonomous-notes consent toggle ──────
@@ -2417,7 +2417,7 @@ def build_app(
             cfg = dc_replace(cfg, notes_enabled=True, notes_folder=str(folder))
         else:
             cfg = dc_replace(cfg, notes_enabled=False)
-        cfg.save(config_path)
+        cfg.save(config_path, persona_dir=s.persona_dir)
         return {"ok": True, "enabled": cfg.notes_enabled, "folder": cfg.notes_folder}
 
     # ── POST /persona/config/kindled-link — Kindled-to-Kindled toggle ────────
@@ -2437,7 +2437,7 @@ def build_app(
         cfg = PersonaConfig.load(config_path)
         relay_url = (req.relay_url or "").strip() or None
         cfg = dc_replace(cfg, kindled_link_enabled=req.enabled, kindled_relay_url=relay_url)
-        cfg.save(config_path)
+        cfg.save(config_path, persona_dir=s.persona_dir)
         return {
             "kindled_link_enabled": cfg.kindled_link_enabled,
             "kindled_relay_url": cfg.kindled_relay_url,
@@ -2725,7 +2725,7 @@ def build_app(
         # [#838 E7] This endpoint takes no `voice.md.heal.lock`, so a heal of a damaged voice.md can restore `.bak1`
         # while an accept writes; the heal's changed-file check narrows that window, and the accept's own audit row
         # comes first (above), as before.
-        save_with_backup_text(voice_path, new_content)
+        save_with_backup_text(voice_path, new_content, persona_dir=s.persona_dir)
 
         # Place 3: SoulStore voice_evolution.
         try:

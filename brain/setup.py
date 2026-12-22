@@ -92,7 +92,7 @@ def write_persona_config(
 
         if user_pronouns in PRESETS:
             cfg.user_pronouns = to_dict(PRESETS[user_pronouns])
-    cfg.save(config_path)
+    cfg.save(config_path, persona_dir=persona_dir)
     return config_path
 
 
@@ -143,7 +143,7 @@ def install_voice_template(
         # The shared atomic text writer with its chain, so a voice.md that is already there (a re-run of `nell init`) is
         # kept as `voice.md.bak1` (#838 spec 7.4). Same bytes as the old `write_text` (utf-8, platform newlines).
         # [#838 E9] A symlinked voice.md is replaced by a regular file, as the bridge's accept endpoint has done since #477.
-        save_with_backup_text(voice_path, content)
+        save_with_backup_text(voice_path, content, persona_dir=persona_dir)
         return voice_path
 
     # Defensive — the membership check above should make this unreachable

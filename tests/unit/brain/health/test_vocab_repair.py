@@ -572,10 +572,10 @@ def test_repair_never_overwrites_a_description_another_writer_set_since_it_looke
     path = _write_vocab(tmp_path, [_stub_entry("emergence")])
     real = vocabulary_file.replace_fields
 
-    def another_writer_first(vocab_path, changes, *, only_if=None):
+    def another_writer_first(vocab_path, changes, *, only_if=None, **kwargs):
         if "description" in next(iter(changes.values())):  # the description step: someone described it meanwhile
             real(vocab_path, {"emergence": {"description": "described by someone else"}})
-        return real(vocab_path, changes, only_if=only_if)
+        return real(vocab_path, changes, only_if=only_if, **kwargs)
 
     monkeypatch.setattr(vocabulary_file, "replace_fields", another_writer_first)
     provider = _FakeProvider(response='{"emergence": "the repair\'s words"}')
@@ -758,7 +758,7 @@ def test_repair_finishes_quietly_when_the_file_loses_its_emotions_list_after_the
 
     path = _write_vocab(tmp_path, [_stub_entry("emergence")])
 
-    def merge_then_a_hand_edit(vocab_path, names=None):
+    def merge_then_a_hand_edit(vocab_path, names=None, **_kwargs):
         vocab_path.write_text(json.dumps({"version": 1, "emotions": None}), encoding="utf-8")
         return vocabulary_file.MergeResult([("dropped", "kept")])
 

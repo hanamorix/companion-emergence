@@ -178,14 +178,17 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         "the bridge's start-up: the path goes to load_persona_vocabulary_with_anomaly (the loader, the owner's load)",
     ),
     ("bridge/supervisor.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (2, _IMPORT),
-    ("bridge/supervisor.py", "load_persona_vocabulary(vocabulary_path(persona_dir), store=store)"): (2, "heartbeat and soul-review: " + _LOAD),
+    ("bridge/supervisor.py", "load_persona_vocabulary(vocabulary_path(persona_dir), store=store, persona_dir=persona_dir)"): (
+        2,
+        "heartbeat and soul-review: " + _LOAD,
+    ),
     ("cli.py", "VOCABULARY_FILENAME,"): (1, "the walker's file list of `nell health check` (" + _NAME_LIST + ")"),
     ("cli.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("cli.py", "load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True)"): (
+    ("cli.py", "load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)"): (
         1,
         "`nell interest list`: " + _LOAD + " (read-only: no repair, no write)",
     ),
-    ("cli.py", "vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir))"): (
+    ("cli.py", "vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir)"): (
         1,
         "the rebuild step's removal of core entries: the shared writer's own function (spec section 9)",
     ),
@@ -194,11 +197,11 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         "builds the path for `persona_loader.refresh_if_changed`, which does not exist, so `_refresh_vocabulary` is a no-op that reads nothing "
         "(BYCATCH medium, step 15: the dead hook can go)",
     ),
-    ("emotion/vocabulary_access.py", "persona_loader.adopt_copy(vocabulary_file.vocabulary_path(persona_dir), **dry_kwargs(dry_reads))"): (
+    ("emotion/vocabulary_access.py", "vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir, **dry_kwargs(dry_reads)"): (
         1,
         "the no-bridge read-only path: the loader adopts the copy of her file",
     ),
-    ("emotion/vocabulary_access.py", "written = vocabulary_file.add(vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at])"): (
+    ("emotion/vocabulary_access.py", "vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at], persona_dir=persona_dir"): (
         1,
         "the owner's add: the shared writer's own function",
     ),
@@ -222,7 +225,7 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs only in the owner, through vocabulary_file",
     ),
     ("mcp_server/__init__.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (1, _IMPORT),
-    ("mcp_server/__init__.py", "load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True)"): (
+    ("mcp_server/__init__.py", "load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)"): (
         1,
         "the MCP server's start: " + _LOAD + " (read-only: no repair, no write)",
     ),

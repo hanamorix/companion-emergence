@@ -1050,10 +1050,11 @@ _JSONL_READER_DEFS = {
     "classify_line",
     "_parse_lines",
     "iter_jsonl_skipping_corrupt",
+    "first_damaged_line",  # the shared save's check before a rotation (#838 7.1)
 }
 # The functions of json_io.py that judge or parse a JSONL line; a new hand-written skip loop there changes this set
-# (#838 spec 11.1 (3)). `_check` parses a whole file with `json.loads`; it is pinned with the loops on purpose.
-_JSON_IO_LINE_JUDGES = {"_check", "_stream", "_stream_raw", "_reversed_rows"}
+# (#838 spec 11.1 (3)).
+_JSON_IO_LINE_JUDGES = {"_stream", "_stream_raw", "_reversed_rows"}
 _LINE_JUDGING_CALLS = {"classify_line", "_parse_lines", "json.loads", "json.load"}
 
 

@@ -283,6 +283,7 @@ def _save_soul_candidates(persona_dir: Path, records: list[dict]) -> None:
         fsync=False,
         nonfinite="null",
         backups=dev_constants.BACKUP_COPIES,
+        persona_dir=persona_dir,
     )
 
 

@@ -108,7 +108,7 @@ def run_sweep_tick(
                 interests = InterestSet(interests=tuple(updated))
 
             if result["spawned"] or result["retired"]:
-                interests.save(interests_path)
+                interests.save(interests_path, persona_dir=interests_path.parent)
     except Exception as exc:  # noqa: BLE001
         from brain.bridge.cli_throttle import ThrottleDeferred
 

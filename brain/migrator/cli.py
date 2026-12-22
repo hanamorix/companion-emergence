@@ -190,6 +190,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         results = vocabulary_file.add(
             vocab_target,
             [(entry["name"], {k: v for k, v in entry.items() if k != "name"}) for entry in vocab_entries],
+            persona_dir=work_dir,
         )
         failed = [r.raw for r in results if r.outcome == "cannot_write"]
         if failed:
@@ -297,6 +298,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
                     {"version": 1, "interests": og_interests},
                     fsync=False,
                     backups=dev_constants.BACKUP_COPIES,
+                    persona_dir=work_dir,
                 )
                 interests_migrated = len(og_interests)
             except (OSError, json.JSONDecodeError, ValueError) as exc:
@@ -444,12 +446,12 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         bytes_copied=0,
         source_kind="nellbrain",
     )
-    write_source_manifest(work_dir / "source-manifest.json", manifest)
+    write_source_manifest(work_dir / "source-manifest.json", manifest, persona_dir=work_dir)
     report_text = format_report(report)
     # Atomic write: a SIGINT between print() and a torn write_text would leave
     # a half-written migration-report.md and the operator wouldn't know the
     # SQLite DBs already committed successfully.
-    save_with_backup_text(work_dir / "migration-report.md", report_text)
+    save_with_backup_text(work_dir / "migration-report.md", report_text, persona_dir=work_dir)
 
     # ---- finalise install-as: back up the live folder and rename the build in, under the start lock ----
     if finalise_target is not None:
