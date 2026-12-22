@@ -55,7 +55,9 @@ def persona(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         store.create(seed)
     finally:
         store.close()
-    HeartbeatConfig(dream_every_hours=0.001).save(p / "heartbeat_config.json")
+    # Under the hour `_make_dream_due` takes off, so that makes a dream due; long enough that a slow runner's pause
+    # between two heartbeats never does (0.001, 3.6 s, let a second dream fire mid-test on Windows CI).
+    HeartbeatConfig(dream_every_hours=0.5).save(p / "heartbeat_config.json")
     return p
 
 
