@@ -13,10 +13,9 @@ from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.json_io import (
     JsonFileError,
-    Recovery,
     _classify_cause,
+    _short_detail,
     anomaly_kind_for,
-    read_json_result,
     read_text_result,
 )
 
@@ -41,43 +40,29 @@ _OPTIONAL_TEXT_FILES: tuple[str, ...] = ("voicecraft.md",)
 
 
 def _read_vocabulary(path: Path) -> BrainAnomaly | None:
-    """Check her vocabulary file; the anomaly, if any (#803 step 16, VC1).
+    """Check her vocabulary file; the anomaly, if any.
 
-    Only the owner of her vocabulary (the bridge: `/health`, the supervisor's heartbeat) repairs it, through the accessor
-    (`vocabulary_file.repair`, which ends with the owner's copy matching the file). Any other process (`nell health check`,
-    `nell heartbeat`) reads it with `Recovery.CONTENT`: the default in memory, no quarantine, no write; it builds the anomaly itself,
-    `alarmed_unrecoverable` (the file is damaged and this process does not repair it), with the kind json_io's heal gives the same
-    damage. The bridge repairs it at its next read of its copy or at its next start. A file that cannot be read at all (kind io)
-    builds no anomaly: it is logged and the walk goes on.
-
-    Since #838 B6 any process's lookup of her vocabulary (the reflex arcs' trigger names, the growth tick) repairs a damaged file
-    through the accessor before this runs, so a non-owner's walk usually finds it repaired already; this branch is step 6's to move.
+    Any process hands a damaged file to its accessor (`vocabulary_file.repair_and_clean`: restore a backup or reset, and in the owner
+    the clean-up after it), and the anomaly says what was done (#838 spec 3.9, S99). A file that cannot be read or repaired (an I/O
+    fault, a lock wait that times out, a failed repair) is logged and returned as `alarmed_unrecoverable`, so it is not reported as
+    healthy or healed and the walk goes on to every other check.
     """
-    from brain.emotion import vocabulary, vocabulary_file
+    from brain.emotion import vocabulary_file
 
-    if vocabulary.is_bridge_owner():
-        # Accepted edge (#803 step 16, Q3): this raises on an unreadable file (as before) and, new in step 16, on a timeout waiting for
-        # the vocabulary lock. Either raise ends this walk, so /health or the heartbeat's walk loses its later checks for that run.
-        return vocabulary_file.repair(path)[0].anomaly
     try:
-        res = read_json_result(
-            path, default=vocabulary_file.default_vocabulary, recover=Recovery.CONTENT, validate=vocabulary_file.validate_schema
+        return vocabulary_file.repair_and_clean(path).anomaly
+    except (OSError, ValueError) as exc:  # JsonFileError is both; LockTimeoutError is an OSError
+        logger.warning("walk_persona: %s could not be read or repaired (%s: %s)", path.name, type(exc).__name__, exc)
+        kind = exc.kind if isinstance(exc, JsonFileError) else "io"
+        return BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=path.name,
+            kind="io_fault" if kind == "io" else anomaly_kind_for(kind),  # type: ignore[arg-type]
+            action="alarmed_unrecoverable",
+            quarantine_path=None,
+            likely_cause=_classify_cause(path),
+            detail=_short_detail(exc),
         )
-    except JsonFileError as exc:
-        logger.warning("walk_persona: %s could not be read (%s); no anomaly is built for it", path.name, exc)
-        return None
-    if res.outcome != "defaulted":
-        return None
-    kind = res.kind or "malformed"
-    return BrainAnomaly(
-        timestamp=datetime.now(UTC),
-        file=path.name,
-        kind=anomaly_kind_for(kind),  # type: ignore[arg-type]
-        action="alarmed_unrecoverable",
-        quarantine_path=None,
-        likely_cause=_classify_cause(path),
-        detail=f"{kind}: damaged, and this process does not repair her vocabulary file (the bridge does)",
-    )
 
 
 def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
@@ -85,19 +70,26 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
 
     Reads each atomic-rewrite JSON file through that file's own loader (captures corruption + repairs in one shot), then the text
     files through the shared text read, then opens each SQLite store so the constructor's PRAGMA integrity_check runs. Returns an
-    empty list when everything is healthy. The one exception is her vocabulary file (named by `VOCABULARY_FILENAME`), which only
-    the bridge repairs (#803 step 16): see `_read_vocabulary`.
+    empty list when everything is healthy. Her vocabulary file (named by `VOCABULARY_FILENAME`) goes through its own accessor and is
+    read first: see `_read_vocabulary`.
     """
     anomalies: list[BrainAnomaly] = []
 
+    # Her vocabulary file is read before the loaders: `ReflexArcSet.load_with_anomaly` looks her vocabulary up on every load (its
+    # trigger-name check; from a process that is not the bridge that can post to the bridge for a name outside the baseline), and that
+    # lookup repairs a damaged file, so the walk would find it healthy and report nothing (#838 spec 3.9, B13Q1).
+    # Accepted edge (#838 B13Q1, P4): when the first read fails, that lookup tries the repair again, so one walk can wait out the
+    # vocabulary lock's timeout twice.
+    anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)
+    if anomaly is not None:
+        anomalies.append(anomaly)
+
     # Imported here: `brain.engines.heartbeat` imports this module, and the loaders import json_io, the health package and the
-    # engines. The order is the order the files were always walked in; `heartbeat_config.json` comes after `user_preferences.json`
-    # because `HeartbeatConfig.load_with_anomaly` merges the preferences file through `UserPreferences.load` (a read that heals once
-    # step 10 turns DEFAULT reads into heals), and the walk's own read of that file must be the first one, so it is the one that
-    # reports. `ReflexArcSet.load_with_anomaly` also reads her vocabulary names through the accessor on every load (its trigger-name
-    # check): from a process that is not the bridge that can post to the bridge for a name outside the baseline. The loaders also log
-    # their own per-file lines on every walk (an arc whose trigger names her vocabulary lacks, a reflex file not found at INFO): the
-    # walk runs at each `/health` poll and each heartbeat walk, and none of these lines is throttled here.
+    # engines. `heartbeat_config.json` comes after `user_preferences.json` because `HeartbeatConfig.load_with_anomaly` merges the
+    # preferences file through `UserPreferences.load` (a read that heals once step 10 turns DEFAULT reads into heals), and the walk's
+    # own read of that file must be the first one, so it is the one that reports. The loaders also log their own per-file lines on
+    # every walk (an arc whose trigger names her vocabulary lacks, a reflex file not found at INFO): the walk runs at each `/health`
+    # poll and each heartbeat walk, and none of these lines is throttled here.
     from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
     from brain.engines.heartbeat import HeartbeatConfig, HeartbeatState
     from brain.engines.reflex import DEFAULT_ARCS_PATH, ReflexArcSet
@@ -116,9 +108,6 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
         anomaly = load(persona_dir / name)
         if anomaly is not None:
             anomalies.append(anomaly)
-    anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)
-    if anomaly is not None:
-        anomalies.append(anomaly)
 
     # Auto-creating text identity scan (voice.md). load_voice() owns the
     # default template and the shared text read.

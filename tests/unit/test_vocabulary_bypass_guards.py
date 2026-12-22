@@ -213,16 +213,16 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
     ("health/alarm.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
     ("health/vocab_repair.py", "vocab_path = vocabulary_file.vocabulary_path(persona_dir)"): (
         1,
-        "the vocabulary repair's read: json_io `read_json` with `Recovery.CONTENT` (no repair, no write); every change goes through vocabulary_file",
+        "the vocabulary repair's path: it reads through `vocabulary_file.repair_and_clean` and every change goes through vocabulary_file",
     ),
-    ("health/vocab_repair.py", "vocabulary_file.vocabulary_path(persona_dir),"): (
+    ("health/vocab_repair.py", "data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir)).data  # a missing file holds no entry"): (
         1,
-        "the placeholder check's read: json_io `read_json` with `Recovery.CONTENT` (no repair, no write)",
+        "the placeholder check's read: through the accessor (`vocabulary_file.repair_and_clean`)",
     ),
     ("health/walker.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
     ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)"): (
         1,
-        "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs only in the owner, through vocabulary_file",
+        "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs in any process, through vocabulary_file",
     ),
     ("mcp_server/__init__.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (1, _IMPORT),
     ("mcp_server/__init__.py", "load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)"): (

@@ -1632,7 +1632,10 @@ def _health_check_handler(args: argparse.Namespace) -> int:
     for a in healed:
         print(f"⚠️  {a.file}: {a.action} ({a.kind})")
     for a in unhealable:
-        print(f"❌  {a.file}: {a.kind} — unrecoverable")
+        if a.kind == "io_fault":  # not read, or not repaired (an I/O fault, a lock timeout): not known to be damaged beyond repair
+            print(f"❌  {a.file}: could not be read or repaired ({a.detail})")  # wording: owner, end of build
+        else:
+            print(f"❌  {a.file}: {a.kind} — unrecoverable")
 
     # Healthy files: any JSON file in the walker's default set not in anomalies.
     walker_files = [

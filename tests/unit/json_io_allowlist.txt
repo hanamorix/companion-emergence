@@ -30,7 +30,7 @@ brain/felt_time/__init__.py::skip::2   # held: #838 level 2
 brain/felt_time/chat_log.py::skip::1   # held: #838 level 2
 brain/files/protected_memory.py::skip::3   # held: #838 level 2
 brain/health/soul_candidate_repair.py::skip::1   # held: #838 level 2
-brain/health/walker.py::skip::2   # held: #838 level 2
+brain/health/walker.py::skip::1  # held: #838 level 2
 brain/ingest/pipeline.py::skip::1   # held: #838 level 2
 brain/initiate/review.py::skip::3   # held: #838 level 2
 brain/initiate/tools.py::skip::1   # held: #838 level 2

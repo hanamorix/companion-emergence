@@ -172,7 +172,7 @@ def reload_copy(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir
             # names are missing from the copy.
             res, _changes = vocabulary_file.repair(path)  # it logged and raised if it could not
             _log_anomaly(res.anomaly)
-    except (OSError, ValueError) as exc:  # JsonFileError is both
+    except (OSError, ValueError) as exc:  # json-io: ok -- 3.9 (an I/O fault or failed repair keeps the held copy); JsonFileError is both
         logger.warning(
             "emotion_vocabulary.json cannot be read or repaired (%s: %s); the copy stays as it was until the file changes",
             type(exc).__name__,
