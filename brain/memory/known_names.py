@@ -510,7 +510,7 @@ def _signature(path: Path) -> _Signature | None:
 
 
 # How this module opens known_names.db through the shared open. It stays in the rollback journal (DELETE), because the signature
-# above reads the header's change counter; writers start their own transaction and wait SQLite's own default time (S88:
+# above reads the header's change counter; writers start their own transaction and wait `sqlite3.connect`'s default 5 s (S88:
 # memories.db's 30 s constant is sized for its clustering writes and does not apply to this file). Every open here passes
 # integrity_check=False.
 _WRITE_PROFILE = sqlite_open.OpenProfile(None, wal_fallback=False, journal_mode="DELETE", autocommit=True)

@@ -257,7 +257,7 @@ def test_the_journal_mode_is_the_profiles(tmp_path, before, journal_mode, after)
     )
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == after
     assert conn.isolation_level is None
-    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000  # None: SQLite's own default wait
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000  # None: sqlite3.connect's default wait
     conn.close()
 
 

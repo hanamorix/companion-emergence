@@ -92,7 +92,7 @@ _JOURNAL_POLICIES = frozenset({("WAL", True), ("WAL", False), ("DELETE", False),
 class OpenProfile:
     """What differs between callers of the shared open."""
 
-    # None: no timeout argument and no busy_timeout pragma, so SQLite's own default wait applies.
+    # None: no timeout argument and no busy_timeout pragma, so `sqlite3.connect`'s own default wait (5 s) applies.
     busy_timeout_s: float | None
     # True: a failing `PRAGMA journal_mode = WAL` is ignored (in-memory databases
     # reject WAL). False: the failure propagates.
