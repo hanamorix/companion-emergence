@@ -204,13 +204,19 @@ def test_research_tangent_becomes_researchable_through_the_heartbeat(
         hm.close()
 
 
+_STILL_MATCHES = pytest.mark.no_base_failure(
+    reason="a real mention main's substring match already finds; pins that whole-word matching still finds it"
+)
+
+
 @pytest.mark.parametrize(
     ("content", "bumped"),
     [
         ("let's start over tomorrow", False),  # "star" inside "start": not a mention
-        ("the stars were out", True),  # a plural is the same word
-        ("a star, low on the horizon", True),
-        ("we kept talking about the night sky", True),  # a keyword of several words matches them in a row
+        pytest.param("the stars were out", True, marks=_STILL_MATCHES),  # a plural is the same word
+        pytest.param("a star, low on the horizon", True, marks=_STILL_MATCHES),
+        # a keyword of several words matches them in a row
+        pytest.param("we kept talking about the night sky", True, marks=_STILL_MATCHES),
         ("the sky at night, starting late", False),  # neither "night sky" in a row nor "star" as a word
         ("the night skyline", False),
     ],
