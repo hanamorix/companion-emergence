@@ -396,8 +396,13 @@ def test_a_first_open_held_through_never_writes_uncounted(tmp_path, journal, hol
 
 @pytest.mark.parametrize(
     ("journal", "hold", "begin"),
-    [("WAL", "BEGIN IMMEDIATE", "BEGIN IMMEDIATE"), ("WAL", "BEGIN IMMEDIATE", "BEGIN"), ("DELETE", "BEGIN EXCLUSIVE", "BEGIN")],
-    ids=["immediate", "deferred", "unreadable"],
+    [
+        ("WAL", "BEGIN IMMEDIATE", "BEGIN IMMEDIATE"),
+        ("WAL", "BEGIN IMMEDIATE", "BEGIN"),
+        ("DELETE", "BEGIN EXCLUSIVE", "BEGIN"),
+        ("DELETE", "BEGIN EXCLUSIVE", None),  # the transaction Python begins itself
+    ],
+    ids=["immediate", "deferred", "unreadable", "unreadable-implicit"],
 )
 def test_a_rolled_back_first_write_of_a_held_open_leaves_no_uncounted_or_refused_write(tmp_path, journal, hold, begin):
     db = tmp_path / "data.db"
@@ -408,7 +413,8 @@ def test_a_rolled_back_first_write_of_a_held_open_leaves_no_uncounted_or_refused
         conn = _open(db, profile=profile)
         holder.execute("ROLLBACK")
     with closing(conn):
-        conn.execute(begin)
+        if begin is not None:
+            conn.execute(begin)
         conn.execute("INSERT INTO t VALUES (1)")
         conn.rollback()
         conn.execute("INSERT INTO t VALUES (2)")
@@ -439,7 +445,7 @@ def test_a_script_run_once_the_schema_can_be_read_again_is_not_refused(tmp_path)
         conn = _open(db, profile=OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True))
         holder.execute("ROLLBACK")
     with closing(conn):
-        conn.executescript("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)")
+        conn.executescript("CREATE TABLE IF NOT EXISTS added (x)")  # a schema script that has something to make
         conn.execute("INSERT INTO t VALUES (1)")
         conn.commit()
     assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
