@@ -7,9 +7,10 @@ temp is removed if the save fails. This module holds the text writer with its op
 (:func:`save_bytes_atomic`), the one directory fsync (:func:`fsync_dir`) and the content-addressed blob writer shared by
 images and file_store (:func:`save_blob_once`). The healing readers are in ``brain.health.json_io``.
 
-A text save with a backup chain checks the current file before it rotates it (#838 7.1): a damaged one is set aside under the
-persona folder's ``damaged_files/`` and does not become ``.bak1``. The parse-only tests of a damaged file
-(:func:`parse_json_bytes`, :func:`decode_text`) live here, and ``json_io``'s readers use the same two.
+A save with a backup chain checks the current file before it rotates it (#838 7.1): a damaged one is set aside under the
+persona folder's ``damaged_files/`` and does not become ``.bak1``. The text writer judges by the file's kind; a bytes caller
+passes its own judge. The parse-only tests of a damaged file (:func:`parse_json_bytes`, :func:`decode_text`) live here, and
+``json_io``'s readers use the same two.
 
 Exclusive-create cases (the machine id, model blobs) and plain moves of finished files do not belong here; they carry an
 ``# atomic-write: ok -- <why>`` marker that ``tests/unit/test_no_hand_rolled_atomic_write.py`` requires.
@@ -86,9 +87,10 @@ def decode_text(raw: bytes, encoding: str = "utf-8") -> str:
     return text
 
 
-def _damage_of(raw: bytes, content: FileContent, encoding: str) -> BadContentError | None:
-    """Why ``raw`` is a damaged file of this kind, or None. Parse-only: a reader's stricter rules (shape, schema) are not
+def _damage_of(snapshot: Path, content: FileContent, encoding: str) -> BadContentError | None:
+    """Why ``snapshot`` is a damaged file of this kind, or None. Parse-only: a reader's stricter rules (shape, schema) are not
     asked. An empty JSON file is damaged; an empty text or JSON-lines file is not (only its reader knows its default)."""
+    raw = read_bytes_stat(snapshot)[0]
     try:
         if content == "json":
             parse_json_bytes(raw)
@@ -110,12 +112,12 @@ def _set_damaged_aside(
     path: Path,
     snapshot: Path,
     *,
-    content: FileContent,
-    encoding: str,
+    judge: Callable[[Path], BadContentError | None],
     persona_dir: Path | None,
     keep_no_copy: Callable[[], bool] | None,
 ) -> tuple[bool, Callable[[], None] | None]:
     """Judge the current file of ``path`` by ``snapshot``, the copy of it that would become ``.bak1`` (#838 7.1).
+    ``judge(snapshot)`` says why the copy is damaged, or None.
 
     Returns (set aside, report). A damaged one is moved under ``persona_dir``'s ``damaged_files/`` when that folder holds
     ``path``, so the kept bytes are the judged bytes and the caller must not rotate. Otherwise (no folder, a folder that does
@@ -123,10 +125,11 @@ def _set_damaged_aside(
     publish for a damaged file. Never raises: a check or a set-aside that fails is logged and the save goes on, rotating.
 
     [#838 s4a E1] A publish that fails after the set-aside leaves the damaged file in place with a kept copy and no report; the
-    next save judges it again, keeps another copy and reports.
+    next save judges it again, keeps another copy and reports. (A yearly archive is instead read as damaged by the next merge,
+    which repairs it.)
     """
     try:
-        bad = _damage_of(read_bytes_stat(snapshot)[0], content, encoding)
+        bad = judge(snapshot)
         if bad is None:
             return False, None
         from brain.health.json_io import report_damaged_at_save
@@ -457,8 +460,7 @@ def save_with_backup_text(
         content = {".json": "json", ".jsonl": "jsonl"}.get(path.suffix, "text")
     check = partial(
         _set_damaged_aside,
-        content=content,
-        encoding=encoding,
+        judge=partial(_damage_of, content=content, encoding=encoding),
         persona_dir=None if persona_dir is None else Path(persona_dir),
         keep_no_copy=keep_no_copy,
     )
@@ -482,6 +484,8 @@ def save_bytes_atomic(
     keep_backups: bool = False,
     backup_count: int | None = None,
     backup_mode: int | None = None,
+    persona_dir: Path | str | None = None,
+    damage_of: Callable[[Path], BadContentError | None] | None = None,
 ) -> None:
     """Atomic raw-bytes save: the bytes variant of :func:`save_with_backup_text`.
 
@@ -493,12 +497,24 @@ def save_bytes_atomic(
 
     The backup chain is the text writer's, through the same engine (#838 spec 7.3): ``keep_backups=True`` rotates
     ``<path>.bak1`` .. ``.bak{backup_count}`` (``None`` is ``dev_constants.BACKUP_COPIES``) and ``backup_mode`` is set on
-    each backup; with the defaults no backup is made and an existing chain is left alone. The current file is not checked
-    before this chain rotates (the text writer's is): the yearly archive's own check is spec section 15 row 16a. [#838 E1] A chain save takes no
+    each backup; with the defaults no backup is made and an existing chain is left alone. [#838 E1] A chain save takes no
     ``<name>.heal.lock``: that lock belongs to ``brain.health.json_io``, which sits above this module; a caller that needs
     it holds it around the call.
+
+    With a chain and ``damage_of``, the current file is checked before it is rotated (#838 7.1): ``damage_of(copy)`` says why
+    the copy of it is damaged, or None (only the caller knows the kind of its bytes). A damaged one is set aside under
+    ``persona_dir``'s ``damaged_files/`` and the chain is left as it is; when ``persona_dir`` is None or does not hold ``path``
+    it rotates into ``.bak1`` and the damage is logged. Without ``damage_of`` there is no check.
     """
     write_temp = partial(_write_temp_file, payload=data, mode=mode, fsync=fsync)
+    check = None
+    if damage_of is not None:
+        check = partial(
+            _set_damaged_aside,
+            judge=damage_of,
+            persona_dir=None if persona_dir is None else Path(persona_dir),
+            keep_no_copy=None,
+        )
     _save_payload(
         path,
         write_temp,
@@ -506,6 +522,7 @@ def save_bytes_atomic(
         keep_backups=keep_backups,
         backup_count=backup_count,
         backup_mode=backup_mode,
+        check=check,
     )
 
 
