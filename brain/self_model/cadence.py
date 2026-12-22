@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from brain import dev_constants
 from brain.health.json_io import read_json, write_json
 
 _STATE_FILENAME = "self_model_cadence_state.json"
@@ -118,7 +119,7 @@ def load_or_init(
 
 
 def save(persona_dir: Path, state: SelfModelCadenceState) -> None:
-    """Atomically persist the cadence (temp file + rename)."""
+    """Atomically persist the cadence (temp file + rename), with the shared backup chain (#838 7.7)."""
     payload = {
         "next_reflection_at": (
             state.next_reflection_at.isoformat()
@@ -127,7 +128,14 @@ def save(persona_dir: Path, state: SelfModelCadenceState) -> None:
         ),
         "consecutive_failures": state.consecutive_failures,
     }
-    write_json(_state_path(persona_dir), payload, indent=None, fsync=False)
+    write_json(
+        _state_path(persona_dir),
+        payload,
+        indent=None,
+        fsync=False,
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=persona_dir,
+    )
 
 
 def is_due(state: SelfModelCadenceState, *, now: datetime) -> bool:

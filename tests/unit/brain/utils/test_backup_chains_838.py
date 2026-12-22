@@ -338,6 +338,54 @@ def test_c10_the_soul_candidates_file_keeps_the_chain(tmp_path: Path) -> None:
     assert [json.loads(line) for line in history[-1].decode().splitlines()] == [{"id": f"c{N + 1}", "status": "pending"}]
 
 
+# --- the self-model files and the soul queue's repair (spec 7.7, step 28) ----------------------------------------------
+
+
+def _save_cadence(persona_dir: Path, i: int) -> Path:
+    from brain.paths import cadence_state_path
+    from brain.self_model import cadence
+
+    cadence.save(persona_dir, cadence.SelfModelCadenceState(next_reflection_at=None, consecutive_failures=i))
+    return cadence_state_path(persona_dir, "self_model_cadence_state.json")
+
+
+def _save_audit_counter(persona_dir: Path, i: int) -> Path:
+    from brain.self_model import resolve
+
+    # the save alone: the increment reads first, and a read that heals would hide what the save's own check does
+    resolve._save_audit(persona_dir, {"gaps_surfaced": i, "reconciles_called": 0})
+    return persona_dir / "self_model_audit.json"
+
+
+def _save_repaired_candidates(persona_dir: Path, i: int) -> Path:
+    from brain.health.soul_candidate_repair import _save_candidates
+
+    path = persona_dir / "soul_candidates.jsonl"
+    _save_candidates(path, [{"memory_id": f"m{i}"}])
+    return path
+
+
+@pytest.mark.parametrize(
+    "save",
+    [_save_cadence, _save_audit_counter, _save_repaired_candidates],
+    ids=["cadence", "audit", "candidate-repair"],
+)
+def test_step28_a_chain_is_kept_and_a_damaged_current_file_is_set_aside_instead(tmp_path: Path, save) -> None:
+    """The second half fails when the save passes no persona folder: the damaged file would then rotate into ``.bak1``."""
+    path = save(tmp_path, 0)
+    first = path.read_bytes()
+    save(tmp_path, 1)
+    assert _bak(path, 1).read_bytes() == first
+
+    damaged = b'{"cut": '
+    path.write_bytes(damaged)
+    save(tmp_path, 2)
+
+    assert _bak(path, 1).read_bytes() == first and not _bak(path, 2).exists()
+    (kept,) = [p for p in (tmp_path / dev_constants.DAMAGED_FILES_DIRNAME).rglob(path.name) if p.is_file()]
+    assert kept.read_bytes() == damaged
+
+
 # --- the text writers (spec 7.4) --------------------------------------------------------------------------------------
 
 
