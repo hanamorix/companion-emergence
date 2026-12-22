@@ -39,7 +39,8 @@ delete, the new key of an insert) and the new row `v0..`; a delete holds the key
 type, so SQLite keeps each value's storage class and value and nothing is encoded. A connection that cannot record installs
 triggers that only raise the counter, by 2, which leaves a break in the log's numbers. The open never fails because of the log.
 The compare at open only REPORTS. The clustering is left out (see `_UNRECORDED_TABLES`). While the counter cannot be made, the
-connection refuses row changes until it can (`_RecordingConnection`).
+connection refuses row changes until it can (`_RecordingConnection`). After the hourly job publishes a copy of the pair, each log
+is cleared up to the counter stored in that database's copy (`clear_change_log`, spec 8.3).
 
 Accepted edges of change recording (#838 step 21, P4):
 - [S42, S43, B17] changes made without a log row cannot be replayed: until the next good copy a damaged database can be restored
@@ -50,7 +51,11 @@ Accepted edges of change recording (#838 step 21, P4):
   cleared after the next copy, unseen. It takes both faults at once, and one event can cause both: a failing disk, or an older
   database file copied in by hand with permissions that leave the log unreadable.
 - A connection that began without recording stays so until it closes.
-- The log grows until step 22 clears it.
+- [#838 s22 E1] until the compare acts (step 24), a database that lost saved changes is recorded again from past its log's highest
+  number (B18 Q2), so the next good copy's counter is above the rows holding the lost changes and the clearing deletes them,
+  although that copy does not hold them; the open that raised the counter has reported the loss. Unrecorded writes that pass those
+  numbers end the same way, with no report (the edge above).
+- A cleared log keeps its size on disk; SQLite reuses the freed pages.
 - A log that another process locks after the open, or that is damaged past the pages an open reads, fails the data write that
   meets it (spec 8.4: a connection that records never changes a row without its log row).
 
@@ -330,7 +335,7 @@ def open_store_connection(
     if profile.autocommit:
         options["isolation_level"] = None
     if profile.read_only:
-        target = _read_only_uri(db_path)
+        target = _file_uri(db_path, "ro")
         options["uri"] = True
     recording = profile.record_changes and str(db_path) != ":memory:"
     if recording:
@@ -441,6 +446,11 @@ def _hold_until_started(conn: _RecordingConnection, db_path: Path, exc: sqlite3.
     conn.execute("PRAGMA query_only = ON")
 
 
+def _change_log_path(db_path: Path) -> Path:
+    """Where the change log of a database is kept."""
+    return db_path.parent / dev_constants.CHANGE_LOG_DIRNAME / f"{db_path.stem}_changes.db"
+
+
 def _start_change_recording(conn: _RecordingConnection, db_path: Path) -> None:
     """Attach the database's change log, compare the two (before this connection writes anything) and install the triggers.
 
@@ -448,7 +458,7 @@ def _start_change_recording(conn: _RecordingConnection, db_path: Path) -> None:
     whatever the fault. While changes are made without a log row, a damaged database can be restored only from its last good
     copy, with no replay in full, so everything since that copy is at risk; and if the unrecorded changes are the last ones made
     and the damaged file's counter cannot be read, the replay leaves them out unseen (two failures lining up, S42, accepted)."""
-    log_path = db_path.parent / dev_constants.CHANGE_LOG_DIRNAME / f"{db_path.stem}_changes.db"
+    log_path = _change_log_path(db_path)
     try:
         # reads the schema, so a file that is no database, or one held against readers, fails here
         conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_RECORDING_MARK} (x)")
@@ -721,7 +731,7 @@ def _raise_counter_past_log(conn: sqlite3.Connection, log: str) -> None:
     """The log has given out numbers the counter has not reached (a database put back to an earlier state, which the caller has
     just reported). Raise the counter to two past the log's highest number before recording: every write would otherwise fail on
     a used number or, once the counter caught up, hide the changes made meanwhile. The break it leaves says changes are missing;
-    nothing is renumbered or removed."""
+    nothing is renumbered or removed here (the next copy's clearing removes the old rows: s22 E1)."""
     with _write_transaction(conn):
         highest = _log_high_water(conn, log)
         if highest > _database_counter(conn):
@@ -827,8 +837,38 @@ def _report_finding(db_path: Path, log_path: Path, finding: str) -> None:
     )
 
 
-def _read_only_uri(db_path: str | Path) -> str:
-    return Path(db_path).absolute().as_uri() + "?mode=ro"
+def _file_uri(db_path: str | Path, mode: str) -> str:
+    """The URI of a database file in ``mode``: ``ro`` or ``rw``, neither of which creates the file."""
+    return f"{Path(db_path).absolute().as_uri()}?mode={mode}"
+
+
+def clear_change_log(db_path: str | Path, up_to: int) -> None:
+    """Delete the rows numbered ``up_to`` or below from the change log of ``db_path`` (spec 8.3).
+
+    ``up_to`` is the counter stored in the database's newly published copy, never the live one: every row's number is the counter at
+    its change (build answer B17), so a change made after the copy has a higher number and stays (the exception: s22 E1 in the
+    module docstring). Only the log file is opened, so the database is not locked; the delete takes the log's write lock, after the
+    usual busy wait, and a store's write waits for it. The log's highest number (``sqlite_sequence``) stays. A log that is not
+    there, or was never prepared, has nothing to clear. A failure is reported and never raised: the copy stands, and a later
+    clearing takes the rows."""
+    db_path = Path(db_path)
+    log_path = _change_log_path(db_path)
+    log = log_path.stem
+    try:
+        if stat_path(log_path) is None:
+            return
+        with closing(sqlite3.connect(_file_uri(log_path, "rw"), uri=True, timeout=default_profile().busy_timeout_s)) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
+                return
+            conn.execute(f"DELETE FROM {_quoted(log)} WHERE seq <= ?", (up_to,))  # noqa: S608 (own schema)
+            conn.commit()
+    except (sqlite3.Error, OSError) as exc:
+        from brain.health.report import report_io_fault
+
+        folder = db_path.parent
+        logger.warning("could not clear the change log %s after its database was copied (%s)", log_path, exc)
+        fault = RuntimeError(f"the change log could not be cleared after the database was copied: {exc}")
+        report_io_fault(folder, log_path, fault, file=_reported_name(folder, log_path))
 
 
 def reindex(conn: sqlite3.Connection) -> None:
@@ -854,7 +894,7 @@ def open_copy_source(db_path: str | Path) -> sqlite3.Connection:
     """A connection to copy ``db_path`` from: read-only and in autocommit, so it writes nothing, never creates a missing file, and
     its ``PRAGMA data_version`` is read with no transaction open. No pragma is set (the store's journal mode stays as it is)."""
     return sqlite3.connect(
-        _read_only_uri(db_path), uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s
+        _file_uri(db_path, "ro"), uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s
     )
 
 

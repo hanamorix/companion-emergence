@@ -12,7 +12,10 @@ connected to: with a copy it is damaged, reported (``sqlite_integrity_fail``), a
 neither copy is replaced; with no copy it is a database not filled yet. The job only reports: the stop and the repair are a later
 build step.
 
-The job writes copies and nothing else: no restore reads them yet. A failure (a backup, a check, a publish, a file that cannot be
+Once the pair and its record are published, each of the two change logs is cleared up to the counter stored in that database's
+new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported there and the copy stands.
+
+The job writes copies and clears those logs, and nothing else: no restore reads either yet. A failure (a backup, a check, a publish, a file that cannot be
 looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its persona-relative path, so it counts
 toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer B5 Q4). A failed backup or check,
 and a discarded pair, keep the old copy and record; a publish or record write that fails part way can leave the empty record and
@@ -50,6 +53,7 @@ from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     DatabaseFile,
     check_database_file,
+    clear_change_log,
     copy_database,
     database_copy_path,
     database_file_state,
@@ -230,6 +234,9 @@ def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
         write_json(record_path, record)  # last
     except _FAILURES as exc:
         _report(persona_dir, at, exc)
+    else:  # only when the whole pair is published: up to each copy's own counter, never the live one
+        for db in pair:
+            clear_change_log(db, record[db.name]["counter"])
     finally:
         for temp in temps:
             remove_database_files(temp)
