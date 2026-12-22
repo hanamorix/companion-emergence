@@ -363,11 +363,16 @@ def _insert_in_a_transaction(conn: sqlite3.Connection) -> None:
 
 
 @pytest.mark.parametrize(
-    ("journal", "hold"),
-    [("WAL", "BEGIN IMMEDIATE"), ("DELETE", "BEGIN IMMEDIATE"), ("DELETE", "BEGIN EXCLUSIVE")],
-    ids=["wal", "delete", "delete-exclusive"],  # the exclusive holder stops reads too: no triggers can be made at all
+    ("journal", "hold", "write"),
+    [
+        ("WAL", "BEGIN IMMEDIATE", _insert),
+        ("WAL", "BEGIN IMMEDIATE", _insert_many),
+        ("DELETE", "BEGIN IMMEDIATE", _insert_in_a_transaction),
+        ("DELETE", "BEGIN EXCLUSIVE", _insert_many),  # stops reads too: no triggers can be made at all
+        ("DELETE", "BEGIN EXCLUSIVE", _insert_in_a_transaction),
+    ],
+    ids=["wal-execute", "wal-many", "delete-begin", "unreadable-many", "unreadable-begin"],
 )
-@pytest.mark.parametrize("write", [_insert, _insert_many, _insert_in_a_transaction], ids=["execute", "many", "begin"])
 def test_a_first_open_held_through_never_writes_uncounted(tmp_path, journal, hold, write):
     db = tmp_path / "data.db"
     _raw(db, f"PRAGMA journal_mode = {journal}", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
@@ -386,6 +391,57 @@ def test_a_first_open_held_through_never_writes_uncounted(tmp_path, journal, hol
         write(conn)
         conn.commit()
         assert conn.execute("SELECT id FROM t").fetchall() == [(1,)]
+    assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
+
+
+@pytest.mark.parametrize(
+    ("journal", "hold", "begin"),
+    [("WAL", "BEGIN IMMEDIATE", "BEGIN IMMEDIATE"), ("WAL", "BEGIN IMMEDIATE", "BEGIN"), ("DELETE", "BEGIN EXCLUSIVE", "BEGIN")],
+    ids=["immediate", "deferred", "unreadable"],
+)
+def test_a_rolled_back_first_write_of_a_held_open_leaves_no_uncounted_or_refused_write(tmp_path, journal, hold, begin):
+    db = tmp_path / "data.db"
+    _raw(db, f"PRAGMA journal_mode = {journal}", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    profile = OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True)
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute(hold)
+        conn = _open(db, profile=profile)
+        holder.execute("ROLLBACK")
+    with closing(conn):
+        conn.execute(begin)
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.rollback()
+        conn.execute("INSERT INTO t VALUES (2)")
+        conn.commit()
+    assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
+
+
+def test_a_held_open_records_although_another_connection_made_the_counter_first(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(db, "PRAGMA journal_mode = WAL", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        first = _open(db, profile=OpenProfile(0.05, record_changes=True))
+        holder.execute("ROLLBACK")
+    with closing(first):
+        _run(db, "INSERT INTO t VALUES (1)")
+        first.execute("SELECT count(*) FROM t").fetchone()  # the new table is seen before the write
+        first.execute("INSERT INTO t VALUES (2)")
+        first.commit()
+    assert (_counter(db), [e["seq"] for e in _log(db)]) == (2, [1, 2])
+
+
+def test_a_script_run_once_the_schema_can_be_read_again_is_not_refused(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(db, "PRAGMA journal_mode = DELETE", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        conn = _open(db, profile=OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True))
+        holder.execute("ROLLBACK")
+    with closing(conn):
+        conn.executescript("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
     assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
 
 

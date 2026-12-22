@@ -123,6 +123,8 @@ _RECORDING_MARK = "chg_recording"  # a TEMP table: this connection asked for its
 # The first statement of every trigger: what one row change adds to the counter.
 _COUNT_RECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 1"
 _COUNT_UNRECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 2"
+# The body of the triggers of a connection whose counter could not be made: every row change is refused with this message.
+_REFUSED = "change counter not ready"
 # [#838 B18 Q1] Left out of the change log, recorded and counted by nobody: the clustering, which the six-hourly job computes
 # afresh from the embeddings and which nothing reads today. After a restore the memories keep the copy's clustering (replayed
 # memories have none until that job), and memories added back from a damaged file (S68) can carry a newer pass's group number.
@@ -236,16 +238,23 @@ def database_file_state(db_path: str | Path) -> DatabaseFile:
 class _RecordingConnection(sqlite3.Connection):
     """A connection that records changes, and never changes a recorded row uncounted (#838 build answer B17).
 
-    Its triggers need the counter table, which only a write can make. While it cannot be made a row change fails in the trigger
-    ("no such table"); while the schema could not be read at the open, so that there are no triggers, the connection is
+    Its triggers need the counter table, which only a write can make. While it cannot be made they refuse every row change
+    (``_REFUSED``); while the schema could not be read at the open, so that there are no triggers, the connection is
     ``query_only``. An ``execute`` or ``executemany`` that meets either makes what is missing, waiting for the lock as any write
-    does, and runs the statement again; if it cannot, the fault that stopped it is raised. Reads are as before. A write through a
-    cursor or a script fails without a second try (no store writes rows that way)."""
+    does, and runs the statement again; if it cannot, the fault that stopped it is raised. Reads are as before. Recording is only
+    ever started outside a transaction, and a refusal does not depend on anything a rollback can undo: a rolled-back install
+    leaves the refusing triggers, which the next write meets again. A write through a cursor or a script fails without a second
+    try (no store writes rows that way)."""
 
     unstarted: Path | None = None  # the database, while recording could not be started at all
     fault: sqlite3.Error | None = None  # why the counter or the triggers are missing
+    may_refuse = False  # set for good once a refusal was armed
 
     def execute(self, sql, parameters=()):
+        if self.unstarted is not None and not self.in_transaction and sql.lstrip().upper().startswith(("BEGIN", "SAVEPOINT")):
+            self._start()  # inside the transaction would be too late
+            if self.unstarted is not None:
+                raise self.fault
         in_transaction = self.in_transaction
         try:
             return super().execute(sql, parameters)
@@ -255,7 +264,7 @@ class _RecordingConnection(sqlite3.Connection):
         return super().execute(sql, parameters)
 
     def executemany(self, sql, parameters):
-        if self.fault is not None:
+        if self.may_refuse:
             parameters = list(parameters)  # a second run needs them again
         in_transaction = self.in_transaction
         try:
@@ -265,22 +274,33 @@ class _RecordingConnection(sqlite3.Connection):
                 raise
         return super().executemany(sql, parameters)
 
+    def executescript(self, script):
+        if self.unstarted is not None and not self.in_transaction:
+            self._start(wait=False)  # a store's schema script must not meet query_only once the schema can be read again
+        return super().executescript(script)
+
+    def _start(self, *, wait: bool = True) -> None:
+        missing, self.unstarted, self.fault = self.unstarted, None, None
+        super().execute("PRAGMA query_only = OFF")
+        timeout = super().execute("PRAGMA busy_timeout").fetchone()[0]
+        if not wait:
+            super().execute("PRAGMA busy_timeout = 0")
+        try:
+            _start_change_recording(self, missing)
+        finally:
+            super().execute(f"PRAGMA busy_timeout = {int(timeout)}")
+
     def _made_missing(self, exc: sqlite3.DatabaseError, was_in_transaction: bool) -> bool:
         """True when `exc` is this connection's own refusal and what was missing has now been made; raises when it cannot be."""
-        if self.unstarted is not None and getattr(exc, "sqlite_errorname", "").startswith("SQLITE_READONLY"):
-            missing = self.unstarted
-        elif self.fault is not None and "no such table" in str(exc) and _COUNTER_TABLE in str(exc):
-            missing = None
-        else:
+        refused = _REFUSED in str(exc)
+        if not refused and not (self.unstarted is not None and getattr(exc, "sqlite_errorname", "").startswith("SQLITE_READONLY")):
             return False
         if self.in_transaction and not was_in_transaction:
             self.rollback()  # the transaction Python began for the refused statement
-        if missing is None:
+        if refused:
             install_change_recording(self)
-        else:
-            self.unstarted = self.fault = None
-            super().execute("PRAGMA query_only = OFF")
-            _start_change_recording(self, missing)
+        elif not was_in_transaction:
+            self._start()
         if self.fault is not None:
             raise self.fault
         return True
@@ -417,7 +437,7 @@ def _detach_log(conn: sqlite3.Connection) -> None:
 def _hold_until_started(conn: _RecordingConnection, db_path: Path, exc: sqlite3.Error) -> None:
     """The schema cannot be read, so there are no triggers: refuse every write until recording can be started."""
     _report_unrecorded(db_path, db_path, exc)
-    conn.unstarted, conn.fault = db_path, exc
+    conn.unstarted, conn.fault, conn.may_refuse = db_path, exc, True
     conn.execute("PRAGMA query_only = ON")
 
 
@@ -461,7 +481,7 @@ def install_change_recording(conn: sqlite3.Connection) -> None:
     writes data into a column it has just added. Nothing is written to either file when all it needs already exists.
 
     The triggers name the columns, so a later ``DROP COLUMN`` on a recorded table would have to drop them first.
-    While the counter cannot be made (``conn.fault``) they go in all the same, and fail every row change until it is.
+    While the counter cannot be made (``conn.fault``) the triggers only refuse every row change.
     """
     if conn.execute("SELECT 1 FROM temp.sqlite_master WHERE name = ?", (_RECORDING_MARK,)).fetchone() is None:
         return
@@ -476,6 +496,7 @@ def install_change_recording(conn: sqlite3.Connection) -> None:
     except sqlite3.Error as exc:
         if _has_recording_triggers(conn):
             _report_unrecorded(db_path, db_path, exc)  # the triggers of an earlier pass stay
+            conn.fault = exc
         else:
             _hold_until_started(conn, db_path, exc)
         return
@@ -485,7 +506,7 @@ def install_change_recording(conn: sqlite3.Connection) -> None:
         _report_unrecorded(db_path, db_path, exc)
         if getattr(exc, "sqlite_errorname", "").startswith("SQLITE_READONLY"):
             return  # a read-only database cannot be written, so it needs no triggers
-        conn.fault = exc  # the triggers go in all the same: a row change fails in them until the counter is made
+        conn.fault, conn.may_refuse = exc, True  # refusing triggers go in: see below
     log_path = _attached_log(conn)
     layout_ids: dict[str, int] | None = None
     # With no counter the log stays attached and untouched (preparing it takes the database's write lock too); the pass that
@@ -505,7 +526,10 @@ def install_change_recording(conn: sqlite3.Connection) -> None:
             _detach_log(conn)
     _drop_recording_triggers(conn)
     for table in tables:
-        if layout_ids is None:
+        if conn.fault is not None:
+            # they refuse whoever makes the counter meanwhile, so that this connection then records
+            _create_counting_triggers(conn, table, f"SELECT RAISE(ABORT, '{_REFUSED}');")
+        elif layout_ids is None:
             _create_counting_triggers(conn, table)
         else:
             _create_recording_triggers(conn, log_path.stem, table, layout_ids[table.name])
@@ -589,9 +613,9 @@ def _create_trigger(conn: sqlite3.Connection, op: str, event: str, table: _Table
     )
 
 
-def _create_counting_triggers(conn: sqlite3.Connection, table: _Table) -> None:
+def _create_counting_triggers(conn: sqlite3.Connection, table: _Table, body: str = f"{_COUNT_UNRECORDED};") -> None:
     for op, event, _ in _EVENTS:
-        _create_trigger(conn, op, event, table, f"{_COUNT_UNRECORDED};")
+        _create_trigger(conn, op, event, table, body)
 
 
 def _create_recording_triggers(conn: sqlite3.Connection, log: str, table: _Table, layout: int) -> None:
