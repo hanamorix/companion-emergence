@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import sqlite3
 import warnings
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
+from brain import dev_constants
 from brain.utils.file_lock import file_lock
+from brain.utils.sqlite_open import database_copy_path
 
 WORKS_DB_FILENAME = "works.db"
 _LEGACY_SUBDIR = "data"
 _RETIRED_SUFFIX = ".migrated"
-_SQLITE_SIDECARS = ("-wal", "-shm")
 _BUSY_TIMEOUT_SECONDS = 5.0
 
 # Old files whose merge failed in this process: warned about once, not retried on every resolve.
@@ -41,6 +43,16 @@ def works_db_path(persona_dir: Path) -> Path:
     if legacy.is_file() and str(legacy) not in _FAILED:
         _merge_legacy(live, legacy)
     return live
+
+
+def retire_guard(persona_dir: Path, db_path: Path) -> AbstractContextManager[object]:
+    """What keeps ``db_path`` from being retired while the block runs: the merge's lock when it is the old ``data/works.db`` (the
+    one database the app renames away while running), nothing for any other. The hourly copy holds it, so a copy cannot be
+    published under a name whose file has just been retired (#838 build answer B14)."""
+    persona_dir = Path(persona_dir)
+    if Path(db_path) == persona_dir / _LEGACY_SUBDIR / WORKS_DB_FILENAME:
+        return file_lock(persona_dir / WORKS_DB_FILENAME)
+    return nullcontext()
 
 
 def _merge_legacy(live: Path, legacy: Path) -> None:
@@ -109,7 +121,10 @@ def _check(conn: sqlite3.Connection, *, has_fts: bool) -> None:
 
 
 def _retire(legacy: Path) -> None:
-    """Fold the old file's write-ahead log into it, then keep it as ``.migrated`` (or the next free ``.migrated.N``)."""
+    """Fold the old file's write-ahead log into it, then keep it as ``.migrated`` (or the next free ``.migrated.N``).
+
+    Its hourly copy is renamed with it, and first, so that a retired file is not read as a missing database whose copy is there
+    (#838 build answer B14)."""
     conn = sqlite3.connect(str(legacy), timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None)
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -124,7 +139,13 @@ def _retire(legacy: Path) -> None:
     while target.exists():
         n += 1
         target = legacy.with_name(f"{legacy.name}{_RETIRED_SUFFIX}.{n}")
-    for suffix in ("", *_SQLITE_SIDECARS):  # the database first, then any -wal / -shm left beside it
-        source = legacy.with_name(legacy.name + suffix)
-        if suffix == "" or source.exists():
-            source.replace(target.with_name(target.name + suffix))  # atomic-write: ok -- a one-time rename of a finished database file (and its sidecars), not a write
+    # The copy, then the database, then any -journal / -wal / -shm left beside it (a -journal only while another handle is in a
+    # transaction, and it belongs with the file).
+    moves = [(database_copy_path(legacy), database_copy_path(target))]
+    moves += [
+        (legacy.with_name(legacy.name + suffix), target.with_name(target.name + suffix))
+        for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES)
+    ]
+    for source, destination in moves:
+        if source == legacy or source.exists():
+            source.replace(destination)  # atomic-write: ok -- a one-time rename of a finished database file (its copy and sidecars), not a write

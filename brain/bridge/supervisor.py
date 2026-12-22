@@ -88,6 +88,7 @@ from brain.felt_time.lived_age import IntensityDrivers
 from brain.forgetting import clear_completion_record as forgetting_clear_completion
 from brain.forgetting import completion_recorded as forgetting_completion_recorded
 from brain.forgetting import run_pass as forgetting_run_pass
+from brain.health import db_copy
 from brain.health import jsonl_nul_repair as _jsonl_pass
 from brain.health.json_io import Recovery, iter_jsonl
 from brain.health.log_rotation import (
@@ -265,6 +266,7 @@ def run_folded(
     clustering_interval_s: float | None = 6 * 3600.0,
     vocab_repair_interval_s: float | None = 6 * 3600.0,
     pending_reconcile_interval_s: float | None = 900.0,
+    db_copy_interval_s: float | None = 3600.0,
     is_session_busy: Callable[[str], bool] | None = None,
     bridge_started_at: datetime | None = None,
     activity: Callable[[str | None], None] | None = None,
@@ -286,6 +288,9 @@ def run_folded(
     bounded while ensuring candidates don't sit forever waiting for the
     user to discover ``nell soul review``. The user-surface principle
     says soul review is physiology, not a CLI knob.
+
+    ``db_copy_interval_s=None`` disables the hourly database copy (#838 spec 8.3,
+    ``brain.health.db_copy``). Default 3600s.
 
     ``finalize_interval_s=None`` disables the autonomous finalize
     cadence. Default 3600s (1 hour) with a 24h silence threshold — the
@@ -603,6 +608,7 @@ def run_folded(
         interest_sweep_interval_s=interest_sweep_interval_s,
         judge_selftune_interval_s=judge_selftune_interval_s,
         clustering_interval_s=clustering_interval_s,
+        db_copy_interval_s=db_copy_interval_s,
         intensity_drivers=lambda: _last_intensity_drivers,
         tick_stats=tick_stats,
         tick_ctx=tick_ctx,
@@ -979,6 +985,7 @@ def _build_gated_jobs(
     bridge_started_at: datetime | None = None,
     between_items: Callable[[], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    db_copy_interval_s: float | None = None,
 ) -> list[GatedJob]:
     """The job table of the central cadence function (INC-9, S16/S55/S70).
 
@@ -1607,6 +1614,27 @@ def _build_gated_jobs(
                 cadence_file="initiate_review_cadence.json",
                 interval_s=initiate_review_interval_s,
             )
+        )
+
+    # 15. database copy — hourly (#838 spec 8.3). No model call, so no background slot is taken (the central pass peeks it).
+    if db_copy_interval_s is not None:
+        copy_not_before = 0.0  # monotonic; in memory, so a restart tries at once
+
+        def _db_copy_run() -> JobOutcome:
+            nonlocal copy_not_before
+            if time.monotonic() < copy_not_before:
+                return JobOutcome.SKIPPED
+            pair_kept = db_copy.copy_databases(persona_dir, should_stop)
+            if should_stop is not None and should_stop():
+                return JobOutcome.PAUSED
+            if pair_kept:
+                return JobOutcome.COMPLETED
+            # A write during the pair's copy: the cadence does not advance, so without this wait every idle pass would copy again.
+            copy_not_before = time.monotonic() + db_copy_interval_s
+            return JobOutcome.SKIPPED
+
+        jobs.append(
+            GatedJob("db_copy", run=_db_copy_run, cadence_file="db_copy_cadence.json", interval_s=db_copy_interval_s)
         )
 
     return central_cadence.order_jobs(jobs)

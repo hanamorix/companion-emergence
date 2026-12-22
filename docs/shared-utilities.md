@@ -122,13 +122,19 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `OpenProfile` (class) | brain/utils/sqlite_open.py:78 | Settings that differ per store: busy timeout and WAL-failure policy. |
-| `close_on_error` | brain/utils/sqlite_open.py:98 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
-| `check_integrity` | brain/utils/sqlite_open.py:117 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
-| `open_store_connection` | brain/utils/sqlite_open.py:132 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
-| `reindex` | brain/utils/sqlite_open.py:166 | SQLite's own `REINDEX` on a connection: rebuilds every index from its table, loses nothing (#838 spec 8.1, 8.7). |
-| `copy_database` | brain/utils/sqlite_open.py:185 | Copy the database a connection has open into a NEW file with `sqlite3.Connection.backup` (every page, WAL content included); the copy and nothing else: no integrity check, no publishing; a failed backup removes the file and re-raises (#838 spec 8.1, 8.3, 8.10). |
-| `move_database_aside` | brain/utils/sqlite_open.py:213 | The one mover of a damaged database SET (file, `-journal`, `-wal`, `-shm`, the names in `dev_constants.DATABASE_SIDECAR_SUFFIXES`) into one stamp folder of `damaged_files/`: root decision first, rename or (when a replacement follows) hard link of the main file, one `kept_aside` row naming the live file by its persona-relative path; None when nothing was moved (#838 spec 8.1, B3 Q3, B5 Q4). |
+| `OpenProfile` (class) | brain/utils/sqlite_open.py:82 | Settings that differ per store: busy timeout and WAL-failure policy. |
+| `close_on_error` | brain/utils/sqlite_open.py:102 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
+| `check_integrity` | brain/utils/sqlite_open.py:121 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
+| `DatabaseFile` (class) | brain/utils/sqlite_open.py:136 | What `database_file_state` found: `PRESENT`, `NEW` or `EMPTIED`. |
+| `database_copy_path` | brain/utils/sqlite_open.py:144 | Where a database's copy is kept, `<name>.bak1`. |
+| `database_file_state` | brain/utils/sqlite_open.py:151 | Look at a database by existence and size BEFORE anything connects: a missing or zero-byte file is damaged when its copy exists, new when it does not; an `OSError` is an I/O fault (#838 build answer B14). |
+| `open_store_connection` | brain/utils/sqlite_open.py:164 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
+| `reindex` | brain/utils/sqlite_open.py:198 | SQLite's own `REINDEX` on a connection: rebuilds every index from its table, loses nothing (#838 spec 8.1, 8.7). |
+| `remove_database_files` | brain/utils/sqlite_open.py:207 | Delete a database file and its sidecars, each failure logged and none raised (cleanup of a copy that is not wanted). |
+| `open_copy_source` | brain/utils/sqlite_open.py:217 | A read-only, autocommit connection to copy a database from: writes nothing, never creates a file, sets no pragma (#838 spec 8.3). |
+| `check_database_file` | brain/utils/sqlite_open.py:224 | `check_integrity` on a database file nothing else has open (a finished copy), closing the connection. |
+| `copy_database` | brain/utils/sqlite_open.py:230 | Copy the database a connection has open into a NEW file with `sqlite3.Connection.backup` (every page, WAL content included); the copy and nothing else: no integrity check, no publishing; a failed backup removes the file and re-raises (#838 spec 8.1, 8.3, 8.10). |
+| `move_database_aside` | brain/utils/sqlite_open.py:257 | The one mover of a damaged database SET (file, `-journal`, `-wal`, `-shm`, the names in `dev_constants.DATABASE_SIDECAR_SUFFIXES`) into one stamp folder of `damaged_files/`: root decision first, rename or (when a replacement follows) hard link of the main file, one `kept_aside` row naming the live file by its persona-relative path; None when nothing was moved (#838 spec 8.1, B3 Q3, B5 Q4). |
 
 ## File access: log files on disk
 

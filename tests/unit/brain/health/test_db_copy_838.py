@@ -1,0 +1,483 @@
+"""#838 step 20 (spec 8.2, 8.3; acceptance A-10, A-13, A-38; build answer B5 Q4): the hourly database copy and the pair record.
+
+Synthetic databases only. Every database holds one table ``t``; a writer connection is left open where a test needs rows that are
+still in the write-ahead log.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from brain import dev_constants
+from brain.bridge import supervisor
+from brain.bridge.central_cadence import JobOutcome
+from brain.bridge.events import EventBus
+from brain.bridge.provider import FakeProvider
+from brain.health import db_copy
+from brain.health.alarm import compute_pending_alarms
+from brain.health.anomaly import BrainIntegrityError
+from brain.utils import log_throttle, sqlite_open
+from brain.works.location import works_db_path
+from brain.works.store import WorksStore
+
+EVERY_DATABASE = (
+    "memories.db",
+    "hebbian.db",
+    "crystallizations.db",
+    "works.db",
+    "data/works.db",
+    "kindled_link/kindled_link.db",
+    "known_names.db",
+    "memory_activation_baseline.db",
+)
+RECORD = dev_constants.DB_PAIR_RECORD_FILENAME
+
+
+@pytest.fixture(autouse=True)
+def _fresh_throttle(monkeypatch):
+    monkeypatch.setattr(log_throttle, "_last", {})
+
+
+@pytest.fixture
+def persona(tmp_path) -> Path:
+    folder = tmp_path / "bob"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def writers():
+    """Connections a test leaves open; closed at the end."""
+    opened: list[sqlite3.Connection] = []
+    yield opened
+    for conn in opened:
+        conn.close()
+
+
+def _make(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("CREATE TABLE IF NOT EXISTS t(x TEXT)")
+        conn.execute("INSERT INTO t VALUES (?)", (value,))
+
+
+def _commit(path: Path, value: str) -> None:
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute("INSERT INTO t VALUES (?)", (value,))
+
+
+def _values(path: Path) -> list[str]:
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        return [row[0] for row in conn.execute("SELECT x FROM t ORDER BY rowid")]
+
+
+def _bak(persona: Path, name: str) -> Path:
+    return persona / f"{name}.bak1"
+
+
+def _record(persona: Path) -> dict:
+    return json.loads((persona / RECORD).read_text(encoding="utf-8"))
+
+
+def _rows(persona: Path) -> list[dict]:
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
+        return []
+    return [a for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
+
+
+def _leftovers(persona: Path) -> list[str]:
+    return sorted(p.relative_to(persona).as_posix() for p in persona.rglob("*.bak1.tmp*"))
+
+
+def test_the_set_is_every_db_by_name_outside_the_skipped_folders(persona):
+    wanted = [*EVERY_DATABASE, "notes/any.DB"]
+    skipped = [
+        "damaged_files/2026-04-25T18-30-00Z/memories.db",
+        "damaged_files/2026-04-25T18-30-00Z/gone.db.bak1",
+        "backups/memories.db",
+        "recover-backup-20260425/memories.db",
+        "images/x.db",
+        "files/x.db",
+        "embeddings.db",
+        "memories.db.bak1",
+        "memories.db-wal",
+        "memories.db.bak1.tmp",
+    ]
+    for name in (*wanted, *skipped):
+        (persona / name).parent.mkdir(parents=True, exist_ok=True)
+        (persona / name).write_bytes(b"")
+    (persona / "folder.db").mkdir()
+    (persona / "data" / "only_the_copy.db.bak1").write_bytes(b"")  # a database whose file is gone is found by its copy
+    wanted.append("data/only_the_copy.db")
+    assert sorted(p.relative_to(persona).as_posix() for p in db_copy.database_files(persona)) == sorted(wanted)
+
+
+def test_every_database_gets_a_checked_copy_and_the_pair_is_recorded(persona, writers):
+    for name in EVERY_DATABASE:
+        _make(persona / name, f"first {name}")
+    writer = sqlite3.connect(persona / "memories.db", isolation_level=None)
+    writers.append(writer)
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute("INSERT INTO t VALUES ('only in the log')")
+    for suffix in ("", "-wal"):
+        (persona / f"crystallizations.db.bak1.tmp{suffix}").write_bytes(b"left by a killed run")
+
+    assert db_copy.copy_databases(persona) is True
+
+    for name in EVERY_DATABASE:
+        expected = [f"first {name}"] + (["only in the log"] if name == "memories.db" else [])
+        assert _values(_bak(persona, name)) == expected, name
+    record = _record(persona)
+    assert sorted(record) == ["hebbian.db", "memories.db"]
+    for name, entry in record.items():
+        assert entry["size"] == _bak(persona, name).stat().st_size
+        assert entry["copied_at"].endswith("Z")
+    assert _leftovers(persona) == []
+    assert _rows(persona) == []
+
+    _commit(persona / "works.db", "second")
+    assert db_copy.copy_databases(persona) is True
+    assert _values(_bak(persona, "works.db")) == ["first works.db", "second"]
+
+
+def _copied_once(persona: Path) -> dict[str, bytes]:
+    """One good run over the pair and one nested database, then a new row in each, so a later copy would differ."""
+    names = ("memories.db", "hebbian.db", "kindled_link/kindled_link.db")
+    for name in names:
+        _make(persona / name, "old")
+    assert db_copy.copy_databases(persona) is True
+    for name in names:
+        _commit(persona / name, "new")
+    return {name: _bak(persona, name).read_bytes() for name in names}
+
+
+@pytest.mark.parametrize("how", ["check", "backup"])
+@pytest.mark.parametrize("bad", ["kindled_link/kindled_link.db", "hebbian.db"], ids=["single", "pair-member"])
+def test_a_failed_copy_keeps_the_old_copy_and_is_reported(persona, monkeypatch, how, bad):
+    old = _copied_once(persona)
+    old_record = _record(persona)
+    if how == "check":
+        real = db_copy.check_database_file
+
+        def check(path, *, caller):
+            if Path(path).name == f"{Path(bad).name}.bak1.tmp":
+                raise BrainIntegrityError(str(path), "row 1 missing from index")
+            real(path, caller=caller)
+
+        monkeypatch.setattr(db_copy, "check_database_file", check)
+    else:
+        for suffix in ("-wal", "-shm"):
+            (persona / f"{bad}{suffix}").unlink(missing_ok=True)
+        (persona / bad).write_bytes(b"not a database " * 400)
+
+    assert db_copy.copy_databases(persona) is True
+
+    kept = {"memories.db", "hebbian.db"} if bad == "hebbian.db" else {bad}
+    for name in old:
+        assert (_bak(persona, name).read_bytes() == old[name]) is (name in kept), name
+    assert (_record(persona) == old_record) is (bad == "hebbian.db")
+    assert [(r["file"], r["kind"], r["action"]) for r in _rows(persona)] == [(bad, "io_fault", "alarmed_unrecoverable")]
+    assert compute_pending_alarms(persona) == []  # one failure counts toward the threshold, it does not alarm by itself
+    assert _leftovers(persona) == []
+
+
+@pytest.mark.parametrize("written", ["memories.db", "hebbian.db"])
+def test_a_commit_between_the_two_copies_discards_the_pair(persona, monkeypatch, written):
+    old = _copied_once(persona)
+    old_record = _record(persona)
+    real = db_copy.copy_database
+
+    def copy_then_commit(source, dest):
+        real(source, dest)
+        if Path(dest).name == "memories.db.bak1.tmp":
+            _commit(persona / written, "during the copy")
+
+    monkeypatch.setattr(db_copy, "copy_database", copy_then_commit)
+
+    assert db_copy.copy_databases(persona) is False
+
+    for name in ("memories.db", "hebbian.db"):
+        assert _bak(persona, name).read_bytes() == old[name], name
+    assert _record(persona) == old_record
+    assert _bak(persona, "kindled_link/kindled_link.db").read_bytes() != old["kindled_link/kindled_link.db"]
+    assert [r["file"] for r in _rows(persona)] == ["memories.db", "hebbian.db"]
+    assert all("written while it was being copied" in r["detail"] for r in _rows(persona))
+    assert _leftovers(persona) == []
+
+
+def test_the_copies_are_checked_after_the_window_so_a_commit_during_the_check_discards_nothing(persona, monkeypatch):
+    _copied_once(persona)
+    real = db_copy.check_database_file
+
+    def commit_then_check(path, *, caller):
+        _commit(persona / "memories.db", "during the check")
+        real(path, caller=caller)
+
+    monkeypatch.setattr(db_copy, "check_database_file", commit_then_check)
+    assert db_copy.copy_databases(persona) is True
+    assert _values(_bak(persona, "memories.db")) == ["old", "new"]
+
+
+def test_a_publish_that_fails_half_way_leaves_no_pair_on_record(persona, monkeypatch):
+    _copied_once(persona)
+    real = db_copy.replace_file
+
+    def replace(src, dst):
+        if Path(dst).name == "hebbian.db.bak1":
+            raise PermissionError("held open")
+        real(src, dst)
+
+    monkeypatch.setattr(db_copy, "replace_file", replace)
+    assert db_copy.copy_databases(persona) is True
+    assert _record(persona) == {}
+    assert [r["file"] for r in _rows(persona)] == ["hebbian.db"]
+    assert _leftovers(persona) == []
+
+
+def test_a_record_write_that_fails_is_reported_as_the_pair(persona, monkeypatch):
+    _copied_once(persona)
+    real = db_copy.write_json
+    writes: list[dict] = []
+
+    def write(path, data):
+        writes.append(data)
+        if len(writes) == 2:
+            raise PermissionError("held open")
+        real(path, data)
+
+    monkeypatch.setattr(db_copy, "write_json", write)
+    db_copy.copy_databases(persona)
+    assert _record(persona) == {}
+    assert [r["file"] for r in _rows(persona)] == ["memories.db"]
+
+
+def test_the_old_works_file_is_not_retired_while_it_is_being_copied(persona, monkeypatch):
+    """#838 build answer B14: a copy published after the retire would be a copy with no file, read as damage every hour."""
+    WorksStore(persona / "data" / "works.db")
+    real = db_copy.copy_database
+    retiring = threading.Thread(target=works_db_path, args=(persona,), daemon=True)
+    waited: list[bool] = []
+
+    def copy_while_a_retire_is_asked(source, dest):
+        if Path(dest).parent.name == "data":
+            retiring.start()
+            retiring.join(timeout=0.5)
+            waited.append(retiring.is_alive())
+        real(source, dest)
+
+    monkeypatch.setattr(db_copy, "copy_database", copy_while_a_retire_is_asked)
+    db_copy.copy_databases(persona)
+    retiring.join(timeout=10.0)
+
+    assert waited == [True]
+    assert not (persona / "data" / "works.db.bak1").exists()
+    assert (persona / "data" / "works.db.migrated.bak1").is_file()
+
+
+@pytest.mark.parametrize(
+    "stop_after, copied",
+    [
+        (0, []),
+        (1, ["hebbian.db", "memories.db"]),
+        (2, ["crystallizations.db", "hebbian.db", "memories.db"]),
+    ],
+    ids=["before-the-pair", "after-the-pair", "after-one-more"],
+)
+def test_no_copy_starts_after_a_stop_is_asked(persona, stop_after, copied):
+    for name in ("memories.db", "hebbian.db", "crystallizations.db", "works.db"):
+        _make(persona / name, "x")
+    asked = iter([False] * stop_after)
+    db_copy.copy_databases(persona, lambda: next(asked, True))
+    assert sorted(p.name.removesuffix(".bak1") for p in persona.glob("*.bak1")) == copied
+
+
+@pytest.mark.parametrize("name", ["memories.db", "hebbian.db"])
+def test_a_lone_pair_member_is_copied_with_no_record(persona, name):
+    _make(persona / name, "alone")
+    assert db_copy.copy_databases(persona) is True
+    assert _values(_bak(persona, name)) == ["alone"]
+    assert not (persona / RECORD).exists()
+
+
+def _empty(path: Path, how: str) -> None:
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    if how == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"")
+
+
+@pytest.mark.parametrize("how", ["missing", "zero-bytes"])
+@pytest.mark.parametrize("emptied", ["kindled_link/kindled_link.db", "hebbian.db"], ids=["single", "pair-member"])
+def test_an_emptied_database_with_a_copy_is_damaged_and_no_copy_is_replaced(persona, how, emptied):
+    old = _copied_once(persona)
+    old_record = _record(persona)
+    _empty(persona / emptied, how)
+    (persona / f"{emptied}-wal").write_bytes(b"committed changes")  # any connection to the database would delete this
+    (persona / f"{emptied}-journal").write_bytes(b"journal")
+
+    assert db_copy.copy_databases(persona) is True
+
+    held = {"memories.db", "hebbian.db"} if emptied == "hebbian.db" else {emptied}
+    for name in old:
+        assert (_bak(persona, name).read_bytes() == old[name]) is (name in held), name
+    assert (_record(persona) == old_record) is (emptied == "hebbian.db")
+    assert (persona / f"{emptied}-wal").read_bytes() == b"committed changes"
+    assert (persona / f"{emptied}-journal").read_bytes() == b"journal"
+    assert (persona / emptied).exists() is (how == "zero-bytes")
+    assert [(r["file"], r["kind"], r["action"]) for r in _rows(persona)] == [
+        (emptied, "sqlite_integrity_fail", "alarmed_unrecoverable")
+    ]
+    assert [entry.file for entry in compute_pending_alarms(persona)] == [emptied]
+
+
+@pytest.mark.parametrize("how", ["missing", "zero-bytes"])
+@pytest.mark.parametrize("name", ["works.db", "hebbian.db"], ids=["single", "pair-member"])
+def test_an_emptied_database_with_no_copy_is_new_and_is_not_connected_to(persona, how, name):
+    _make(persona / "memories.db", "kept")
+    _make(persona / name, "x")
+    _empty(persona / name, how)
+    (persona / f"{name}-wal").write_bytes(b"committed changes")
+
+    assert db_copy.copy_databases(persona) is True
+
+    assert _values(_bak(persona, "memories.db")) == ["kept"]
+    assert not _bak(persona, name).exists()
+    assert (persona / f"{name}-wal").read_bytes() == b"committed changes"
+    assert not (persona / RECORD).exists()
+    assert _rows(persona) == []
+
+
+def test_a_database_with_tables_and_no_rows_is_copied(persona):
+    _copied_once(persona)
+    with closing(sqlite3.connect(persona / "kindled_link/kindled_link.db", isolation_level=None)) as conn:
+        conn.execute("DELETE FROM t")
+    assert db_copy.copy_databases(persona) is True
+    assert _values(_bak(persona, "kindled_link/kindled_link.db")) == []
+    assert _rows(persona) == []
+
+
+@pytest.mark.parametrize("unreadable", ["crystallizations.db", "memories.db"], ids=["single", "pair-member"])
+def test_a_database_that_cannot_be_looked_at_is_an_io_fault_and_is_not_copied(persona, monkeypatch, unreadable):
+    for name in ("memories.db", "hebbian.db", "crystallizations.db"):
+        _make(persona / name, "x")
+    real = db_copy.database_file_state
+
+    def look(path):
+        if Path(path).name == unreadable:
+            raise PermissionError("held")
+        return real(path)
+
+    monkeypatch.setattr(db_copy, "database_file_state", look)
+    assert db_copy.copy_databases(persona) is True
+    held = {"memories.db", "hebbian.db"} if unreadable == "memories.db" else {unreadable}
+    for name in ("memories.db", "hebbian.db", "crystallizations.db"):
+        assert _bak(persona, name).exists() is (name not in held), name
+    assert [(r["file"], r["kind"]) for r in _rows(persona)] == [(unreadable, "io_fault")]
+
+
+def test_a_source_that_cannot_be_opened_is_reported_by_its_own_name(persona, monkeypatch):
+    for name in ("memories.db", "hebbian.db"):
+        _make(persona / name, "x")
+    real = db_copy.open_copy_source
+
+    def open_source(path):
+        if Path(path).name == "hebbian.db":
+            raise sqlite3.OperationalError("unable to open database file")
+        return real(path)
+
+    monkeypatch.setattr(db_copy, "open_copy_source", open_source)
+    db_copy.copy_databases(persona)
+    assert [r["file"] for r in _rows(persona)] == ["hebbian.db"]
+
+
+def test_the_copy_source_writes_nothing_and_creates_nothing(persona):
+    _make(persona / "a b#%41.db", "x")  # characters a database address built by hand would misread
+    (db,) = db_copy.database_files(persona)
+    with closing(sqlite_open.open_copy_source(db)) as source:
+        assert source.execute("SELECT x FROM t").fetchall() == [("x",)]
+        with pytest.raises(sqlite3.OperationalError):
+            source.execute("INSERT INTO t VALUES ('y')")
+    with pytest.raises(sqlite3.OperationalError):
+        sqlite_open.open_copy_source(persona / "absent.db")
+    assert not (persona / "absent.db").exists()
+
+
+def _job(persona: Path, interval: float, should_stop=None):
+    jobs = supervisor._build_gated_jobs(
+        persona_dir=persona,
+        provider=FakeProvider(),
+        event_bus=EventBus(),
+        is_session_busy=None,
+        finalize_after_hours=24.0,
+        finalize_interval_s=None,
+        initiate_review_interval_s=None,
+        maintenance_interval_s=None,
+        self_model_interval_s=None,
+        compaction_interval_s=None,
+        calibration_interval_s=None,
+        interest_sweep_interval_s=None,
+        judge_selftune_interval_s=None,
+        clustering_interval_s=None,
+        intensity_drivers=lambda: None,
+        tick_stats={"closed_sessions": 0, "pruned_empty_sessions": 0},
+        should_stop=should_stop,
+        db_copy_interval_s=interval,
+    )
+    (job,) = [j for j in jobs if j.name == "db_copy"]
+    return job
+
+
+def test_after_a_discarded_pair_the_job_waits_one_interval(persona, monkeypatch):
+    clock = [1000.0]
+    kept = [False, True]
+    calls: list[float] = []
+
+    def copy(_persona_dir, _should_stop):
+        calls.append(clock[0])
+        return kept.pop(0)
+
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(supervisor.db_copy, "copy_databases", copy)
+    job = _job(persona, 50.0)
+
+    assert job.run() is JobOutcome.SKIPPED
+    clock[0] += 49.0
+    assert job.run() is JobOutcome.SKIPPED
+    clock[0] += 1.0
+    assert job.run() is JobOutcome.COMPLETED
+    assert calls == [1000.0, 1050.0]
+
+
+@pytest.mark.parametrize("pair_kept", [True, False])
+def test_a_stop_during_the_copy_pauses_the_job(persona, monkeypatch, pair_kept):
+    monkeypatch.setattr(supervisor.db_copy, "copy_databases", lambda _p, _s: pair_kept)
+    assert _job(persona, 50.0, should_stop=lambda: True).run() is JobOutcome.PAUSED
+
+
+class _BuiltError(Exception):
+    pass
+
+
+def test_the_supervisor_schedules_the_copy_hourly(persona, monkeypatch):
+    seen: dict = {}
+
+    def build(**kwargs):
+        seen.update(kwargs)
+        raise _BuiltError
+
+    monkeypatch.setattr(supervisor, "_build_gated_jobs", build)
+    with pytest.raises(_BuiltError):
+        supervisor.run_folded(threading.Event(), persona_dir=persona, provider=FakeProvider(), event_bus=EventBus())
+    assert seen["db_copy_interval_s"] == 3600.0

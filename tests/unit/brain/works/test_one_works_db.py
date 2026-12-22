@@ -62,6 +62,18 @@ def test_list_works_sees_both_files_once_after_start_up(tmp_path):
     assert not (tmp_path / "data" / "works.db.migrated-wal").exists()
 
 
+def test_the_retired_files_copy_is_renamed_with_it(tmp_path):
+    """#838 build answer B14: a copy left under the old name would read as a database whose file went missing."""
+    legacy = tmp_path / "data" / "works.db"
+    _seed(legacy, tmp_path, "bbbbbbbbbbbb", "Imported", "an old letter")
+    (tmp_path / "data" / "works.db.bak1").write_bytes(b"the hourly copy")
+
+    list_works(persona_dir=tmp_path, limit=50)
+
+    assert not (tmp_path / "data" / "works.db.bak1").exists()
+    assert (tmp_path / "data" / "works.db.migrated.bak1").read_bytes() == b"the hourly copy"
+
+
 def test_merged_works_stay_searchable_and_readable(tmp_path):
     _seed(tmp_path / "data" / "works.db", tmp_path, "bbbbbbbbbbbb", "Imported", "an old letter about lanterns")
 

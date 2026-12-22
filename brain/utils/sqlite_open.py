@@ -23,10 +23,13 @@ The other operations on a database that every store shares are written here once
 `reindex`, `copy_database` (the copy of a live database, with `sqlite3.Connection.backup`) and `move_database_aside` (the mover that
 keeps a damaged database set under `damaged_files/`). Each store passes its own path or connection; no store copies one.
 
-Accepted edges of `copy_database` (the job that uses it, #838 step 20, owns each): `Connection.backup` retries a locked source
-without a bound (a stuck holder stalls the thread that called it); the copy of a WAL database is itself flagged WAL, so while it is open
-it makes `-wal` and `-shm` files beside it, which the last close removes; a crash between the backup and the caller's publish leaves the
-temp file (and those sidecars) where the caller put it, so the caller's sweep must cover them.
+The hourly copy job (`brain.health.db_copy`, spec 8.3) looks at each database with `database_file_state` before it connects, opens
+its sources with `open_copy_source` and checks each copy with `check_database_file`.
+
+Accepted edges of `copy_database`: `Connection.backup` retries a locked source without a bound (a stuck holder stalls the thread that
+called it); the copy of a WAL database is itself flagged WAL, so while it is open it makes `-wal` and `-shm` files beside it, which the
+last close removes; a crash between the backup and the caller's publish leaves the temp file (and those sidecars) where the caller put
+it, so the caller removes them before its next copy.
 
 Accepted edges of `move_database_aside` (#838 s19 E1, P4): in rename mode (`replacement_follows=False`) the sidecars move before the main
 file, so a stale journal never meets a fresh database; if the main file's move then fails the sidecars are already in the stamp folder
@@ -49,11 +52,12 @@ another process keeps open (Windows).
 
 from __future__ import annotations
 
+import enum
 import errno
 import logging
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -129,6 +133,34 @@ def check_integrity(conn: sqlite3.Connection, db_path: str | Path, *, caller: st
         raise BrainIntegrityError(str(db_path), detail)
 
 
+class DatabaseFile(enum.Enum):
+    """What :func:`database_file_state` found at a database's path."""
+
+    PRESENT = "present"  # a file with bytes in it: open it and check it
+    NEW = "new"  # missing or zero bytes, and no copy: a database not filled yet
+    EMPTIED = "emptied"  # missing or zero bytes while a copy of it exists: damaged
+
+
+def database_copy_path(db_path: str | Path) -> Path:
+    """Where the copy of a database is kept: ``<name>.bak1``, by the one builder of backup names (``json_io._backups``)."""
+    from brain.health.json_io import _backups
+
+    return _backups(Path(db_path))[0]
+
+
+def database_file_state(db_path: str | Path) -> DatabaseFile:
+    """Look at a database file by existence and size, with no connection (#838 build answer B14). Run it BEFORE anything connects:
+    SQLite takes a zero-byte or missing file for an empty database, passes it in ``integrity_check``, and deletes a ``-wal`` beside
+    it. An ``OSError`` from the look is an I/O fault, not damage, and propagates.
+
+    [#838 s20 E5] Accepted edges (P4): a person who deletes one database file by hand to start it afresh is told it is damaged
+    unless they delete its copy too; before the first copy exists an emptied file reads as new."""
+    main = stat_path(db_path)
+    if main is not None and main.size > 0:
+        return DatabaseFile.PRESENT
+    return DatabaseFile.NEW if stat_path(database_copy_path(db_path)) is None else DatabaseFile.EMPTIED
+
+
 def open_store_connection(
     db_path: str | Path,
     *,
@@ -172,14 +204,27 @@ def reindex(conn: sqlite3.Connection) -> None:
     conn.execute("REINDEX")
 
 
-def _remove_database_files(path: Path) -> None:
-    """Delete ``path`` and its sidecars, each failure logged, none raised (cleanup after a failed copy)."""
+def remove_database_files(path: Path) -> None:
+    """Delete ``path`` and its sidecars, each failure logged, none raised (cleanup of a copy that is not wanted)."""
     for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
         leftover = path.with_name(path.name + suffix)
         try:
             delete_file(leftover)
         except OSError:
-            logger.warning("could not remove %s after a failed database copy", leftover, exc_info=True)
+            logger.warning("could not remove the database copy file %s", leftover, exc_info=True)
+
+
+def open_copy_source(db_path: str | Path) -> sqlite3.Connection:
+    """A connection to copy ``db_path`` from: read-only and in autocommit, so it writes nothing, never creates a missing file, and
+    its ``PRAGMA data_version`` is read with no transaction open. No pragma is set (the store's journal mode stays as it is)."""
+    uri = Path(db_path).absolute().as_uri() + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s)
+
+
+def check_database_file(path: str | Path, *, caller: str) -> None:
+    """Run :func:`check_integrity` on a database file nothing else has open (a finished copy); the connection is closed."""
+    with closing(sqlite3.connect(str(path))) as conn:
+        check_integrity(conn, path, caller=caller)
 
 
 def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
@@ -189,8 +234,7 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
     nothing else (spec 8.3, 8.10): no integrity check, no publishing over an older copy; the caller makes the check when its own
     window allows and replaces the old copy only after it. ``dest`` must not exist (``FileExistsError``). If the backup fails, ``dest``
     and its sidecars are removed and the same exception propagates (a failure of that cleanup is logged and never replaces it);
-    ``source`` is left open and unchanged. The edges the job that uses it must know are in the module docstring.
-    [#838 s19 E3] It has no production caller yet: the hourly copy job is step 20, the repair's safety copy step 25 (spec 8.3, 8.10).
+    ``source`` is left open and unchanged. The edges its callers must know are in the module docstring.
     The destination is opened with a plain ``sqlite3.connect`` and not through ``open_store_connection``: a copy is a file nothing else
     opens, and it must not get the store's WAL pragma or integrity check.
     """
@@ -206,7 +250,7 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
             target.close()
         except sqlite3.Error:
             logger.debug("closing the copy of %s after a failed backup also failed", dest, exc_info=True)
-        _remove_database_files(dest)
+        remove_database_files(dest)
         raise
 
 
