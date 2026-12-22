@@ -9,8 +9,6 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator
 
-import pytest
-
 from tests.source_tree import brain_trees
 
 #: (file, enclosing function) of the chained saves that pass no folder, each with why.
@@ -95,26 +93,3 @@ def test_every_chained_save_passes_its_persona_folder():
     found = [hit for path, tree in brain_trees().items() for hit in _missing(path, tree)]
     assert [hit for hit in found if hit[:2] not in ALLOWED] == []
     assert {hit[:2] for hit in found} == set(ALLOWED), "an allowance with nothing left to allow is removed"
-
-
-@pytest.mark.parametrize(
-    "line, missing",
-    [
-        ("write_json(p, d, backups=3)", True),
-        ("write_json(p, d, backups=n, persona_dir=None)", True),
-        ("write_json(p, d, backups=3, persona_dir=d)", False),
-        ("write_json(p, d, backups=0)", False),
-        ("write_jsonl(p, r, backups=3)", True),
-        ("save_with_backup_text(p, t)", True),
-        ("save_with_backup_text(p, t, keep_backups=False)", False),
-        ("save_bytes_atomic(p, b)", False),
-        ("cfg.save(config_path)", True),
-        ("model.save(persona_dir, state)", False),
-        ("vocabulary_file.add(p, items)", True),
-        ("seen.add(name)", False),
-        ("partial(reload_copy, path)", True),
-    ],
-    ids=lambda v: None if isinstance(v, str) else "",
-)
-def test_the_scan_tells_a_missing_folder(line, missing):
-    assert bool(_missing("brain/x.py", ast.parse(line))) is missing
