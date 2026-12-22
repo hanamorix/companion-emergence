@@ -23,6 +23,7 @@ released on context exit.
 
 from __future__ import annotations
 
+import errno
 import sys
 import time
 from collections.abc import Iterator
@@ -42,7 +43,7 @@ else:
 
 
 @contextmanager
-def file_lock(path: Path, *, blocking: bool = True) -> Iterator[bool]:
+def file_lock(path: Path, *, blocking: bool = True, raise_refusal: bool = False) -> Iterator[bool]:
     """Acquire an exclusive cross-process lock for ``path``.
 
     Lock lives on a sidecar ``<path>.lock`` next to the data file so
@@ -58,7 +59,9 @@ def file_lock(path: Path, *, blocking: bool = True) -> Iterator[bool]:
     another holder has it (the body runs WITHOUT the lock — callers must
     check the yielded bool and skip their critical section on False).
     Used by the consolidation gate to skip a run when a concurrent gate
-    is already consolidating.
+    is already consolidating. By default every error of that one attempt reads
+    as "busy"; with ``raise_refusal=True`` only a lock someone else holds does,
+    and any other error (a filesystem that refuses locks) raises ``OSError``.
 
     The sidecar is created as needed and never deleted — it's empty
     metadata. Cleaning it up between operations would race the lock
@@ -69,7 +72,7 @@ def file_lock(path: Path, *, blocking: bool = True) -> Iterator[bool]:
     fh: IO[bytes] = open(lock_path, "ab")  # append: ok -- opens the lock file to flock it; nothing is written
     try:
         if _IS_WINDOWS:
-            acquired = _windows_lock_acquire(fh, blocking=blocking)
+            acquired = _windows_lock_acquire(fh, blocking=blocking, raise_refusal=raise_refusal)
             try:
                 yield acquired
             finally:
@@ -82,7 +85,11 @@ def file_lock(path: Path, *, blocking: bool = True) -> Iterator[bool]:
             else:
                 try:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except (BlockingIOError, OSError):
+                except BlockingIOError:
+                    acquired = False
+                except OSError:
+                    if raise_refusal:
+                        raise
                     acquired = False
             try:
                 yield acquired
@@ -132,7 +139,7 @@ _WIN_LOCK_INITIAL_SLEEP = 0.005
 _WIN_LOCK_MAX_SLEEP = 0.2
 
 
-def _windows_lock_acquire(fh: IO[bytes], *, blocking: bool = True) -> bool:
+def _windows_lock_acquire(fh: IO[bytes], *, blocking: bool = True, raise_refusal: bool = False) -> bool:
     """Acquire the msvcrt lock. Returns True on acquire.
 
     blocking=True: retry until acquired (returns True). blocking=False: a single
@@ -145,8 +152,11 @@ def _windows_lock_acquire(fh: IO[bytes], *, blocking: bool = True) -> bool:
         try:
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
             return True
-        except OSError:
+        except OSError as exc:
             if not blocking:
+                # msvcrt reports a held region as EACCES (EDEADLK after its own retries); anything else is a refusal
+                if raise_refusal and exc.errno not in (errno.EACCES, errno.EDEADLK):
+                    raise
                 return False
             time.sleep(sleep_s)
             if sleep_s < _WIN_LOCK_MAX_SLEEP:

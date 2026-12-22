@@ -17,7 +17,15 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, write_jsonl
+from brain.health.json_io import (
+    Recovery,
+    append_jsonl,
+    iter_jsonl,
+    iter_jsonl_raw,
+    keep_lines_aside,
+    write_jsonl,
+)
+from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
 from brain.health.log_rotation import read_year_archive, year_archives
 from brain.initiate import presence_state
 from brain.initiate.d_call_schema import DCallRow
@@ -78,18 +86,26 @@ def update_audit_state(
     if not path.exists():
         return
     with _AUDIT_LOCK:
-        rows: list[AuditRow] = []
+        rows: list[AuditRow | dict] = []
+        damaged: list[tuple[int, str]] = []
         found = False
         lag_seconds: float | None = None
         # The file lock makes read-and-rewrite one step against the (separate-process or thread) appenders:
         # an append landing between the read and the replace used to be lost.
         with file_lock(path):
             # RAISE: the rows are rewritten below, so a failed read must not look like a short log.
-            for rec in iter_jsonl(path, recover=Recovery.RAISE):
+            for position, (text, rec) in enumerate(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True), start=1):
+                if rec is None:
+                    verdict = classify_line(text)
+                    if verdict.unloadable:  # #646, S75: stops the rewrite, which would drop the line
+                        raise UnloadableJsonlLineError(None, verdict.reason or "", path)
+                    damaged.append((position, text))
+                    continue
                 try:
                     row = AuditRow.from_dict(rec)
                 except KeyError as exc:
-                    logger.warning("skipping corrupt audit row in %s: %s", path, exc)
+                    logger.warning("carrying over an audit row without a needed key in %s: %s", path, exc)
+                    rows.append(rec)  # unchanged (#838 B16Q2): a dropped row would be put back by the daily copy every run
                     continue
                 if row.audit_id == audit_id:
                     old_state = (row.delivery or {}).get("current_state")
@@ -105,7 +121,15 @@ def update_audit_state(
                 rows.append(row)
             if not found:
                 return
-            if not write_jsonl(path, [r.to_dict() for r in rows], fsync=False, on_error="log", nonfinite="null"):
+            # The rewrite drops the damaged lines, so they are kept aside first (#838 4.1). A NUL-damaged line is kept whole and
+            # not cleared here: the JSONL pass recovers its readable pieces only when it reaches the line first. A record
+            # dropped here stays in damaged_files/ for 14 days, and the daily copy puts it back if it was copied before.
+            try:
+                keep_lines_aside(path, persona_dir, damaged)
+            except OSError:  # json-io: ok -- spec 4.1: keep_lines_aside reported the fault; nothing is rewritten
+                return
+            records = [r.to_dict() if isinstance(r, AuditRow) else r for r in rows]
+            if not write_jsonl(path, records, fsync=False, on_error="log", nonfinite="null"):
                 return
         if lag_seconds is not None:
             try:

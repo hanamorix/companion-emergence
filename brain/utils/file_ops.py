@@ -87,6 +87,17 @@ def read_bytes_stat(path: str | Path) -> tuple[bytes, tuple[int, int, int]]:
     return retry_transient(_read_once, path, attempts=dev_constants.FILE_READ_ATTEMPTS, windows_only=True)
 
 
+def set_mtime_ns(path: str | Path, mtime_ns: int) -> None:
+    """Set the file's modified (and access) time, so a copy carries the time of the bytes it holds. A transient refusal is
+    retried, as :func:`replace_file`'s is."""
+    retry_transient(os.utime, path, ns=(mtime_ns, mtime_ns))
+
+
+def make_dirs(folder: str | Path) -> None:
+    """Make ``folder`` and its missing parents, with the default mode; one already there is not an error."""
+    os.makedirs(folder, exist_ok=True)
+
+
 def open_read(path: str | Path):
     """Open a file for reading bytes, for a caller that streams it; the caller closes the handle.
 

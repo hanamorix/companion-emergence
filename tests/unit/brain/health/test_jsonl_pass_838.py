@@ -566,7 +566,7 @@ def test_c4i_a_name_that_is_not_a_session_id_is_repaired_with_the_file_lock_only
 def test_c4i_an_unexpected_error_in_one_file_does_not_stop_the_files_after_it(persona, monkeypatch):
     _write(persona, "a.jsonl", GOOD1, BAD_JSON)
     b = _write(persona, "b.jsonl", GOOD1, BAD_JSON)
-    real = jsonl_nul_repair._decide
+    real = jsonl_nul_repair.decide_lines
 
     def boom(lines, failclosed):
         if boom.n == 0:
@@ -575,7 +575,7 @@ def test_c4i_an_unexpected_error_in_one_file_does_not_stop_the_files_after_it(pe
         return real(lines, failclosed)
 
     boom.n = 0
-    monkeypatch.setattr(jsonl_nul_repair, "_decide", boom)
+    monkeypatch.setattr(jsonl_nul_repair, "decide_lines", boom)
 
     report = run_jsonl_nul_repair(persona)
 

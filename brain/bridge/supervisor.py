@@ -2938,7 +2938,9 @@ def _run_compaction_tick(
     is_session_busy: Callable[[str], bool] | None = None,
     should_pause: Callable[[], bool] | None = None,
 ) -> bool:
-    """Run the age-gated cascade on each active conversation, then check the weekly
+    """Make the daily copy of each append-only log, putting back what a log lost (#838 7.7,
+    ``health.daily_copy``), before anything is compacted. Then run the age-gated cascade on each
+    active conversation, then check the weekly
     session-rollover (1c-B) — cascade-fold FIRST, then rollover, so a swap seeds from
     the just-updated tiers (M2). Per-session failures are logged and do not stop the
     sweep — autonomous-behaviour recipe: defer cleanly, don't fail loudly.
@@ -2976,8 +2978,10 @@ def _run_compaction_tick(
         cascade_conversation,
     )
     from brain.chat.rollover import maybe_weekly_rollover
+    from brain.health.daily_copy import run_daily_copies
     from brain.ingest.buffer import list_active_sessions
 
+    run_daily_copies(persona_dir)
     persona_name = persona_dir.name
     session_ids = list(list_active_sessions(persona_dir))
     with ExitStack() as stack:

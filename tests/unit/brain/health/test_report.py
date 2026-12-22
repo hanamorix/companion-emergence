@@ -336,6 +336,7 @@ _WRITER_HOMES = ("brain/health/report.py", "brain/health/json_io.py")  # the one
 # and the hourly database copy (#838 step 20: the I/O-fault row of a copy that failed or was discarded, spec 8.3, 6.1)
 _MAY_IMPORT_REPORT = (
     "brain/forgetting/graveyard.py",
+    "brain/health/daily_copy.py",
     "brain/health/db_copy.py",
     "brain/health/json_io.py",
     "brain/engines/heartbeat.py",
