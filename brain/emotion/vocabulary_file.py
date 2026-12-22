@@ -39,7 +39,7 @@ import copy
 import logging
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -124,8 +124,8 @@ def repair(path: Path, *, persona_dir: Path | None = None) -> tuple[JsonRead, in
     """Repair a damaged vocabulary file through this module (#803 step 16, VC1): json_io's own heal for the file, whole (keep the
     bad file, restore a good backup or reset to the default), run under this file's lock and ending with the copy matching the file.
 
-    Any process calls this for a file whose content is bad (the bridge: the loader's HEAL read, the growth scheduler, `walk_persona`,
-    the reload; a `nell` command's reload and first load; a dry run's yes), as spec 3.9 and #838 B6 say; a file that cannot be read (kind
+    Any process calls this for a file whose content is bad (the loaders' reload and first load, `walk_persona`, a dry run's yes; in the
+    bridge also the growth scheduler and the vocabulary repair's reads), as spec 3.9 and #838 B6 say; a file that cannot be read (kind
     io) is never repaired. ``persona_dir`` is the persona folder the damaged bytes are kept under (``damaged_files/``); the caller that
     holds it passes it (the dry run's yes now; every other caller at step 9), and without it nothing is kept aside.
 
@@ -162,6 +162,22 @@ def repair(path: Path, *, persona_dir: Path | None = None) -> tuple[JsonRead, in
     except (OSError, ValueError) as exc:
         logger.warning("vocabulary: the repair of %s failed (%s: %s); the file and the copy are as they were", path.name, type(exc).__name__, exc)
         raise
+
+
+def repair_and_clean(path: Path) -> JsonRead:
+    """`repair`, then, in the owner and only when something was repaired, the owner's clean-up of what the repair left.
+
+    For a caller that repairs outside the copy's own load and reload (the health walk, the vocabulary repair's reads): `repair` notes
+    the repaired file's key, so no reload follows, and without this a core entry or twins in a restored backup would stay until the
+    owner's next explicit load. Returns the repair's read; when the clean-up ran, its data is what the file holds after it.
+    """
+    res, _changes = repair(path)
+    if res.anomaly is not None and vocabulary.is_bridge_owner() and clean_owner_file(path, res.data, persona_dir=path.parent).ran:
+        try:
+            res = replace(res, data=repair(path)[0].data)  # healthy now: a plain read
+        except (OSError, ValueError) as exc:  # the repair was made: keep its record, with the data read before the clean-up
+            logger.warning("vocabulary: %s could not be read again after its clean-up (%s: %s)", path.name, type(exc).__name__, exc)
+    return res
 
 
 def backup_count(path: Path) -> int:

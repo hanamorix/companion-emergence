@@ -1155,6 +1155,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/cli.py",
         "brain/creative/dna.py",  # #838 B1: the kept recover sites (bundled defaults, migration sources, repair and reload)
         "brain/emotion/engine_files.py",  # #838 step 15 (4.6): `read_changes`' repair of a change-log file; its two handlers
+        "brain/emotion/persona_loader.py",  # #838 step 6 (3.9): the reload's I/O-fault handler keeps the held copy
         "brain/emotion/vocabulary_file.py",
         "brain/engines/_interests.py",
         "brain/engines/reflex.py",

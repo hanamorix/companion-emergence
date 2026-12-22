@@ -1,12 +1,13 @@
-"""#803 step 16 (VC1): the damaged-file repair of her vocabulary goes through the accessor.
+"""#803 step 16 (VC1) and #838 step 6: the damaged-file repair of her vocabulary goes through the accessor.
 
-The owner (the bridge) repairs a damaged `emotion_vocabulary.json` through `vocabulary_file.repair`: json_io's heal run whole under the
-vocabulary file's own lock, ending with the copy matching the repaired file. A process that is not the owner never repairs: `walk_persona`
-reads the file without repair and reports the damage as an alarm. All personas here are tmp directories with synthetic entries.
+Any process repairs a damaged `emotion_vocabulary.json` through `vocabulary_file.repair`: json_io's heal run whole under the vocabulary
+file's own lock, ending with the copy matching the repaired file. `walk_persona` does it before any other reader, so the walk reports what
+was done, and reports a file it cannot read or repair. All personas here are tmp directories with synthetic entries.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -16,13 +17,13 @@ import pytest
 
 from brain import dev_constants
 from brain.cli import main
-from brain.emotion import persona_loader, vocabulary, vocabulary_file
+from brain.emotion import persona_loader, vocab_heal_marker, vocabulary, vocabulary_file
 from brain.emotion.vocabulary import Emotion
 from brain.growth import scheduler
 from brain.health import json_io
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
-from brain.memory.store import MemoryStore
+from brain.memory.store import Memory, MemoryStore
 from brain.utils import file_lock, file_ops
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
@@ -123,8 +124,6 @@ def test_walk_persona_in_the_bridge_repairs_through_the_accessor(path, persona, 
 def test_a_repair_deletes_the_heal_marker_and_a_healthy_read_keeps_it(path, persona, owner):
     """#784 A4 item 2: a repaired file can have lost names her memories use, so the repair deletes the final heal's marker and the next
     store-carrying load heals again. A healthy file is not repaired and keeps the marker."""
-    from brain.emotion import vocab_heal_marker
-
     _write_file(path, [_entry("kept one")])
     vocab_heal_marker.mark_healed(path, 0)
     walk_persona(persona)
@@ -146,7 +145,7 @@ def test_the_loaders_heal_branch_leaves_the_copy_matching_the_repaired_file(path
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# Criterion 2: a process that is not the owner reports and writes nothing
+# #838 step 6: the walk repairs in any process and says what it did
 # ----------------------------------------------------------------------------------------------------------------
 
 _DAMAGE = [
@@ -159,22 +158,107 @@ _DAMAGE = [
 
 
 @pytest.mark.parametrize("damaged", _DAMAGE)
-def test_a_process_that_is_not_the_owner_repairs_the_damage_where_it_reads_the_file(persona, path, damaged):
-    """#838 B6 (S99): any process hands a damaged vocabulary file to `vocabulary_file.repair`. The walk's reflex-arc load reads her
-    vocabulary for the default arcs' trigger names, so the file is repaired there (reset: no backup) before `_read_vocabulary` looks."""
+def test_the_walk_of_a_process_that_is_not_the_owner_repairs_and_reports_the_damage(persona, path, damaged):
+    """The walk reads her vocabulary before the reflex-arc load, whose own lookup would repair it unreported."""
     assert not vocabulary.is_bridge_owner()
     path.write_bytes(damaged)
-    assert [a for a in walk_persona(persona) if a.file == VOCAB] == []
+    assert [a.action for a in walk_persona(persona) if a.file == VOCAB] == ["reset_to_default"]
     assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
 
 
-def test_nell_health_check_beside_a_running_bridge_finds_the_vocabulary_file_already_repaired(monkeypatch, tmp_path, persona, path, capsys):
+@pytest.mark.parametrize(("backup", "action"), [(True, "restored_from_bak1"), (False, "reset_to_default")], ids=["backup", "none"])
+def test_nell_health_check_names_a_damaged_vocabulary_file_with_what_was_done(monkeypatch, tmp_path, persona, path, capsys, backup, action):
     monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
     assert not vocabulary.is_bridge_owner()  # the checking process is not the bridge
+    if backup:
+        _write_file(path.with_name(VOCAB + ".bak1"), [_entry("from the backup")])
     path.write_text("{ not json", encoding="utf-8")
-    main(["health", "check", "--persona", "testpersona"])
-    assert "unrecoverable" not in capsys.readouterr().out
-    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
+    assert main(["health", "check", "--persona", "testpersona"]) == 0
+    out = capsys.readouterr().out
+    assert f"{VOCAB}: {action}" in out and f"{VOCAB}: OK" not in out
+
+
+def test_the_walk_in_the_bridge_cleans_what_a_restored_backup_holds(persona, path, owner):
+    _write_file(path.with_name(VOCAB + ".bak1"), [_entry("tender longing"), _entry("tender_longing", "second"), _entry("joy")])
+    path.write_text("{ not json", encoding="utf-8")
+    walk_persona(persona)
+    assert [e["name"] for e in json.loads(path.read_text(encoding="utf-8"))["emotions"]] == ["tender longing"]
+
+
+def _cannot(fault: str, path: Path, monkeypatch) -> contextlib.AbstractContextManager:
+    """Make her vocabulary file impossible to read or repair in one of three ways; the context to run the walk in."""
+    if fault == "unreadable":
+        real_read = json_io.read_bytes_stat
+
+        def read_bytes_stat(p, *args, **kwargs):
+            if Path(p) == path:
+                raise PermissionError("disk said no")
+            return real_read(p, *args, **kwargs)
+
+        monkeypatch.setattr(json_io, "read_bytes_stat", read_bytes_stat)
+        return contextlib.nullcontext()
+    path.write_text("{ not json", encoding="utf-8")
+    if fault == "lock timeout":
+        monkeypatch.setattr(dev_constants, "EMOTION_VOCABULARY_LOCK_WAIT_S", 0.05)
+        return file_lock.file_lock(path)  # another writer holds her file's lock
+    real_heal = json_io._heal_locked
+
+    def heal_locked(p, *args, **kwargs):
+        if Path(p) == path:
+            raise OSError("no room for the repaired file")
+        return real_heal(p, *args, **kwargs)
+
+    monkeypatch.setattr(json_io, "_heal_locked", heal_locked)
+    return contextlib.nullcontext()
+
+
+_FAULTS = ["unreadable", "lock timeout", "failed repair"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "in_bridge"),
+    [("unreadable", True), ("unreadable", False), ("lock timeout", True), ("failed repair", False)],
+    ids=["unreadable-bridge", "unreadable", "lock timeout-bridge", "failed repair"],
+)
+def test_a_vocabulary_that_cannot_be_read_or_repaired_is_reported_and_the_walk_goes_on(persona, path, monkeypatch, caplog, fault, in_bridge):
+    vocabulary.set_bridge_owner(in_bridge)  # the autouse registry fixture puts the flag back
+    _write_file(path, [_entry("kept one")])
+    (persona / "user_preferences.json").write_text("{not json", encoding="utf-8")
+    (persona / "memories.db").write_bytes(b"not sqlite data at all")
+    with _cannot(fault, path, monkeypatch), caplog.at_level(logging.WARNING):
+        anomalies = walk_persona(persona)
+    assert [(a.kind, a.action) for a in anomalies if a.file == VOCAB] == [("io_fault", "alarmed_unrecoverable")]
+    assert any(a.file == "user_preferences.json" for a in anomalies)
+    assert any(a.kind == "sqlite_integrity_fail" for a in anomalies)
+    assert any(VOCAB in r.getMessage() for r in caplog.records if r.name == "brain.health.walker")
+
+
+@pytest.mark.parametrize("fault", _FAULTS)
+def test_nell_health_check_does_not_print_an_unrepaired_vocabulary_as_ok_or_healed(monkeypatch, tmp_path, persona, path, capsys, fault):
+    monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
+    _write_file(path, [_entry("kept one")])
+    with _cannot(fault, path, monkeypatch):
+        assert main(["health", "check", "--persona", "testpersona"]) == 2
+    out = capsys.readouterr().out
+    assert f"{VOCAB}: could not be read or repaired" in out
+    assert f"{VOCAB}: OK" not in out and "0 file(s) healed" in out
+
+
+def test_a_vocabulary_reset_by_a_process_without_the_store_gets_its_memory_names_back_at_the_next_load(monkeypatch, tmp_path, persona, path):
+    """#838 B13Q2: `nell interest list` resets a damaged file with no backup; the repair clears the heal marker."""
+    monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
+    _write_file(path, [_entry("tidepool_wonder")])
+    vocab_heal_marker.mark_healed(path, 0)
+    store = MemoryStore(db_path=persona / "memories.db")
+    try:
+        store.create(Memory.create_new(content="a quiet evening", memory_type="conversation", domain="us", emotions={"tidepool_wonder": 3.0}))
+        path.write_text("{ not json", encoding="utf-8")
+        assert main(["interest", "list", "--persona", "testpersona"]) == 0
+        assert json.loads(path.read_text(encoding="utf-8"))["emotions"] == []
+        persona_loader.load_persona_vocabulary(path, store=store)
+    finally:
+        store.close()
+    assert [e["name"] for e in json.loads(path.read_text(encoding="utf-8"))["emotions"]] == ["tidepool_wonder"]
 
 
 def test_a_healthy_or_missing_file_gives_a_process_that_is_not_the_owner_no_anomaly(persona, path):
@@ -225,32 +309,6 @@ def test_a_repair_that_cannot_get_the_lock_leaves_the_file_and_the_copy_and_logs
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     assert _in_registry("kept one")
     assert any("repair" in r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
-
-
-# ----------------------------------------------------------------------------------------------------------------
-# Criterion 4: an io error on this file
-# ----------------------------------------------------------------------------------------------------------------
-
-
-def test_an_io_error_on_this_file_builds_no_anomaly_is_logged_and_the_walk_goes_on(persona, path, monkeypatch, caplog):
-    from brain.health import walker
-
-    (persona / "memories.db").write_bytes(b"not sqlite data at all")  # a file after it in the walk
-    (persona / "user_preferences.json").write_text("{not json", encoding="utf-8")  # a file before it
-    real = walker.read_json_result
-
-    def read(p, **kwargs):
-        if Path(p).name == VOCAB:
-            raise json_io.JsonFileError(p, "io", "disk said no")
-        return real(p, **kwargs)
-
-    monkeypatch.setattr(walker, "read_json_result", read)
-    with caplog.at_level(logging.WARNING):
-        anomalies = walk_persona(persona)
-    assert not [a for a in anomalies if a.file == VOCAB]
-    assert any(a.file == "user_preferences.json" for a in anomalies)
-    assert any(a.kind == "sqlite_integrity_fail" for a in anomalies)
-    assert any(VOCAB in r.getMessage() and "disk said no" in r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
 
 
 # ----------------------------------------------------------------------------------------------------------------

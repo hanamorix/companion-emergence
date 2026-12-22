@@ -91,16 +91,8 @@ def should_run_vocab_repair(persona_dir: Path) -> bool:
     supervisor only asks at startup, so the retry cadence is once per bridge
     start, bounded by _DESCRIBE_BATCH per run.
     """
-    data = read_json(
-        vocabulary_file.vocabulary_path(persona_dir),
-        default=lambda: None,
-        recover=Recovery.CONTENT,
-        expect=dict,
-    )
-    if data is None:  # missing or corrupt
-        return False
-
-    return any(isinstance(entry, dict) and _is_placeholder(entry) for entry in data.get("emotions", []))
+    data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir)).data  # a missing file holds no entry
+    return any(isinstance(entry, dict) and _is_placeholder(entry) for entry in data["emotions"])
 
 
 def run_vocab_repair(
@@ -125,8 +117,7 @@ def run_vocab_repair(
 
     vocab_path = vocabulary_file.vocabulary_path(persona_dir)
     data = _read_vocabulary_with_entries(vocab_path)
-    if data is None:
-        # missing, corrupt (the module logged it), or a file with no emotions list: skip, as before
+    if data is None:  # no file: nothing to repair
         return _write_and_return(persona_dir, repaired=0, described=0)
 
     # ------------------------------------------------------------------
@@ -146,7 +137,7 @@ def run_vocab_repair(
         logger.info("vocab_repair: merged %d variant twin(s): %s", len(merge_result.pairs), merge_result.pairs)
         vocab_heal_marker.clear(vocab_path)  # entries left her file: the next store-carrying load heals again (#784 A4 item 2)
         # The file changed under us: the steps below work from what it holds now.
-        # Read the same way as above: a hand edit between the merge's write and this read can leave no emotions list.
+        # Read the same way as above: a file damaged or removed since the merge's write is repaired or found missing here.
         data = _read_vocabulary_with_entries(vocab_path)
         if data is None:
             return _write_and_return(persona_dir, repaired=0, described=0)
@@ -260,11 +251,9 @@ def _is_old_stub(entry: dict) -> bool:
 
 
 def _read_vocabulary_with_entries(vocab_path: Path) -> dict | None:
-    """Her vocabulary file as a dict that holds an `emotions` list, else None (missing, corrupt (the reader logged it), or no list)."""
-    data = read_json(vocab_path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
-    if data is None or not isinstance(data.get("emotions"), list):
-        return None
-    return data
+    """Her vocabulary file as a dict that holds an `emotions` list (a damaged one is repaired first), or None when there is no file."""
+    res = vocabulary_file.repair_and_clean(vocab_path)
+    return None if res.outcome == "missing" else res.data
 
 
 def _excerpts_for_name(name: str, store: MemoryStore) -> list[str]:
