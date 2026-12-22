@@ -13,6 +13,7 @@ import io
 import json
 import re
 import sqlite3
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from brain.health import unreadable
 from brain.health.json_io import Recovery, read_json, read_jsonl
 from brain.health.unreadable import REBUILDABLE_DATABASES, FileClass, classify, run_unreadable_pass
 from brain.utils import unreadable_marks
+from brain.utils.file_lock import file_lock
 from tests.source_tree import brain_trees
 from tests.unit.brain.bridge.test_supervisor_db_overhead import (
     _drive_one_maintenance_tick,
@@ -86,15 +88,6 @@ def _write(path: Path, data: bytes) -> Path:
     return path
 
 
-def _fault(persona: Path, path: Path) -> None:
-    """Meet the fault the way a reader does."""
-    if path.suffix == ".jsonl":
-        read_jsonl(path)
-    else:
-        read_json(path, default=dict, persona_dir=persona)
-    assert path in unreadable_marks.noted()
-
-
 def _kept(persona: Path) -> list[Path]:
     return [p for p in (persona / "damaged_files").rglob("*") if p.is_file()]
 
@@ -113,6 +106,11 @@ def _rows(persona: Path) -> list[dict]:
         ("persona_config.json", "persona_config.json.bak1", None, None),
         ("pending_writes/1.json", "pending_writes/1.json.bak1", None, None),
         ("pending_candidates.jsonl", "pending_candidates.jsonl.bak1", None, None),
+        ("initiate_candidates.jsonl", None, None, None),
+        ("consolidation_quarantine.jsonl", None, None, None),
+        ("monologue_digest.jsonl", "monologue_digest.jsonl.bak1", None, None),
+        ("pending_candidates.processing.jsonl", None, None, None),
+        ("pending_candidates.settled.jsonl", None, None, None),
         # restored without asking, from the chain or the daily copy
         ("source-manifest.json", "source-manifest.json.bak1", OLD, "restored_from_bak1"),
         ("felt_time_state.json", "felt_time_state.json.bak2", OLD, "restored_from_bak2"),
@@ -228,11 +226,16 @@ def test_a_file_that_reads_again_before_the_lock_is_not_touched(persona, locked,
     assert _kept(persona) == [] and unreadable_marks.noted() == []
 
 
-@pytest.mark.parametrize("step", ["_newest_valid_backup", "link_aside"])
-def test_a_file_replaced_while_the_pass_works_is_not_overwritten(persona, locked, monkeypatch, step):
-    """A writer that takes no lock: the stat key is checked before the keep-aside and again before the replace."""
-    path = _write(persona / "source-manifest.json", NEW)
-    _write(persona / "source-manifest.json.bak1", OLD)
+@pytest.mark.parametrize(
+    "name, step",
+    [("source-manifest.json", "_newest_valid_backup"), ("source-manifest.json", "link_aside"), ("arcs_state.json", "_newest_valid_backup")],
+    ids=["before-keep", "before-replace", "before-move"],
+)
+def test_a_file_replaced_while_the_pass_works_is_not_overwritten(persona, locked, monkeypatch, name, step):
+    """A writer that takes no lock: the stat key is checked before anything changes and again before the replace."""
+    path = _write(persona / name, NEW)
+    if name == "source-manifest.json":
+        _write(persona / f"{name}.bak1", OLD)
     locked.lock(path)
     unreadable_marks.note(path)
     real = getattr(unreadable, step)
@@ -248,6 +251,32 @@ def test_a_file_replaced_while_the_pass_works_is_not_overwritten(persona, locked
     run_unreadable_pass(persona)
 
     assert path.read_bytes() == b'{"v": "newest"}\n'
+
+
+@pytest.mark.parametrize("suffix", ["", ".heal"], ids=["appender", "whole-file-save"])
+def test_a_file_whose_writer_holds_its_lock_waits_for_the_next_pass(persona, locked, suffix):
+    path = _write(persona / "source-manifest.json", NEW)
+    _write(persona / "source-manifest.json.bak1", OLD)
+    locked.lock(path)
+    unreadable_marks.note(path)
+
+    with file_lock(path.with_name(path.name + suffix)):
+        run_unreadable_pass(persona)
+
+    locked.unlock()
+    assert path.read_bytes() == NEW and path in unreadable_marks.noted()
+
+
+def test_a_put_over_carries_the_backups_mode(persona, locked):
+    path = _write(persona / "source-manifest.json", NEW)
+    backup = _write(persona / "source-manifest.json.bak1", OLD)
+    backup.chmod(0o600)
+    locked.lock(path)
+    unreadable_marks.note(path)
+
+    run_unreadable_pass(persona)
+
+    assert path.stat().st_mode == backup.stat().st_mode
 
 
 @pytest.mark.parametrize(
@@ -277,6 +306,7 @@ def test_a_put_over_that_fails_leaves_the_file_and_the_others_go_on(persona, loc
     locked.unlock()
     assert first.read_bytes() == NEW
     assert not second.exists()
+    assert [k.name for k in _kept(persona)] == [second.name]  # nothing kept for the file that stayed
     assert first in unreadable_marks.noted()
 
 
@@ -383,9 +413,17 @@ NOT_SAVED = re.compile(
     r"|^(memories_v2\.json|memories\.json|soul_template\.json|soul\.json|hebbian_state\.json|personality\.json|emotion_blends\.json"
     r"|self_model\.json|adapter_config\.json|prompt_strings\.toml|pyproject\.toml|credentials\.toml|credentials\.tfrc\.json"
     r"|\.claude\.json|CLAUDE\.md|CLAUDE\.local\.md|migration-report\.md|embeddings\.db|k\.db|turns\.jsonl)$"
+    r"|^\.(000|damaged|span)\.jsonl$"
 )
-#: Names the code spells that live below a folder, spelled with that folder here.
-FOLDERS = ("", "state/", "attunement/", "kindled_link/", "cadence/", "files/", "usage/", "brain-overlay/", "trees/")
+#: Names whose class is a folder's pattern that takes any name, spelled with that folder here.
+BELOW = {
+    "daily_budget.json": "attunement/",
+    "transport.jsonl": "kindled_link/",
+    "emotion_state.json": "state/",
+    "emotion_pending.jsonl": "state/",
+}
+#: Pattern ends that would take any name of their kind, so they class no spelled name.
+ANY_NAME = {"*", "*.json", "*.jsonl", "*.md", "*.jsonl.gz"}
 NAME = re.compile(r"^\.?[A-Za-z0-9][A-Za-z0-9_.\-]*\.(json|jsonl|md|db|toml|key)$")
 
 
@@ -398,15 +436,23 @@ def _spelled_names() -> set[str]:
     }
 
 
-def _classed(name: str) -> bool:
-    if name in REBUILDABLE_DATABASES:
-        return True
-    return any(classify(folder + name) or classify(folder + name, home=True) for folder in FOLDERS)
+def _classes(name: str) -> set[FileClass]:
+    """The classes of the patterns that name this file, under whatever folder."""
+    if name in BELOW:
+        return {classify(BELOW[name] + name)} - {None}
+    return {
+        file_class
+        for table in (unreadable.PERSONA_FILES, unreadable.HOME_FILES)
+        for file_class, patterns in table
+        for end in (pattern.split("/")[-1] for pattern in patterns)
+        if end not in ANY_NAME and fnmatchcase(name, end)
+    }
 
 
 def test_every_saved_file_name_is_on_a_list():
     """2.4: a new saved-file kind is classed once; a database is offered or on the rebuildable list."""
-    missing = sorted(n for n in _spelled_names() if not NOT_SAVED.match(n) and not _classed(n))
+    names = {n for n in _spelled_names() if not NOT_SAVED.match(n) and n not in REBUILDABLE_DATABASES}
+    missing = sorted(n for n in names if not (FileClass.OFFER in _classes(n) if n.endswith(".db") else _classes(n)))
 
     assert missing == []
     assert all(classify(name) is None for name in REBUILDABLE_DATABASES)

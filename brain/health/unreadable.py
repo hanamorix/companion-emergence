@@ -119,6 +119,9 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "consolidation_archive.jsonl",
             "pending_candidates*.jsonl",  # queued memories and writes that nothing can make again
             "pending_writes/*.json",
+            "initiate_candidates.jsonl",  # the queue of reach-outs not yet reviewed
+            "monologue_digest.jsonl",  # the Feed's inner-monologue entries
+            "consolidation_quarantine.jsonl",  # the only copy of the candidates the gate set aside
         ),
     ),
     (
@@ -183,7 +186,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "extraction_chunked_since.json",
             "embedding_backfill_cursor.json",
             "draft_space_review_cursor.json",
-            "initiate_candidates.jsonl",
+            "soul_review_state.json",
             "stream_timeouts.jsonl",
             "tool_invocations.log.jsonl",
             "chat_usage.jsonl",
@@ -198,7 +201,6 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "notes_audit.jsonl",
             dev_constants.RECALL_DIAGNOSTICS_LOG_FILENAME,
             "say_vs_do.jsonl",
-            "monologue_digest.jsonl",
             "chat_turns.log.jsonl",
             "reflection_rejections.jsonl",
             "dedup_sweep_report.jsonl",
@@ -206,7 +208,6 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "research_log.pre_recovery.json",
             "self_model_articulate_errors.jsonl",
             "parse_failures.jsonl",
-            "consolidation_quarantine.jsonl",
             "attunement/*.json",
             "attunement/*.jsonl",
             "kindled_link/*.json",
@@ -220,7 +221,13 @@ HOME_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
     (FileClass.OFFER, ("tunables.toml", "tunables.json", "app_config.json")),
     (
         FileClass.RESET,
-        ("files/protected_identities.json", "brain-overlay/current.json", "usage/background_calls.json", "tunables.notice.json"),
+        (
+            "files/protected_identities.json",
+            "brain-overlay/current.json",
+            "brain-overlay/*/stamp.json",
+            "usage/background_calls.json",
+            "tunables.notice.json",
+        ),
     ),
 )
 
@@ -357,7 +364,7 @@ def _valid(name: str, data: bytes) -> bool:
         if name.endswith(".gz"):
             data, name = gzip.decompress(data), name[: -len(".gz")]
         if name.endswith(".jsonl"):
-            lines = data.decode("utf-8", "surrogateescape").split("\n")
+            lines = data.decode("utf-8-sig", "surrogateescape").split("\n")
             return all(classify_line(line).kind is None for line in lines)
         if name.endswith(".json"):
             parse_json_bytes(data)
@@ -408,6 +415,7 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
     if before is None or fault is None:
         unreadable_marks.forget(path)
         return None
+    kept, replaced = None, False
     try:
         backup = _newest_valid_backup(persona_dir, path)
         if backup is None and file_class is not FileClass.REBUILD:
@@ -422,8 +430,12 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
         if _changed(path, before.key):
             return None
         save_bytes_atomic(path, data, mode=mode)
+        replaced = True
     except OSError as exc:
         return None, path, exc
+    finally:
+        if kept is not None and not replaced:
+            delete_file(kept)  # nothing was put over the file: a kept name per failed pass would only pile up
     return action, kept, fault
 
 
