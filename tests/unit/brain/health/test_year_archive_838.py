@@ -556,7 +556,7 @@ def test_s16a_a_merge_never_rotates_an_archive_that_went_bad_into_the_backups(pe
         assert (bak1, kept, rows) == (current, [], [])
     elif held:
         assert (bak1, kept, rows) == (older, [damaged], [(NAME, "kept_aside")])
-        assert not (persona / (BAK + "3")).exists()
+        assert not (persona / (BAK + "2")).exists()
     else:  # nowhere to keep it: it rotates, as every chained save does (7.1)
         assert (bak1, kept, rows) == (damaged, [], [])
 

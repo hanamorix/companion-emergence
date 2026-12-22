@@ -82,17 +82,20 @@ def _calls(tree: ast.AST, function: str = "<module>") -> Iterator[tuple[str, ast
         yield from _calls(child, inner)
 
 
+def _absent(value: ast.expr | None) -> bool:
+    return value is None or (isinstance(value, ast.Constant) and value.value is None)
+
+
 def _missing(path: str, tree: ast.AST) -> list[tuple[str, str, int]]:
     out = []
     for function, call in _calls(tree):
-        given = {k.arg: k.value for k in call.keywords}.get("persona_dir")
-        no_folder = given is None or (isinstance(given, ast.Constant) and given.value is None)
+        kw = {k.arg: k.value for k in call.keywords}
         unjudged = (
             _name(call.func) == "save_bytes_atomic"
             and _keeps_chain("save_bytes_atomic", call)
-            and "damage_of" not in {k.arg for k in call.keywords}
+            and _absent(kw.get("damage_of"))
         )
-        if unjudged or (no_folder and _needs_folder(path, call)):
+        if unjudged or (_absent(kw.get("persona_dir")) and _needs_folder(path, call)):
             out.append((path, function, call.lineno))
     return out
 

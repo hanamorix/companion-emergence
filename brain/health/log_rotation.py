@@ -452,10 +452,9 @@ def _repair(archive: Path, persona_dir: Path, a: _Archive, extra: Sequence[str] 
     (4.1: on disk before anything is rewritten); (2) the merged archive (``a.rows`` then ``extra``) is written ONCE, so a crash at
     any point leaves the damaged archive in place, which the next run repairs again. One report row for a damaged stream.
 
-    [#838 s16 E3, 9.1 builder note 16] The write keeps NO chain: the damaged bytes are already kept aside, and the shared save
-    rotates the chain BEFORE it publishes (atomic_write), so a write that fails at the publish and is retried by each reader call or
-    pass would fill the chain with copies of the damaged archive and push the newest valid backup out (9.1 (2), build answer B12); a
-    merge into a clean archive keeps the chain.
+    [#838 s16 E3, 9.1 (2), build answer B12] The write keeps NO chain: the damaged bytes are already kept aside, and neither a
+    successful nor a retried repair may turn the damaged archive into ``.bak1`` or push a valid backup out. A merge into a clean
+    archive keeps the chain.
     [#838 s16 E4] A crash or a failed write after step (0) leaves one more stamp folder at the next run; an archive with a damaged
     stream AND damaged lines makes two (the lines' keep-aside makes its own folder and row)."""
     stamp = _filename_safe_timestamp(datetime.now(UTC))
