@@ -15,6 +15,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from brain import dev_constants
@@ -332,7 +333,7 @@ def test_a_full_disk_at_the_log_does_not_fail_the_open(tmp_path, monkeypatch):
     def full(folder):
         raise OSError(errno.ENOSPC, "No space left on device", str(folder))
 
-    monkeypatch.setattr(sqlite_open, "ensure_dir", full)
+    monkeypatch.setattr(sqlite_open, "make_dirs", full)
     _run(db, "INSERT INTO t VALUES (4)")
     assert _counter(db) == 5
     assert _rows(tmp_path) == [LOG_ROW]
@@ -344,6 +345,78 @@ def test_a_database_that_cannot_be_written_opens_though_no_counter_can_be_made(t
     os.chmod(db, 0o444)
     with closing(_open(db)) as conn:
         assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("INSERT INTO t VALUES (1)")
+
+
+def _insert(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT INTO t VALUES (1)")
+
+
+def _insert_many(conn: sqlite3.Connection) -> None:
+    conn.executemany("INSERT INTO t VALUES (?)", ((i,) for i in (1,)))
+
+
+def _insert_in_a_transaction(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("INSERT INTO t VALUES (1)")
+
+
+@pytest.mark.parametrize(
+    ("journal", "hold"),
+    [("WAL", "BEGIN IMMEDIATE"), ("DELETE", "BEGIN IMMEDIATE"), ("DELETE", "BEGIN EXCLUSIVE")],
+    ids=["wal", "delete", "delete-exclusive"],  # the exclusive holder stops reads too: no triggers can be made at all
+)
+@pytest.mark.parametrize("write", [_insert, _insert_many, _insert_in_a_transaction], ids=["execute", "many", "begin"])
+def test_a_first_open_held_through_never_writes_uncounted(tmp_path, journal, hold, write):
+    db = tmp_path / "data.db"
+    _raw(db, f"PRAGMA journal_mode = {journal}", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    profile = OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True)
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute(hold)
+        conn = _open(db, profile=profile)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            write(conn)
+        conn.rollback()
+        holder.execute("ROLLBACK")
+    with closing(conn):
+        with pytest.raises(sqlite3.DatabaseError):
+            conn.cursor().execute("INSERT INTO t VALUES (9)")  # no second try, and nothing uncounted
+        conn.rollback()
+        write(conn)
+        conn.commit()
+        assert conn.execute("SELECT id FROM t").fetchall() == [(1,)]
+    assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
+
+
+def test_a_log_ahead_met_while_a_writer_holds_the_database_is_reported_once_at_that_open(tmp_path):
+    db = _three_changes(tmp_path)
+    _raw(db, "UPDATE change_counter SET seq = 1")
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")  # the compare gives up and the raise cannot be made
+        _open(db, profile=OpenProfile(0.05, record_changes=True)).close()
+    assert _rows(tmp_path).count(DAMAGE_ROW) == 1
+
+
+@pytest.mark.parametrize("recording", [True, False], ids=["recording", "counting"])
+def test_the_clustering_is_neither_logged_nor_counted_and_a_later_column_is(tmp_path, monkeypatch, recording):
+    db = tmp_path / "memories.db"
+    with closing(MemoryStore(db)) as store:
+        memory_id = store.create(Memory.create_new("a note", "fact", "self"))
+    if not recording:
+        monkeypatch.setattr(sqlite_open, "make_dirs", lambda folder: (_ for _ in ()).throw(PermissionError(errno.EACCES, "no")))
+    before, logged = _counter(db), len(_log(db))
+    with closing(MemoryStore(db)) as store:
+        store.set_cluster_memberships({memory_id: 0}, np.zeros((1, 4)), model_id="m")
+    assert (_counter(db), len(_log(db))) == (before, logged)
+    _raw(db, "ALTER TABLE memories ADD COLUMN later REAL")
+    _run(db, "UPDATE memories SET later = 0.5")
+    assert _counter(db) == before + (1 if recording else 2)
+    if recording:
+        row = _log(db)[-1]["row"]
+        assert row["later"] == ("real", 0.5)
+        assert not {"cluster_id", "cluster_model_id"} & row.keys()
+    assert "cluster_centroids" not in {entry["table"] for entry in _log(db)}
 
 
 def test_a_log_holding_numbers_above_the_counter_is_passed_with_a_break_and_no_write_fails(tmp_path):
@@ -361,7 +434,7 @@ from brain.utils import sqlite_open
 def refuse(folder):
     raise PermissionError(13, "not writable", str(folder))
 
-sqlite_open.ensure_dir = refuse
+sqlite_open.make_dirs = refuse
 profile = sqlite_open.OpenProfile(5.0, record_changes=True)
 conn = sqlite_open.open_store_connection(sys.argv[1], caller="test", integrity_check=False, profile=profile)
 conn.execute("INSERT INTO t VALUES (5)")
@@ -397,14 +470,31 @@ def test_a_counter_that_could_not_be_made_at_first_is_made_after_the_setup(tmp_p
     assert [e["seq"] for e in _log(db)] == [1]
 
 
-def test_a_change_log_folder_that_leads_out_of_the_persona_folder_does_not_fail_the_open(tmp_path):
+def _link_to_nothing(outside: Path) -> None:
+    outside.rename(outside.with_name("gone"))  # an unmounted disk, say
+
+
+def _link_to_garbage(outside: Path) -> None:
+    (outside / "memories_changes.db").write_bytes(b"not a database " * 100)  # met at the attach
+
+
+def _link_to_a_log_that_cannot_be_prepared(outside: Path) -> None:
+    log = outside / "memories_changes.db"  # attaches and compares, then its layout table cannot be read
+    _raw(log, "DROP TABLE memories_layouts", "CREATE VIEW memories_layouts AS SELECT 1 AS id")
+
+
+@pytest.mark.parametrize("arrange", [_link_to_nothing, _link_to_garbage, _link_to_a_log_that_cannot_be_prepared])
+def test_a_change_log_folder_that_leads_out_of_the_persona_folder_is_reported_by_its_plain_name(tmp_path, arrange):
     persona = tmp_path / "bob"
     persona.mkdir()
     db = _three_changes(persona)
-    (persona / "change_log").rename(tmp_path / "elsewhere")
-    os.symlink(tmp_path / "gone", persona / "change_log", target_is_directory=True)  # an unmounted disk, say
+    outside = tmp_path / "elsewhere"
+    (persona / "change_log").rename(outside)
+    os.symlink(outside, persona / "change_log", target_is_directory=True)
+    arrange(outside)
     _run(db, "INSERT INTO t VALUES (4)")
     assert _counter(db) == 5
+    assert _rows(persona) == [("io_fault", "memories_changes.db")]
 
 
 def test_a_difference_met_while_another_process_writes_waits_for_a_later_open(tmp_path):

@@ -64,7 +64,8 @@ def _patch_integrity_check_execute(
             return super().execute(sql, *args, **kwargs)
 
     def _connect(*args, **kwargs):
-        kwargs.setdefault("factory", _FlakyIntegrityCheckConnection)
+        cls = _FlakyIntegrityCheckConnection  # on top of the class the open asked for, if it asked for one
+        kwargs["factory"] = type(cls.__name__, (cls, kwargs.get("factory", sqlite3.Connection)), {})
         return real_connect(*args, **kwargs)
 
     monkeypatch.setattr(target, _connect)

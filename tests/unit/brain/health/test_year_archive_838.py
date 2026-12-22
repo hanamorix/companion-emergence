@@ -41,7 +41,8 @@ def _row(n: int) -> str:
 
 
 def _gz(rows: list[int]) -> bytes:
-    return gzip.compress("".join(_row(n) + "\n" for n in rows).encode())
+    # mtime=0: the header otherwise holds the write time, so two builds of one member differ across a second
+    return gzip.compress("".join(_row(n) + "\n" for n in rows).encode(), mtime=0)
 
 
 def _damaged(kind: str) -> bytes:
@@ -531,7 +532,7 @@ def _merge_over_an_archive_that_goes_bad(persona: Path, monkeypatch, damaged: by
     return archive, older, current
 
 
-_BAD_LINE = gzip.compress((_row(0) + "\nnot json\n").encode())
+_BAD_LINE = gzip.compress((_row(0) + "\nnot json\n").encode(), mtime=0)
 
 
 @pytest.mark.parametrize(

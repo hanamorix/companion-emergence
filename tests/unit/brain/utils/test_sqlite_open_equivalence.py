@@ -210,12 +210,13 @@ def install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Recorder:
     real_connect = sqlite3.connect
 
     def connect(*args, **kwargs):
-        kwargs.pop("factory", None)
+        # trace on top of the class the open asked for, if it asked for one
+        base = kwargs.pop("factory", sqlite3.Connection)
         kw = {k: rec.norm(v) if isinstance(v, (str, Path)) else v for k, v in kwargs.items()}
         if "timeout" not in kw and len(args) < 2:
             kw["timeout"] = 5.0
         rec.connects.append({"args": [rec.norm(a) for a in args], "kwargs": kw})
-        conn = real_connect(*args, factory=cls, **kwargs)
+        conn = real_connect(*args, factory=type(cls.__name__, (cls, base), {}), **kwargs)
         rec.conns.append(conn)
         return conn
 

@@ -152,11 +152,6 @@ def delete_tree(path: str | Path) -> None:
     retry_transient(_remove_tree, path)
 
 
-def ensure_dir(folder: str | Path) -> None:
-    """Make ``folder`` (its parent must exist) if it is not there. A file in the way, or any other ``OSError``, raises."""
-    Path(folder).mkdir(exist_ok=True)
-
-
 def is_writable(path: str | Path) -> bool:
     """Whether this process may write ``path``; True for a path that is not there (there is nothing to be refused yet). SQLite
     opens a file it may not write as read-only and says so only at the first write, so a caller that must know looks first."""

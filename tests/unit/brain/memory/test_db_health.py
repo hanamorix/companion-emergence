@@ -595,7 +595,8 @@ def test_c34_per_turn_open_fast_during_a_real_clustering_write(tmp_path, monkeyp
     real_connect = sqlite3.connect
 
     def connect_with_blocking_factory(*args, **kwargs):
-        kwargs.setdefault("factory", _BlockingConnection)
+        cls = _BlockingConnection  # on top of the class the open asked for, if it asked for one
+        kwargs["factory"] = type(cls.__name__, (cls, kwargs.get("factory", sqlite3.Connection)), {})
         return real_connect(*args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", connect_with_blocking_factory)
