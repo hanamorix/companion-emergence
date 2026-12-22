@@ -250,17 +250,25 @@ def test_a_file_replaced_while_the_pass_works_is_not_overwritten(persona, locked
     assert path.read_bytes() == b'{"v": "newest"}\n'
 
 
-@pytest.mark.parametrize("step", ["link_aside", "save_bytes_atomic"])
-def test_a_put_over_that_fails_leaves_the_file_and_the_others_go_on(persona, locked, monkeypatch, step):
+@pytest.mark.parametrize(
+    "step, error",
+    [("link_aside", OSError), ("save_bytes_atomic", OSError), ("_newest_valid_backup", ValueError)],
+    ids=["keep", "write", "bug"],
+)
+def test_a_put_over_that_fails_leaves_the_file_and_the_others_go_on(persona, locked, monkeypatch, step, error):
     first = _write(persona / "felt_time_state.json", NEW)
     _write(persona / "felt_time_state.json.bak1", OLD)
-    second = _write(persona / "arcs_state.json", NEW)  # no backup: moved aside, neither failing step
+    second = _write(persona / "maker_charge.json", NEW)  # sorts after the failing one; no backup: moved aside
     for path in (first, second):
         locked.lock(path)
         unreadable_marks.note(path)
 
+    real = getattr(unreadable, step)
+
     def fail(*args, **kwargs):
-        raise OSError("disk full")
+        if first in args:
+            raise error("disk full")
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(unreadable, step, fail)
 
