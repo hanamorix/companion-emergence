@@ -54,7 +54,7 @@ Accepted edges of change recording (#838 step 21, P4):
 - [#838 s22 E1] until the compare acts (step 24), a database that lost saved changes is recorded again from past its log's highest
   number (B18 Q2), so the next good copy's counter is above the rows holding the lost changes and the clearing deletes them,
   although that copy does not hold them; the open that raised the counter has reported the loss. Unrecorded writes that pass those
-  numbers end the same way, with no report (the edge above).
+  numbers end the same way, and may leave it unreported (the [B18 Q2, S42] edge above).
 - A cleared log keeps its size on disk; SQLite reuses the freed pages.
 - A log that another process locks after the open, or that is damaged past the pages an open reads, fails the data write that
   meets it (spec 8.4: a connection that records never changes a row without its log row).

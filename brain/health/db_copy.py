@@ -15,11 +15,11 @@ build step.
 Once the pair and its record are published, each of the two change logs is cleared up to the counter stored in that database's
 new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported there and the copy stands.
 
-The job writes copies and clears those logs, and nothing else: no restore reads either yet. A failure (a backup, a check, a publish, a file that cannot be
-looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its persona-relative path, so it counts
-toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer B5 Q4). A failed backup or check,
-and a discarded pair, keep the old copy and record; a publish or record write that fails part way can leave the empty record and
-one new copy.
+The job writes copies and clears those logs, and nothing else: no restore reads either yet. A failure (a backup, a check, a
+publish, a file that cannot be looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its
+persona-relative path, so it counts toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer
+B5 Q4). A failed backup or check, and a discarded pair, keep the old copy and record; a publish or record write that fails part way
+can leave the empty record and one new copy.
 
 Accepted edges (#838 step 20, P4):
 - [s20 E1] ``Connection.backup`` retries a locked source without a bound (``sqlite_open``'s module docstring), so a stuck holder
