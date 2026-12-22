@@ -79,8 +79,8 @@ def load_audit(persona_dir: Path) -> dict:
 
 
 def _save_audit(persona_dir: Path, audit: dict) -> None:
-    # The chain (#838 7.7) makes this save take the file's heal lock, which waits without a bound; only a heal of this
-    # one file holds it (#736 bounds the counter's own lock, not that one).
+    # The chain (#838 7.7) makes this save take the file's heal lock, which waits without a bound. Accepted: only a save
+    # or a heal of this one file takes it, and the saves already take turns under the counter's own (bounded) lock.
     write_json(
         _audit_path(persona_dir),
         audit,

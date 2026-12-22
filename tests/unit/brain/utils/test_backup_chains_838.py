@@ -352,7 +352,7 @@ def _save_cadence(persona_dir: Path, i: int) -> Path:
 def _save_audit_counter(persona_dir: Path, i: int) -> Path:
     from brain.self_model import resolve
 
-    # the save alone: the increment reads first, and a read that heals would hide what the save's own check does
+    # the save alone, as for the other writers: what is under test is the save's own check
     resolve._save_audit(persona_dir, {"gaps_surfaced": i, "reconciles_called": 0})
     return persona_dir / "self_model_audit.json"
 
@@ -372,16 +372,18 @@ def _save_repaired_candidates(persona_dir: Path, i: int) -> Path:
 )
 def test_step28_a_chain_is_kept_and_a_damaged_current_file_is_set_aside_instead(tmp_path: Path, save) -> None:
     """The second half fails when the save passes no persona folder: the damaged file would then rotate into ``.bak1``."""
-    path = save(tmp_path, 0)
-    first = path.read_bytes()
-    save(tmp_path, 1)
-    assert _bak(path, 1).read_bytes() == first
+    history: list[bytes] = []
+    for i in range(N + 2):
+        path = save(tmp_path, i)
+        history.append(path.read_bytes())
+        assert_chain(path, history)
+    chain = [_bak(path, i).read_bytes() for i in range(1, N + 1)]
 
     damaged = b'{"cut": '
     path.write_bytes(damaged)
-    save(tmp_path, 2)
+    save(tmp_path, N + 2)
 
-    assert _bak(path, 1).read_bytes() == first and not _bak(path, 2).exists()
+    assert [_bak(path, i).read_bytes() for i in range(1, N + 1)] == chain
     (kept,) = [p for p in (tmp_path / dev_constants.DAMAGED_FILES_DIRNAME).rglob(path.name) if p.is_file()]
     assert kept.read_bytes() == damaged
 
