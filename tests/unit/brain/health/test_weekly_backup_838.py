@@ -191,6 +191,7 @@ def _rows(persona: Path) -> list[dict]:
     return [a for line in log.read_text().splitlines() for a in json.loads(line)["anomalies"]]
 
 
+@pytest.mark.large_grid(reason="#838 A-47 and A-48 ask for each damaged zip of both zips", ids=10)
 @pytest.mark.parametrize("damage", DAMAGE)
 @pytest.mark.parametrize("half", ZIPS)
 def test_a_damaged_zip_is_made_new_from_what_still_reads(persona: Path, monkeypatch, half: str, damage: str) -> None:
@@ -283,6 +284,7 @@ def _keep_by(mode: str, monkeypatch) -> None:
         monkeypatch.setattr(weekly_backup, "link_aside", refused)
 
 
+@pytest.mark.large_grid(reason="each way of setting the old zip aside has its own steps to be killed between, in both zips", ids=6)
 @pytest.mark.parametrize("mode", ["hard-links", "copy", "move-only"])
 @pytest.mark.parametrize("half", ZIPS)
 def test_a_rebuild_killed_between_any_two_steps_loses_nothing(persona: Path, monkeypatch, half: str, mode: str) -> None:
