@@ -35,6 +35,7 @@ from brain.emotion.engine_utils import (
     fold_guarded,
     larger_rowid,
     resolve_emotions,
+    rewind_future_day,
 )
 from brain.health.json_io import MAYBE_NEWER
 from brain.memory.store import Memory, MemoryStore
@@ -90,9 +91,13 @@ def replay(
     stop: datetime | None,
     emotions_of: Callable[[Memory], Mapping[str, float]],
     modifier_of: Callable[[Memory], float],
+    until: datetime | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> frozenset[str]:
     """Fold a window of history into `state` and return the ids of the rows it folded.
+
+    With `until` (`catch_up` passes its `now`; a rebuild none), a row's creation, a row's last access or a change dated later than
+    it folds nothing: after a clock set forward and then corrected (#660), the state has usually counted it already.
 
     `on_progress(done, total)` (the first rebuild passes one, `catch_up` none) is called with `total = len(rows)`: once when the
     points are built, with `done` = the rows that did not become a point (skipped, with no feelings, out of the window), then
@@ -101,7 +106,7 @@ def replay(
 
     Points: a creation stamp for each of `stamps` (it closes the day it falls on and keeps the persona's start date through a
     start-only event); one entry for each counted row of `rows` that has emotions (below); each of `changes`. Every point is
-    folded in time order, `close_days` first, at `min(its time, now)`: a row dated ahead of `now` is folded at `now`. Ties
+    folded in time order, `close_days` first, at `min(its time, now)`: without `until`, a row dated ahead of `now` is folded at `now`. Ties
     fold in the order the points are read, stamps before rows before changes: a catch-up and the live fold can differ for two
     things at one instant (accepted edge, design section 6, same-time order).
 
@@ -119,6 +124,9 @@ def replay(
     Each point folds through `fold_guarded`: one that raises (a time `day_of` cannot convert, a bad value) is put back as it was,
     logged and skipped, and the others still fold. A skipped row is not in the returned ids.
     """
+    def too_late(at: datetime) -> bool:
+        return until is not None and at > until
+
     points: list[_Point] = []
     order = 0
     for stamp in stamps:
@@ -133,9 +141,9 @@ def replay(
         if created is None:
             logger.warning("emotion catch-up: memory %s skipped, its creation time cannot be used", row.id)
             continue
-        if accessed is not None and accessed >= after and (stop is None or accessed < stop):
+        if accessed is not None and accessed >= after and (stop is None or accessed < stop) and not too_late(accessed):
             at = max(created, accessed)
-        elif created >= after:
+        elif created >= after and not too_late(created):
             at = created
         else:
             continue
@@ -150,7 +158,7 @@ def replay(
         points.append(_Point(at, _ROW, order, _RowPoint(row, created, emotions, weight)))
         order += 1
     for change in changes:
-        if change.at < after or (stop is not None and change.at >= stop):
+        if change.at < after or (stop is not None and change.at >= stop) or too_late(change.at):
             continue
         points.append(_Point(change.at, _CHANGE, order, change))
         order += 1
@@ -281,7 +289,12 @@ def catch_up(
     Accepted edges (design section 6): a queued event dated before its time (a late-dated one) narrows the window, and an append
     that straddles the backup's save is missed. A change dated exactly at `saved_at` can fold twice (no skip id exists for
     it). After a clock regression together with a corrupt main state, `saved_at` can be ahead of now and is held to now, so the
-    rows between the backup's true time and now are not replayed (a clock set back does not drag `saved_at` backwards, by design).
+    rows between the backup's true time and now are not replayed.
+
+    Nothing dated later than now is replayed (#660): after a clock set forward and then corrected, the state has usually counted
+    those entries already, and folding them again would double them. Accepted edges: a backup from before the jump has not
+    counted them, so they stay uncounted until the next rebuild; and a backup saved after the correction counts them twice if
+    the main file is lost once real time has passed their dates (`docs/source-spec/2026-11-27-660-clock-forward-unfreeze-design.md`).
     """
     saved = lenient_utc(state.saved_at)
     if saved is None:
@@ -305,6 +318,7 @@ def catch_up(
         stop=stop,
         emotions_of=emotions_of,
         modifier_of=modifier_of,
+        until=now,
     )
     state.queue_line = 0
     state.rows_through = larger_rowid(state.rows_through, _highest_rowid(window.rows))
@@ -365,9 +379,14 @@ def _from_copies(
     from the memories of the rebuild's window; one that no memory of that time carries is left out. Every copy used is first
     brought to now on its own, by the same `replay` from its own `saved_at`, however old, and only then are the feelings put
     together, so what happened since is in every feeling.
+
+    A copy is treated as `catch_up` treats a backup after a clock set forward and then corrected (#660): its future days are
+    rewound to `now` (read under the lock), and nothing dated later than `now` is replayed onto it, since it has usually counted
+    that already (the accepted edges are those of `catch_up`). A feeling rebuilt from the memories starts empty, so it takes
+    every row.
     """
 
-    def forward(state: EngineState, after: datetime) -> EngineState:
+    def forward(state: EngineState, after: datetime, *, until: datetime | None = None) -> EngineState:
         window = _read_window(persona_dir, after)
         replay(
             state,
@@ -379,13 +398,16 @@ def _from_copies(
             stop=None,
             emotions_of=emotions_of,
             modifier_of=modifier_of,
+            until=until,
         )
         close_days(state, now)
         state.rows_through = larger_rowid(state.rows_through, _highest_rowid(window.rows))
         return state
 
     def brought(copy: engine_files.StateCopy) -> EngineState:
-        return forward(copy_state(copy.state), min(copy.state.saved_at, now))
+        held = copy_state(copy.state)
+        rewind_future_day(held, now)
+        return forward(held, min(copy.state.saved_at, now), until=now)
 
     base = copies[0]
     state = brought(base)
@@ -414,6 +436,10 @@ def _from_copies(
             age_weights(state, max(times))
             age_weights(source, max(times))
         state.emotions[name] = copy_state(source).emotions[name]  # a copy: `source` is aged again for a later name
+        # A rewound copy that saw today's snapshot opens on tomorrow (#660); its feeling brings that open day with it, else
+        # its `last_entry_day` is later than the open day and the rebuilt state is refused.
+        if source.active_day is not None and (state.active_day is None or source.active_day > state.active_day):
+            state.active_day = source.active_day
         if index is None:
             rebuilt.append(name)
         else:

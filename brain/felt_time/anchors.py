@@ -5,8 +5,8 @@ weather_shift anchor never fired and was removed in #785.)
 Pure functions; no side effects.
 
 Line numbers in source_ref are valid-entry-index (1-based count of dicts
-yielded by iter_jsonl_skipping_corrupt), not raw file-line numbers.
-Corrupt/blank lines are already skipped by the canonical reader, so the
+yielded by the shared JSONL reader), not raw file-line numbers.
+Corrupt/blank lines are already skipped by that reader, so the
 index is contiguous over valid entries. Downstream callers treat
 source_ref as an audit-trail string, not a seek offset, so this is fine.
 """
@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.felt_time.state import Anchor
-from brain.health.jsonl_reader import iter_jsonl_skipping_corrupt
+from brain.health.json_io import Recovery, iter_jsonl
 
 
 def _parse_ts(text: object) -> datetime | None:
@@ -112,7 +112,7 @@ def extract_all_with_meta(persona_dir: Path) -> tuple[list[Anchor], ExtractMeta]
         path = persona_dir / src.filename
         # enumerate wraps the canonical reader to produce a valid-entry-index
         # for source_ref (1-based, contiguous over non-corrupt dicts).
-        for entry_idx, entry in enumerate(iter_jsonl_skipping_corrupt(path), start=1):
+        for entry_idx, entry in enumerate(iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir), start=1):
             if src.events is not None and entry.get("event") not in src.events:
                 continue
             if src.counts is not None and not src.counts(entry):

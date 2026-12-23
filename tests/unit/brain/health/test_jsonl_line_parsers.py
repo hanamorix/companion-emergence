@@ -1,10 +1,10 @@
-"""The line parsers behind ``iter_jsonl``, ``parse_jsonl``, ``iter_jsonl_raw`` and ``iter_jsonl_skipping_corrupt`` keep their
+"""The line parsers behind ``iter_jsonl``, ``parse_jsonl`` and ``iter_jsonl_raw`` keep their
 warning texts, their strict-mode reasons and their exception chains when they share one line classifier (#643).
 
 Most tests here pin what the parsers did before the change (they pass on the old code by design, so each carries the
 ``no_base_failure`` mark). The exception is a known defect, kept by the owner's ruling and filed as #646: a line the JSON parser
 cannot load (an integer of more than the interpreter's digit limit, nesting too deep) stops ``iter_jsonl``, ``read_jsonl``,
-``parse_jsonl``, ``read_jsonl_tail`` and the skipping reader, in strict mode too, with ``UnloadableJsonlLineError`` (a
+``parse_jsonl`` and ``read_jsonl_tail``, in strict mode too, with ``UnloadableJsonlLineError`` (a
 ``ValueError`` with a stable ``code``, the path and the line; the parser's own exception is its ``__cause__``). Those tests are new
 behaviour and carry no mark. ``iter_jsonl_raw`` skips such a line (strict: ``JsonFileError(kind="line")``). A fix for #646 that
 makes the first group skip it must change those tests on purpose.
@@ -25,7 +25,7 @@ import pytest
 
 from brain.health import json_io as jio
 from brain.health import jsonl_reader
-from brain.health.jsonl_reader import JsonlLineError, _parse_lines, iter_jsonl_skipping_corrupt
+from brain.health.jsonl_reader import JsonlLineError, _parse_lines
 from tests import deep_nesting
 from tests.deep_nesting import DEEP_MARKER
 
@@ -60,16 +60,6 @@ def test_iter_jsonl_warning_texts(tmp_path: Path, caplog: pytest.LogCaptureFixtu
         f"skipping non-dict jsonl line 3 in {path} (value type=list) | content: '[1]'",
         f"skipping malformed jsonl line 4 in {path}: invalid UTF-8 (surrogates not allowed) | content: '{{\"b\": \"caf�\"}}\\n'",
     ]
-
-
-@_PINNED
-def test_skipping_corrupt_reader_has_the_same_warning_texts(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    path = _file(tmp_path, BAD_JSON, NOT_OBJECT, BAD_UTF8, GOOD)
-    with caplog.at_level(logging.DEBUG):
-        assert list(iter_jsonl_skipping_corrupt(path)) == [{"a": 1}]
-    assert len(_messages(caplog)) == 3
-    assert "Expecting value" in _messages(caplog)[0] and "value type=list" in _messages(caplog)[1]
-    assert "invalid UTF-8 (surrogates not allowed)" in _messages(caplog)[2]
 
 
 @_PINNED
@@ -169,12 +159,10 @@ _ABORTING_READERS = [
     "iter_jsonl_gz",
     "read_jsonl",
     "parse_jsonl",
-    "iter_jsonl_skipping_corrupt",
     "read_jsonl_tail",
     "read_jsonl_tail_gz",
 ]
 _RETURNS_A_LIST = {"read_jsonl", "read_jsonl_tail", "read_jsonl_tail_gz"}
-_HAVE_STRICT = [name for name in _ABORTING_READERS if name != "iter_jsonl_skipping_corrupt"]
 
 
 def _layout(kind: str, bad: bytes) -> tuple[bytes, int, int]:
@@ -205,8 +193,6 @@ def _run(reader_name: str, tmp_path: Path, content: bytes, *, strict: bool) -> t
             stream = iter(jio.read_jsonl(path, strict=strict, recover=recover))
         elif reader_name == "parse_jsonl":
             stream = jio.parse_jsonl(content, strict=strict)
-        elif reader_name == "iter_jsonl_skipping_corrupt":
-            stream = iter_jsonl_skipping_corrupt(path)
         else:
             stream = iter(jio.read_jsonl_tail(path, 3, strict=strict, recover=recover))
         for row in stream:
@@ -288,7 +274,7 @@ def test_a_line_the_json_parser_cannot_load_stops_the_read_with_a_named_error(
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize(("build", "cause"), _UNLOADABLE)
-@pytest.mark.parametrize("reader_name", _HAVE_STRICT)
+@pytest.mark.parametrize("reader_name", _ABORTING_READERS)
 def test_strict_mode_gives_the_same_named_error_for_such_a_line(
     tmp_path: Path, reader_name: str, build, cause: type[Exception], layout: str
 ) -> None:

@@ -267,7 +267,7 @@ def test_a_file_behind_a_linked_folder_is_not_asked_about_though_it_has_a_backup
 
 
 def test_a_dry_run_command_notes_nothing(persona, monkeypatch):
-    monkeypatch.setattr(cli, "offer_dry_run_repairs", lambda *_a: None)
+    monkeypatch.setattr(cli, "offer_dry_run_repairs", lambda *_a, **_k: None)
 
     def handler(_args):
         question_notice.note(persona / "voice.md")

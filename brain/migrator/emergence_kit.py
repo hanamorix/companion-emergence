@@ -46,7 +46,6 @@ brain doesn't care which kit the data came from.
 
 from __future__ import annotations
 
-import logging
 import shutil
 import time
 from dataclasses import dataclass
@@ -55,17 +54,22 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants
-from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
+from brain.health.json_io import (
+    JsonFileError,
+    Recovery,
+    read_json,
+    read_json_result,
+    write_json,
+)
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.migrator.install_swap import install_over, refuse_if_in_use
+from brain.migrator.left_out import LeftOut, dropped_entries, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.migrator.transform import SkippedMemory, transform_memory
 from brain.paths import get_persona_dir
 from brain.soul.crystallization import Crystallization
 from brain.soul.store import SoulStore
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,12 @@ class EmergenceKitMigrateArgs:
             raise ValueError("Exactly one of --output or --install-as must be provided.")
 
 
+def _kit_memory_file(input_dir: Path) -> Path | None:
+    """The memory file the kit dir is read from, None when it has neither."""
+    paths = (input_dir / "memories_v2.json", input_dir / "memories.json")
+    return next((p for p in paths if p.is_file()), None)
+
+
 def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
     """Read memories from the kit dir.
 
@@ -89,10 +99,8 @@ def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
     default. The pre-v2 layout used ``memories.json``; try that as a
     fallback so older kit snapshots still import cleanly.
     """
-    for filename in ("memories_v2.json", "memories.json"):
-        path = input_dir / filename
-        if not path.is_file():
-            continue
+    path = _kit_memory_file(input_dir)
+    if path is not None:
         try:
             data = read_json(path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (migration source)
         except JsonFileError as exc:
@@ -114,28 +122,35 @@ def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
 
 
 def _read_emergence_kit_soul(input_dir: Path) -> dict[str, Any] | None:
-    """Read ``soul_template.json`` if present."""
-    return read_json(input_dir / "soul_template.json", default=dict, expect=dict) or None  # missing/unreadable: None; a damaged source raises
+    """Read ``soul_template.json`` if present. None when it is not there; an unreadable or damaged source raises."""
+    path = input_dir / "soul_template.json"
+    read = read_json_result(path, default=dict, expect=dict)
+    if read.kind == "io":
+        raise JsonFileError(path, "io", "could not be read")  # PLACEHOLDER WORDING (#838)
+    return read.data or None
 
 
 def _import_kit_crystallizations(
     soul: dict[str, Any] | None,
     target_db: Path,
+    dropped: list[str] | None = None,
 ) -> tuple[int, str | None]:
     """Convert emergence-kit crystallizations → SoulStore rows.
 
     emergence-kit's crystallization shape is best-effort. We import
     any entry with at least an ``id`` and ``moment``; other fields
-    default sensibly so a sparse import still produces valid rows.
+    default sensibly so a sparse import still produces valid rows. Each entry left out adds its reason to ``dropped``.
     """
+    skipped_reasons: list[str] = [] if dropped is None else dropped
     if soul is None:
         return 0, "no soul_template.json found"
     crystals = soul.get("crystallizations")
     if not isinstance(crystals, list) or not crystals:
+        if crystals and not isinstance(crystals, list):
+            skipped_reasons.append("crystallizations is not a list")
         return 0, "no crystallizations to import"
 
     imported = 0
-    skipped_reasons: list[str] = []
     soul_store = SoulStore(db_path=target_db)
     try:
         for raw in crystals:
@@ -161,7 +176,7 @@ def _import_kit_crystallizations(
                 crystallized_at = datetime.now(UTC)
             try:
                 resonance_val = int(round(float(raw.get("resonance", 8))))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 resonance_val = 8
             crystal = Crystallization(
                 id=str(crystal_id),
@@ -187,17 +202,12 @@ def _import_kit_crystallizations(
 
 
 def _copy_personality_file(input_dir: Path, work_dir: Path) -> bool:
-    """Copy ``personality.json`` verbatim into the new persona dir."""
+    """Copy ``personality.json`` verbatim into the new persona dir. False when it is not there; a failed copy raises."""
     src = input_dir / "personality.json"
     if not src.is_file():
         return False
-    dst = work_dir / "personality.json"
-    try:
-        shutil.copy2(src, dst)
-        return True
-    except OSError as exc:
-        logger.warning("emergence-kit: personality.json copy failed: %s", exc)
-        return False
+    shutil.copy2(src, work_dir / "personality.json")
+    return True
 
 
 def _ensure_clobber_safe(path: Path, force: bool, kind: str) -> None:
@@ -256,14 +266,18 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationRep
         work_dir.mkdir(parents=True)
         finalise_target = final_dir
 
-    kit_memories = _read_emergence_kit_memories(args.input_dir)
+    memories_path = _kit_memory_file(args.input_dir) or args.input_dir
+    with stops_import(memories_path):
+        kit_memories = _read_emergence_kit_memories(args.input_dir)
+    not_read: list[LeftOut] = []
     store = MemoryStore(db_path=work_dir / "memories.db")
     migrated_count = 0
     skipped: list[SkippedMemory] = []
     seen_ids: set[str] = set()
     try:
         for raw in kit_memories:
-            mem, sk = transform_memory(raw)
+            with stops_import(memories_path):
+                mem, sk = transform_memory(raw)
             if sk is not None:
                 skipped.append(sk)
                 continue
@@ -280,7 +294,8 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationRep
                 continue
             seen_ids.add(mem.id)
             # an import keeps the names it brings: it must not lose a feeling
-            store.create(mem, fold=False, check_names=False)
+            with stops_import(memories_path, UnicodeError):  # a lone surrogate in the text cannot be stored
+                store.create(mem, fold=False, check_names=False)
             migrated_count += 1
     finally:
         store.close()
@@ -290,12 +305,31 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationRep
     hebbian = HebbianMatrix(db_path=work_dir / "hebbian.db")
     hebbian.close()
 
-    soul = _read_emergence_kit_soul(args.input_dir)
-    crystals_imported, soul_skipped_reason = _import_kit_crystallizations(
-        soul, work_dir / "crystallizations.db"
-    )
+    # A memory id that is there twice is left out on purpose.
+    not_read += dropped_entries(memories_path, [s.reason for s in skipped if s.reason != "duplicate_id"])
 
-    personality_copied = _copy_personality_file(args.input_dir, work_dir)
+    soul_path = args.input_dir / "soul_template.json"
+    soul_error: str | None = None
+    try:
+        soul = _read_emergence_kit_soul(args.input_dir)
+    except OSError as exc:  # JsonFileError: damaged or unreadable; left out and named (3.12)
+        soul = None
+        soul_error = f"migrate_error: {exc}"
+        not_read.append(left_out(soul_path, exc))
+    soul_dropped: list[str] = []
+    crystals_imported, soul_skipped_reason = _import_kit_crystallizations(
+        soul, work_dir / "crystallizations.db", soul_dropped
+    )
+    soul_skipped_reason = soul_error or soul_skipped_reason
+    not_read += dropped_entries(soul_path, soul_dropped)
+
+    personality_missing_reason = "personality.json not present in source"
+    try:
+        personality_copied = _copy_personality_file(args.input_dir, work_dir)
+    except OSError as exc:
+        personality_copied = False
+        personality_missing_reason = f"copy_error: {exc}"
+        not_read.append(left_out(args.input_dir / "personality.json", exc))
 
     # Write a small source-manifest with which kit + input dir was
     # used. Different from the OG migrator's per-file SHA manifest;
@@ -338,11 +372,10 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationRep
         creative_dna_skipped_reason="emergence-kit doesn't ship creative_dna.json",
         legacy_files_preserved=1 if personality_copied else 0,
         legacy_files_missing=0 if personality_copied else 1,
-        legacy_skipped_reason=(
-            None if personality_copied else "personality.json not present in source"
-        ),
+        legacy_skipped_reason=None if personality_copied else personality_missing_reason,
         bytes_copied=0,
         source_kind="emergence-kit",
+        left_out=not_read,
     )
 
 

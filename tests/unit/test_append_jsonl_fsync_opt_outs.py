@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,9 +56,35 @@ def test_the_checker_wants_a_reason_on_the_nearest_comment() -> None:
     assert find_unreasoned_opt_outs(belongs_to_another_call) == [5]
 
 
-def test_every_fsync_opt_out_states_its_reason() -> None:
+def _scan_brain() -> list[str]:
     missing: list[str] = []
     for path in sorted((REPO / "brain").rglob("*.py")):
         source = path.read_text(encoding="utf-8")
         missing += [f"{path.relative_to(REPO).as_posix()}:{n}" for n in find_unreasoned_opt_outs(source)]
-    assert not missing, f"append_jsonl fsync opt-outs without a '{MARKER} <reason>' comment: {missing}"
+    return missing
+
+
+@pytest.fixture(scope="module")
+def unreasoned_in_brain() -> list[str]:
+    """The scan of the real brain/ tree, run once in setup: parsing every file grows with the tree and used 2.1 s of CPU
+    on CI, which belongs to no one test (the call-phase budget, as in #665 and #787)."""
+    return _scan_brain()
+
+
+def test_every_fsync_opt_out_states_its_reason(unreasoned_in_brain: list[str]) -> None:
+    assert not unreasoned_in_brain, (
+        f"append_jsonl fsync opt-outs without a '{MARKER} <reason>' comment: {unreasoned_in_brain}"
+    )
+
+
+@pytest.mark.no_base_failure(
+    reason="the change is in this test file, which the base check keeps at the PR head; against main's version of the "
+    "file it fails (the test there takes no fixture and scans the tree itself)"
+)
+def test_the_real_tree_is_scanned_in_setup_not_in_the_budgeted_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Setup is not budgeted, so the scan belongs in a module fixture; the test itself only checks the result."""
+    def scanned_in_the_call() -> list[str]:
+        raise AssertionError("the test called _scan_brain() itself, in its budgeted call phase")
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_brain", scanned_in_the_call)
+    test_every_fsync_opt_out_states_its_reason(unreasoned_in_brain=[])

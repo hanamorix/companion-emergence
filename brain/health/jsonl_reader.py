@@ -218,32 +218,3 @@ def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) 
                 verdict.text[:201],
                 exc_info=False,
             )
-
-
-def iter_jsonl_skipping_corrupt(path: Path) -> Iterator[dict]:
-    """Yield parsed dict lines from ``path``, skipping malformed lines.
-
-    Streaming variant — reads one line at a time off disk so memory
-    stays bounded regardless of file size. Use this for tail readers,
-    large-log scans, and anywhere the caller doesn't actually need
-    the full list materialised. The list-returning
-    :func:`read_jsonl_skipping_corrupt` is implemented in terms of
-    this generator.
-
-    Per-line resilience: a single corrupt line never invalidates the
-    lines around it, except a line the JSON parser cannot load (see
-    :func:`_parse_lines`), which stops the read. A skipped line is warned about, at most once
-    per file per 6 hours per process (the others of that file are logged at DEBUG); the warning
-    includes the line number, the file path, the parse exception, and a 200-char preview of the
-    bad content — enough for a human to find the line. The JSONL pass (#838 4.4) moves it out of the file.
-
-    Non-dict JSON (lists, scalars, null) is skipped because the JSONL
-    contract every caller assumes is "one dict per line." Audit
-    2026-05-07 P3-4 added a warning for that case so a hand-edit or
-    schema-drifted line can't disappear from readers without leaving
-    a trail.
-    """
-    if not path.exists():
-        return
-    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
-        yield from _parse_lines(fh, path)

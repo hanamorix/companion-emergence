@@ -673,8 +673,12 @@ def _handle(persona_dir: Path, path: Path, at_start: bool) -> bool:
     if home and file_class is None:
         return False  # one this pass does not know: left noted
     # A database the damage note names is the repair's, not a question (B29).
-    if not home and relative.endswith(".db") and damage_note.note_exists(persona_dir):
-        if relative in (damage_note.noted_databases(persona_dir) or [relative]):
+    if not home and relative.endswith(".db"):
+        try:
+            noted = damage_note.note_exists(persona_dir)
+        except OSError:  # it cannot be told (8.5): the database is looked at as any other
+            noted = False
+        if noted and relative in (damage_note.noted_databases(persona_dir) or [relative]):
             question_notice.forget(path, persona_dir)
             return False
     if not path.is_symlink():

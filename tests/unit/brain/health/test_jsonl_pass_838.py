@@ -1080,12 +1080,8 @@ def test_c10_reading_one_damaged_file_ten_times_warns_once_through_either_reader
     caplog.set_level(logging.DEBUG)
 
     for _ in range(5):
-        read_jsonl(p)  # json_io's reader
-        list(iter_jsonl_raw(p))
-    from brain.health.jsonl_reader import iter_jsonl_skipping_corrupt
-
-    for _ in range(5):
-        list(iter_jsonl_skipping_corrupt(p))  # jsonl_reader's reader
+        read_jsonl(p)  # the parsed-line reader
+        list(iter_jsonl_raw(p))  # the raw-line reader
 
     assert len(_bad_file_warnings(caplog)) == 1  # one key per file for both readers
     assert any(r.levelno == logging.DEBUG and "skipping" in r.getMessage() for r in caplog.records)
@@ -1099,10 +1095,8 @@ def test_c10_a_second_damaged_file_warns_for_itself_and_each_kind_of_bad_line_is
     b = _write(persona, "b.jsonl", GOOD1, NOT_OBJECT)
     caplog.set_level(logging.DEBUG)
 
-    from brain.health.jsonl_reader import iter_jsonl_skipping_corrupt
-
-    list(iter_jsonl_skipping_corrupt(a))
-    list(iter_jsonl_skipping_corrupt(b))
+    list(iter_jsonl(a))
+    list(iter_jsonl(b))
 
     warned = _bad_file_warnings(caplog)
     assert len(warned) == 2 and str(a) in warned[0].getMessage() and str(b) in warned[1].getMessage()

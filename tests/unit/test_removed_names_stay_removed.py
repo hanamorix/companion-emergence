@@ -59,7 +59,7 @@ _GUARD_REF = "7af1da3f #531 shared-settings guard (#553)"
 _FILE_OPS_REF = "#643 shared file accessors (draft PR #644): the four private retry loops became brain/utils/file_ops.py"
 _JSON_REF = "b826f01b refactor(brain): one shared JSON reader/writer for every JSON file read and write (#439)"
 
-# Every public writer and helper of brain/utils/atomic_write.py except save_with_backup_text (attempt_heal imports that).
+# Every public writer and helper of brain/utils/atomic_write.py except save_with_backup_text.
 _MOVED_WRITERS = (
     "_REPLACE_RETRIES",
     "_REPLACE_RETRY_SLEEP_S",
@@ -413,13 +413,6 @@ REMOVED: tuple[Removed, ...] = (
     ),
     # --- json io, atomic writer ---------------------------------------------------------------------------------------------
     Removed(
-        names=("attempt_heal", "_heal_from_baks", "_load_and_validate", "__all__"),
-        why="the load-and-heal functions were replaced by the shared JSON reader (#439); save_with_backup stays, with no __all__ shim",
-        ref=_JSON_REF,
-        kind="code",
-        scope=("brain/health/attempt_heal.py",),
-    ),
-    Removed(
         names=("attempt_heal_text", "_heal_text_from_baks"),
         why="the plain-text heal was replaced by json_io's shared text read, one heal for JSON and text (#838 step 8, spec 3.10)",
         ref="#838 step 8: the heal takes the kind of file; the text read; attempt_heal_text deleted",
@@ -447,7 +440,7 @@ REMOVED: tuple[Removed, ...] = (
     ),
     Removed(
         names=("read_jsonl_skipping_corrupt", "iter_jsonl_streaming", "read_last_n_jsonl_lines"),
-        why="the jsonl readers were replaced by iter_jsonl_skipping_corrupt and the shared reader (#439)",
+        why="the jsonl readers were replaced by the shared reader (#439)",
         ref=_JSON_REF,
         kind="code",
         scope=("brain/health/jsonl_reader.py",),
@@ -469,19 +462,6 @@ REMOVED: tuple[Removed, ...] = (
         why="the blob modules write through save_blob_once: no replace, no uuid and no new temp name of their own (#465, G4a)",
         ref=_ATOMIC_REF,
         scope=("brain/images.py", "brain/file_store.py"),
-    ),
-    Removed(
-        names=_MOVED_WRITERS,
-        why="the writers live in brain/utils/atomic_write.py; attempt_heal holds none of them (#465, G20a)",
-        ref=_ATOMIC_REF,
-        kind="code",
-        scope=("brain/health/attempt_heal.py",),
-    ),
-    Removed(
-        names=(re.compile(r"import\s+\*"),),
-        why="attempt_heal re-exports nothing by star import: no shim for the moved writers (#465, G20a)",
-        ref=_ATOMIC_REF,
-        scope=("brain/health/attempt_heal.py",),
     ),
     Removed(
         names=(

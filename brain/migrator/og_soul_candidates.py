@@ -27,7 +27,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from brain.health.json_io import Recovery, iter_jsonl, write_jsonl
+from brain.health.json_io import Recovery, iter_jsonl_raw, write_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -38,27 +38,34 @@ def migrate_soul_candidates(
     *,
     og_data_dir: Path,
     persona_dir: Path,
+    dropped: list[str] | None = None,
 ) -> tuple[int, int]:
     """Read og_data_dir/soul_candidates.jsonl, transform, write to persona_dir.
 
     Args:
         og_data_dir: The OG NellBrain `data/` directory.
         persona_dir: The new framework persona dir.
+        dropped: gets one reason for each line or candidate left out.
 
     Returns:
         (migrated, skipped_missing_memory_id) — counts.
 
     Returns (0, 0) silently if the OG file is missing.
     """
+    dropped = [] if dropped is None else dropped
     src = og_data_dir / "soul_candidates.jsonl"
 
     migrated_records: list[dict[str, Any]] = []
     skipped_missing_memory_id = 0
 
     # RAISE: an unreadable source must fail the migration, not migrate a short file over the destination.
-    for og in iter_jsonl(src, recover=Recovery.RAISE):
+    for _line, og in iter_jsonl_raw(src, recover=Recovery.RAISE, bad_lines=True):
+        if og is None:
+            dropped.append("a line that could not be read")
+            continue
         if not og.get("memory_id"):
             skipped_missing_memory_id += 1
+            dropped.append("a candidate without memory_id")
             continue
 
         new = _transform(og)

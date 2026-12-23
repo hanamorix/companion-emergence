@@ -18,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from brain import __version__, dev_constants, prompt_strings
-from brain.bridge import state_file
+from brain.bridge import state_file, stop_watch
 from brain.bridge.provider import get_provider
 from brain.emotion import engine as emotion_engine
 from brain.emotion import engine_files, vocabulary_access, vocabulary_file
@@ -30,10 +30,11 @@ from brain.engines.dream import DreamEngine
 from brain.engines.heartbeat import HeartbeatConfig, HeartbeatEngine
 from brain.engines.reflex import ReflexEngine
 from brain.engines.research import ResearchEngine
-from brain.health import question_notice
+from brain.health import damage_note, question_notice
 from brain.health.alarm import compute_pending_alarms
 from brain.health.anomaly import BrainIntegrityError
 from brain.health.json_io import (
+    DATABASE_STATES,
     DamagedRead,
     DryRunReads,
     JsonFileError,
@@ -93,12 +94,13 @@ def _damaged_label(found: DamagedRead, persona_dir: Path) -> str:
         return str(found.path)
 
 
-def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
+def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -> None:
     """The end of a ``--dry-run`` command (#838 S99): name each file its reads found damaged (which copy was read, and that it was
-    not repaired) and each thing the dry run skipped, on stderr; then ask once whether to repair what a repair can fix.
+    not repaired) and each thing the dry run skipped, on stderr; then ask once whether to repair what a repair can fix. ``ask`` is
+    False for a command with JSON output or without a terminal: no question is printed, so its last line of output stays its own.
 
     Yes: each is repaired by the repairing read of its own reader (restored from the newest valid backup or reset, the damaged copy
-    kept aside under ``damaged_files/``). No, or end of input, or no terminal: nothing is written. A file that could not be read
+    kept aside under ``damaged_files/``). No, end of input, or no question: nothing is written. A file that could not be read
     (an I/O fault) is named and is not repaired by a yes.
     """
     for note in reads.notes:
@@ -123,10 +125,8 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
             print(f"{label}: damaged, so its good entries were read together with the backups'; not repaired.", file=sys.stderr)
         else:
             print(f"{label}: damaged, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
-    if not any(found.repair is not None for found in damaged):
+    if not ask or not any(found.repair is not None for found in damaged):
         return
-    # Accepted edge (#838 P4): a stdin that is open but never reaches end of input (a parent that holds a pipe open) blocks here until
-    # it answers, where a dry run used to return; the question is written to stdout and the report to stderr.
     try:
         # wording: owner, end of build
         answer = _prompt_yes_no("Repair the damaged files now?")
@@ -161,11 +161,15 @@ def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[ar
         except BrainIntegrityError as exc:
             # A damaged database (#838 spec 3.6) or one that lost changes (8.6) refuses its open; the dry run still reports it and
             # offers the repair.
-            if not any(found.state in ("lost_changes", "damaged_database") for found in args.dry_reads.damaged):
+            if not any(found.state in DATABASE_STATES for found in args.dry_reads.damaged):
                 raise
             print(str(exc), file=sys.stderr)
             code = 1
-        offer_dry_run_repairs(args.dry_reads, persona_dir)
+        except damage_note.NoteUnseenError as exc:  # it cannot be told whether there is a note (8.5): said, nothing offered for it
+            print(str(exc), file=sys.stderr)
+            code = 1
+        ask = not getattr(args, "json_out", False) and stop_watch._interactive()  # noqa: SLF001 - the shared terminal check
+        offer_dry_run_repairs(args.dry_reads, persona_dir, ask=ask)
         return code
 
     return wrapper

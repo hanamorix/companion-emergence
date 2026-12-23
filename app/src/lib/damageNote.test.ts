@@ -54,4 +54,10 @@ describe("damageNoticeMessage", () => {
     expect(damageNoticeMessage({ databases: ["memories.db", "hebbian.db"] })).toContain("memories.db, hebbian.db");
     expect(damageNoticeMessage({ databases: [] })).toMatch(/repair is under way\.$/);
   });
+
+  it("names the file and the error of a note that cannot be looked at, and claims no repair", () => {
+    const message = damageNoticeMessage({ databases: [], unseen: "/k/database_damage.json: permission denied" });
+    expect(message).toContain("/k/database_damage.json: permission denied");
+    expect(message).not.toMatch(/repair|damaged/i);
+  });
 });

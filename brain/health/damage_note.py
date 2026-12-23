@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 from brain import dev_constants
 from brain.health.json_io import Recovery, read_json, write_json
+from brain.health.report import report_io_fault
 from brain.paths import get_home
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, stat_path
@@ -75,12 +77,36 @@ def note_path(persona_dir: Path) -> Path:
     return persona_dir / dev_constants.DAMAGE_NOTE_FILENAME
 
 
+class NoteUnseenError(sqlite3.OperationalError):
+    """A refused open whose reason is that it cannot be told whether there is a note: a disk fault, not damage (spec 2.3, 8.5)."""
+
+    sqlite_errorcode = sqlite3.SQLITE_IOERR
+
+
 def note_exists(persona_dir: Path) -> bool:
-    """True when there is a note, or when it cannot be told whether there is one (spec 8.5: it counts as present)."""
-    try:
-        return stat_path(note_path(persona_dir)) is not None
-    except OSError:
-        return True
+    """True when there is a note. An ``OSError`` says that it cannot be told whether there is one (spec 8.5): every caller
+    decides what that means for it."""
+    return stat_path(note_path(persona_dir)) is not None
+
+
+def unseen_words(persona_dir: Path, exc: OSError) -> str:
+    """What is said when it cannot be told whether there is a note (spec 8.5): the file, the system's error, and that the app can
+    go on once it can be read. No damage and no repair is claimed, and no start by itself is promised."""
+    return (  # wording: owner, end of build
+        f"refused: {note_path(persona_dir)} cannot be looked at ({exc}). "
+        "The app can go on once this file can be read again; start it again then."
+    )
+
+
+def report_unseen(persona_dir: Path, exc: OSError) -> str:
+    """:func:`unseen_words`, after the disk fault's row."""
+    report_io_fault(
+        persona_dir,
+        note_path(persona_dir),
+        exc,
+        note="the app can go on once this file can be read again",  # wording: owner, end of build
+    )
+    return unseen_words(persona_dir, exc)
 
 
 def noted_databases(persona_dir: Path) -> list[str]:
@@ -98,10 +124,30 @@ def read_note(persona_dir: Path) -> dict:
     return read_json(note_path(persona_dir), default=dict, recover=Recovery.RAISE, expect=dict, persona_dir=persona_dir)  # json-io: ok -- #838 spec 8.5
 
 
-def write_note(persona_dir: Path, databases: list[str], finder: str, state: str = "waiting") -> None:
-    """Write the note. After the first writing (:func:`write_note_once`) only the repair process calls this."""
+def write_note(
+    persona_dir: Path, databases: list[str], finder: str, state: str = "waiting", *, older: str | None = None
+) -> None:
+    """Write the note. After the first writing (:func:`write_note_once`) only the repair process calls this. ``older`` names the
+    database that was older than the app's own records of it (spec 8.6), for the row of its repair."""
     note = {"databases": databases, "found_at": iso_utc(datetime.now(UTC)), "finder": finder, "state": state}
+    if older is not None:
+        note["older"] = older
     write_json(note_path(persona_dir), note)
+
+
+def noted_field(persona_dir: Path, key: str) -> object:
+    """One field of the note; None when it has none or cannot be read."""
+    try:
+        return read_note(persona_dir).get(key)
+    except (OSError, ValueError):  # json-io: ok -- #838 spec 8.6: the repair's row then says less
+        return None
+
+
+def set_older_kept(persona_dir: Path, path: str) -> None:
+    """Record where the older database (spec 8.6) was kept aside, unless the note says so already: a repair that runs again
+    would otherwise name what it keeps aside then, which can be the file it restored itself. For the repair process only."""
+    if noted_field(persona_dir, "older_kept") is None:
+        _change(persona_dir, {"older_kept": path})
 
 
 def _change(persona_dir: Path, fields: dict) -> None:
@@ -173,12 +219,15 @@ def mark_repair_started(persona_dir: Path) -> None:
     _change(persona_dir, {"repair": f"{os.getpid()} {iso_utc(datetime.now(UTC))}"})
 
 
-def write_note_once(persona_dir: Path, databases: list[str], finder: str) -> bool:
+def write_note_once(persona_dir: Path, databases: list[str], finder: str, *, older: str | None = None) -> bool:
     """Write the note unless there is one; True for the caller that wrote it. Two finders at once take turns. An ``OSError``
-    (a full or read-only disk) propagates."""
+    (a full or read-only disk, or no way to tell whether there is a note) propagates.
+
+    Accepted edge (P4): a note another finder has written carries no ``older`` of this one (the other member of the pair put
+    back too, say), so the repair's row for it is the plain one."""
     path = note_path(persona_dir)
     with file_lock(path):
         if note_exists(persona_dir):
             return False
-        write_note(persona_dir, databases, finder)
+        write_note(persona_dir, databases, finder, older=older)
     return True

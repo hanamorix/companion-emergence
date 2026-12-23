@@ -19,10 +19,18 @@ _IS_WINDOWS = sys.platform.startswith("win")
 
 
 class PersonaInUseError(RuntimeError):
-    """A start, rebuild or running bridge holds the persona's start lock, so the install was refused."""
+    """A start, rebuild or running bridge holds the persona's start lock, so the install was refused. With ``source`` the folder
+    is the one being imported from, given by its path."""
 
-    def __init__(self, final_dir: Path, os_error: OSError | None = None) -> None:
+    def __init__(self, final_dir: Path, os_error: OSError | None = None, *, source: bool = False) -> None:
         name = final_dir.name
+        if source:
+            super().__init__(  # wording: owner, end of build
+                f"The folder to import from, {final_dir}, belongs to a kindled that is running or starting: another process "
+                f"holds {final_dir / LOCKFILE}. Stop it first (quit the app that runs it), then run the migrate again. "
+                "Nothing was copied."
+            )
+            return
         if os_error is None:
             why = f"Kindled `{name}` is running or starting: another process holds {final_dir / LOCKFILE}."
             fix = f"Stop it first (quit the app, or run `nell supervisor stop --persona {name}`)"

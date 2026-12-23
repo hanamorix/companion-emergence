@@ -98,18 +98,18 @@ def _seed_log(persona: Path, old: int, recent: int) -> None:
 
 def test_a_tick_appended_while_the_log_is_being_trimmed_is_not_lost(tmp_path, monkeypatch):
     _seed_log(tmp_path, old=15, recent=5)
-    real_iter = chat_log.iter_jsonl_skipping_corrupt
+    real_iter = chat_log.iter_jsonl
     appended = {"done": False}
     late = datetime.now(UTC) - timedelta(minutes=1)
 
-    def iter_then_append(path):
-        rows = list(real_iter(path))
+    def iter_then_append(path, **kwargs):
+        rows = list(real_iter(path, **kwargs))
         if not appended["done"]:
             appended["done"] = True
             append_chat_tick(tmp_path, ts=late, turns=7)
         return iter(rows)
 
-    monkeypatch.setattr(chat_log, "iter_jsonl_skipping_corrupt", iter_then_append)
+    monkeypatch.setattr(chat_log, "iter_jsonl", iter_then_append)
     load_recent_samples(tmp_path)
     monkeypatch.undo()
     text = (tmp_path / CHAT_TURNS_LOG_FILENAME).read_text(encoding="utf-8")

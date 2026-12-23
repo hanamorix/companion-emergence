@@ -13,6 +13,8 @@ import { invoke } from "@tauri-apps/api/core";
 export interface DamageNote {
   /** The damaged databases by name; empty when the note cannot be read. */
   databases: string[];
+  /** The note's file and the system's error when it cannot be told whether there is a note (#838 spec 8.5). */
+  unseen?: string | null;
 }
 
 export interface DamageNotices {
@@ -100,6 +102,10 @@ export function unsavedMessage(reason: string): string {
 
 /** PLACEHOLDER WORDING (#838, I10): the owner writes the text at the end of the build. */
 export function damageNoticeMessage(note: DamageNote): string {
+  // No damage and no repair is claimed for a note that cannot be looked at, and no start by itself is promised.
+  if (note.unseen) {
+    return `[placeholder] The app cannot look at a file: ${note.unseen}. It can go on once this file can be read again.`;
+  }
   const names = note.databases.length > 0 ? `: ${note.databases.join(", ")}` : "";
   return `[placeholder] A database repair is under way${names}.`;
 }
