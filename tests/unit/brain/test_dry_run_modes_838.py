@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from brain.bridge import stop_watch
 from brain.cli import main
 from brain.emotion import vocabulary
 from brain.health import json_io
@@ -85,7 +86,10 @@ def persona_reads(monkeypatch: pytest.MonkeyPatch, persona: Path) -> list[Path]:
     return seen
 
 
-def _answer(monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+def _answer(monkeypatch: pytest.MonkeyPatch, how: str, *, terminal: bool = True) -> None:
+    """``how`` is what is typed; ``terminal`` is whether there is one to ask on (CI has none, a developer's shell may)."""
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: terminal)
+
     def fake_input(prompt: str = "") -> str:
         if how == "eof":
             raise EOFError
@@ -96,8 +100,8 @@ def _answer(monkeypatch: pytest.MonkeyPatch, how: str) -> None:
     monkeypatch.setattr("builtins.input", fake_input)
 
 
-@pytest.mark.large_grid(reason="each dry-run command is a different code path, and A-21 asks each for a no and for no terminal (end of input, no stdin)", ids=18)
-@pytest.mark.parametrize("how", ["n", "eof", "oserror"])
+@pytest.mark.large_grid(reason="each dry-run command is a different code path, and A-21 asks each for a no and for no terminal (a yes with none, end of input, no stdin)", ids=24)
+@pytest.mark.parametrize("how", ["n", "eof", "oserror", "no-terminal"])
 @pytest.mark.parametrize("mode", list(_ROUTES))
 def test_a_dry_run_names_each_damaged_file_and_changes_nothing_when_not_told_to_repair(
     mode: str, how: str, persona: Path, persona_reads: list[Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -106,7 +110,7 @@ def test_a_dry_run_names_each_damaged_file_and_changes_nothing_when_not_told_to_
     damage_all(persona)
     home = persona.parents[1]  # the persona folder and everything else under the data home
     before = folder_listing(home)
-    _answer(monkeypatch, how)
+    _answer(monkeypatch, "y" if how == "no-terminal" else how, terminal=how != "no-terminal")
     main(argv)
     err = capsys.readouterr().err
     after = folder_listing(home)
@@ -143,6 +147,7 @@ def test_a_dry_run_over_a_healthy_persona_asks_nothing(
     def refuse(prompt: str = "") -> str:
         raise AssertionError(f"asked: {prompt}")
 
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: True)
     monkeypatch.setattr("builtins.input", refuse)
     main(_ROUTES[mode][0])
     assert "not repaired" not in capsys.readouterr().err
@@ -313,6 +318,7 @@ def test_service_install_and_recover_dry_runs_read_no_persona_file(
     monkeypatch.setattr("brain.service.current_backend", lambda: _Backend())
     damage_all(persona)
     before = folder_listing(persona)
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": (_ for _ in ()).throw(AssertionError("asked")))
     cli.main(["service", "install", "--persona", "bob", "--dry-run"])
     cli.main(["recover", "--persona", "bob", "--dry-run"])
