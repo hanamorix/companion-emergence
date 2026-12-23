@@ -6,6 +6,9 @@ import json
 from datetime import UTC
 from pathlib import Path
 
+import pytest
+
+from brain.health.json_io import JsonFileError
 from brain.migrator.og_soul import extract_crystallizations_from_og
 
 _VALID_CRYSTAL = {
@@ -42,12 +45,15 @@ def test_missing_nell_soul_json_returns_empty(tmp_path: Path) -> None:
     assert skipped == []
 
 
-def test_corrupt_json_returns_empty(tmp_path: Path) -> None:
-    """Malformed JSON → ([], []) with a warning logged, not an exception."""
-    (tmp_path / "nell_soul.json").write_text("{not valid json", encoding="utf-8")
-    active, skipped = extract_crystallizations_from_og(tmp_path)
-    assert active == []
-    assert skipped == []
+def test_corrupt_json_stops_the_import_and_leaves_the_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A damaged source outside the data home is not repaired and not read as empty (#838 3.12)."""
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
+    source = tmp_path / "og"
+    source.mkdir()
+    (source / "nell_soul.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(JsonFileError):
+        extract_crystallizations_from_og(source)
+    assert (source / "nell_soul.json").read_text(encoding="utf-8") == "{not valid json"
 
 
 def test_extracts_active_crystallization_correctly(tmp_path: Path) -> None:

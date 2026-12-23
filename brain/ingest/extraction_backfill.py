@@ -54,6 +54,7 @@ from pathlib import Path
 from brain.bridge import central_cadence, cli_throttle
 from brain.bridge.central_cadence import GatedJob, JobOutcome
 from brain.bridge.provider import LLMProvider
+from brain.health.entries import Items, Parts, Value
 from brain.health.json_io import (
     DryRunReads,
     JsonFileError,
@@ -350,13 +351,77 @@ def state_path(persona_dir: Path) -> Path:
     return persona_dir / _STATE_FILE
 
 
+def _check_type(*types: type) -> Callable[[object], None]:
+    def check(value: object) -> None:
+        if type(value) not in types:
+            raise TypeError(f"not of the type the plan writes: {value!r}")
+
+    return check
+
+
+def _check_counters(value: object) -> None:
+    for name in _COUNTERS:
+        _check_type(int)(value[name])  # type: ignore[index]
+
+
+def _check_target(target: dict) -> None:
+    """The nine fields ``_target`` writes."""
+    for name in ("sid", "status"):
+        _check_type(str)(target[name])
+    for name in ("rows", "seen", "failures"):
+        _check_type(int)(target[name])
+    for name in ("from_ts", "to_ts"):
+        if lenient_utc(target[name]) is None:
+            raise ValueError(f"{name} is not a time")
+    for name in ("cutoff_ts", "done_through_ts"):
+        _check_type(str, type(None))(target[name])
+
+
+def _empty_document() -> dict:
+    """No plan: what a reset writes."""
+    return {
+        "schema_version": _SCHEMA_VERSION,
+        "plan_id": None,
+        "status": None,
+        "mode": None,
+        "cutoff_ts": None,
+        "sessions_cut_earlier": 0,
+        "created_at": None,
+        "targets": [],
+        "counters": dict.fromkeys(_COUNTERS, 0),
+    }
+
+
+def _member(name: str, *types: type) -> Value:
+    return Value(_check_type(*types), written=types, default=lambda: _empty_document()[name])
+
+
+# The plan's members by name, and each target by its session and first row (#838 3.13, 3.16). No backup: a target left out is a
+# stretch not extracted again, and the log row names it.
+_ENTRIES = Parts(
+    {
+        "schema_version": _member("schema_version", int),
+        "plan_id": _member("plan_id", str, type(None)),
+        "status": _member("status", str, type(None)),
+        "mode": _member("mode", str, type(None)),
+        "cutoff_ts": _member("cutoff_ts", str, type(None)),
+        "sessions_cut_earlier": _member("sessions_cut_earlier", int),
+        "created_at": _member("created_at", str, type(None)),
+        "targets": Items(_check_target, name=lambda t: (t["sid"], t["from_ts"])),
+        "counters": Value(_check_counters, written=(dict,), default=lambda: _empty_document()["counters"]),
+    }
+)
+
+
 def load_state(persona_dir: Path) -> dict | None:
-    """The plan, or None. Lock-free: the file is replaced atomically, so a reader sees a whole old or new version."""
+    """The plan, or None (also for a plan whose id, mode or cutoff was lost to damage). Lock-free: the file is replaced
+    atomically, so a reader sees a whole old or new version."""
     path = state_path(persona_dir)
     if not path.is_file():
         return None
-    data = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)
-    return data if data.get("schema_version") == _SCHEMA_VERSION and data.get("plan_id") else None
+    data = read_json(path, default=_empty_document, entries=_ENTRIES, persona_dir=persona_dir)
+    whole = data.get("schema_version") == _SCHEMA_VERSION and all(data.get(k) for k in ("plan_id", "mode", "cutoff_ts"))
+    return data if whole else None
 
 
 def update_state(
@@ -495,10 +560,9 @@ def run_one_chunk(
         update_state(persona_dir, lambda cur: _complete(cur, plan_id))
         return Step(True, "complete")
     target = open_targets[0]
-    index = state["targets"].index(target)
     rows = _target_rows(persona_dir, target, cutoff_ts)
     if not rows:
-        update_state(persona_dir, lambda cur: _close_target(cur, plan_id, index))
+        update_state(persona_dir, lambda cur: _close_target(cur, plan_id, target))
         return Step(True, "target done")
 
     user_name, assistant_name = _labels(persona_dir)
@@ -557,7 +621,11 @@ def run_one_chunk(
             cur["counters"]["discarded"] += 1
             step.append(Step(False, "plan changed"))
             return cur
-        t, c = cur["targets"][index], cur["counters"]
+        t, c = _same_target(cur, target), cur["counters"]
+        if t is None:  # a repair since the chunk started left the target out
+            c["discarded"] += 1
+            step.append(Step(False, "plan changed"))
+            return cur
         if result is ChunkResult.OK:
             t["done_through_ts"] = chunk.cursor_ts
             t["seen"] += len(chunk.turns)
@@ -598,10 +666,20 @@ def _finish(state: dict, target: dict) -> None:
     state["counters"]["missing"] += max(0, target["rows"] - target["seen"])
 
 
-def _close_target(cur: dict | None, plan_id: str, index: int) -> dict | None:
+def _same_target(state: dict, target: dict) -> dict | None:
+    """``target`` as ``state`` holds it, found by its session and first row: a repair between the two reads can leave a target
+    out, which would move the others' places (#838 S123 note 13)."""
+    key = (target["sid"], target["from_ts"])
+    return next((t for t in state["targets"] if (t["sid"], t["from_ts"]) == key), None)
+
+
+def _close_target(cur: dict | None, plan_id: str, target: dict) -> dict | None:
     if cur is None or cur.get("plan_id") != plan_id:
         return None
-    _finish(cur, cur["targets"][index])
+    found = _same_target(cur, target)
+    if found is None:
+        return None
+    _finish(cur, found)
     if not _open_targets(cur):
         cur["status"] = "complete"
     return cur

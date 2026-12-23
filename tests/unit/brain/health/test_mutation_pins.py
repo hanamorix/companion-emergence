@@ -89,7 +89,7 @@ def test_mut_user_preferences_read_raw_keys_raises_on_an_unreadable_file(tmp_pat
     p.write_text('{"dream_every_hours": 3}')
     assert read_raw_keys(p) == {"dream_every_hours"}
     p.write_bytes(b"\xff{")
-    assert read_raw_keys(p) == set()  # bad content: the empty set
+    assert read_raw_keys(p, persona_dir=tmp_path) == set()  # bad content, repaired: the empty set
     deny("user_preferences.json")
     with pytest.raises(OSError):
         read_raw_keys(p)
@@ -472,18 +472,15 @@ def test_mut_soul_candidate_rewrites_write_nan_as_null(tmp_path: Path) -> None:
     assert json.loads((tmp_path / "soul_candidates.jsonl").read_text())["importance"] is None
 
 
-def test_mut_maker_charge_with_a_legacy_nan_clamps_only_the_charge(tmp_path: Path, caplog) -> None:
-    import logging
-
+def test_mut_maker_charge_with_a_legacy_nan_costs_only_the_charges_own_entry(tmp_path: Path) -> None:
     import brain.maker.charge as mc
 
     p = mc._charge_path(tmp_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text('{"charge": NaN, "last_tick_ts": "t1", "last_fire_ts": "f1", "prior_soul_count": 2}')
-    with caplog.at_level(logging.WARNING, logger="brain.maker.charge"):
-        state = mc.load_charge(tmp_path)
-    assert (state.charge, state.last_tick_ts, state.last_fire_ts, state.prior_soul_count) == (0.0, "t1", "f1", 2)
-    assert any("not finite" in r.getMessage() for r in caplog.records)  # one line of evidence
+    state = mc.load_charge(tmp_path)
+    # the charge, its parts and when it was last aged are one entry (#838 3.16); the other two are their own
+    assert (state.charge, state.last_tick_ts, state.last_fire_ts, state.prior_soul_count) == (0.0, None, "f1", 2)
     mc.save_charge(tmp_path, state)  # and the next strict save does not raise
     assert json.loads(p.read_text())["last_fire_ts"] == "f1"
 

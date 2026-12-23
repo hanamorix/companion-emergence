@@ -25,7 +25,9 @@ from brain.emotion.engine_utils import (
     EngineState,
     Event,
     RepeatEntry,
+    age_weights,
     close_days,
+    copy_state,
     counted_kind,
     day_of,
     fold_entry,
@@ -34,6 +36,7 @@ from brain.emotion.engine_utils import (
     larger_rowid,
     resolve_emotions,
 )
+from brain.health.json_io import MAYBE_NEWER
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import file_ops
 from brain.utils.time import lenient_utc
@@ -346,6 +349,89 @@ def _check_rebuilt(state: EngineState) -> None:
                 raise RebuildCheckError(f"an average of {name!r} is {value!r}, outside 0 to {cap}")
 
 
+def _from_copies(
+    persona_dir: Path,
+    copies: Sequence[engine_files.StateCopy],
+    now: datetime,
+    *,
+    emotions_of: Callable[[Memory], Mapping[str, float]],
+    modifier_of: Callable[[Memory], float],
+) -> tuple[EngineState, str, bool]:
+    """``(state, what was put together from what, whether something may be lost)``: the start of a recovery rebuild of a damaged
+    state, from what still reads and not from an empty state (#838 3.8).
+
+    `copies` are newest first. The newest is the base and its good feelings stay. A feeling that is bad there (or, when the
+    base's list of feelings is not whole, one it lacks) comes from the newest other copy that has it, and only one that is good in no copy is rebuilt
+    from the memories of the rebuild's window; one that no memory of that time carries is left out. Every copy used is first
+    brought to now on its own, by the same `replay` from its own `saved_at`, however old, and only then are the feelings put
+    together, so what happened since is in every feeling.
+    """
+
+    def forward(state: EngineState, after: datetime) -> EngineState:
+        window = _read_window(persona_dir, after)
+        replay(
+            state,
+            rows=window.rows,
+            stamps=window.stamps,
+            changes=engine_files.read_changes(persona_dir, after),
+            now=now,
+            after=after,
+            stop=None,
+            emotions_of=emotions_of,
+            modifier_of=modifier_of,
+        )
+        close_days(state, now)
+        state.rows_through = larger_rowid(state.rows_through, _highest_rowid(window.rows))
+        return state
+
+    def brought(copy: engine_files.StateCopy) -> EngineState:
+        return forward(copy_state(copy.state), min(copy.state.saved_at, now))
+
+    base = copies[0]
+    state = brought(base)
+    bad = set(base.bad)
+    if not base.whole:
+        bad |= {name for copy in copies[1:] for name in copy.state.emotions} - set(base.state.emotions)
+    sources: dict[int | None, EngineState] = {}
+    taken: list[str] = []
+    rebuilt: list[str] = []
+    missing: list[str] = []
+    for name in sorted(bad):
+        index = next((i for i in range(1, len(copies)) if name in copies[i].state.emotions), None)
+        if index not in sources:
+            sources[index] = (
+                forward(EngineState(), now - timedelta(days=dev_constants.EMOTION_LONG_HALF_LIFE_D))
+                if index is None
+                else brought(copies[index])
+            )
+        source = sources[index]
+        if name not in source.emotions:
+            missing.append(name)
+            continue
+        # two states' weights are as of their own `last_update`: bring both to the later one before a feeling is put in
+        times = [t for t in (state.last_update, source.last_update) if t is not None]
+        if times:
+            age_weights(state, max(times))
+            age_weights(source, max(times))
+        state.emotions[name] = copy_state(source).emotions[name]  # a copy: `source` is aged again for a later name
+        if index is None:
+            rebuilt.append(name)
+        else:
+            taken.append(f"{name} ({copies[index].label} saved {copies[index].state.saved_at.isoformat()})")
+    for copy in copies[1:]:
+        if not base.state.repeats:
+            state.repeats = {**copy.state.repeats, **state.repeats}
+        state.persona_start_at = state.persona_start_at or copy.state.persona_start_at
+        state.rows_through = larger_rowid(state.rows_through, copy.state.rows_through)
+    said = [f"rebuilt from what reads: {base.label} saved {base.state.saved_at.isoformat()} and the memories since"]
+    for label, names in (("from older copies", taken), ("rebuilt from the memories", rebuilt), ("not put back", missing)):
+        if names:
+            said.append(f"{label}: {', '.join(names)}")
+    if not base.whole or base.label != "main":  # what came back may be older than what was lost
+        said.append(MAYBE_NEWER)
+    return state, " | ".join(said), bool(rebuilt or missing)
+
+
 def rebuild(
     persona_dir: Path,
     mode: str,
@@ -375,8 +461,11 @@ def rebuild(
     rebuild holds no `switch_over_at` (see `engine_files.switch_over_state`, edge (b)); a recovery that loaded only such a copy
     takes `switch_over_at` from the caller.
 
+    A recovery whose main state file is damaged or missing starts from what still reads in the file and its backups
+    (`_from_copies`) instead of from an empty state; only when no feeling reads anywhere is it built as below (#838 3.8).
+
     The window is `now - EMOTION_LONG_HALF_LIFE_D days` up to now; a row dated after `now` is folded at `now` (the window has
-    no creation upper bound). The state is built from empty by `replay` (no stop) and the days close at `now`. Past days are
+    no creation upper bound). Unless it starts from copies, the state is built from empty by `replay` (no stop) and the days close at `now`. Past days are
     the creation stamps of every row of any type, one extra stamp at the access time of each counted row that is opened in the
     window and has no feelings to fold (`replay` folds a row with feelings at its access time; an emotion-less counted row would
     otherwise leave its access day unmarked), and the change-log lines. `persona_start_at` is the earliest of the oldest row of
@@ -386,10 +475,10 @@ def rebuild(
     The order is fixed. (1) The check (`_check_rebuilt`). (2) The queue step: `empty_queue`, then the new state's `queue_line` is 0;
     if the emptying fails, `queue_line` is the queue's end line, so no line is folded on top of the rebuild. (3) ONE
     `save_state(..., verify=True)` with `saved_at` and `reset_at` both `now` and `switch_over_at` set as above; a False result
-    is a failed check. That write is the last step of the switch-over, and it replaces a state that cannot be read like any
-    other (its normal backup rotation; nothing is moved aside or deleted). A failed check raises `RebuildCheckError`; an
-    `OSError` of the write itself raises `RebuildStateWriteError`; either way the old state stays. Nothing is written before
-    step 2, so a failed check leaves the queue intact.
+    is a failed check. That write is the last step of the switch-over; `save_state` keeps a damaged main file aside first when
+    any part of a copy reads (its `repaired`), and otherwise rotates it like any other. A failed check raises
+    `RebuildCheckError`; an `OSError` of the write itself raises `RebuildStateWriteError`; either way the old state is still on
+    disk (but see `save_state`'s accepted edge). Nothing is written before step 2, so a failed check leaves the queue intact.
     """
     if mode not in ("first", "recovery"):
         raise ValueError(f"mode must be 'first' or 'recovery', found {mode!r}")
@@ -416,13 +505,23 @@ def rebuild(
     previous: EngineState | None = None
     previous_start: datetime | None = None
     carried_switch: datetime | None = None
+    copies: list[engine_files.StateCopy] = []  # what still reads, when the main state does not
+    repaired: str | None = None
+    left_out = False
     if mode == "recovery":
-        # E1.4a (accepted): with no readable old state (the state and all three backups unreadable), `persona_start_at` has only
-        # the oldest row to go on, and the write-back moves a row's creation time forward, so the gate can only stay shut
+        # E1.4a (accepted): with no readable old state (nothing of the state and its three backups reads), `persona_start_at` has
+        # only the oldest row to go on, and the write-back moves a row's creation time forward, so the gate can only stay shut
         # longer, by at most 30 days. No source exists that the write-back cannot move; there is no later fix.
-        previous = engine_files.read_state(persona_dir).state
-        previous_start = None if previous is None else previous.persona_start_at
-        carried_switch = previous.switch_over_at if previous is not None and previous.switch_over_at is not None else switch_over_at
+        loaded = engine_files.read_state(persona_dir)
+        previous = loaded.state
+        # A healthy main file (a roll-forward) is rebuilt from the memories alone, as ever.
+        if loaded.source != "main":
+            copies = engine_files.state_copies(persona_dir)
+            repaired = "no feeling could be read; what stood in the damaged part is not known; rebuilt from the memories"
+            left_out = True
+        held = [c.state for c in copies] if previous is None else [previous, *(c.state for c in copies)]
+        previous_start = next((s.persona_start_at for s in held if s.persona_start_at is not None), None)
+        carried_switch = next((s.switch_over_at for s in held if s.switch_over_at is not None), switch_over_at)
         if carried_switch is None:
             raise RebuildCheckError(
                 "no readable copy of the state holds the switch-over time and the caller has none to carry: "
@@ -447,7 +546,12 @@ def rebuild(
         if not has_feelings:
             stamps.append(accessed)
 
-    state = EngineState()
+    if any(copy.state.emotions for copy in copies):
+        state, repaired, left_out = _from_copies(
+            persona_dir, copies, now, emotions_of=emotions_of, modifier_of=modifier_of
+        )
+    else:
+        state = EngineState()
     # E5.27 (accepted): a rebuilt persona's snapshot is a fresh 30-day history, so the flags after a rebuild or a catch-up can
     # differ from those before it. E6.16 (accepted): a showing beyond the first within 24 hours is not restored by a rebuild; the
     # row's access time folds once. S42 class (accepted), as for E6.14 case 1 in `EmotionEngine._apply_direct`: a writer that
@@ -460,18 +564,22 @@ def rebuild(
     # rows counts them as accessed in this window, once: a small nudge to the starting mood, mostly in the
     # long average, which works it out over about a month. Nothing waits on a fix, because installs
     # update at different times, so this is not a deferred fix.
-    replay(
-        state,
-        rows=window.rows,
-        stamps=stamps,
-        changes=changes,
-        now=now,
-        after=after,
-        stop=None,
-        emotions_of=emotions_of,
-        modifier_of=modifier_of,
-        on_progress=on_progress,
-    )
+    # Never onto a state put together from the copies: they already hold those days, which would count twice.
+    if not any(copy.state.emotions for copy in copies):
+        replay(
+            state,
+            rows=window.rows,
+            stamps=stamps,
+            changes=changes,
+            now=now,
+            after=after,
+            stop=None,
+            emotions_of=emotions_of,
+            modifier_of=modifier_of,
+            on_progress=on_progress,
+        )
+    elif on_progress is not None:
+        on_progress(len(window.rows), len(window.rows))
     close_days(state, now)
     starts = [t for t in (window.oldest, state.persona_start_at, previous_start) if t is not None]
     state.persona_start_at = min(starts, default=None)
@@ -479,7 +587,9 @@ def rebuild(
     state.switch_over_at = now if mode == "first" else carried_switch
     # The highest rowid the window read saw. A row outside the 30-day window can have a higher rowid (an old-dated import):
     # it is not read here, so it does not raise `rows_through`.
-    state.rows_through = larger_rowid(None if previous is None else previous.rows_through, _highest_rowid(window.rows))
+    state.rows_through = larger_rowid(
+        state.rows_through, larger_rowid(None if previous is None else previous.rows_through, _highest_rowid(window.rows))
+    )
     _check_rebuilt(state)
 
     # E7.18 (accepted): a change still queued at a rebuild with no change-log line (a failed append, or phase B, which writes no
@@ -492,17 +602,16 @@ def rebuild(
         state.queue_line = 0
     else:
         state.queue_line = engine_files.read_queue(persona_dir, from_line=0).end_line
-    # A state that exists but cannot be read (owner S88, Planning B36 RD2: "in that case the state file should just get replaced
-    # with a new one with anything needed reconstructed") is replaced by this write like any other state. `save_state`'s normal
-    # rotation moves the unreadable main file into `.bak1`, and the old copies age out over the next saves; nothing here moves,
-    # keeps or deletes them. Accepted edges (P4), both for the I/O fault skip in `EmotionEngine._locked_rebuild`: the queue was
+    # A damaged state is replaced by this write (#838 3.8): where part of any copy reads, the damaged main file is kept whole in
+    # `damaged_files/`; where nothing does (S78), `save_state`'s rotation moves it into `.bak1` and the old copies age out over
+    # the next saves. Accepted edges (P4), both for the I/O fault skip in `EmotionEngine._locked_rebuild`: the queue was
     # emptied just above, so when this write fails and that start is skipped the queued changes of that start are lost (the E7.18
     # class), each skipped start losing its own; and a recovery rebuild is not skipped, it raises and the recovery job retries.
     # Accepted edge (F3-rebuild, owner's review list): a fresh process rebuilding a state that was lost folds each memory's STORED
     # values unfaded and sets `switch_over_at` to `now`, which also restarts the fade clock of every older memory, so the
     # rebuilt mood reads stronger than the persona's real state until the averages work it off. No data is lost or corrupted.
     try:
-        verified = engine_files.save_state(persona_dir, state, verify=True)
+        verified = engine_files.save_state(persona_dir, state, verify=True, repaired=repaired, left_out=left_out)
     except OSError as exc:
         raise RebuildStateWriteError(engine_files.state_path(persona_dir), exc) from exc
     if not verified:
