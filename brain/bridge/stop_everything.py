@@ -1,0 +1,235 @@
+"""The stop that damage in a database causes, and the spawn of the repair process (#838 spec 8.5).
+
+:func:`stop_for_damage` is what a finder calls: it writes the damage note, ends the bridge and every other running command, and
+spawns ``nell supervisor repair`` as a process of its own. Every finder runs the ending, which changes nothing the second time;
+the note and its report rows are written once, and one process spawns the repair at most once.
+
+Order. A finder that is neither the bridge nor under it ends the bridge first. A finder that is the bridge, or under it, ends it
+last, because ending the bridge ends the finder. A command that is an ancestor of the finder cannot be ended from inside its own
+tree, so the spawned process ends it (and asks the bridge to end first, so that doing so cannot cut the finder off before it
+asked).
+
+Accepted edges (#838 step 23, P4): a note that cannot be written (a full or read-only disk) still ends everything and spawns
+nothing, so the next open meets the damage again; a command whose run record could not be written or read is missed; a process
+that is killed part way leaves the rest running until the next finder; until the repair is built (step 24) the spawned process
+leaves the note, so a bridge start fails at its first open.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+from brain import process_identity
+from brain.bridge import daemon, kill, shutdown, shutdown_progress, state_file
+from brain.health import damage_note
+from brain.health.anomaly import BrainAnomaly
+from brain.health.report import report_anomaly, report_io_fault
+
+logger = logging.getLogger(__name__)
+
+# The environment a transient systemd unit does not inherit and the repair process needs to find the same home and code.
+_UNIT_ENV = ("KINDLED_HOME", "NELLBRAIN_HOME", "XDG_DATA_HOME", "PATH", "PYTHONPATH")
+# The intermediate that starts the repair and exits, so that the repair is nobody's descendant: `hard_exit` kills the bridge's.
+_LAUNCHER = (
+    "import subprocess,sys;n=subprocess.DEVNULL;"
+    "subprocess.Popen(sys.argv[2:],stdin=n,stdout=n,stderr=n,start_new_session=True,creationflags=int(sys.argv[1]))"
+)
+# The persona folders this process has already spawned a repair for.
+_spawned: set[str] = set()
+
+
+def stop_for_damage(persona_dir: Path, databases: list[str], finder: str) -> None:
+    """Turn the whole app off for damage in ``databases`` (persona-relative names). Does not return when this is the bridge."""
+    writer: bool | None
+    try:
+        writer = damage_note.write_note_once(persona_dir, databases, finder)
+    except (OSError, ValueError) as exc:
+        logger.error("could not write the damage note in %s (%s); stopping without it", persona_dir, exc)
+        report_io_fault(persona_dir, damage_note.note_path(persona_dir), exc)
+        writer = None
+    if writer is False and _repair_running(persona_dir):
+        return
+    logger.error("damage found in %s by %s: stopping", ", ".join(databases), finder)
+    if writer is not False:
+        for name in databases:
+            report_anomaly(
+                persona_dir,
+                BrainAnomaly(
+                    timestamp=datetime.now(UTC),
+                    file=name,
+                    kind="sqlite_integrity_fail",
+                    action="app_stopped",
+                    quarantine_path=None,
+                    likely_cause="unknown",
+                    detail="the database is damaged: the app is stopped until it is repaired",  # wording: owner, end of build
+                ),
+            )
+    bridge = _bridge(persona_dir)
+    chain = _own_chain()
+    under_bridge = bridge is not None and bridge.pid in chain
+    if bridge is None:
+        logger.warning("no readable bridge state in %s: ending the other commands only", persona_dir)
+    elif not under_bridge:
+        _request_hard_exit(persona_dir, bridge)
+    ancestors = _end_commands(persona_dir, bridge_pid=None if bridge is None else bridge.pid, chain=chain)
+    if writer:
+        _spawn_once(persona_dir, ancestors)
+    elif writer is False:
+        spawn_repair_if_needed(persona_dir, ancestors)
+    if under_bridge:
+        if bridge.pid == os.getpid() and bridge.pid_token in (None, process_identity.own_token()):
+            _hard_exit(persona_dir)
+        else:
+            _request_hard_exit(persona_dir, bridge)
+
+
+def spawn_repair_if_needed(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> None:
+    """Spawn the repair for a note that is already there, once per process, unless a repair is running (spec 8.5, S81)."""
+    if str(persona_dir) not in _spawned and not _repair_running(persona_dir):
+        _spawn_once(persona_dir, end)
+
+
+def end_for_repair(persona_dir: Path, pids: list[int]) -> None:
+    """The repair process's part of the stop: end the commands the finder could not (its own ancestors)."""
+    if not pids:
+        return
+    bridge = _bridge(persona_dir)
+    if bridge is not None:
+        _request_hard_exit(persona_dir, bridge)
+    for record in _records(persona_dir):
+        if record.get("pid") in pids:
+            _end_command(record)
+
+
+def spawn_repair(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> None:
+    """Start ``nell supervisor repair`` for ``persona_dir`` as a process that is not a descendant of this one and survives it.
+
+    Under a systemd service on Linux the unit's ``KillMode=mixed`` ends every process of the unit when the bridge exits, so the
+    repair gets a unit of its own (``systemd-run``). A failed spawn is logged; the next open that finds the note spawns again.
+    The repair names the persona, so a folder that is not that persona's (a migration's work folder) spawns nothing.
+    """
+    from brain.paths import get_persona_dir
+
+    try:
+        is_persona = get_persona_dir(persona_dir.name).resolve() == persona_dir.resolve()
+    except (ValueError, OSError):
+        is_persona = False
+    if not is_persona:
+        logger.warning("%s is not a persona folder: no repair process is started for it", persona_dir)
+        return
+    python, env = daemon.bridge_python()
+    env = dict(os.environ if env is None else env)
+    argv = [python, "-P", "-m", "brain.cli", "supervisor", "repair", "--persona", persona_dir.name]
+    for pid in end:
+        argv += ["--end-command", str(pid)]
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "env": env}
+    try:
+        tool = shutil.which("systemd-run") if sys.platform == "linux" and "INVOCATION_ID" in os.environ else None
+        if tool is not None:
+            settings = [f"--setenv={name}={env[name]}" for name in _UNIT_ENV if name in env]
+            unit = [tool, "--user", "--collect", "--quiet", *settings, "--", *argv]
+            if subprocess.run(unit, check=False, timeout=kill.MANAGER_CAP_S, **quiet).returncode == 0:
+                return
+            logger.warning("systemd-run could not start the repair process; starting it directly")
+        subprocess.run([python, "-P", "-c", _LAUNCHER, str(flags), *argv], check=True, timeout=kill.MANAGER_CAP_S, **quiet)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.error("could not start the repair process for %s (%s)", persona_dir.name, exc)
+
+
+def _spawn_once(persona_dir: Path, end: tuple[int, ...] | list[int]) -> None:
+    if str(persona_dir) not in _spawned:
+        _spawned.add(str(persona_dir))
+        spawn_repair(persona_dir, end)
+
+
+def _bridge(persona_dir: Path) -> state_file.BridgeState | None:
+    try:
+        return state_file.read(persona_dir)
+    except (OSError, ValueError) as exc:
+        logger.warning("could not read the bridge state in %s (%s)", persona_dir, exc)
+        return None
+
+
+def _own_chain() -> set[int]:
+    """This process's pid and its ancestors'."""
+    import psutil
+
+    try:
+        return {os.getpid(), *(parent.pid for parent in psutil.Process().parents())}
+    except psutil.Error:
+        return {os.getpid(), os.getppid()}
+
+
+def _repair_running(persona_dir: Path) -> bool:
+    """True when the start lock is held by something that can be a repair: not this process and not the bridge, which holds that
+    lock all its life."""
+    holder = daemon.lock_holder(persona_dir)
+    if holder is None or holder == os.getpid():
+        return False
+    bridge = _bridge(persona_dir)
+    return bridge is None or holder != bridge.pid
+
+
+def _request_hard_exit(persona_dir: Path, bridge: state_file.BridgeState) -> None:
+    try:
+        shutdown_progress.write_record(
+            persona_dir,
+            shutdown_progress.REQUEST_FILENAME,
+            shutdown_progress.hard_exit_request(
+                pid=bridge.pid, pid_token=bridge.pid_token, requested_at=datetime.now(UTC).isoformat()
+            ),
+        )
+    except OSError as exc:
+        logger.error("could not ask the bridge (pid %s) to exit (%s)", bridge.pid, exc)
+
+
+def _records(persona_dir: Path) -> list[dict]:
+    from brain.emotion import engine_files
+
+    try:
+        return engine_files.live_command_runs(persona_dir)
+    except OSError as exc:
+        logger.error("could not list the running commands of %s (%s); none is ended", persona_dir, exc)
+        return []
+
+
+def _end_commands(persona_dir: Path, *, bridge_pid: int | None, chain: set[int]) -> list[int]:
+    """End every live run record but the bridge's and this process's chain; return the pids of the chain's records."""
+    ancestors = []
+    for record in _records(persona_dir):
+        pid = record.get("pid")
+        if pid == bridge_pid:
+            continue
+        if pid in chain:
+            ancestors.append(pid)
+            continue
+        _end_command(record)
+    return ancestors
+
+
+def _end_command(record: dict) -> None:
+    pid, token = record.get("pid"), record.get("pid_token")
+    try:
+        result = _kill_command(pid, token if isinstance(token, str) else None)
+    except Exception as exc:  # noqa: BLE001 - one command that cannot be ended must not keep the others running
+        logger.error("could not end the running command %s (%s: %s)", pid, type(exc).__name__, exc)
+        return
+    if not result.succeeded:
+        logger.error("could not end the running command %s: %s", pid, result.message)
+
+
+def _kill_command(pid: int, token: str | None) -> kill.KillResult:
+    return kill.kill_command(pid, token)
+
+
+def _hard_exit(persona_dir: Path) -> None:
+    shutdown.hard_exit(persona_dir)

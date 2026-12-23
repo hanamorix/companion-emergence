@@ -44,6 +44,7 @@ every store's constructor behaved before this retry mechanism existed.
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -69,6 +70,30 @@ TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS = (
     "database is locked",
     "unable to open database file",
 )
+
+
+# SQLite's primary result codes that say the file itself is damaged.
+_DAMAGE_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+# What a check's result rows say when a page or an index could not be READ, not that it is wrong.
+_UNREAD_ROW_MARKS = ("failed to get page", "unable to validate")
+
+
+def is_damage(exc: BaseException) -> bool:
+    """True when the ``BrainIntegrityError`` of an integrity check says the database is damaged, and False when the check could
+    not be made (#838 spec 2.2, 2.3, 8.5). Damage stops the whole app, so only what says so is damage: a raised error whose code
+    is CORRUPT or NOTADB (a lock, a disk read or write fault, a full disk or a file that cannot be opened are not), or result rows
+    that report a wrong content. SQLite puts a failed page read into the rows, with its error code or without one."""
+    cause = exc.__cause__
+    if cause is not None:
+        code = getattr(cause, "sqlite_errorcode", None)
+        if isinstance(code, int):
+            return code & 0xFF in _DAMAGE_CODES
+        message = str(cause).lower()
+        return "malformed" in message or "not a database" in message
+    detail = str(getattr(exc, "detail", "")).lower()
+    if any(mark in detail for mark in _UNREAD_ROW_MARKS):
+        return False
+    return all(int(code) & 0xFF in _DAMAGE_CODES for code in re.findall(r"error code[= ](\d+)", detail))
 
 
 def run_integrity_check_with_retry(

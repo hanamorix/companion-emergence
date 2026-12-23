@@ -84,7 +84,6 @@ OPENERS: dict[str, str] = {
     "brain/works/location.py": "works.db: the one-time merge of an old data/works.db into it, and that old file's retirement (#606).",
     "brain/memory/known_names.py": "known_names.db, a separate small file (read-only URIs plus its own writer).",
     "brain/initiate/resonance.py": "memory_activation_baseline.db, the resonance tick's own file.",
-    "brain/health/walker.py": "works.db integrity check only; the other databases go through their stores.",
 }
 
 # (file, innermost function; a method is Class.method) -> why this read of a memories.db is allowed outside the store.
@@ -103,7 +102,6 @@ READER_EXCEPTIONS: dict[tuple[str, str], str] = {
 # (file, function) -> the database a raw connect there opens. Neither memories.db nor hebbian.db.
 RAW_OPENS: dict[tuple[str, str], str] = {
     ("brain/memory/known_names.py", "_confirmed_corrupt"): "known_names.db, to ask SQLite whether it is damaged.",
-    ("brain/health/walker.py", "walk_persona"): "works.db integrity check.",
 }
 
 _WRITE_VERBS = ("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")

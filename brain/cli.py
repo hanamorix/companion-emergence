@@ -280,6 +280,32 @@ def _supervisor_status_handler(args: argparse.Namespace) -> int:
     return daemon.cmd_status(args)
 
 
+def _supervisor_repair_handler(args: argparse.Namespace) -> int:
+    """`nell supervisor repair`: the repair process of a damaged database (#838 spec 8.5, 8.7). Internal: the stop spawns it.
+
+    It ends the commands the stop could not end from inside (``--end-command``) and, holding the start lock, marks itself as the one
+    process that may open databases past the damage note. The repair itself is not built yet (#838 step 24): the note stays, the app
+    is not started again, and the process ends.
+    """
+    from brain.bridge import daemon, stop_everything
+    from brain.utils import sqlite_open
+
+    persona_dir = get_persona_dir(args.persona)
+    logger = logging.getLogger(__name__)
+    with daemon._runtime_log(persona_dir):  # noqa: SLF001 - the one transient attach of the runtime log
+        stop_everything.end_for_repair(persona_dir, args.end_command)
+        fd = daemon.acquire_lock(persona_dir)
+        if fd is None:
+            logger.info("repair: the start lock of %s is held; nothing is done", args.persona)
+            return 0
+        try:
+            sqlite_open.mark_repair_process()
+            logger.warning("repair: repairing a damaged database is not built yet; the damage note of %s stays", args.persona)
+        finally:
+            daemon.release_lock(persona_dir, fd)
+    return 0
+
+
 def _supervisor_rebuild_handler(args: argparse.Namespace) -> int:
     """`nell supervisor rebuild`: the one-shot rebuild as its own process (S107, HS1 of #633). Internal: the start spawns it.
 
@@ -3613,6 +3639,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_persona_arg(s_rebuild)
     s_rebuild.set_defaults(func=_supervisor_rebuild_handler)
+
+    s_repair = s_actions.add_parser(
+        "repair",
+        help="Internal: the repair of a damaged database (the stop that damage causes starts it).",
+    )
+    _add_persona_arg(s_repair)
+    s_repair.add_argument("--end-command", type=int, action="append", default=[], help=argparse.SUPPRESS)
+    s_repair.set_defaults(func=_supervisor_repair_handler)
 
     s_restart = s_actions.add_parser(
         "restart",

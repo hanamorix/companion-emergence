@@ -343,10 +343,12 @@ def test_an_emptied_database_with_a_copy_is_damaged_and_no_copy_is_replaced(pers
     assert (persona / f"{emptied}-wal").read_bytes() == b"committed changes"
     assert (persona / f"{emptied}-journal").read_bytes() == b"journal"
     assert (persona / emptied).exists() is (how == "zero-bytes")
+    noted = ["memories.db", "hebbian.db"] if emptied == "hebbian.db" else [emptied]
     assert [(r["file"], r["kind"], r["action"]) for r in _rows(persona)] == [
-        (emptied, "sqlite_integrity_fail", "alarmed_unrecoverable")
+        (emptied, "sqlite_integrity_fail", "alarmed_unrecoverable"),
+        *[(name, "sqlite_integrity_fail", "app_stopped") for name in noted],
     ]
-    assert [entry.file for entry in compute_pending_alarms(persona)] == [emptied]
+    assert sorted(entry.file for entry in compute_pending_alarms(persona)) == sorted(noted)
 
 
 @pytest.mark.parametrize("how", ["missing", "zero-bytes"])

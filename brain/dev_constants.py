@@ -188,6 +188,9 @@ DATABASE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-journal", "-wal", "-shm")
 # The record of the last good copy of the `memories.db` and `hebbian.db` pair, in the persona folder: each file's copy time,
 # size and change counter (#838 spec 8.3, `brain.health.db_copy`). Empty or damaged reads as no pair.
 DB_PAIR_RECORD_FILENAME: str = "db_pair_copy.json"
+# The note of a damaged database, in the persona folder: while it exists no database of the folder opens (#838 spec 8.5,
+# `brain.health.damage_note`).
+DAMAGE_NOTE_FILENAME: str = "database_damage.json"
 # The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
 # backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.
 HEARTBEAT_LOG_NAME: str = "heartbeats.log.jsonl"

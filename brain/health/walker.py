@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from brain.health.json_io import (
     anomaly_kind_for,
     read_text_result,
 )
+from brain.utils.sqlite_open import check_database_file, check_failed
 
 logger = logging.getLogger(__name__)
 
@@ -163,12 +163,11 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
 
                     SoulStore(db_path=db_path).close()
                 else:  # works.db
-                    # closing(): the connection's own `with` only commits; an open handle blocks a rename on Windows (#779)
-                    with closing(sqlite3.connect(str(db_path))) as conn:
-                        result = conn.execute("PRAGMA integrity_check").fetchall()
-                    if result != [("ok",)]:
-                        detail = "; ".join(str(row[0]) for row in result)
-                        raise BrainIntegrityError(str(db_path), detail)
+                    try:
+                        check_database_file(db_path, caller="health walker")
+                    except BrainIntegrityError as exc:
+                        check_failed(db_path, exc, finder="health walker")
+                        raise
                     from brain.works.store import WorksStore
 
                     WorksStore(db_path).schema_version()

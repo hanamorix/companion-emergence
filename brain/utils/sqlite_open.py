@@ -23,6 +23,10 @@ Each store keeps its schema, migrations and `row_factory`; it hands them over as
 the `setup` callable, which runs inside the close guard. If anything after the
 connect raises, the connection is closed and the same exception propagates.
 
+Damage (spec 8.5): every open first looks for the persona folder's damage note and refuses while there is one; a failed
+integrity check at an open is what writes it, by way of the stop (`brain.bridge.stop_everything`); and the open writes this
+process's run record so that the stop can end it.
+
 The other operations on a database that every store shares are written here once too (#838 spec 8.1): `check_integrity`,
 `reindex`, `copy_database` (the copy of a live database, with `sqlite3.Connection.backup`) and `move_database_aside` (the mover that
 keeps a damaged database set under `damaged_files/`). Each store passes its own path or connection; no store copies one.
@@ -95,6 +99,7 @@ import enum
 import errno
 import json
 import logging
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
@@ -354,6 +359,95 @@ class _RecordingConnection(sqlite3.Connection):
         return True
 
 
+# ---- The damage note: refusal, detection and the run record (#838 spec 8.5) -------------------------------------------------
+
+# Set by `nell supervisor repair` alone, after it has the start lock: its own opens pass the note.
+_repair_process = False
+# Rebuildable databases found damaged without a check at the open: their opens are refused in this process.
+_put_back_pending: set[str] = set()
+# (persona folder, pid) for which this process has written its run record.
+_run_recorded: set[tuple[str, int]] = set()
+
+
+def mark_repair_process() -> None:
+    """Let this process open databases while the damage note exists. For the repair process only."""
+    global _repair_process
+    _repair_process = True
+
+
+def refuse_until_put_back(db_path: str | Path) -> None:
+    """Refuse this process's later opens of a rebuildable database found damaged (spec 8.5, the baseline)."""
+    _put_back_pending.add(str(db_path))
+
+
+def _refuse_or_record(db_path: Path) -> None:
+    """Before anything connects: refuse every open while the persona folder holds a damage note, spawning the repair if none is
+    running, and write this process's run record for the databases whose damage stops the app, so that the stop can end it
+    (S39, S80). Neither for the repair process."""
+    from brain.health import damage_note
+    from brain.health.anomaly import BrainIntegrityError
+
+    if _repair_process:
+        return
+    persona_dir = damage_note.persona_dir_of(db_path)
+    if damage_note.note_exists(persona_dir):
+        from brain.bridge import stop_everything
+
+        stop_everything.spawn_repair_if_needed(persona_dir)
+        names = ", ".join(damage_note.noted_databases(persona_dir)) or "the note cannot be read"
+        raise BrainIntegrityError(str(db_path), f"refused: damaged, repair pending ({names})")  # wording: owner, end of build
+    if str(db_path) in _put_back_pending:
+        raise BrainIntegrityError(str(db_path), "refused: damaged, put-back pending")  # wording: owner, end of build
+    if db_path.name not in {Path(name).name for name in damage_note.STOPPING_DATABASES}:
+        return
+    key = (str(persona_dir), os.getpid())
+    if key not in _run_recorded and persona_dir.is_dir():
+        from brain.emotion import engine_files
+
+        _run_recorded.add(key)
+        engine_files.register_command_run(persona_dir)
+
+
+def check_failed(db_path: str | Path, exc: BaseException, *, finder: str) -> None:
+    """What a failed integrity check of a persona database leads to; the caller has closed its connection and raises ``exc``
+    afterwards. Damage in a database that stops the app: the stop (this does not return in the bridge). Damage in a rebuildable
+    one: the put-back refusal is raised in place of ``exc``. A check that could not be made is no damage: a disk fault is one
+    ``io_fault`` row, a held database nothing."""
+    from brain.health import damage_note
+    from brain.health.anomaly import BrainIntegrityError
+
+    db_path = Path(db_path)
+    persona_dir = damage_note.persona_dir_of(db_path)
+    relative = damage_note.relative_name(persona_dir, db_path)
+    if not integrity_retry.is_damage(exc):
+        if exc.__cause__ is None or not is_lock_error(exc.__cause__):
+            from brain.health.report import report_io_fault
+
+            report_io_fault(persona_dir, db_path, exc, file=relative)
+    elif relative in damage_note.STOPPING_DATABASES:
+        from brain.bridge import stop_everything
+
+        stop_everything.stop_for_damage(persona_dir, damage_note.databases_to_note(relative), finder)
+    elif relative in damage_note.REBUILDABLE_DATABASES:
+        raise BrainIntegrityError(str(db_path), "refused: damaged, put-back pending") from exc  # wording: owner, end of build
+
+
+def _report_disk_fault(db_path: Path, exc: sqlite3.Error) -> None:
+    """One ``io_fault`` row for an open that failed on the disk (spec 2.3): a read or write fault, or a file that is there and
+    cannot be opened. Anything else is left to the caller."""
+    from brain.health import damage_note
+
+    code = getattr(exc, "sqlite_errorcode", None)
+    if not isinstance(code, int) or code & 0xFF not in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
+        return
+    if code & 0xFF == sqlite3.SQLITE_CANTOPEN and not os.path.exists(db_path):
+        return  # a read-only open of a database that is not there
+    from brain.health.report import report_io_fault
+
+    persona_dir = damage_note.persona_dir_of(db_path)
+    report_io_fault(persona_dir, db_path, exc, file=damage_note.relative_name(persona_dir, db_path))
+
+
 def open_store_connection(
     db_path: str | Path,
     *,
@@ -363,6 +457,9 @@ def open_store_connection(
     setup: Callable[[sqlite3.Connection], None] | None = None,
 ) -> sqlite3.Connection:
     """Open `db_path` and return the connection; on any failure close it and re-raise.
+
+    While the persona folder holds a damage note every open is refused with `BrainIntegrityError`; a failed integrity check here
+    is a detector of damage (`check_failed`).
 
     `caller` names the store in the integrity-retry log line. `integrity_check` has
     no default on purpose (see the module docstring). `setup(conn)` is the store's own
@@ -380,13 +477,43 @@ def open_store_connection(
     if profile.read_only:
         target = _file_uri(db_path, "ro")
         options["uri"] = True
-    recording = profile.record_changes and str(db_path) != ":memory:"
+    on_disk = str(db_path) != ":memory:"
+    recording = profile.record_changes and on_disk
     if recording:
         options["factory"] = _RecordingConnection
-    conn = sqlite3.connect(target, **options)
+    if on_disk:
+        _refuse_or_record(Path(db_path))
+    try:
+        conn = sqlite3.connect(target, **options)
+        _set_up(conn, db_path, caller, integrity_check, profile, recording, setup)
+    except sqlite3.Error as exc:
+        if on_disk:
+            _report_disk_fault(Path(db_path), exc)
+        raise
+    return conn
+
+
+def _set_up(
+    conn: sqlite3.Connection,
+    db_path: str | Path,
+    caller: str,
+    integrity_check: bool,
+    profile: OpenProfile,
+    recording: bool,
+    setup: Callable[[sqlite3.Connection], None] | None,
+) -> None:
+    """The open sequence after the connect; closes `conn` on any failure."""
     with close_on_error(conn):
         if integrity_check:
-            check_integrity(conn, db_path, caller=caller)
+            from brain.health.anomaly import BrainIntegrityError
+
+            try:
+                check_integrity(conn, db_path, caller=caller)
+            except BrainIntegrityError as exc:
+                conn.close()  # before the stop, which may end this process
+                if str(db_path) != ":memory:":
+                    check_failed(db_path, exc, finder=caller)
+                raise
         if profile.journal_mode is not None:
             statement = _JOURNAL_STATEMENTS[profile.journal_mode]
             if profile.wal_fallback:
@@ -409,7 +536,6 @@ def open_store_connection(
             version = _schema_version(conn)
             if version is not None and (version != installed_for or conn.fault is not None or not _has_recording_triggers(conn)):
                 _install_change_recording(conn, wait=False)
-    return conn
 
 
 def _schema_version(conn: sqlite3.Connection) -> int | None:

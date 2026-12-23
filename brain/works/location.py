@@ -19,11 +19,14 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 from brain import dev_constants
+from brain.health.anomaly import BrainIntegrityError
 from brain.utils.file_lock import file_lock
 from brain.utils.sqlite_open import OpenProfile, database_copy_path, open_store_connection
 
 WORKS_DB_FILENAME = "works.db"
 _LEGACY_SUBDIR = "data"
+# Where a persona folder can hold the works database, the old place included (damage in either is damage to it, #838).
+WORKS_DB_RELATIVE_PATHS = (WORKS_DB_FILENAME, f"{_LEGACY_SUBDIR}/{WORKS_DB_FILENAME}")
 _RETIRED_SUFFIX = ".migrated"
 
 # Old files whose merge failed in this process: warned about once, not retried on every resolve.
@@ -72,7 +75,7 @@ def _merge_legacy(live: Path, legacy: Path) -> None:
                 return
             _copy_rows(live, legacy)
             _retire(legacy)
-    except (sqlite3.Error, OSError, WorksMergeCheckError) as exc:
+    except (sqlite3.Error, OSError, WorksMergeCheckError, BrainIntegrityError) as exc:
         _FAILED.add(str(legacy))
         warnings.warn(
             f"works_db_path: could not merge {legacy} into {live}; the old file is left in place ({exc})",

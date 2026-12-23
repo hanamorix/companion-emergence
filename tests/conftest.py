@@ -544,6 +544,36 @@ def _no_real_rebuild_child(request: pytest.FixtureRequest, monkeypatch: pytest.M
     return spawns
 
 
+@pytest.fixture(autouse=True)
+def _no_real_stop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[Any, ...]]]:
+    """#838: a test that damages a database must not start a repair process, end another process or exit this one.
+
+    The stop's three acts (`brain.bridge.stop_everything`: `spawn_repair`, `_kill_command`, `_hard_exit`) are recorded in the
+    list this fixture yields, `(name, *arguments)`, and the once-per-process state the stop and the shared open keep is fresh
+    for each test. `raising=False` and a `find_spec` guard: the new-tests-fail-on-base check runs this conftest against old
+    product code.
+    """
+    calls: list[tuple[Any, ...]] = []
+    if importlib.util.find_spec("brain.bridge.stop_everything") is None:
+        yield calls
+        return
+    from brain.bridge import kill, stop_everything
+    from brain.utils import sqlite_open
+
+    def _kill(pid: int, token: str | None) -> Any:
+        calls.append(("kill", pid, token))
+        return kill.KillResult("killed", "recorded", [], True)
+
+    monkeypatch.setattr(stop_everything, "spawn_repair", lambda persona_dir, end=(): calls.append(("spawn", persona_dir, list(end))))
+    monkeypatch.setattr(stop_everything, "_kill_command", _kill)
+    monkeypatch.setattr(stop_everything, "_hard_exit", lambda persona_dir: calls.append(("hard_exit", persona_dir)))
+    monkeypatch.setattr(stop_everything, "_spawned", set())
+    monkeypatch.setattr(sqlite_open, "_repair_process", False)
+    monkeypatch.setattr(sqlite_open, "_put_back_pending", set())
+    monkeypatch.setattr(sqlite_open, "_run_recorded", set())
+    yield calls
+
+
 @pytest.fixture
 def rebuild_spawns(_no_real_rebuild_child: RebuildPopenRecorder | RealPopenSpyLog | None) -> RebuildPopenRecorder | RealPopenSpyLog:
     """The recorder (or the real spy's log) of the rebuild child's spawns; the test must carry `real_rebuild_step`."""
