@@ -14,6 +14,7 @@ from brain import tunables
 from brain.bridge import server
 from brain.engines.heartbeat import HeartbeatConfig
 from brain.health import question_notice, unreadable
+from brain.initiate.new_sources import load_gate_thresholds
 from brain.persona_config import PersonaConfig
 from tests.unit.brain.health.test_unreadable_838 import Locked
 
@@ -235,6 +236,25 @@ def test_two_repairs_and_a_failed_replace_are_all_told_and_the_value_is_the_one_
     told = _info(persona)
     assert len(told) == 3 and "second" in told[2]
     assert "dream_every_hours is now 5.0" in told[0] and "gc_threshold is now 0.5" in told[1]
+
+
+def test_a_repaired_gate_threshold_is_told_with_the_value_in_use(persona):
+    (persona / "gate_thresholds.json").write_text(json.dumps({"meta_max_queue_depth": "x", "research_maturity_min": 0.5}))
+    assert load_gate_thresholds(persona).meta_max_queue_depth == 6
+    [told] = _info(persona)
+    assert told.startswith("gate_thresholds.json: ") and "meta_max_queue_depth is now 6" in told and "damaged_files" in told
+
+
+@pytest.mark.parametrize("notice", [_NOTICE, "questions.json"])
+def test_a_damaged_notice_stops_no_look_and_is_not_asked_about(home, persona, imports, notice):
+    _write(home, _BAD)
+    folder = home if notice == _NOTICE else persona
+    (folder / notice).write_bytes(b"\0\0")
+    assert unreadable.start_look(persona, marked_within_s=60) is True
+    assert _state(home) in (None, "ask", "found_once")
+    for where in (home, persona):
+        assert notice not in question_notice.read(where)["files"]
+        assert all(entry["file"] != notice for entry in question_notice.read(where)["info"])
 
 
 def test_a_file_of_which_nothing_reads_is_named_with_its_kept_copy_only(persona):

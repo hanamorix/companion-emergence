@@ -120,6 +120,9 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             # the tuned judge's pointer: moved aside it would read as absent, and the judge clean-ups then delete every
             # stored checkpoint (3.10)
             "models/relevance_judge/current",
+            # which conversation follows a rolled one: it has no backup and nothing can rebuild it; moved aside, a client
+            # still holding the old id would no longer be sent on
+            "active_conversations/*.rolled_to",
         ),
     ),
     (

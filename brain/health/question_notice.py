@@ -50,8 +50,7 @@ from brain.utils.time import iso_utc
 logger = logging.getLogger(__name__)
 
 #: The persona's files whose settings the user makes: a repair of one is told (#838 6.5, decided by file).
-#: ``gate_thresholds.json`` joins them when its entries are declared (15 row 10).
-USER_SETTINGS_FILES = ("persona_config.json", "heartbeat_config.json")
+USER_SETTINGS_FILES = ("persona_config.json", "heartbeat_config.json", "gate_thresholds.json")
 #: Fields of their loaded form that are no setting the user makes.
 _NOT_THE_USERS = frozenset({"last_opened_at", "legacy_model_settings", "extra"})
 
@@ -126,11 +125,17 @@ def _settings_in_use(persona_dir: Path, path: Path) -> dict[str, Any]:
     inside the file's heal, so it must not heal or lock."""
     from brain.health.json_io import DryRunReads
 
-    if path.name == "persona_config.json":
-        from brain.persona_config import PersonaConfig as Config
+    dry_reads = DryRunReads(persona_dir)
+    if path.name == "gate_thresholds.json":
+        from brain.initiate.new_sources import load_gate_thresholds
+
+        config = load_gate_thresholds(persona_dir, dry_reads=dry_reads)
     else:
-        from brain.engines.heartbeat import HeartbeatConfig as Config
-    config = Config.load(path, persona_dir=persona_dir, dry_reads=DryRunReads(persona_dir))
+        if path.name == "persona_config.json":
+            from brain.persona_config import PersonaConfig as Config
+        else:
+            from brain.engines.heartbeat import HeartbeatConfig as Config
+        config = Config.load(path, persona_dir=persona_dir, dry_reads=dry_reads)
     return {f.name: getattr(config, f.name) for f in dataclasses.fields(config) if f.name not in _NOT_THE_USERS}
 
 

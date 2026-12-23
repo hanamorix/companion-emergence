@@ -126,6 +126,7 @@ def _rows(persona: Path) -> list[dict]:
         ("state/emotion_state.json", "state/emotion_state.json.bak1", None, None),
         ("models/relevance_judge/current", "models/relevance_judge/current.bak1", None, None),
         ("bridge.json", "bridge.json.bak1", None, None),
+        ("active_conversations/s1.rolled_to", None, None, None),  # which conversation follows: nothing can rebuild it
         # in no list
         ("something_new.json", "something_new.json.bak1", None, None),
     ],
