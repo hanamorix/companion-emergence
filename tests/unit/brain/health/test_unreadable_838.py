@@ -120,6 +120,7 @@ def _rows(persona: Path) -> list[dict]:
         ("source-manifest.json", None, None, None),
         ("research_log.json", None, None, None),
         ("arcs_state.json", None, b"", "reset_to_default"),
+        ("active_conversations/poison/s1.span.jsonl", None, b"", "reset_to_default"),
         # the engine's own files and the live process records
         ("state/emotion_state.json", "state/emotion_state.json.bak1", None, None),
         ("bridge.json", "bridge.json.bak1", None, None),

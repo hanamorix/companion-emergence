@@ -11,6 +11,10 @@ decide:
 * ``RESET`` (files of no persona, in the app's home): removed, no copy kept, app log only.
 * ``LEAVE``: the engine's own files (its owner repairs them) and the live process records.
 
+The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
+write or the gate run that meets the fault renames the file beside the queue at once (:func:`move_queue_aside`) and goes on with a
+fresh one. Such a leftover keeps every byte, is taken in by the queue's own code once it reads, and is never deleted by age.
+
 A path in no list is left as it is and reported. The lists are 2.4's placements; ``CLASS_C`` is apart from ``RESTORE`` only because
 2.4 places them differently. Patterns are relative to the persona folder (to the home for ``HOME_FILES``), ``*`` within one name.
 
@@ -20,11 +24,14 @@ decompresses), not by the loader's own validator; a backup of the wrong shape is
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import gzip
 import logging
 import sqlite3
+import uuid
 import zlib
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
@@ -42,7 +49,14 @@ from brain.utils import unreadable_marks
 from brain.utils.atomic_write import save_bytes_atomic
 from brain.utils.damaged_files import link_aside, move_aside, relative_to_persona
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, open_read, read_bytes_stat, stat_path
+from brain.utils.file_ops import (
+    delete_file,
+    list_dir,
+    open_read,
+    read_bytes_stat,
+    replace_file,
+    stat_path,
+)
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import open_copy_source
 from brain.utils.time import _filename_safe_timestamp
@@ -122,6 +136,8 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "initiate_candidates.jsonl",  # the queue of reach-outs not yet reviewed
             "monologue_digest.jsonl",  # the Feed's inner-monologue entries
             "consolidation_quarantine.jsonl",  # the only copy of the candidates the gate set aside
+            "pending_candidates*.jsonl.unreadable-*",  # queue files renamed aside, not yet taken in (move_queue_aside)
+            "initiate_candidates.jsonl.unreadable-*",
         ),
     ),
     (
@@ -208,6 +224,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "research_log.pre_recovery.json",
             "self_model_articulate_errors.jsonl",
             "parse_failures.jsonl",
+            "active_conversations/poison/*.jsonl",  # copies of turns that stay in the conversation's own files
             "attunement/*.json",
             "attunement/*.jsonl",
             "kindled_link/*.json",
@@ -275,13 +292,13 @@ def _handle(persona_dir: Path, path: Path) -> bool:
     if home and file_class is None:
         return False  # another persona's file, or one this pass does not know: left noted for its own pass
     if not path.is_symlink():
-        fault = _read_fault(path)
+        fault = read_fault(path)
         if fault is None:
             unreadable_marks.forget(path)
             return False
     else:
         fault = OSError(f"{path} is a link; it is not followed or replaced")  # reported, never touched
-        if path.exists() and _read_fault(path) is None:
+        if path.exists() and read_fault(path) is None:
             unreadable_marks.forget(path)
             return False
     if file_class in (None, FileClass.LEAVE, FileClass.OFFER) or path.is_symlink():
@@ -295,7 +312,7 @@ def _handle(persona_dir: Path, path: Path) -> bool:
 
 
 def _database_fault(path: Path) -> OSError | None:
-    """:func:`_read_fault` of a database, through SQLite's own read-only connection: closing a plain handle on a database this
+    """:func:`read_fault` of a database, through SQLite's own read-only connection: closing a plain handle on a database this
     process has open would drop SQLite's locks on it. The errors counted are ``integrity_retry``'s I/O ones; any other means
     the bytes were read, and damage is not this pass's."""
     try:
@@ -309,8 +326,8 @@ def _database_fault(path: Path) -> OSError | None:
     return None
 
 
-def _read_fault(path: Path) -> OSError | None:
-    """The one more read: None when the whole file reads, or it is gone or not a file; else the error."""
+def read_fault(path: Path) -> OSError | None:
+    """One read of the whole file: None when it reads, or it is gone or not a file; else the error."""
     try:
         found = stat_path(path)
         if found is None or not found.is_file:
@@ -411,7 +428,7 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
     """The change itself, locks held. None: the file reads again, or changed, so nothing is done. A None action: nothing could be
     put over it, the live file is as it was."""
     before = stat_path(path)
-    fault = _read_fault(path)
+    fault = read_fault(path)
     if before is None or fault is None:
         unreadable_marks.forget(path)
         return None
@@ -447,8 +464,52 @@ def _changed(path: Path, key: tuple[int, int, int]) -> bool:
 def _reset(path: Path) -> None:
     """A file of no persona: removed under its writers' lock, so the next read takes its default. No copy is kept (5.1)."""
     with file_lock(path, blocking=False) as held:
-        if not held or _read_fault(path) is None:
+        if not held or read_fault(path) is None:
             return
         delete_file(path)
     logger.warning("%s could not be read and was reset to its default", path)
     unreadable_marks.forget(path)
+
+
+#: Between a queue file's name and the tag of the rename that set it aside. The result ends neither in ``.jsonl`` nor in
+#: ``.jsonl.N``, so the passes that read or clean the persona folder leave it alone.
+QUEUE_LEFTOVER = ".unreadable-"
+
+
+def leftover_path(live: Path, tag: str) -> Path:
+    """The name ``live`` gets when it is set aside under ``tag``."""
+    return live.with_name(f"{live.name}{QUEUE_LEFTOVER}{tag}")
+
+
+def queue_leftovers(live: Path) -> dict[str, Path]:
+    """The files set aside from the queue file ``live``, by tag. A tag starts with its time, so sorted tags are oldest first."""
+    prefix = live.name + QUEUE_LEFTOVER
+    return {name[len(prefix) :]: live.parent / name for name in list_dir(live.parent) if name.startswith(prefix)}
+
+
+def move_queue_aside(persona_dir: Path, files: Sequence[Path]) -> bool:
+    """Set queue files that belong together aside, under one tag, when any of them cannot be read (2.3). The caller holds the
+    queue's lock. True: nothing unreadable is left under a live name. False: a rename failed (reported), and the ones already
+    renamed are renamed back where that works."""
+    faults = {path: fault for path in files if (fault := read_fault(path)) is not None}
+    if not faults:
+        return True
+    tag = f"{_filename_safe_timestamp(datetime.now(UTC))}-{uuid.uuid4().hex[:8]}"
+    moved: list[tuple[Path, Path]] = []
+    for path in files:
+        if stat_path(path) is None:
+            continue
+        aside = leftover_path(path, tag)
+        try:
+            replace_file(path, aside)  # atomic-write: ok -- a rename of a whole file, nothing is written
+        except OSError as exc:
+            report_io_fault(persona_dir, path, exc)
+            for live, gone in moved:
+                with contextlib.suppress(OSError):
+                    replace_file(gone, live)  # atomic-write: ok -- the rename undone
+            return False
+        moved.append((path, aside))
+    for path, aside in moved:
+        if path in faults:
+            report_io_fault(persona_dir, aside, faults[path])
+    return True

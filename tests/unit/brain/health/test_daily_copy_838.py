@@ -95,10 +95,12 @@ LOGS = (
     "initiate_audit.jsonl",
     "initiate_d_calls.jsonl",
     "d_calibration.jsonl",
+    "monologue_digest.jsonl",
+    "consolidation_quarantine.jsonl",
 )
 
 
-def test_each_of_the_six_logs_gets_a_copy(persona):
+def test_each_of_the_logs_gets_a_copy(persona):
     for name in LOGS:
         (persona / name).write_bytes(_body(ONE))
     run_daily_copies(persona)
@@ -179,10 +181,11 @@ _M_A, _M_B = _memory("m1", "first"), _memory("m1", "second")
         ("soul_audit.jsonl", [ONE, BAD, THREE], [], [ONE, THREE]),
         ("forgotten_memories.jsonl", [_M_A, _M_B], [_M_B], [_M_A, _M_B]),
         ("consolidation_archive.jsonl", [ONE, TWO], [BIG_INT, BAD], [ONE, TWO, BIG_INT]),
+        ("monologue_digest.jsonl", [ONE, TWO], [TWO, NEW], [ONE, TWO, NEW]),
     ],
     ids=[
         "emptied", "emptied-then-appended", "cut", "cut-then-grown", "missing", "line-taken-out", "line-damaged",
-        "one-of-two-equal", "bad-line-in-copy", "two-of-one-id", "unloadable-line-stays",
+        "one-of-two-equal", "bad-line-in-copy", "two-of-one-id", "unloadable-line-stays", "digest-line-lost",
     ],
 )
 def test_lost_records_are_put_back_and_the_old_copy_kept(persona, name, before, after, expected):

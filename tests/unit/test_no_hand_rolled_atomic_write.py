@@ -55,7 +55,9 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # finished, checked copy onto `<name>.bak1` (brain/health/db_copy.py, #838 step 20, spec 8.3). Plus one for the daily copy of a
 # log, which renames a finished, read-back copy into `backups/` (brain/health/daily_copy.py, #838 step 28, spec 7.7). Plus one
 # for the backup zips, which renames a finished, tested copy of a zip onto it (brain/health/backup_zip.py, #838 step 29, 7.9).
-EXPECTED_MARKERS = 19
+# Plus three for the queue files that cannot be read: the rename aside, its undo (brain/health/unreadable.py) and the finishing of
+# a half-moved pair (brain/memory/pending.py, #838 step 26b, spec 2.3).
+EXPECTED_MARKERS = 22
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

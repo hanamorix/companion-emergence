@@ -354,6 +354,10 @@ _MAY_IMPORT_REPORT = (
     "brain/engines/research_recovery.py",
     "brain/initiate/draft.py",
     "brain/kindled_link/identity.py",
+    # the queues rename a file they cannot read, and report it (spec 2.3)
+    "brain/engines/consolidation.py",
+    "brain/initiate/emit.py",
+    "brain/memory/pending.py",
 )
 
 

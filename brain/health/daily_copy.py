@@ -101,6 +101,8 @@ DAILY_COPY_LOGS: dict[str, _Log] = {
     "initiate_audit.jsonl": _Log("audit_id", "initiate_audit"),
     "initiate_d_calls.jsonl": _Log("d_call_id", None),
     "d_calibration.jsonl": _Log("candidate_id", None),
+    "monologue_digest.jsonl": _Log(None, None),
+    "consolidation_quarantine.jsonl": _Log(None, None),
 }
 
 
