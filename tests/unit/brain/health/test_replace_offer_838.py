@@ -125,7 +125,7 @@ def test_only_a_file_with_a_valid_backup_is_asked_about_and_a_yes_puts_it_back(p
         actions = [row["action"] for row in _rows(persona)]
         assert "replace_offered" in actions and "replace_answered" in actions
     else:
-        assert path.stat().st_ino in locked.inodes and _kept(persona) == []
+        assert locked.holds(path) and _kept(persona) == []
     assert _requests(persona) == []
 
 
@@ -160,7 +160,7 @@ def test_the_last_answer_for_a_file_wins_and_one_read_twice_does_no_harm(persona
     _answer(persona, "yes", "persona_config.json", stamp=1)
     _answer(persona, "no", "persona_config.json", stamp=2)
     answer_requests(persona)
-    assert path.stat().st_ino in locked.inodes and _state(persona, "persona_config.json") == "no"
+    assert locked.holds(path) and _state(persona, "persona_config.json") == "no"
 
     run_unreadable_pass(persona, at_start=True)
     for _ in range(2):
@@ -182,7 +182,7 @@ def test_an_app_killed_between_two_files_carries_the_answer_out_at_the_next_star
 
     with patch.object(unreadable, "save_bytes_atomic", killed), pytest.raises(KeyboardInterrupt):
         answer_requests(persona)
-    assert first.read_bytes() == GOOD and second.stat().st_ino in locked.inodes
+    assert first.read_bytes() == GOOD and locked.holds(second)
     assert _requests(persona) and _state(persona, "persona_config.json") == "ask"
 
     run_unreadable_pass(persona, at_start=True)
@@ -196,7 +196,7 @@ def test_a_yes_that_fails_stays_no_for_that_start_and_tells_the_user_until_close
 
     run_unreadable_pass(persona, at_start=True)
 
-    assert path.stat().st_ino in locked.inodes and _state(persona, "persona_config.json") == "no"
+    assert locked.holds(path) and _state(persona, "persona_config.json") == "no"
     [info] = question_notice.read(persona)["info"]
     assert info["file"] == "persona_config.json" and info["why"]
     _answer(persona, "close", "persona_config.json")
@@ -301,7 +301,7 @@ def test_a_failed_read_is_found_once_on_disk_and_a_start_only_asks(persona, lock
 
     # the data-loss file becomes a question; the others wait for a maintenance pass
     assert _state(persona, name) == ("ask" if name == "persona_config.json" else "found_once")
-    assert path.stat().st_ino in locked.inodes and _kept(persona) == []
+    assert locked.holds(path) and _kept(persona) == []
 
 
 def test_a_finder_that_meets_a_listed_file_changes_nothing(persona, locked):
@@ -351,7 +351,7 @@ def test_a_single_linked_file_is_only_reported(persona, locked, tmp_path, name):
     for at_start in (False, True):
         run_unreadable_pass(persona, at_start=at_start)
 
-    assert (persona / name).is_symlink() and target.stat().st_ino in locked.inodes and _state(persona, name) == "found_once"
+    assert (persona / name).is_symlink() and locked.holds(target) and _state(persona, name) == "found_once"
     assert (persona / "heartbeats.log.jsonl").exists()
 
 

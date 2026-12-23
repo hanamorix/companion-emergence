@@ -47,16 +47,18 @@ def persona(home):
 
 
 class Locked:
-    """Every read open of a named file fails with PermissionError while the file holds the same inode (so a replacement reads)."""
+    """Every read open of a named file fails with PermissionError while the file holds the same inode (so a replacement reads),
+    under its own name or one that starts with it (a file moved aside). The name is compared too because a file system gives a
+    deleted file's inode to the next new file, such as the question notice."""
 
     def __init__(self, monkeypatch):
-        self.inodes: set[int] = set()
+        self.files: set[tuple[int, str]] = set()
         real_open = builtins.open
 
         def guarded(file, mode="r", *args, **kwargs):
             if "r" in mode and "+" not in mode and not isinstance(file, int):
                 with contextlib.suppress(FileNotFoundError):
-                    if Path(file).stat().st_ino in self.inodes:
+                    if self.holds(Path(file)):
                         raise PermissionError(13, "locked", str(file))
             return real_open(file, mode, *args, **kwargs)
 
@@ -64,10 +66,14 @@ class Locked:
         monkeypatch.setattr(io, "open", guarded)
 
     def lock(self, path: Path) -> None:
-        self.inodes.add(path.stat().st_ino)
+        self.files.add((path.stat().st_ino, path.resolve().name))
 
     def unlock(self) -> None:
-        self.inodes.clear()
+        self.files.clear()
+
+    def holds(self, path: Path) -> bool:
+        inode = path.stat().st_ino
+        return any(inode == held and path.resolve().name.startswith(name) for held, name in self.files)
 
 
 @pytest.fixture

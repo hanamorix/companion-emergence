@@ -407,8 +407,11 @@ def test_cr4_heal_and_restore_never_touch_a_file_they_could_not_read(
         _heal_in(tmp_path, p, dict, _policy(policy))
     monkeypatch.undo()
     assert exc.value.kind == "io"
-    assert _listing(tmp_path, ignore_alarm_log=True) == before and not (tmp_path / "damaged_files").exists()
-    # the one thing the persona folder gains: the file could not be read, reported once (#838 6.1)
+    after = _listing(tmp_path, ignore_alarm_log=True)
+    notice = (dev_constants.QUESTION_NOTICE_FILENAME, dev_constants.QUESTION_NOTICE_FILENAME + ".lock")
+    assert {name: data for name, data in after.items() if name not in notice} == before
+    assert not (tmp_path / "damaged_files").exists()
+    # what the persona folder gains: the question notice (#838 6.5), and one report that the file could not be read (#838 6.1)
     assert [(a["file"], a["kind"], a["action"]) for a in _alarm_rows(tmp_path)] == [("state.json", "io_fault", "alarmed_unrecoverable")]
 
 
