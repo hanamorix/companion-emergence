@@ -21,6 +21,7 @@ from pathlib import Path
 
 from brain import dev_constants, prompt_strings
 from brain.bridge import cli_throttle as _default_throttle
+from brain.health.anomaly import BrainIntegrityError
 from brain.health.json_io import append_jsonl, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.state_compat import from_known_fields
@@ -143,8 +144,9 @@ def peer_trust(persona_dir: Path, peer_id: str) -> float:
             return get_relationship_state(store, peer_id).trust_score
         finally:
             store.close()
-    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:  # json-io: ok -- #838 6.4
-        # This runs inside the engine's catch-up, where an exception would fail the whole catch-up.
+    except (sqlite3.Error, OSError, ValueError, TypeError, BrainIntegrityError) as exc:  # json-io: ok -- #838 6.4
+        # This runs inside the engine's catch-up, where an exception would fail the whole catch-up. BrainIntegrityError: the
+        # link store is damaged, or every open is refused while a database is (#838 spec 6.4).
         log.warning("peer_trust: could not read trust for a peer: %s", exc)
         return 0.0
 
