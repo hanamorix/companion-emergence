@@ -23,7 +23,7 @@ note's state to "failed" and is tried again at ``dev_constants.DATABASE_REPAIR_R
 database is changed, the repair asks whether all that it will move aside can be moved; behind a folder that is a link leading
 outside the persona folder it cannot, and then nothing of that database changes. With such a folder, or a database nothing can
 be read of, the note says "cannot be read or fixed" and the repair ends (the next start or first open tries again); no new
-empty database takes the place of such a one.
+empty database takes the place of such a one. A ``hebbian.db`` that is gone is not one of them (build answer B53).
 
 The temp files (``<name>.restore.tmp``) are made by the attempt and consumed by its renames. No failure removes them (only a
 folder in the way of a change log does, before anything is swapped): a temp that is left says that its group's swap is not known
