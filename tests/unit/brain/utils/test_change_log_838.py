@@ -513,6 +513,7 @@ def _without_counter(persona: Path, name: str) -> Path:
     ids=["held", "read-only", "full-disk", "disk-error"],
 )
 @pytest.mark.parametrize("name", list(_STORES), ids=["memories", "links"])
+@pytest.mark.large_grid(reason="#838 step 21e asks for both stores held, full, with a disk error and read-only", ids=8)
 def test_a_store_that_cannot_take_its_counter_does_not_open_and_the_health_check_says_why(
     requires_symlinks, tmp_path, monkeypatch, name, arrange, failure, rows, finding
 ):
