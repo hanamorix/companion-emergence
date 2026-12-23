@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,9 @@ import pytest
 from brain import cli as brain_cli
 from brain.migrator import emergence_kit
 from brain.migrator.cli import build_parser
+from tests.dry_run_support import folder_listing
+
+_snapshot = partial(folder_listing, dir_times=True)  # every name, byte and time of a source folder
 
 _BROKEN = b"{broken"
 _WHEN = "2024-01-01T00:00:00+00:00"
@@ -49,14 +53,6 @@ def _old_app(src: Path) -> Path:
     np.save(data / "connection_matrix.npy", np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float32))
     _put(data / "hebbian_state.json", {})
     return data
-
-
-def _snapshot(src: Path) -> dict[str, tuple[int, bytes | None]]:
-    """Every name under ``src`` with its time and, for a file, its bytes."""
-    return {
-        str(p.relative_to(src)): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
-        for p in (src, *src.rglob("*"))
-    }
 
 
 def _migrate(input_dir: Path, *extra: str) -> int:
@@ -282,7 +278,7 @@ def test_damaged_kit_memories_stop_the_import(tmp_path, home, capsys, name, cont
         (_BROKEN, "malformed"),
         ({"crystallizations": [{"id": "c1"}, "x", {"id": "c2", "moment": "m", "resonance": float("inf")}]}, "2 entries"),
         ({"crystallizations": {"a": 1}}, "1 "),
-        (None, "io: "),
+        (None, "io: [Errno"),
     ],
     ids=["damaged", "entries", "not-a-list", "unreadable"],
 )

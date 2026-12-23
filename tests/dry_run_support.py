@@ -18,14 +18,15 @@ DAMAGED_BYTES = b"{ this is not json"
 _BRAIN_ENGINES = Path(__file__).resolve().parents[1] / "brain" / "engines"
 
 
-def folder_listing(root: Path) -> list[tuple[str, int, bytes | None, int | None]]:
+def folder_listing(root: Path, *, dir_times: bool = False) -> list[tuple[str, int, bytes | None, int | None]]:
     """Every name under ``root`` with, for a file, its size, bytes and ``st_mtime_ns``: two equal listings mean nothing was added,
-    removed or changed (a directory is listed by name only). Names are spelled with ``/`` on every OS."""
+    removed or changed (a directory is listed by name only; with ``dir_times`` also by its ``st_mtime_ns``, ``root`` itself
+    included, so a file made and removed again shows). Names are spelled with ``/`` on every OS."""
     out: list[tuple[str, int, bytes | None, int | None]] = []
-    for p in sorted(root.rglob("*")):
+    for p in sorted([root, *root.rglob("*")] if dir_times else root.rglob("*")):
         rel = p.relative_to(root).as_posix()
         if p.is_dir():
-            out.append((rel, -1, None, None))
+            out.append((rel, -1, None, p.stat().st_mtime_ns if dir_times else None))
         else:
             st = p.stat()
             out.append((rel, st.st_size, p.read_bytes(), st.st_mtime_ns))

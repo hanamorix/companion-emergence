@@ -3,7 +3,8 @@
 Main's rule: a migration never WIDENS what a caller swallows. Each reader below is in the mode the site map
 gives it (DEFAULT: a handler swallowed an I/O fault before; CONTENT: only bad content falls back; HEAL: the two
 budget files; RAISE: an import source, left as it is, whose damage and I/O faults both raise). A directory where
-the file should be is an I/O fault on every platform. Writers: the file parses back with the stdlib, a second save replaces it, no temp file is left.
+the file should be is an I/O fault on every platform. Writers: the file parses back with the stdlib, a second save
+replaces it, no temp file is left.
 Each test calls the REAL function on a ``tmp_path``. Nothing here touches a persona directory.
 """
 
