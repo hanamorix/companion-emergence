@@ -103,7 +103,8 @@ def _change(persona: Path, operation: str) -> None:
 
 
 def _copies(persona: Path, folder: Path, kind: str) -> None:
-    """The pair's copies: verified, none yet, or a memories copy that fails its check (garbage, or a short index only)."""
+    """The pair's copies: verified, none yet, a memories copy that fails its check (garbage, or a short index only), or one
+    that cannot be read (a folder in its place)."""
     if kind == "none":
         return
     assert db_copy.copy_databases(persona)
@@ -111,6 +112,9 @@ def _copies(persona: Path, folder: Path, kind: str) -> None:
         (persona / "memories.db.bak1").write_bytes(b"not a database " * 400)
     elif kind == "short":
         _page(persona / "memories.db.bak1", "sqlite_autoindex_memories_1", _empty_index_page(folder))
+    elif kind == "unreadable":
+        (persona / "memories.db.bak1").unlink()
+        (persona / "memories.db.bak1").mkdir()
 
 
 @pytest.mark.parametrize(
@@ -127,6 +131,7 @@ def _copies(persona: Path, folder: Path, kind: str) -> None:
         pytest.param("idx_memories_type", "insert", "first", "none", False, id="short-index-no-copy"),
         pytest.param("idx_memories_type", "insert", "later", "garbage", False, id="short-index-copy-garbage"),
         pytest.param("idx_memories_type", "insert", "later", "short", False, id="short-index-copy-short"),
+        pytest.param("idx_memories_type", "insert", "later", "unreadable", False, id="short-index-copy-unreadable"),
         pytest.param("memories", "delete", "later", "verified", True, id="table-delete"),
         pytest.param("memories", "delete", "later", "none", False, id="table-delete-no-copy"),
         pytest.param("memories", "delete-and-update", "later", "verified", True, id="delete-and-change"),
@@ -143,7 +148,7 @@ def test_a_lost_page_of_the_pair_is_damage_or_mended(
     _remember(persona, "other")
     _copies(persona, tmp_path, copies)
     copy = persona / "memories.db.bak1"
-    copy_bytes = copy.read_bytes() if copy.exists() else None
+    copy_bytes = copy.read_bytes() if copy.is_file() else None
     before_rows = _memories(persona)
     old_page = _page(persona / "memories.db", lost)
     _change(persona, operation)
@@ -174,7 +179,7 @@ def test_a_lost_page_of_the_pair_is_damage_or_mended(
     if damage:
         assert _memories(persona) == after_rows and _mends(persona) == []
     else:
-        assert _mends(persona) == ["memories.db"] and (copy.read_bytes() if copy.exists() else None) == copy_bytes
+        assert _mends(persona) == ["memories.db"] and (copy.read_bytes() if copy.is_file() else None) == copy_bytes
         # accepted (B42, B43): a delete that the table lost is back, and the other row of that page is at its old value
         assert _memories(persona) == (before_rows if operation.startswith("delete") else after_rows)
 
@@ -279,7 +284,7 @@ def _lost_after_a_new_work(persona: Path, lost: str, *, copied: bool = False) ->
     _work(store, "apple")
     if copied:
         _remember(persona, "old")
-        assert db_copy.copy_databases(persona)
+        assert db_copy.copy_databases(persona) and (persona / "works.db.bak1").is_file()
     old_page = _page(path, lost)
     _work(store, "zebra")
     _page(path, lost, old_page)
