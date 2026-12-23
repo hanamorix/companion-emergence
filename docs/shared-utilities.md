@@ -67,6 +67,8 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `replace_file` | brain/utils/file_ops.py:95 | `os.replace` of a file or folder with the transient-failure retry. |
 | `delete_file` | brain/utils/file_ops.py:100 | Delete a file with the retry; a missing file is not an error, a failure that persists raises, a folder raises IsADirectoryError at once on every system (never retried). |
 | `delete_tree` | brain/utils/file_ops.py:121 | Delete a folder and its content with the retry; a missing folder is not an error; a file or a symbolic link is refused, never followed. |
+| `make_dirs` | brain/utils/file_ops.py | Make a folder and its missing parents if it is not there; a file in the way raises. |
+| `is_writable` | brain/utils/file_ops.py | Whether this process may write a path (True when it is not there); for a caller that must know before SQLite opens a file read-only. |
 | `list_dir` | brain/utils/file_ops.py:131 | The sorted names of the entries in a folder; a missing folder is `[]` and is not created. |
 | `PathStat` (class) | brain/utils/file_ops.py:139 | One `os.stat` of a path: inode, mtime_ns, size, is_file, is_dir, and a `key` property equal to stat_key. |
 | `stat_path` | brain/utils/file_ops.py:154 | One `os.stat` of a path as a PathStat, or None if the path is missing; any other OSError raises. The accessor for exists, size, file-or-folder, the permission bits (`mode`) and a cache's currency key. |
@@ -125,7 +127,12 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `OpenProfile` (class) | brain/utils/sqlite_open.py:82 | Settings that differ per store: busy timeout and WAL-failure policy. |
+| `OpenProfile` (class) | brain/utils/sqlite_open.py:82 | Settings that differ per store: busy timeout, journal mode and WAL-failure policy, autocommit, read-only, and `record_changes` (change log and compare at open, #838 spec 8.4, 8.6). |
+| `PAIR_DATABASES` | brain/utils/sqlite_open.py | `memories.db` and `hebbian.db`: recorded, compared, copied and restored together. |
+| `unrecorded_transaction` | brain/utils/sqlite_open.py | One write transaction with no recording trigger and no change log, for a layout change whose filling is worked out from the rows themselves (#838 spec 8.4, the peak column). |
+| `is_lock_error` | brain/utils/sqlite_open.py | True when a SQLite error says someone else held a database (busy or locked). |
+| `stored_counter` | brain/utils/sqlite_open.py | The change counter held in a database file, read with no write. |
+| `clear_change_log` | brain/utils/sqlite_open.py | Delete a database's change-log rows up to the counter stored in its published copy (#838 spec 8.3); a failure is reported, never raised. |
 | `close_on_error` | brain/utils/sqlite_open.py:102 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
 | `check_integrity` | brain/utils/sqlite_open.py:121 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
 | `DatabaseFile` (class) | brain/utils/sqlite_open.py:136 | What `database_file_state` found: `PRESENT`, `NEW` or `EMPTIED`. |

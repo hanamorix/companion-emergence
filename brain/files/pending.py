@@ -74,7 +74,7 @@ def _read(p: Path) -> dict | None:
     per interval by brain.health.json_io (#367), since it drops out of every listing. Writers replace the
     file atomically, so a reader never sees a half-written record; on Windows the module retries a transient
     PermissionError while a replace runs before it reports."""
-    return read_json(p, default=lambda: None, expect=dict)
+    return read_json(p, default=dict, expect=dict) or None
 
 
 def get(persona_dir: Path, rid: str) -> dict | None:

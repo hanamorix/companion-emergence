@@ -12,19 +12,22 @@ connected to: with a copy it is damaged, reported (``sqlite_integrity_fail``), a
 neither copy is replaced; with no copy it is a database not filled yet. The job only reports: the stop and the repair are a later
 build step.
 
-The job writes copies and nothing else: no restore reads them yet. A failure (a backup, a check, a publish, a file that cannot be
-looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its persona-relative path, so it counts
-toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer B5 Q4). A failed backup or check,
-and a discarded pair, keep the old copy and record; a publish or record write that fails part way can leave the empty record and
-one new copy.
+Once the pair and its record are published, each of the two change logs is cleared up to the counter stored in that database's
+new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported there and the copy stands.
+
+The job writes copies and clears those logs, and nothing else: no restore reads either yet. A failure (a backup, a check, a
+publish, a file that cannot be looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its
+persona-relative path, so it counts toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer
+B5 Q4). A failed backup or check, and a discarded pair, keep the old copy and record; a publish or record write that fails part way
+can leave the empty record and one new copy.
 
 Accepted edges (#838 step 20, P4):
 - [s20 E1] ``Connection.backup`` retries a locked source without a bound (``sqlite_open``'s module docstring), so a stuck holder
   stalls the supervisor thread.
 - [s20 E2] a read-only open cannot roll back a hot journal (``known_names.db``, journal mode DELETE): the copy fails and is
   reported, and the next run after a writer opened the file copies it.
-- [s20 E3] the pair record holds no counter until change recording adds one (spec 8.4), so sizes alone cannot tell a mixed pair
-  from the pair a record names; the empty record written before the first publish keeps a half-published pair unnamed.
+- [s20 E3] nothing checks a pair against its record yet (the restore is a later step); the empty record written before the first
+  publish keeps a half-published pair unnamed.
 - [s20 E4] a read-only open of a cleanly closed WAL database leaves empty ``-wal`` and ``-shm`` files until its next writer closes.
 - [s20 E5] the edges of the empty-or-missing test (``sqlite_open.database_file_state``).
 """
@@ -47,21 +50,22 @@ from brain.memory.embedding_backfill import LEGACY_EMBEDDINGS_DB_FILENAME
 from brain.utils.damaged_files import is_skipped_dir_name, relative_to_persona
 from brain.utils.file_ops import replace_file, stat_path
 from brain.utils.sqlite_open import (
+    PAIR_DATABASES,
     DatabaseFile,
     check_database_file,
+    clear_change_log,
     copy_database,
     database_copy_path,
     database_file_state,
     open_copy_source,
     remove_database_files,
+    stored_counter,
 )
 from brain.utils.time import iso_utc
 from brain.works.location import retire_guard
 
 logger = logging.getLogger(__name__)
 
-# The two databases restored together (spec 8.3, S14).
-_PAIR = ("memories.db", "hebbian.db")
 # Content-addressed uploads: no database lives there, and the walk would be long on a large persona (spec 8.2).
 _BLOB_DIRS = frozenset({"images", "files"})
 _FAILURES = (sqlite3.Error, OSError, BrainIntegrityError)
@@ -96,7 +100,7 @@ def copy_databases(persona_dir: Path, should_stop: Callable[[], bool] | None = N
     and when one member is emptied or cannot be looked at, neither is copied."""
     stopping = should_stop if should_stop is not None else (lambda: False)
     databases = database_files(persona_dir)
-    pair = [persona_dir / name for name in _PAIR]
+    pair = [persona_dir / name for name in PAIR_DATABASES]
     pair_kept = True
     handled: list[Path] = []
     if all(db in databases for db in pair) and not stopping():
@@ -219,7 +223,7 @@ def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
             _accept_copy(temp, at)
         record_path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
         record = {
-            db.name: {"copied_at": when, "size": stat_path(temp).size}
+            db.name: {"copied_at": when, "size": stat_path(temp).size, "counter": stored_counter(temp)}
             for db, temp, when in zip(pair, temps, copied_at, strict=True)
         }
         at = pair[0]
@@ -230,6 +234,9 @@ def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
         write_json(record_path, record)  # last
     except _FAILURES as exc:
         _report(persona_dir, at, exc)
+    else:  # only when the whole pair is published: up to each copy's own counter, never the live one
+        for db in pair:
+            clear_change_log(db, record[db.name]["counter"])
     finally:
         for temp in temps:
             remove_database_files(temp)

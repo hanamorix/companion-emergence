@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
+from brain.utils import sqlite_open
 
 # Pragmas that read or version the schema; a migration issues them once per table or column.
 SCHEMA_PRAGMAS = frozenset(
@@ -209,12 +210,13 @@ def install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Recorder:
     real_connect = sqlite3.connect
 
     def connect(*args, **kwargs):
-        kwargs.pop("factory", None)
+        # trace on top of the class the open asked for, if it asked for one
+        base = kwargs.pop("factory", sqlite3.Connection)
         kw = {k: rec.norm(v) if isinstance(v, (str, Path)) else v for k, v in kwargs.items()}
         if "timeout" not in kw and len(args) < 2:
             kw["timeout"] = 5.0
         rec.connects.append({"args": [rec.norm(a) for a in args], "kwargs": kw})
-        conn = real_connect(*args, factory=cls, **kwargs)
+        conn = real_connect(*args, factory=type(cls.__name__, (cls, base), {}), **kwargs)
         rec.conns.append(conn)
         return conn
 
@@ -307,6 +309,10 @@ def run_case(kind, target, integrity, tmp_path, monkeypatch, *, configure=None, 
             configure(rec)
         return rec
 
+    # Change recording (#838) adds its own statements to the two recorded stores' opens; these snapshots pin the sequence every
+    # store shares, so it is left out here (`test_change_log_838.py` covers it).
+    monkeypatch.setattr(sqlite_open, "_start_change_recording", lambda conn, db_path, **_: None)
+    monkeypatch.setattr(sqlite_open, "_schema_version", lambda conn: None)
     rec, conn, error = open_store(kind, path, integrity, getter)
     return rec, conn, error
 

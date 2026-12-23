@@ -152,6 +152,12 @@ def delete_tree(path: str | Path) -> None:
     retry_transient(_remove_tree, path)
 
 
+def is_writable(path: str | Path) -> bool:
+    """Whether this process may write ``path``; True for a path that is not there (there is nothing to be refused yet). SQLite
+    opens a file it may not write as read-only and says so only at the first write, so a caller that must know looks first."""
+    return stat_path(path) is None or os.access(path, os.W_OK)
+
+
 def list_dir(folder: str | Path) -> list[str]:
     """The names of the entries in ``folder``, sorted. A missing folder is ``[]`` and is not created; any other error raises."""
     try:

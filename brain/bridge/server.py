@@ -2033,10 +2033,9 @@ def build_app(
         patterns = read_learned_patterns(persona_dir)
         _maturity_order = {"known": 0, "forming": 1, "immature": 2, "falsified": 3}
         patterns_sorted = sorted(patterns, key=lambda p: _maturity_order.get(p.maturity, 99))
-        backfill = None
         backfill = read_json(
-            persona_dir / "attunement" / "backfill_state.json", default=lambda: None
-        )  # missing, corrupt or unreadable: None
+            persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict
+        ) or None  # missing, corrupt or unreadable: None
         return {
             "current_read": asdict(current) if current else None,
             "learned_patterns": [asdict(p) for p in patterns_sorted],

@@ -1,4 +1,5 @@
-"""#838 step 20 (spec 8.2, 8.3; acceptance A-10, A-13, A-38; build answer B5 Q4): the hourly database copy and the pair record.
+"""#838 steps 20 and 22 (spec 8.2, 8.3; acceptance A-10, A-13, A-38, A-40; build answers B5 Q4, B17): the hourly database copy, the
+pair record and the clearing of the change logs.
 
 Synthetic databases only. Every database holds one table ``t``; a writer connection is left open where a test needs rows that are
 still in the write-ahead log.
@@ -8,6 +9,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -129,6 +132,8 @@ def test_every_database_gets_a_checked_copy_and_the_pair_is_recorded(persona, wr
     writers.append(writer)
     writer.execute("PRAGMA wal_autocheckpoint = 0")
     writer.execute("INSERT INTO t VALUES ('only in the log')")
+    writer.execute("CREATE TABLE change_counter (id INTEGER PRIMARY KEY, seq INTEGER)")
+    writer.execute("INSERT INTO change_counter VALUES (1, 7)")
     for suffix in ("", "-wal"):
         (persona / f"crystallizations.db.bak1.tmp{suffix}").write_bytes(b"left by a killed run")
 
@@ -139,6 +144,8 @@ def test_every_database_gets_a_checked_copy_and_the_pair_is_recorded(persona, wr
         assert _values(_bak(persona, name)) == expected, name
     record = _record(persona)
     assert sorted(record) == ["hebbian.db", "memories.db"]
+    # each copy's change counter: the number the copied file holds, 0 for one that was never recorded
+    assert (record["memories.db"]["counter"], record["hebbian.db"]["counter"]) == (7, 0)
     for name, entry in record.items():
         assert entry["size"] == _bak(persona, name).stat().st_size
         assert entry["copied_at"].endswith("Z")
@@ -481,3 +488,207 @@ def test_the_supervisor_schedules_the_copy_hourly(persona, monkeypatch):
     with pytest.raises(_BuiltError):
         supervisor.run_folded(threading.Event(), persona_dir=persona, provider=FakeProvider(), event_bus=EventBus())
     assert seen["db_copy_interval_s"] == 3600.0
+
+
+# #838 step 22 (spec 8.3; acceptance A-13, A-40): each good copy of the pair clears the two change logs.
+
+# A process whose change log cannot be used (no folder can be made for it), so it counts and does not record. It writes one row
+# for each line it is sent and answers when the row is committed.
+_UNRECORDED_PROCESS = """
+import sys
+from brain.utils import sqlite_open
+
+def refuse(folder):
+    raise PermissionError(13, "not writable", str(folder))
+
+sqlite_open.make_dirs = refuse
+profile = sqlite_open.OpenProfile(5.0, record_changes=True)
+conn = sqlite_open.open_store_connection(sys.argv[1], caller="test", integrity_check=False, profile=profile)
+for line in sys.stdin:
+    conn.execute("INSERT INTO t VALUES (?)", (line.strip(),))
+    conn.commit()
+    print("done", flush=True)
+"""
+
+
+def _recording(path: Path) -> sqlite3.Connection:
+    profile = sqlite_open.OpenProfile(5.0, record_changes=True)
+    return sqlite_open.open_store_connection(path, caller="test", integrity_check=False, profile=profile)
+
+
+def _insert(conn: sqlite3.Connection, value: str) -> None:
+    conn.execute("INSERT INTO t VALUES (?)", (value,))
+    conn.commit()
+
+
+def _log_file(persona: Path, stem: str) -> Path:
+    return persona / dev_constants.CHANGE_LOG_DIRNAME / f"{stem}_changes.db"
+
+
+def _log_query(persona: Path, stem: str, sql: str) -> list:
+    with closing(sqlite3.connect(_log_file(persona, stem))) as conn:
+        return [row[0] for row in conn.execute(sql)]
+
+
+def _logged(persona: Path, stem: str) -> list[int]:
+    return _log_query(persona, stem, f"SELECT seq FROM {stem}_changes ORDER BY seq")
+
+
+def _highest(persona: Path, stem: str) -> list[int]:
+    return _log_query(persona, stem, f"SELECT seq FROM sqlite_sequence WHERE name = '{stem}_changes'")
+
+
+def _recorded_pair(persona: Path) -> None:
+    """Three logged changes of memories.db and five of hebbian.db."""
+    for stem, changes in (("memories", 3), ("hebbian", 5)):
+        _make(persona / f"{stem}.db", "never logged")
+        with closing(_recording(persona / f"{stem}.db")) as conn:
+            for n in range(changes):
+                _insert(conn, f"logged {n}")
+
+
+def test_a_good_copy_clears_each_log_up_to_the_counter_that_copy_holds(persona, monkeypatch):
+    _recorded_pair(persona)
+    real = db_copy.write_json
+    writes: list[dict] = []
+
+    def write_then_change(path, data):
+        real(path, data)
+        writes.append(data)
+        if len(writes) == 2:  # the record is written, the logs are not yet cleared
+            with closing(_recording(persona / "memories.db")) as conn:
+                _insert(conn, "after the copy")
+
+    monkeypatch.setattr(db_copy, "write_json", write_then_change)
+
+    assert db_copy.copy_databases(persona) is True
+
+    assert sqlite_open.stored_counter(persona / "memories.db") == 4
+    assert (_logged(persona, "memories"), _logged(persona, "hebbian")) == ([4], [])
+    assert (_highest(persona, "memories"), _highest(persona, "hebbian")) == ([4], [5])
+    for stem in ("memories", "hebbian"):
+        _recording(persona / f"{stem}.db").close()  # the compare at open
+    assert _rows(persona) == []
+
+
+@pytest.mark.parametrize("how", ["check", "publish", "record", "commit between", "lone member"])
+def test_nothing_is_cleared_unless_the_whole_pair_is_published(persona, monkeypatch, how):
+    _recorded_pair(persona)
+    stems = ["memories", "hebbian"]
+    if how == "check":
+
+        def check(path, *, caller):
+            raise BrainIntegrityError(str(path), "row 1 missing from index")
+
+        monkeypatch.setattr(db_copy, "check_database_file", check)
+    elif how == "publish":
+        real_replace = db_copy.replace_file
+
+        def replace(src, dst):
+            if Path(dst).name == "hebbian.db.bak1":
+                raise PermissionError("held open")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(db_copy, "replace_file", replace)
+    elif how == "record":
+        real_write = db_copy.write_json
+
+        def write(path, data):
+            if data:
+                raise PermissionError("held open")
+            real_write(path, data)
+
+        monkeypatch.setattr(db_copy, "write_json", write)
+    elif how == "commit between":
+        real_copy = db_copy.copy_database
+
+        def copy_then_commit(source, dest):
+            real_copy(source, dest)
+            if Path(dest).name == "memories.db.bak1.tmp":
+                _commit(persona / "memories.db", "during the copy")
+
+        monkeypatch.setattr(db_copy, "copy_database", copy_then_commit)
+    else:
+        (persona / "hebbian.db").unlink()
+        stems = ["memories"]
+
+    db_copy.copy_databases(persona)
+
+    assert _logged(persona, "memories") == [1, 2, 3]
+    if "hebbian" in stems:
+        assert _logged(persona, "hebbian") == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("fault", ["held by a writer", "read only", "not a database"])
+def test_a_log_that_cannot_be_cleared_is_reported_once_and_the_copy_stands(persona, monkeypatch, writers, fault):
+    _recorded_pair(persona)
+    log = _log_file(persona, "memories")
+    if fault == "held by a writer":
+        monkeypatch.setattr(dev_constants, "SQLITE_STORE_BUSY_TIMEOUT_S", 0.05)
+        holder = sqlite3.connect(log, isolation_level=None)
+        writers.append(holder)
+        holder.execute("BEGIN IMMEDIATE")
+    elif fault == "read only":
+        log.chmod(0o444)
+    else:
+        log.write_bytes(b"not a database " * 400)
+
+    assert db_copy.copy_databases(persona) is True
+    assert db_copy.copy_databases(persona) is True
+    log.chmod(0o644)
+
+    assert _record(persona)["memories.db"]["counter"] == 3
+    assert _values(_bak(persona, "memories.db"))[-1] == "logged 2"
+    assert _logged(persona, "hebbian") == []
+    (row,) = _rows(persona)
+    assert (row["kind"], row["file"]) == ("io_fault", "change_log/memories_changes.db")
+    assert "could not be cleared" in row["detail"]
+
+
+def test_a_recording_and_an_unrecorded_process_keep_their_break_through_a_copy_and_a_clearing(persona):
+    _recorded_pair(persona)
+    db = persona / "memories.db"
+    command = [sys.executable, "-c", _UNRECORDED_PROCESS, str(db)]
+    with (
+        closing(_recording(db)) as recording,
+        subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as other,
+    ):
+
+        def unrecorded(value: str) -> None:
+            other.stdin.write(value + "\n")
+            other.stdin.flush()
+            assert other.stdout.readline() == "done\n"
+
+        _insert(recording, "4")
+        unrecorded("6")
+        _insert(recording, "7")
+        assert db_copy.copy_databases(persona) is True
+        assert _logged(persona, "memories") == []
+        _insert(recording, "8")
+        unrecorded("10")
+        _insert(recording, "11")
+        other.stdin.close()
+        assert other.wait(timeout=60) == 0
+
+    assert _record(persona)["memories.db"]["counter"] == 7
+    assert _logged(persona, "memories") == [8, 11]  # the change without a row is still a break
+    _recording(db).close()  # the compare at open: a cleared log is not read as behind the database, or ahead of it
+    (row,) = _rows(persona)  # only the report of the process that could not record
+    assert (row["kind"], row["file"]) == ("io_fault", "change_log/memories_changes.db")
+    assert "not writable" in row["detail"]
+
+
+@pytest.mark.parametrize("prepared", [None, b""], ids=["no log file", "a log never prepared"])
+def test_a_database_with_no_log_rows_has_nothing_to_clear(persona, prepared):
+    for name in ("memories.db", "hebbian.db"):
+        _make(persona / name, "never recorded")
+    log = _log_file(persona, "memories")
+    if prepared is not None:
+        log.parent.mkdir()
+        log.write_bytes(prepared)
+
+    assert db_copy.copy_databases(persona) is True
+
+    assert _rows(persona) == []
+    assert (log.read_bytes() if log.exists() else None) == prepared
+    assert log.parent.exists() is (prepared is not None)

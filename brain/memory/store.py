@@ -32,7 +32,7 @@ import numpy as np
 from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
-from brain.utils.sqlite_open import OpenProfile, open_store_connection
+from brain.utils.sqlite_open import OpenProfile, open_store_connection, unrecorded_transaction
 from brain.utils.time import lenient_utc
 
 if TYPE_CHECKING:
@@ -1084,12 +1084,12 @@ def _ordering_sql(sql: str) -> str:
 
 
 def memories_profile() -> OpenProfile:
-    """The open profile of memories.db: the long busy timeout (S48, S58).
+    """The open profile of memories.db: the long busy timeout (S48, S58), and every row change recorded (#838 spec 8.4).
 
     Built on every open, not once at import, because the constant is read at each
     construction (tests and tuning change it).
     """
-    return OpenProfile(busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S)
+    return OpenProfile(busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S, record_changes=True)
 
 
 class BacklogRow(NamedTuple):
@@ -1126,6 +1126,35 @@ class MemoryStore:
             setup=self._finish_open,
         )
 
+    def _add_peak_column(self, conn: sqlite3.Connection, *, seed: bool) -> None:
+        """Add ``peak_emotion_intensity`` and fill it from each row's current intensities, in one transaction that records
+        nothing (#838 spec 8.4, "The peak column"): both happen or neither, and a database that cannot be written fails the
+        open, so the next open does both. Column existence is the marker that the fill was done (v0.0.33 Track 3).
+
+        Accepted edge (#838 B21, P4): with room on the disk to add the column but not to fill it, the store does not open
+        until both can be done.
+
+        ``seed`` is False for an old layout with no ``emotions_json`` (v0.0.12 has ``emotions``): its rows keep 0.0.
+        Intensities already erased by the pre-v0.0.32 stub decay are unrecoverable and keep 0.0 too (spec D4). A row whose
+        own data cannot be read keeps 0.0: it must not fail every open."""
+        with unrecorded_transaction(conn):
+            # looked at again under the write lock: another process may have added it meanwhile
+            if "peak_emotion_intensity" in {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}:
+                return
+            conn.execute("ALTER TABLE memories ADD COLUMN peak_emotion_intensity REAL NOT NULL DEFAULT 0.0")
+            if not seed:
+                return
+            # read as bytes and by rowid, so that text that is not UTF-8 cannot fail the read
+            for row in conn.execute("SELECT rowid, CAST(emotions_json AS BLOB) AS emotions FROM memories").fetchall():
+                try:
+                    emotions = json.loads(row["emotions"]) or {}
+                    values = [float(v) for v in emotions.values() if isinstance(v, (int, float))]
+                except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                    continue
+                values = [v for v in values if not math.isnan(v)]  # NaN is stored as NULL, which the column refuses
+                if values:
+                    conn.execute("UPDATE memories SET peak_emotion_intensity = ? WHERE rowid = ?", (max(values), row["rowid"]))
+
     def _finish_open(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
         self._conn.row_factory = sqlite3.Row
@@ -1145,37 +1174,7 @@ class MemoryStore:
                 "ALTER TABLE memories ADD COLUMN recall_count REAL NOT NULL DEFAULT 0"
             )
         if "peak_emotion_intensity" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN peak_emotion_intensity "
-                "REAL NOT NULL DEFAULT 0.0"
-            )
-            # One-time seed from current intensities (column-existence is the
-            # marker; v0.0.33 Track 3). Intensities already erased by the
-            # pre-v0.0.32 stub decay are unrecoverable — those rows keep an
-            # honest 0.0 (spec D4). Fail-soft wholesale: old schemas (e.g.
-            # v0.0.12) use ``emotions`` not ``emotions_json`` — skip seeding
-            # entirely if the column is absent; rows keep DEFAULT 0.0.
-            if "emotions_json" in existing:
-                try:
-                    for row in self._conn.execute(
-                        "SELECT id, emotions_json FROM memories"
-                    ).fetchall():
-                        try:
-                            emotions = json.loads(row["emotions_json"]) or {}
-                            vals = [
-                                float(v)
-                                for v in emotions.values()
-                                if isinstance(v, (int, float))
-                            ]
-                        except (ValueError, TypeError):
-                            vals = []
-                        if vals:
-                            self._conn.execute(
-                                "UPDATE memories SET peak_emotion_intensity = ? WHERE id = ?",
-                                (max(vals), row["id"]),
-                            )
-                except sqlite3.OperationalError as exc:
-                    logger.warning("peak seeding skipped: %s", exc)
+            self._add_peak_column(conn, seed="emotions_json" in existing)
         # F1 (#259): embedding/cluster columns. Nullable, no default — existing
         # rows land NULL and are picked up by the embedding backfill (a later
         # increment); this migration step only guarantees the columns exist.
@@ -1267,8 +1266,9 @@ class MemoryStore:
     @staticmethod
     def connect_for_fts_health(db_path: str | Path) -> sqlite3.Connection:
         """Open `db_path` for the FTS health check: the long memories busy timeout at
-        connect and as a pragma, and nothing else (no integrity check, no schema, no WAL
-        change). The connection is closed if the pragma raises."""
+        connect and as a pragma, and change recording; no integrity check, no schema, no WAL
+        change. A damaged database is still opened (without triggers), so the check can
+        classify it."""
         return open_store_connection(
             db_path,
             caller="MemoryStore",

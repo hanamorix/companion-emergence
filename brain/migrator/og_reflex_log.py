@@ -42,8 +42,8 @@ def migrate_reflex_log(
     """
     src = og_data_dir / "nell_reflex_log.json"
     # CONTENT: a missing or malformed source is 0 fires (the module warns); an unreadable one still raises.
-    og = read_json(src, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
-    if og is None:
+    og = read_json(src, default=dict, recover=Recovery.CONTENT, expect=dict)
+    if not og:
         return 0
 
     og_fires = og.get("fires", [])

@@ -169,6 +169,13 @@ COMMAND_RUNS_DIRNAME: str = "command_runs"
 # subfolder per repair event; `recover-backup-<ts>` is what `nell recover` makes before it restores (a prefix, kept lower case:
 # `is_skipped_dir_name` compares a folded name with it); `backups` holds the daily and weekly copies (#838 spec 7.8).
 DAMAGED_FILES_DIRNAME: str = "damaged_files"
+# The folder of the change logs of `memories.db` and `hebbian.db`, one SQLite file each, and nothing else (#838 spec 8.4,
+# `brain.utils.sqlite_open`). `is_skipped_dir_name` compares a folded name with it, so it is kept lower case.
+CHANGE_LOG_DIRNAME: str = "change_log"
+# How long one slice of a change log's clearing aims to hold the log's write lock beyond what any commit costs on the disk, and the
+# pause after it (`sqlite_open.clear_change_log`). It is the longest sleep of SQLite's busy handler (its retry delays end at
+# 100 ms), so a writer that is waiting retries about once inside every pause.
+CHANGE_LOG_CLEAR_SLICE_S: float = 0.1
 # The persona-folder lock a damaged blob's move holds (`brain.health.blob_repair.move_damaged_blob_aside`): the file name `file_lock`
 # turns into the sidecar `<persona folder>/damaged_blob.move.lock`. One lock per persona folder, so two movers of one blob take turns
 # (#838 spec 9.2: one move, one row; on Windows two overlapping renames of one path can both succeed).
@@ -183,8 +190,8 @@ BACKUP_ZIP_INTERVAL_HOURS: float = 168.0
 # The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
 # A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).
 DATABASE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-journal", "-wal", "-shm")
-# The record of the last good copy of the `memories.db` and `hebbian.db` pair, in the persona folder: each file's copy time and
-# size (#838 spec 8.3, `brain.health.db_copy`). Empty or damaged reads as no pair.
+# The record of the last good copy of the `memories.db` and `hebbian.db` pair, in the persona folder: each file's copy time,
+# size and change counter (#838 spec 8.3, `brain.health.db_copy`). Empty or damaged reads as no pair.
 DB_PAIR_RECORD_FILENAME: str = "db_pair_copy.json"
 # The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
 # backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.

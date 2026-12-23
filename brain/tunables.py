@@ -337,8 +337,8 @@ def _note_unreadable_at_runtime(path: Path, res: toml_io.TomlRead) -> None:
 
 
 def _read_marker() -> dict[str, Any] | None:
-    marker = read_json(_notice_path(), default=lambda: None, expect=dict)
-    if marker is None or not isinstance(marker.get("kind"), str):
+    marker = read_json(_notice_path(), default=dict, expect=dict)
+    if not isinstance(marker.get("kind"), str):
         return None
     return marker
 
@@ -595,14 +595,14 @@ def sync_file(*, startup_copy: bool = False) -> None:
                     # corrupted. The same holds for the write in set_values.
                     toml_io.write_toml_text(path, doc.to_bytes())
                     _reset_values_cache()
-    except LockTimeoutError:
+    except LockTimeoutError:  # json-io: ok -- 10.1 (settings reader: the file is left as it is, S8 names the line, S50 offers the copy)
         logger.warning(
             "tunables: another process held the lock on %s for %.1f s, so the settings file was not synced "
             "(it is synced at the next start)",
             path, dev_constants.SETTINGS_FILE_LOCK_WAIT_S,
         )
         return
-    except Exception:  # noqa: BLE001 — never break bridge startup
+    except Exception:  # noqa: BLE001 — never break bridge startup  # json-io: ok -- 10.1 (settings reader: left as it is)
         logger.exception("tunables: sync_file failed (ignored)")
         return
     if unreadable is not None:
