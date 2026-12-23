@@ -39,8 +39,9 @@ Run these commands locally — same shape as CI runs on every PR (`uv`
 - Add the release entry to `CHANGELOG.md` before tagging (the public-sync substitution was retired in v0.0.41; `CHANGELOG.md` is the published changelog). After the release workflow publishes, restore the curated notes over CI's auto-notes with `gh release edit <tag> --notes-file <that section>` — the preflight script prints the exact commands.
 - **Bundled `sqlite3` program (#897):** compare `SQLITE_VERSION` in `app/build_python_runtime.sh`
   with <https://sqlite.org/download.html>. To bump it, change the version, `SQLITE_YEAR` and the three
-  SHA3-256 values (`osx-arm64`, `linux-x64`, `win-x64`) together, in a PR of its own: `runtime-build` and
-  `macos-app-check` then run the new program on all three systems before a tag exists.
+  SHA3-256 values together (macOS `tools-osx-arm64`, Windows `tools-win-x64`, Linux `amalgamation`), in
+  a PR of its own: `runtime-build` and `macos-app-check` then run the new program on all three systems
+  before a tag exists.
 - Review `docs/roadmap.md` and confirm known stubs/incomplete surfaces are documented.
 - Build the wheel/sdist only after tests and lint pass.
 - **Run `bash scripts/smoke_test_wheel.sh`** — builds the wheel + sdist,
