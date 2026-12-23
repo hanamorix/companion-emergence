@@ -31,9 +31,9 @@ claim recovers what is left. A damaged line found in either file is kept aside (
 never skipped and rewritten away.
 
 A queue file that cannot be read (#838 2.3) must not stop the work that goes through it: the write or the gate run that meets the
-fault renames it beside the queue (``brain.health.unreadable.move_queue_aside``; the processing and settled files always together)
-and goes on with a fresh one. Each claim takes in every such leftover it can read and deletes it only once its entries are in the
-processing file.
+fault moves it into ``damaged_files/<stamp>/`` (``brain.health.unreadable.move_queue_aside``; the processing and settled files
+always into one folder) and goes on with a fresh one. Each claim takes in every such file it can read and deletes it only once
+its entries are in the processing file.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ from brain.health.json_io import (
     write_jsonl_bytes,
 )
 from brain.health.report import report_io_fault
-from brain.health.unreadable import leftover_path, move_queue_aside, queue_leftovers, read_fault
+from brain.health.unreadable import move_queue_aside, queue_leftovers, read_fault
 from brain.memory.store import (
     Memory,
     MemoryStore,
@@ -64,6 +64,7 @@ from brain.memory.store import (
     times_if_finite,
 )
 from brain.utils import file_ops
+from brain.utils.damaged_files import move_aside
 from brain.utils.file_lock import file_lock
 from brain.utils.finite import clamp_nonfinite
 
@@ -128,7 +129,7 @@ def _queue_limit() -> float:
 def _scale_at_claim(entries: list[dict]) -> tuple[list[dict], set[str]]:
     """`entries` with every `making` still on the old scale multiplied, and the claim ids of those.
 
-    For the makings the start-up step could not reach (a file it could not read or rewrite, one set aside before it). It goes
+    For the makings the start-up step could not reach (a file it could not read or rewrite, one in ``damaged_files/`` then). It goes
     with the other leftovers of the change of scale (issue 388). An entry whose feelings the multiply does not change (none, or
     all zero) is left as it was, so its score is not multiplied again at each claim.
 
@@ -215,10 +216,10 @@ class PendingQueue:
         self._append(entry)
 
     def _append(self, records: dict | list[dict]) -> None:
-        """Append to the queue file. A write that fails is tried once more under the queue's lock, after renaming the file
-        aside if it cannot be read; if that fails too, or the rename does, the first error is raised.
+        """Append to the queue file. A write that fails is tried once more under the queue's lock, after moving the file
+        into ``damaged_files/`` if it cannot be read; if that fails too, or the move does, the first error is raised.
 
-        Accepted edge (#838 2.3, P4): while the file can neither be read nor renamed, a write in a reply waits for the rename's
+        Accepted edge (#838 2.3, P4): while the file can neither be read nor moved, a write in a reply waits for the move's
         retries before it is refused."""
         try:
             append_jsonl(self.path, records)
@@ -226,7 +227,7 @@ class PendingQueue:
         except OSError as first:
             try:
                 with file_lock(self.path):
-                    # Also the second process to meet one fault: the file under the name reads now, so nothing is renamed.
+                    # Also the second process to meet one fault: the file under the name reads now, so nothing is moved.
                     if move_queue_aside(self.persona_dir, [self.path]):
                         append_jsonl(self.path, records, lock="held")
                         return
@@ -363,27 +364,27 @@ class PendingQueue:
            the first write leaves the entries in both files (the next claim sees them twice; the gate drops an exact repeat),
            never in neither.
 
-        Oldest first: the files set aside (#838 2.3), then the unsettled entries of the processing file, then the queue. A
-        processing file left over with the queue file absent is recovered too (unlike ``drain``, which returns ``[]`` when the
-        queue file is missing).
+        Oldest first: the files moved into ``damaged_files/`` (#838 2.3), then the unsettled entries of the processing file, then
+        the queue. A processing file left over with the queue file absent is recovered too (unlike ``drain``, which returns ``[]``
+        when the queue file is missing).
 
-        A queue file that cannot be read is renamed aside first. If the processing and settled pair cannot be moved, this raises
+        A queue file that cannot be read is moved there first. If the processing and settled pair cannot be moved, this raises
         before changing either (a returned batch with nothing in it would be closed, which deletes both). If only the queue file
-        cannot be moved, it is left untouched and the run goes on with the rest. A leftover that reads is taken in and deleted
+        cannot be moved, it is left untouched and the run goes on with the rest. A moved file that reads is taken in and deleted
         after the processing file holds its entries.
 
         Once the x10 fix's start-up step has begun its queue part, a `making` still on the old small scale is multiplied here,
         before the processing file is written (`_scale_at_claim`); `store` is the persona's open `MemoryStore`, which holds
         that progress. With no `store` nothing is multiplied: the gate passes its own.
 
-        Accepted edge (#838 2.3, P4): an entry of a set-aside file that was already promoted before is caught only by the exact
+        Accepted edge (#838 2.3, P4): an entry of a moved file that was already promoted before is caught only by the exact
         text check and the judge; a row with the same id does not stop the run (the gate's saved-row check).
         """
         with file_lock(self.path):
             self._finish_pairs()
             pair = [self.processing_path, self.settled_path]
             if not move_queue_aside(self.persona_dir, pair):
-                raise OSError(f"{self.processing_path.name} or its marks cannot be read and could not be renamed")
+                raise OSError(f"{self.processing_path.name} or its marks cannot be read and could not be moved")
             queue_usable = move_queue_aside(self.persona_dir, [self.path])
             leftovers: list[dict] = []
             had_files = self.processing_path.exists() or self.settled_path.exists()
@@ -404,7 +405,7 @@ class PendingQueue:
             # One re-appraise item per memory id, here and nowhere else (the hot-path enqueue only appends): an outage piles
             # them up (every recall enqueues them) and each tick would otherwise re-stamp and rewrite the whole pile. A
             # duplicate is dropped from the processing file this claim rewrites and from the queue file it empties, so it is
-            # in neither file afterwards and can hold nothing open. The live files are looked at first, so a set-aside file
+            # in neither file afterwards and can hold nothing open. The live files are looked at first, so a moved file
             # that stays takes no live item with it.
             seen_ids: set = set()
 
@@ -455,52 +456,52 @@ class PendingQueue:
         return ClaimedBatch(self, entries)
 
     def _finish_pairs(self) -> None:
-        """Finish a pair of renames a stop (or a failed rename) left half done, before anything writes either file (the caller
-        holds the lock): a tag with only one half, whose other half is still under its live name, takes that file too. The newest
-        such tag is the interrupted one. A rename that fails raises."""
-        processing = queue_leftovers(self.processing_path)
-        settled = queue_leftovers(self.settled_path)
-        for have, missing, lone in (
-            (self.processing_path, self.settled_path, processing.keys() - settled.keys()),
-            (self.settled_path, self.processing_path, settled.keys() - processing.keys()),
-        ):
-            if lone and file_ops.stat_path(missing) is not None and file_ops.stat_path(have) is None:
-                try:
-                    file_ops.replace_file(missing, leftover_path(missing, max(lone)))  # atomic-write: ok -- a rename of a whole file
-                except OSError as exc:
-                    report_io_fault(self.persona_dir, missing, exc)
-                    raise
+        """Finish a pair of moves a stop left half done, before anything writes either file (the caller holds the lock). The
+        processing file moves first, so the half left behind is its marks: live marks with no live processing file go into the
+        newest stamp folder that has a processing file and no marks. A move that fails raises."""
+        if file_ops.stat_path(self.settled_path) is None or file_ops.stat_path(self.processing_path) is not None:
+            return
+        marked = {path.parent for path in queue_leftovers(self.settled_path)}
+        lone = [path.parent for path in queue_leftovers(self.processing_path) if path.parent not in marked]
+        if lone:
+            try:
+                move_aside(self.settled_path, self.persona_dir, lone[-1].name)
+            except OSError as exc:
+                report_io_fault(self.persona_dir, self.settled_path, exc)
+                raise
 
     def _read_leftovers(self) -> list[tuple[list[Path], list[dict]]]:
-        """``(files, entries)`` of each set-aside file that reads, oldest first (the caller holds the lock). A processing
-        leftover is filtered by the marks set aside with it. One that cannot be read is reported and stays."""
-        processing = queue_leftovers(self.processing_path)
+        """``(files, entries)`` of each moved file that reads, oldest first (the caller holds the lock). A processing file
+        is filtered by the marks in its stamp folder. One that cannot be read is reported and stays."""
         marks = queue_leftovers(self.settled_path)
-        for tag in marks.keys() - processing.keys():
-            self._delete_leftovers([[marks[tag]]])  # marks of a batch that no longer exists: no entries to lose
-        found = [(tag, path, marks.get(tag)) for tag, path in processing.items()]
-        found += [(tag, path, None) for tag, path in queue_leftovers(self.path).items()]
+        processing = queue_leftovers(self.processing_path)
+        found = [(path, [m for m in marks if m.parent == path.parent]) for path in processing]
+        found += [(path, []) for path in queue_leftovers(self.path)]
         taken: list[tuple[list[Path], list[dict]]] = []
-        for _tag, path, mark in sorted(found, key=lambda item: item[0]):
+        for path, its_marks in sorted(found, key=lambda item: item[0].parent.name):
             try:
-                done = {r.get("id") for r in read_jsonl(mark, recover=Recovery.RAISE)} if mark else set()
+                done = {r.get("id") for mark in its_marks for r in read_jsonl(mark, recover=Recovery.RAISE)}
                 rows, _ = read_keeping_damaged(path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
             except OSError as exc:  # json-io: ok -- 2.3: reported; the file stays and is read again at the next claim
                 report_io_fault(self.persona_dir, getattr(exc, "path", path), exc)
                 continue
-            unsettled = [{**e, "_leftover": path.name} for e in rows if e.get("_claim_id") not in done]
-            taken.append(([path, mark] if mark else [path], unsettled))
+            name = path.relative_to(self.persona_dir).as_posix()
+            unsettled = [{**e, "_leftover": name} for e in rows if e.get("_claim_id") not in done]
+            taken.append(([path, *its_marks], unsettled))
         return taken
 
     def _still_aside(self, entry: dict) -> bool:
-        """Whether ``entry`` came from a set-aside file that is still there. It is worked on only once that file is gone:
+        """Whether ``entry`` came from a moved file that is still there. It is worked on only once that file is gone:
         worked on before, it would be worked on again each time the file is taken in. The file keeps it meanwhile."""
         name = entry.get("_leftover")
         return bool(name) and file_ops.stat_path(self.persona_dir / name) is not None
 
     def _delete_leftovers(self, taken: list[list[Path]]) -> None:
-        """Delete set-aside files whose entries are safe (in each list the entries file first, then its marks). A failure is
-        reported and leaves the rest of that list."""
+        """Delete moved queue files whose entries are safe (in each list the entries file first, then its marks). A failure is
+        reported and leaves the rest of that list. The emptied stamp folder stays for the clean-up.
+
+        Accepted edge (#838 2.3, P4): a file that cannot be deleted keeps its entries out of the processing file, so when the
+        clean-up takes it, what was not yet worked on goes with it."""
         for files in taken:
             for path in files:
                 try:
@@ -539,7 +540,7 @@ class PendingQueue:
         3. `store.x10_progress()` is read INSIDE the lock; when it already says started, the lock is released and the step stops,
            so a bridge and a command that start together cannot both multiply.
         4. Both files are read with `iter_jsonl_raw` and each file's new content is built in memory. A file that cannot be read
-           is reported and left alone: nothing is renamed here (the next claim does that), so it does not stop the start-up.
+           is reported and left alone: nothing is moved here (the next claim does that), so it does not stop the start-up.
            Its makings are multiplied when `claim` takes them; in a file that never reads again they stay as they are. A read
            fault met any other way raises: a start-up failure with nothing changed, retried at the next start.
         5. The number is set to started (`MemoryStore.set_x10_progress`). A failure raises with nothing written.

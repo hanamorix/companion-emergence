@@ -409,7 +409,7 @@ def run_initiate_review_tick(
     processing does not block the others.
     """
     now = now or datetime.now(UTC)
-    # Before anything reads the queue: files set aside because they could not be read come back in (#838 2.3).
+    # Before anything reads the queue: files moved to damaged_files/ because they could not be read come back in (#838 2.3).
     held = take_in_leftover_candidates(persona_dir)
     run_calibration_closer_tick(persona_dir, now=now)
     run_resonance_tick(persona_dir, now=now, is_rest_state=is_rest_state)

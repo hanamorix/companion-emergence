@@ -32,7 +32,7 @@ Accepted edges (the commit that adds this file names them):
 - Owner S77 (P4): a row written by something else while the app is down after the database step of a start-up is missed.
 - Owner S84 (P4): the number 2 is set before the queue files are rewritten (the other order would multiply a rewritten file
   again at the retry), and the queue half is not run again. What it did not reach (a crash or a failed write after the number,
-  a file it could not read, one set aside before it, an entry queued after it read the files) is multiplied when the gate
+  a file it could not read, one in `damaged_files/` then, an entry queued after it read the files) is multiplied when the gate
   claims it (`PendingQueue.claim`, Planning B25 of #838), where a `making` is still told by its value: its largest feeling is
   below the maker's smallest value times the factor. An entry in a file that never reads again stays as it is.
 - E5 (owner 2026-10-21): a row whose strongest value is below 1 only because it faded there, not because it was written small,

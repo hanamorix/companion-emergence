@@ -12,8 +12,9 @@ decide:
 * ``LEAVE``: the engine's own files (its owner repairs them) and the live process records.
 
 The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
-write or the gate run that meets the fault renames the file beside the queue at once (:func:`move_queue_aside`) and goes on with a
-fresh one. Such a leftover keeps every byte, is taken in by the queue's own code once it reads, and is never deleted by age.
+write or the gate run that meets the fault moves the file into ``damaged_files/<stamp>/`` at once (:func:`move_queue_aside`) and
+goes on with a fresh one. The queue's own code takes it in from there once it reads; after 14 days the clean-up deletes it with
+its folder (owner S159).
 
 A path in no list is left as it is and reported. The lists are 2.4's placements; ``CLASS_C`` is apart from ``RESTORE`` only because
 2.4 places them differently. Patterns are relative to the persona folder (to the home for ``HOME_FILES``), ``*`` within one name.
@@ -29,7 +30,6 @@ import enum
 import gzip
 import logging
 import sqlite3
-import uuid
 import zlib
 from collections.abc import Sequence
 from contextlib import closing
@@ -135,8 +135,6 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "initiate_candidates.jsonl",  # the queue of reach-outs not yet reviewed
             "monologue_digest.jsonl",  # the Feed's inner-monologue entries
             "consolidation_quarantine.jsonl",  # the only copy of the candidates the gate set aside
-            "pending_candidates*.jsonl.unreadable-*",  # queue files renamed aside, not yet taken in (move_queue_aside)
-            "initiate_candidates.jsonl.unreadable-*",
         ),
     ),
     (
@@ -482,37 +480,37 @@ def _reset(path: Path) -> None:
     unreadable_marks.forget(path)
 
 
-#: Between a queue file's name and the tag of the rename that set it aside. The result ends neither in ``.jsonl`` nor in
-#: ``.jsonl.N``, so the passes that read or clean the persona folder leave it alone.
-QUEUE_LEFTOVER = ".unreadable-"
-
-
-def leftover_path(live: Path, tag: str) -> Path:
-    """The name ``live`` gets when it is set aside under ``tag``."""
-    return live.with_name(f"{live.name}{QUEUE_LEFTOVER}{tag}")
-
-
-def queue_leftovers(live: Path) -> dict[str, Path]:
-    """The files set aside from the queue file ``live``, by tag. A tag starts with its time, so sorted tags are oldest first."""
-    prefix = live.name + QUEUE_LEFTOVER
-    return {name[len(prefix) :]: live.parent / name for name in list_dir(live.parent) if name.startswith(prefix)}
+def queue_leftovers(live: Path) -> list[Path]:
+    """The files moved into ``damaged_files/`` from the queue file ``live``, oldest stamp folder first. A name the mover had to
+    suffix (``<name>-<n>``) counts. A folder that cannot be listed raises: read as empty, it could hide the half of a pair."""
+    folder = live.parent / dev_constants.DAMAGED_FILES_DIRNAME
+    return [
+        folder / stamp / name
+        for stamp in list_dir(folder)
+        if (found := stat_path(folder / stamp)) is not None and found.is_dir
+        for name in list_dir(folder / stamp)
+        if name.startswith(live.name)
+    ]
 
 
 def move_queue_aside(persona_dir: Path, files: Sequence[Path]) -> bool:
-    """Set queue files that belong together aside, under one tag, when any of them cannot be read (2.3). The caller holds the
-    queue's lock. True: nothing unreadable is left under a live name. False: a rename failed (reported), and the ones already
-    renamed are renamed back where that works."""
+    """Move queue files that belong together into one ``damaged_files/`` stamp folder when any of them cannot be read (2.3).
+    The caller holds the queue's lock. True: nothing unreadable is left under a live name. False: a move failed (reported), and
+    the ones already moved are moved back where that works.
+
+    Accepted edges (#838 2.3, P4): the 14-day clean-up deletes the folder by its stamp's age alone (owner S159), so a file
+    that could be read again but that no run took in by then (the app was closed) is lost with its entries; a failed move
+    leaves the empty stamp folder, which the clean-up takes."""
     faults = {path: fault for path in files if (fault := read_fault(path)) is not None}
     if not faults:
         return True
-    tag = f"{_filename_safe_timestamp(datetime.now(UTC))}-{uuid.uuid4().hex[:8]}"
+    stamp = _filename_safe_timestamp(datetime.now(UTC))
     moved: list[tuple[Path, Path]] = []
     for path in files:
         if stat_path(path) is None:
             continue
-        aside = leftover_path(path, tag)
         try:
-            replace_file(path, aside)  # atomic-write: ok -- a rename of a whole file, nothing is written
+            aside = move_aside(path, persona_dir, stamp)
         except OSError as exc:
             report_io_fault(persona_dir, path, exc)
             for live, gone in moved:

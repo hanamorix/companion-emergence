@@ -7,18 +7,18 @@ import contextlib
 import io
 import itertools
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from brain.health import unreadable
+from brain.health.sidecar_sweep import sweep_stale_sidecars
 from brain.initiate import emit
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import SemanticContext
-from brain.utils import unreadable_marks
+from brain.utils import damaged_files, unreadable_marks
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run
 
 OLD_TIME = datetime(2020, 1, 1, tzinfo=UTC)
@@ -80,11 +80,17 @@ def _sent(persona: Path) -> list[str]:
 
 
 def _leftovers(persona: Path) -> list[Path]:
-    return sorted(p for p in persona.iterdir() if ".unreadable-" in p.name)
+    """The queue files in ``damaged_files/``."""
+    return sorted(persona.glob("damaged_files/*/initiate_candidates.jsonl"))
+
+
+def _aside(persona: Path, stamp: str = "2026-12-01T00-00-00Z") -> Path:
+    """Move the queue into a stamp folder, as a fault would."""
+    return damaged_files.move_aside(_queue(persona), persona, stamp)
 
 
 @pytest.mark.parametrize("met_by", ["emit", "review"])
-def test_an_unreadable_queue_is_renamed_and_its_entries_keep_their_time_and_id_when_taken_in(tmp_path, locked, met_by):
+def test_an_unreadable_queue_is_moved_and_its_entries_keep_their_time_and_id_when_taken_in(tmp_path, locked, met_by):
     _emit(tmp_path, "old", now=OLD_TIME)
     (old,) = read_candidates(tmp_path)
     locked.add(_queue(tmp_path).stat().st_ino)
@@ -96,6 +102,7 @@ def test_an_unreadable_queue_is_renamed_and_its_entries_keep_their_time_and_id_w
     _tick(tmp_path)
 
     assert _sent(tmp_path) == [new.candidate_id]
+    sweep_stale_sidecars(tmp_path, now=datetime.now(UTC) + timedelta(days=13))
     assert len(_leftovers(tmp_path)) == 1
 
     locked.clear()
@@ -110,7 +117,7 @@ def test_an_unreadable_queue_is_renamed_and_its_entries_keep_their_time_and_id_w
 def test_a_take_in_that_does_not_finish_sends_nothing_twice(tmp_path, monkeypatch, fault):
     _emit(tmp_path, "a")
     _emit(tmp_path, "b")
-    _queue(tmp_path).replace(unreadable.leftover_path(_queue(tmp_path), "20261201T000000Z-aaaa"))
+    _aside(tmp_path)
     real_append = emit.append_jsonl
 
     def failing_append(path, record, **kwargs):
@@ -150,8 +157,7 @@ def test_a_take_in_that_does_not_finish_sends_nothing_twice(tmp_path, monkeypatc
 @pytest.mark.parametrize("later", ["the set-aside file cannot be read", "the queue cannot be renamed, then reads"])
 def test_entries_already_queued_from_a_file_still_there_stay_unsent(tmp_path, locked, monkeypatch, later):
     _emit(tmp_path, "a")
-    leftover = unreadable.leftover_path(_queue(tmp_path), "20261201T000000Z-aaaa")
-    _queue(tmp_path).replace(leftover)
+    leftover = _aside(tmp_path)
 
     def refuse(*_args):
         raise PermissionError(13, "held")
@@ -183,7 +189,7 @@ def test_a_queue_that_cannot_be_renamed_refuses_the_write_and_the_next_one_tries
         def refuse(src, dst):
             raise PermissionError(13, "held", str(src))
 
-        held.setattr(unreadable, "replace_file", refuse)
+        held.setattr(damaged_files, "replace_file", refuse)
         with pytest.raises(OSError, match="locked"):
             _emit(tmp_path, "new")
         with pytest.raises(OSError):
@@ -201,7 +207,7 @@ def test_a_record_that_is_no_candidate_is_kept_aside_and_the_others_are_sent(tmp
         fh.write('"source_id": "bad", "semantic_context": 5}\n')
         fh.write('{"candidate_id": "y", "ts": "2026-01-01", "kind": "message", "source": "dream", "source_id": [1], ')
         fh.write('"semantic_context": {}}\n')
-    _queue(tmp_path).replace(unreadable.leftover_path(_queue(tmp_path), "20261201T000000Z-aaaa"))
+    _aside(tmp_path)
 
     _tick(tmp_path)
 

@@ -105,8 +105,8 @@ def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     ``source`` is the file moved when it is not ``path`` itself (a save's copy of the current file, kept under ``path``'s name).
 
     The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups, the shared save's
-    damaged current file (``atomic_write``), a damaged blob
-    (``brain.health.blob_repair``) and the files of a damaged database set (``sqlite_open.move_database_aside``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
+    damaged current file (``atomic_write``), a queue file that cannot be read (``brain.health.unreadable.move_queue_aside``), a
+    damaged blob (``brain.health.blob_repair``) and the files of a damaged database set (``sqlite_open.move_database_aside``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
     its own repair needs: a name already taken in the stamp folder is skipped, so a clash with another event's folder is not
     possible and a clash inside one event only happens for two files of one name. Raises ``FileNotFoundError`` when ``path`` is
     gone (another process moved it first; the caller decides what that means) and ``OSError`` for any other failure.

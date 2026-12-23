@@ -73,11 +73,11 @@ def emit_initiate_candidate(
 
     Idempotent on (kind, source, source_id): re-emission is a no-op.
     Creates the queue file if it doesn't exist. A failed append is logged
-    and dropped. A queue that cannot be read is renamed aside (#838 2.3)
-    and the candidate goes into a fresh one; if the rename fails, the read
-    fault is raised. ``now`` and ``candidate_id`` keep a candidate's own
-    time and id when it is queued again; ``leftover`` names the set-aside
-    file it is being taken in from.
+    and dropped. A queue that cannot be read is moved into
+    ``damaged_files/`` (#838 2.3) and the candidate goes into a fresh one;
+    if the move fails, the read fault is raised. ``now`` and
+    ``candidate_id`` keep a candidate's own time and id when it is queued
+    again; ``leftover`` names the moved file it is being taken in from.
     """
     queue = persona_dir / "initiate_candidates.jsonl"
     key: QueueKey = (kind, source, source_id)
@@ -115,8 +115,8 @@ def emit_initiate_candidate(
 
 
 def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
-    """Put the entries of outreach queue files that were set aside back into the queue (#838 2.3), newest file first, each with
-    its own time and id; a file is deleted once every entry of it is in the queue. An unreadable queue is renamed aside first.
+    """Put the entries of outreach queue files in ``damaged_files/`` back into the queue (#838 2.3), newest file first, each with
+    its own time and id; a file is deleted once every entry of it is in the queue. An unreadable queue is moved there first.
     An entry whose twin (same kind, source and source id) is queued already is not added, so it goes with its file and the
     newer one stays (B24).
 
@@ -133,7 +133,7 @@ def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
         if not move_queue_aside(persona_dir, [queue]):
             return set()  # the run's own read of the queue raises
     held: set[QueueKey] = set()
-    for _tag, path in sorted(queue_leftovers(queue).items(), reverse=True):
+    for path in reversed(queue_leftovers(queue)):
         candidates: list[tuple[InitiateCandidate, datetime]] = []
         rejected: list[tuple[int, str]] = []
         try:
@@ -159,7 +159,9 @@ def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
                     proposal=candidate.proposal,
                     now=queued_at,
                     candidate_id=candidate.candidate_id,
-                    leftover=_MARK_SEPARATOR.join(dict.fromkeys([*_marks(candidate), path.name])),
+                    leftover=_MARK_SEPARATOR.join(
+                        dict.fromkeys([*_marks(candidate), path.relative_to(persona_dir).as_posix()])
+                    ),
                 )
                 # A failed append is only logged; and a twin the review cannot use must not stand in for this entry.
                 if all(queue_key(queued) != queue_key(candidate) for queued in read_candidates(persona_dir)):
@@ -172,19 +174,19 @@ def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
     return held
 
 
-#: Between the file names in one ``leftover`` mark: no file name holds it.
-_MARK_SEPARATOR = "/"
+#: Between the file paths in one ``leftover`` mark: no path the app writes holds it (Windows refuses it in a name).
+_MARK_SEPARATOR = "|"
 #: What :func:`_candidate_from_row` raises for a row the review cannot use.
 _UNUSABLE_ROW = (KeyError, TypeError, ValueError, AttributeError, OverflowError)
 
 
 def _marks(candidate: InitiateCandidate) -> list[str]:
-    """The names of the set-aside queue files ``candidate`` waits on."""
+    """The paths, in the persona folder, of the moved queue files ``candidate`` waits on."""
     return [name for name in (candidate.leftover or "").split(_MARK_SEPARATOR) if name]
 
 
 def waits_on_a_leftover(persona_dir: Path, candidate: InitiateCandidate) -> bool:
-    """Whether a set-aside queue file the candidate was taken in from is still there (#838 2.3)."""
+    """Whether a moved queue file the candidate was taken in from is still there (#838 2.3)."""
     return any(stat_path(persona_dir / name) is not None for name in _marks(candidate))
 
 
