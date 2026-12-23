@@ -257,8 +257,9 @@ def test_a_forced_nellbrain_install_refuses_while_the_persona_is_in_use(tmp_path
     _assert_untouched(persona)
 
 
-def _start_arrives_after_the_early_check(monkeypatch, module, persona: Path) -> list[int]:
-    """Patch `module.refuse_if_in_use` so a start takes the lock right after the early check passes."""
+def _start_arrives_after_the_early_check(monkeypatch, persona: Path) -> list[int]:
+    """Patch `install_swap.refuse_if_in_use` so a start takes the lock right after the early check passes."""
+    from brain.migrator import install_swap
     from brain.migrator.install_swap import refuse_if_in_use
 
     taken: list[int] = []
@@ -267,7 +268,7 @@ def _start_arrives_after_the_early_check(monkeypatch, module, persona: Path) -> 
         refuse_if_in_use(final_dir)
         taken.append(_held(persona))
 
-    monkeypatch.setattr(module, "refuse_if_in_use", check_then_a_start_arrives)
+    monkeypatch.setattr(install_swap, "refuse_if_in_use", check_then_a_start_arrives)
     return taken
 
 
@@ -277,7 +278,7 @@ def test_a_start_during_a_nellbrain_migration_is_refused_at_the_swap(tmp_path, m
 
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     persona = _live_persona(tmp_path / "home")
-    taken = _start_arrives_after_the_early_check(monkeypatch, cli, persona)
+    taken = _start_arrives_after_the_early_check(monkeypatch, persona)
     try:
         with pytest.raises(PersonaInUseError):
             cli.run_migrate(cli.MigrateArgs(input_dir=_og_source(tmp_path), output_dir=None, install_as="nell",
@@ -298,7 +299,7 @@ def test_a_nellbrain_migrate_refused_at_the_swap_prints_no_completion_report(tmp
 
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     persona = _live_persona(tmp_path / "home")
-    taken = _start_arrives_after_the_early_check(monkeypatch, cli, persona)
+    taken = _start_arrives_after_the_early_check(monkeypatch, persona)
     try:
         with pytest.raises(PersonaInUseError):
             cli.run_migrate(cli.MigrateArgs(input_dir=_og_source(tmp_path), output_dir=None, install_as="nell",
@@ -353,7 +354,7 @@ def test_a_start_during_an_emergence_kit_migration_is_refused_at_the_swap(tmp_pa
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     persona = _live_persona(tmp_path / "home")
     _seed_kit(tmp_path / "kit")
-    taken = _start_arrives_after_the_early_check(monkeypatch, emergence_kit, persona)
+    taken = _start_arrives_after_the_early_check(monkeypatch, persona)
     try:
         with pytest.raises(PersonaInUseError):
             emergence_kit.migrate_emergence_kit(emergence_kit.EmergenceKitMigrateArgs(
@@ -376,7 +377,7 @@ def test_an_emergence_kit_build_is_finished_before_the_swap(tmp_path, monkeypatc
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     persona = _live_persona(tmp_path / "home")
     _seed_kit(tmp_path / "kit")
-    taken = _start_arrives_after_the_early_check(monkeypatch, emergence_kit, persona)
+    taken = _start_arrives_after_the_early_check(monkeypatch, persona)
     try:
         with pytest.raises(PersonaInUseError):
             emergence_kit.migrate_emergence_kit(emergence_kit.EmergenceKitMigrateArgs(
@@ -463,7 +464,7 @@ def test_a_start_during_a_companion_emergence_copy_is_refused_at_the_swap(tmp_pa
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     persona = _live_persona(tmp_path / "home")
     src = _make_v012_persona(tmp_path / "src", name="nell")
-    taken = _start_arrives_after_the_early_check(monkeypatch, ce, persona)
+    taken = _start_arrives_after_the_early_check(monkeypatch, persona)
     try:
         with pytest.raises(PersonaInUseError):
             ce.migrate_companion_emergence(ce.CompanionEmergenceMigrateArgs(input_dir=src, install_as="nell",

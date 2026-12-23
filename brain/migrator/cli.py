@@ -23,8 +23,8 @@ from brain.migrator.install_swap import (
     install_build,
     install_over,
     output_build,
-    refuse_if_in_use,
     refuse_input_overlap,
+    refuse_install_over,
     refuse_output,
 )
 from brain.migrator.left_out import (
@@ -154,9 +154,7 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
     _vocabulary.set_bridge_owner(True)
     try:
         if args.output_dir is None:
-            if lock_target.exists() and not args.force:
-                raise FileExistsError(f"Persona directory already exists: {lock_target}. Pass --force to back up and overwrite.")
-            refuse_if_in_use(lock_target)  # #754: before any work; install_over checks again at the swap
+            refuse_install_over(lock_target, args.force)  # before any work
         with output_build(args.output_dir) if args.output_dir is not None else install_build(lock_target) as build:
             report = _run_migrate_locked(args, reader, build)
         print(format_report(report))  # after the swap: a refused run prints only its refusal (#754 review)
@@ -493,6 +491,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
         bytes_copied=0,
         source_kind="nellbrain",
         left_out=not_read,
+        output_run=args.output_dir is not None,
     )
     write_source_manifest(work_dir / "source-manifest.json", manifest, persona_dir=work_dir)
     report_text = format_report(report)
