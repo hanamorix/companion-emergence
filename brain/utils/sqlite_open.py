@@ -2032,7 +2032,7 @@ def _recover_with_program(copy: Path, out: Path) -> bool:
 
 
 def _read_with_python(source: Path, out: Path) -> bool:
-    """Read ``source`` table by table into the new file ``out``, each table up to its first unreadable page. Text that is not
+    """Read ``source`` table by table into the new file ``out``, past what cannot be read (`readable_rows`). Text that is not
     UTF-8 gets replacement characters: as it was, every read of its row would raise."""
     try:
         with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(out)) as dst:
@@ -2067,9 +2067,9 @@ def _read_into(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
         _create(dst, sql)
     for name, sql in tables.items():
         if "WITHOUT ROWID" in sql.upper():
-            _copy_rows(src, dst, f"SELECT * FROM {_quoted(name)}", name)  # noqa: S608
+            _copy_rows(src, dst, name, name, by_rowid=False)
         else:  # the rowid goes along: the search index and the emotion state go by it
-            _copy_rows(src, dst, f"SELECT rowid, * FROM {_quoted(name)}", name, first="rowid")  # noqa: S608
+            _copy_rows(src, dst, name, name, columns="rowid, *")
     for name, sql in virtual.items():
         lowered = sql.lower()
         if "fts5vocab" in lowered:  # a view of another index, with no rows of its own
@@ -2085,10 +2085,10 @@ def _read_into(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
         # An index with its own copy of the text (works.db): read from the table that holds the text, never the index.
         columns = [row[1] for row in dst.execute(f"PRAGMA table_info({_quoted(name)})").fetchall()]
         stored = ", ".join(["id", *(f"c{i}" for i in range(len(columns)))])
-        _copy_rows(src, dst, f"SELECT {stored} FROM {_quoted(f'{name}_content')}", name, names=["rowid", *columns])
+        _copy_rows(src, dst, f"{name}_content", name, columns=stored, names=["rowid", *columns])
     if any(name == "sqlite_sequence" for _, name, _ in schema):  # ids that were given out are not given out again
         dst.execute("DELETE FROM sqlite_sequence")
-        _copy_rows(src, dst, "SELECT * FROM sqlite_sequence", "sqlite_sequence")
+        _copy_rows(src, dst, "sqlite_sequence", "sqlite_sequence")
     for kind, _, sql in schema:
         if kind in ("index", "trigger", "view"):
             _create(dst, sql)
@@ -2103,36 +2103,117 @@ def _create(dst: sqlite3.Connection, sql: str) -> None:
         logger.warning("salvage: a part of the schema is left out (%s)", exc)
 
 
+def readable_rows(
+    conn: sqlite3.Connection, table: str, on_fault: Callable[[Exception], None], columns: str = "*"
+) -> Iterator:
+    """Each row of a table (one with rowids) that can be read, in rowid order: a damaged page or value loses only its own rows.
+    The one reading past damage, for the salvage (8.11) and the add-back (6.5). ``on_fault`` is given every fault met, and
+    raises the ones that must end the reading."""
+    name = _quoted(table)
+    keys: set[int] = set()
+    try:  # whatever index SQLite picks: it can hold the keys of rows whose own page is read only by a seek
+        for row in conn.execute(f"SELECT rowid FROM {name}"):  # noqa: S608
+            keys.add(row[0])
+    except integrity_retry.DATABASE_FAULTS as exc:
+        on_fault(exc)
+    keys.update(_table_rowids(conn, name, on_fault))
+    for key in sorted(keys):
+        try:
+            found = conn.execute(f"SELECT {columns} FROM {name} WHERE rowid = ?", (key,)).fetchall()  # noqa: S608
+        except integrity_retry.DATABASE_FAULTS as exc:
+            on_fault(exc)
+            continue
+        yield from found
+
+
+_FIRST_ROWID, _LAST_ROWID = -(2**63), 2**63 - 1  # SQLite's range of row numbers
+
+
+def _table_rowids(conn: sqlite3.Connection, name: str, on_fault: Callable[[Exception], None]) -> Iterator[int]:
+    """The row numbers of the table itself. After a page that cannot be read it goes on at the next number that can."""
+    scan = f"SELECT rowid FROM {name} NOT INDEXED WHERE rowid >= ? ORDER BY rowid"  # noqa: S608
+    start = _FIRST_ROWID
+    while start <= _LAST_ROWID:
+        try:
+            for row in conn.execute(scan, (start,)):
+                yield row[0]
+                start = row[0] + 1
+            return
+        except integrity_retry.DATABASE_FAULTS as exc:
+            on_fault(exc)
+        # A seek for one row, which does not step on to the next page: the scan can fail before it has handed over the last
+        # row ahead of the bad page.
+        found = _next_rowid(conn, f"{scan} LIMIT 1", start, on_fault)
+        if found is None:
+            return
+        yield found
+        start = found + 1
+
+
+def _next_rowid(
+    conn: sqlite3.Connection, seek: str, low: int, on_fault: Callable[[Exception], None]
+) -> int | None:
+    """The first row number from ``low`` on that a seek reads, found by doubling steps and then bisection; None when there is
+    none."""
+
+    def read(key: int) -> tuple | bool:
+        """The row found (), when there is none from ``key`` on; False when the seek fails."""
+        try:
+            return conn.execute(seek, (key,)).fetchone() or ()
+        except integrity_retry.DATABASE_FAULTS as exc:
+            on_fault(exc)
+            return False
+
+    failed, key, step = low, low, 1
+    while (row := read(key)) is False:
+        if key == _LAST_ROWID:
+            return None
+        failed, key, step = key, min(low + step, _LAST_ROWID), step * 2
+    while key - failed > 1:
+        middle = (failed + key) // 2
+        if (at_middle := read(middle)) is False:
+            failed = middle
+        else:
+            key, row = middle, at_middle
+    return row[0] if row else None
+
+
 def _copy_rows(
     src: sqlite3.Connection,
     dst: sqlite3.Connection,
-    query: str,
+    read: str,
     table: str,
     *,
-    first: str | None = None,
+    columns: str = "*",
     names: list[str] | None = None,
+    by_rowid: bool = True,
 ) -> None:
-    """Put the rows of ``query`` into ``table`` of ``dst``, up to the first that cannot be read. ``names`` are the columns
-    the values go to, else the query's own, with ``first`` in place of the first."""
+    """Put every row that can be read of ``read`` into ``table`` of ``dst`` (`readable_rows`; a table without rowids, which no
+    store has, only up to its first unreadable page). ``names`` are the columns the values go to, else the query's own."""
+    faults: list[Exception] = []
+
+    def fault(exc: Exception) -> None:
+        if not _about_the_data(exc):
+            raise exc
+        faults.append(exc)
+
     try:
-        cursor = src.execute(query)
+        query = f"SELECT {columns} FROM {_quoted(read)}"  # noqa: S608
         if names is None:
-            names = [column[0] for column in cursor.description]
-            if first is not None:
-                names[0] = first
+            names = [column[0] for column in src.execute(f"{query} LIMIT 0").description]
+            if columns.startswith("rowid"):  # an INTEGER PRIMARY KEY gives the column its own name
+                names[0] = "rowid"
         marks = ", ".join("?" * len(names))
         insert = f"INSERT OR IGNORE INTO {_quoted(table)} ({', '.join(map(_quoted, names))}) VALUES ({marks})"  # noqa: S608
-        while (row := cursor.fetchone()) is not None:
+        for row in readable_rows(src, read, fault, columns) if by_rowid else src.execute(query):
             try:
                 dst.execute(insert, row)
             except integrity_retry.DATABASE_FAULTS as exc:  # a row that damage made no row of this table
-                if not _about_the_data(exc):
-                    raise
-                logger.warning("salvage: a row of %s is left out (%s)", table, exc)
+                fault(exc)
     except integrity_retry.DATABASE_FAULTS as exc:
-        if not _about_the_data(exc):
-            raise
-        logger.warning("salvage: %s is read only up to %s", table, exc)
+        fault(exc)
+    if faults:
+        logger.warning("salvage: not all of %s could be read (%s)", read, faults[0])
 
 
 def keep_existing_links(memories: Path, hebbian: Path) -> None:

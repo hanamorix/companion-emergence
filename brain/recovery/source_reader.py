@@ -13,7 +13,7 @@ from pathlib import Path
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory.hebbian import MAX_WEIGHT
 from brain.memory.store import Memory, _coerce_utc
-from brain.utils.sqlite_open import DatabaseFile, database_file_state
+from brain.utils.sqlite_open import DatabaseFile, database_file_state, readable_rows
 
 
 def _ro_connect(db: Path) -> sqlite3.Connection:
@@ -53,7 +53,10 @@ def read_source_memories(source_dir: Path, *, unread: list[str] | None = None) -
         if unread is None:
             rows = conn.execute("SELECT * FROM memories").fetchall()
         else:
-            rows = _readable_rows(conn, unread)
+            before = len(unread)
+            rows = _readable_rows(conn, "memories", "*", unread)
+            if unread[before:] and not rows:  # ``unread`` can already hold the link reader's faults
+                raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
     finally:
         conn.close()
 
@@ -76,26 +79,10 @@ def read_source_memories(source_dir: Path, *, unread: list[str] | None = None) -
     return out
 
 
-def _readable_rows(conn: sqlite3.Connection, unread: list[str]) -> list[sqlite3.Row]:
-    """Each row of the memories table that can be read, so that one damaged page or value loses only its own rows."""
-    before = len(unread)
-    keys: dict[int, None] = {}
-    # both the table itself and whatever index SQLite would pick: a damaged page of one does not lose the other's rows
-    for query in ("SELECT rowid FROM memories NOT INDEXED", "SELECT rowid FROM memories"):
-        try:
-            for row in conn.execute(query):
-                keys[row[0]] = None
-        except DATABASE_FAULTS as exc:
-            unread.append(str(exc))
-    rows: list[sqlite3.Row] = []
-    for key in keys:
-        try:
-            rows.extend(conn.execute("SELECT * FROM memories WHERE rowid = ?", (key,)).fetchall())
-        except DATABASE_FAULTS as exc:
-            unread.append(str(exc))
-    if len(unread) > before and not rows:  # ``unread`` can already hold the link reader's faults
-        raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
-    return rows
+def _readable_rows(conn: sqlite3.Connection, table: str, columns: str, unread: list[str]) -> list[sqlite3.Row]:
+    """The rows of ``table`` that can be read (the salvage's reader, `sqlite_open.readable_rows`); every fault is noted in
+    ``unread`` and none ends the reading."""
+    return list(readable_rows(conn, table, lambda exc: unread.append(str(exc)), columns))
 
 
 def _memory_of(d: dict) -> Memory | None:
@@ -136,8 +123,8 @@ def _memory_of(d: dict) -> Memory | None:
 def read_source_edges(source_dir: Path, *, unread: list[str] | None = None) -> list[tuple[str, str, float]]:
     """Return (a, b, weight) for every edge in the source hebbian.db.
 
-    With ``unread`` (as :func:`read_source_memories`) the edges read up to a fault are kept, one with no usable weight is left
-    out and the others are held to the link-weight range (#838 S27)."""
+    With ``unread`` (as :func:`read_source_memories`) every edge that can be read is kept, past a fault; one with no usable
+    weight is left out and the others are held to the link-weight range (#838 S27)."""
     db = source_dir / "hebbian.db"
     if unread is None:
         if not _has_data(db):
@@ -157,7 +144,7 @@ def read_source_edges(source_dir: Path, *, unread: list[str] | None = None) -> l
             return []
         conn = _ro_connect(db)
         try:
-            for row in conn.execute("SELECT memory_a, memory_b, weight FROM hebbian_edges"):
+            for row in _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread):
                 try:
                     weight = float(row["weight"])
                 except (ValueError, TypeError) as exc:

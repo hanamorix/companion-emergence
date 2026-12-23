@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 from collections.abc import Callable
 from contextlib import closing
@@ -26,6 +27,7 @@ from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.recovery.source_reader import read_source_edges
 from brain.utils import log_throttle, sqlite_open
 from brain.utils.time import parse_filename_safe_timestamp
 from brain.works.store import WorksStore
@@ -239,6 +241,59 @@ def test_a_full_disk_is_not_taken_for_an_unreadable_database(tmp_path, monkeypat
 
     with pytest.raises(OSError, match="free space"):
         sqlite_open.salvage_database(source, tmp_path / "work")
+
+
+def _spoil_pages(db: Path, marks: list[bytes]) -> bytes:
+    """Overwrite the table leaf page (first byte 13) that holds each of ``marks``; the pages as they were."""
+    data = db.read_bytes()
+    lost = b""
+    for mark in marks:
+        pages = (data[start : start + 4096] for start in range(0, len(data), 4096))
+        [page] = [number for number, page in enumerate(pages) if page[0] == 13 and mark in page]
+        lost += data[4096 * page : 4096 * (page + 1)]
+        _overwrite(db, page)
+    return lost
+
+
+@pytest.mark.large_grid(reason="#881 step 34b: a bad page near either end and in the middle, with each reading", ids=8)
+@pytest.mark.parametrize("reading", READINGS)
+@pytest.mark.parametrize(
+    ("indexed", "bad"),
+    [(True, [60]), (True, [1500]), (True, [2940]), (False, [900, 2100])],
+    ids=["2-percent", "50-percent", "98-percent", "two-pages-no-index"],
+)
+def test_a_bad_page_costs_only_its_own_rows(tmp_path, monkeypatch, reading, indexed, bad):
+    _use(monkeypatch, reading)
+    source = tmp_path / "works.db"
+    original = _numbered(source)
+    if not indexed:
+        _run(source, "DROP INDEX mi")
+        _run(source, "VACUUM")
+    lost = _spoil_pages(source, [f"row {row:05d} ".encode() for row in bad])
+    (tmp_path / "work").mkdir()
+
+    out = sqlite_open.salvage_database(source, tmp_path / "work")
+
+    kept = [row for row in original if row[1].encode() not in lost]
+    assert len(original) - len(kept) < 200 * len(bad)
+    assert _query(out, "SELECT * FROM m ORDER BY id") == kept, "the same rows with and without the program"
+
+
+def test_the_add_back_reads_the_links_behind_a_bad_page(tmp_path):
+    HebbianMatrix(tmp_path / "hebbian.db").close()
+    with closing(sqlite3.connect(tmp_path / "hebbian.db")) as conn, conn:
+        conn.executemany(
+            "INSERT INTO hebbian_edges (memory_a, memory_b, weight) VALUES (?, ?, 1.25)",
+            [(f"a{i:05d}", f"b{i:05d}") for i in range(3000)],
+        )
+    lost = _spoil_pages(tmp_path / "hebbian.db", [b"a00100b00100" + struct.pack(">d", 1.25)])
+    _new_process()
+    unread: list[str] = []
+
+    links = sorted(a for a, _, _ in read_source_edges(tmp_path, unread=unread))
+
+    assert links == [f"a{i:05d}" for i in range(3000) if f"a{i:05d}b{i:05d}".encode() not in lost]
+    assert 2800 < len(links) < 3000 and unread
 
 
 # ---- the repair --------------------------------------------------------------------------------------------------------------
