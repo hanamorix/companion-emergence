@@ -78,16 +78,17 @@ def _spans(raw: bytes) -> dict[str, tuple[int, int]]:
     return out
 
 
-@pytest.mark.large_grid(reason="A-66 asks each kind of damage in both layouts; a cell per test stays under the CPU budget", ids=20)
+@pytest.mark.large_grid(reason="A-66: each kind of damage, both layouts, every position; halves keep a test under the CPU budget", ids=40)
+@pytest.mark.parametrize("first", [1, 2], ids=["odd", "even"])
 @pytest.mark.parametrize("indent", [2, None], ids=["indented", "one-line"])
 @pytest.mark.parametrize("kind", list(_DAMAGE))
-def test_every_damaged_place_keeps_the_entries_it_did_not_touch(kind: str, indent: int | None):
+def test_every_damaged_place_keeps_the_entries_it_did_not_touch(kind: str, indent: int | None, first: int):
     original = doc("e1", "e2", "e3")
     raw = json.dumps(original, indent=indent).encode()
     spans = _spans(raw)
     good = {e["id"]: e for e in original["interests"]}
     wrong: list[tuple[int, str]] = []
-    for a in range(1, len(raw) - 1, 1):
+    for a in range(first, len(raw) - 1, 2):
         end, new = _DAMAGE[kind](a, len(raw))
         bad = raw[:a] + (new or b"") + raw[end:]
         try:
