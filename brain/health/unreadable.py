@@ -468,6 +468,8 @@ def _answer_settings(persona_dir: Path, answer: str) -> bool:
             tunables.refuse_question()
             _could_not(persona_dir, tunables.FILE_NAME, words)
         elif words:
+            # Accepted edge (#838 B38): stopped between the repair above and this notice, the notice is lost; the log row
+            # and the kept copy tell of it.
             question_notice.add_info(persona_dir, tunables.FILE_NAME, words, repaired=True)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the repair stands, the app log says what happened
         logger.warning("could not tell the user about %s: %s (%s)", tunables.FILE_NAME, words, exc)

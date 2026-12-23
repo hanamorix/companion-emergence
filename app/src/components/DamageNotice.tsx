@@ -7,7 +7,8 @@
  *   an answer file for the brain and closes the question; a "no" stays closed until the brain asks again. After a yes the
  *   bridge is started if there is none.
  * - The settings file's own question, with its own yes or no.
- * - What a yes could not do, and what a repair changed in the user's settings, each until the user closes it.
+ * - What a yes could not do, what a repair changed in the user's settings, and the chat model a start applied, each until
+ *   the user closes it.
  *
  * Accepted edges (P4): when the repair process is killed with the window open, the damage note stays and so does its notice,
  * until the next start, command or opening of the window starts the repair again (spec 8.5, 8.7). A yes pressed while a

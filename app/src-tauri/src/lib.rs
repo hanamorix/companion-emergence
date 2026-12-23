@@ -816,7 +816,8 @@ const QUESTION_REQUEST_PREFIX: &str = "question_request";
 const SETTINGS_FILE: &str = "tunables.toml";
 const SETTINGS_NOTICE_FILE: &str = "tunables.notice.json";
 
-/// What a yes could not do to one file, or what a repair changed in one, shown until the user closes it.
+/// What a yes could not do to one file, what a repair changed in one, or the chat model a start applied, shown until the
+/// user closes it.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct QuestionInfo {
     pub file: String,
