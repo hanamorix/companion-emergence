@@ -8,7 +8,8 @@ from its verified hourly copy, through temp files, keeping the damaged set in ``
 the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged, and the
 changes logged after the copy are replayed onto the temp files (`sqlite_open.replay_change_log`). When the replay cannot run in
 full the copies go back as they are, the loss is reported, the window is asked whether the newer memories may be added back,
-and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. While the note
+and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. When the note
+names one as older than the app's own records of it, the window is also told so and how to go back. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
 next open that finds no repair running spawns a new one, which starts over from the copies. A copy is only ever read.
 
@@ -67,10 +68,11 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.bridge import daemon, shutdown, state_file, stop_everything
-from brain.health import damage_note, integrity_retry
+from brain.health import damage_note, integrity_retry, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
 from brain.health.json_io import JsonFileError, Recovery, read_json
 from brain.health.report import report_anomaly, report_io_fault
+from brain.health.sidecar_sweep import kept_until
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
@@ -101,7 +103,7 @@ from brain.utils.sqlite_open import (
     stored_counter,
     strict_wal_profile,
 )
-from brain.utils.time import _filename_safe_timestamp, iso_utc
+from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display, to_local
 
 logger = logging.getLogger(__name__)
 
@@ -290,7 +292,8 @@ def _restore(
 ) -> None:
     """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap. ``action``
     replaces the action of the rows. The row of the database named ``older`` also says that it was older than the app's own
-    records of it and where that file is kept (spec 8.6), as the note records it before anything is swapped.
+    records of it and where that file is kept (spec 8.6), as the note records it before anything is swapped, and the window is
+    told the same with the way back (:func:`_tell_of_older`).
 
     Accepted edge (P4): the put-back of a rebuildable database does not ask :func:`_folder_in_the_way` first; behind a folder
     that links out of the persona folder it fails and is tried again at the next maintenance pass, the app on."""
@@ -345,6 +348,8 @@ def _restore(
         _report(persona_dir, name, action or usual, detail)
         if lost is not None and name == "memories.db":
             recovery.offer_add_back(persona_dir, stamp, copied, lost)  # before the logs go and before the note does
+        if name == older:
+            _tell_of_older(persona_dir, name, where, copied, lost)  # before the logs go and before the note does
     if lost is not None:
         # The old log's numbers would be ahead of the restored counter, which the next open would call damage (spec 8.7): the log
         # is made anew, after the loss is reported and before the note goes.
@@ -354,6 +359,31 @@ def _restore(
             for db in databases:
                 set_change_log_aside(db, persona_dir, stamp)
             fsync_dir(logs[0].parent)
+
+
+def _tell_of_older(persona_dir: Path, name: str, where: str, copied: str, lost: str | None) -> None:
+    """The window's information notice after a newer state was put over an older database (spec 6.5, B45 Q2). ``where`` is
+    where the older file is kept, as the row has it. A notice that cannot be written is logged: the repair goes on.
+
+    Accepted edges (P4): there is none after a salvage (which does not come through here), and none when another finder wrote
+    the note first, without the cause; the row in the log stays. When the note could not record the kept file's place, the
+    notice names the folder of the kept files and no day."""
+    try:
+        kept = Path(where).parts
+        until = f" until {to_local(kept_until(kept[1])).date().isoformat()}" if len(kept) > 1 else ""
+        put_back = (  # wording: owner, end of build
+            "with the changes logged after it" if lost is None else "and the changes made after it could not be put back"
+        )
+        why = (  # wording: owner, end of build
+            f"this file was older than the app's own records of it. The copy made at {local_display(copied)} was put in its "
+            f"place, {put_back}. The older file is kept at {persona_dir / where}{until}. If you put it there on purpose and "
+            "want to go back: quit the app, then put a whole older copy of this kindled's folder into an empty one. The single "
+            "file put back by itself would be replaced again."
+        )
+        found_at = damage_note.noted_field(persona_dir, "found_at")
+        question_notice.add_info(persona_dir, name, why, repaired=True, found_at=found_at)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the notice does not hold up the repair
+        logger.warning("could not tell the user that %s of %s was older (%s)", name, persona_dir.name, exc)
 
 
 def _logs_there(databases: list[Path]) -> list[Path]:

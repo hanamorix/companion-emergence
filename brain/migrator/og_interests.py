@@ -66,8 +66,8 @@ def extract_soul_names_best_effort(og_dir: Path) -> set[str]:
     ]
     for path in candidates:
         if path.exists():
-            # CONTENT: a damaged or unreadable source raises; it is another install's file and is left as it is.
-            data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict)
+            # RAISE: a damaged or unreadable source raises; it is another install's file and is left as it is.
+            data = read_json(path, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
             names: set[str] = set()
             crystals = data.get("crystallizations")
             for c in crystals if isinstance(crystals, list) else []:

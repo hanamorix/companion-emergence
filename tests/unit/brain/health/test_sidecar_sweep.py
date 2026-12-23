@@ -108,6 +108,7 @@ def _assert_left_alone_and_logged(tmp_path: Path, caplog, names: list[str]) -> N
 def test_a_name_that_is_not_a_stamp_is_left_alone_and_logged(tmp_path: Path, caplog) -> None:
     # Names every OS can create: Windows refuses a colon and drops a trailing space (the two cases below keep those forms on POSIX).
     names = ["junk_a838", "unfixed", "2026-04-25T18-30", _stamp(timedelta(days=30)) + "-1", _stamp(timedelta(days=30)) + "_x"]
+    names.append("9999-12-31T00-00-00Z")  # no date 14 days after it: taken as not a stamp
     _assert_left_alone_and_logged(tmp_path, caplog, names)
 
 

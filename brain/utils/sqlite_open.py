@@ -669,29 +669,32 @@ def _connect_checked(
         return connect(), False
 
 
+def untouched_uri_options(db_path: Path) -> str:
+    """What to add to a ``mode=ro`` URI so that reading the database leaves the files beside it as they are:
+    - no ``-wal``: ``immutable=1``. A plain read-only open of a closed WAL database creates its ``-wal`` and ``-shm``.
+    - a ``-wal`` and ``-shm``: ``readonly_shm=1``. A plain read-only open rewrites a left ``-shm``.
+    - a ``-wal`` alone: nothing. The open makes the ``-shm``, an index of the ``-wal`` that holds no data (accepted, P4).
+
+    ``immutable`` takes no lock and reads no ``-journal``."""
+    if stat_path(db_path.with_name(db_path.name + "-wal")) is None:
+        return "&immutable=1"
+    if stat_path(db_path.with_name(db_path.name + "-shm")) is not None:
+        return "&readonly_shm=1"
+    return ""
+
+
 def _dry_run_check(db_path: Path, caller: str, asked: bool, dry_refuse: Callable[..., NoReturn]) -> None:
     """The integrity check of an open in a ``--dry-run`` command (spec 3.6; build answer B41): on a connection of its own that
     writes nothing, before the store connects. Damage, an index alone included, goes to ``dry_refuse``. A check that could not
     be made is no damage: it fails only an open that asked for it, with no row.
 
-    How the files are left alone depends on what is beside the database:
-    - no ``-wal``: ``immutable=1``. A plain read-only open of a closed WAL database creates its ``-wal`` and ``-shm``.
-    - a ``-wal`` and ``-shm``: ``readonly_shm=1``. A plain read-only open rewrites a left ``-shm``.
-    - a ``-wal`` alone: a plain read-only open, which makes the ``-shm``, an index of the ``-wal`` that holds no data.
-
-    Accepted edges (#838 step 24d, P4): that new ``-shm``; and ``immutable`` takes no lock and reads no ``-journal``, so beside a
-    left rollback journal, or a writer that starts during the check, it can name a healthy database as damaged. A yes then
+    Accepted edge (#838 step 24d, P4): ``immutable`` (`untouched_uri_options`) takes no lock and reads no ``-journal``, so beside
+    a left rollback journal, or a writer that starts during the check, it can name a healthy database as damaged. A yes then
     checks again with an ordinary open, which stops nothing for a healthy database."""
     from brain.health.anomaly import BrainIntegrityError
 
-    if stat_path(db_path.with_name(db_path.name + "-wal")) is None:
-        options = "&immutable=1"
-    elif stat_path(db_path.with_name(db_path.name + "-shm")) is not None:
-        options = "&readonly_shm=1"
-    else:
-        options = ""
     try:
-        check_database_file(db_path, caller=caller, read_only=True, uri_options=options)
+        check_database_file(db_path, caller=caller, read_only=True, uri_options=untouched_uri_options(db_path))
     except BrainIntegrityError as exc:
         if integrity_retry.is_damage(exc):
             dry_refuse(exc.detail)

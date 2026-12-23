@@ -134,7 +134,7 @@ def write_note(
     persona_dir: Path, databases: list[str], finder: str, state: str = "waiting", *, older: str | None = None
 ) -> None:
     """Write the note. After the first writing (:func:`write_note_once`) only the repair process calls this. ``older`` names the
-    database that was older than the app's own records of it (spec 8.6), for the row of its repair."""
+    database that was older than the app's own records of it (spec 8.6), for the row of its repair and the window's notice."""
     note = {"databases": databases, "found_at": iso_utc(datetime.now(UTC)), "finder": finder, "state": state}
     if older is not None:
         note["older"] = older

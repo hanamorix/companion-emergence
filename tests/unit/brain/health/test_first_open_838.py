@@ -7,11 +7,12 @@ Synthetic persona "bob" only; the stop's acts are recorded by ``tests/conftest.p
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from brain.memory.embedding_matrix import EmbeddingMatrix
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.migrator import companion_emergence
+from brain.migrator.cli import build_parser
 from brain.recovery.source_reader import read_source_edges, read_source_memories
 from brain.soul.store import SoulStore
 from brain.utils import log_throttle, sqlite_open
@@ -534,6 +536,19 @@ def _raises(error: type[Exception], read):
     return run
 
 
+def _preflight(persona: Path):
+    """Through the command: the emptied database is named as not counted, and no error gets out."""
+    (persona / "persona_config.json").write_text('{"user_name": "Bob"}', encoding="utf-8")
+    argv = ["--source", "companion-emergence", "--input", str(persona), "--preflight"]
+    args = build_parser().parse_args(argv)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        assert args.func(args) == 0
+    result = json.loads(out.getvalue())
+    assert result["memory_count"] is None
+    assert [w["detail"]["database"] for w in result["warnings"]] == ["memories.db"]
+
+
 def _replace_offer_look(persona: Path):
     assert unreadable.read_fault(persona / "memories.db") is None
 
@@ -543,7 +558,7 @@ def _replace_offer_look(persona: Path):
     [
         pytest.param("memories.db", _raises(BrainIntegrityError, _embeddings), "zero", id="embeddings"),
         pytest.param("memories.db", _raises(BrainIntegrityError, _embeddings), "missing", id="embeddings-missing"),
-        pytest.param("memories.db", _raises(sqlite3.DatabaseError, _count), "zero", id="migrate-preflight"),
+        pytest.param("memories.db", _preflight, "zero", id="migrate-preflight"),
         pytest.param("memories.db", _raises(sqlite3.DatabaseError, read_source_memories), "missing", id="recover-source"),
         pytest.param("hebbian.db", _raises(sqlite3.DatabaseError, read_source_edges), "zero", id="recover-source-links"),
         pytest.param("works.db", _walk_works, "zero", id="health-walker"),

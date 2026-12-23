@@ -11,7 +11,9 @@ A read that could not get a file's bytes calls :func:`note`, which adds it as ``
 (``brain.health.unreadable``) make it ``ask``, the only state the window asks about. A "no" makes it ``no`` until the next
 start. The tuned judge's one entry (``brain.memory.judge_lora``) is never asked about: the looks make it ``lasting`` instead,
 and the next judge step rebuilds (#838 B45). ``info`` entries tell the user what a yes could not do or did, which settings of
-theirs a repair changed, and which chat model a start applied (``brain.model_migration``); they stay until closed.
+theirs a repair changed, that a database older than the app's records was replaced (``brain.bridge.db_repair``; its entry also
+carries the damage note's ``found_at``), and which chat model a start applied (``brain.model_migration``); they stay until
+closed.
 ``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
 
 Besides ``replace`` there are three offers, each put at ``ask`` by the code that finds the problem (:func:`offer`), with the
@@ -155,15 +157,20 @@ def offer(persona_dir: Path, question: str, name: str, why: str, **extra: str | 
         record(persona_dir, question, name, "offered", "the user is asked")  # wording: owner, end of build
 
 
-def add_info(folder: Path, name: str, why: str, *, repaired: bool = False) -> None:
+def add_info(folder: Path, name: str, why: str, *, repaired: bool = False, found_at: object = None) -> None:
     """Tell the user ``why`` about the file ``name``, until they close it. A change already made (``repaired``: what a repair
     changed, or a chat model applied) is kept beside the entries already there; anything else takes the place of the file's
-    earlier entry of its own kind."""
+    earlier entry of its own kind. ``found_at`` is the damage note's, for a notice that is to be written once per damage: with
+    an entry of the file that carries it already there, nothing is added."""
     entry: dict[str, Any] = {"question": REPLACE, "file": name, "why": why, "at": iso_utc(datetime.now(UTC))}
     if repaired:
         entry["repaired"] = True
+    if found_at is not None:
+        entry["found_at"] = found_at
 
     def change(data: dict[str, Any]) -> None:
+        if found_at is not None and any(e.get("file") == name and e.get("found_at") == found_at for e in data["info"]):
+            return
         if not repaired:
             data["info"] = [other for other in data["info"] if other.get("file") != name or other.get("repaired")]
         data["info"].append(entry)
