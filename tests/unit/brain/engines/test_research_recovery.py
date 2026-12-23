@@ -112,7 +112,7 @@ def store(tmp_path: Path):
 
 
 def _snapshot(persona_dir: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(persona_dir)): p.read_bytes() for p in sorted(persona_dir.rglob("*")) if p.is_file() and p.suffix != ".db"
+    return {p.relative_to(persona_dir).as_posix(): p.read_bytes() for p in sorted(persona_dir.rglob("*")) if p.is_file() and p.suffix != ".db"
             and not p.name.startswith("memories.db")}
 
 
