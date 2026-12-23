@@ -209,10 +209,13 @@ class JsonFileError(OSError, ValueError):
     shape, schema, line.
 
     An OSError *and* a ValueError so a legacy ``except (OSError, ValueError)`` still catches it.
+
+    ``row_written``: this module writes the fault's alarm-log row (as ``JsonRead.anomaly`` says it, see ``_write_row``), so a
+    caller that writes its own rows leaves it out (B5Q3). False where no row is written, as for a refused repair.
     """
 
     def __init__(
-        self, path: Path | str, kind: str, detail: str = "", line: int | None = None
+        self, path: Path | str, kind: str, detail: str = "", line: int | None = None, *, row_written: bool = False
     ) -> None:
         message = f"{path}: {kind}"
         if detail:
@@ -224,6 +227,7 @@ class JsonFileError(OSError, ValueError):
         self.kind = kind
         self.detail = detail
         self.line = line
+        self.row_written = row_written
 
     def __str__(self) -> str:
         return str(self.args[0])
@@ -317,7 +321,7 @@ def _io_fault(path: Path, exc: BaseException, root: Path | None) -> JsonFileErro
         ),
         failure_of=path,
     )
-    return JsonFileError(path, "io", _short(exc))
+    return JsonFileError(path, "io", _short(exc), row_written=root is not None)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1282,8 +1286,8 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
                 detail=_short_detail(f"the merged entries fail the file's check: {exc}"),
             )
             logger.error("%s: %s", path, failed.detail)
-            _write_row(keep_root, failed, failure_of=path)
-            raise JsonFileError(path, bad.kind, failed.detail) from exc
+            written = _write_row(keep_root, failed, failure_of=path)
+            raise JsonFileError(path, bad.kind, failed.detail, row_written=written) from exc
     if nothing_valid and (recover is Recovery.RESTORE or not kind.reset):
         # No valid copy and the file may not be reset: the live file stays where it is, nothing is written over it or kept aside.
         # The failure is an alarm-log row (throttled per kind and file, spec 6.1).
@@ -1298,7 +1302,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
         )
         unrecoverable = replace(unrecoverable, row_written=_write_row(keep_root, unrecoverable, failure_of=path))
         if recover is Recovery.RESTORE:
-            raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
+            raise JsonFileError(path, bad.kind, _short(bad.cause), row_written=unrecoverable.row_written) from bad.cause
         # A kind that is never reset (voice.md, voicecraft.md, spec 3.10): the default is used in memory, the file is left as
         # it is, and what the user is told or offered is the caller's (6.5). The app's log says so even where no row is written (spec 6.2: a site that
         # passes no persona folder has the log only). This is a producer of outcome "defaulted", with an I/O fault under DEFAULT.

@@ -4,7 +4,9 @@ and triggered automatically when a heartbeat tick produces >=2 anomalies."""
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
@@ -19,6 +21,7 @@ from brain.health.json_io import (
     read_text_result,
     system_error,
 )
+from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     check_database_file,
     check_failed,
@@ -48,13 +51,10 @@ _D_MODE = "d_mode.json"
 def read_hand_written(persona_dir: Path, name: str) -> BrainAnomaly | None:
     """Check ``voicecraft.md`` or ``d_mode.json``, as ``name`` says, through that file's own read; the anomaly, if any. A damaged
     one with no valid backup is left as it is (#838 3.10 [S218, S229]: no code of the app writes it, so nothing could make it
-    again), and the window is told while that lasts. An empty ``voicecraft.md`` is no damage. ``OSError`` when it cannot be read.
-
-    Accepted edge (#838 P4): a damaged file that is a link leading outside the persona folder and the data home is refused a
-    repair as an I/O fault, so it goes as an unreadable file does and gets no notice of its damage."""
+    again), and the window is told while that lasts. An empty ``voicecraft.md`` is no damage. ``OSError`` when it cannot be read."""
     path = persona_dir / name
     anomaly = None
-    if path.exists():  # optional; the text read would create a missing voicecraft.md
+    if stat_path(path) is not None:  # optional; the text read would create a missing voicecraft.md
         try:
             if name == _VOICECRAFT:
                 anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
@@ -64,24 +64,29 @@ def read_hand_written(persona_dir: Path, name: str) -> BrainAnomaly | None:
                 anomaly = read_d_mode(persona_dir).anomaly
         except JsonFileError as exc:  # json-io: ok -- #838 spec 3.10: left as it is and told below; an I/O fault is re-raised
             if exc.kind == "io":  # it cannot be read: another problem, which takes the notice's entry and is noted (2.3)
-                question_notice.tell_while_damaged(persona_dir, name, None)
+                _tell_while_damaged(persona_dir, name, None)
                 question_notice.note(path, persona_dir)
                 raise
-            # The JSON read raises for a damaged file it may not reset, after it wrote its row.
-            anomaly = _not_recovered(path, exc, exc.detail, row_written=True)
+            # The JSON read raises for a damaged file it may not reset.
+            anomaly = _not_recovered(path, exc, exc.detail)
     why = None
     if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
         why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
         if name == _D_MODE:
             why += " Until then the app uses the standard value."  # wording: owner, end of build
-    try:
-        question_notice.tell_while_damaged(persona_dir, name, why)
-    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next walk tells again
-        logger.warning("could not tell the user about %s (%s)", path, exc)
+    _tell_while_damaged(persona_dir, name, why)
     return anomaly
 
 
-def _not_recovered(path: Path, exc: Exception, detail: object, *, row_written: bool) -> BrainAnomaly:
+def _tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
+    """Bring the window's notice about ``name`` up to date. Never raises for a notice it cannot read or write."""
+    try:
+        question_notice.tell_while_damaged(persona_dir, name, why)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next walk tells again
+        logger.warning("could not tell the user about %s (%s)", persona_dir / name, exc)
+
+
+def _not_recovered(path: Path, exc: Exception, detail: object) -> BrainAnomaly:
     """The walk's anomaly for a file whose read or repair raised ``exc``."""
     kind = exc.kind if isinstance(exc, JsonFileError) else "io"
     return BrainAnomaly(
@@ -92,7 +97,7 @@ def _not_recovered(path: Path, exc: Exception, detail: object, *, row_written: b
         quarantine_path=None,
         likely_cause=_classify_cause(path),
         detail=_short_detail(detail),
-        row_written=row_written,
+        row_written=isinstance(exc, JsonFileError) and exc.row_written,  # else the caller writes the row (B5Q3)
     )
 
 
@@ -100,19 +105,26 @@ def _read_vocabulary(path: Path, *, persona_dir: Path | None = None) -> BrainAno
     """Check her vocabulary file; the anomaly, if any.
 
     Any process hands a damaged file to its accessor (`vocabulary_file.repair_and_clean`: restore a backup or reset, and in the owner
-    the clean-up after it), and the anomaly says what was done (#838 spec 3.9, S99). A file that cannot be read or repaired (an I/O
-    fault, a lock wait that times out, a failed repair) is logged and returned as `alarmed_unrecoverable`, so it is not reported as
-    healthy or healed and the walk goes on to every other check.
+    the clean-up after it), and the anomaly says what was done (#838 spec 3.9, S99). One that cannot be read or repaired is
+    reported as `_checked` says.
     """
     from brain.emotion import vocabulary_file
 
+    return _checked(path, lambda: vocabulary_file.repair_and_clean(path, persona_dir=persona_dir).anomaly)
+
+
+def _checked(path: Path, check: Callable[[], BrainAnomaly | None]) -> BrainAnomaly | None:
+    """Run the check of the file at ``path``; the anomaly, if any.
+
+    A file that cannot be read or repaired (an I/O fault such as a held file or no rights, a lock wait that times out, a failed
+    repair) is logged and returned as `alarmed_unrecoverable`, so it is not reported as healthy or healed and the walk goes on
+    to every other check.
+    """
     try:
-        return vocabulary_file.repair_and_clean(path, persona_dir=persona_dir).anomaly
+        return check()
     except (OSError, ValueError) as exc:  # JsonFileError is both; LockTimeoutError is an OSError
         logger.warning("walk_persona: %s could not be read or repaired (%s: %s)", path.name, type(exc).__name__, exc)
-        # an I/O fault of the read has json_io's own row (B5Q3); a lock timeout or a failed repair has none
-        row_written = persona_dir is not None and isinstance(exc, JsonFileError) and exc.kind == "io"
-        return _not_recovered(path, exc, system_error(exc, path), row_written=row_written)
+        return _not_recovered(path, exc, system_error(exc, path))
 
 
 def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
@@ -135,9 +147,9 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
         anomalies.append(anomaly)
 
     # Imported here: `brain.engines.heartbeat` imports this module, and the loaders import json_io, the health package and the
-    # engines. `heartbeat_config.json` comes after `user_preferences.json` because `HeartbeatConfig.load_with_anomaly` merges the
-    # preferences file through `UserPreferences.load` (a read that repairs, like every read), and the walk's
-    # own read of that file must be the first one, so it is the one that reports. The loaders also log their own per-file lines on
+    # engines. `heartbeat_config.json` is read by the loader's own read of that file, without the merge of the preferences file
+    # that `HeartbeatConfig.load_with_anomaly` adds: each file is reported under its own name, and a preferences file that cannot
+    # be read must not be reported as this one. The loaders also log their own per-file lines on
     # every walk (an arc whose trigger names her vocabulary lacks, a reflex file not found at INFO): the walk runs at each `/health`
     # poll and each heartbeat walk, and none of these lines is throttled here.
     from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
@@ -149,7 +161,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     loaders = (
         ("user_preferences.json", lambda p: UserPreferences.load_with_anomaly(p, persona_dir=persona_dir)[1]),
         ("persona_config.json", lambda p: PersonaConfig.load_with_anomaly(p, persona_dir=persona_dir)[1]),
-        ("heartbeat_config.json", lambda p: HeartbeatConfig.load_with_anomaly(p, persona_dir=persona_dir)[1]),
+        ("heartbeat_config.json", lambda p: HeartbeatConfig._load_internal_with_anomaly(p, persona_dir=persona_dir)[1]),
         ("heartbeat_state.json", lambda p: HeartbeatState.load_with_anomaly(p, persona_dir=persona_dir)[1]),
         (
             "interests.json",
@@ -161,7 +173,8 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
         ),
     )
     for name, load in loaders:
-        anomaly = load(persona_dir / name)
+        path = persona_dir / name
+        anomaly = _checked(path, partial(load, path))
         if anomaly is not None:
             anomalies.append(anomaly)
 
@@ -169,22 +182,17 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     # default template and the shared text read.
     for name in _AUTO_CREATE_TEXT_FILES:
         path = persona_dir / name
-        if not path.exists():
-            continue  # Missing voice.md is fine — created on first chat turn.
         from brain.chat.voice import load_voice
 
-        _, anomaly = load_voice(persona_dir)
+        # Missing voice.md is fine — created on first chat turn. stat_path raises for a link into a folder that cannot be
+        # searched, on every Python version.
+        anomaly = _checked(path, lambda p=path: load_voice(persona_dir)[1] if stat_path(p) else None)
         if anomaly is not None:
             anomalies.append(anomaly)
         break  # load_voice checks voice.md by name; only one auto-create file
 
     for name in (_VOICECRAFT, _D_MODE):
-        try:
-            anomaly = read_hand_written(persona_dir, name)
-        except OSError as exc:  # json-io: ok -- #838 spec 6.5: the read reported it; the walk names it and goes on
-            path = persona_dir / name
-            row_written = isinstance(exc, JsonFileError)  # json_io's own row for the I/O fault (B5Q3)
-            anomaly = _not_recovered(path, exc, system_error(exc, path), row_written=row_written)
+        anomaly = _checked(persona_dir / name, partial(read_hand_written, persona_dir, name))
         if anomaly is not None:
             anomalies.append(anomaly)
 
@@ -197,9 +205,9 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     works_name = works_db_path(persona_dir).relative_to(persona_dir).as_posix()
     for db_name in ("memories.db", "hebbian.db", "crystallizations.db", works_name):
         db_path = persona_dir / db_name
-        if not db_path.exists():
-            continue
         try:
+            if stat_path(db_path) is None:
+                continue
             if db_name == "memories.db":
                 from brain.memory.store import MemoryStore
 
@@ -225,7 +233,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                     from brain.works.store import WorksStore
 
                     WorksStore(db_path).schema_version()
-        except (BrainIntegrityError, *DATABASE_FAULTS) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
+        except (BrainIntegrityError, OSError, *DATABASE_FAULTS) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
             detail = exc.detail if isinstance(exc, BrainIntegrityError) else str(exc)
             fault = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
             damaged = is_damage(exc)
