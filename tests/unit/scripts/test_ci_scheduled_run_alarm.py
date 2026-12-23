@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[3]
@@ -203,6 +204,7 @@ def _workflows():
     return {path: yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(WORKFLOWS.glob("*.y*ml"))}
 
 
+@pytest.mark.no_base_failure(reason="reads .github/, which the check keeps from the head")
 def test_every_scheduled_workflow_is_watched():
     workflows = _workflows()
     scheduled = {wf.get("name", path.name) for path, wf in workflows.items()
@@ -211,6 +213,7 @@ def test_every_scheduled_workflow_is_watched():
     assert scheduled and set(watched) == scheduled
 
 
+@pytest.mark.no_base_failure(reason="reads .github/, which the check keeps from the head")
 def test_the_workflow_watches_scheduled_runs_on_the_default_branch_with_least_privilege():
     wf = _workflows()[WORKFLOWS / "scheduled-run-alarm.yml"]
     assert wf[True]["workflow_run"]["types"] == ["completed"]
