@@ -43,7 +43,7 @@ import shutil
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from brain import tunables
 from brain.health.json_io import read_text_result
@@ -55,8 +55,14 @@ from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
 
-# what `read_pointer` answers: how the pointer reads, and the name it holds
-PointerRead = tuple[Literal["absent", "ok", "damaged", "unreadable"], str | None]
+
+class PointerRead(NamedTuple):
+    """What `read_pointer` answers: how the pointer reads, the name it holds, and whether the checkpoint it names holds the old
+    adapter layout (looked for only when `state` is "ok")."""
+
+    state: Literal["absent", "ok", "damaged", "unreadable"]
+    name: str | None
+    adapter: bool = False
 
 # ---------------------------------------------------------------------------
 # Tunables (I3/I7) — shares the `judge_selftune.*` namespace with
@@ -347,18 +353,16 @@ def resolve_current_checkpoint(persona_dir: str | Path, *, read: PointerRead | N
     adapter layout) is NOT a plain checkpoint and is treated as unresolvable
     (→ base), so it is never handed to the plain-checkpoint loader. Fail-soft:
     never raises."""
-    target = resolve_champion_adapter(champion_dir(persona_dir), persona_dir=persona_dir, read=read)
+    root = champion_dir(persona_dir)
+    read = read or read_pointer(root, persona_dir=persona_dir)
+    target = resolve_champion_adapter(root, read=read)
     if target is None:
         return None
-    try:
-        if (target / _ADAPTER_CONFIG_FILE).exists():
-            logger.warning(
-                "resolve_current_checkpoint: %s holds an adapter (pre-inc7 layout); serving the base judge",
-                target,
-            )
-            return None
-    except OSError:
-        logger.warning("resolve_current_checkpoint: failed to inspect %s", target, exc_info=True)
+    if read.adapter:
+        logger.warning(
+            "resolve_current_checkpoint: %s holds an adapter (pre-inc7 layout); serving the base judge",
+            target,
+        )
         return None
     return target
 
@@ -374,29 +378,39 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
     """What the `current` pointer says, and the name it holds (#838 3.10): the one read of it. Never raises.
 
     `damaged`: not UTF-8, a NUL byte, empty (name None), or a name that is no stored checkpoint. `unreadable`: an I/O fault on the
-    pointer or on listing the checkpoint folder; it is reported, and the weekly step is skipped. Either way the pointer is left as
-    it is; `judge_selftune.repair_judge_pointer` rebuilds a damaged one where it can. A missing pointer is `absent`, and nothing
-    is written."""
+    pointer, on listing the checkpoint folder (which looks at every checkpoint in it), or on looking into the checkpoint the
+    pointer names; it is reported, and the
+    weekly step is skipped. Either way the pointer is left as it is; `judge_selftune.repair_judge_pointer` rebuilds a damaged one
+    where it can. A missing pointer is `absent`, and nothing is written."""
     pointer = pointer_file(champion_root)
+    looked = pointer  # what the report names
     try:
         # listed first: a folder that cannot be listed is unreadable whatever the pointer holds (B37)
         stored = stored_checkpoints(champion_root)
         # stat_path, not exists(): a pointer that cannot be looked at is never taken for an absent one (the clean-ups delete then)
         if stat_path(pointer) is None:
-            return "absent", None
+            return PointerRead("absent", None)
         # the default is not blank so that an empty pointer counts as damaged; reset=False leaves a damaged one in place
         res = read_text_result(pointer, default=lambda: "?", reset=False, persona_dir=persona_dir)
         if res.outcome == "defaulted":
-            return "damaged", None
+            return PointerRead("damaged", None)
         name = res.data.strip()
-        return ("ok" if name in stored else "damaged"), name
+        if name not in stored:
+            return PointerRead("damaged", name)
+        looked = Path(champion_root) / name
+        # stat_path, not exists(), which answers False for a folder it cannot look into (B40)
+        return PointerRead("ok", name, stat_path(looked / _ADAPTER_CONFIG_FILE) is not None)
     except OSError as exc:  # json-io: ok -- 2.3: reported here; nothing is moved, written or deleted for it
-        # Accepted (#838 B37, the exception to 2.3's rebuild): a fault that lasts keeps the weekly training off as long as it
-        # lasts. Rebuilding would move the file away, and a missing pointer lets the clean-up delete every checkpoint.
+        # Accepted (#838 B37, B40, the exceptions to 2.3's rebuild): a fault on the pointer or on the checkpoint it names that
+        # lasts keeps the weekly training off as long as it lasts. Rebuilding would move the file away: a missing pointer lets
+        # the clean-up delete every checkpoint, and a missing checkpoint is the tuned judge lost.
+        failed = Path(exc.filename or "")
+        if failed.name.startswith(_ADAPTER_PREFIX):  # the listing could not look at a checkpoint folder
+            looked = failed
         if persona_dir is not None:
-            report_io_fault(Path(persona_dir), pointer, exc)
-        warn_throttled(logger, f"judge_pointer:{pointer}", "read_pointer: cannot read %s", pointer)
-        return "unreadable", None
+            report_io_fault(Path(persona_dir), looked, exc)
+        warn_throttled(logger, f"judge_pointer:{looked}", "read_pointer: cannot read %s", looked)
+        return PointerRead("unreadable", None)
 
 
 def discard_stored_dir(path: str | Path) -> None:
@@ -432,7 +446,7 @@ def reap_unreferenced(champion_root: str | Path, *, persona_dir: str | Path | No
         return
     if found is None or not found.is_dir:
         return
-    state, name = read_pointer(root, persona_dir=persona_dir)
+    state, name, _ = read_pointer(root, persona_dir=persona_dir)
     if state not in ("ok", "absent"):
         logger.warning("reap_unreferenced: %s is %s; skipping this tick", pointer_file(root), state)
         return
@@ -470,14 +484,12 @@ def pointer_file(champion_root: str | Path) -> Path:
     return Path(champion_root) / _CHAMPION_POINTER
 
 
-def resolve_champion_adapter(
-    champion_root: str | Path, *, persona_dir: str | Path | None = None, read: PointerRead | None = None
-) -> Path | None:
+def resolve_champion_adapter(champion_root: str | Path, *, read: PointerRead | None = None) -> Path | None:
     """Read `current` (or take `read`) and return the stored subdir it names,
     or `None` (absent or damaged pointer, or any read error). Fail-soft — a
     resolve failure must degrade to the base judge (I9), never crash the
     serve/tick path."""
-    state, name = read or read_pointer(champion_root, persona_dir=persona_dir)
+    state, name, _ = read or read_pointer(champion_root)
     return Path(champion_root) / name if state == "ok" and name else None
 
 

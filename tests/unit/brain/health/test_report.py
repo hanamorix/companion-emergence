@@ -354,14 +354,14 @@ _MAY_IMPORT_REPORT = (
     # the plain reads of a saved file report their own I/O fault (spec 2.3)
     "brain/initiate/draft.py",
     "brain/kindled_link/identity.py",
-    "brain/memory/judge_lora.py",  # a pointer or checkpoint folder that cannot be looked at
-    "brain/memory/judge_selftune.py",
     # the queues rename a file they cannot read, and report it (spec 2.3)
     "brain/engines/consolidation.py",
     "brain/initiate/emit.py",
     "brain/memory/pending.py",
     "brain/initiate/review.py",  # an audit row of a send that could not be written or marked (B24)
     "brain/ingest/pipeline.py",  # the poison file (B22)
+    "brain/memory/judge_selftune.py",  # the one row of a damaged judge pointer, rebuilt, removed or left (3.10, 6.1)
+    "brain/memory/judge_lora.py",  # a pointer, folder or checkpoint that cannot be looked at: no read wrote its row (B37, B40)
 )
 
 

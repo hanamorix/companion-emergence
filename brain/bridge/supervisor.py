@@ -1589,7 +1589,8 @@ def _build_gated_jobs(
         def _selftune_run() -> JobOutcome:
             from brain.memory import judge_lora
 
-            # #838 B37: while the judge pointer cannot be read the step does nothing and is tried again at the next quiet moment.
+            # #838 B37, B40: while the judge pointer cannot be read, or the checkpoint it names cannot be looked into, the step does
+            # nothing and is tried again at the next quiet moment.
             # Looked at before memories.db is opened, since a skipped step comes again about once a minute while the app is idle.
             # A lasting fault keeps the training off as long as it lasts (accepted). This read is handed to the step.
             pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
