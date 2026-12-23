@@ -163,13 +163,14 @@ def run_recovery(
     *,
     source_dir: Path | None,
     dry_run: bool = False,
+    dry_reads: DryRunReads | None = None,
 ) -> RecoveryReport:
-    """Backup → restore → repair → grace-refresh → report."""
+    """Backup → restore → repair → grace-refresh → report. ``dry_reads``: a ``--dry-run`` command's collector."""
     started = time.monotonic()
     if source_dir is not None and source_dir.resolve() == persona_dir.resolve():
         raise ValueError("--from must not be the persona being recovered")
     with question_notice.muted() if dry_run else nullcontext():  # a dry run notes no unreadable file either
-        plan = _build_restore_plan(persona_dir, source_dir=source_dir, dry_reads=DryRunReads.of(dry_run, None, persona_dir))
+        plan = _build_restore_plan(persona_dir, source_dir=source_dir, dry_reads=DryRunReads.of(dry_run, dry_reads, persona_dir))
     if dry_run:
         return RecoveryReport(
             persona=persona_dir.name, mode=plan.mode,

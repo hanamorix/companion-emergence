@@ -32,6 +32,7 @@ from brain.utils import log_throttle, sqlite_open
 from brain.utils.sqlite_open import OpenProfile, open_store_connection
 from brain.works.location import works_db_path
 from brain.works.store import WorksStore
+from tests.dry_run_support import bad_error_text
 
 NOTE = dev_constants.DAMAGE_NOTE_FILENAME
 
@@ -147,6 +148,32 @@ def test_an_index_that_is_wrong_is_rebuilt_and_stops_nothing(persona, _no_real_s
         assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert conn.execute("SELECT count(*) FROM t").fetchone() == (5,)
     assert _note(persona) is None and _no_real_stop == []
+
+
+def _bad_check_row(path: Path) -> None:
+    """A wrong index whose name is not UTF-8, so that the check's own result row cannot be decoded."""
+    _wrong_index(path)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute(
+            "UPDATE sqlite_master SET name = CAST(x'ff' AS TEXT), "
+            "sql = 'CREATE INDEX ' || CAST(x'22ff22' AS TEXT) || ' ON t(b)' WHERE name = 'i'"
+        )
+        conn.commit()
+
+
+@pytest.mark.parametrize(
+    ("damage", "said"), [(bad_error_text, "not valid UTF-8"), (_bad_check_row, "Could not decode")], ids=["error", "row"]
+)
+def test_an_error_text_that_is_not_utf8_is_damage(persona, _no_real_stop, damage, said):
+    path = persona / "works.db"
+    _make(path)
+    damage(path)
+
+    with pytest.raises(BrainIntegrityError, match=said):
+        _open(path)
+
+    assert _note(persona)["databases"] == ["works.db"] and [call[0] for call in _no_real_stop] == ["spawn"]
 
 
 def test_a_held_database_opens_unchecked_and_the_next_open_checks(persona, _no_real_stop):

@@ -28,7 +28,8 @@ connect raises, the connection is closed and the same exception propagates.
 
 Damage (spec 8.5): every open first looks for the persona folder's damage note and refuses while there is one; a failed
 integrity check at an open is what writes it, by way of the stop (`brain.bridge.stop_everything`); and the open writes this
-process's run record so that the stop can end it. Before every connect to a database of the persona's set
+process's run record so that the stop can end it. An open in a `--dry-run` command writes no note and stops nothing: it only
+records the database for that command's offer (spec 3.6). Before every connect to a database of the persona's set
 `look_before_connect` tests for an empty or missing file, without a connection: one whose copy is there is damage in the same
 way, and a `-wal` beside an empty or missing database is kept aside first (spec 8.1).
 
@@ -68,10 +69,8 @@ Accepted edges of change recording (#838 step 21, P4):
 - [B18 Q2, S42, S137] a database that lost saved changes, whose log cannot be read at the opens that follow: see `_finding`.
 - A connection that began without recording stays so until it closes.
 - A cleared log keeps its size on disk; SQLite reuses the freed pages.
-- [#838 step 24b, OPEN] moving an unusable log aside does not move the handle of a process that already has it attached: that
-  process's later changes are logged in the moved file. Each leaves a number missing from the new log, and where the two
-  processes take turns the numbers are missing one at a time, which the replay goes over as the crash of S43. Those changes are
-  then lost by a restore before the next good copy, unreported.
+- [B41, S191] moving a damaged log aside does not move the handle of a process that already has it attached: that process's
+  later changes are logged in the moved file, and a restore can lose them without a word (`_attach_log` says when).
 - A log that another process locks after the open, or that is damaged past the pages an open reads, fails the data write that
   meets it (spec 8.4: a connection that records never changes a row without its log row).
 
@@ -114,6 +113,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
@@ -276,7 +276,7 @@ def database_file_state(db_path: str | Path) -> DatabaseFile:
     return DatabaseFile.NEW if stat_path(database_copy_path(db_path)) is None else DatabaseFile.EMPTIED
 
 
-def look_before_connect(db_path: str | Path, caller: str) -> bool:
+def look_before_connect(db_path: str | Path, caller: str, dry_refuse: Callable[..., NoReturn] | None = None) -> bool:
     """Run before every connect to a database of the persona's own set (spec 8.1, 8.5; build answers B14, B27); True when there
     is a file with bytes in it, False for a database not filled yet.
 
@@ -285,7 +285,10 @@ def look_before_connect(db_path: str | Path, caller: str) -> bool:
     database being created writes its main file before it has a ``-wal``. A database that is empty or missing while its copy is
     there is damage (``check_failed``) and raises ``BrainIntegrityError``. A look that fails, or a ``-wal`` that cannot be kept
     aside, is an I/O fault: one row, and ``sqlite3.OperationalError``. Two first opens at once do not move the log the other
-    has made: see :func:`_keep_log_aside` (build answer B36)."""
+    has made: see :func:`_keep_log_aside` (build answer B36).
+
+    ``dry_refuse`` is a ``--dry-run`` command's (spec 3.6): nothing is moved, reported or connected to; an empty or missing
+    database that has a ``-wal``, or whose copy is there, is handed to it."""
     from brain.health import damage_note
     from brain.health.anomaly import BrainIntegrityError
 
@@ -296,14 +299,19 @@ def look_before_connect(db_path: str | Path, caller: str) -> bool:
         had_wal = stat_path(wal) is not None
         state = database_file_state(db_path)
         if had_wal and state is not DatabaseFile.PRESENT:
+            if dry_refuse is not None:
+                dry_refuse("the database file is missing or empty while its write-ahead log is there")
             state = _keep_log_aside(db_path, persona_dir, wal)
     except OSError as exc:
-        from brain.health.report import report_io_fault
+        if dry_refuse is None:
+            from brain.health.report import report_io_fault
 
-        report_io_fault(persona_dir, db_path, exc, file=damage_note.relative_name(persona_dir, db_path))
+            report_io_fault(persona_dir, db_path, exc, file=damage_note.relative_name(persona_dir, db_path))
         raise sqlite3.OperationalError(f"unable to open database file: {exc}") from exc
     if state is DatabaseFile.EMPTIED:
         exc = BrainIntegrityError(str(db_path), "the database file is missing or empty while a copy of it exists")
+        if dry_refuse is not None:
+            dry_refuse(exc.detail)
         check_failed(db_path, exc, finder=caller)
         raise exc
     return state is DatabaseFile.PRESENT
@@ -364,22 +372,26 @@ def end_put_back_refusal(db_path: str | Path) -> None:
     _put_back_pending.discard(str(db_path))
 
 
-def _refuse_or_record(db_path: Path, *, report: bool = True) -> None:
+def _refuse_or_record(db_path: Path, *, dry_refuse: Callable[..., NoReturn] | None = None) -> None:
     """Before anything connects: refuse every open while the persona folder holds a damage note, spawning the repair if none is
     running, and write this process's run record for the databases whose damage stops the app, so that the stop can end it
-    (S39, S80). Neither for the repair process."""
+    (S39, S80). Neither for the repair process. In a ``--dry-run`` command (``dry_refuse``, spec 3.6) a note spawns nothing: the
+    databases it names are handed to ``dry_refuse``."""
     from brain.health import damage_note
 
     if _repair_process:
         return
     persona_dir = damage_note.persona_dir_of(db_path)
     if damage_note.note_exists(persona_dir):
+        if dry_refuse is not None:
+            noted = [persona_dir / name for name in damage_note.noted_databases(persona_dir)]
+            dry_refuse(damage_note.refusal_words(persona_dir), noted or [db_path])
         from brain.bridge import stop_everything
 
         stop_everything.spawn_repair_if_needed(persona_dir)
-        raise _refusal(db_path, damage_note.refusal_words(persona_dir), report=report)
+        raise _refusal(db_path, damage_note.refusal_words(persona_dir))
     if str(db_path) in _put_back_pending:
-        raise _refusal(db_path, _PUT_BACK_PENDING, report=report)
+        raise _refusal(db_path, _PUT_BACK_PENDING, report=dry_refuse is None)
     if db_path.name not in {Path(name).name for name in damage_note.STOPPING_DATABASES}:
         return
     key = (str(persona_dir), os.getpid())
@@ -560,6 +572,68 @@ def _connect_checked(
     raise AssertionError("unreachable")
 
 
+def _dry_run_check(db_path: Path, caller: str, asked: bool, dry_refuse: Callable[..., NoReturn]) -> None:
+    """The integrity check of an open in a ``--dry-run`` command (spec 3.6; build answer B41): on a connection of its own that
+    writes nothing, before the store connects. Damage, an index alone included, goes to ``dry_refuse``. A check that could not
+    be made is no damage: it fails only an open that asked for it, with no row.
+
+    How the files are left alone depends on what is beside the database:
+    - no ``-wal``: ``immutable=1``. A plain read-only open of a closed WAL database creates its ``-wal`` and ``-shm``.
+    - a ``-wal`` and ``-shm``: ``readonly_shm=1``. A plain read-only open rewrites a left ``-shm``.
+    - a ``-wal`` alone: a plain read-only open, which makes the ``-shm``, an index of the ``-wal`` that holds no data.
+
+    Accepted edges (#838 step 24d, P4): that new ``-shm``; and ``immutable`` takes no lock and reads no ``-journal``, so beside a
+    left rollback journal, or a writer that starts during the check, it can name a healthy database as damaged. A yes then
+    checks again with an ordinary open, which stops nothing for a healthy database."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    if stat_path(db_path.with_name(db_path.name + "-wal")) is None:
+        options = "&immutable=1"
+    elif stat_path(db_path.with_name(db_path.name + "-shm")) is not None:
+        options = "&readonly_shm=1"
+    else:
+        options = ""
+    try:
+        check_database_file(db_path, caller=caller, read_only=True, uri_options=options)
+    except BrainIntegrityError as exc:
+        if integrity_retry.is_damage(exc):
+            dry_refuse(exc.detail)
+        if asked:
+            raise
+
+
+def _dry_run_refusal(
+    dry_reads: DryRunReads, db_path: Path, reopen: Callable[[], sqlite3.Connection]
+) -> Callable[..., NoReturn]:
+    """What an open in a ``--dry-run`` command does with a damaged database (spec 3.6, build answer B41): it records it in the
+    command's collector, whose offer names it, and raises ``BrainIntegrityError``. Nothing is written or stopped. A yes runs
+    ``reopen``, the same open as outside a dry run, so it does what any other open does: the note, the stop and the repair, or an
+    index rebuilt with no stop. It returns False when the open was refused for damage (the repair has been started).
+
+    The cost, accepted (B41): after a no, or with no terminal, a running app goes on writing to the damaged database until its
+    own next checked open, as if nobody had made the dry run: for the memories pair mostly the heartbeat's (every 15 minutes),
+    for ``crystallizations.db`` it can be hours."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    def mend() -> bool:
+        try:
+            reopen().close()
+        except BrainIntegrityError as exc:
+            if not integrity_retry.is_damage(exc):  # held, or a disk fault: nothing was started
+                raise OSError(errno.EIO, exc.detail) from exc
+            return False
+        except sqlite3.Error as exc:
+            raise OSError(errno.EIO, str(exc)) from exc
+        return True
+
+    def refuse(detail: str, damaged: list[Path] | None = None) -> NoReturn:
+        for path in damaged or [db_path]:
+            dry_reads.record(path, "damaged_database", None, mend)
+        raise BrainIntegrityError(str(db_path), detail)
+
+    return refuse
+
+
 def _file_id(db_path: Path) -> int | None:
     """The file a path names now (its inode), None when there is none or it cannot be told."""
     try:
@@ -597,8 +671,10 @@ def open_store_connection(
     """Open `db_path` and return the connection; on any failure close it and re-raise.
 
     `dry_reads`: the open of a `--dry-run` command, with that command's collector. A refusal then writes no report row, and the
-    error the command prints names the damage (spec 6.4); a database that lost changes is recorded in the collector, which
-    offers its repair, and nothing is written to it (spec 8.6); no search-index check and no log moved aside.
+    error the command prints names the damage (spec 6.4); a damaged database (the note, an empty or missing file, a failed
+    check, `_dry_run_refusal`) and one that lost changes (spec 8.6) are recorded in the collector, which offers the repair, and
+    nothing is written to them, moved or stopped (spec 3.6); no search-index check and no log moved aside. The check runs at
+    every such open, on a connection that writes nothing (`_dry_run_check`).
 
     While the persona folder holds a damage note every open is refused with `BrainIntegrityError`; a failed integrity check here
     is a detector of damage (`check_failed`), and so is `look_before_connect`, run for a database of the persona's set before
@@ -629,20 +705,27 @@ def open_store_connection(
         return sqlite3.connect(target, **options)
 
     def open_once(first: bool) -> tuple[sqlite3.Connection, bool]:
-        conn, checked = _connect_checked(connect, db_path, caller, integrity_check, first)
+        conn, checked = _connect_checked(connect, db_path, caller, integrity_check and dry_reads is None, first)
         _set_up(conn, db_path, profile, recording, setup, caller, dry_reads)
         return conn, checked
 
     path = Path(db_path)
     covered = on_disk and _is_covered(path)
     key = str(path.absolute())
+    dry_refuse = None
+    if dry_reads is not None:
+        reopen = partial(open_store_connection, db_path, caller=caller, integrity_check=True, profile=profile, setup=setup)
+        dry_refuse = _dry_run_refusal(dry_reads, path, reopen)
     for _ in range(2):
         if on_disk:
-            _refuse_or_record(path, report=dry_reads is None)
+            _refuse_or_record(path, dry_refuse=dry_refuse)
         try:
-            present = covered and look_before_connect(path, caller)
+            present = covered and look_before_connect(path, caller, dry_refuse)
             before = _file_id(path) if covered and os.name != "nt" else None
-            if not present or key in _checked:
+            if present and dry_refuse is not None:
+                _dry_run_check(path, caller, integrity_check, dry_refuse)
+                conn, _checked_now = open_once(False)
+            elif not present or key in _checked:
                 conn, _checked_now = open_once(False)
             else:
                 with _first_open_lock:
@@ -651,8 +734,7 @@ def open_store_connection(
                     else:
                         _checking.add(key)
                         try:
-                            # a dry run writes nothing, and the check can rebuild the index
-                            if path.name == "memories.db" and dry_reads is None:
+                            if path.name == "memories.db":
                                 _check_search_index(path)
                             conn, checked = open_once(True)
                             if checked:
@@ -660,7 +742,7 @@ def open_store_connection(
                         finally:
                             _checking.discard(key)
         except sqlite3.Error as exc:
-            if on_disk:
+            if on_disk and dry_reads is None:  # a dry run writes no row (spec 6.4)
                 _report_disk_fault(path, exc)
             raise
         if before is None or _file_id(path) == before:
@@ -834,6 +916,14 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
         except (sqlite3.Error, OSError) as exc:
             _detach_log(conn)
             if may_move and isinstance(exc, sqlite3.Error) and integrity_retry.is_damage(exc):
+                # Accepted edge (spec 8.4, build answer B41): another process that still holds the old log goes on writing into
+                # the moved file and cannot notice. It takes damage to the log at a place that that other process's writes do
+                # not touch, and then damage to the database before a good copy that holds those writes is made; the gap comes
+                # again after every copy for as long as the old connection writes. A repair then undoes that process's changes
+                # since the last good copy, without a word when, counting from the copy, it never made two changes in a row
+                # before or between the app's and made at most one at the end, or, however many it made at the end, when the
+                # damaged database's counter cannot be read; otherwise the replay says that changes are missing (8.7). One
+                # failing disk can damage both files. Nothing is built for it.
                 logger.warning("the change log %s is damaged (%s); setting it aside", log_path, exc)
                 try:
                     set_change_log_aside(db_path, db_path.parent, _filename_safe_timestamp(datetime.now(UTC)))
@@ -1387,7 +1477,7 @@ def readable_counter(db_path: str | Path) -> int | None:
         if database_file_state(db_path) is not DatabaseFile.PRESENT:
             return None
         counter = stored_counter(db_path)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, UnicodeDecodeError):  # the last: SQLite's error text quotes a damaged file's bytes
         return None
     return counter if type(counter) is int else None
 
@@ -1541,18 +1631,19 @@ def remove_database_files(path: Path) -> None:
             logger.warning("could not remove the database copy file %s", leftover, exc_info=True)
 
 
-def open_copy_source(db_path: str | Path) -> sqlite3.Connection:
+def open_copy_source(db_path: str | Path, uri_options: str = "") -> sqlite3.Connection:
     """A connection to copy ``db_path`` from: read-only and in autocommit, so it writes nothing, never creates a missing file, and
-    its ``PRAGMA data_version`` is read with no transaction open. No pragma is set (the store's journal mode stays as it is)."""
+    its ``PRAGMA data_version`` is read with no transaction open. No pragma is set (the store's journal mode stays as it is).
+    ``uri_options``: more URI parameters (``&name=value``), for a dry run's check, which must leave the side files alone."""
     return sqlite3.connect(
-        _file_uri(db_path, "ro"), uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s
+        _file_uri(db_path, "ro") + uri_options, uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s
     )
 
 
-def check_database_file(path: str | Path, *, caller: str, read_only: bool = False) -> None:
+def check_database_file(path: str | Path, *, caller: str, read_only: bool = False, uri_options: str = "") -> None:
     """Run :func:`check_integrity` on a database file, on a connection of its own that is closed: a file nothing else has open (a
-    finished copy), or with ``read_only`` a live one that must not be written."""
-    with closing(open_copy_source(path) if read_only else sqlite3.connect(str(path))) as conn:
+    finished copy), or with ``read_only`` a live one that must not be written (``uri_options``: see `open_copy_source`)."""
+    with closing(open_copy_source(path, uri_options) if read_only else sqlite3.connect(str(path))) as conn:
         check_integrity(conn, path, caller=caller)
 
 
