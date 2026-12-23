@@ -849,12 +849,25 @@ pub struct QuestionInfo {
     pub why: String,
 }
 
+/// One offer with its own yes or no (a salvage of voice.md, the add-back of memories, a new link key), in the words the
+/// brain wrote.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct QuestionOffer {
+    pub question: String,
+    pub file: String,
+    pub why: String,
+}
+
+/// The questions whose entries are offers, each shown and answered by itself.
+const OFFER_QUESTIONS: [&str; 3] = ["voice", "add_back", "new_key"];
+
 /// Everything about damaged files that the window shows.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct DamageNotices {
     pub damage: Option<DamageNote>,
     /// The files to ask about, in one question: may their newest backups be put in their place?
     pub ask: Vec<String>,
+    pub offers: Vec<QuestionOffer>,
     pub info: Vec<QuestionInfo>,
     /// Whether to ask the settings file's own question: may it be repaired from the start-up copy?
     pub settings: bool,
@@ -878,7 +891,8 @@ fn waiting_answers(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
         }
         let Ok(Some(raw)) = read_if_present(&dir.join(&name)) else { continue };
         let request: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
-        if request["question"] != "replace" {
+        let question = request["question"].as_str().unwrap_or_default();
+        if question != "replace" && !OFFER_QUESTIONS.contains(&question) {
             continue;
         }
         let into = match request["answer"].as_str() {
@@ -915,6 +929,18 @@ fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> Dama
         .filter(|file| !answered.contains(file) && !repairing(file))
         .collect();
     ask.sort();
+    let mut offers: Vec<QuestionOffer> = notice["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(file, entry)| entry["state"] == "ask" && !answered.contains(file))
+        .filter_map(|(file, entry)| {
+            let question = entry["question"].as_str().filter(|question| OFFER_QUESTIONS.contains(question))?.to_string();
+            let why = entry["why"].as_str().unwrap_or_default().to_string();
+            Some(QuestionOffer { question, file: file.clone(), why })
+        })
+        .collect();
+    offers.sort_by(|a, b| a.file.cmp(&b.file));
     let info = notice["info"]
         .as_array()
         .into_iter()
@@ -931,7 +957,7 @@ fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> Dama
     let settings = marker["kind"] == "unreadable"
         && marker["state"] == "ask"
         && !answered.iter().any(|file| file == SETTINGS_FILE);
-    DamageNotices { damage, ask, info, settings }
+    DamageNotices { damage, ask, offers, info, settings }
 }
 
 #[tauri::command]
@@ -940,15 +966,23 @@ fn read_damage_note(persona: String) -> Result<DamageNotices, String> {
 }
 
 /// One answer file per button press, named for the time of the press in milliseconds: the only thing the window writes.
-fn write_question_answer_at(dir: &std::path::Path, ms: i64, answer: &str, files: &[String]) -> Result<(), String> {
-    let body = serde_json::json!({ "question": "replace", "answer": answer, "files": files });
+fn write_question_answer_at(
+    dir: &std::path::Path,
+    ms: i64,
+    question: &str,
+    answer: &str,
+    files: &[String],
+) -> Result<(), String> {
+    let body = serde_json::json!({ "question": question, "answer": answer, "files": files });
     let name = format!("{}_{:013}.json", QUESTION_REQUEST_PREFIX, ms);
     write_request_file(dir, &name, &body.to_string())
 }
 
+/// `question` is an offer's; without one the answer is to the replace question (or closes an information entry).
 #[tauri::command]
-fn write_question_answer(persona: String, answer: String, files: Vec<String>) -> Result<(), String> {
-    write_question_answer_at(&persona_dir(&persona)?, chrono::Utc::now().timestamp_millis(), &answer, &files)
+fn write_question_answer(persona: String, answer: String, files: Vec<String>, question: Option<String>) -> Result<(), String> {
+    let question = question.as_deref().unwrap_or("replace");
+    write_question_answer_at(&persona_dir(&persona)?, chrono::Utc::now().timestamp_millis(), question, &answer, &files)
 }
 
 /// `nell supervisor status --persona <p> --json` (files and process checks only, no HTTP). A timeout or a failure is
@@ -3444,6 +3478,11 @@ mod question_notice_tests {
             DamageNotices {
                 damage: None,
                 ask: strings(&["memories.db", "persona_config.json"]),
+                offers: vec![QuestionOffer {
+                    question: "voice".into(),
+                    file: "voice.md".into(),
+                    why: "voice.md is damaged. Salvage it?".into(),
+                }],
                 info: vec![info("interests.json", "it could not be replaced: the disk is full")],
                 settings: false,
             }
@@ -3506,7 +3545,7 @@ mod question_notice_tests {
             (notice, None, Some(("question_request_0000000000001.json", answer("close", "i.json"))), &all, vec![]),
             // not an answer: a half-written one, one of another question, an unknown answer
             (notice, None, Some(("question_request_0000000000001.json.tmp-7", answer("yes", "a.json"))), &all, told()),
-            (notice, None, Some(("question_request_0000000000001.json", answer("yes", "a.json").replace("replace", "voice"))), &all, told()),
+            (notice, None, Some(("question_request_0000000000001.json", answer("yes", "a.json").replace("replace", "salvage"))), &all, told()),
             (notice, None, Some(("question_request_0000000000001.json", answer("maybe", "a.json"))), &all, told()),
         ];
         for (index, (content, note, waiting, ask, told)) in cases.into_iter().enumerate() {
@@ -3521,10 +3560,13 @@ mod question_notice_tests {
             let read = read_damage_notices_at(dir.path(), dir.path());
             assert_eq!(read.ask, strings(ask), "case {index}");
             assert_eq!(read.info, told, "case {index}");
+            // the offer is the notice's own "g.json"; it goes with the notice
+            let offered: Vec<&str> = read.offers.iter().map(|offer| offer.file.as_str()).collect();
+            assert_eq!(offered, if content == notice { vec!["g.json"] } else { vec![] }, "case {index}");
         }
         // No notice, and something at its path that cannot be read as a file.
         let dir = tempfile::TempDir::new().unwrap();
-        let nothing = || DamageNotices { damage: None, ask: vec![], info: vec![], settings: false };
+        let nothing = || DamageNotices { damage: None, ask: vec![], offers: vec![], info: vec![], settings: false };
         assert_eq!(read_damage_notices_at(dir.path(), dir.path()), nothing());
         std::fs::create_dir(dir.path().join(QUESTION_NOTICE_FILE)).unwrap();
         assert_eq!(read_damage_notices_at(dir.path(), dir.path()), nothing());
@@ -3533,7 +3575,7 @@ mod question_notice_tests {
     #[test]
     fn an_answer_is_written_as_the_brain_reads_it() {
         let dir = tempfile::TempDir::new().unwrap();
-        write_question_answer_at(dir.path(), 1, "yes", &strings(&["memories.db", "persona_config.json"])).unwrap();
+        write_question_answer_at(dir.path(), 1, "replace", "yes", &strings(&["memories.db", "persona_config.json"])).unwrap();
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -3549,7 +3591,7 @@ mod question_notice_tests {
     fn an_answer_that_cannot_be_put_in_place_leaves_no_temporary_file() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join("question_request_0000000000001.json")).unwrap();
-        assert!(write_question_answer_at(dir.path(), 1, "yes", &strings(&["memories.db"])).is_err());
+        assert!(write_question_answer_at(dir.path(), 1, "replace", "yes", &strings(&["memories.db"])).is_err());
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(names, ["question_request_0000000000001.json"]);
     }

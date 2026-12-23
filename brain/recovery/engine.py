@@ -1,6 +1,7 @@
 """Recovery engine."""
 from __future__ import annotations
 
+import logging
 import shutil
 import sqlite3
 import time
@@ -8,16 +9,18 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.forgetting import graveyard
-from brain.health import question_notice
+from brain.health import damage_note, question_notice
 from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery.report import RecoveryReport
 from brain.recovery.source_reader import read_source_edges, read_source_memories
+from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     copy_database,
@@ -25,6 +28,8 @@ from brain.utils.sqlite_open import (
     open_copy_source,
     remove_database_files,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -39,10 +44,15 @@ class RestorePlan:
 
 
 def _build_restore_plan(
-    persona_dir: Path, *, source_dir: Path | None, dry_reads: DryRunReads | None = None, read_only: bool = False
+    persona_dir: Path,
+    *,
+    source_dir: Path | None,
+    dry_reads: DryRunReads | None = None,
+    read_only: bool = False,
+    unread: list[str] | None = None,
 ) -> RestorePlan:
     """``dry_reads`` is a dry run's collector; ``read_only`` (the wizard's preflight) writes no alarm-log row, as a dry run
-    does not either."""
+    does not either. ``unread`` (a damaged ``source_dir``) is the source readers'."""
     read_only = read_only or dry_reads is not None
     store = MemoryStore(persona_dir / "memories.db", dry_reads=dry_reads)
     try:
@@ -85,8 +95,8 @@ def _build_restore_plan(
             ]
         return plan
     plan = RestorePlan(mode="source")
-    plan.source_edges = read_source_edges(source_dir)
-    for mid, mem in read_source_memories(source_dir).items():
+    plan.source_edges = read_source_edges(source_dir, unread=unread)
+    for mid, mem in read_source_memories(source_dir, unread=unread).items():
         if mid not in current_ids:
             plan.missing[mid] = mem
         elif mid in faded_ids:
@@ -112,9 +122,7 @@ def _repair_edges(persona_dir: Path, plan: RestorePlan) -> tuple[int, int]:
     pruned = 0
     try:
         if plan.mode == "source":
-            for a, b, w in plan.source_edges:
-                if a in valid and b in valid and hebbian.ensure_edge(a, b, w):
-                    repaired += 1
+            repaired = _link(hebbian, plan, valid)
         else:
             for mid, neighbours in plan.graveyard_neighbors.items():
                 if mid not in valid:
@@ -135,20 +143,97 @@ def _repair_edges(persona_dir: Path, plan: RestorePlan) -> tuple[int, int]:
     return repaired, pruned
 
 
-def _apply_memory_restores(persona_dir: Path, plan: RestorePlan) -> dict[str, int]:
-    counts = {"restored_full": 0, "restored_summary": 0, "unfaded": 0}
+def _link(hebbian: HebbianMatrix, plan: RestorePlan, valid: set[str]) -> int:
+    """Make each of the source's links whose two memories exist and that is not there yet; how many were made."""
+    return sum(1 for a, b, w in plan.source_edges if a in valid and b in valid and hebbian.ensure_edge(a, b, w))
+
+
+def _create_missing(store: MemoryStore, plan: RestorePlan, unread: list[str] | None = None) -> dict[str, int]:
+    """``unread`` (a damaged source): a memory the store refuses is left out and noted there, the others are still made."""
+    counts = {"restored_full": 0, "restored_summary": 0}
+    now = datetime.now(UTC)
+    for count, memories in (("restored_full", plan.missing), ("restored_summary", plan.missing_summaries)):
+        for mem in memories.values():
+            mem.last_accessed_at = now
+            try:
+                # a restore keeps the names it had: it must not lose a feeling
+                store.create(mem, fold=False, check_names=False)
+            except (ValueError, TypeError) as exc:
+                if unread is None:
+                    raise
+                unread.append(str(exc))
+                continue
+            counts[count] += 1
+    return counts
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The add-back offer after a restore whose replay could not run (#838 spec 6.5, 8.7 step 3)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def offer_add_back(persona_dir: Path, stamp: str, copied: str, lost: str) -> None:
+    """Ask whether the memories of the kept-aside ``memories.db`` may be added back; written by the repair before the damage
+    note goes. ``stamp`` is the repair's kept-aside folder. With no kept ``memories.db`` there is nothing to add. A repair
+    that starts over (the same note) leaves the first offer, which names the folder that holds the damaged originals.
+
+    Accepted edge (#838 8.7, P4): a repair killed between the swap and this write starts over from the copies; if it asks then,
+    its folder holds the restored database, not the damaged one."""
+    name = f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}"
+    if stat_path(persona_dir / name / "memories.db") is None:
+        return
+    try:
+        found_at = damage_note.read_note(persona_dir).get("found_at")
+    except (OSError, ValueError):  # json-io: ok -- #838 spec 8.5: then this is taken for new damage
+        found_at = None
+    listed = question_notice.read(persona_dir)["files"].values()
+    if found_at is not None and any(e.get("question") == question_notice.ADD_BACK and e.get("found_at") == found_at for e in listed):
+        return
+    why = (  # wording: owner, end of build
+        f"The database was put back from the copy of {copied}, and the changes made after it could not be replayed ({lost}). "
+        "What was saved after that time may be missing, more if the app was busy or off. Add back the newer memories from the "
+        "kept damaged file? An added memory can carry damage that no check catches."
+    )
+    question_notice.offer(persona_dir, question_notice.ADD_BACK, name, why, found_at=found_at)
+
+
+def look_add_back(persona_dir: Path, name: str, entry: dict[str, Any]) -> str | None:
+    """The offer stands while the kept-aside ``memories.db`` does (spec 5.3 deletes it after its time)."""
+    return None if stat_path(persona_dir / name / "memories.db") is None else str(entry.get("why"))
+
+
+def add_back(persona_dir: Path, name: str) -> str:
+    """A yes: add the memories of the kept-aside database that the restored one lacks, and the links between memories that
+    exist. Nothing held is changed or un-faded, and nothing is pruned.
+
+    Accepted edge (#838 6.5, S26, B47 Q4): a memory forgotten since the restore comes back, because the kept file still holds
+    it; the owner chose "Add only" knowing that, and it can fade again."""
+    if look_add_back(persona_dir, name, {}) is None:
+        return ""
+    unread: list[str] = []
+    plan = _build_restore_plan(persona_dir, source_dir=persona_dir / name, unread=unread)
     store = MemoryStore(persona_dir / "memories.db")
     try:
-        now = datetime.now(UTC)
-        for mem in plan.missing.values():
-            mem.last_accessed_at = now
-            # a restore keeps the names it had: it must not lose a feeling
-            store.create(mem, fold=False, check_names=False)
-            counts["restored_full"] += 1
-        for mem in plan.missing_summaries.values():
-            mem.last_accessed_at = now
-            store.create(mem, fold=False, check_names=False)
-            counts["restored_summary"] += 1
+        added = sum(_create_missing(store, plan, unread).values())
+        valid = {r["id"] for r in store._conn.execute("SELECT id FROM memories")}
+    finally:
+        store.close()
+    hebbian = HebbianMatrix(persona_dir / "hebbian.db")
+    try:
+        _link(hebbian, plan, valid)
+    finally:
+        hebbian.close()
+    words = f"{added} memories were added back"  # wording: owner, end of build
+    if unread:
+        logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
+        words += "; part of the kept damaged files could not be read, so not all may be back"  # wording: owner, end of build
+    return words
+
+
+def _apply_memory_restores(persona_dir: Path, plan: RestorePlan) -> dict[str, int]:
+    store = MemoryStore(persona_dir / "memories.db")
+    try:
+        counts = {**_create_missing(store, plan), "unfaded": 0}
         for mid, original in plan.unfade.items():
             store.update(mid, content=original)
             store.set_active_clear_snapshot(mid)

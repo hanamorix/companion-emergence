@@ -7,6 +7,7 @@
  *   an answer file for the brain and closes the question; a "no" stays closed until the brain asks again. After a yes the
  *   bridge is started if there is none.
  * - The settings file's own question, with its own yes or no.
+ * - Each offer (a salvage of voice.md, the memories to add back, a new link key), with its own yes or no.
  * - What a yes could not do, what a repair changed in the user's settings, and the chat model a start applied, each until
  *   the user closes it.
  *
@@ -25,6 +26,7 @@ import {
   databaseWarnings,
   infoMessage,
   NO_NOTICES,
+  offerMessage,
   questionMessage,
   readDamageNotices,
   SETTINGS_FILE,
@@ -106,9 +108,9 @@ export function DamageNotice({ persona, onYes }: Props) {
     };
   }, [refresh]);
 
-  async function press(answer: Answer, files: string[]): Promise<string | null> {
+  async function press(answer: Answer, files: string[], question?: string): Promise<string | null> {
     try {
-      await answerQuestion(persona, answer, files);
+      await answerQuestion(persona, answer, files, question);
     } catch (e) {
       console.warn("[damage notice] the answer was not written:", errString(e));
       return errString(e); // the box stays
@@ -120,8 +122,8 @@ export function DamageNotice({ persona, onYes }: Props) {
     return null;
   }
 
-  const { damage, ask, info, settings } = notices;
-  if (!damage && ask.length === 0 && info.length === 0 && !settings) return null;
+  const { damage, ask, offers, info, settings } = notices;
+  if (!damage && ask.length === 0 && offers.length === 0 && info.length === 0 && !settings) return null;
   return (
     // Keyed by persona, so that another kindled gets new boxes.
     <div key={persona} style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "40vh", overflowY: "auto" }}>
@@ -158,6 +160,19 @@ export function DamageNotice({ persona, onYes }: Props) {
           <div>{settingsQuestionMessage()}</div>
         </AnswerBox>
       )}
+      {offers.map((offer) => (
+        <AnswerBox
+          key={offer.file}
+          testId="offer-question"
+          answers={[
+            ["Yes", "yes"],
+            ["No", "no"],
+          ]}
+          send={(answer) => press(answer, [offer.file], offer.question)}
+        >
+          <div>{offerMessage(offer.why)}</div>
+        </AnswerBox>
+      ))}
       {info.map((entry) => (
         <AnswerBox
           // one file can have several entries

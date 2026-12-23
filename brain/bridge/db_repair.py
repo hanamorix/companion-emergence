@@ -7,8 +7,8 @@ lock without waiting and hold it to the end; let this process open past the dama
 from its verified hourly copy, through temp files, keeping the damaged set in ``damaged_files/``; remove the note LAST; release
 the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged, and the
 changes logged after the copy are replayed onto the temp files (`sqlite_open.replay_change_log`). When the replay cannot run in
-full the copies go back as they are, the loss is reported and the pair's logs are moved aside, so that the next open makes new
-ones that agree with the restored counters. While the note
+full the copies go back as they are, the loss is reported, the window is asked whether the newer memories may be added back,
+and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
 next open that finds no repair running spawns a new one, which starts over from the copies. A copy is only ever read.
 
@@ -73,6 +73,7 @@ from brain.health.json_io import JsonFileError, Recovery, read_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.recovery import engine as recovery
 from brain.utils.atomic_write import fsync_dir
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
 from brain.utils.file_lock import file_lock
@@ -338,6 +339,8 @@ def _restore(
         if lost is not None:
             detail += f"; the changes made after it could not be replayed: {lost}"  # wording: owner, end of build
         _report(persona_dir, name, action or usual, detail)
+        if lost is not None and name == "memories.db":
+            recovery.offer_add_back(persona_dir, stamp, copied, lost)  # before the logs go and before the note does
     if lost is not None:
         # The old log's numbers would be ahead of the restored counter, which the next open would call damage (spec 8.7): the log
         # is made anew, after the loss is reported and before the note goes.

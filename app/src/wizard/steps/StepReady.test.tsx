@@ -22,10 +22,11 @@ vi.mock("../../bridge", () => ({
 const readDamageNotices = vi.fn(async () => ({
   damage: null as { databases: string[] } | null,
   ask: [] as string[],
+  offers: [] as { question: string; file: string; why: string }[],
   info: [] as { file: string; why: string }[],
 }));
 vi.mock("../../lib/damageNote", () => ({
-  NO_NOTICES: { damage: null, ask: [], info: [] },
+  NO_NOTICES: { damage: null, ask: [], offers: [], info: [] },
   readDamageNotices: () => readDamageNotices(),
   damageNoticeMessage: () => "repairing",
 }));
@@ -101,7 +102,7 @@ describe("StepReady (P2-11 + P4-2)", () => {
 
   it("(#838) shows the repair notice while the start waits, and a long repair is not a state timeout", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    readDamageNotices.mockResolvedValueOnce({ damage: { databases: ["memories.db"] }, ask: [], info: [] });
+    readDamageNotices.mockResolvedValueOnce({ damage: { databases: ["memories.db"] }, ask: [], offers: [], info: [] });
     let repaired: () => void = () => undefined;
     ensureBridgeRunning.mockReturnValue(new Promise<void>((r) => (repaired = r)));
     fetchPersonaState.mockResolvedValue(freshState({}));
