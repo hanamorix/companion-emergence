@@ -31,6 +31,7 @@ from brain.utils.time import _filename_safe_timestamp
 from brain.works import Work, storage
 from brain.works.location import works_db_path
 from brain.works.store import WorksStore
+from tests.judge_checkpoint import safetensors_bytes, write_checkpoint
 from tests.unit.brain.bridge.test_central_cadence import _granting_slot, _real_jobs
 
 SID = "sess_bob"
@@ -227,7 +228,7 @@ def _layout(store: MemoryStore, persona: Path, pointer: bytes, stored: str) -> P
     root = judge_lora.champion_dir(persona)
     root.mkdir(parents=True)
     for n, kind in enumerate(stored):
-        (root / f"adapter-{n}").mkdir()
+        write_checkpoint(root / f"adapter-{n}")
         if kind == "u":
             store.write_judge_knob_calibration(_key(f"adapter-{n}"), slope=1.0, intercept=0.0)
     store.write_judge_knob_calibration(_key("adapter-gone"), slope=1.0, intercept=0.0)
@@ -399,7 +400,7 @@ def _judge(store: MemoryStore, persona: Path, stored: str) -> tuple[Path, dict[s
     root = _layout(store, persona, b"adapter-0", stored)
     trained = {}
     for n, kind in enumerate(stored):
-        data = f"weights of adapter-{n}".encode()
+        data = safetensors_bytes(f"weights of adapter-{n}".encode())
         (root / f"adapter-{n}" / "model.safetensors").write_bytes(data)
         if kind == "u":
             trained[f"adapter-{n}"] = data
@@ -709,6 +710,179 @@ def test_the_daily_step_that_cannot_load_the_checkpoint_looks_at_its_files(
     assert len(store.sample_unlabeled_calibration_rows(limit=5, cosine=False)) == 1
     assert _entry(persona) == ("found_once" if case == "a-file-does-not" else None)
     assert [r["file"] for r in _rows(persona) if r["kind"] == "io_fault"] == (["adapter-0"] if case == "a-file-does-not" else [])
+
+
+# ---- a checkpoint that reads but is damaged (#838 build answer B50) -----------------------------------------------------------
+
+_NAMED_JSON = (
+    "config.json", "tokenizer.json", "tokenizer_config.json", "modules.json", "sentence_bert_config.json",
+    "config_sentence_transformers.json",
+)
+_BREAKS = {"cut": lambda good: good[:-2], "empty": lambda _good: b"", "zeroed": lambda good: b"\0" * len(good)}
+_DAMAGED = [(name, "missing") for name in ("config.json", "model.safetensors", "tokenizer.json")] + [
+    (name, how) for name in (*_NAMED_JSON, "model.safetensors") for how in _BREAKS
+]
+
+
+def _todays_checkpoint(folder: Path) -> None:
+    """Every named file beside the three needed ones."""
+    for name in _NAMED_JSON[2:]:
+        (folder / name).write_bytes(b'[{"idx": 0}]' if name == "modules.json" else b'{"a": 1}')
+
+
+def _damage(folder: Path, name: str, how: str) -> None:
+    path = folder / name
+    if how == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(_BREAKS[how](path.read_bytes()))
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _daily_loads(store: MemoryStore, monkeypatch: pytest.MonkeyPatch, error: type[BaseException] = RuntimeError) -> list:
+    """The daily step's load: what it was asked for, and it fails with ``error``. No model is involved."""
+    store.log_calibration_sample(query="q", candidate_ids=["m"], reranker_scores=[0.5], reranker_model_id="m")
+    asked: list[str | None] = []
+
+    def no_load(full_model_dir: str | None = None):
+        asked.append(full_model_dir)
+        raise error("cannot load")
+
+    monkeypatch.setattr(relevance_judge, "build_judge_provider", no_load)
+    return asked
+
+
+def _set_aside(persona: Path, root: Path, found: str) -> Path:
+    """The judge folder was set aside whole for the damaged file ``found``; returns where it is."""
+    [row] = [r for r in _rows(persona) if r["action"] == "kept_aside"]
+    assert row["kind"] == "json_parse_error" and not root.exists()
+    for words in (f"was damaged ({found})", "earlier weeks", row["quarantine_path"]):
+        assert words in row["detail"]
+    return persona / row["quarantine_path"]
+
+
+@pytest.mark.large_grid(reason="A-80: each needed file missing, each named JSON file and the weights cut, empty and zeroed", ids=24)
+@pytest.mark.parametrize(("name", "how"), _DAMAGED, ids=[f"{name}-{how}" for name, how in _DAMAGED])
+def test_a_damaged_checkpoint_is_set_aside_and_never_loaded_again(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, name: str, how: str
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    _todays_checkpoint(root / "adapter-0")
+    _damage(root / "adapter-0", name, how)
+    before = _tree(root)
+    asked = _daily_loads(store, monkeypatch)
+    supervisor._run_calibration_tick(persona, provider=object())
+    if how != "missing":  # found when the load fails; the next step rebuilds, with no second look
+        assert asked == [str(root / "adapter-0")] and _entry(persona) == "found_once" and _tree(root) == before
+        supervisor._run_calibration_tick(persona, provider=object())
+    assert asked[-1] is None and len(asked) == (1 if how == "missing" else 2)  # the base judge
+    assert _tree(_set_aside(persona, root, f"adapter-0/{name}")) == before
+    assert _entry(persona) is None
+
+
+#: nothing here is damage
+_SOUND = [
+    "no-memory", "no-library", "safetensors-not-importable", "safetensors-no-memory", "json-no-memory", "fewer-files",
+    "several-weight-files", "bin-weights", "other-broken-files", "adapter-layout",
+]
+
+
+@pytest.mark.large_grid(reason="A-80, B50: every way a load fails, or a layout differs, that must set nothing aside", ids=10)
+@pytest.mark.parametrize("case", _SOUND)
+def test_a_sound_judge_is_never_set_aside(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    folder = root / "adapter-0"
+    if case != "fewer-files":  # what an older library saved: the three needed files alone
+        _todays_checkpoint(folder)
+    weights = folder / "model.safetensors"
+    if case == "several-weight-files":
+        (folder / "model-00002-of-00002.safetensors").write_bytes(weights.read_bytes())
+        weights.rename(folder / "model-00001-of-00002.safetensors")
+    elif case == "bin-weights":
+        weights.rename(folder / "pytorch_model.bin")
+    elif case == "other-broken-files":
+        (folder / "trainer_state.json").write_bytes(b"{")
+        (folder / "optimizer.safetensors").write_bytes(b"")
+    elif case == "adapter-layout":
+        (folder / "adapter_config.json").write_bytes(b"{}")
+        (folder / "tokenizer.json").unlink()
+        question_notice.note(judge_lora.pointer_file(root), persona)  # an entry left by an I/O fault that has passed
+    elif case == "safetensors-not-importable":
+        monkeypatch.setitem(sys.modules, "safetensors", None)
+
+    def no_memory(*_a, **_k):
+        raise MemoryError
+
+    if case == "safetensors-no-memory":
+        monkeypatch.setattr(judge_lora, "safetensors_damage", no_memory)
+    elif case == "json-no-memory":
+        monkeypatch.setattr(judge_lora, "read_json", no_memory)
+    before = _tree(root)
+    _daily_loads(store, monkeypatch, {"no-memory": MemoryError, "no-library": ImportError}.get(case, RuntimeError))
+    for _step in range(2):
+        supervisor._run_calibration_tick(persona, provider=object())
+    assert _tree(root) == before and _entry(persona) is None
+    assert not (persona / "damaged_files").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "how", "movable"),
+    [("tokenizer.json", "missing", True), ("tokenizer.json", "missing", False), ("config.json", "cut", False)],
+    ids=["rebuilt", "missing-cannot-move", "damaged-cannot-move"],
+)
+def test_a_damaged_checkpoint_is_not_trained_from(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, name: str, how: str, movable: bool
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    _decisions(store)
+    _damage(root / "adapter-0", name, how)
+    if how != "missing":
+        question_notice.note(judge_lora.pointer_file(root), persona)  # a load has failed
+    before = _tree(root)
+    trained_from: list[Path | None] = []
+
+    def train(_store, _now, persona_dir, _row_ids, _grade, _info, pointer):
+        trained_from.append(judge_lora.resolve_current_checkpoint(persona_dir, read=pointer))
+        return False, False
+
+    monkeypatch.setattr(judge_selftune, "_select_tune_grade_by_ram", lambda _ram: dev_constants.JUDGE_TUNE_GRADE_LORA)
+    monkeypatch.setattr(judge_selftune, "_downgrade_for_oom_safety", lambda grade, _headroom: grade)
+    monkeypatch.setattr(judge_selftune, "_run_weight_retrain", train)
+    if not movable:
+
+        def refuse(*_a, **_k):
+            raise PermissionError(errno.EACCES, "held by another program")
+
+        monkeypatch.setattr(damaged_files, "replace_file", refuse)
+        monkeypatch.setattr(judge_selftune, "replace_file", refuse)
+    job = _weekly_job(persona, monkeypatch)
+    if movable:
+        assert job.run() == JobOutcome.COMPLETED and trained_from == [None]  # as when no judge was ever trained
+        assert _tree(_set_aside(persona, root, f"adapter-0/{name}")) == before
+        return
+    assert job.run() == JobOutcome.SKIPPED and trained_from == []
+    asked = _daily_loads(store, monkeypatch)
+    supervisor._run_calibration_tick(persona, provider=object())
+    assert asked == [None] and _tree(root) == before
+
+
+@pytest.mark.parametrize(("name", "how"), [("tokenizer.json", "missing"), ("config.json", "cut")])
+def test_the_pointer_is_not_written_anew_with_a_damaged_checkpoint(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, name: str, how: str
+) -> None:
+    root, _trained = _judge(store, persona, "ur")
+    monkeypatch.setattr(relevance_judge, "label_calibration_sample", lambda *a, **k: 0)
+    _fail_reads(monkeypatch, "current")
+    _make_lasting(persona)
+    _damage(root / "adapter-0", name, how)
+    supervisor._run_calibration_tick(persona, provider=object())
+    aside = _set_aside(persona, root, f"adapter-0/{name}")
+    assert (aside / "current").read_bytes() == b"adapter-0"
 
 
 def test_a_judge_folder_renamed_beside_itself_is_deleted_after_14_days_or_reported(
