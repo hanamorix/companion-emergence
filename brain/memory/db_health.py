@@ -21,9 +21,11 @@ A-56).
 
 This module decides what a result means (classify, once-per-process, log, end
 the transaction). The SQL that opens the connection and writes (the
-integrity-check, the schema-and-backfill, the rebuild) lives in `MemoryStore`
+integrity-check, the schema-and-backfill) lives in `MemoryStore`
 (`connect_for_fts_health`, `fts_*`): the store is the only writer of
 memories.db, and `tests/unit/test_memories_db_single_writer.py` keeps it so.
+The rebuild statement itself is `sqlite_open.rebuild_search_index`, which the
+mend of a failed integrity check uses too.
 """
 
 from __future__ import annotations

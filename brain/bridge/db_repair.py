@@ -88,7 +88,7 @@ from brain.utils.sqlite_open import (
     database_copy_path,
     database_file_state,
     end_put_back_refusal,
-    is_replay_retryable,
+    is_not_the_files_fault,
     mark_repair_process,
     move_database_aside,
     open_copy_source,
@@ -254,7 +254,7 @@ def _is_broken(db: Path) -> bool:
     if state is not DatabaseFile.PRESENT:
         return state is DatabaseFile.EMPTIED
     try:
-        check_database_file(db, caller="repair", read_only=True)
+        check_database_file(db, caller="repair", read_only=True, mends=db)
     except BrainIntegrityError as exc:
         if not integrity_retry.is_damage(exc):
             raise
@@ -296,6 +296,10 @@ def _restore(persona_dir: Path, names: list[str], stamp: str, action: AnomalyAct
             raise _FolderInTheWayError(folder)
         if logs and not is_writable(logs[0].parent):  # found now, so that no attempt swaps and then cannot move them
             raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
+    for temp in temps:  # after the last thing that writes them, a replay or a check's mend
+        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
+            if stat_path(temp.with_name(temp.name + suffix)) is not None:
+                raise OSError(f"{temp.name}{suffix} was left beside the restored copy")
     for db in databases:  # every damaged file is kept aside before the first rename, so a failure here swaps nothing
         present = stat_path(db) is not None
         if move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp) is None and present:
@@ -368,7 +372,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
             replace_file(fresh, temp)  # atomic-write: ok -- over a temp that is there, so that it is never absent in between
             if record and stored_counter(temp) != record[db.name].get("counter"):
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
-            check_database_file(temp, caller="repair")
+            check_database_file(temp, caller="repair", mends=db)
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):
                 raise
@@ -401,18 +405,15 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
     except ReplayImpossibleError as exc:  # json-io: ok -- #838 spec 8.7: the restore reports the reason
         return str(exc)
     except sqlite3.Error as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; reported as above
-        if is_replay_retryable(exc):
+        if is_not_the_files_fault(exc):
             raise
         return f"the change log cannot be applied: {exc}"
     finally:
         for conn in opened:
             conn.close()  # which rolls back what was not committed
-    for temp in temps:
-        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
-            if stat_path(temp.with_name(temp.name + suffix)) is not None:
-                raise OSError(f"{temp.name}{suffix} was left after the replay")
+    for db, temp in zip(databases, temps, strict=True):
         try:
-            check_database_file(temp, caller="replay")
+            check_database_file(temp, caller="replay", mends=db)
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):
                 raise

@@ -362,6 +362,11 @@ def _a_file_where_the_log_folder_belongs(persona: Path) -> None:
     (persona / dev_constants.CHANGE_LOG_DIRNAME).write_bytes(b"")
 
 
+def _a_folder_where_a_log_belongs(persona: Path) -> None:
+    _log_path(persona, "hebbian.db").unlink()
+    _log_path(persona, "hebbian.db").mkdir()
+
+
 def _row_that_cannot_be_applied(persona: Path) -> None:
     """The last row of the second file, so that the first has applied in full and the second in part: the replay fails halfway."""
     _sql(_log_path(persona, "hebbian.db"), "UPDATE hebbian_changes SET op = 'bogus' WHERE seq = (SELECT max(seq) FROM hebbian_changes)")
@@ -386,6 +391,7 @@ def _a_row_twice(persona: Path) -> None:
         _log_that_is_no_database,
         _empty_log,
         _a_file_where_the_log_folder_belongs,
+        _a_folder_where_a_log_belongs,
         _row_that_cannot_be_applied,
         _column_the_copy_does_not_have,
         _a_row_twice,
