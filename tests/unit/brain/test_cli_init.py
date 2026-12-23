@@ -130,8 +130,9 @@ def test_init_existing_persona_with_force_writes_config(monkeypatch, tmp_path: P
     assert cfg["user_name"] == "Hana"
 
 
-def test_init_voice_template_nell_example_copies_voice_md(monkeypatch, tmp_path: Path) -> None:
-    """nell-example template copies the canonical Nell voice as a starter."""
+@pytest.mark.parametrize("name", ["example", "nell-example"])
+def test_init_voice_template_example_copies_voice_md(monkeypatch, tmp_path: Path, name: str, capsys) -> None:
+    """The example template is copied as a starter, under its name and the one an older app's wizard sends (#853)."""
     rc = _run_init(
         monkeypatch,
         tmp_path,
@@ -142,7 +143,7 @@ def test_init_voice_template_nell_example_copies_voice_md(monkeypatch, tmp_path:
             "Hana",
             "--fresh",
             "--voice-template",
-            "nell-example",
+            name,
             "--model",
             "sonnet",
         ],
@@ -150,8 +151,10 @@ def test_init_voice_template_nell_example_copies_voice_md(monkeypatch, tmp_path:
     assert rc == 0
     voice = tmp_path / "personas" / "siren" / "voice.md"
     assert voice.exists()
-    # Nell's canonical voice opens with the lede line
-    assert "You are Nell" in voice.read_text()
+    assert "## 1. Who you are" in voice.read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    assert "copied from 'example' template" in out
+    assert "edit it before chatting" in out
 
 
 def test_init_unknown_voice_template_argparse_rejects(monkeypatch, tmp_path: Path, capsys) -> None:

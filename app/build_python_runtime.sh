@@ -342,8 +342,8 @@ assert str(brain_file).startswith(str(runtime_root)), brain_file
   echo "[build] verify nell can resolve brain.voice_templates"
   "$PY_BIN" -c "
 from importlib.resources import files
-content = files('brain.voice_templates').joinpath('nell-voice.md').read_text(encoding='utf-8')
-print('  nell-voice.md:', len(content), 'bytes')
+content = files('brain.voice_templates').joinpath('example-voice.md').read_text(encoding='utf-8')
+print('  example-voice.md:', len(content), 'bytes')
 "
   "$PY_BIN" -P -c "import _ce_overlay, sys; assert _ce_overlay.SITE.name == 'site-packages', _ce_overlay.SITE; print('  overlay hook:', _ce_overlay.SITE)"
 )

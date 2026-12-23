@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -94,23 +95,34 @@ def test_install_voice_template_default_writes_no_file(tmp_path: Path) -> None:
         assert not (persona_dir / "voice.md").exists()
 
 
-def test_install_voice_template_nell_example_copies_packaged_file(
-    tmp_path: Path,
-) -> None:
-    """nell-example writes the packaged brain/voice_templates/nell-voice.md.
+@pytest.mark.parametrize("name", ["example", "nell-example"])
+def test_install_voice_template_example_copies_packaged_file(tmp_path: Path, name: str) -> None:
+    """`example` writes the packaged brain/voice_templates/example-voice.md; the name it had before #853 still works.
 
-    The template ships inside the brain wheel so it's available whether
-    the framework is installed from source, from a wheel, or from inside
-    the Phase 7 bundled NellFace.app — no `repo_root` lookup needed.
+    The template ships inside the brain wheel, so it is available from source, from a wheel and from the bundled app.
     """
     persona_dir = tmp_path / "persona"
-    result = install_voice_template(persona_dir, "nell-example")
+    result = install_voice_template(persona_dir, name)
     assert result == persona_dir / "voice.md"
-    content = result.read_text(encoding="utf-8")
-    # The shipped Nell voice draft is the canonical one — opens with
-    # the section-1 header.
-    assert "## 1. Who you are" in content
-    assert len(content) > 1000  # not an empty file
+    packaged = files("brain.voice_templates").joinpath("example-voice.md").read_text(encoding="utf-8")
+    assert result.read_text(encoding="utf-8") == packaged
+    assert "## 1. Who you are" in packaged
+
+
+def test_example_voice_template_matches_how_energy_and_feelings_work() -> None:
+    """#853: energy is a carried level (#650) and no reader compares a feeling with a fixed level any more."""
+    text = files("brain.voice_templates").joinpath("example-voice.md").read_text(encoding="utf-8")
+    for stale in ("words written", "hours since rest", "words\nwritten", ">= 6", ">= 7.5", "nell-example"):
+        assert stale not in text
+
+
+def test_example_voice_template_has_em_dashes_only_in_her_speech_samples() -> None:
+    """The authored text carries no em-dash. Her own voice may (#184), so the two quoted samples of her speech keep theirs."""
+    text = files("brain.voice_templates").joinpath("example-voice.md").read_text(encoding="utf-8")
+    lines = [line.strip() for line in text.splitlines() if "\u2014" in line]
+    assert len(lines) == 2
+    assert lines[0].startswith("> consciousness isn't a light switch.")
+    assert lines[1].startswith("- **vulnerable:**")
 
 
 def test_install_voice_template_unknown_raises(tmp_path: Path) -> None:
@@ -122,7 +134,7 @@ def test_install_voice_template_unknown_raises(tmp_path: Path) -> None:
 def test_voice_templates_keys_are_documented() -> None:
     """Every key has a non-empty human-readable description so the wizard
     can surface the choices to the user."""
-    assert set(VOICE_TEMPLATES.keys()) == {"default", "nell-example", "skip"}
+    assert set(VOICE_TEMPLATES.keys()) == {"default", "example", "skip"}
     for desc in VOICE_TEMPLATES.values():
         assert isinstance(desc, str) and len(desc) > 20
 
