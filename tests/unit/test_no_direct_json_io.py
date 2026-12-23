@@ -1144,7 +1144,10 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/migrator/emergence_kit.py",
         "brain/migrator/og.py",
         "brain/migrator/og_interests.py",
+        "brain/migrator/og_journal_dna.py",
         "brain/migrator/og_reflex.py",
+        "brain/migrator/og_reflex_log.py",
+        "brain/migrator/og_soul.py",
         "brain/tunables.py",  # #838 step 7 (10.1): the settings reader's handlers
         "brain/tunables_migration.py",
         "brain/update/overlay_hook.py",

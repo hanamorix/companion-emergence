@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,9 @@ import pytest
 from brain import cli as brain_cli
 from brain.migrator import emergence_kit
 from brain.migrator.cli import build_parser
+from tests.dry_run_support import folder_listing
+
+_snapshot = partial(folder_listing, dir_times=True)  # every name, byte and time of a source folder
 
 _BROKEN = b"{broken"
 _WHEN = "2024-01-01T00:00:00+00:00"
@@ -49,10 +53,6 @@ def _old_app(src: Path) -> Path:
     np.save(data / "connection_matrix.npy", np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float32))
     _put(data / "hebbian_state.json", {})
     return data
-
-
-def _snapshot(src: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(src)): p.read_bytes() for p in src.rglob("*") if p.is_file()}
 
 
 def _migrate(input_dir: Path, *extra: str) -> int:
@@ -278,7 +278,7 @@ def test_damaged_kit_memories_stop_the_import(tmp_path, home, capsys, name, cont
         (_BROKEN, "malformed"),
         ({"crystallizations": [{"id": "c1"}, "x", {"id": "c2", "moment": "m", "resonance": float("inf")}]}, "2 entries"),
         ({"crystallizations": {"a": 1}}, "1 "),
-        (None, "io: could not be read"),
+        (None, "io: [Errno"),
     ],
     ids=["damaged", "entries", "not-a-list", "unreadable"],
 )
@@ -351,6 +351,51 @@ def test_felt_time_of_another_install_that_does_not_read_is_left_out_and_named(t
     assert report["headline"].startswith("Import incomplete")
     manifest = json.loads((home / "personas" / "bob" / "source-manifest.json").read_text())
     assert manifest["lived_age_hours_at_migration"] == 0.0
+    assert _snapshot(src) == before
+
+
+# --- a source under the data home -----------------------------------------------------------------
+
+_UNDER_HOME = [  # (kind of source, the damaged file, a healthy copy of it, whether it stops the import)
+    ("old-app", "data/nell_soul.json", {"crystallizations": []}, True),
+    ("old-app", "data/nell_reflex_log.json", {"fires": []}, False),
+    ("old-app", "data/nell_creative_dna.json", {"writing_style": {}}, False),
+    ("kit", "soul_template.json", {"crystallizations": []}, False),
+    ("install", "felt_time_state.json", {"lived_age_hours": 5.0}, False),
+]
+
+
+@pytest.mark.large_grid(
+    reason="each of the five files has its own reader, and each must not be reset (no backup) nor put back (backup)", ids=10
+)
+@pytest.mark.parametrize("backup", [False, True], ids=["no-backup", "backup"])
+@pytest.mark.parametrize(
+    ("kind", "rel", "healthy", "stops"),
+    _UNDER_HOME,
+    ids=["soul", "reflex-log", "creative-dna", "kit-soul", "felt-time"],
+)
+def test_a_damaged_source_under_the_data_home_is_left_as_it_is(home, capsys, kind, rel, healthy, stops, backup):
+    src = home / "personas" / "other" if kind == "install" else home / "old"
+    if kind == "old-app":
+        input_dir, extra = _old_app(src), ()
+        _put(input_dir / "nell_interests.json", {"interests": []})  # the soul file's other reader runs then
+    elif kind == "kit":
+        input_dir, extra = _kit(src), ("--source", "emergence-kit")
+    else:
+        input_dir, extra = _install(src), ("--source", "companion-emergence")
+    _put(src / rel, _BROKEN)
+    if backup:
+        _put(src / f"{rel}.bak1", healthy)
+    before = _snapshot(src)
+
+    code = _migrate(input_dir, *extra, "--json")
+
+    if stops:
+        _assert_stopped(home, capsys, code, Path(rel).name)
+    else:
+        report = _report(capsys)
+        assert code == 0 and list(_names(report)) == [Path(rel).name]
+        assert report["headline"].startswith("Import incomplete")
     assert _snapshot(src) == before
 
 

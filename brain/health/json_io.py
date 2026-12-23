@@ -605,7 +605,7 @@ def _read(path, default, recover, kind: _Kind, fallbacks, waited: bool, *, perso
             return _heal(path, bad, sig, default, recover, kind, fallbacks, persona_dir=persona_dir)
         except JsonFileError as exc:
             # DEFAULT keeps its handling of an I/O fault (spec 3.3) when the repair itself meets one: the default, tried again at
-            # the next read. 5.1's refusal has no OSError behind it and is raised, so an import stops on a damaged source (3.12).
+            # the next read. 5.1's refusal has no OSError behind it and is raised.
             # Accepted edge (P4): a writer that leaves bad content, or removes the file, while the repair runs raises, as for HEAL.
             if recover is Recovery.DEFAULT and isinstance(exc.__cause__, OSError):
                 return JsonRead(default(), "defaulted", "io")

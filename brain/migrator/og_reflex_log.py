@@ -45,8 +45,8 @@ def migrate_reflex_log(
     """
     dropped = [] if dropped is None else dropped
     src = og_data_dir / "nell_reflex_log.json"
-    # CONTENT: a missing source is 0 fires; a damaged or unreadable one raises.
-    og = read_json(src, default=dict, recover=Recovery.CONTENT, expect=dict)
+    # RAISE: a missing source is 0 fires; a damaged or unreadable one raises and is left as it is.
+    og = read_json(src, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
     if not og:
         return 0
 
