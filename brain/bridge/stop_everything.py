@@ -9,10 +9,11 @@ last, because ending the bridge ends the finder. A command that is an ancestor o
 tree, so the spawned process ends it (and asks the bridge to end first, so that doing so cannot cut the finder off before it
 asked).
 
-Accepted edges (#838 step 23, P4): a note that cannot be written (a full or read-only disk) still ends everything and spawns
-nothing, so the next open meets the damage again; a command whose run record could not be written or read is missed; a process
-that is killed part way leaves the rest running until the next finder; until the repair is built (step 24) the spawned process
-leaves the note, so a bridge start fails at its first open.
+Accepted edges (#838 step 23, P4): a note that cannot be written (a full or read-only disk) still ends everything, but no repair
+follows and the next open meets the damage again; a command whose run record could not be written or read is missed; two
+commands that find damage in the same instant can each freeze the other while ending it, and stay so until ended by hand; a
+process that is killed part way leaves the rest running until the next finder; until the repair is built (step 24) the spawned
+process leaves the note, so a bridge start fails at its first open.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from brain import process_identity
 from brain.bridge import daemon, kill, shutdown, shutdown_progress, state_file
@@ -37,8 +39,9 @@ logger = logging.getLogger(__name__)
 _UNIT_ENV = ("KINDLED_HOME", "NELLBRAIN_HOME", "XDG_DATA_HOME", "PATH", "PYTHONPATH")
 # The intermediate that starts the repair and exits, so that the repair is nobody's descendant: `hard_exit` kills the bridge's.
 _LAUNCHER = (
-    "import subprocess,sys;n=subprocess.DEVNULL;"
-    "subprocess.Popen(sys.argv[2:],stdin=n,stdout=n,stderr=n,start_new_session=True,creationflags=int(sys.argv[1]))"
+    "import os,subprocess,sys;n=subprocess.DEVNULL;"
+    "os.environ.update({'__PYVENV_LAUNCHER__':sys.argv[2]} if sys.argv[2] else {});"  # CPython drops it at its own start
+    "subprocess.Popen(sys.argv[3:],stdin=n,stdout=n,stderr=n,start_new_session=True,creationflags=int(sys.argv[1]))"
 )
 # The persona folders this process has already spawned a repair for.
 _spawned: set[str] = set()
@@ -70,23 +73,25 @@ def stop_for_damage(persona_dir: Path, databases: list[str], finder: str) -> Non
                     detail="the database is damaged: the app is stopped until it is repaired",  # wording: owner, end of build
                 ),
             )
-    bridge = _bridge(persona_dir)
+    bridge = _bridge_to_end(persona_dir)
     chain = _own_chain()
     under_bridge = bridge is not None and bridge.pid in chain
     if bridge is None:
-        logger.warning("no readable bridge state in %s: ending the other commands only", persona_dir)
+        logger.warning("no bridge of %s is known: ending the other commands only", persona_dir)
     elif not under_bridge:
-        _request_hard_exit(persona_dir, bridge)
+        _end_bridge(persona_dir, bridge, under_bridge=False)
     ancestors = _end_commands(persona_dir, bridge_pid=None if bridge is None else bridge.pid, chain=chain)
     if writer:
         _spawn_once(persona_dir, ancestors)
     elif writer is False:
         spawn_repair_if_needed(persona_dir, ancestors)
+    elif ancestors:  # no note: nothing to repair by, but only a process outside this tree can end them
+        _spawn_once(persona_dir, ancestors)
     if under_bridge:
         if bridge.pid == os.getpid() and bridge.pid_token in (None, process_identity.own_token()):
             _hard_exit(persona_dir)
         else:
-            _request_hard_exit(persona_dir, bridge)
+            _end_bridge(persona_dir, bridge, under_bridge=True)
 
 
 def spawn_repair_if_needed(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> None:
@@ -99,9 +104,9 @@ def end_for_repair(persona_dir: Path, pids: list[int]) -> None:
     """The repair process's part of the stop: end the commands the finder could not (its own ancestors)."""
     if not pids:
         return
-    bridge = _bridge(persona_dir)
+    bridge = _bridge_to_end(persona_dir)
     if bridge is not None:
-        _request_hard_exit(persona_dir, bridge)
+        _end_bridge(persona_dir, bridge, under_bridge=False)
     for record in _records(persona_dir):
         if record.get("pid") in pids:
             _end_command(record)
@@ -140,7 +145,8 @@ def spawn_repair(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> No
             if subprocess.run(unit, check=False, timeout=kill.MANAGER_CAP_S, **quiet).returncode == 0:
                 return
             logger.warning("systemd-run could not start the repair process; starting it directly")
-        subprocess.run([python, "-P", "-c", _LAUNCHER, str(flags), *argv], check=True, timeout=kill.MANAGER_CAP_S, **quiet)
+        launcher = [python, "-P", "-c", _LAUNCHER, str(flags), env.get("__PYVENV_LAUNCHER__", ""), *argv]
+        subprocess.run(launcher, check=True, timeout=kill.MANAGER_CAP_S, **quiet)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.error("could not start the repair process for %s (%s)", persona_dir.name, exc)
 
@@ -157,6 +163,19 @@ def _bridge(persona_dir: Path) -> state_file.BridgeState | None:
     except (OSError, ValueError) as exc:
         logger.warning("could not read the bridge state in %s (%s)", persona_dir, exc)
         return None
+
+
+def _bridge_to_end(persona_dir: Path) -> state_file.BridgeState | SimpleNamespace | None:
+    """The bridge to end: the one ``bridge.json`` names, else (the file damaged or gone) whoever holds the start lock, which the
+    bridge holds all its life."""
+    bridge = _bridge(persona_dir)
+    if bridge is not None and bridge.pid is not None:
+        return bridge
+    holder = daemon.lock_holder(persona_dir)
+    if holder is None:
+        return None
+    token = process_identity.token_of(holder)
+    return SimpleNamespace(pid=holder, pid_token=token if process_identity.is_token(token) else None)
 
 
 def _own_chain() -> set[int]:
@@ -179,7 +198,9 @@ def _repair_running(persona_dir: Path) -> bool:
     return bridge is None or holder != bridge.pid
 
 
-def _request_hard_exit(persona_dir: Path, bridge: state_file.BridgeState) -> None:
+def _end_bridge(persona_dir: Path, bridge: state_file.BridgeState | SimpleNamespace, *, under_bridge: bool) -> None:
+    """Ask the bridge for its hard exit. When the request cannot be written (a full or read-only disk), end it by its process:
+    its whole tree from outside, only itself from inside its tree (ending the tree would freeze this process in it)."""
     try:
         shutdown_progress.write_record(
             persona_dir,
@@ -189,7 +210,24 @@ def _request_hard_exit(persona_dir: Path, bridge: state_file.BridgeState) -> Non
             ),
         )
     except OSError as exc:
-        logger.error("could not ask the bridge (pid %s) to exit (%s)", bridge.pid, exc)
+        logger.error("could not ask the bridge (pid %s) to exit (%s); ending its process", bridge.pid, exc)
+        if under_bridge:
+            _kill_process(bridge.pid, bridge.pid_token)
+        else:
+            _end_command({"pid": bridge.pid, "pid_token": bridge.pid_token})
+
+
+def _kill_process(pid: int, token: str | None) -> None:
+    """Kill the one process ``pid`` if it still carries ``token``."""
+    import psutil
+
+    if token is None or process_identity.matches(pid, token) != "alive":
+        logger.error("the identity of process %s could not be confirmed; it is not killed", pid)
+        return
+    try:
+        psutil.Process(pid).kill()
+    except psutil.Error as exc:
+        logger.error("could not kill process %s (%s)", pid, exc)
 
 
 def _records(persona_dir: Path) -> list[dict]:

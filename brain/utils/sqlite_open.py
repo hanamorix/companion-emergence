@@ -401,11 +401,19 @@ def _refuse_or_record(db_path: Path) -> None:
     if db_path.name not in {Path(name).name for name in damage_note.STOPPING_DATABASES}:
         return
     key = (str(persona_dir), os.getpid())
-    if key not in _run_recorded and persona_dir.is_dir():
+    if key not in _run_recorded and _is_there(persona_dir):
         from brain.emotion import engine_files
 
         _run_recorded.add(key)
         engine_files.register_command_run(persona_dir)
+
+
+def _is_there(path: Path) -> bool:
+    """True when ``path`` is there, or when that cannot be told (a disk fault is to be reported, not passed over)."""
+    try:
+        return stat_path(path) is not None
+    except OSError:
+        return True
 
 
 def check_failed(db_path: str | Path, exc: BaseException, *, finder: str) -> None:
@@ -440,7 +448,7 @@ def _report_disk_fault(db_path: Path, exc: sqlite3.Error) -> None:
     code = getattr(exc, "sqlite_errorcode", None)
     if not isinstance(code, int) or code & 0xFF not in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
         return
-    if code & 0xFF == sqlite3.SQLITE_CANTOPEN and not os.path.exists(db_path):
+    if code & 0xFF == sqlite3.SQLITE_CANTOPEN and not _is_there(db_path):
         return  # a read-only open of a database that is not there
     from brain.health.report import report_io_fault
 

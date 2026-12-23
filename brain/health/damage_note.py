@@ -12,7 +12,6 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.health.json_io import Recovery, read_json, write_json
-from brain.utils.damaged_files import relative_to_persona
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import PAIR_DATABASES
@@ -58,8 +57,9 @@ def databases_to_note(relative: str) -> list[str]:
 
 
 def relative_name(persona_dir: Path, db_path: Path) -> str:
-    """The persona-relative name of a database (build answer B5 Q4)."""
-    return relative_to_persona(persona_dir, db_path).as_posix()
+    """The persona-relative name of a database (build answer B5 Q4), by its path as it is written: a subfolder that is a link
+    keeps its name in the persona folder."""
+    return db_path.relative_to(persona_dir).as_posix()
 
 
 def note_path(persona_dir: Path) -> Path:

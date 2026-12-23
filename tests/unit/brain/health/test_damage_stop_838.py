@@ -172,7 +172,7 @@ def stop(persona, monkeypatch, _no_real_stop):
         lambda persona_dir: [{"pid": state.bridge, "pid_token": "b"}, {"pid": 7, "pid_token": "a"}, {"pid": 9, "pid_token": "c"}],
     )
     monkeypatch.setattr(
-        stop_everything, "_request_hard_exit", lambda persona_dir, bridge: calls.append(("ask_bridge", bridge.pid))
+        stop_everything, "_end_bridge", lambda persona_dir, bridge, *, under_bridge: calls.append(("ask_bridge", bridge.pid))
     )
     return SimpleNamespace(persona=persona, calls=calls, state=state, names=lambda: [call[0] for call in calls])
 
@@ -216,14 +216,54 @@ def test_a_second_finder_writes_nothing_and_ends_only_what_no_repair_is_waiting_
     assert stop.names() == second, "the repair was spawned once already"
 
 
-def test_a_note_that_cannot_be_written_still_stops(stop, monkeypatch):
+@pytest.mark.parametrize(
+    ("under", "acts"),
+    [
+        pytest.param(False, [("kill", 111, "t"), ("kill", 7, "a"), ("spawn", [9])], id="outside"),
+        pytest.param(True, [("kill", 7, "a"), ("spawn", [9]), ("kill_process", 111, "t")], id="under"),
+    ],
+)
+def test_on_a_full_disk_the_stop_still_ends_everything(persona, monkeypatch, _no_real_stop, under, acts):
+    """Neither the note nor the hard-exit request can be written: the bridge is ended by its process."""
+
     def full(*args, **kwargs):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(damage_note, "write_json", full)
-    stop_everything.stop_for_damage(stop.persona, PAIR, "test")
-    assert stop.names() == ["ask_bridge", "kill"]
-    assert _note(stop.persona) is None
+    monkeypatch.setattr(shutdown_progress, "write_record", full)
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
+    monkeypatch.setattr(stop_everything, "_own_chain", lambda: {os.getpid(), 9, *([111] if under else [])})
+    monkeypatch.setattr(
+        stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}, {"pid": 9, "pid_token": "c"}]
+    )
+    monkeypatch.setattr(stop_everything, "_kill_process", lambda pid, token: _no_real_stop.append(("kill_process", pid, token)))
+
+    stop_everything.stop_for_damage(persona, PAIR, "test")
+
+    assert [(c[0], c[2]) if c[0] == "spawn" else c for c in _no_real_stop] == acts
+    assert _note(persona) is None
+
+
+@pytest.mark.parametrize("state", [None, SimpleNamespace(pid=None, pid_token=None)], ids=["no-file", "healed-file"])
+def test_a_bridge_that_finds_damage_ends_itself_without_a_readable_bridge_file(persona, monkeypatch, _no_real_stop, state):
+    """The bridge holds the start lock all its life: that says who it is."""
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: state)
+    fd = daemon.acquire_lock(persona)
+    try:
+        stop_everything.stop_for_damage(persona, PAIR, "test")
+    finally:
+        daemon.release_lock(persona, fd)
+    assert [call[0] for call in _no_real_stop] == ["spawn", "hard_exit"]
+
+
+def test_a_database_in_a_linked_subfolder_is_still_found_damaged(persona, tmp_path, requires_symlinks):
+    (tmp_path / "moved").mkdir()
+    (persona / "kindled_link").symlink_to(tmp_path / "moved", target_is_directory=True)
+    path = persona / "kindled_link" / "kindled_link.db"
+    _not_a_database(path)
+    with pytest.raises(BrainIntegrityError):
+        _open(path)
+    assert _note(persona)["databases"] == ["kindled_link/kindled_link.db"]
 
 
 @pytest.mark.parametrize(
@@ -257,16 +297,20 @@ def test_how_the_repair_is_spawned(persona, tmp_path, monkeypatch, folder, unit,
 
 
 def test_the_launched_process_is_no_descendant_of_the_one_that_spawned_it(tmp_path):
-    """The bridge's hard exit kills its descendants: the repair must not be one."""
+    """The bridge's hard exit kills its descendants: the repair must not be one. A Windows venv's interpreter setting, which
+    CPython drops at its start, is handed on to it."""
     out = tmp_path / "pid"
-    child = f"import os,time,pathlib;pathlib.Path({str(out)!r}).write_text(str(os.getpid()));time.sleep(20)"
-    subprocess.run([sys.executable, "-c", stop_everything._LAUNCHER, "0", sys.executable, "-c", child], check=True, timeout=20)
+    child = f"import os,time,pathlib;pathlib.Path({str(out)!r}).write_text(f'{{os.getpid()}} ');time.sleep(20)"
+    argv = [sys.executable, "-c", stop_everything._LAUNCHER, "0", sys.executable, sys.executable, "-c", child]
+    subprocess.run(argv, check=True, timeout=20)
     deadline = time.monotonic() + 20
-    while not (out.exists() and out.read_text()) and time.monotonic() < deadline:
+    while not (out.exists() and " " in out.read_text()) and time.monotonic() < deadline:
         time.sleep(0.02)
     launched = psutil.Process(int(out.read_text()))
     try:
         assert launched.pid not in {p.pid for p in psutil.Process().children(recursive=True)}
+        if sys.platform == "linux":  # the environment the process was started with; CPython drops the entry as it starts
+            assert launched.environ()["__PYVENV_LAUNCHER__"] == sys.executable
     finally:
         launched.kill()
 
