@@ -206,11 +206,14 @@ def test_c1_a_database_in_a_subfolder_keeps_its_relative_path(persona):
     assert row["file"] == "kindled_link/kindled_link.db"
 
 
-def test_c1_a_main_file_that_is_gone_is_none_and_writes_no_row(persona):
-    (persona / "known_names.db-wal").write_bytes(b"orphan sidecar")
-    assert sqlite_open.move_database_aside(persona / "known_names.db", persona, replacement_follows=False) is None
-    assert _rows(persona) == [] and _kept_files(persona) == {}
-    assert (persona / "known_names.db-wal").exists()
+@pytest.mark.parametrize("sidecars", [(), ("-journal", "-wal", "-shm")], ids=["nothing", "sidecars"])
+def test_c1_a_main_file_that_is_gone_is_none_and_its_sidecars_are_still_moved(persona, sidecars):
+    for suffix in sidecars:
+        (persona / f"known_names.db{suffix}").write_bytes(b"orphan sidecar")
+    assert sqlite_open.move_database_aside(persona / "known_names.db", persona, replacement_follows=True) is None
+    assert sorted(Path(name).name for name in _kept_files(persona)) == sorted(f"known_names.db{s}" for s in sidecars)
+    assert [r["action"] for r in _rows(persona)] == ["kept_aside"] * bool(sidecars)
+    assert not list(persona.glob("known_names.db*"))
 
 
 def test_c1_a_main_file_that_vanishes_under_the_move_is_none_logged_and_writes_no_row(persona, monkeypatch, caplog):
@@ -413,7 +416,7 @@ def test_c4_reindex_runs_the_statement_and_repairs_a_real_index_fault(tmp_path):
         seen: list[str] = []
         conn.set_trace_callback(seen.append)
         sqlite_open.reindex(conn)
-        assert any(s.strip().upper() == "REINDEX" for s in seen)
+        assert any(s.strip().upper().startswith("REINDEX MAIN.") for s in seen)
         assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert conn.execute("SELECT id FROM t INDEXED BY ik WHERE k = 'key-0050'").fetchall() == [(51,)]
     finally:

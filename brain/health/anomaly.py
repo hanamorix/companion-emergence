@@ -57,6 +57,7 @@ AnomalyAction = Literal[
     "key_restored",
     "records_put_back",
     "restored_from_copy",
+    "indexes_rebuilt",
 ]
 LikelyCause = Literal["user_edit", "disk", "unknown"]
 
@@ -86,6 +87,7 @@ _DATABASE_ACTIONS = frozenset(
         "rebuildable_put_back",
         "rebuildable_rebuilt",
         "database_unfixable",
+        "indexes_rebuilt",
     }
 )
 # The one table of which actions may go with which kind (#838 spec 6.1, "their legal pairs"). `brain.health.report` warns about a row

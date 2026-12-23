@@ -142,7 +142,7 @@ def test_soul_store_transient_disk_io_error_retries_then_succeeds(
 
     class _FlakyConn(sqlite3.Connection):
         def execute(self, sql, *args, **kwargs):  # type: ignore[override]
-            if isinstance(sql, str) and sql.strip() == "PRAGMA integrity_check":
+            if isinstance(sql, str) and sql.strip() == "PRAGMA main.integrity_check":
                 calls["n"] += 1
                 if calls["n"] < dev_constants.SQLITE_INTEGRITY_CHECK_RETRY_ATTEMPTS:
                     raise sqlite3.OperationalError("disk I/O error")

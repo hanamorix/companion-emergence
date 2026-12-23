@@ -183,7 +183,7 @@ def _connection_class(rec: Recorder):
 
         def execute(self, sql, *args):
             self._intercept(sql, "execute")
-            if rec.integrity_result is not None and sql == "PRAGMA integrity_check":
+            if rec.integrity_result is not None and sql == "PRAGMA main.integrity_check":
                 self.trace.append(sql)
                 return _FakeCursor(rec.integrity_result)
             return super().execute(sql, *args)
@@ -310,7 +310,9 @@ def run_case(kind, target, integrity, tmp_path, monkeypatch, *, configure=None, 
         return rec
 
     # Change recording (#838) adds its own statements to the two recorded stores' opens; these snapshots pin the sequence every
-    # store shares, so it is left out here (`test_change_log_838.py` covers it).
+    # store shares, so it is left out here (`test_change_log_838.py` covers it). So is a process's first-open check of a
+    # persona database (`test_first_open_838.py`).
+    monkeypatch.setattr(sqlite_open, "_is_covered", lambda path: False)
     monkeypatch.setattr(sqlite_open, "_start_change_recording", lambda conn, db_path, **_: None)
     monkeypatch.setattr(sqlite_open, "_schema_version", lambda conn: None)
     rec, conn, error = open_store(kind, path, integrity, getter)
@@ -357,7 +359,7 @@ GOLDEN: dict[str, dict] = {
     "open:memory:file:True": {
         "connects": [{"args": ["<TMP>/memory.db"], "kwargs": {"timeout": 30.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
         ],
         "error": None,
         "end_state": {
@@ -383,7 +385,7 @@ GOLDEN: dict[str, dict] = {
     "open:memory:memory:True": {
         "connects": [{"args": [":memory:"], "kwargs": {"timeout": 30.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
         ],
         "error": None,
         "end_state": {
@@ -409,7 +411,7 @@ GOLDEN: dict[str, dict] = {
     "open:soul:file:True": {
         "connects": [{"args": ["<TMP>/soul.db"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -423,7 +425,7 @@ GOLDEN: dict[str, dict] = {
     "open:soul:memory:True": {
         "connects": [{"args": [":memory:"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -437,7 +439,7 @@ GOLDEN: dict[str, dict] = {
     "open:hebbian:file:True": {
         "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -463,7 +465,7 @@ GOLDEN: dict[str, dict] = {
     "open:hebbian:memory:True": {
         "connects": [{"args": [":memory:"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -489,7 +491,7 @@ GOLDEN: dict[str, dict] = {
     "open:kindled:file:True": {
         "connects": [{"args": ["<TMP>/kindled.db"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -515,7 +517,7 @@ GOLDEN: dict[str, dict] = {
     "open:kindled:memory:True": {
         "connects": [{"args": [":memory:"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -562,7 +564,7 @@ GOLDEN: dict[str, dict] = {
     },
     "notok:memory": {
         "connects": [{"args": ["<TMP>/memory.db"], "kwargs": {"timeout": 30.0}}],
-        "traces": [["PRAGMA integrity_check"]],
+        "traces": [["PRAGMA main.integrity_check"]],
         "error": [
             "BrainIntegrityError",
             "integrity check failed for <TMP>/memory.db: *** in database main ***; row 1 missing",
@@ -578,7 +580,7 @@ GOLDEN: dict[str, dict] = {
     },
     "notok:soul": {
         "connects": [{"args": ["<TMP>/soul.db"], "kwargs": {"timeout": 5.0}}],
-        "traces": [["PRAGMA integrity_check"]],
+        "traces": [["PRAGMA main.integrity_check"]],
         "error": [
             "BrainIntegrityError",
             "integrity check failed for <TMP>/soul.db: *** in database main ***; row 1 missing",
@@ -594,7 +596,7 @@ GOLDEN: dict[str, dict] = {
     },
     "notok:hebbian": {
         "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
-        "traces": [["PRAGMA integrity_check"]],
+        "traces": [["PRAGMA main.integrity_check"]],
         "error": [
             "BrainIntegrityError",
             "integrity check failed for <TMP>/hebbian.db: *** in database main ***; row 1 missing",
@@ -610,7 +612,7 @@ GOLDEN: dict[str, dict] = {
     },
     "notok:kindled": {
         "connects": [{"args": ["<TMP>/kindled.db"], "kwargs": {"timeout": 5.0}}],
-        "traces": [["PRAGMA integrity_check"]],
+        "traces": [["PRAGMA main.integrity_check"]],
         "error": [
             "BrainIntegrityError",
             "integrity check failed for <TMP>/kindled.db: *** in database main ***; row 1 missing",
@@ -619,7 +621,7 @@ GOLDEN: dict[str, dict] = {
     "walfail:memory": {
         "connects": [{"args": ["<TMP>/memory.db"], "kwargs": {"timeout": 30.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
         ],
         "error": None,
         "end_state": {
@@ -633,7 +635,7 @@ GOLDEN: dict[str, dict] = {
     "walfail:soul": {
         "connects": [{"args": ["<TMP>/soul.db"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -647,7 +649,7 @@ GOLDEN: dict[str, dict] = {
     "walfail:hebbian": {
         "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -661,7 +663,7 @@ GOLDEN: dict[str, dict] = {
     "walfail:kindled": {
         "connects": [{"args": ["<TMP>/kindled.db"], "kwargs": {"timeout": 5.0}}],
         "traces": [
-            ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
         ],
         "error": None,
         "end_state": {
@@ -691,7 +693,7 @@ def test_c1_c2_open_statements_connect_args_and_end_state(case, tmp_path, monkey
     assert snap == GOLDEN[f"open:{_case_id(case)}"]
     assert CLOSE not in [s for t in snap["traces"] for s in t]
     if integrity is False or kind == "works":
-        assert "PRAGMA integrity_check" not in [s for t in snap["traces"] for s in t]
+        assert "PRAGMA main.integrity_check" not in [s for t in snap["traces"] for s in t]
 
 
 def test_c1b_memories_timeout_is_read_at_runtime(tmp_path, monkeypatch) -> None:
@@ -741,7 +743,7 @@ def test_c3e_transient_retry_log_names_the_store(kind, tmp_path, monkeypatch, ca
     monkeypatch.setattr("brain.health.integrity_retry.time.sleep", lambda s: None)
 
     def configure(rec: Recorder) -> None:
-        rec.fail_on("PRAGMA integrity_check", sqlite3.OperationalError("disk I/O error"), times=1)
+        rec.fail_on("PRAGMA main.integrity_check", sqlite3.OperationalError("disk I/O error"), times=1)
 
     with caplog.at_level(logging.WARNING, logger="brain.health.integrity_retry"):
         _, conn, error, _ = failure_snapshot(kind, tmp_path, monkeypatch, configure)
@@ -782,7 +784,7 @@ def test_the_trace_keeps_policy_pragmas_and_drops_schema_work() -> None:
 
     conn = SimpleNamespace(
         trace=[
-            "PRAGMA integrity_check",
+            "PRAGMA main.integrity_check",
             "\nCREATE TABLE a(x);",
             "create index idx on a(x)",
             "-- REPLACE INTO 'main'.'memories_fts_data'(id, block) VALUES(?,?)",
@@ -802,14 +804,14 @@ def test_the_trace_keeps_policy_pragmas_and_drops_schema_work() -> None:
     )
     rec = Recorder("/tmp/x")
     assert rec.trace(conn) == [
-        "PRAGMA integrity_check",
+        "PRAGMA main.integrity_check",
         "pragma foreign_keys = ON;",
         "PRAGMA synchronous = FULL",
         "PRAGMA journal_mode = WAL",
         CLOSE,
     ]
     assert rec.trace(conn, keep_close=False) == [
-        "PRAGMA integrity_check",
+        "PRAGMA main.integrity_check",
         "pragma foreign_keys = ON;",
         "PRAGMA synchronous = FULL",
         "PRAGMA journal_mode = WAL",

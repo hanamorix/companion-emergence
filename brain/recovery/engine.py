@@ -10,7 +10,7 @@ from pathlib import Path
 from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.forgetting import graveyard
-from brain.health.json_io import Recovery, read_json, write_json
+from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery.report import RecoveryReport
@@ -28,8 +28,8 @@ class RestorePlan:
     skipped_no_timestamp: int = 0
 
 
-def _build_restore_plan(persona_dir: Path, *, source_dir: Path | None) -> RestorePlan:
-    store = MemoryStore(persona_dir / "memories.db")
+def _build_restore_plan(persona_dir: Path, *, source_dir: Path | None, dry_reads: DryRunReads | None = None) -> RestorePlan:
+    store = MemoryStore(persona_dir / "memories.db", dry_reads=dry_reads)
     try:
         rows = store._conn.execute("SELECT id, state FROM memories").fetchall()
     finally:
@@ -153,7 +153,7 @@ def run_recovery(
     started = time.monotonic()
     if source_dir is not None and source_dir.resolve() == persona_dir.resolve():
         raise ValueError("--from must not be the persona being recovered")
-    plan = _build_restore_plan(persona_dir, source_dir=source_dir)
+    plan = _build_restore_plan(persona_dir, source_dir=source_dir, dry_reads=DryRunReads.of(dry_run, None, persona_dir))
     if dry_run:
         return RecoveryReport(
             persona=persona_dir.name, mode=plan.mode,

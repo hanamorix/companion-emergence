@@ -98,7 +98,7 @@ def build_dream_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for dream source failed")
         return []
 
@@ -134,7 +134,7 @@ def build_file_write_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for file_write source failed")
         return []
 
@@ -177,7 +177,7 @@ def build_note_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for note source failed")
         return []
 
@@ -251,7 +251,7 @@ def build_research_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for research source failed")
         return []
 

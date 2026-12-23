@@ -569,7 +569,14 @@ def _no_real_stop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[Any, .
         calls.append(("kill", pid, token))
         return kill.KillResult("killed", "recorded", [], True)
 
-    monkeypatch.setattr(stop_everything, "spawn_repair", lambda persona_dir, end=(): calls.append(("spawn", persona_dir, list(end))))
+    def _spawn(persona_dir: Any, end: Any = ()) -> bool:
+        calls.append(("spawn", persona_dir, list(end)))
+        mark = getattr(importlib.import_module("brain.health.damage_note"), "mark_repair_started", None)
+        if mark is not None:  # what the started repair would do first: the finder waits for it
+            mark(persona_dir)
+        return True
+
+    monkeypatch.setattr(stop_everything, "spawn_repair", _spawn)
     monkeypatch.setattr(stop_everything, "_kill_command", _kill)
     monkeypatch.setattr(stop_everything, "_hard_exit", lambda persona_dir: calls.append(("hard_exit", persona_dir)))
     monkeypatch.setattr(stop_everything, "_spawned", set())
@@ -577,6 +584,7 @@ def _no_real_stop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[Any, .
     monkeypatch.setattr(sqlite_open, "_repair_process", False)
     monkeypatch.setattr(sqlite_open, "_put_back_pending", set())
     monkeypatch.setattr(sqlite_open, "_run_recorded", set())
+    monkeypatch.setattr(sqlite_open, "_checked", set(), raising=False)
     yield calls
 
 

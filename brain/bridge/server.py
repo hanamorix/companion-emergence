@@ -102,7 +102,6 @@ from brain.health.parse_failures import count_recent as count_recent_parse_failu
 from brain.health.walker import walk_persona
 from brain.ingest.buffer import _SESSION_ID_RE as _BUFFER_SESSION_ID_RE
 from brain.memory import cost_series
-from brain.memory.db_health import run_fts_health_check_once
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.persona_config import PersonaConfig
@@ -1497,21 +1496,6 @@ def build_app(
         except Exception as _exc:  # noqa: BLE001 — startup must not break on the nudge
             logger.warning("pronoun nudge check failed: %s", _exc)
 
-        # FTS5 health check (spec §6c, S60/S61/S62/S74): the bridge's first
-        # memories.db action, before any MemoryStore is opened for this
-        # persona — runs at most once per process per resolved db path, logs
-        # any non-healthy result, and rebuilds only on real corruption (never
-        # on a lock timeout). The per-turn MCP child, CLI commands,
-        # `nell chat --no-bridge` and cmd_start's recovery never call this.
-        # Fail-soft like every other non-essential step in this function
-        # (the settings boot pass, the last_opened_at touch, the pronoun
-        # nudge above/below): a bug in this brand-new module must never be
-        # the reason a bridge fails to start (code-red-team pass 1, M1).
-        try:
-            run_fts_health_check_once(persona_dir / "memories.db")
-        except Exception as _exc:  # noqa: BLE001
-            logger.warning("FTS health check skipped: %s", _exc)
-
         # Load the persona emotion vocabulary before any chat request can arrive.
         # Without this, every reader silently drops all persona-extension
         # emotions for ~15 min after launch (until the supervisor heartbeat tick
@@ -2619,7 +2603,7 @@ def build_app(
                     )
                 finally:
                     store.close()
-            except Exception:
+            except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                 logger.exception("memory update failed for state transition")
         return {"ok": True, "new_state": new_state}
 
@@ -2753,7 +2737,7 @@ def build_app(
                 )
             finally:
                 soul_store.close()
-        except Exception:
+        except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.exception("voice-edit: voice_evolution write failed for %s", audit_id)
 
         # Parallel episodic memory re-render (degrades gracefully).
@@ -2775,7 +2759,7 @@ def build_app(
                 )
             finally:
                 store.close()
-        except Exception:
+        except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.exception("voice-edit: memory update failed for %s", audit_id)
 
         return {
@@ -2842,7 +2826,7 @@ def build_app(
                     )
                 finally:
                     store.close()
-            except Exception:
+            except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                 logger.exception(
                     "voice-edit reject: memory update failed for %s",
                     audit_id,

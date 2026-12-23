@@ -143,7 +143,7 @@ def peer_trust(persona_dir: Path, peer_id: str) -> float:
             return get_relationship_state(store, peer_id).trust_score
         finally:
             store.close()
-    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:  # json-io: ok -- #838 6.4
         # This runs inside the engine's catch-up, where an exception would fail the whole catch-up.
         log.warning("peer_trust: could not read trust for a peer: %s", exc)
         return 0.0

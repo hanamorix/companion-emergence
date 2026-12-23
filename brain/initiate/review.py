@@ -172,7 +172,7 @@ def _process_one_candidate(
                     ]
                 finally:
                     soul_store.close()
-            except Exception:
+            except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                 logger.exception(
                     "voice-edit review: SoulStore read failed for %s",
                     candidate.candidate_id,
@@ -208,7 +208,7 @@ def _process_one_candidate(
                             excerpts.append(mem.content[:240])
                 finally:
                     mem_store.close()
-            except Exception:
+            except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                 logger.exception(
                     "memory hydration for compose_subject failed; "
                     "using IDs as fallback for candidate %s",
@@ -359,7 +359,7 @@ def _process_one_candidate(
                 )
             finally:
                 store.close()
-        except Exception:
+        except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.exception("initiate memory write failed for audit %s", audit_id)
         return False
 

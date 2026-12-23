@@ -11,6 +11,9 @@ The order is semantic. The pragmas come after the integrity check so that a
 corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
+Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes, after the
+memories FTS check, rebuilding the indexes when the check finds only them wrong (#838 spec 8.5, 8.7).
+
 A named `OpenProfile` holds what differs between callers: the busy timeout, the
 journal mode and its failure policy, autocommit, read-only and change recording. The connections
 that are not a store's own schema open (known_names, the memory activation
@@ -100,7 +103,9 @@ import errno
 import json
 import logging
 import os
+import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, nullcontext
@@ -142,6 +147,8 @@ _COUNT_RECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 1"
 _COUNT_UNRECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 2"
 # The body of the triggers of a connection whose counter could not be made: every row change is refused with this message.
 _REFUSED = "change counter not ready"
+# What a refused open of a rebuildable database found damaged says.
+_PUT_BACK_PENDING = "refused: damaged, put-back pending"  # wording: owner, end of build
 # [#838 B18 Q1] Left out of the change log, recorded and counted by nobody: the clustering, which the six-hourly job computes
 # afresh from the embeddings and which nothing reads today. After a restore the memories keep the copy's clustering (replayed
 # memories have none until that job), and memories added back from a damaged file (S68) can carry a newer pass's group number.
@@ -380,12 +387,11 @@ def refuse_until_put_back(db_path: str | Path) -> None:
     _put_back_pending.add(str(db_path))
 
 
-def _refuse_or_record(db_path: Path) -> None:
+def _refuse_or_record(db_path: Path, *, report: bool = True) -> None:
     """Before anything connects: refuse every open while the persona folder holds a damage note, spawning the repair if none is
     running, and write this process's run record for the databases whose damage stops the app, so that the stop can end it
     (S39, S80). Neither for the repair process."""
     from brain.health import damage_note
-    from brain.health.anomaly import BrainIntegrityError
 
     if _repair_process:
         return
@@ -394,10 +400,9 @@ def _refuse_or_record(db_path: Path) -> None:
         from brain.bridge import stop_everything
 
         stop_everything.spawn_repair_if_needed(persona_dir)
-        names = ", ".join(damage_note.noted_databases(persona_dir)) or "the note cannot be read"
-        raise BrainIntegrityError(str(db_path), f"refused: damaged, repair pending ({names})")  # wording: owner, end of build
+        raise _refusal(db_path, damage_note.refusal_words(persona_dir), report=report)
     if str(db_path) in _put_back_pending:
-        raise BrainIntegrityError(str(db_path), "refused: damaged, put-back pending")  # wording: owner, end of build
+        raise _refusal(db_path, _PUT_BACK_PENDING, report=report)
     if db_path.name not in {Path(name).name for name in damage_note.STOPPING_DATABASES}:
         return
     key = (str(persona_dir), os.getpid())
@@ -406,6 +411,32 @@ def _refuse_or_record(db_path: Path) -> None:
 
         _run_recorded.add(key)
         engine_files.register_command_run(persona_dir)
+
+
+def _refusal(db_path: Path, detail: str, *, report: bool = True) -> Exception:
+    """The error of a refused open, after its one report (spec 6.4): a throttled row, made here and nowhere else. A dry run
+    writes none."""
+    from brain.health import damage_note
+    from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
+    from brain.health.report import report_anomaly
+
+    if not report:
+        return BrainIntegrityError(str(db_path), detail)
+    persona_dir = damage_note.persona_dir_of(db_path)
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=damage_note.relative_name(persona_dir, db_path),
+            kind="sqlite_integrity_fail",
+            action="alarmed_unrecoverable",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=detail,
+        ),
+        failure_of=db_path,
+    )
+    return BrainIntegrityError(str(db_path), detail)
 
 
 def _is_there(path: Path) -> bool:
@@ -422,7 +453,6 @@ def check_failed(db_path: str | Path, exc: BaseException, *, finder: str) -> Non
     one: the put-back refusal is raised in place of ``exc``. A check that could not be made is no damage: a disk fault is one
     ``io_fault`` row, a held database nothing."""
     from brain.health import damage_note
-    from brain.health.anomaly import BrainIntegrityError
 
     db_path = Path(db_path)
     persona_dir = damage_note.persona_dir_of(db_path)
@@ -437,7 +467,122 @@ def check_failed(db_path: str | Path, exc: BaseException, *, finder: str) -> Non
 
         stop_everything.stop_for_damage(persona_dir, damage_note.databases_to_note(relative), finder)
     elif relative in damage_note.REBUILDABLE_DATABASES:
-        raise BrainIntegrityError(str(db_path), "refused: damaged, put-back pending") from exc  # wording: owner, end of build
+        refuse_until_put_back(db_path)  # a later open that asks for no check must not reach the damaged file
+        raise _refusal(db_path, _PUT_BACK_PENDING) from exc
+
+
+# ---- The first-open check (#838 spec 8.1, 8.5, 8.7; build answer B14) --------------------------------------------------------
+
+# Paths whose first-open check is done, and those it is running for on the thread that holds the lock (the FTS check opens the
+# same file). Another thread opening one of them waits for the lock, so it never opens past a check that is still running.
+_checked: set[str] = set()
+_checking: set[str] = set()
+_first_open_lock = threading.RLock()
+# The rows of a failed integrity check that say only an index is wrong: REINDEX rebuilds it from its table and loses nothing.
+# Anything else (a page, a raised error) is left alone: REINDEX over a damaged tree can lose rows that could still be read.
+_INDEX_ONLY_ROW = re.compile(r"(row \d+ missing from index|wrong # of entries in index|non-unique entry in index) ")
+
+
+def _is_covered(db_path: Path) -> bool:
+    """True for a database of the persona folder that gets the first-open check: the six and the rebuildable ones."""
+    from brain.health import damage_note
+
+    names = damage_note.STOPPING_DATABASES | damage_note.REBUILDABLE_DATABASES
+    return db_path.name in {Path(name).name for name in names}
+
+
+def _check_search_index(db_path: Path) -> None:
+    """The memories FTS check, before the integrity check (spec 8.7). A fault of the check itself does not fail the open."""
+    try:
+        from brain.memory.db_health import run_fts_health_check_once
+
+        run_fts_health_check_once(db_path)
+    except Exception as exc:  # noqa: BLE001 - a bug in the check must not lock the user out (spec 8.7)
+        logger.warning("FTS health check of %s skipped: %s", db_path, exc)
+        if is_lock_error(exc):
+            return  # a held database is nothing to report
+        from brain.health import damage_note
+        from brain.health.report import report_io_fault
+
+        report_io_fault(damage_note.persona_dir_of(db_path), db_path, exc)
+
+
+def _rebuild_indexes(db_path: Path) -> None:
+    """``reindex`` on a connection of its own; a failure is logged and the check that follows decides."""
+    try:
+        with closing(sqlite3.connect(_file_uri(db_path, "rw"), uri=True, timeout=default_profile().busy_timeout_s)) as conn:
+            reindex(conn)
+    except sqlite3.Error as exc:
+        logger.warning("could not rebuild the indexes of %s (%s)", db_path, exc)
+
+
+def _report_reindexed(db_path: Path) -> None:
+    """The row of a database whose indexes were rebuilt and then passed the check (spec 6.1: one row per repair)."""
+    from brain.health import damage_note
+    from brain.health.anomaly import BrainAnomaly
+    from brain.health.report import report_anomaly
+
+    persona_dir = damage_note.persona_dir_of(db_path)
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=damage_note.relative_name(persona_dir, db_path),
+            kind="sqlite_integrity_fail",
+            action="indexes_rebuilt",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail="the database's indexes were rebuilt from its tables",  # wording: owner, end of build
+        ),
+    )
+
+
+def _connect_checked(
+    connect: Callable[[], sqlite3.Connection], db_path: str | Path, caller: str, asked: bool, first: bool
+) -> tuple[sqlite3.Connection, bool]:
+    """A new connection that has passed the integrity check when one is due, and whether the database was checked.
+
+    ``asked``: the store passed ``integrity_check=True``. ``first``: this process's first open of the database, which checks
+    whatever the store passed; index damage is rebuilt and checked again, and damage that remains goes to ``check_failed``. A
+    check that could not be made (a held or unreadable database) is no damage: it fails only an open that asked for it."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    conn = connect()
+    if not (asked or first):
+        return conn, False
+    rebuilt = False
+    for rebuild in (first, False):
+        try:
+            with close_on_error(conn):
+                check_integrity(conn, db_path, caller=caller)
+            if rebuilt:
+                _report_reindexed(Path(db_path))
+            return conn, True
+        except BrainIntegrityError as exc:
+            conn.close()  # before the stop, which may end this process
+            damaged = integrity_retry.is_damage(exc)
+            index_only = exc.__cause__ is None and all(_INDEX_ONLY_ROW.match(row) for row in exc.detail.split("; "))
+            if rebuild and damaged and index_only:
+                logger.warning("rebuilding the indexes of %s: %s", db_path, exc.detail)
+                _rebuild_indexes(Path(db_path))
+                conn = connect()
+                rebuilt = True
+                continue
+            if str(db_path) != ":memory:" and (damaged or asked):
+                check_failed(db_path, exc, finder=caller)
+            if damaged or asked:
+                raise
+            return connect(), False
+    raise AssertionError("unreachable")
+
+
+def _file_id(db_path: Path) -> int | None:
+    """The file a path names now (its inode), None when there is none or it cannot be told."""
+    try:
+        found = stat_path(db_path)
+    except OSError:
+        return None
+    return None if found is None else found.inode
 
 
 def _report_disk_fault(db_path: Path, exc: sqlite3.Error) -> None:
@@ -463,11 +608,17 @@ def open_store_connection(
     integrity_check: bool,
     profile: OpenProfile | None = None,
     setup: Callable[[sqlite3.Connection], None] | None = None,
+    dry_run: bool = False,
 ) -> sqlite3.Connection:
     """Open `db_path` and return the connection; on any failure close it and re-raise.
 
+    `dry_run`: the open of a `--dry-run` command; a refusal then writes no report row, and the error the command prints names
+    the damage (spec 6.4).
+
     While the persona folder holds a damage note every open is refused with `BrainIntegrityError`; a failed integrity check here
-    is a detector of damage (`check_failed`).
+    is a detector of damage (`check_failed`). This process's first open of a database of the persona's set runs the integrity
+    check whatever `integrity_check` says (spec 8.5, 8.7). On POSIX an open whose file was replaced while it opened (a repair's
+    rename) is done once more.
 
     `caller` names the store in the integrity-retry log line. `integrity_check` has
     no default on purpose (see the module docstring). `setup(conn)` is the store's own
@@ -489,39 +640,58 @@ def open_store_connection(
     recording = profile.record_changes and on_disk
     if recording:
         options["factory"] = _RecordingConnection
-    if on_disk:
-        _refuse_or_record(Path(db_path))
-    try:
-        conn = sqlite3.connect(target, **options)
-        _set_up(conn, db_path, caller, integrity_check, profile, recording, setup)
-    except sqlite3.Error as exc:
+
+    def connect() -> sqlite3.Connection:
+        return sqlite3.connect(target, **options)
+
+    def open_once(first: bool) -> tuple[sqlite3.Connection, bool]:
+        conn, checked = _connect_checked(connect, db_path, caller, integrity_check, first)
+        _set_up(conn, db_path, profile, recording, setup)
+        return conn, checked
+
+    path = Path(db_path)
+    covered = on_disk and _is_covered(path)
+    key = str(path.absolute())
+    for _ in range(2):
         if on_disk:
-            _report_disk_fault(Path(db_path), exc)
-        raise
-    return conn
+            _refuse_or_record(path, report=not dry_run)
+        try:
+            before = _file_id(path) if covered and os.name != "nt" else None
+            if not covered or key in _checked:
+                conn, _checked_now = open_once(False)
+            else:
+                with _first_open_lock:
+                    if key in _checked or key in _checking:  # done meanwhile, or this thread's own nested open
+                        conn, _checked_now = open_once(False)
+                    else:
+                        _checking.add(key)
+                        try:
+                            if path.name == "memories.db":
+                                _check_search_index(path)
+                            conn, checked = open_once(True)
+                            if checked:
+                                _checked.add(key)  # else the next open tries again
+                        finally:
+                            _checking.discard(key)
+        except sqlite3.Error as exc:
+            if on_disk:
+                _report_disk_fault(path, exc)
+            raise
+        if before is None or _file_id(path) == before:
+            return conn
+        conn.close()
+    raise sqlite3.OperationalError(f"the database file was replaced while it was being opened: {db_path}")
 
 
 def _set_up(
     conn: sqlite3.Connection,
     db_path: str | Path,
-    caller: str,
-    integrity_check: bool,
     profile: OpenProfile,
     recording: bool,
     setup: Callable[[sqlite3.Connection], None] | None,
 ) -> None:
-    """The open sequence after the connect; closes `conn` on any failure."""
+    """The open sequence after the connect and the check; closes `conn` on any failure."""
     with close_on_error(conn):
-        if integrity_check:
-            from brain.health.anomaly import BrainIntegrityError
-
-            try:
-                check_integrity(conn, db_path, caller=caller)
-            except BrainIntegrityError as exc:
-                conn.close()  # before the stop, which may end this process
-                if str(db_path) != ":memory:":
-                    check_failed(db_path, exc, finder=caller)
-                raise
         if profile.journal_mode is not None:
             statement = _JOURNAL_STATEMENTS[profile.journal_mode]
             if profile.wal_fallback:
@@ -1177,12 +1347,23 @@ def clear_change_log(db_path: str | Path, up_to: int) -> None:
 
 
 def reindex(conn: sqlite3.Connection) -> None:
-    """Rebuild every index of the database (and of any file attached to ``conn``) with SQLite's own ``REINDEX``.
+    """Rebuild every index of the database itself with SQLite's own ``REINDEX``, table by table under ``main.``, so that an
+    attached change log is left alone (build answer B18). The caller runs the integrity check again afterwards (spec 8.7)."""
+    tables = conn.execute(
+        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'"
+    ).fetchall()
+    for (name,) in tables:
+        conn.execute(f"REINDEX main.{_quoted(name)}")
 
-    Loses nothing: an index is derived from its table. The caller runs the integrity check again afterwards (spec 8.7).
-    [#838 s19 E3] It has no production caller yet: the first-open check that uses it is step 24 (spec 8.7), built on this one.
-    """
-    conn.execute("REINDEX")
+
+def set_change_log_aside(db_path: str | Path, persona_dir: str | Path, stamp: str) -> None:
+    """Keep the change log of ``db_path`` aside in the stamp folder, so that the next open makes a new one. For a restore that
+    replayed nothing: the old log's highest number would be ahead of the restored counter. ``OSError`` when any of it remains."""
+    log = _change_log_path(Path(db_path))
+    move_database_aside(log, persona_dir, replacement_follows=False, stamp=stamp)
+    for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
+        if stat_path(log.with_name(log.name + suffix)) is not None:
+            raise OSError(errno.EIO, "the change log could not be set aside", str(log))
 
 
 def remove_database_files(path: Path) -> None:
@@ -1203,9 +1384,10 @@ def open_copy_source(db_path: str | Path) -> sqlite3.Connection:
     )
 
 
-def check_database_file(path: str | Path, *, caller: str) -> None:
-    """Run :func:`check_integrity` on a database file nothing else has open (a finished copy); the connection is closed."""
-    with closing(sqlite3.connect(str(path))) as conn:
+def check_database_file(path: str | Path, *, caller: str, read_only: bool = False) -> None:
+    """Run :func:`check_integrity` on a database file, on a connection of its own that is closed: a file nothing else has open (a
+    finished copy), or with ``read_only`` a live one that must not be written."""
+    with closing(open_copy_source(path) if read_only else sqlite3.connect(str(path))) as conn:
         check_integrity(conn, path, caller=caller)
 
 
@@ -1245,7 +1427,8 @@ def move_database_aside(
     files already in the stamp folder (the edge in the module docstring); the live main file is never moved by a failing call.
 
     Order (build answer B3 Q3): ``keep_aside_decision`` first; a persona folder that does not hold the file keeps nothing aside
-    (one throttled WARNING, None). A main file that is gone is None with no row. ``replacement_follows=True`` (the caller will
+    (one throttled WARNING, None). With the main file gone its sidecars are still moved (build answer B14), and the result is None,
+    which is then no failure: there was no main file to keep. ``replacement_follows=True`` (the caller will
     rename a replacement over the live path: restore, salvage, put-back) HARD-LINKS the main file aside first, so the live path is
     never absent, then moves the sidecars; ``False`` (the caller lets SQLite make a fresh file at the absent path) moves the sidecars
     first and the main file last, so a stale hot journal never meets the fresh database. ``stamp`` is a ``_filename_safe_timestamp``
@@ -1273,24 +1456,27 @@ def move_database_aside(
 
     relative = relative_to_persona(persona_dir, db_path).as_posix()
     stamp = stamp or _filename_safe_timestamp(datetime.now(UTC))
-    moved = 1
-    kept: Path
+    moved = 0
+    kept: Path | None = None
+    last: Path | None = None
     try:
-        if stat_path(db_path) is None:
-            return None  # nothing to keep
-        if replacement_follows:
+        present = stat_path(db_path) is not None
+        if present and replacement_follows:
             kept = link_aside(db_path, persona_dir, stamp)
         for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:
             sidecar = db_path.with_name(db_path.name + suffix)
             if stat_path(sidecar) is None:
                 continue
             try:
-                move_aside(sidecar, persona_dir, stamp)
+                last = move_aside(sidecar, persona_dir, stamp)
                 moved += 1
             except FileNotFoundError:
                 continue  # SQLite removed it between the check and the move
-        if not replacement_follows:
+        if present and not replacement_follows:
             kept = move_aside(db_path, persona_dir, stamp)
+        moved += present
+        if moved == 0:
+            return None  # nothing to keep
     except FileNotFoundError:
         logger.warning("database %s went away while it was being kept aside; nothing more to move", db_path)
         return None  # the main file went away under us (another process moved it)
@@ -1298,7 +1484,8 @@ def move_database_aside(
         logger.warning("could not keep database %s aside (%s); left where it is", db_path, exc)
         report_io_fault(persona_dir, db_path, exc, file=relative)
         return None
-    logger.warning("database %s kept aside at %s (%d file(s))", db_path, kept, moved)
+    at = kept or last
+    logger.warning("database %s kept aside at %s (%d file(s))", db_path, at, moved)
     report_anomaly(
         persona_dir,
         BrainAnomaly(
@@ -1306,7 +1493,7 @@ def move_database_aside(
             file=relative,
             kind="sqlite_integrity_fail",
             action="kept_aside",
-            quarantine_path=kept.relative_to(persona_dir).as_posix(),
+            quarantine_path=at.relative_to(persona_dir).as_posix(),
             likely_cause="unknown",
             detail=f"database set kept aside ({moved} file(s))",
         ),

@@ -180,7 +180,7 @@ def _emit_resolution(
             memory_id = route_write(store, mem, source="self_model_resolved")
         finally:
             store.close()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.warning("self_model: resolve memory write failed: %s", exc)
 
     if memory_id is None:

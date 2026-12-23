@@ -74,7 +74,7 @@ def recall_voice_evolution(persona_dir: Path) -> str:
             evolutions = store.list_voice_evolution()
         finally:
             store.close()
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         return "(no voice evolution history)"
     if not evolutions:
         return "(no voice evolution history)"

@@ -119,7 +119,7 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
 
     try:
         store = MemoryStore(str(db_path), integrity_check=False)
-    except Exception as exc:  # noqa: BLE001 - D6: unopenable counts unlabelled; retried next tick
+    except Exception as exc:  # noqa: BLE001 - D6: unopenable counts unlabelled; retried next tick  # json-io: ok -- #838 6.4
         # Retried every tick while the dream is the newest, so throttled (#367): one WARNING an hour.
         warn_throttled(
             logger, "felt_time_dream_store_open", "felt_time: memories.db could not be opened for a dream label: %.200s",

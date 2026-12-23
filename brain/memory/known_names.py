@@ -626,7 +626,7 @@ def listed_display_forms(persona_dir: Path | str | None, text: str) -> list[str]
         finally:
             conn.close()
         return [display[lower] for lower in lowers if lower in display]
-    except Exception as exc:  # noqa: BLE001 - the re-appraiser still runs without the list
+    except Exception as exc:  # noqa: BLE001 - the re-appraiser still runs without the list  # json-io: ok -- #838 6.4
         logger.warning("known names: display lookup failed (%s); no KNOWN NAMES this call", exc)
         return []
 

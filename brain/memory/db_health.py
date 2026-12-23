@@ -13,13 +13,11 @@ concurrent writer (O16).
 
 This module runs the check explicitly, at most once per process per resolved
 database path, classifies the result, rebuilds the FTS index only on real
-corruption, and appends every non-`healthy` result to a persistent,
-append-only db-health log in the persona's log directory. The bridge lifespan
-(`brain/bridge/server.py`) is the ONLY caller, and calls it once, before the
-first `MemoryStore` open for that persona (S74): the per-turn MCP child, CLI
-commands, `nell chat --no-bridge` and `cmd_start`'s parent-side recovery never
-call this — a problem on one of those paths is caught at the next bridge
-start instead.
+corruption, logs every non-`healthy` result and writes a row for a rebuild
+(#838 spec 6.1). The shared open calls it at a process's first open of
+`memories.db`, before the integrity check, in every process (#838 spec 8.7;
+whether it stays in every process is settled by the pre-ship measurement
+A-56).
 
 This module decides what a result means (classify, once-per-process, log, end
 the transaction). The SQL that opens the connection and writes (the
@@ -36,13 +34,11 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
-from brain.health.json_io import append_jsonl
+from brain.health.anomaly import BrainAnomaly
+from brain.health.report import report_anomaly, report_io_fault
 from brain.memory.store import MemoryStore
-from brain.paths import get_log_dir
 
 logger = logging.getLogger(__name__)
-
-_CHECK_NAME = "memories_fts"
 
 # Module-level, lock-guarded set of resolved db paths already checked in this
 # process (stage-3 round-2 red-team m2: keyed by `Path(db_path).resolve()` so
@@ -99,20 +95,6 @@ def _classify_error(exc: sqlite3.DatabaseError) -> str:
     if code is not None and code & 0xFF == sqlite3.SQLITE_CORRUPT:
         return "malformed"
     return _classify_error_message(str(exc))
-
-
-def _log_health_event(persona: str, result: str, error: str | None) -> None:
-    """Append one JSON line to the persona's db-health log (S62). Append-only,
-    never rotated by this change; a failure to write is logged, not raised —
-    this check must never be the reason a bridge fails to start."""
-    line = {
-        "ts": datetime.now(UTC).isoformat(),
-        "check": _CHECK_NAME,
-        "result": result,
-        "error": error,
-    }
-    log_path = get_log_dir() / f"db-health-{persona}.jsonl"
-    append_jsonl(log_path, line, on_error="log", nonfinite="null")
 
 
 def _end_txn(conn: sqlite3.Connection) -> None:
@@ -226,22 +208,41 @@ def run_fts_health_check_once(db_path: str | Path) -> None:
             return
         _checked_paths.add(resolved)
 
-    persona = resolved.parent.name
     conn = MemoryStore.connect_for_fts_health(resolved)
     try:
         result, error = _classify_and_run(conn)
-        if result in _REBUILD_ON:
-            try:
-                MemoryStore.fts_rebuild(conn)
-                _end_txn(conn)
-            except sqlite3.DatabaseError as exc:
-                _end_txn(conn)
-                logger.warning("memories_fts rebuild failed: %s", exc)
-                _log_health_event(persona, "rebuild_failed", str(exc))
-        if result not in ("healthy", "no_schema"):
-            _log_health_event(persona, result, error)
+        if result in ("healthy", "no_schema"):
+            return
+        logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
+        if result not in _REBUILD_ON:
+            return  # nothing was found wrong: a held database, or the index backfilled for an older persona
+        try:
+            MemoryStore.fts_rebuild(conn)
+            _end_txn(conn)
+        except sqlite3.DatabaseError as exc:
+            _end_txn(conn)
+            logger.warning("memories_fts check of %s: %s (%s)", resolved, "rebuild_failed", exc)
+            report_io_fault(resolved.parent, resolved, RuntimeError(f"the search index could not be rebuilt: {exc}"))
+        else:
+            _report_rebuilt(resolved, result)
     finally:
         conn.close()
+
+
+def _report_rebuilt(db_path: Path, result: str) -> None:
+    """The row of a search index rebuilt from the memories (#838 spec 6.1)."""
+    report_anomaly(
+        db_path.parent,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=db_path.name,
+            kind="schema_mismatch",
+            action="reconstructed_from_memories",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=f"the search index was rebuilt from the memories ({result})",  # wording: owner, end of build
+        ),
+    )
 
 
 def _reset_for_tests() -> None:

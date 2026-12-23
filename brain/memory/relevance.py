@@ -271,7 +271,7 @@ def names_in(persona_dir: Path | str | None, text: str) -> list[str]:
         return []
     try:
         return match_known_names(text, load_known_names(persona_dir))
-    except Exception as exc:  # noqa: BLE001 - name protection must never break recall
+    except Exception as exc:  # noqa: BLE001 - name protection must never break recall  # json-io: ok -- #838 6.4
         logger.warning("known names: lookup failed (%s); no name protection this call", exc)
         return []
 
