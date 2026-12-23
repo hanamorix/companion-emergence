@@ -291,16 +291,25 @@ def _leaves(db: Path, rows: int) -> list[list[int]]:
     return sorted(leaf for leaf in leaves if leaf)
 
 
-@pytest.mark.parametrize("bad", ["first-and-last", "first-and-the-one-with-row-2047"])
-def test_the_reader_goes_on_when_the_first_page_is_bad(tmp_path, bad):
-    """Without the program and with no index: a bad first page and one more cost only their own rows."""
+@pytest.mark.parametrize("bad", ["first-and-last", "first-and-the-one-with-row-2047", "around-a-short-run"])
+def test_the_reader_goes_on_past_two_bad_pages(tmp_path, bad):
+    """Without the program and with no index: two bad pages cost only their own rows."""
     source = tmp_path / "works.db"
-    original = _numbered(source)
-    _run(source, "DROP INDEX mi")
+    _numbered(source)
+    _run(source, "DROP INDEX mi", "UPDATE m SET txt = txt || printf('%.1500c', 'x') WHERE id BETWEEN 1500 AND 1503")
     _run(source, "VACUUM")
+    original = _query(source, "SELECT * FROM m ORDER BY id")
     leaves = _leaves(source, 3000)
-    other = leaves[-1] if bad == "first-and-last" else next(leaf for leaf in leaves if 2047 in leaf)
-    lost = _spoil_pages(source, [f"row {leaf[0]:05d} ".encode() for leaf in (leaves[0], other)])
+    if bad == "first-and-last":
+        pair = leaves[0], leaves[-1]
+    elif bad == "first-and-the-one-with-row-2047":
+        pair = leaves[0], next(leaf for leaf in leaves if 2047 in leaf)
+    else:  # a page of a few long rows between two pages of many short ones
+        short = next(i for i, leaf in enumerate(leaves) if len(leaf) < 5 and len(leaves[i - 1]) > 20)
+        after = next(i for i in range(short + 1, len(leaves)) if len(leaves[i]) > 4)
+        assert sum(map(len, leaves[short:after])) < len(leaves[short - 1])
+        pair = leaves[short - 1], leaves[after]
+    lost = _spoil_pages(source, [f"row {leaf[0]:05d} ".encode() for leaf in pair])
     (tmp_path / "work").mkdir()
 
     out = sqlite_open.salvage_database(source, tmp_path / "work")
@@ -659,6 +668,7 @@ def test_a_hebbian_db_that_is_gone_gets_the_question_and_no_links(persona, start
     _agree(persona)
     assert starts == ["bob"] and _content_of_memories(persona) == memories
     assert [kept.read_bytes() for kept in _kept(persona, "hebbian.db.bak1")] == ([copy] if copy else [])
+    assert bool(_kept(persona, "hebbian.db")) == (shape != "missing") and not (persona / "hebbian.db").exists()
     _opens(persona)
     assert _content(persona) == (memories, [])
 
