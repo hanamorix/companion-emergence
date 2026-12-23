@@ -480,6 +480,34 @@ def test_every_start_looks_before_it_reads_the_kindled_files(persona, monkeypatc
         assert calls == ["look True", "bridge"]
 
 
+@pytest.mark.parametrize("entry, code", [("start", 2), ("run", 0), ("runner", 0)])
+def test_a_yes_for_a_database_stops_the_same_start_and_starts_the_repair(
+    persona, monkeypatch, _no_real_stop, entry, code
+):
+    _pair(persona, monkeypatch)
+    run_unreadable_pass(persona)
+    _answer(persona, "yes", "memories.db")
+    calls: list[str] = []
+    monkeypatch.setattr(daemon, "_rebuild_needed", lambda *a: calls.append("rebuild check") or False)
+    monkeypatch.setattr(runner, "run_bridge_foreground", lambda *a, **kw: calls.append("bridge") or 0)
+    monkeypatch.setattr(state_file, "is_running", lambda folder: False)
+    monkeypatch.setattr(daemon, "_service_installed", lambda name: False)
+    monkeypatch.setattr(daemon, "spawn_detached", lambda *a: calls.append("spawn") or 4242)
+    args = SimpleNamespace(persona="bob", idle_shutdown=0, client_origin="cli")
+    starts = {
+        "start": lambda: daemon.cmd_start(args),
+        "run": lambda: daemon.cmd_run(args),
+        "runner": lambda: runner.main(["--persona-dir", str(persona)]),
+    }
+
+    assert starts[entry]() == code
+
+    assert noted_databases(persona) == ["hebbian.db", "memories.db"]
+    assert [call[:2] for call in _no_real_stop] == [("spawn", persona)]  # the repair, and no process ended
+    assert calls == []  # nothing is read and no bridge is started after the note
+    assert _requests(persona) == []
+
+
 def test_a_held_start_lock_leaves_the_look_to_its_holder(persona, monkeypatch):
     monkeypatch.setattr(unreadable, "run_unreadable_pass", lambda *a, **kw: pytest.fail("looked"))
     fd = daemon.acquire_lock(persona)

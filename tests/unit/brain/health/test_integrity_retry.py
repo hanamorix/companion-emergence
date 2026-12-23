@@ -37,7 +37,7 @@ class _FakeConn:
         self._side_effect = side_effect
 
     def execute(self, sql):
-        assert sql.strip() == "PRAGMA integrity_check"
+        assert sql.strip() == "PRAGMA main.integrity_check"
         self.calls += 1
         self._side_effect(self.calls)
         return self

@@ -1111,7 +1111,7 @@ class MemoryStore:
     fails on any other writer and names the few read-only exceptions.
     """
 
-    def __init__(self, db_path: str | Path, *, integrity_check: bool = True) -> None:
+    def __init__(self, db_path: str | Path, *, integrity_check: bool = True, dry_reads: object | None = None) -> None:
         self._db_path = Path(db_path)
         # The open sequence is shared (brain.utils.sqlite_open): connect, integrity
         # check, WAL, busy_timeout, then `_finish_open` (row factory, schema,
@@ -1124,6 +1124,7 @@ class MemoryStore:
             integrity_check=integrity_check,
             profile=memories_profile(),
             setup=self._finish_open,
+            dry_run=dry_reads is not None,
         )
 
     def _add_peak_column(self, conn: sqlite3.Connection, *, seed: bool) -> None:
@@ -1247,8 +1248,8 @@ class MemoryStore:
         # FTS5 integrity-check/rebuild backstop (formerly `_boot_fts_backstop`,
         # run unconditionally on EVERY open) has moved to a once-per-process
         # check in `brain.memory.db_health.run_fts_health_check_once`, called
-        # explicitly by the bridge lifespan before the first store open
-        # (spec §6c, S60/S61/S74) — not from this constructor, so a per-turn
+        # by the shared open at a process's first open of memories.db
+        # (#838 spec 8.7) — not from this constructor, so a later
         # `MemoryStore()` open never takes the write lock this check needs.
 
     def close(self) -> None:

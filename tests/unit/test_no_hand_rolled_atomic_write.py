@@ -57,7 +57,9 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # for the backup zips, which renames a finished, tested copy of a zip onto it (brain/health/backup_zip.py, #838 step 29, 7.9).
 # Plus one for the queue files that cannot be read: the undo of a move into damaged_files/ (brain/health/unreadable.py, #838
 # step 26d, spec 2.3; the moves themselves are `damaged_files.move_aside`'s).
-EXPECTED_MARKERS = 20
+# Plus two for the repair of a damaged database (brain/bridge/db_repair.py, #838 step 24, 8.7): a temp copy put in place over
+# a temp that is there, and a checked copy published over the damaged database.
+EXPECTED_MARKERS = 22
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

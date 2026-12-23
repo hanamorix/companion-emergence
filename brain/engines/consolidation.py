@@ -1106,7 +1106,7 @@ def _remove_not_names(persona_dir: Path, memory: Memory, names: object, not_name
         targets = sorted(wanted & present)
         if targets:
             remove_names(persona_dir, targets, "reappraiser")
-    except Exception:  # noqa: BLE001 — a names write never costs the importance update
+    except Exception:  # noqa: BLE001 — a names write never costs the importance update  # json-io: ok -- #838 6.4
         logger.warning("consolidation reappraiser: known-names removal failed", exc_info=True)
 
 

@@ -1,0 +1,426 @@
+"""#838 step 24, first half (spec 8.7; A-31, A-39, A-50; build answers B17, B18): the repair of a damaged database from its
+verified copy.
+
+Synthetic persona "bob" only, built with the real stores and the real hourly copy. The start of the bridge is recorded, never
+run, and ``sleep`` is replaced, so no test waits, spawns or touches a running bridge.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from brain import dev_constants
+from brain.bridge import daemon, db_repair, stop_everything
+from brain.emotion import engine_files
+from brain.health import damage_note, db_copy
+from brain.health.anomaly import BrainIntegrityError
+from brain.memory import db_health
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.store import Memory, MemoryStore
+from brain.utils import log_throttle, sqlite_open
+
+PAIR = ["memories.db", "hebbian.db"]
+NOTE = dev_constants.DAMAGE_NOTE_FILENAME
+RECORD = dev_constants.DB_PAIR_RECORD_FILENAME
+GARBAGE = b"not a database " * 400
+
+
+class Killed(BaseException):
+    """Stands for the repair process being killed: nothing in the repair may catch it."""
+
+
+@pytest.fixture
+def persona(tmp_path, monkeypatch) -> Path:
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    monkeypatch.setattr(log_throttle, "_last", {})
+    folder = tmp_path / "personas" / "bob"
+    folder.mkdir(parents=True)
+    return folder
+
+
+@pytest.fixture
+def starts(monkeypatch) -> list:
+    """Every start of the bridge the repair asks for: (persona, what the note and the start lock were at that moment)."""
+    calls: list = []
+
+    def start(args, **kwargs):
+        folder = Path(os.environ["KINDLED_HOME"]) / "personas" / args.persona
+        calls.append((args.persona, (folder / NOTE).exists(), daemon.lock_holder(folder)))
+        return 0
+
+    monkeypatch.setattr(daemon, "cmd_start", start)
+    return calls
+
+
+def _new_process() -> None:
+    """Forget what this process has done: the next open is a new process's first."""
+    sqlite_open._repair_process = False
+    sqlite_open._checked.clear()
+    stop_everything._spawned.clear()
+    db_health._reset_for_tests()
+    log_throttle._last.clear()
+
+
+def _remember(persona: Path, text: str) -> None:
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new(content=text, memory_type="event", domain="d"))
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.strengthen(text, "other", delta=0.2)
+
+
+def _contents(persona: Path) -> list[str]:
+    with closing(sqlite3.connect(persona / "memories.db")) as conn:
+        return sorted(row[0] for row in conn.execute("SELECT content FROM memories"))
+
+
+def _copied_persona(persona: Path) -> dict[str, bytes]:
+    """A pair with one memory in its copies and one made after them; returns the copies' bytes."""
+    _remember(persona, "old")
+    assert db_copy.copy_databases(persona)
+    _remember(persona, "newer")
+    _new_process()
+    return {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR}
+
+
+def _damage(path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    path.write_bytes(GARBAGE)
+
+
+def _write_note(persona: Path, databases: list[str] = PAIR) -> None:
+    damage_note.write_note(persona, list(databases), "test")
+
+
+def _note(persona: Path) -> dict | None:
+    path = persona / NOTE
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _rows(persona: Path) -> list[dict]:
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
+        return []
+    return [a for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
+
+
+def _kept(persona: Path, name: str) -> list[Path]:
+    return sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).glob(f"*/{name}"))
+
+
+def _no_sleep(seconds: float) -> None:
+    raise AssertionError(f"the repair waited {seconds}s")
+
+
+def _assert_restored(persona: Path) -> None:
+    """The pair is the copy's, nothing is left over, and the next process's opens find nothing wrong and can write."""
+    assert _note(persona) is None
+    assert not list(persona.glob("*.restore.tmp"))
+    _new_process()
+    before = _rows(persona)
+    _remember(persona, "after")
+    assert _contents(persona) == ["after", "old"]
+    assert _rows(persona) == before and _note(persona) is None, "the log and the counter agree"
+
+
+@pytest.mark.parametrize(
+    ("damaged", "how"),
+    [
+        pytest.param("memories.db", _damage, id="memories"),
+        pytest.param("hebbian.db", _damage, id="hebbian"),
+        pytest.param("memories.db", Path.unlink, id="memories-missing"),
+        pytest.param("hebbian.db", lambda path: path.write_bytes(b""), id="hebbian-emptied"),
+    ],
+)
+def test_a_damaged_pair_is_restored_from_its_copies_and_started(persona, starts, _no_real_stop, damaged, how):
+    copies = _copied_persona(persona)
+    how(persona / damaged)
+    bytes_before = (persona / damaged).read_bytes() if (persona / damaged).exists() else None
+    _write_note(persona)
+    shutil.rmtree(persona / dev_constants.COMMAND_RUNS_DIRNAME, ignore_errors=True)  # any record of the opens above
+    sqlite_open._run_recorded.clear()
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert not list((persona / dev_constants.COMMAND_RUNS_DIRNAME).glob("*.json")), "the repair writes no run record"
+    assert starts ==[("bob", False, None)], "started once, after the note was removed and the lock released"
+    assert {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR} == copies, "a copy is only read"
+    if bytes_before is not None:
+        assert [kept.read_bytes() for kept in _kept(persona, damaged)] == [bytes_before]
+    for name in ("memories", "hebbian"):
+        assert _kept(persona, f"change_log/{name}_changes.db"), "the old log is kept aside"
+    record = json.loads((persona / RECORD).read_text(encoding="utf-8"))
+    restored = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "restored_without_replay"}
+    assert set(restored) == set(PAIR) and all(record[name]["copied_at"] in restored[name] for name in PAIR)
+    _assert_restored(persona)
+
+
+@pytest.mark.parametrize("name", ["known_names.db", "crystallizations.db", "kindled_link/kindled_link.db", "data/works.db"])
+def test_another_database_is_restored_alone(persona, starts, _no_real_stop, name):
+    path = persona / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t(x)")
+        conn.execute("INSERT INTO t VALUES ('old')")
+        conn.commit()
+    assert db_copy.copy_databases(persona)
+    _damage(path)
+    _write_note(persona, [name])
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT x FROM t").fetchall() == [("old",)]
+    assert [kept.read_bytes() for kept in _kept(persona, name)] == [GARBAGE]
+    assert _note(persona) is None and len(starts) == 1
+    assert [r["file"] for r in _rows(persona) if r["action"] == "database_restored"] == [name]
+
+
+def _edit_record(persona: Path, field: str) -> None:
+    record = json.loads((persona / RECORD).read_text(encoding="utf-8"))
+    record["hebbian.db"][field] += 1
+    (persona / RECORD).write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(lambda p: (p / "hebbian.db.bak1").unlink(), id="one-copy-missing"),
+        pytest.param(lambda p: (p / RECORD).write_text("{}", encoding="utf-8"), id="no-record"),
+        pytest.param(lambda p: _edit_record(p, "size"), id="size-differs"),
+        pytest.param(lambda p: _edit_record(p, "counter"), id="counter-differs"),
+        pytest.param(
+            lambda p: (p / "hebbian.db.bak1").write_bytes(b"x" * (p / "hebbian.db.bak1").stat().st_size), id="copy-damaged"
+        ),
+    ],
+)
+def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_stop, spoil):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    spoil(persona)
+    live = {name: (persona / name).read_bytes() for name in PAIR}
+    _write_note(persona)
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert {name: (persona / name).read_bytes() for name in PAIR} == live
+    assert _note(persona)["state"] == "no_verified_copy" and starts == []
+    assert not _kept(persona, "memories.db")
+    assert {r["file"] for r in _rows(persona) if r["action"] == "alarmed_unrecoverable"} == set(PAIR)
+    _new_process()
+    with pytest.raises(BrainIntegrityError, match="repair pending"):
+        MemoryStore(persona / "memories.db")
+
+
+def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts, _no_real_stop):
+    path = persona / "works.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t(x)")
+        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 500,)] * 200)
+        conn.commit()
+    assert db_copy.copy_databases(persona)
+    with (persona / "works.db.bak1").open("r+b") as fh:
+        fh.seek(4096 * 3)
+        fh.write(b"\xff" * 4096)
+    _damage(path)
+    _write_note(persona, ["works.db"])
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert path.read_bytes() == GARBAGE and starts == []
+    assert _note(persona)["state"] == "no_verified_copy"
+
+
+# ---- failures and kills ------------------------------------------------------------------------------------------------------
+
+
+def _fail_nth(real, nth: int, exc: BaseException):
+    """``real``, raising ``exc`` on its ``nth`` call only."""
+    calls = {"n": 0}
+
+    def wrapped(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == nth:
+            raise exc
+        return real(*args, **kwargs)
+
+    return wrapped
+
+
+# (module, name, which call) of each stage of a restore of the pair.
+STAGES = [
+    pytest.param(db_repair, "copy_database", 2, id="making-the-temps"),
+    pytest.param(db_repair, "move_database_aside", 2, id="keeping-the-damaged-set"),
+    pytest.param(db_repair, "replace_file", 3, id="before-the-first-rename"),  # after the two temps are put in place
+    pytest.param(db_repair, "replace_file", 4, id="between-the-renames"),
+    pytest.param(db_repair, "set_change_log_aside", 1, id="before-the-logs"),
+    pytest.param(damage_note, "remove_note", 1, id="removing-the-note"),
+]
+
+
+def _stage(monkeypatch, module, name: str, nth: int, exc: BaseException) -> None:
+    monkeypatch.setattr(module, name, _fail_nth(getattr(module, name), nth, exc))
+
+
+@pytest.mark.parametrize(("module", "name", "nth"), STAGES)
+def test_a_failed_repair_keeps_the_app_stopped_and_is_tried_again(
+    persona, starts, _no_real_stop, monkeypatch, module, name, nth
+):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    _stage(monkeypatch, module, name, nth, OSError("injected"))
+    seen: list = []
+
+    def sleep(seconds: float) -> None:
+        sqlite_open._repair_process = False  # as another process sees it
+        with pytest.raises(BrainIntegrityError, match="repair pending"):
+            MemoryStore(persona / "memories.db")
+        sqlite_open._repair_process = True
+        seen.append((seconds, _note(persona)["state"], len(starts), daemon.lock_holder(persona) is not None))
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert seen == [(30.0, "failed", 0, True)]
+    assert len(starts) == 1
+    assert "repair_retried" in [r["action"] for r in _rows(persona)]
+    _assert_restored(persona)
+
+
+@pytest.mark.parametrize(("module", "name", "nth"), STAGES)
+def test_a_killed_repair_leaves_the_note_and_the_next_one_finishes(
+    persona, starts, _no_real_stop, monkeypatch, module, name, nth
+):
+    copies = _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    with monkeypatch.context() as patch:
+        _stage(patch, module, name, nth, Killed())
+        with pytest.raises(Killed):
+            db_repair.run_repair(persona, sleep=_no_sleep)
+    assert _note(persona) is not None and starts == []
+    _new_process()
+    with pytest.raises(BrainIntegrityError, match="repair pending"):
+        MemoryStore(persona / "memories.db")
+    _new_process()
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR} == copies
+    assert len(starts) == 1
+    _assert_restored(persona)
+
+
+def test_the_retries_wait_the_four_delays_with_no_cap(persona, starts, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    monkeypatch.setattr(db_repair.shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(1, 1, 0))
+    waited: list = []
+
+    def sleep(seconds: float) -> None:
+        waited.append(seconds)
+        if len(waited) == 6:
+            (persona / NOTE).unlink()  # ends the test: with no note there is nothing to repair
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert waited == [30.0, 60.0, 300.0, 600.0, 600.0, 600.0]
+    assert starts == [] and (persona / "memories.db").read_bytes() == GARBAGE
+    retried = [r for r in _rows(persona) if r["action"] == "repair_retried"]
+    assert len(retried) == 1, "throttled like any failure"
+
+
+# ---- a note that cannot be read ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("half", [False, True], ids=["whole", "half-swapped"])
+def test_a_note_that_no_longer_parses_is_rebuilt_from_the_files(persona, starts, _no_real_stop, monkeypatch, half):
+    """With nothing wrong it is removed and the app started. A pair left half swapped passes every check: its temp file names
+    it."""
+    _copied_persona(persona)
+    if half:
+        _damage(persona / "memories.db")
+        _write_note(persona)
+        with monkeypatch.context() as patch:
+            patch.setattr(db_repair, "replace_file", _fail_nth(db_repair.replace_file, 4, Killed()))  # between the renames
+            with pytest.raises(Killed):
+                db_repair.run_repair(persona, sleep=_no_sleep)
+        _new_process()
+    (persona / NOTE).write_text("{ not json", encoding="utf-8")
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert len(starts) == 1
+    if half:
+        _assert_restored(persona)
+    else:
+        assert _note(persona) is None and not _kept(persona, "memories.db")
+
+
+def test_a_note_that_cannot_be_read_from_disk_is_kept(persona, starts, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _write_note(persona)
+
+    def fault(persona_dir):
+        raise db_repair.JsonFileError(damage_note.note_path(persona_dir), "io", "fault")
+
+    monkeypatch.setattr(damage_note, "read_note", fault)
+    waited: list = []
+
+    def sleep(seconds: float) -> None:
+        waited.append(_note(persona) is not None)
+        (persona / NOTE).unlink()
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert waited == [True] and starts == []
+
+
+# ---- waiting for the databases, and the start --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("busy", ["command", "lock", "lost-the-take"])
+def test_the_repair_waits_until_nothing_uses_the_databases(persona, starts, _no_real_stop, monkeypatch, busy):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    module, name, stand_in = {
+        "command": (engine_files, "live_command_runs", lambda persona_dir: [{"pid": 1}]),
+        "lock": (daemon, "lock_holder", lambda persona_dir: 1),
+        "lost-the-take": (daemon, "acquire_lock", lambda persona_dir, **kwargs: None),
+    }[busy]
+    monkeypatch.setattr(module, name, stand_in)
+    waited: list = []
+
+    def sleep(seconds: float) -> None:
+        waited.append((seconds, (persona / "memories.db").read_bytes() == GARBAGE))
+        if len(waited) == 3:
+            (persona / NOTE).unlink()
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    # A lock lost to another between the look and the take ends the repair at once (spec 8.7 (a)); else it waits, touching
+    # nothing, and a note that goes ends the wait.
+    assert waited == ([] if busy == "lost-the-take" else [(0.1, True)] * 3)
+    assert starts == [] and (persona / "memories.db").read_bytes() == GARBAGE
+
+
+def test_a_start_that_fails_is_tried_again_at_the_delays(persona, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _write_note(persona)
+    _damage(persona / "memories.db")
+    results = [1, 2, 0]
+    monkeypatch.setattr(daemon, "cmd_start", lambda args, **kwargs: results.pop(0))
+    waited: list = []
+
+    db_repair.run_repair(persona, sleep=waited.append)
+
+    assert waited == [30.0, 60.0] and results == []

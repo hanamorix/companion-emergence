@@ -841,6 +841,7 @@ def test_a_difference_met_while_another_process_writes_waits_for_a_later_open(tm
 def test_the_fts_health_connection_opens_a_file_that_is_not_a_database(tmp_path):
     db = tmp_path / "memories.db"
     db.write_bytes(b"not a database " * 100)
+    sqlite_open._checked.add(str(db.absolute()))  # the health check runs inside the first open, after this claim
     with closing(MemoryStore.connect_for_fts_health(db)) as conn:
         with pytest.raises(sqlite3.DatabaseError, match="not a database"):
             MemoryStore.fts_integrity_check(conn)

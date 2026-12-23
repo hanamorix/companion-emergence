@@ -37,7 +37,7 @@ def test_statements_run_in_the_documented_order(tmp_path, monkeypatch) -> None:
     )
     assert rec.conns == [conn]
     assert seen == [
-        ["PRAGMA integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+        ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
     ]
     assert rec.connects == [
         {
@@ -175,7 +175,7 @@ def test_check_integrity_does_not_close_the_connection(tmp_path, monkeypatch) ->
 def test_the_caller_label_reaches_the_retry_log(tmp_path, monkeypatch, caplog) -> None:
     monkeypatch.setattr("brain.health.integrity_retry.time.sleep", lambda s: None)
     rec = install(monkeypatch, tmp_path)
-    rec.fail_on("PRAGMA integrity_check", sqlite3.OperationalError("disk I/O error"), times=1)
+    rec.fail_on("PRAGMA main.integrity_check", sqlite3.OperationalError("disk I/O error"), times=1)
     with caplog.at_level("WARNING", logger="brain.health.integrity_retry"):
         open_store_connection(
             tmp_path / "a.db", caller="LabelledStore", integrity_check=True
@@ -186,7 +186,7 @@ def test_the_caller_label_reaches_the_retry_log(tmp_path, monkeypatch, caplog) -
 def test_row_factory_is_left_alone(tmp_path) -> None:
     conn = open_store_connection(tmp_path / "a.db", caller="TestStore", integrity_check=True)
     assert conn.row_factory is None
-    assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    assert conn.execute("PRAGMA main.integrity_check").fetchall() == [("ok",)]
     conn.close()
 
 

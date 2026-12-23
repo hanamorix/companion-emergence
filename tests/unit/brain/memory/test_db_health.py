@@ -25,6 +25,7 @@ from brain import dev_constants
 from brain.memory import db_health
 from brain.memory import store as memory_store
 from brain.memory.store import Memory, MemoryStore
+from brain.utils import sqlite_open
 from brain.utils.sqlite_open import OpenProfile
 from tests.thread_support import finish_threads, release_at_teardown
 
@@ -55,20 +56,54 @@ def _seeded_db(tmp_path: Path, n: int = 5) -> Path:
     for i in range(n):
         store.create(_mem(f"apple {i}"))
     store.close()
+    _new_process()  # the open that made the database ran the check once
     return db
 
 
+def _run_check(db: Path) -> None:
+    """The check as the shared open runs it: inside the process's first open of the database, which is then claimed."""
+    sqlite_open._checked.add(str(db.absolute()))
+    db_health.run_fts_health_check_once(db)
+
+
+def _new_process() -> None:
+    db_health._reset_for_tests()
+    sqlite_open._checked.clear()
+    _REPORTED.clear()
+
+
+_REPORTED: list[dict] = []
+
+
+@pytest.fixture(autouse=True)
+def _collect_reports(monkeypatch):
+    """What the check writes to the app's log, as ``{"result", "error"}``."""
+    real = db_health.logger.warning
+    _REPORTED.clear()
+
+    def collect(message, *args):
+        if message.startswith("memories_fts check of"):
+            _REPORTED.append({"result": args[1], "error": None if args[2] is None else str(args[2])})
+        real(message, *args)
+
+    monkeypatch.setattr(db_health.logger, "warning", collect)
+
+
 def _health_log_lines(tmp_home: Path, persona: str) -> list[dict]:
-    log_path = tmp_home / "logs" / f"db-health-{persona}.jsonl"
-    if not log_path.exists():
+    return list(_REPORTED)
+
+
+def _rows(persona_dir: Path) -> list[tuple[str, str, str]]:
+    """The alarm log's rows as (kind, action, file)."""
+    log = persona_dir / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
         return []
-    return [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    rows = [a for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
+    return [(a["kind"], a["action"], a["file"]) for a in rows]
 
 
 # ---------------------------------------------------------------------------
-# C37(a) — runs at most once per process; non-bridge processes run it zero
-# times because they never call it (only `MemoryStore()` construction, never
-# `run_fts_health_check_once`).
+# C37(a) — runs at most once per process.
 # ---------------------------------------------------------------------------
 
 
@@ -83,43 +118,14 @@ def test_c37a_check_runs_at_most_once_across_many_opens(tmp_home, monkeypatch):
 
     monkeypatch.setattr(db_health, "_classify_and_run", counting)
 
-    # The lifespan's one explicit call...
-    db_health.run_fts_health_check_once(db)
-    # ...plus >=20 per-turn/supervisor MemoryStore opens against the same
-    # file, none of which run the check themselves (that's the INC-3 fix)...
+    # A process's first open of the database runs the check, whatever it passes (#838 spec 8.7)...
     for _ in range(20):
         s = MemoryStore(db, integrity_check=False)
         s.close()
-    # ...plus a second explicit call (e.g. a stray supervisor invocation) —
-    # still a no-op for the same resolved path.
-    db_health.run_fts_health_check_once(db)
+    # ...and an explicit call afterwards is a no-op for the same resolved path.
+    _run_check(db)
 
-    # Fail-first: pre-change, the retired `_boot_fts_backstop` ran on EVERY
-    # one of the 20 `MemoryStore()` opens above — this assertion fails
-    # against that code (>=1 call from opens alone, before even counting the
-    # two explicit calls).
     assert len(calls) == 1
-
-
-def test_c37a_non_bridge_opens_never_run_the_check(tmp_home, monkeypatch):
-    """MCP-child / CLI processes only ever construct `MemoryStore()` — they
-    never import or call `run_fts_health_check_once`. Proving the check
-    never fires from a bare `MemoryStore()` open (with no explicit call at
-    all) proves that architectural gap (S74)."""
-    db = _seeded_db(tmp_home)
-    calls: list[None] = []
-    monkeypatch.setattr(
-        db_health, "_classify_and_run", lambda conn: (calls.append(None), ("healthy", None))[1]
-    )
-
-    for _ in range(20):
-        s = MemoryStore(db, integrity_check=False)
-        s.close()
-    for _ in range(5):
-        s = MemoryStore(db)  # even the integrity_check=True (CLI-style) path
-        s.close()
-
-    assert calls == []
 
 
 def test_c37f_two_different_paths_each_checked_once(tmp_home):
@@ -129,7 +135,7 @@ def test_c37f_two_different_paths_each_checked_once(tmp_home):
     db_b = _seeded_db(tmp_home / "b")
 
     for db in (db_a, db_b, db_a, db_b):
-        db_health.run_fts_health_check_once(db)
+        _run_check(db)
 
     assert db_a.resolve() in db_health._checked_paths
     assert db_b.resolve() in db_health._checked_paths
@@ -156,7 +162,7 @@ def test_c37b_lock_timeout_is_could_not_check_no_rebuild(tmp_home, monkeypatch):
     try:
         monkeypatch.setattr(dev_constants, "MEMORIES_DB_BUSY_TIMEOUT_S", 0.3)
         t0 = time.time()
-        db_health.run_fts_health_check_once(db)
+        _run_check(db)
         elapsed = time.time() - t0
     finally:
         blocker.rollback()
@@ -210,10 +216,11 @@ def test_c37c_count_mismatch_rebuilds_and_logs_then_next_start_is_healthy(tmp_ho
     conn.commit()
     conn.close()
 
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
     lines = _health_log_lines(tmp_home, persona)
     assert len(lines) == 1
     assert lines[0]["result"] == "count_mismatch"
+    assert _rows(db.parent) == [("schema_mismatch", "reconstructed_from_memories", "memories.db")]
 
     conn2 = sqlite3.connect(str(db))
     assert (
@@ -224,7 +231,7 @@ def test_c37c_count_mismatch_rebuilds_and_logs_then_next_start_is_healthy(tmp_ho
 
     # Next process start: fresh once-per-process state.
     db_health._reset_for_tests()
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
     lines_after = _health_log_lines(tmp_home, persona)
     assert len(lines_after) == 1, "healthy re-check must not append another line"
 
@@ -251,7 +258,7 @@ def test_c37d_damaged_fts_shadow_table_rebuilds_and_logs(tmp_home):
     conn.commit()
     conn.close()
 
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
 
     lines = _health_log_lines(tmp_home, persona)
     assert [line["result"] for line in lines] == ["damaged"], lines
@@ -283,7 +290,7 @@ def test_c37d_missing_fts_structure_record_is_damaged_never_could_not_check(tmp_
     conn.commit()
     conn.close()
 
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
 
     results = [line["result"] for line in _health_log_lines(tmp_home, persona)]
     assert "damaged" in results, results
@@ -302,7 +309,7 @@ def test_c37d_malformed_disk_image_logs_and_reports_rebuild_failure(tmp_home):
     with db.open("r+b") as fh:
         fh.truncate(size // 2)
 
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
 
     lines = _health_log_lines(tmp_home, persona)
     results = [line["result"] for line in lines]
@@ -415,6 +422,7 @@ def test_non_corruption_database_error_end_to_end_logs_but_does_not_rebuild(tmp_
     profile = OpenProfile(dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S)
     monkeypatch.setattr(memory_store, "memories_profile", lambda: profile)
     monkeypatch.setattr(db_health.sqlite3, "connect", lambda *a, **kw: fake)
+    sqlite_open._checked.add(str(tmp_home / "memories.db"))  # the check runs inside the first open, after this claim
 
     db_health.run_fts_health_check_once(tmp_home / "memories.db")
 
@@ -444,7 +452,7 @@ def test_no_schema_is_a_true_noop_for_a_brand_new_persona(tmp_home):
     persona = tmp_home.name
     db = tmp_home / "memories.db"  # file doesn't exist yet at all
 
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
 
     assert db.exists()  # sqlite3.connect creates the (empty) file
     assert _health_log_lines(tmp_home, persona) == []
@@ -473,7 +481,7 @@ def test_legacy_persona_missing_fts_table_is_backfilled_not_skipped(tmp_home):
     conn.commit()
     conn.close()
 
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
 
     lines = _health_log_lines(tmp_home, persona)
     assert len(lines) == 1
@@ -497,7 +505,7 @@ def test_legacy_persona_missing_fts_table_is_backfilled_not_skipped(tmp_home):
 def test_c37e_healthy_logs_nothing(tmp_home):
     persona = tmp_home.name
     db = _seeded_db(tmp_home, n=5)
-    db_health.run_fts_health_check_once(db)
+    _run_check(db)
     assert _health_log_lines(tmp_home, persona) == []
 
 
@@ -512,7 +520,7 @@ def test_c37e_healthy_logs_nothing(tmp_home):
 
 def test_c34_per_turn_open_takes_no_transaction_while_a_writer_holds_one(tmp_home):
     db = _seeded_db(tmp_home)
-    db_health.run_fts_health_check_once(db)  # "already done" precondition
+    _run_check(db)  # "already done" precondition
 
     holder = sqlite3.connect(str(db))
     holder.execute("PRAGMA journal_mode = WAL")
@@ -568,7 +576,7 @@ def test_c34_per_turn_open_fast_during_a_real_clustering_write(tmp_path, monkeyp
         store.create(m)
         ids.append(m.id)
     store.close()
-    db_health.run_fts_health_check_once(db)  # "already done" precondition
+    _run_check(db)  # "already done" precondition
 
     memberships = {mid: i % 4 for i, mid in enumerate(ids)}
     centroids = np.random.default_rng(0).random((4, 8)).astype(np.float32)

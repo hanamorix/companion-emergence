@@ -1303,7 +1303,7 @@ def _build_recall_block(
     try:
         try:
             heb = HebbianMatrix(persona_dir / "hebbian.db", integrity_check=False)
-        except Exception:  # noqa: BLE001 — hebbian is a tie-breaker; degrade to None
+        except Exception:  # noqa: BLE001 — hebbian is a tie-breaker; degrade to None  # json-io: ok -- #838 6.4
             heb = None
         try:
             # Tier 1 (spec §5, S79): TODAY's search, the old capped selection

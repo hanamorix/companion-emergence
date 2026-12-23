@@ -58,7 +58,7 @@ def _patch_integrity_check_execute(
 
     class _FlakyIntegrityCheckConnection(sqlite3.Connection):
         def execute(self, sql, *args, **kwargs):  # type: ignore[override]
-            if isinstance(sql, str) and sql.strip() == "PRAGMA integrity_check":
+            if isinstance(sql, str) and sql.strip() == "PRAGMA main.integrity_check":
                 calls["n"] += 1
                 side_effect(calls["n"])
             return super().execute(sql, *args, **kwargs)

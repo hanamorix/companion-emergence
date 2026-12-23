@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from brain.memory.store import _SCHEMA, CALIBRATION_SCORE_SCALE, Memory, MemoryStore
+from brain.utils import sqlite_open
 
 
 def test_memory_create_new_generates_uuid() -> None:
@@ -1143,6 +1144,8 @@ def test_connect_for_fts_health_closes_the_connection_once_when_the_pragma_fails
             closed.append(1)
 
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: _Doomed())
+    # the health check runs inside a process's first open of the database, after that open has claimed the path
+    sqlite_open._checked.add(str((tmp_path / "memories.db").absolute()))
     with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
         MemoryStore.connect_for_fts_health(tmp_path / "memories.db")
     assert closed == [1]

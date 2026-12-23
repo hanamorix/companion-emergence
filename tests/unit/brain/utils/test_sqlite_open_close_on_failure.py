@@ -88,7 +88,7 @@ STORE_CASES = [
     for name, PRAGMA, exc in [
         ("executescript-locked", SCHEMA_STEP, sqlite3.OperationalError(LOCKED)),
         ("busy-timeout-pragma", "PRAGMA busy_timeout", sqlite3.OperationalError(LOCKED)),
-        ("integrity-probe-runtime-error", "PRAGMA integrity_check", RuntimeError("probe broke")),
+        ("integrity-probe-runtime-error", "PRAGMA main.integrity_check", RuntimeError("probe broke")),
         ("keyboard-interrupt-at-schema", SCHEMA_STEP, KeyboardInterrupt()),
     ]
 ]

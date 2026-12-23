@@ -85,6 +85,14 @@ def persona(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
+def opened_before(persona: Path) -> None:
+    """The process has opened the file once. A process's first open of it checks it whatever the caller passes and stops the
+    app for damage (#838 spec 8.5); what a test with this fixture pins is known_names' own recovery, reached by a later open
+    until build row 25 removes it."""
+    sqlite_open._checked.add(str(_db(persona).absolute()))
+
+
+@pytest.fixture
 def quick_busy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Shrink the writers' busy wait so a locked file fails at once.
 
@@ -426,7 +434,7 @@ def test_a_corrupt_file_reads_as_empty_and_is_left_alone_by_the_reader(persona: 
 
 
 @pytest.mark.no_base_failure(reason="pins what the move must keep: a reader never moves or reports a corrupt file; the old code passes it (its rename was the writer's too)")
-def test_no_reader_moves_a_corrupt_file_or_writes_a_row(persona: Path) -> None:
+def test_no_reader_moves_a_corrupt_file_or_writes_a_row(persona: Path, opened_before: None) -> None:
     """Spec 8.9 and the old behaviour: only a WRITER keeps a corrupt file aside; the three readers log and read as empty."""
     _db(persona).write_bytes(_GARBAGE)
     assert kn.load_known_names(persona).names == frozenset()
@@ -436,7 +444,7 @@ def test_no_reader_moves_a_corrupt_file_or_writes_a_row(persona: Path) -> None:
     assert _aside(persona) == [] and not (persona / dev_constants.HEARTBEAT_LOG_NAME).exists()
 
 
-def test_the_first_write_renames_a_corrupt_file_aside_and_recreates_it(persona: Path) -> None:
+def test_the_first_write_renames_a_corrupt_file_aside_and_recreates_it(persona: Path, opened_before: None) -> None:
     _db(persona).write_bytes(_GARBAGE)
     assert _names(persona) == set()
     assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
@@ -452,7 +460,7 @@ def test_the_first_write_renames_a_corrupt_file_aside_and_recreates_it(persona: 
     assert row["quarantine_path"] == aside[0].relative_to(persona).as_posix()
 
 
-def test_repeated_corruption_keeps_every_renamed_file(persona: Path) -> None:
+def test_repeated_corruption_keeps_every_renamed_file(persona: Path, opened_before: None) -> None:
     _db(persona).write_bytes(_GARBAGE)
     kn.admit_names(persona, ["pretzel"], "tool")
     _db(persona).write_bytes(_GARBAGE + b"second")
@@ -483,7 +491,7 @@ def test_a_healthy_file_with_the_wrong_schema_is_never_renamed(persona: Path) ->
 
 
 def test_a_rename_aside_that_cannot_happen_skips_the_write_and_keeps_the_file(
-    persona: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    persona: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, opened_before: None
 ) -> None:
     # INV-I13a: Windows open-file semantics (or permissions) raise PermissionError.
     _db(persona).write_bytes(_GARBAGE)
@@ -712,7 +720,7 @@ def test_a_writer_that_meets_a_locked_healthy_file_never_renames_it(
 
 
 def test_writers_use_sqlites_default_busy_timeout_not_the_memories_db_constant(
-    persona: Path, monkeypatch: pytest.MonkeyPatch
+    persona: Path, monkeypatch: pytest.MonkeyPatch, opened_before: None
 ) -> None:
     # S88: no timeout argument on any writer-side connect (SQLite's default, 5 s),
     # whatever memories.db's constant is set to.

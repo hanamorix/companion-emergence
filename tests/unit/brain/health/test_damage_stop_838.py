@@ -22,6 +22,7 @@ import pytest
 
 from brain import cli, dev_constants
 from brain.bridge import daemon, shutdown_progress, stop_everything
+from brain.bridge.stop_everything import _stop_is_off as real_stop_is_off
 from brain.bridge.stop_everything import spawn_repair as real_spawn_repair
 from brain.emotion import engine_files
 from brain.emotion.engine_files import register_command_run as real_register
@@ -133,27 +134,19 @@ def test_a_refused_open_spawns_unless_a_repair_holds_the_start_lock(persona, mon
     assert len(_no_real_stop) == spawns
 
 
-@pytest.mark.parametrize("lock_free", [True, False])
-def test_the_repair_subcommand(persona, monkeypatch, _no_real_stop, lock_free):
-    """It ends the commands it was handed, asks the bridge to exit, passes the note only with the start lock, and leaves it."""
+def test_the_repair_subcommand(persona, monkeypatch, _no_real_stop):
+    """It ends the commands it was handed, asks the bridge to exit and repairs; with no copy to restore the note stays."""
     monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
     monkeypatch.setattr(
         stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}, {"pid": 8, "pid_token": "b"}]
     )
-    if not lock_free:
-        monkeypatch.setattr(daemon, "acquire_lock", lambda persona_dir, **kwargs: None)
     _write_note(persona)
 
     assert cli.main(["supervisor", "repair", "--persona", "bob", "--end-command", "8"]) == 0
 
-    assert _note(persona) is not None
+    assert _note(persona)["state"] == "no_verified_copy" and _note(persona)["repair"], "the finder waits for this mark"
     assert _no_real_stop == [("kill", 8, "b")], "no spawn, no other command ended"
     assert shutdown_progress.read_record(persona, shutdown_progress.REQUEST_FILENAME)["pid"] == 111
-    if lock_free:
-        _open(persona / "memories.db")
-    else:
-        with pytest.raises(BrainIntegrityError):
-            _open(persona / "memories.db")
 
 
 # ---- the stop ----------------------------------------------------------------------------------------------------------------
@@ -219,12 +212,13 @@ def test_a_second_finder_writes_nothing_and_ends_only_what_no_repair_is_waiting_
 @pytest.mark.parametrize(
     ("under", "acts"),
     [
-        pytest.param(False, [("kill", 111, "t"), ("kill", 7, "a"), ("spawn", [9])], id="outside"),
-        pytest.param(True, [("kill", 7, "a"), ("spawn", [9]), ("kill_process", 111, "t")], id="under"),
+        pytest.param(False, [("kill", 111, "t"), ("kill", 7, "a"), ("kill_process", 9, "c")], id="outside"),
+        pytest.param(True, [("kill", 7, "a"), ("kill_process", 9, "c"), ("kill_process", 111, "t")], id="under"),
     ],
 )
 def test_on_a_full_disk_the_stop_still_ends_everything(persona, monkeypatch, _no_real_stop, under, acts):
-    """Neither the note nor the hard-exit request can be written: the bridge is ended by its process."""
+    """Neither the note nor the hard-exit request can be written: the bridge is ended by its process, and with no repair to
+    start, the finder ends its parents itself."""
 
     def full(*args, **kwargs):
         raise OSError(28, "No space left on device")
@@ -240,8 +234,100 @@ def test_on_a_full_disk_the_stop_still_ends_everything(persona, monkeypatch, _no
 
     stop_everything.stop_for_damage(persona, PAIR, "test")
 
-    assert [(c[0], c[2]) if c[0] == "spawn" else c for c in _no_real_stop] == acts
+    assert _no_real_stop == acts
     assert _note(persona) is None
+
+
+@pytest.mark.parametrize("outcome", ["refused", "never-ran"])
+def test_the_finder_ends_its_parents_when_no_repair_starts(persona, monkeypatch, _no_real_stop, outcome):
+    """A spawn that fails, and one that reports success while no repair process ever marks the note: each parent is ended alone,
+    after everything else and before the bridge it runs under."""
+    monkeypatch.setattr(stop_everything, "spawn_repair", lambda persona_dir, end=(): outcome == "never-ran")
+    monkeypatch.setattr(stop_everything.kill, "MANAGER_CAP_S", 0.05)
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
+    monkeypatch.setattr(stop_everything, "_own_chain", lambda: {os.getpid(), 9, 111})
+    monkeypatch.setattr(stop_everything, "_records", lambda persona_dir: [{"pid": 9, "pid_token": "c"}])
+    monkeypatch.setattr(stop_everything, "_kill_process", lambda pid, token: _no_real_stop.append(("kill_process", pid, token)))
+    monkeypatch.setattr(
+        shutdown_progress, "write_record", lambda *args: _no_real_stop.append(("ask_bridge",))
+    )
+
+    stop_everything.stop_for_damage(persona, PAIR, "test")
+
+    assert _no_real_stop == [("kill_process", 9, "c"), ("ask_bridge",)]
+
+
+# ---- a start that finds a note, and the refusal's row (build answer B27) ----------------------------------------------------
+
+
+@pytest.mark.parametrize(("command", "code"), [("start", 2), ("run", 0)])
+def test_a_start_that_finds_a_note_starts_the_repair_and_nothing_else(persona, monkeypatch, _no_real_stop, capsys, command, code):
+    def never(*args, **kwargs):
+        raise AssertionError("a start that finds a note takes no lock and starts no bridge")
+
+    for name in ("acquire_lock", "spawn_detached"):
+        monkeypatch.setattr(daemon, name, never)
+    _write_note(persona)
+
+    assert cli.main(["supervisor", command, "--persona", "bob"]) == code
+
+    assert [call[0] for call in _no_real_stop] == ["spawn"]
+    assert "repair pending (memories.db, hebbian.db)" in capsys.readouterr().err
+    assert daemon.status_dict(persona)["repair_pending"] is True
+
+
+@pytest.mark.parametrize("name", ["works.db", "memory_activation_baseline.db"])
+def test_the_shared_open_reports_a_refused_open_once(persona, _no_real_stop, name):
+    if name == "works.db":
+        _write_note(persona)
+    else:
+        sqlite_open.refuse_until_put_back(persona / name)
+
+    for _ in range(3):
+        with pytest.raises(BrainIntegrityError):
+            _open(persona / name)
+
+    assert [(r["kind"], r["file"]) for r in _rows(persona)] == [("sqlite_integrity_fail", name)]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["dream"],
+        ["heartbeat"],
+        ["reflex"],
+        ["research"],
+        ["soul", "review"],
+        ["recover"],
+    ],
+    ids=lambda c: "-".join(c),
+)
+def test_a_dry_run_under_a_note_writes_no_row_and_names_the_database(persona, _no_real_stop, capsys, command):
+    _make(persona / "memories.db")
+    _write_note(persona)
+
+    try:
+        cli.main([*command, "--persona", "bob", "--dry-run"])
+        said = capsys.readouterr().err
+    except BrainIntegrityError as exc:
+        said = str(exc)
+
+    assert "repair pending (memories.db, hebbian.db)" in said
+    assert _rows(persona) == []
+
+
+@pytest.mark.parametrize(
+    ("database", "folder"),
+    [
+        pytest.param("personas/data/works.db", "personas/data", id="a-kindled-named-data"),
+        pytest.param("personas/bob/data/works.db", "personas/bob", id="the-legacy-works-file"),
+        pytest.param("personas/bob/kindled_link/kindled_link.db", "personas/bob", id="the-link-store"),
+        pytest.param("personas/kindled_link/kindled_link.db", "personas/kindled_link", id="a-kindled-named-kindled_link"),
+    ],
+)
+def test_the_persona_folder_of_a_database(persona, database, folder):
+    home = persona.parent.parent
+    assert damage_note.persona_dir_of(home / database) == home / folder
 
 
 @pytest.mark.parametrize("state", [None, SimpleNamespace(pid=None, pid_token=None)], ids=["no-file", "healed-file"])
@@ -271,7 +357,7 @@ def test_a_database_in_a_linked_subfolder_is_still_found_damaged(persona, tmp_pa
     [
         pytest.param("personas/bob", None, ["launcher"], id="detached"),
         pytest.param("personas/bob", 0, ["systemd-run"], id="systemd-unit"),
-        pytest.param("personas/bob", 1, ["systemd-run", "launcher"], id="systemd-refused"),
+        pytest.param("personas/bob", 1, ["systemd-run", "systemd-run", "launcher"], id="systemd-refused"),
         pytest.param("elsewhere/bob", None, [], id="not-a-persona-folder"),
     ],
 )
@@ -292,8 +378,14 @@ def test_how_the_repair_is_spawned(persona, tmp_path, monkeypatch, folder, unit,
     assert ["systemd-run" if argv[0] == "systemd-run" else "launcher" for argv in ran] == expected
     for argv in ran:
         assert argv[-5:] == ["repair", "--persona", "bob", "--end-command", "9"]
-        if argv[0] == "systemd-run":
-            assert f"--setenv=KINDLED_HOME={tmp_path}" in argv
+    units = [argv for argv in ran if argv[0] == "systemd-run"]
+    if units:
+        # the bridge the repair starts must outlive the unit, with the finder's environment and no value on the command line
+        assert all("--property=KillMode=process" in argv for argv in units)
+        assert "--setenv=KINDLED_HOME" in units[0] and "--setenv=INVOCATION_ID" in units[0]
+        assert not any(str(tmp_path) in part for part in units[0] if part.startswith("--setenv"))
+    for argv in units[1:]:  # an older systemd takes no bare name
+        assert f"--setenv=KINDLED_HOME={tmp_path}" in argv
 
 
 def test_the_launched_process_is_no_descendant_of_the_one_that_spawned_it(tmp_path):
@@ -313,6 +405,33 @@ def test_the_launched_process_is_no_descendant_of_the_one_that_spawned_it(tmp_pa
             assert launched.environ()["__PYVENV_LAUNCHER__"] == sys.executable
     finally:
         launched.kill()
+
+
+# ---- the test session's switch -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "off"),
+    [pytest.param("the-test-suite", True, id="set"), pytest.param("1", False, id="any-other-value"), pytest.param(None, False)],
+)
+def test_the_test_sessions_switch_stops_nothing_and_says_so(persona, monkeypatch, _no_real_stop, caplog, value, off):
+    """A real child process of the suite inherits the switch: its stop must end nothing, or it ends the test runner."""
+    monkeypatch.setattr(stop_everything, "_stop_is_off", real_stop_is_off)
+    monkeypatch.setattr(stop_everything, "spawn_repair", real_spawn_repair)
+    monkeypatch.setattr(stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}])
+    spawned: list = []
+    monkeypatch.setattr(stop_everything.subprocess, "run", lambda argv, **kw: spawned.append(argv) or SimpleNamespace(returncode=0))
+    if value is None:
+        monkeypatch.delenv("KINDLED_TEST_STOP_OFF", raising=False)
+    else:
+        monkeypatch.setenv("KINDLED_TEST_STOP_OFF", value)
+
+    stop_everything.stop_for_damage(persona, PAIR, "test")
+    stop_everything.end_for_repair(persona, [7])
+
+    assert _note(persona)["databases"] == PAIR, "the note is written either way: every open is refused"
+    assert (not _no_real_stop and not spawned) is off
+    assert ("KINDLED_TEST_STOP_OFF" in caplog.text) is off
 
 
 # ---- the run record ----------------------------------------------------------------------------------------------------------
@@ -416,7 +535,7 @@ def test_a_healthy_or_new_database_opens_without_a_stop(persona, _no_real_stop, 
 
 @pytest.mark.parametrize("made", [True, False], ids=["locked", "being-created"])
 def test_a_database_another_connection_holds_is_no_damage(persona, _no_real_stop, made):
-    path = persona / "memories.db"
+    path = persona / "hebbian.db"  # not memories.db, whose search-index check first waits out the store's own long busy wait
     if made:
         _make(path)
     with closing(sqlite3.connect(path, isolation_level=None)) as other:

@@ -586,6 +586,6 @@ def _build_soul(persona_dir: Path) -> tuple[dict | None, dict | None]:
         newest = max(actives, key=lambda c: (c.crystallized_at, c.resonance))
         strongest = max(actives, key=lambda c: (c.resonance, c.crystallized_at))
         return _soul_moment(newest), (None if strongest.id == newest.id else _soul_moment(strongest))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.warning("persona_state: soul highlight read failed", exc_info=True)
         return None, None

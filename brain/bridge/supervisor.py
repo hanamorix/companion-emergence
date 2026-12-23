@@ -506,7 +506,7 @@ def run_folded(
                 _delete_legacy_embeddings_db(persona_dir, _store)
             finally:
                 _store.close()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.warning("legacy embeddings.db deletion check failed during startup: %s", exc)
 
     def _maybe_run_heartbeat(holds_slot: bool = False) -> None:
@@ -644,7 +644,7 @@ def run_folded(
             try:
                 try:
                     store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
-                except Exception:
+                except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                     logger.exception("supervisor per-tick store open raised")
                 tick_ctx["store"] = store
 
@@ -1827,7 +1827,7 @@ def _run_kindled_link_tick(persona_dir, *, provider, now=None):
         try:
             mem_store = MemoryStore(persona_dir / "memories.db")
             _kl_stack.callback(mem_store.close)
-        except Exception:
+        except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.warning(
                 "supervisor kindled-link: MemoryStore open failed — "
                 "peer-memory/emotion wire-back skipped this round", exc_info=True
@@ -2099,7 +2099,7 @@ def _dormant_emotional_intensity(persona_dir: Path) -> float:
                 _positive_devs.append(_dev)
         if _positive_devs:
             return min(1.0, max(_positive_devs) / 3.0)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.debug("supervisor felt-time: dormant emotional intensity read failed; using 0.0", exc_info=True)
     return 0.0
 
@@ -3689,7 +3689,7 @@ def _read_recent_crystallizations(persona_dir: Path, days: int) -> list[dict]:
             return out
         finally:
             store.close()
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         return []
 
 
@@ -3720,7 +3720,7 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
             return out
         finally:
             store.close()
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         return []
 
 

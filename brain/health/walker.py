@@ -164,14 +164,15 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                     SoulStore(db_path=db_path).close()
                 else:  # works.db
                     try:
-                        check_database_file(db_path, caller="health walker")
+                        # This check only reads (mode=ro), outside the shared open: it is how damage is found (#838 spec 8.5).
+                        check_database_file(db_path, caller="health walker", read_only=True)
                     except BrainIntegrityError as exc:
                         check_failed(db_path, exc, finder="health walker")
                         raise
                     from brain.works.store import WorksStore
 
                     WorksStore(db_path).schema_version()
-        except (BrainIntegrityError, sqlite3.DatabaseError) as exc:
+        except (BrainIntegrityError, sqlite3.DatabaseError) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
             detail = exc.detail if isinstance(exc, BrainIntegrityError) else str(exc)
             anomalies.append(
                 BrainAnomaly(

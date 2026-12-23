@@ -285,26 +285,17 @@ def _supervisor_status_handler(args: argparse.Namespace) -> int:
 def _supervisor_repair_handler(args: argparse.Namespace) -> int:
     """`nell supervisor repair`: the repair process of a damaged database (#838 spec 8.5, 8.7). Internal: the stop spawns it.
 
-    It ends the commands the stop could not end from inside (``--end-command``) and, holding the start lock, marks itself as the one
-    process that may open databases past the damage note. The repair itself is not built yet (#838 step 24): the note stays, the app
-    is not started again, and the process ends.
+    It marks the note as running (the finder waits for that), ends the commands the stop could not end from inside
+    (``--end-command``) and then runs the repair (``brain.bridge.db_repair``).
     """
-    from brain.bridge import daemon, stop_everything
-    from brain.utils import sqlite_open
+    from brain.bridge import daemon, db_repair, stop_everything
+    from brain.health import damage_note
 
     persona_dir = get_persona_dir(args.persona)
-    logger = logging.getLogger(__name__)
     with daemon._runtime_log(persona_dir):  # noqa: SLF001 - the one transient attach of the runtime log
+        damage_note.mark_repair_started(persona_dir)
         stop_everything.end_for_repair(persona_dir, args.end_command)
-        fd = daemon.acquire_lock(persona_dir)
-        if fd is None:
-            logger.info("repair: the start lock of %s is held; nothing is done", args.persona)
-            return 0
-        try:
-            sqlite_open.mark_repair_process()
-            logger.warning("repair: repairing a damaged database is not built yet; the damage note of %s stays", args.persona)
-        finally:
-            daemon.release_lock(persona_dir, fd)
+        db_repair.run_repair(persona_dir)
     return 0
 
 
@@ -1148,7 +1139,7 @@ def _dream_handler(args: argparse.Namespace) -> int:
 
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)  # a dry run reads without repairing (#838 S99)
     provider_name, _ = _resolve_routing(persona_dir, args, reads)
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     result = None
     skipped_reason: str | None = None
     try:
@@ -1267,7 +1258,7 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
     provider_name, searcher_name = _resolve_routing(persona_dir, args, reads)
     searcher = get_searcher(searcher_name)
 
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
         vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
@@ -1395,7 +1386,7 @@ def _reflex_handler(args: argparse.Namespace) -> int:
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
     provider_name, _ = _resolve_routing(persona_dir, args, reads)
 
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
         vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
@@ -1456,7 +1447,7 @@ def _research_handler(args: argparse.Namespace) -> int:
 
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
     provider_name, searcher_name = _resolve_routing(persona_dir, args, reads)
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
         vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
@@ -2104,7 +2095,7 @@ def _soul_review_handler(args: argparse.Namespace) -> int:
 
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
     provider_name, _ = _resolve_routing(persona_dir, args, reads)
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
         vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
