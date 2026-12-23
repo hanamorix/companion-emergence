@@ -137,6 +137,7 @@ def test_refused_delete_is_logged_not_raised(tmp_path: Path, monkeypatch: pytest
     assert leftover.exists()
 
 
+@pytest.mark.no_base_failure(reason="renamed: the half about the deleted read_pointer_name is gone, the discard is unchanged (#838 11c)")
 def test_discard_a_stored_dir(tmp_path: Path) -> None:
     d = _place(judge_lora.champion_dir(tmp_path))
     judge_lora.discard_stored_dir(d)
