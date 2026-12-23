@@ -151,10 +151,33 @@ def unstable_nell_path_reason(nell_path: str | Path) -> str | None:
         temporary = root != Path(root.anchor) and resolved.is_relative_to(root)
     if not temporary:
         return None
+    return f"{resolved} is in an AppImage's temporary folder, which disappears when the app closes"
+
+
+def _refusal(persona: str, reason: str) -> str:
+    """The install refusal. A unit installed earlier that points into a temporary folder is the one case
+    where the app cannot start the brain itself (#411): it starts an installed service only through systemd."""
+    paths = paths_for_persona(persona)
+    try:
+        text = paths.unit_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    broken = any(
+        unstable_nell_path_reason(line.split('"')[1]) is not None
+        for line in text.splitlines()
+        if line.startswith('ExecStart="')
+    )
+    message = (
+        f"{reason}, so the systemd service was not installed. "
+        "Install the .deb package to run the brain as a background service"
+    )
+    if not broken:
+        return f"{message}; with the AppImage, the app starts the brain itself when you open it"
     return (
-        f"{resolved} is in an AppImage's temporary folder, which disappears when the app closes, "
-        "so the systemd service was not installed. Install the .deb package to run the brain as a "
-        "background service; with the AppImage, the app starts the brain itself when you open it"
+        f"{message}. The service installed earlier also points into a temporary folder, and while it is "
+        "installed the app cannot start the brain. Remove it with: "
+        f"systemctl --user disable --now {paths.unit_name}; "
+        f'rm "{paths.unit_path}"; systemctl --user daemon-reload'
     )
 
 
@@ -319,7 +342,7 @@ def install_service(
     # #411: refuse before anything is stopped, cleared or written, so an installed unit stays as it was.
     reason = unstable_nell_path_reason(nell_path)
     if reason is not None:
-        raise SystemdConfigError(reason)
+        raise SystemdConfigError(_refusal(persona, reason))
     lifecycle.before_install(persona)
     unit_path = write_systemd_unit(
         persona=persona,
@@ -434,7 +457,8 @@ def doctor_checks(
         resolved_nell = resolve_nell_path(nell_path)
         checks.append(DoctorCheck("nell_path", True, str(resolved_nell)))
         reason = unstable_nell_path_reason(resolved_nell)
-        checks.append(DoctorCheck("nell_path_stable", reason is None, reason or "systemd executable path is stable"))
+        detail = f"{reason}; install the .deb package" if reason else "systemd executable path is stable"
+        checks.append(DoctorCheck("nell_path_stable", reason is None, detail))
     except SystemdConfigError as exc:
         checks.append(DoctorCheck("nell_path", False, str(exc)))
 

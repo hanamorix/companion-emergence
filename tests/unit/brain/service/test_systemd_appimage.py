@@ -90,6 +90,38 @@ def test_install_refuses_nell_under_appdir_with_any_folder_name(
     _assert_refused(rc, capsys.readouterr().err, *linux)
 
 
+def test_install_refuses_before_it_stops_a_running_bridge(
+    tmp_path: Path, linux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stops: list[str] = []
+    monkeypatch.setattr(lifecycle, "bridge_running", lambda persona: True)
+    monkeypatch.setattr(lifecycle, "_interactive", lambda: True)
+    monkeypatch.setattr("brain.bridge.daemon._stop_before_service_change", lambda persona, t: stops.append(persona) or True)
+
+    assert _install("--nell-path", str(_nell(tmp_path / ".mount_CompAb12"))) == 1
+    assert stops == []
+
+
+def test_refusal_names_an_installed_unit_that_points_into_a_mount(
+    tmp_path: Path, linux, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unit, calls = linux
+    broken = 'ExecStart="/tmp/.mount_CompOld1/usr/bin/nell" supervisor run --persona "nell"\n'
+    unit.write_text(broken, encoding="utf-8")
+
+    rc = _install("--nell-path", str(_nell(tmp_path / ".mount_CompAb12")))
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    # The app starts through the installed unit only, so "the app starts the brain itself" would be false here.
+    assert "starts the brain itself" not in err
+    assert "cannot start the brain" in err
+    assert "systemctl --user disable --now companion-emergence-nell.service" in err
+    assert f'rm "{unit}"' in err and "systemctl --user daemon-reload" in err
+    assert unit.read_text(encoding="utf-8") == broken
+    assert calls == []
+
+
 @pytest.mark.parametrize("by_path_lookup", [False, True])
 def test_install_refuses_a_symlink_that_leads_into_a_mount(
     tmp_path: Path, linux, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, by_path_lookup: bool

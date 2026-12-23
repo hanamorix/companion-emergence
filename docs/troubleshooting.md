@@ -29,17 +29,25 @@ If you're running the AppImage and update still hangs:
 
 ## The background service will not install from an AppImage
 
-An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. **install systemd supervisor** in the Connection panel, and `nell service install`, refuse and leave any installed service as it was.
+An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. **install systemd supervisor** in the Connection panel refuses for that reason and leaves any installed service as it was. So does `nell service install` when the `nell` it would use is inside that folder. Typed through the AppImage's `nell` terminal shortcut it is not refused: the service then runs the shortcut script (`~/.local/bin/nell`).
 
-Install the `.deb` package to run the brain as a background service. With the AppImage you do not need the service: the app starts the brain itself when you open it.
+Install the `.deb` package to run the brain as a background service. With the AppImage you do not need the service: with none installed, the app starts the brain itself when you open it.
 
-A service installed from an AppImage by an earlier version points at a folder that no longer exists. To remove it (replace `<persona>` with your companion's name):
+An earlier version could install a service that points into the temporary folder. **While that service is installed, the app cannot start the brain**, because it starts an installed service only through systemd. To check (replace `<persona>` with your companion's name):
+
+```sh
+grep ExecStart ~/.config/systemd/user/companion-emergence-<persona>.service
+```
+
+The service is broken if that line contains `.mount_` or `appimage_extracted_`. A line that names another path is not this problem. To remove a broken one:
 
 ```sh
 systemctl --user disable --now companion-emergence-<persona>.service
 rm ~/.config/systemd/user/companion-emergence-<persona>.service
 systemctl --user daemon-reload
 ```
+
+Use these commands rather than `nell service uninstall`, which currently fails on Linux.
 
 ## Where are the logs?
 
