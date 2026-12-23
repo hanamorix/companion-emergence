@@ -309,6 +309,7 @@ def test_a_feeling_bad_in_the_live_file_comes_from_the_backup_without_a_rebuild(
     assert path.with_name(f"{path.name}.bak1").read_bytes() != damaged  # not rotated over a backup
 
 
+@pytest.mark.no_base_failure(reason="pins that S9 and S78 still hold where nothing reads (spec 3.8 (5)): the old code did the same")
 def test_a_state_of_which_nothing_reads_is_rebuilt_and_no_copy_is_kept(tmp_path):
     persona = _persona(tmp_path)
     path = engine_files.state_path(persona)
