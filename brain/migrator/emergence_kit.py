@@ -246,6 +246,14 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, work_dir: Path)
     """Migration body, writing into ``work_dir``, a new, empty build folder."""
     started = time.monotonic()
     finalise_target = None if args.install_as is None else get_persona_dir(args.install_as)
+    if args.install_as is not None:  # the persona is there after this run: what follows is starting it
+        inspect_cmds = [f"nell status --persona {args.install_as}", f"nell memory list --persona {args.install_as} --limit 10"]
+        next_cmd = f"uv run nell chat --persona {args.install_as}"
+    else:  # the output folder is looked at, then imported (the old app's words; the kit writes no migration-report.md)
+        from brain.migrator.cli import _inspect_cmds, _install_cmd
+
+        inspect_cmds = [cmd for cmd in _inspect_cmds(args.output_dir) if "migration-report.md" not in cmd]
+        next_cmd = _install_cmd(args.input_dir, source="emergence-kit")
 
     memories_path = _kit_memory_file(args.input_dir) or args.input_dir
     with stops_import(memories_path):
@@ -338,15 +346,8 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, work_dir: Path)
         edges_skipped=0,
         elapsed_seconds=elapsed,
         source_manifest=[],
-        next_steps_inspect_cmds=[
-            f"nell status --persona {args.install_as or '<persona>'}",
-            f"nell memory list --persona {args.install_as or '<persona>'} --limit 10",
-        ],
-        next_steps_install_cmd=(
-            f"nell init --persona {args.install_as} --fresh"
-            if args.install_as
-            else "Inspect the output dir, then nell init --persona <name> --fresh"
-        ),
+        next_steps_inspect_cmds=inspect_cmds,
+        next_steps_install_cmd=next_cmd,
         crystallizations_migrated=crystals_imported,
         crystallizations_skipped_reason=soul_skipped_reason,
         creative_dna_migrated=False,
