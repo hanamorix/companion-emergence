@@ -481,8 +481,9 @@ def test_repair_keeps_the_spelling_of_a_lone_entry(tmp_path: Path) -> None:
     assert by_name["_love_grief_blend"]["description"] == "braided"
 
 
-def test_repair_survives_a_nameless_placeholder_entry_and_keeps_it(tmp_path: Path) -> None:
-    """#801 step 3: a dict that carries the placeholder description but no name used to raise KeyError in Step 1."""
+def test_repair_leaves_a_nameless_placeholder_entry_out_and_bumps_the_rest(tmp_path: Path) -> None:
+    """#801 step 3: a dict that carries the placeholder description but no name used to raise KeyError in Step 1. It is a
+    damaged entry of her file, which the read's repair takes out (#838 3.13)."""
     from brain.health.vocab_repair import run_vocab_repair
 
     nameless = {"description": PLACEHOLDER_DESCRIPTION, "category": "persona_extension"}
@@ -494,8 +495,8 @@ def test_repair_survives_a_nameless_placeholder_entry_and_keeps_it(tmp_path: Pat
         store.close()
     assert report.repaired == 1
     data = json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))
-    assert data["emotions"][0] == nameless
-    assert data["emotions"][1]["decay_half_life_days"] == 14.0
+    (kept,) = data["emotions"]
+    assert kept["name"] == "emergence" and kept["decay_half_life_days"] == 14.0
 
 
 def test_repair_patches_a_stub_spelled_otherwise_when_the_reply_names_it_tidied(tmp_path: Path) -> None:

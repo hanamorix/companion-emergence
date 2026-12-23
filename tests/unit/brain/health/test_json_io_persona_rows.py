@@ -131,7 +131,7 @@ def test_a_nested_file_is_kept_under_its_relative_path(persona):
 
 @pytest.mark.parametrize("as_text", [False, True], ids=["path", "str"])
 def test_read_json_forwards_the_persona_folder_to_the_heal(persona, as_text):
-    """The primary public read, not only ``read_json_result``: step 9 moves heal sites that call it."""
+    """The primary public read, not only ``read_json_result``."""
     p = persona / "s.json"
     p.write_bytes(b"{nope")
     data = jio.read_json(p, default=lambda: {"d": 1}, recover=HEAL, persona_dir=str(persona) if as_text else persona)
@@ -547,8 +547,8 @@ def test_a_data_home_that_does_not_exist_leaves_a_no_persona_heal_not_repaired(t
 
 @pytest.mark.skipif(os.name != "posix", reason="a symlinked folder")
 def test_a_persona_folder_that_is_a_symlink_out_of_the_home_is_refused_without_a_persona_and_healed_with_one(tmp_path, monkeypatch):
-    """Known interim edge (step 9 passes the folder at every site): the data home's own test follows the link, so a site that passes
-    no persona folder cannot heal a file of such a persona; a site that passes it can."""
+    """The data home's own test follows the link, so a read that names no persona folder cannot heal a file of such a persona;
+    one that names it can."""
     home = tmp_path / "home"
     (home / "personas").mkdir(parents=True)
     real = tmp_path / "real" / "Nell"

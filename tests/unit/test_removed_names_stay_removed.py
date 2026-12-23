@@ -822,7 +822,7 @@ REMOVED: tuple[Removed, ...] = (
     # --- the research gate's emotion setting (#653) ------------------------------------------------------------------------
     Removed(
         names=("research_emotion_threshold",),
-        why="the research gate asks the emotion engine's own reading of high (`feels_high`) and holds no level of its own, so the setting had no reader and left HeartbeatConfig; an old heartbeat_config.json that still holds the key loads and drops it on the next save",
+        why="the research gate asks the emotion engine's own reading of high (`feels_high`) and holds no level of its own, so the setting had no reader and left HeartbeatConfig; an old heartbeat_config.json that still holds the key loads and carries it, as any setting the app does not know (#838 3.13)",
         ref="#653 (PR #656)",
         kind="code",
     ),

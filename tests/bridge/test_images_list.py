@@ -258,13 +258,13 @@ class TestListImages:
         real_read = server_mod._read_jsonl_lines
         fired = False
 
-        def racing_read(path: Path):
+        def racing_read(path: Path, **kw):
             nonlocal fired
             if path == old and not fired:
                 fired = True
                 _write_buffer(persona_dir, "new-sid", [turn])
                 old.unlink()
-            yield from real_read(path)
+            yield from real_read(path, **kw)
 
         monkeypatch.setattr(server_mod, "_read_jsonl_lines", racing_read)
         with _make_client(persona_dir) as c:

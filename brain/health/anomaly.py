@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import Literal
@@ -25,8 +25,9 @@ AnomalyKind = Literal[
 # lists (names are the builder's, spec 6.5): `kept_aside` (damaged lines kept aside, 4.1, and a damaged database set kept aside by
 # `sqlite_open.move_database_aside`, 8.1, which writes it under kind `sqlite_integrity_fail`), the database actions (8.5 to 8.11), the
 # `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside and put-back (9.2), the key restore (9.3) and the
-# records put back from a file's daily copy (7.7, 7.8) and the replace offer
-# and its answer (6.5). Nothing emits the new names until the step that builds the thing they name.
+# records put back from a file's daily copy (7.7, 7.8), the replace offer and its answer (6.5), and the repair of a file entry by
+# entry (3.13 to 3.15): entries put back (`entries_put_back`) or left out, or possibly lost (`entries_left_out`). The names of what is
+# not built yet are emitted by no code until the step that builds it.
 AnomalyAction = Literal[
     "restored_from_bak1",
     "restored_from_bak2",
@@ -60,6 +61,8 @@ AnomalyAction = Literal[
     "replace_offered",
     "replace_answered",
     "indexes_rebuilt",
+    "entries_put_back",
+    "entries_left_out",
 ]
 LikelyCause = Literal["user_edit", "disk", "unknown"]
 
@@ -73,6 +76,8 @@ _FILE_ACTIONS = frozenset(
         "alarmed_unrecoverable",
         "verify_after_write_failed",
         "kept_aside",
+        "entries_put_back",
+        "entries_left_out",
     }
 )
 _DATABASE_ACTIONS = frozenset(
@@ -129,6 +134,9 @@ class BrainAnomaly:
     quarantine_path: str | None  # the kept-aside copy, relative to the persona folder (damaged_files/<stamp>/...); None if none was kept
     likely_cause: LikelyCause
     detail: str
+    # True when the json_io read that returned this anomaly has written its own alarm-log row for it, so a caller's own row
+    # leaves it out (one row per anomaly, #838 B5Q3). Not part of the row itself.
+    row_written: bool = field(default=False, compare=False)
 
     def to_dict(self) -> dict:
         return {

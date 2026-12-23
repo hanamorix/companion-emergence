@@ -89,16 +89,14 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
 
     First daemon_state.json's last_dream summary, when that record is at or after the row:
     the heartbeat writes it in the same heartbeat, just after the log row, so in the normal
-    case the label is there on the first tick and memories.db is not opened. Read-only.
+    case the label is there on the first tick and memories.db is not opened. It writes nothing but
+    the repair of a damaged daemon_state.json.
     """
-    from brain.health.json_io import Recovery, read_json_result
+    from brain.engines.daemon_state import read_daemon_state
 
     row_t = _parse_ts(row.ts)
     try:
-        raw = read_json_result(
-            persona_dir / "daemon_state.json", default=dict, recover=Recovery.DEFAULT, expect=dict
-        ).data
-        last = raw.get("last_dream") if isinstance(raw, dict) else None
+        last = read_daemon_state(persona_dir).data.get("last_dream")
         if isinstance(last, dict) and isinstance(last.get("summary"), str):
             last_t = _parse_ts(last.get("timestamp"))
             if last_t is not None and row_t is not None and last_t >= row_t:

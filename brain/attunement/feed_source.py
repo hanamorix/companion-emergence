@@ -35,7 +35,7 @@ def build_attunement_entries(persona_dir: Path) -> list:
 
     # --- backfill_complete ---
     state = read_json(
-        persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict
+        persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict, persona_dir=persona_dir
     )  # missing or unreadable: skipped (the module warns)
     if state.get("status") == "complete":
         entries.append(

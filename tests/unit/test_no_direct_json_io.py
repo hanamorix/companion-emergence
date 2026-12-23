@@ -1118,7 +1118,6 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/chat/engine.py",
         "brain/emotion/engine_files.py",
         "brain/emotion/vocabulary_file.py",
-        "brain/felt_time/__init__.py",
         "brain/felt_time/anchors.py",
         "brain/felt_time/chat_log.py",
         "brain/felt_time/state.py",

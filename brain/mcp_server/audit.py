@@ -60,7 +60,7 @@ def _audit_mode(persona_dir: Path) -> str:
     try:
         from brain.persona_config import PersonaConfig
 
-        return PersonaConfig.load(persona_dir / "persona_config.json").mcp_audit_log_level
+        return PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).mcp_audit_log_level
     except Exception as exc:  # noqa: BLE001
         logger.warning("failed to load persona MCP audit config: %s", exc)
     return "redacted"

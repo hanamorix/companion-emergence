@@ -39,7 +39,7 @@ def list_under_review_memory_ids(persona_dir: Path) -> list[str]:
 
     ids: list[str] = []
     # RAISE: a failed read must not read as "no candidates under review" (the forgetting pass fails closed on it).
-    for r in iter_jsonl(candidates_path, recover=Recovery.RAISE):
+    for r in iter_jsonl(candidates_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         status = r.get("status", "auto_pending")
         if status in _UNDER_REVIEW_STATUSES:
             mid = str(r.get("memory_id") or "").strip()
@@ -52,7 +52,9 @@ def _accepted_candidate_ids(persona_dir: Path, store: SoulStore | None) -> list[
     """Memory ids of accepted candidates whose crystallization has not been revoked."""
     candidates_path = persona_dir / "soul_candidates.jsonl"
     accepted = [
-        r for r in iter_jsonl(candidates_path, recover=Recovery.RAISE) if r.get("status") == "accepted"
+        r
+        for r in iter_jsonl(candidates_path, recover=Recovery.RAISE, persona_dir=persona_dir)
+        if r.get("status") == "accepted"
     ]
     revoked = {c.id for c in store.list_revoked()} if accepted and store else set()
 
@@ -91,7 +93,7 @@ def merge_target_map(persona_dir: Path) -> dict[str, set[str]]:
         return {}
     targets: dict[str, set[str]] = {}
     with file_lock(path):  # the writers append under this lock: no half-written tail
-        for r in iter_jsonl(path, recover=Recovery.RAISE):
+        for r in iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
             if r.get("reason") != "consolidation_merge":
                 continue
             source = r.get("merged_from_candidate")

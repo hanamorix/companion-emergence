@@ -27,7 +27,7 @@ def compute_treatment(persona_dir: Path, file: str) -> FileTreatment:
     cutoff = datetime.now(UTC) - timedelta(days=WINDOW_DAYS)
 
     count = 0
-    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         for a in entry.get("anomalies") or []:
             if not isinstance(a, dict):
                 continue

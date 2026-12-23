@@ -155,17 +155,17 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
         except (KeyError, TypeError):
             loaded_state = None
 
-    if loaded_state is not None and not _log_newer_than_state(log_path, loaded_state):
+    if loaded_state is not None and not _log_newer_than_state(log_path, loaded_state, persona_dir=persona_dir):
         return loaded_state
 
     if not log_path.exists():
         # No state + no log → fresh empty state
         return ArcsState()
 
-    return _replay_from_log(log_path)
+    return _replay_from_log(log_path, persona_dir=persona_dir)
 
 
-def _log_newer_than_state(log_path: Path, state: ArcsState) -> bool:
+def _log_newer_than_state(log_path: Path, state: ArcsState, *, persona_dir: Path | None = None) -> bool:
     """True iff the JSONL log's newest event is newer than state.last_pass_ts_iso.
 
     Conservative: if the state has no last_pass_ts_iso or any event has no
@@ -177,7 +177,7 @@ def _log_newer_than_state(log_path: Path, state: ArcsState) -> bool:
         return True
     state_ts = state.last_pass_ts_iso
     newest_event_ts: str | None = None
-    for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+    for event in iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         ts = event.get("ts_iso")
         if isinstance(ts, str) and (newest_event_ts is None or ts > newest_event_ts):
             newest_event_ts = ts
@@ -186,7 +186,7 @@ def _log_newer_than_state(log_path: Path, state: ArcsState) -> bool:
     return newest_event_ts > state_ts
 
 
-def _replay_from_log(log_path: Path) -> ArcsState:
+def _replay_from_log(log_path: Path, *, persona_dir: Path | None = None) -> ArcsState:
     """Reconstruct ArcsState by replaying arcs.log.jsonl event-by-event.
 
     Idempotent across event types. Sets replayed=True so the frontend
@@ -194,7 +194,7 @@ def _replay_from_log(log_path: Path) -> ArcsState:
     """
     state = ArcsState(replayed=True)
 
-    for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+    for event in iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         kind = event.get("event")
         arc_id = event.get("arc_id")
         if kind == "arc_opened" and isinstance(arc_id, str):

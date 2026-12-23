@@ -23,8 +23,9 @@ This module makes the memory the fire would have made, for every such fire, once
   linked, never written again, whatever the gate did with its candidate. The link (``output_memory_id``) is the natural
   marker: a linked fire is never a candidate. A crash anywhere resumes without duplicates; the one window left is a crash
   between an enqueue and its journal line, with the gate then folding that single candidate before the next pass.
-* Never rewrites or deletes: the notes and ``interests.json`` are only read, and the research log gains only the links (its
-  first form is copied to ``research_log.pre_recovery.json`` before the first change).
+* Never rewrites or deletes: the notes are only read, ``interests.json`` is read through its own loader (which repairs a
+  damaged file, as every read of it does), and the research log gains only the links (its first form is copied to
+  ``research_log.pre_recovery.json`` before the first change).
 """
 from __future__ import annotations
 
@@ -38,14 +39,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
 from brain.engines.research import ResearchFire, ResearchLog, build_research_memory
 from brain.engines.research_notes import notes_path
 from brain.engines.research_session import parse_session_output
-from brain.health.json_io import Recovery, append_jsonl, read_json, read_jsonl, write_json
+from brain.health.json_io import JsonFileError, append_jsonl, read_json, read_jsonl, write_json
 from brain.health.report import reporting_io_fault
 from brain.memory.pending import PendingQueue, route_write
 from brain.memory.store import MemoryStore
 from brain.utils.atomic_write import save_with_backup_text
+from brain.utils.file_ops import stat_path
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -85,7 +88,7 @@ def _fire_date(fire: ResearchFire) -> str:
 
 def _load_state(persona_dir: Path) -> dict:
     """The state file, read tolerantly: an unknown key is ignored and a value of the wrong type counts as absent."""
-    data = read_json(persona_dir / STATE_FILE, default=dict)
+    data = read_json(persona_dir / STATE_FILE, default=dict, persona_dir=persona_dir)
     if not isinstance(data, dict):
         data = {}
     counts = data.get("counts")
@@ -133,10 +136,17 @@ def _recoverable_blocks(persona_dir: Path, interest_id: str) -> dict[str, list[s
 
 
 def _scopes(persona_dir: Path) -> dict[str, str]:
-    """Interest id -> scope, read as plain data: nothing is healed, quarantined or defaulted."""
-    data = read_json(persona_dir / "interests.json", default=dict, recover=Recovery.DEFAULT)
-    items = data.get("interests", []) if isinstance(data, dict) else []
-    return {i["id"]: i["scope"] for i in items if isinstance(i, dict) and "id" in i and isinstance(i.get("scope"), str)}
+    """Interest id -> scope; empty with no file, or one that cannot be read at all (an I/O fault)."""
+    path = persona_dir / "interests.json"
+    try:
+        if stat_path(path) is None:
+            return {}
+        interests = InterestSet.load(path, default_path=DEFAULT_INTERESTS_PATH, persona_dir=persona_dir)
+    except OSError as exc:
+        if isinstance(exc, JsonFileError) and exc.kind != "io":
+            raise
+        return {}
+    return {i.id: i.scope for i in interests.interests}
 
 
 def run_recovery(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
@@ -156,9 +166,9 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     if state.get("done"):
         return dict.fromkeys(_COUNTERS, 0)
     log_path = persona_dir / "research_log.json"
-    log = ResearchLog.load(log_path) if log_path.exists() else ResearchLog()
+    log = ResearchLog.load(log_path, persona_dir=persona_dir) if log_path.exists() else ResearchLog()
     journal_path = persona_dir / JOURNAL_FILE
-    journal = {r["key"]: r["memory_id"] for r in read_jsonl(journal_path) if "key" in r and "memory_id" in r} \
+    journal = {r["key"]: r["memory_id"] for r in read_jsonl(journal_path, persona_dir=persona_dir) if "key" in r and "memory_id" in r} \
         if journal_path.exists() else {}
     skipped = set(state.get("skipped", []))
     deferred = _DEFERRED.setdefault(str(persona_dir), set())
@@ -186,7 +196,9 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
         _link(persona_dir, log_path, linked)
 
     remaining = [
-        f for f in ResearchLog.load(log_path).fires if f.output_memory_id is None and _fire_key(f) not in skipped
+        f
+        for f in ResearchLog.load(log_path, persona_dir=persona_dir).fires
+        if f.output_memory_id is None and _fire_key(f) not in skipped
     ] if log_path.exists() else []
     before = state["counts"]
     totals = {k: (before[k] if isinstance(before.get(k), int) else 0) + counts[k] for k in _COUNTERS}
@@ -310,10 +322,10 @@ def _link(persona_dir: Path, log_path: Path, linked: dict[str, str]) -> None:
     pre = persona_dir / PRE_RECOVERY_LOG
     if not pre.exists():
         save_with_backup_text(pre, log_path.read_text(encoding="utf-8"), keep_backups=False, newline="\n")
-    log = ResearchLog.load(log_path)
+    log = ResearchLog.load(log_path, persona_dir=persona_dir)
     fires = tuple(
         dataclasses.replace(f, output_memory_id=linked[_fire_key(f)])
         if f.output_memory_id is None and _fire_key(f) in linked else f
         for f in log.fires
     )
-    ResearchLog(fires=fires).save(log_path, persona_dir=persona_dir)
+    dataclasses.replace(log, fires=fires).save(log_path, persona_dir=persona_dir)

@@ -38,7 +38,7 @@ def _bridge_is_live(persona_dir: Path) -> bool:
     except (TypeError, ValueError):
         # A partial / foreign-shaped bridge.json: fall back to its raw pid and err toward "live".
         try:
-            pid = int(read_json(bridge, default=dict, expect=dict).get("pid", 0))
+            pid = int(read_json(bridge, default=dict, expect=dict, persona_dir=persona_dir).get("pid", 0))
         except (TypeError, ValueError):
             return False
         return pid_is_alive(pid)

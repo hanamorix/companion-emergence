@@ -64,8 +64,9 @@ class BadContentError(Exception):
         self.cause = cause
 
 
-def parse_json_bytes(raw: bytes) -> Any:
-    """The value of a JSON file's bytes (UTF-8, a BOM allowed); :class:`BadContentError` (encoding, empty, malformed)."""
+def parse_json_bytes(raw: bytes, **hooks: Callable[..., Any]) -> Any:
+    """The value of a JSON file's bytes (UTF-8, a BOM allowed); :class:`BadContentError` (encoding, empty, malformed).
+    ``hooks`` are ``json.loads``'s (``object_pairs_hook``, ``parse_float``, ``parse_constant``)."""
     if raw.startswith(_BOM):
         raw = raw[len(_BOM) :]
     try:
@@ -73,7 +74,7 @@ def parse_json_bytes(raw: bytes) -> Any:
     except UnicodeDecodeError as exc:
         raise BadContentError("encoding", exc) from exc
     try:
-        return json.loads(text)
+        return json.loads(text, **hooks)
     except JSON_PARSE_ERRORS as exc:
         raise BadContentError("empty" if not text.strip() else "malformed", exc) from exc
 

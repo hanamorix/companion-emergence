@@ -117,7 +117,7 @@ def _queue_path(persona_dir: Path) -> Path:
 def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
     """Read the queue file. Missing/corrupt -> empty list (fail toward no
     backlog rather than wedging a drainer on a bad file)."""
-    return read_json(_queue_path(persona_dir), default=list, expect=list)
+    return read_json(_queue_path(persona_dir), default=list, expect=list, persona_dir=persona_dir)
 
 
 def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:

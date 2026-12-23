@@ -86,7 +86,7 @@ def note_exists(persona_dir: Path) -> bool:
 def noted_databases(persona_dir: Path) -> list[str]:
     """The databases the note names; empty when the note cannot be read (it still counts as present)."""
     try:
-        data = read_json(note_path(persona_dir), default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- #838 spec 8.5
+        data = read_note(persona_dir)
         return [str(name) for name in data.get("databases", [])]
     except (OSError, ValueError, TypeError):  # json-io: ok -- #838 spec 8.5: an unreadable note refuses every open
         return []
@@ -95,7 +95,7 @@ def noted_databases(persona_dir: Path) -> list[str]:
 def read_note(persona_dir: Path) -> dict:
     """The note's content, for the repair process. ``OSError`` when the file cannot be read, ``ValueError`` when what it holds
     is not the note."""
-    return read_json(note_path(persona_dir), default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- #838 spec 8.5
+    return read_json(note_path(persona_dir), default=dict, recover=Recovery.RAISE, expect=dict, persona_dir=persona_dir)  # json-io: ok -- #838 spec 8.5
 
 
 def write_note(persona_dir: Path, databases: list[str], finder: str, state: str = "waiting") -> None:

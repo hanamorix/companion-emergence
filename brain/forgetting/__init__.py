@@ -30,7 +30,7 @@ FORGETTING_STATE_FILENAME = "forgetting_state.json"
 def _load_forgetting_state(persona_dir: Path) -> dict[str, int]:
     """Read consecutive_low_passes counters keyed by memory_id.
     Corrupt file → all-zero counters (defensive)."""
-    data = read_json(persona_dir / FORGETTING_STATE_FILENAME, default=dict, expect=dict)
+    data = read_json(persona_dir / FORGETTING_STATE_FILENAME, default=dict, expect=dict, persona_dir=persona_dir)
     try:
         return {k: int(v) for k, v in data.items() if isinstance(v, (int, float))}
     except (TypeError, ValueError):
@@ -98,7 +98,7 @@ def _load_soul_linked_ids(persona_dir: Path, *, caller: str = "forgetting") -> t
 def _load_migration_grace(persona_dir: Path) -> tuple[datetime | None, float]:
     """Return (migrated_at_utc, lived_age_hours_at_migration) from source-manifest.json.
     (None, 0.0) when no manifest or fields absent — i.e. no grace (back-compat)."""
-    data = read_json(persona_dir / "source-manifest.json", default=dict, expect=dict)
+    data = read_json(persona_dir / "source-manifest.json", default=dict, expect=dict, persona_dir=persona_dir)
     raw = data.get("migrated_at_utc") or data.get("generated_at_utc")
     mig: datetime | None = None
     if isinstance(raw, str):

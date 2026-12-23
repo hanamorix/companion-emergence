@@ -217,12 +217,12 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the vocabulary repair's path: it reads through `vocabulary_file.repair_and_clean` and every change goes through vocabulary_file",
     ),
-    ("health/vocab_repair.py", "data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir)).data  # a missing file holds no entry"): (
+    ("health/vocab_repair.py", "data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir).data"): (
         1,
         "the placeholder check's read: through the accessor (`vocabulary_file.repair_and_clean`)",
     ),
     ("health/walker.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)"): (
+    ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME, persona_dir=persona_dir)"): (
         1,
         "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs in any process, through vocabulary_file",
     ),
@@ -235,10 +235,14 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the migrator's first vocabulary file: written by `vocabulary_file.add` (the shared writer) before any memory is created",
     ),
-    ("recovery/engine.py", 'for name in ("memories.db", "hebbian.db", VOCABULARY_FILENAME):'): (
+    ("recovery/engine.py", "for name in (*PAIR_DATABASES, VOCABULARY_FILENAME):"): (
+        1,
+        "the recover backup names her file beside the databases it copies; the byte copy is the next pinned line",
+    ),
+    ("recovery/engine.py", "if name == VOCABULARY_FILENAME:  # not a database: a byte copy"): (
         1,
         "the recover backup copies her file byte for byte with shutil.copy2: this site READS THE FILE ITSELF, not through vocabulary_file or "
-        "json_io (known, behaviour unchanged here; recorded in step17-decisions.md for Planning)",
+        "json_io (#838 spec 8.10: a plain safety copy; recorded in step17-decisions.md for Planning)",
     ),
     ("recovery/engine.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
     ("self_model/reconcile.py", 'VOCABULARY_FILENAME: f"the file that holds your list of emotion names ({VOCABULARY_FILENAME})",'): (

@@ -38,8 +38,9 @@ from brain.body.session_hours import (
 # import it without crossing into the bridge layer. See the new module's
 # docstring for the migration context.
 from brain.bridge import background_jobs, model_error, provider_auth
-from brain.health.json_io import read_json, read_json_result
+from brain.engines.daemon_state import read_daemon_state
 from brain.utils.log_throttle import warn_throttled
+from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -374,7 +375,7 @@ def _build_connection(persona_dir: Path) -> dict[str, Any]:
         from brain.persona_config import PersonaConfig
         from brain.pronouns import preset_key_for
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         out["provider"] = cfg.provider
         if cfg.provider == "claude-cli":
             chat_model = model_for_tier(TIER_INTERACTIVE_CHAT)
@@ -387,9 +388,14 @@ def _build_connection(persona_dir: Path) -> dict[str, Any]:
         out["notes_folder"] = cfg.notes_folder
     except Exception:  # noqa: BLE001
         logger.warning("persona_state: persona_config read failed", exc_info=True)
-    hb = read_json_result(persona_dir / "heartbeat_state.json", default=dict, expect=dict)
-    if hb.outcome == "ok":  # missing or unreadable: left unset (the module reports an unreadable one)
-        out["last_heartbeat_at"] = hb.data.get("last_tick_at")
+    try:
+        from brain.engines.heartbeat import HeartbeatState
+
+        hb = HeartbeatState.load(persona_dir / "heartbeat_state.json", persona_dir=persona_dir)
+        if hb is not None:  # missing, or nothing in it could be read: left unset
+            out["last_heartbeat_at"] = iso_utc(hb.last_tick_at)
+    except Exception:  # noqa: BLE001
+        logger.warning("persona_state: heartbeat_state read failed", exc_info=True)
     return out
 
 
@@ -513,10 +519,7 @@ def _build_interior(persona_dir: Path) -> dict[str, Any]:
         "reflex": None,
     }
     try:
-        ds_path = persona_dir / "daemon_state.json"
-        if not ds_path.exists():
-            return out
-        ds = read_json(ds_path, default=dict, expect=dict)
+        ds = read_daemon_state(persona_dir).data
         if last_dream := ds.get("last_dream"):
             # Prefer the full summary over the 80-char theme slice; theme is
             # a hard-cut headline (``mem.content[:80]``) that lands

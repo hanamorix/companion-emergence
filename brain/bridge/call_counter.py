@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants
+from brain.health.entries import Members, Parts
 from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.paths import get_home
 from brain.utils.file_lock import locked_within
@@ -41,27 +42,36 @@ def _now() -> datetime:
     return datetime.now().astimezone()
 
 
-def _valid_shape(data: Any) -> None:
-    """Raise ValueError unless ``data`` holds the counter's shape. Only the keys read here are checked: any other key, at
-    any level, is ignored and kept, so an older brain never heals away a newer brain's fields (I5, spec S34, S36)."""
-    days = data.get("days", {})
-    if not isinstance(days, dict):
-        raise ValueError("days is not an object")
-    for day, entry in days.items():
-        if not isinstance(entry, dict):
-            raise ValueError(f"day {day!r} is not an object")
-        counts = entry.get("counts", {})
-        if not isinstance(counts, dict):
-            raise ValueError(f"day {day!r}: counts is not an object")
-        for persona, labels in counts.items():
-            if not isinstance(labels, dict):
-                raise ValueError(f"day {day!r}: persona {persona!r} is not an object")
-            for label, models in labels.items():
-                if not isinstance(models, dict) or not all(type(n) is int and n >= 0 for n in models.values()):
-                    raise ValueError(f"day {day!r}: label {label!r} is not a map of counts")
-        hours = entry.get("hours", [0] * _HOURS)
-        if not (isinstance(hours, list) and len(hours) == _HOURS and all(type(n) is int and n >= 0 for n in hours)):
-            raise ValueError(f"day {day!r}: hours is not 24 counts")
+def _check_day(entry: Any) -> None:
+    """Raise ValueError unless ``entry`` holds one day's shape. Only the keys read here are checked: any other key, at any
+    level, is ignored and kept, so an older brain never heals away a newer brain's fields (I5, spec S34, S36)."""
+    if not isinstance(entry, dict):
+        raise ValueError("a day is not an object")
+    counts = entry.get("counts", {})
+    if not isinstance(counts, dict):
+        raise ValueError("counts is not an object")
+    for persona, labels in counts.items():
+        if not isinstance(labels, dict):
+            raise ValueError(f"persona {persona!r} is not an object")
+        for label, models in labels.items():
+            if not isinstance(models, dict) or not all(type(n) is int and n >= 0 for n in models.values()):
+                raise ValueError(f"label {label!r} is not a map of counts")
+    hours = entry.get("hours", [0] * _HOURS)
+    if not (isinstance(hours, list) and len(hours) == _HOURS and all(type(n) is int and n >= 0 for n in hours)):
+        raise ValueError("hours is not 24 counts")
+
+
+def _is_day(key: str) -> bool:
+    """A member of ``days`` this module wrote; any other is carried and never judged (#838 3.13)."""
+    try:
+        date.fromisoformat(key)
+    except ValueError:
+        return False
+    return True
+
+
+# The entries of the counts file (#838 3.13, 3.16): each day, named by its date. A file that belongs to no persona.
+_ENTRIES = Parts({"days": Members(_check_day, keyok=_is_day, always=False)})
 
 
 def _is_provider_method(frame: Any) -> bool:
@@ -127,12 +137,12 @@ def count_model_start(model: str, persona_dir: Path | str | None, dry_reads: Dry
         label = _caller_label()
         path = counts_path()
         if dry_reads is not None:
-            read_json(path, default=dict, expect=dict, validate=_valid_shape, recover=Recovery.HEAL, dry_reads=dry_reads)
+            read_json(path, default=dict, entries=_ENTRIES, recover=Recovery.HEAL, dry_reads=dry_reads)
             if any(found.path == path for found in dry_reads.damaged):
                 return
         path.parent.mkdir(parents=True, exist_ok=True)
         with locked_within(path, dev_constants.BACKGROUND_CALLS_LOCK_WAIT_S):
-            data = read_json(path, default=dict, expect=dict, validate=_valid_shape, recover=Recovery.HEAL)
+            data = read_json(path, default=dict, entries=_ENTRIES, recover=Recovery.HEAL)
             _increment(data, now=now, persona=persona, label=label, model=str(model))
             _write(path, data)
     except Exception as exc:  # noqa: BLE001 - counting must never fail a model call
@@ -150,7 +160,7 @@ def count_model_start(model: str, persona_dir: Path | str | None, dry_reads: Dry
 def read_counts() -> dict:
     """The counts file for readers (`nell usage`, `/health`): no lock, never writes or heals; a bad file reads as no data."""
     try:
-        return read_json(counts_path(), default=dict, expect=dict, validate=_valid_shape, recover=Recovery.DEFAULT)
+        return read_json(counts_path(), default=dict, entries=_ENTRIES, recover=Recovery.DEFAULT)
     except Exception:  # noqa: BLE001 - a reader shows nothing rather than failing
         return {}
 

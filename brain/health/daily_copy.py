@@ -61,6 +61,7 @@ from brain import dev_constants
 from brain.health.anomaly import BrainAnomaly
 from brain.health.backup_zip import member_names
 from brain.health.json_io import (
+    JsonFileError,
     Recovery,
     jsonl_lines_bytes,
     keep_lines_aside,
@@ -225,7 +226,10 @@ def _settle_file(
         return None, True
     except OSError as exc:
         logger.warning("daily copy: %s left as it is: %s", path.name, exc, exc_info=True)
-        return _held(persona_dir, path if note is None else _at_fault(exc, path), exc, note), False
+        # A read through json_io names its file and has written that file's row (a yearly archive): named the same here, so the two
+        # are one row (B5Q3).
+        named = path if note is None and not isinstance(exc, JsonFileError) else _at_fault(exc, path)
+        return _held(persona_dir, named, exc, note), False
     except Exception as exc:  # noqa: BLE001 - one file never stops the others, nor the compaction after this step
         logger.exception("daily copy: %s failed", path.name)
         if note is None:

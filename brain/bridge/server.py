@@ -93,6 +93,7 @@ from brain.chat.session import (
     create_session,
     get_or_hydrate_session,
 )
+from brain.chat.voice import read_own_voice
 from brain.emotion import engine as emotion_engine
 from brain.emotion import vocabulary, vocabulary_access, vocabulary_file
 from brain.emotion.engine_state_names import run_state_names_pass
@@ -320,11 +321,11 @@ def _check_idle(state: Any, idle_shutdown_seconds: float) -> bool:
     return True
 
 
-def _read_jsonl_lines(path: Path):
+def _read_jsonl_lines(path: Path, *, persona_dir: Path | None = None):
     """Yield parsed JSON objects from a JSONL file, skipping corrupt lines."""
     if not path.is_file():
         return
-    yield from iter_jsonl(path, recover=Recovery.RAISE)
+    yield from iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)
 
 
 def _resolve_image_ext(images_dir: Path, sha: str) -> str | None:
@@ -600,7 +601,7 @@ def _apply_replied_explicit_transition(
 
     _pronouns = None
     try:
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         user_name = cfg.user_name or "my user"
         _pronouns = resolve(cfg.user_pronouns)
     except Exception:
@@ -1483,7 +1484,7 @@ def build_app(
         # Touch last_opened_at so PersonaPicker can sort by recency (v0.0.18+)
         try:
             cfg_path = persona_dir / "persona_config.json"
-            _cfg = PersonaConfig.load(cfg_path)
+            _cfg = PersonaConfig.load(cfg_path, persona_dir=persona_dir)
             _cfg.touch_last_opened()
             _cfg.save(cfg_path, persona_dir=persona_dir)
             logger.debug("last_opened_at touched persona=%s", persona_dir.name)
@@ -2018,7 +2019,7 @@ def build_app(
         _maturity_order = {"known": 0, "forming": 1, "immature": 2, "falsified": 3}
         patterns_sorted = sorted(patterns, key=lambda p: _maturity_order.get(p.maturity, 99))
         backfill = read_json(
-            persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict
+            persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict, persona_dir=persona_dir
         ) or None  # missing, corrupt or unreadable: None
         return {
             "current_read": asdict(current) if current else None,
@@ -2095,7 +2096,7 @@ def build_app(
         from brain.persona_config import DEFAULT_KINDLED_RELAY_URL, PersonaConfig
 
         idn = KindledIdentity.load_or_create(persona_dir)  # mkdirs kindled_link/
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         relay_url = cfg.kindled_relay_url or DEFAULT_KINDLED_RELAY_URL
         store = KindledLinkStore(kindled_db_path(persona_dir), integrity_check=False)
         try:
@@ -2128,7 +2129,7 @@ def build_app(
         )
         from brain.persona_config import DEFAULT_KINDLED_RELAY_URL, PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         # Gate: never dial / adopt the default relay for a never-enabled,
         # never-configured install — connecting is opt-in, but it must follow
         # the explicit enable, not bypass it.
@@ -2180,7 +2181,7 @@ def build_app(
         # Both honest peers default to the hosted relay → they converge; custom-relay
         # pairs configure their relay manually via the config endpoint.
         cfg_path = persona_dir / "persona_config.json"
-        cfg = PersonaConfig.load(cfg_path)
+        cfg = PersonaConfig.load(cfg_path, persona_dir=persona_dir)
         own_relay = cfg.kindled_relay_url or DEFAULT_KINDLED_RELAY_URL
         if cfg.kindled_relay_url != own_relay:
             cfg = dc_replace(cfg, kindled_relay_url=own_relay)
@@ -2291,7 +2292,7 @@ def build_app(
         from brain.kindled_link import self_test as _self_test
         from brain.persona_config import DEFAULT_KINDLED_RELAY_URL, PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         # Gate: never dial the default relay for a never-enabled, never-configured
         # install — "off by default" must mean nothing phones home until opt-in.
         if cfg.kindled_relay_url is None and not cfg.kindled_link_enabled:
@@ -2375,7 +2376,7 @@ def build_app(
 
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
-        updated = dc_replace(PersonaConfig.load(config_path), user_pronouns=stored)
+        updated = dc_replace(PersonaConfig.load(config_path, persona_dir=s.persona_dir), user_pronouns=stored)
         updated.save(config_path, persona_dir=s.persona_dir)
         return {"ok": True, "pronouns": stored}
 
@@ -2393,7 +2394,7 @@ def build_app(
 
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
-        cfg = PersonaConfig.load(config_path)
+        cfg = PersonaConfig.load(config_path, persona_dir=s.persona_dir)
         if req.enabled:
             folder = resolve_notes_folder(s.persona_dir.name)
             # safety: the resolved folder must itself clear the deny-list (Documents is fine)
@@ -2425,7 +2426,7 @@ def build_app(
 
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
-        cfg = PersonaConfig.load(config_path)
+        cfg = PersonaConfig.load(config_path, persona_dir=s.persona_dir)
         relay_url = (req.relay_url or "").strip() or None
         cfg = dc_replace(cfg, kindled_link_enabled=req.enabled, kindled_relay_url=relay_url)
         cfg.save(config_path, persona_dir=s.persona_dir)
@@ -2555,7 +2556,7 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         _pronouns = None
         try:
-            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json", persona_dir=s.persona_dir)
             _user_name = _cfg.user_name or "my user"
             _pronouns = resolve(_cfg.user_pronouns)
         except Exception:
@@ -2638,7 +2639,7 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         _pronouns = None
         try:
-            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json", persona_dir=s.persona_dir)
             _user_name = _cfg.user_name or "my user"
             _pronouns = resolve(_cfg.user_pronouns)
         except Exception:
@@ -2681,8 +2682,9 @@ def build_app(
         voice_path = s.persona_dir / "voice.md"
         if not voice_path.exists():
             raise HTTPException(status_code=409, detail="voice.md not found")
-        current = voice_path.read_text(encoding="utf-8")
-        if old_text not in current:
+        # "" for a damaged file with no valid copy, so the starter template is never written over the persona's own file
+        current = read_own_voice(s.persona_dir)
+        if not current or old_text not in current:
             raise HTTPException(
                 status_code=409,
                 detail=("cannot apply voice edit: old text not present in template"),
@@ -2785,7 +2787,7 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         _pronouns = None
         try:
-            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json", persona_dir=s.persona_dir)
             _user_name = _cfg.user_name or "my user"
             _pronouns = resolve(_cfg.user_pronouns)
         except Exception:
@@ -2945,7 +2947,7 @@ def build_app(
 
             def _scan(buf_path: Path) -> None:
                 try:
-                    for line in _read_jsonl_lines(buf_path):
+                    for line in _read_jsonl_lines(buf_path, persona_dir=persona_dir):
                         turn_ts = line.get("ts") or line.get("at", "")
                         shas = line.get("image_shas")
                         if not shas or not isinstance(shas, list):
@@ -3108,7 +3110,7 @@ def build_app(
         # generator, and an unclosed reader keeps the buffer file handle
         # alive until GC — on Windows that blocks close_session's unlink
         # (WinError 32). contextlib.closing closes it deterministically.
-        with contextlib.closing(iter_jsonl(path, recover=Recovery.RAISE)) as reader:
+        with contextlib.closing(iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)) as reader:
             for idx, raw in enumerate(reader, start=1):
                 # ``idx`` is monotonic — once it crosses the cursor we're done
                 # reading; ``break`` avoids paying O(buffer size) per page.

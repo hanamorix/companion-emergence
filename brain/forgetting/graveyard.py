@@ -211,7 +211,7 @@ def search(
         return []
     hints = words | {w for phrase in name_phrases for w in phrase}
     hits: list[tuple[dict, bool]] = []
-    for entry in iter_jsonl(path, recover=Recovery.RAISE):
+    for entry in iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
         matched, by_name = _field_matches(entry.get("summary") or "", words, name_phrases, hints)
         if matched:
             hits.append((entry, by_name))
@@ -221,10 +221,13 @@ def search(
     return [entry for entry, _ in hits[:limit]]
 
 
-def read_all(persona_dir: Path) -> list[dict]:
+def read_all(persona_dir: Path, *, read_only: bool = False) -> list[dict]:
     """All graveyard entries in append order.
 
     Used by the ambient prompt block to count recent losses. Pure read —
-    no mutation, no sorting. Returns empty list if file absent.
+    no mutation, no sorting. Returns empty list if file absent. ``read_only``
+    (a dry run) writes no alarm-log row for a file that cannot be read.
     """
-    return read_jsonl(persona_dir / GRAVEYARD_FILENAME, recover=Recovery.RAISE)
+    return read_jsonl(
+        persona_dir / GRAVEYARD_FILENAME, recover=Recovery.RAISE, persona_dir=None if read_only else persona_dir
+    )

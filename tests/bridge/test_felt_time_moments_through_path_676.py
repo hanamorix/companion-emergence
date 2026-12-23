@@ -126,8 +126,10 @@ def test_without_the_record_the_label_fills_after_the_next_heartbeat_promotes_th
 
     def heartbeat_then_drop_last_dream(persona_dir, provider, event_bus):
         result = real_heartbeat(persona_dir, provider, event_bus)
-        path = persona_dir / "daemon_state.json"
-        if path.exists():
+        # its backups too: a section the file lacks and a backup holds is put back by the read (#838 3.14)
+        for path in persona_dir.glob("daemon_state.json*"):
+            if path.suffix == ".lock":
+                continue
             data = json.loads(path.read_text(encoding="utf-8"))
             data.pop("last_dream", None)
             path.write_text(json.dumps(data), encoding="utf-8")

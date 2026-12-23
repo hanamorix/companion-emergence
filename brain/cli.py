@@ -79,7 +79,7 @@ def _resolve_routing(
     The brain owns provider/searcher; CLI flags are developer overrides only,
     never written back. Per principle audit 2026-04-25 (PR-B). ``dry_reads``: a ``--dry-run`` command's collector.
     """
-    config = PersonaConfig.load(persona_dir / "persona_config.json", **dry_kwargs(dry_reads))
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir, **dry_kwargs(dry_reads))
     provider = getattr(args, "provider", None) or config.provider
     searcher = getattr(args, "searcher", None) or config.searcher
     return provider, searcher
@@ -117,6 +117,8 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
             print(f"{label}: could not be read; not repaired.", file=sys.stderr)
         elif found.copy is None:
             print(f"{label}: damaged and no backup is valid, so the default was used; not repaired.", file=sys.stderr)
+        elif found.copy == "merged":
+            print(f"{label}: damaged, so its good entries were read together with the backups'; not repaired.", file=sys.stderr)
         else:
             print(f"{label}: damaged, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
     if not any(found.repair is not None for found in damaged):
@@ -265,7 +267,7 @@ def _status_handler(args: argparse.Namespace) -> int:
         _print_bridge_status(state, persona_dir)
         return 1
 
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
     print(f"provider: {config.provider}")
     print(f"searcher: {config.searcher}")
     print(f"mcp_audit_log_level: {config.mcp_audit_log_level}")
@@ -1466,7 +1468,9 @@ def _research_handler(args: argparse.Namespace) -> int:
             return refused
         provider = get_provider(provider_name)
         searcher = get_searcher(searcher_name)
-        heartbeat_config = HeartbeatConfig.load(persona_dir / "heartbeat_config.json", **dry_kwargs(reads))
+        heartbeat_config = HeartbeatConfig.load(
+            persona_dir / "heartbeat_config.json", persona_dir=persona_dir, **dry_kwargs(reads)
+        )
         engine = ResearchEngine(
             store=store,
             provider=provider,
@@ -1516,7 +1520,7 @@ def _interest_list_handler(args: argparse.Namespace) -> int:
     except JsonFileError as exc:
         print(f"Warning: the emotion vocabulary could not be read and was left as it is ({exc}).", file=sys.stderr)
     interests = InterestSet.load(
-        persona_dir / "interests.json", default_path=_default_interests_path()
+        persona_dir / "interests.json", default_path=_default_interests_path(), persona_dir=persona_dir
     )
     print(f"Interests for persona {args.persona!r} ({len(interests.interests)}):")
     for i in interests.interests:
@@ -1548,7 +1552,7 @@ def _growth_log_handler(args: argparse.Namespace) -> int:
     from brain.growth.log import read_growth_log
 
     log_path = persona_dir / "emotion_growth.log.jsonl"
-    events = read_growth_log(log_path, limit=args.limit)
+    events = read_growth_log(log_path, limit=args.limit, persona_dir=persona_dir)
     if args.type:
         events = [e for e in events if e.type == args.type]
 
@@ -1596,7 +1600,7 @@ def _health_show_handler(args: argparse.Namespace) -> int:
 
     # Collect recent anomaly records from the audit log.
     recent_treatments: list[dict] = []
-    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             from brain.utils.time import parse_iso_utc
 
@@ -1803,7 +1807,7 @@ def _soul_candidates_handler(args: argparse.Namespace) -> int:
         )
 
     candidates_path = persona_dir / "soul_candidates.jsonl"
-    records = read_jsonl(candidates_path, recover=Recovery.RAISE)
+    records = read_jsonl(candidates_path, recover=Recovery.RAISE, persona_dir=persona_dir)
     pending = [r for r in records if r.get("status", "auto_pending") == "auto_pending"]
 
     limit = getattr(args, "limit", None)

@@ -13,11 +13,12 @@ Both idempotent: re-running on already-migrated data is a no-op.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from brain.creative.dna import save_creative_dna
+from brain.creative.dna import check_tendency, check_text, save_creative_dna
 from brain.health.json_io import read_json
 from brain.memory.store import MemoryStore
 
@@ -45,16 +46,36 @@ def migrate_creative_dna(*, persona_dir: Path, og_root: Path) -> bool:
     )
     reasoning = "imported from OG NellBrain on migration"
 
+    def _texts(key: str) -> list[str]:
+        return _usable(list(style.get(key, [])), check_text)
+
+    core_voice = style.get("core_voice", "")
     new = {
         "version": 1,
-        "core_voice": style.get("core_voice", ""),
-        "strengths": list(style.get("strengths", [])),
-        "tendencies": _migrate_tendencies(style.get("tendencies", []), file_mtime, reasoning),
-        "influences": list(style.get("influences", [])),
-        "avoid": list(style.get("avoid", [])),
+        "core_voice": core_voice if isinstance(core_voice, str) else "",
+        "strengths": _texts("strengths"),
+        "tendencies": {
+            bucket: _usable(items, check_tendency)
+            for bucket, items in _migrate_tendencies(style.get("tendencies", []), file_mtime, reasoning).items()
+        },
+        "influences": _texts("influences"),
+        "avoid": _texts("avoid"),
     }
     save_creative_dna(persona_dir, new)
     return True
+
+
+def _usable(items: list, check: Callable[[Any], None]) -> list:
+    """The items the file's own check takes: a refused one is left out with a warning, never written."""
+    out = []
+    for item in items:
+        try:
+            check(item)
+        except (KeyError, ValueError) as exc:
+            logger.warning("creative_dna migration: an item is not usable and is left out (%s)", exc)
+            continue
+        out.append(item)
+    return out
 
 
 def _migrate_tendencies(og_tendencies: Any, mtime: str, reasoning: str) -> dict[str, list]:

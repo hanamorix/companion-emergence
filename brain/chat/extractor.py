@@ -443,7 +443,7 @@ def _apply_interest_candidate(candidate: InterestCandidate, persona_dir: Path) -
     state_path = persona_dir / _INTEREST_SPAWN_STATE
     today = f"{now:%Y-%m-%d}"
     state = {"date": today, "count": 0}
-    loaded = read_json(state_path, default=dict, expect=dict)  # missing/corrupt/unreadable: a fresh day
+    loaded = read_json(state_path, default=dict, expect=dict, persona_dir=persona_dir)  # missing/corrupt/unreadable: a fresh day
     if loaded.get("date") == today:
         state = loaded
     if int(state.get("count", 0)) >= _INTEREST_SPAWN_DAILY_CAP:
@@ -454,7 +454,7 @@ def _apply_interest_candidate(candidate: InterestCandidate, persona_dir: Path) -
     # Pass 2 runs on its own thread, beside the heartbeat's interest bump and the research and sweep steps: the read..save is
     # one locked step so a change another writer saved meanwhile is not lost.
     with interests_lock(interests_path):
-        interests = InterestSet.load(interests_path, default_path=default_path)
+        interests = InterestSet.load(interests_path, default_path=default_path, persona_dir=persona_dir)
         interests, created = spawn_interest(
             interests,
             topic=candidate.topic,
