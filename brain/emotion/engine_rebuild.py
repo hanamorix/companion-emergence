@@ -436,6 +436,10 @@ def _from_copies(
             age_weights(state, max(times))
             age_weights(source, max(times))
         state.emotions[name] = copy_state(source).emotions[name]  # a copy: `source` is aged again for a later name
+        # A rewound copy that saw today's snapshot opens on tomorrow (#660); its feeling brings that open day with it, else
+        # its `last_entry_day` is later than the open day and the rebuilt state is refused.
+        if source.active_day is not None and (state.active_day is None or source.active_day > state.active_day):
+            state.active_day = source.active_day
         if index is None:
             rebuilt.append(name)
         else:

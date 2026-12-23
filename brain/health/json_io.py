@@ -855,8 +855,8 @@ class JsonWalk:
 
 def read_copies(path: Path) -> list[tuple[str, bytes]]:
     """``(label, bytes)`` of ``path`` ("main") and then of ``.bak1``..``.bak3``, newest first, those that can be read.
-    Read-only. For the one reader that puts a damaged file together from its copies itself (the emotion state's recovery
-    rebuild, #838 3.8)."""
+    Read-only. For the two readers that put a file together from its copies themselves: the emotion state's recovery
+    rebuild (#838 3.8) and felt time's read behind a main file it cannot read (#838 10.2)."""
     path = _as_path(path)
     out: list[tuple[str, bytes]] = []
     for label, candidate in (("main", path), *((bak.name.rsplit(".", 1)[1], bak) for bak in _backups(path))):

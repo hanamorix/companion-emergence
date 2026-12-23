@@ -1081,7 +1081,6 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/body/energy_inputs.py",
         "brain/bridge/call_counter.py",
         "brain/bridge/cli_throttle.py",
-        "brain/bridge/persona_state.py",
         "brain/bridge/provider.py",
         "brain/bridge/server.py",
         "brain/bridge/shutdown_progress.py",

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants
+from brain.health import entries as entry_repair
 from brain.health.entries import Items, Members, Parts, Value, writable
 from brain.health.json_io import (
     DryRunReads,
@@ -20,6 +21,7 @@ from brain.health.json_io import (
     JsonRead,
     Recovery,
     dry_kwargs,
+    read_copies,
     read_json_result,
     write_json,
 )
@@ -439,9 +441,15 @@ def _read_state(persona_dir: Path) -> tuple[dict, bool] | None:
         # A disk fault is not damage, and the backups may well read (10.2: the replay runs only when nothing can be read).
         live = False
         result = read_state_file(persona_dir, dry_reads=DryRunReads(persona_dir))
-    if result.outcome in ("missing", "defaulted"):
+    if result.outcome not in ("missing", "defaulted"):
+        return result.data, live and result.outcome == "ok"
+    if live:
         return None
-    return result.data, live and result.outcome == "ok"
+    # The read-only walk takes a whole healthy copy only and merges nothing for a main it could not read, so the backups
+    # that each hold a bad entry are put together here.
+    backups = {int(label[3:]): raw for label, raw in read_copies(persona_dir / STATE_FILENAME) if label != "main"}
+    merged = entry_repair.repair(None, backups, _ENTRIES)
+    return None if merged is None else (merged.data, False)
 
 
 def read_energy_level(persona_dir: Path) -> float:
