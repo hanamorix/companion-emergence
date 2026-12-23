@@ -209,7 +209,7 @@ def _repair(persona_dir: Path, sleep: Callable[[float], None]) -> bool:
             return _attempt(persona_dir, stamp, sleep)
         except Exception as exc:  # noqa: BLE001 - whatever failed, the app stays stopped and the repair tries again
             logger.error("repair of %s failed: %s", persona_dir.name, exc, exc_info=True)
-            damage_note.set_state(persona_dir, "failed")
+            damage_note.set_failed(persona_dir, exc)
             note = dev_constants.DAMAGE_NOTE_FILENAME
             detail = f"the repair failed: {exc}"  # wording: owner, end of build
             _report(persona_dir, note, "repair_retried", detail, failed=True)
@@ -701,7 +701,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
     temps = [_temp(db) for db in databases]
     reusable = sum(left.size for temp in temps if (left := stat_path(temp)) is not None)
     if shutil.disk_usage(persona_dir).free + reusable < sum(one.size for one in found):
-        raise OSError("not enough free space for the restore")
+        raise OSError(errno.ENOSPC, "not enough free space for the restore", str(persona_dir))
     for db, copy, temp in zip(databases, copies, temps, strict=True):
         for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:  # left by a killed check: never applied to the new temp
             delete_file(temp.with_name(temp.name + suffix))

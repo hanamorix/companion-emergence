@@ -14,9 +14,10 @@ import shutil
 import sqlite3
 import struct
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -385,6 +386,7 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
         def step() -> None:
             assert _bytes(persona) == before and not _kept(persona, "memories.db"), "nothing before the yes"
             seen.append((_note(persona)["state"], _note(persona)["words"]))
+            assert "a question is waiting in the app's window" in damage_note.refusal_words(persona)
             assert not list(persona.glob("question_request_0000000000002.json")), "a no is taken"
             if answer:
                 _press(persona, answer, 2 if answer == "no" else 3)
@@ -744,11 +746,16 @@ def _held() -> sqlite3.OperationalError:
 
 
 @pytest.mark.parametrize(
-    "fault",
-    [OSError(errno.ENOSPC, "No space left on device"), PermissionError(errno.EACCES, "held"), _held()],
-    ids=["full-disk", "held-file", "locked"],
+    ("fault", "said", "named"),
+    [
+        pytest.param(OSError(errno.ENOSPC, "No space left", "/disk/x"), "No space left", "/disk/x", id="full-disk"),
+        pytest.param(PermissionError(errno.EACCES, "held"), "held", None, id="held-file"),
+        pytest.param(_held(), "database is locked", None, id="locked"),
+    ],
 )
-def test_a_full_disk_or_a_held_file_never_leads_to_the_older_copy(persona, starts, _no_real_stop, monkeypatch, fault):
+def test_a_full_disk_or_a_held_file_fails_the_attempt_and_never_leads_to_the_older_copy(
+    persona, starts, _no_real_stop, monkeypatch, fault, said, named
+):
     _pair(persona)
     _copies(persona)
     (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
@@ -763,7 +770,12 @@ def test_a_full_disk_or_a_held_file_never_leads_to_the_older_copy(persona, start
 
     monkeypatch.setattr(sqlite_open, "_fresh_copy", failing)
 
-    assert _ask(persona) is None and _note(persona)["state"] == "failed" and _bytes(persona) == before
+    assert _ask(persona) is None and _bytes(persona) == before
+    note = _note(persona)
+    assert note["state"] == "failed" and note["failure_file"] == named and said in note["failure_error"]
+    refused = damage_note.refusal_words(persona)
+    assert "failed and is being tried again (memories.db, hebbian.db)" in refused and said in refused
+    assert (named is None) or f"({named})" in refused
 
 
 class _KillAt:
@@ -791,6 +803,10 @@ def _gone_links(persona: Path) -> None:
     (persona / "hebbian.db").write_bytes(b"")
 
 
+def _press_next(persona: Path, stamps: Iterator[int]) -> None:
+    _press(persona, "yes", next(stamps))
+
+
 @pytest.mark.parametrize("damage", [_gone_links, _garbage("memories.db")], ids=["gone-links", "copy-offered"])
 def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, starts, _no_real_stop, monkeypatch, damage):
     _pair(persona)
@@ -810,7 +826,7 @@ def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, sta
         _new_process()
         _write_note(persona)
         press = iter(range(1, 9))
-        yes = _user(*[lambda: _press(persona, "yes", next(press))] * 3)
+        yes = _user(*[partial(_press_next, persona, press)] * 3)
         with monkeypatch.context() as patch:
             killer = _KillAt(patch, at)
             try:

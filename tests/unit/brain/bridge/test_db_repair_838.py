@@ -125,6 +125,10 @@ def _no_sleep(seconds: float) -> None:
     raise AssertionError(f"the repair waited {seconds}s")
 
 
+def _killed_at_the_question(seconds: float) -> None:
+    raise Killed
+
+
 def _assert_restored(persona: Path) -> None:
     """The pair is the copy's with the changes logged after it, nothing is left over, and the next process's opens find nothing
     wrong and can write."""
@@ -211,21 +215,22 @@ def _edit_record(persona: Path, field: str) -> None:
     ],
 )
 def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_stop, spoil):
+    """No restore: the salvage asks, offering the readable copy of the memories.db of which nothing reads (B53), and waits."""
     _copied_persona(persona)
     _damage(persona / "memories.db")
     spoil(persona)
     live = {name: (persona / name).read_bytes() for name in PAIR}
     _write_note(persona)
 
-    db_repair.run_repair(persona, sleep=_no_sleep)
+    with pytest.raises(Killed):
+        db_repair.run_repair(persona, sleep=_killed_at_the_question)
 
     assert {name: (persona / name).read_bytes() for name in PAIR} == live
-    assert _note(persona)["state"] == "cannot_be_read_or_fixed" and starts == [], "nothing of memories.db reads"
+    note = _note(persona)
+    assert note["state"] == "salvage_question" and starts == []
+    assert "memories.db comes from the hourly copy" in note["words"]
     assert not _kept(persona, "memories.db")
     assert {r["file"] for r in _rows(persona) if r["action"] == "alarmed_unrecoverable"} == set(PAIR)
-    _new_process()
-    with pytest.raises(BrainIntegrityError, match="memories.db cannot be read or fixed"):
-        MemoryStore(persona / "memories.db")
 
 
 def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts, _no_real_stop):
@@ -241,10 +246,13 @@ def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts
     _damage(path)
     _write_note(persona, ["works.db"])
 
-    db_repair.run_repair(persona, sleep=_no_sleep)
+    with pytest.raises(Killed):
+        db_repair.run_repair(persona, sleep=_killed_at_the_question)
 
     assert path.read_bytes() == GARBAGE and starts == []
-    assert _note(persona)["state"] == "cannot_be_read_or_fixed", "nothing of it reads: nothing is asked"
+    note = _note(persona)
+    assert note["state"] == "salvage_question", "what reads of the copy is asked about, never swapped by itself"
+    assert "works.db comes from the hourly copy" in note["words"] and "Not all of works.db" in note["words"]
 
 
 # ---- failures and kills ------------------------------------------------------------------------------------------------------
@@ -289,7 +297,7 @@ def test_a_failed_repair_keeps_the_app_stopped_and_is_tried_again(
 
     def sleep(seconds: float) -> None:
         sqlite_open._repair_process = False  # as another process sees it
-        with pytest.raises(BrainIntegrityError, match="repair pending"):
+        with pytest.raises(BrainIntegrityError, match=r"repair failed and is being tried again \(.*\): injected"):
             MemoryStore(persona / "memories.db")
         sqlite_open._repair_process = True
         seen.append((seconds, _note(persona)["state"], len(starts), daemon.lock_holder(persona) is not None))

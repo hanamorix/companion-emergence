@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 _CANNOT_FIX = "cannot_be_read_or_fixed"
 # The note's state while the window asks whether to salvage (spec 8.11 step 5).
 _SALVAGE_QUESTION = "salvage_question"
+# The note's state after a failed attempt, which the repair process tries again by itself (spec 8.7 (d)).
+_FAILED = "failed"
 # Damage found in one of these, by its path relative to the persona folder, stops the whole app (spec 8.5, S79).
 STOPPING_DATABASES = frozenset(
     {
@@ -171,6 +173,16 @@ def set_state(persona_dir: Path, state: str) -> None:
     _change(persona_dir, {"state": state})
 
 
+def set_failed(persona_dir: Path, exc: Exception) -> None:
+    """Record a failed attempt (spec 8.7 (d)): what the system said and the file it names, if it names one, in fields of their
+    own that the next failure replaces (build answer B54); for the repair process only.
+
+    Accepted edge (P4): on a disk too full to take the note, the note keeps the state it had."""
+    named = getattr(exc, "filename", None)
+    fields = {"state": _FAILED, "failure_error": str(system_error(exc))}
+    _change(persona_dir, {**fields, "failure_file": None if named is None else str(named)})
+
+
 def folder_words(persona_dir: Path, folders: list[str]) -> str:
     """Which folders are in the way and that they have to be put back (spec 8.7); ``folders`` persona-relative."""
     # The databases the folders hold; a linked change log folder holds the pair's logs.
@@ -226,16 +238,22 @@ def remove_note(persona_dir: Path) -> None:
 
 
 def refusal_words(persona_dir: Path) -> str:
-    """What a refused open and a start that finds the note say (spec 8.5): that a repair is pending, and of which database. A
-    database that cannot be read or fixed says the note's words instead (:func:`set_cannot_fix`)."""
+    """What a refused open and a start that finds the note say (spec 8.5): that a repair is pending, and of which database; that
+    it failed, with what the system said (:func:`set_failed`); or that a question waits. A database that cannot be read or
+    fixed says the note's words instead (:func:`set_cannot_fix`)."""
+    names = ", ".join(noted_databases(persona_dir)) or "the note cannot be read"
     try:
         note = read_note(persona_dir)
-        words = note["words"] if note["state"] == _CANNOT_FIX else None
+        if note["state"] == _CANNOT_FIX:
+            return f"refused: {note['words']}"
+        if note["state"] == _FAILED:
+            where = f" ({note['failure_file']})" if note["failure_file"] else ""
+            failure = f"{note['failure_error']}{where}"
+            return f"refused: damaged, the repair failed and is being tried again ({names}): {failure}"  # wording: owner
+        if note["state"] == _SALVAGE_QUESTION:
+            return f"refused: damaged, a question is waiting in the app's window ({names})"  # wording: owner, end of build
     except (OSError, ValueError, KeyError, TypeError):  # json-io: ok -- #838 spec 8.5: then the plain refusal
-        words = None
-    if words:
-        return f"refused: {words}"
-    names = ", ".join(noted_databases(persona_dir)) or "the note cannot be read"
+        pass
     return f"refused: damaged, repair pending ({names})"  # wording: owner, end of build
 
 
