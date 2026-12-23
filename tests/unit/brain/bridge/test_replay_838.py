@@ -398,6 +398,35 @@ def _state_of_copies(persona: Path) -> dict:
     return state
 
 
+def test_a_replay_over_a_decay_cut_between_two_pieces_gives_the_same_weights(persona, starts, monkeypatch):
+    _remember(persona, "seed")  # the pair: memories.db too
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        for i in range(20):
+            links.set_edge_weight(f"a{i:02}", "b", 0.5 + i / 7)
+    _copy(persona)
+    holder = sqlite3.connect(persona / "hebbian.db", isolation_level=None)
+    with closing(holder), closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links._conn.execute("PRAGMA busy_timeout = 0")
+
+        def take_the_lock(_seconds: float) -> None:
+            if not holder.in_transaction:
+                holder.execute("BEGIN IMMEDIATE")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite_open.time, "sleep", take_the_lock)
+            links.decay_all(0.001)
+        holder.execute("ROLLBACK")
+        assert links.weight("seed", "other") < 0.2  # the first piece, the oldest link, was written
+        assert links.weight("a19", "b") == 0.5 + 19 / 7  # and the decay was cut before the last link
+    expected = _state(persona)
+    _damage(persona / "hebbian.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    _assert_replayed(persona, expected, starts)
+
+
 # Every value the log can hold, and keys of every kind (B15LOG).
 _ODD = [
     "0.1 + 0.2",

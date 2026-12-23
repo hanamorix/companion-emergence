@@ -25,7 +25,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from brain.utils.log_throttle import count_throttled
-from brain.utils.sqlite_open import default_profile, open_store_connection
+from brain.utils.sqlite_open import (
+    default_profile,
+    is_lock_error,
+    open_store_connection,
+    write_in_slices,
+)
 
 if TYPE_CHECKING:
     from brain.health.json_io import DryRunReads
@@ -199,13 +204,48 @@ class HebbianMatrix:
         """Subtract `rate` from every weight, floored at 0.
 
         `rate` must be non-negative. A negative rate would inflate every
-        weight in a single scheduled batch — silent corruption for
+        weight in one scheduled run — silent corruption for
         dream/heartbeat cycles. ValueError guards the sign.
+
+        Written in several short transactions with a pause between them, so
+        that another writer gets in (``write_in_slices``; #838 spec 8.4). The
+        links there are when it starts are lowered; one changed meanwhile is
+        lowered with the piece it falls in, or not at all. A piece that cannot
+        be written (the lock not free in time, a full disk) ends the decay
+        with a warning; the finished pieces stay.
+
+        Accepted edges [B57]: killed or failed during or after the decay,
+        before the tick saved its time, the next tick lowers the finished
+        pieces a second time for that span; links that miss a span after a
+        failure keep that much more.
         """
         if rate < 0.0:
             raise ValueError(f"decay rate must be non-negative, got {rate!r}")
-        with self._write():
-            self._conn.execute("UPDATE hebbian_edges SET weight = MAX(weight - ?, 0.0)", (rate,))
+        lowered_to = 0  # rowids start at 1
+        try:
+            end = self._conn.execute("SELECT MAX(rowid) FROM hebbian_edges").fetchone()[0]
+
+            def lower_slice(rows: int) -> bool:
+                nonlocal lowered_to
+                upper = self._conn.execute(
+                    "SELECT MAX(rowid) FROM (SELECT rowid FROM hebbian_edges"
+                    " WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?)",
+                    (lowered_to, end, rows),
+                ).fetchone()[0]
+                if upper is None:  # no link left up to the end
+                    return True
+                self._conn.execute(
+                    "UPDATE hebbian_edges SET weight = MAX(weight - ?, 0.0) WHERE rowid > ? AND rowid <= ?",
+                    (rate, lowered_to, upper),
+                )
+                lowered_to = upper
+                return upper >= end
+
+            write_in_slices(self._conn, self._write, lower_slice)
+        except sqlite3.OperationalError as exc:
+            if not (is_lock_error(exc) or getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_FULL):
+                raise
+            log.warning("hebbian: the links' decay ended early; any link not reached misses this span (%s)", exc)
 
     def garbage_collect(self, threshold: float = 0.01) -> int:
         """Remove edges with weight < threshold. Returns the count removed."""

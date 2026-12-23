@@ -112,7 +112,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -1533,30 +1533,51 @@ def _file_uri(db_path: str | Path, mode: str) -> str:
     return f"{Path(db_path).absolute().as_uri()}?mode={mode}"
 
 
+def write_in_slices(
+    conn: sqlite3.Connection,
+    transaction: Callable[[], AbstractContextManager[object]],
+    write_slice: Callable[[int], bool],
+) -> None:
+    """Make a large write on ``conn`` in slices, one transaction a slice, with a pause between them that a waiting writer gets
+    in. ``transaction`` gives the context manager of one write transaction; ``write_slice(rows)`` writes at most ``rows`` rows
+    inside it and returns True when nothing is left.
+
+    The next slice's row count comes from how long the last one held the write lock, its commit included (a commit costs with
+    the bytes it writes or frees). The shortest hold since the last one-row slice is what a commit costs on this disk whatever
+    its size; a slice aims to hold the lock no more than ``CHANGE_LOG_CLEAR_SLICE_S`` past that, so a slow disk never keeps the
+    slices at one row. The count at most doubles, from one row. The checkpoint runs after the commit, with the lock free, so the
+    automatic one is off meanwhile; its setting is put back at the end."""
+    autocheckpoint = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+    conn.execute("PRAGMA wal_autocheckpoint = 0")
+    try:
+        rows, shortest = 1, float("inf")
+        while True:
+            with transaction():
+                started = time.monotonic()
+                done = write_slice(rows)
+            held = time.monotonic() - started
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            if done:
+                return
+            # measured again at every one-row slice: a disk that turns slower would else hold the slices at one row for good
+            shortest = held if rows == 1 else min(shortest, held)
+            grown = held - shortest
+            fits = rows * dev_constants.CHANGE_LOG_CLEAR_SLICE_S / grown if grown else 2 * rows
+            rows = max(1, int(min(2 * rows, fits)))
+            time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
+    finally:
+        conn.execute(f"PRAGMA wal_autocheckpoint = {int(autocheckpoint)}")
+
+
 def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
-    """Delete the rows numbered ``up_to`` or below, lowest first, one transaction a slice. The next slice's row count comes from
-    how long the last one held the write lock, its commit included (a commit costs with the bytes it frees). The shortest hold
-    since the last one-row slice is what a commit costs on this disk whatever its size; a slice aims to hold the lock no more
-    than ``CHANGE_LOG_CLEAR_SLICE_S`` past that, so a slow disk never keeps the slices at one row. The count at most doubles,
-    from one row. The checkpoint runs after the commit, with the lock free."""
+    """Delete the rows numbered ``up_to`` or below, lowest first, in slices (`write_in_slices`)."""
     table = _quoted(log)
     delete = f"DELETE FROM {table} WHERE seq IN (SELECT seq FROM {table} WHERE seq <= ? ORDER BY seq LIMIT ?)"  # noqa: S608
-    conn.execute("PRAGMA wal_autocheckpoint = 0")
-    rows, shortest = 1, float("inf")
-    while True:
-        with _write_transaction(conn):
-            started = time.monotonic()
-            deleted = conn.execute(delete, (up_to, rows)).rowcount
-        held = time.monotonic() - started
-        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        if deleted < rows:
-            return
-        # measured again at every one-row slice: a disk that turns slower would else hold the slices at one row for good
-        shortest = held if rows == 1 else min(shortest, held)
-        grown = held - shortest
-        fits = rows * dev_constants.CHANGE_LOG_CLEAR_SLICE_S / grown if grown else 2 * rows
-        rows = max(1, int(min(2 * rows, fits)))
-        time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
+
+    def delete_slice(rows: int) -> bool:
+        return conn.execute(delete, (up_to, rows)).rowcount < rows
+
+    write_in_slices(conn, partial(_write_transaction, conn), delete_slice)
 
 
 def clear_change_log(db_path: str | Path, up_to: int) -> None:
