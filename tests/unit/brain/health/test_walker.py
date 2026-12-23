@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
 
 import pytest
 
+from brain import cli
+from brain.health import question_notice
+from brain.health.unreadable import run_unreadable_pass
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
@@ -134,21 +139,78 @@ def test_walk_corrupt_voicecraft_quarantines_and_heals(tmp_path: Path) -> None:
     assert "Good prior content" in (persona / "voicecraft.md").read_text(encoding="utf-8")
 
 
-def test_walk_corrupt_voicecraft_no_bak_resets_to_empty(tmp_path: Path) -> None:
-    """voicecraft.md with invalid UTF-8 + no .bak → walker writes the empty default + flags anomaly.
-
-    Empty default (rather than fabricated content) is intentional: voicecraft
-    is reference content the user wrote; we don't pretend to reconstruct it.
-    The anomaly tells the user it was lost; they restore from VCS. The damaged bytes are kept aside.
-    """
+@pytest.mark.parametrize("damaged", [b"caf\xe9 \xff", b"# Voice Craft\n\x00 torn"], ids=["bad-utf8", "nul"])
+def test_a_damaged_voicecraft_with_no_backup_is_left_and_reported(tmp_path: Path, damaged: bytes) -> None:
+    """It is written by hand (#838 3.10 [S218]): never reset, nothing kept aside, a row in the log."""
     persona = _setup_persona(tmp_path)
-    (persona / "voicecraft.md").write_bytes(b"caf\xe9 \xff")  # corrupt, no bak
+    (persona / "voicecraft.md").write_bytes(damaged)
 
     anomalies = walk_persona(persona)
-    voicecraft_anomalies = [a for a in anomalies if a.file == "voicecraft.md"]
-    assert len(voicecraft_anomalies) == 1
-    assert voicecraft_anomalies[0].action == "reset_to_default"
-    assert (persona / "voicecraft.md").read_bytes() == b""
+
+    assert [a.action for a in anomalies if a.file == "voicecraft.md"] == ["alarmed_unrecoverable"]
+    assert (persona / "voicecraft.md").read_bytes() == damaged
+    assert not (persona / "damaged_files").exists()
+    assert "voicecraft.md" in (persona / "heartbeats.log.jsonl").read_text()
+
+
+def test_the_notice_about_voicecraft_stays_closed_until_a_start_and_goes_when_the_file_is_sound(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    persona = tmp_path / "personas" / "bob"
+    persona.mkdir(parents=True)
+    craft = persona / "voicecraft.md"
+    craft.write_bytes(b"caf\xe9")
+    notice = persona / "questions.json"
+
+    def shown() -> list[str]:
+        return [e["why"] for e in question_notice.read(persona)["info"] if e["file"] == "voicecraft.md"]
+
+    walk_persona(persona)
+    (first,) = shown()
+    assert str(craft) in first and "codec can't decode" in first  # the path and what is wrong in it
+    before = notice.read_bytes()
+    walk_persona(persona)
+    run_unreadable_pass(persona)
+    assert notice.read_bytes() == before  # the same words are not written again
+
+    (persona / "question_request_1.json").write_text(
+        json.dumps({"question": "replace", "answer": "close", "files": ["voicecraft.md"]})
+    )
+    run_unreadable_pass(persona)
+    walk_persona(persona)
+    assert shown() == []
+
+    run_unreadable_pass(persona, at_start=True)
+    assert shown() == [first]
+
+    assert cli.main(["health", "check", "--persona", "bob"]) == 2
+    assert "voicecraft.md" in capsys.readouterr().out
+
+    craft.write_text("sound again", encoding="utf-8")
+    run_unreadable_pass(persona)
+    assert shown() == [] and "voicecraft.md" not in question_notice.read(persona)["files"]
+
+
+def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    persona = tmp_path / "personas" / "bob"
+    persona.mkdir(parents=True)
+    craft = persona / "voicecraft.md"
+    craft.write_bytes(b"caf\xe9")
+    walk_persona(persona)
+
+    real = io.open
+
+    def refused(file, *args, **kwargs):
+        if str(file) == str(craft):
+            raise PermissionError(13, "Permission denied")
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", refused)
+    monkeypatch.setattr("builtins.open", refused)
+    run_unreadable_pass(persona)
+
+    notice = question_notice.read(persona)
+    assert notice["files"]["voicecraft.md"]["question"] == "replace" and notice["info"] == []
 
 
 def test_walk_empty_voicecraft_is_not_damaged(tmp_path: Path) -> None:

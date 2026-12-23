@@ -62,7 +62,9 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # Minus one for #838 step 10: protected_memory's own move of a corrupt file aside is gone (the shared heal does it).
 # Plus one for a judge folder that cannot move into damaged_files/: it is renamed beside itself (brain/memory/judge_selftune.py,
 # #838 step 11e, spec 3.10).
-EXPECTED_MARKERS = 22
+# Plus three for a damaged backup zip made new (brain/health/backup_zip.py, #838 step 40, 7.8): the publish of the checked new
+# zip, the moved zip going back after a refused publish, and the checked zip a killed run left taking its empty place.
+EXPECTED_MARKERS = 25
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

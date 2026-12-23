@@ -4,16 +4,19 @@ upload from ``backups/uploads.zip``. Synthetic files in a synthetic persona fold
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
 import os
+import shutil
 import zipfile
 from pathlib import Path
 
 import pytest
 
 from brain import dev_constants
+from brain.health import weekly_backup
 from brain.health.backup_zip import add_to_zip
 from brain.health.daily_copy import run_daily_copies
 from brain.health.weekly_backup import run_weekly_backups
@@ -101,26 +104,341 @@ def test_a_live_conversation_stays_out_of_the_zip(persona: Path) -> None:
     assert _copy(persona, BUFFER_NAME).exists() and not _zip(persona, "conversations.zip").exists()
 
 
-@pytest.mark.parametrize("state", ["a-different-member", "a-truncated-zip"])
-def test_a_zip_that_cannot_take_a_copy_is_left_and_the_copy_stays(persona: Path, state: str) -> None:
+def test_a_zip_that_holds_a_different_member_keeps_it_and_the_copy_stays(persona: Path) -> None:
     _ended_conversation(persona)
     target = _zip(persona, "conversations.zip")
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_BZIP2) as zf:
         zf.writestr("active_conversations/other.jsonl", b"an earlier conversation\n")
-        if state == "a-different-member":
-            zf.writestr(SEGMENT_NAME, b"something else\n")
-    if state == "a-truncated-zip":
-        target.write_bytes(target.read_bytes()[:-30])
-    before = target.read_bytes()
+        zf.writestr(SEGMENT_NAME, b"something else\n")
 
     run_weekly_backups(persona)
 
     assert _copy(persona, SEGMENT_NAME).exists()
     assert "alarmed_unrecoverable" in _actions(persona)
-    if state == "a-truncated-zip":
-        assert target.read_bytes() == before and _copy(persona, BUFFER_NAME).exists()
+    assert _members(persona, "conversations.zip")[SEGMENT_NAME] == b"something else\n"  # neither replaced nor removed
+
+
+# -- a damaged zip is made new (#838 7.8, B55 Q3) -------------------------------
+
+ZIPS = ("uploads", "conversations")
+DAMAGE = ("a-flipped-member", "a-flipped-list", "a-short-list", "cut", "cannot-be-read")
+
+
+def _filled(persona: Path, half: str) -> tuple[Path, dict[str, bytes]]:
+    """A zip of ``half`` holding three members that nothing on the disk has and the members of ``half``'s own files, then one more
+    file to add, so that the next run writes the zip."""
+    target = _zip(persona, f"{half}.zip")
+    only_zip = {f"files/{i}-only-in-the-zip": bytes([i]) * 400 for i in range(1, 4)}
+    add_to_zip(target, [(name, lambda data=data: data) for name, data in only_zip.items()])
+    if half == "uploads":
+        sha = save_image_bytes(persona, PNG, "image/png").sha
+        new = {f"images/{sha}.png": PNG}
     else:
-        assert _members(persona, "conversations.zip")[SEGMENT_NAME] == b"something else\n"
+        _ended_conversation(persona)
+        new = {name: (persona / name).read_bytes() for name in (SEGMENT_NAME,)}
+    return target, only_zip | new
+
+
+def _readable(target: Path) -> dict[str, bytes]:
+    """Every member of ``target`` that can still be read."""
+    found: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(target) as zf:
+            for info in zf.infolist():
+                try:
+                    found[info.filename] = zf.read(info)
+                except Exception:  # noqa: BLE001 - a damaged member
+                    pass
+    except Exception:  # noqa: BLE001 - a damaged list
+        pass
+    return found
+
+
+def _damage(target: Path, damage: str, monkeypatch) -> None:
+    with zipfile.ZipFile(target) as zf:
+        infos, start = zf.infolist(), zf.start_dir
+    if damage == "a-flipped-member":
+        _flip(target, _data_offset(infos[1]))
+    elif damage == "a-flipped-list":
+        _flip(target, start)  # the first entry's signature
+    elif damage == "a-short-list":  # the first entry's extra length: the entries behind it vanish without an error
+        _flip(target, start + 31)
+    elif damage == "cut":
+        target.write_bytes(target.read_bytes()[:-30])
+    else:
+        _refuse_reads(target, monkeypatch, PermissionError(13, "Permission denied"))
+
+
+def _refuse_reads(target: Path, monkeypatch, fault: OSError) -> None:
+    """Every read open of the zip raises ``fault`` for as long as this file is at its place."""
+    real, inode = io.open, target.stat().st_ino
+
+    def open_(file, mode="r", *args, **kwargs):
+        if str(file) == str(target) and "r" in mode and os.stat(file).st_ino == inode:
+            raise fault
+        return real(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", open_)
+    monkeypatch.setattr("builtins.open", open_)
+
+
+def _kept(persona: Path) -> list[Path]:
+    return sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).glob("*/backups/*.zip"))
+
+
+def _rows(persona: Path) -> list[dict]:
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    return [a for line in log.read_text().splitlines() for a in json.loads(line)["anomalies"]]
+
+
+@pytest.mark.large_grid(reason="#838 A-47 and A-48 ask for each damaged zip of both zips", ids=10)
+@pytest.mark.parametrize("damage", DAMAGE)
+@pytest.mark.parametrize("half", ZIPS)
+def test_a_damaged_zip_is_made_new_from_what_still_reads(persona: Path, monkeypatch, half: str, damage: str) -> None:
+    target, members = _filled(persona, half)
+    _damage(target, damage, monkeypatch)
+    old_bytes = None if damage == "cannot-be-read" else target.read_bytes()
+    still = {} if old_bytes is None else _readable(target)
+
+    run_weekly_backups(persona)
+    if damage == "cannot-be-read":  # left for the next weekly run; then it counts as damaged
+        assert _kept(persona) == []
+        assert json.loads((persona / "questions.json").read_text())["files"][f"backups/{half}.zip"]["weekly"] is True
+        run_weekly_backups(persona)
+    run_weekly_backups(persona)
+    run_weekly_backups(persona)
+
+    new = _members(persona, f"{half}.zip")
+    assert still.items() <= new.items()
+    on_disk = set(members) - {name for name in members if name.startswith("files/")}
+    assert on_disk <= set(new)
+    (kept,) = _kept(persona)
+    if old_bytes is not None:
+        assert kept.read_bytes() == old_bytes
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert row["quarantine_path"] == kept.relative_to(persona).as_posix()
+    assert (set(members) - set(new)) <= {name for name in members if name.startswith("files/")}
+    if damage == "a-flipped-member":
+        assert all(name in row["detail"] for name in set(members) - set(new))  # named
+    else:
+        assert "could not be read" in row["detail"]
+    assert _left(target.parent) == sorted({f"{half}.zip"} | {p.name for p in target.parent.glob("*.zip")})
+    assert not target.with_name(f"{target.name}.next").exists()
+
+
+def test_the_daily_step_noting_an_unreadable_zip_is_not_the_first_weekly_run(persona: Path, monkeypatch) -> None:
+    target, _members_before = _filled(persona, "conversations")
+    _refuse_reads(target, monkeypatch, PermissionError(13, "Permission denied"))
+    run_daily_copies(persona)
+
+    run_weekly_backups(persona)
+
+    assert _kept(persona) == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [OSError(errno.ENOSPC, "No space left on device"), OSError(errno.EBUSY, "Device or resource busy")],
+    ids=["full", "held"],
+)
+def test_a_held_zip_or_a_full_disk_changes_nothing(persona: Path, monkeypatch, fault: OSError) -> None:
+    target, _members_before = _filled(persona, "uploads")
+    before = target.read_bytes()
+    _refuse_reads(target, monkeypatch, fault)
+
+    for _ in range(3):
+        run_weekly_backups(persona)
+
+    monkeypatch.undo()
+    assert target.read_bytes() == before and _kept(persona) == []
+    assert "weekly" not in (persona / "questions.json").read_text()
+
+
+def test_a_full_disk_before_a_rebuild_changes_nothing(persona: Path, monkeypatch) -> None:
+    target, _members_before = _filled(persona, "uploads")
+    _damage(target, "a-flipped-member", monkeypatch)
+    before = target.read_bytes()
+    usage = shutil.disk_usage(persona)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage._replace(free=len(before)))
+
+    run_weekly_backups(persona)
+
+    assert target.read_bytes() == before and _kept(persona) == []
+    assert _left(target.parent) == ["uploads.zip"]
+
+
+class _Killed(BaseException):
+    """A killed process: nothing of the code's own handlers runs on it but ``finally``, which a kill would not run either; the
+    checks below hold at the moment it is raised."""
+
+
+def _keep_by(mode: str, monkeypatch) -> None:
+    """How the damaged zip can be set aside: a hard link, a copy where there are none, or only a move."""
+
+    def refused(*_args, **_kwargs):
+        raise OSError(errno.EPERM, "no hard links")
+
+    if mode != "hard-links":
+        monkeypatch.setattr(os, "link", refused)
+    if mode == "move-only":
+        monkeypatch.setattr(weekly_backup, "link_aside", refused)
+
+
+@pytest.mark.large_grid(reason="each way of setting the old zip aside has its own steps to be killed between, in both zips", ids=6)
+@pytest.mark.parametrize("mode", ["hard-links", "copy", "move-only"])
+@pytest.mark.parametrize("half", ZIPS)
+def test_a_rebuild_killed_between_any_two_steps_loses_nothing(persona: Path, monkeypatch, half: str, mode: str) -> None:
+    """At every write, link, copy and rename of a rebuild: every member the old zip still gave is in the zip at its place, in a
+    kept-aside copy or in the checked new file; and the next run ends with all of them in the zip."""
+    target, _members_before = _filled(persona, half)
+    _damage(target, "a-flipped-member", monkeypatch)
+    still = _readable(target)
+    _keep_by(mode, monkeypatch)
+    staged = target.with_name(f"{target.name}.next")
+
+    def held_somewhere() -> None:
+        for name, data in still.items():
+            assert any(_readable(path).get(name) == data for path in [target, staged, *_kept(persona)]), name
+
+    steps: list[str] = []
+    real = {"writestr": zipfile.ZipFile.writestr, "link": os.link, "replace": os.replace}
+
+    def stepping(label: str):
+        def step(*args, **kwargs):
+            held_somewhere()
+            steps.append(label)
+            if len(steps) == kill_at:
+                raise _Killed
+            result = real[label](*args, **kwargs)
+            held_somewhere()
+            return result
+
+        return step
+
+    kill_at = 0
+    untouched = persona.with_name("untouched")
+    shutil.copytree(persona, untouched)
+    while True:
+        kill_at += 1
+        steps.clear()
+        shutil.rmtree(persona)
+        shutil.copytree(untouched, persona)
+        with monkeypatch.context() as patched:
+            patched.setattr(zipfile.ZipFile, "writestr", stepping("writestr"))
+            if mode == "hard-links":
+                patched.setattr(os, "link", stepping("link"))
+            patched.setattr(os, "replace", stepping("replace"))
+            try:
+                run_weekly_backups(persona)
+                break
+            except _Killed:
+                pass
+        held_somewhere()
+        run_weekly_backups(persona)
+        assert still.items() <= _members(persona, f"{half}.zip").items(), steps
+    assert kill_at > len(still)
+
+
+@pytest.mark.parametrize(
+    ("damage", "after"),
+    [("a-flipped-member", 1), ("a-flipped-list", 0)],
+    ids=["while-the-old-members-are-carried", "while-the-disk-is-added"],
+)
+def test_a_stopped_rebuild_leaves_the_old_zip(persona: Path, monkeypatch, damage: str, after: int) -> None:
+    target, _members_before = _filled(persona, "uploads")
+    save_image_bytes(persona, PNG + b"2", "image/png")  # a second file of the disk, so the stop falls between two
+    _damage(target, damage, monkeypatch)
+    before = target.read_bytes()
+    carried: list[int] = []
+    real = zipfile.ZipFile.writestr
+
+    def writestr(zf, *args, **kwargs):
+        real(zf, *args, **kwargs)
+        if zf.mode == "w":  # the rebuild's new file, not the ordinary add's copy
+            carried.append(1)
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", writestr)
+
+    run_weekly_backups(persona, lambda: len(carried) > after - 1 and bool(carried))
+
+    assert target.read_bytes() == before and _kept(persona) == [] and _left(target.parent) == ["uploads.zip"]
+
+
+@pytest.mark.parametrize("mode", ["hard-links", "move-only"])
+def test_a_refused_replace_keeps_the_damaged_zip_in_place_and_keeps_no_second_name(persona: Path, monkeypatch, mode: str) -> None:
+    target, _members_before = _filled(persona, "uploads")
+    _damage(target, "a-flipped-member", monkeypatch)
+    _keep_by(mode, monkeypatch)
+    before = target.read_bytes()
+    real = os.replace
+
+    def refused(src, dst, *args, **kwargs):
+        if str(dst) == str(target) and str(src).endswith(".next"):
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", refused)
+
+    run_weekly_backups(persona)
+
+    assert target.read_bytes() == before and _kept(persona) == []
+
+
+def test_a_damaged_upload_is_put_back_before_its_damaged_zip_is_made_new(persona: Path, monkeypatch) -> None:
+    sha = save_image_bytes(persona, PNG, "image/png").sha
+    run_weekly_backups(persona)
+    target = _zip(persona, "uploads.zip")
+    add_to_zip(target, [("files/only", lambda: b"o" * 400)])
+    with zipfile.ZipFile(target) as zf:
+        _flip(target, _data_offset(zf.getinfo("files/only")))
+    (persona / "images" / f"{sha}.png").write_bytes(b"damaged")
+    save_image_bytes(persona, PNG + b"2", "image/png")
+
+    run_weekly_backups(persona)
+
+    assert (persona / "images" / f"{sha}.png").read_bytes() == PNG
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert "files/only" in row["detail"] and sha not in row["detail"]
+
+
+def test_a_lost_member_that_is_still_on_the_disk_is_not_named(persona: Path) -> None:
+    """A conversation's archive file is still there; its buffer is gone with the conversation."""
+    _ended_conversation(persona)
+    run_weekly_backups(persona)
+    target = _zip(persona, "conversations.zip")
+    with zipfile.ZipFile(target) as zf:
+        offsets = [_data_offset(zf.getinfo(name)) for name in (BUFFER_NAME, SEGMENT_NAME)]
+    for offset in offsets:
+        _flip(target, offset)
+    _ended_conversation(persona, "sess_two")
+
+    run_weekly_backups(persona)
+
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert BUFFER_NAME in row["detail"] and SEGMENT_NAME not in row["detail"]
+
+
+def test_no_flipped_byte_loses_a_member_without_saying_so(persona: Path, monkeypatch) -> None:
+    """Every byte of a small zip in turn: after one run that adds a file, each old member is either still given or named."""
+    target = _zip(persona, "uploads.zip")
+    add_to_zip(target, [("files/a", lambda: b"a" * 8), ("files/b", lambda: b"b" * 8)])
+    whole = target.read_bytes()
+    sha = save_image_bytes(persona, PNG, "image/png").sha
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    for offset in range(len(whole)):
+        target.write_bytes(whole)
+        _flip(target, offset)
+        log.unlink(missing_ok=True)
+
+        run_weekly_backups(persona)
+
+        new = _readable(target)
+        said = log.read_text() if log.exists() else ""
+        for name, data in (("files/a", b"a" * 8), ("files/b", b"b" * 8)):
+            # named as the list has it, which the flip may have changed
+            assert new.get(name) == data or "lost from the backup: " in said or "could not be read" in said, (offset, name)
+        assert f"images/{sha}.png" in new or "io_fault" in said, offset
+        shutil.rmtree(persona / dev_constants.DAMAGED_FILES_DIRNAME, ignore_errors=True)
 
 
 def _left(folder: Path) -> list[str]:
