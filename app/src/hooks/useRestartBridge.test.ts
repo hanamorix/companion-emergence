@@ -469,6 +469,37 @@ describe("useRestartBridge: a new bridge (#456)", () => {
     expect(result.current.errorDetail).toBeNull();
   });
 
+  it.each([
+    ["the normal start", false],
+    ["the forced restart's start", true],
+  ])("(#838) a database found damaged right after %s succeeded is waited for, not a failed restart", async (_name, forced) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    w.alive = forced ? "alive" : "gone";
+    w.health = false;
+    const m = mocks();
+    let noted = false;
+    vi.spyOn(damageNote, "readDamageNote").mockImplementation(async () => (noted ? { databases: ["memories.db"] } : null));
+    // The first start succeeds and the damage is found before /health answers; the start after it ends healthy.
+    const found = async () => {
+      if (noted) w = fresh(); // the start after the repair: a bridge that answers
+      noted = true;
+    };
+    if (forced) {
+      m.force.mockImplementation(async () => {
+        w = { ...fresh(), alive: "gone", health: false };
+        await found();
+      });
+    }
+    m.start.mockImplementation(found);
+    const { result } = renderHook(() => useRestartBridge(PERSONA, "bridge_down"));
+    const run = startRestart(() => result.current.restart());
+    await advance(TIMEOUT_HEALTH_MS * 2);
+    expect(m.start).toHaveBeenCalledTimes(forced ? 1 : 2);
+    await expect(run.done()).resolves.toBe(true);
+    expect(result.current.errorDetail).toBeNull();
+  });
+
   it("(#838) a service whose start ends on a damaged database is not a failed restart", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(T0);

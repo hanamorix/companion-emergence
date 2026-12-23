@@ -1,6 +1,8 @@
 /**
- * The damage note (#838 spec 8.5): while a database is damaged and being repaired the bridge is off, so the app reads the
- * note from the persona folder through Rust (`read_damage_note`).
+ * What the window shows of damaged files (#838 spec 6.5, 8.5): the damage note while a database is repaired, the question
+ * whether backups may be put over files that cannot be read, and what a yes could not do. The bridge may be off (it is
+ * during a repair, and it cannot start on some unreadable files), so the app reads the persona folder through Rust
+ * (`read_damage_note`), and an answer is a file it leaves there for the brain.
  *
  * Its own module, not bridge.ts: appConfig.ts and the components read it, and it asks no bridge.
  */
@@ -12,15 +14,58 @@ export interface DamageNote {
   databases: string[];
 }
 
-/** The note, or null when there is none. A call that fails or answers something else (browser dev) is null too: the
- *  window then behaves as it does with no note. */
-export async function readDamageNote(persona: string): Promise<DamageNote | null> {
+export interface DamageNotices {
+  damage: DamageNote | null;
+  /** The files to ask about, in one question. */
+  ask: string[];
+  info: { file: string; why: string }[];
+}
+
+export const NO_NOTICES: DamageNotices = { damage: null, ask: [], info: [] };
+
+/** The notices. A call that fails or answers something else (browser dev) is none: nothing is shown or asked. */
+export async function readDamageNotices(persona: string): Promise<DamageNotices> {
   try {
-    const note = await invoke<DamageNote | null>("read_damage_note", { persona });
-    return Array.isArray(note?.databases) ? note : null;
+    const read = await invoke<DamageNotices>("read_damage_note", { persona });
+    return {
+      damage: Array.isArray(read?.damage?.databases) ? read.damage : null,
+      ask: Array.isArray(read?.ask) ? read.ask : [],
+      info: Array.isArray(read?.info) ? read.info : [],
+    };
   } catch {
-    return null;
+    return NO_NOTICES;
   }
+}
+
+/** The damage note, or null when there is none. */
+export async function readDamageNote(persona: string): Promise<DamageNote | null> {
+  return (await readDamageNotices(persona)).damage;
+}
+
+/** Leave one answer for the brain: yes or no for exactly the files shown, or close for an information entry. */
+export async function answerQuestion(persona: string, answer: "yes" | "no" | "close", files: string[]): Promise<void> {
+  await invoke("write_question_answer", { persona, answer, files });
+}
+
+/** PLACEHOLDER WORDING (#838, I10), these three and the buttons Yes, No and Close. */
+export function questionMessage(files: string[]): string {
+  return `[placeholder] ${files.length} file(s) cannot be read. Put the newest backup of each in its place?`;
+}
+
+/** The sentences a question carries when a database is on its list; a yes stops the app for the repair. */
+export function databaseWarnings(files: string[]): string[] {
+  const warnings: string[] = [];
+  if (files.some((file) => file.endsWith(".db"))) {
+    warnings.push("[placeholder] Yes stops the app while a database is repaired.");
+  }
+  if (files.some((file) => file === "memories.db" || file === "hebbian.db")) {
+    warnings.push("[placeholder] memories.db and hebbian.db are put back together.");
+  }
+  return warnings;
+}
+
+export function infoMessage({ file, why }: { file: string; why: string }): string {
+  return `[placeholder] ${file}: ${why}`;
 }
 
 /** PLACEHOLDER WORDING (#838, I10): the owner writes the text at the end of the build. */

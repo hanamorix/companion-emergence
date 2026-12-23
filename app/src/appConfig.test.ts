@@ -171,7 +171,7 @@ describe("ensureBridgeRunning: a database repair (#838 spec 8.5)", () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_bridge_credentials") return { port: 41001, auth_token: "tok" };
       if (cmd === "ensure_bridge_running") throw failure;
-      if (cmd === "read_damage_note") return noted ? { databases: ["memories.db"] } : null;
+      if (cmd === "read_damage_note") return { damage: noted ? { databases: ["memories.db"] } : null, ask: [], info: [] };
       return undefined;
     });
     vi.stubGlobal(

@@ -157,8 +157,8 @@ export function Toggle({ enabled, label, onChange, disabled }: ToggleProps) {
 }
 
 /** One small status box for a notice the window shows (the tunables notice, the rebuild notice, the memory-model download
- *  notice, the database repair notice). It has no state and no button: a notice shown here cannot be closed, it goes when
- *  what it reports is gone. */
+ *  notice, the notices about damaged files). It has no state of its own: it goes when its caller stops rendering it, and
+ *  what can be closed or answered carries its own buttons. */
 export function NoticeBox({ testId, children }: { testId: string; children: React.ReactNode }) {
   return (
     <div

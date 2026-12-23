@@ -279,7 +279,8 @@ function BridgeErrorScreen({
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
-          justifyContent: "center",
+          justifyContent: "safe center", // the top stays reachable when the notices below make it scroll
+          overflowY: "auto",
           gap: 14,
           width: "100vw",
           height: "100vh",
@@ -318,6 +319,10 @@ function BridgeErrorScreen({
           <BootButton onClick={onOpenAnyway}>Open degraded</BootButton>
           <BootButton onClick={onRunSetup}>Re-run setup</BootButton>
           <BootButton onClick={() => void copyDiagnostics()}>Copy diagnostics</BootButton>
+        </div>
+        {/* #838: a file that cannot be read can be what keeps the bridge from starting; a yes is followed by a Retry. */}
+        <div style={{ width: "100%", maxWidth: 460 }}>
+          <DamageNotice persona={persona} onYes={onRetry} />
         </div>
         {logPath && (
           <div style={{ marginTop: 16, fontSize: 11, color: "var(--mauve)", textAlign: "left", maxWidth: 460 }}>

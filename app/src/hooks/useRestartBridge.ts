@@ -414,10 +414,17 @@ async function forced(persona: string, skipHardExitRequest: boolean, start = tru
     return false;
   }
   if (!start) return true;
+  return startedHealthy(persona); // the call above returned only once the start did: nothing left to show
+}
+
+/** The /health wait after a start that succeeded. A damage note here means damage was found since (#838): the bridge is
+ *  off for the repair, so the normal start, which waits for it. */
+async function startedHealthy(persona: string): Promise<boolean> {
   transition("waiting_for_health");
   try {
-    await pollHealth(persona); // the call above returned only once the start did: nothing left to show
+    await pollHealth(persona);
   } catch {
+    if (await readDamageNote(persona)) return startFresh(persona);
     setShared({ errorDetail: FAILED_USER_MESSAGE });
     return false;
   }
@@ -456,14 +463,7 @@ async function startFresh(persona: string): Promise<boolean> {
   } finally {
     endEngineProgress(started);
   }
-  transition("waiting_for_health");
-  try {
-    await pollHealth(persona);
-  } catch {
-    setShared({ errorDetail: FAILED_USER_MESSAGE });
-    return false;
-  }
-  return true;
+  return startedHealthy(persona);
 }
 
 /** A pre-PR bridge (j, l): the old request, today's short wait, then the kill (with its tree) and (``start``) the

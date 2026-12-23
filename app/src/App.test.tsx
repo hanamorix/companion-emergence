@@ -489,7 +489,7 @@ describe("App database repair notice (#838)", () => {
   beforeEach(() => {
     noted = true;
     vi.mocked(invoke).mockImplementation(async (cmd) =>
-      cmd === "read_damage_note" && noted ? { databases: ["memories.db"] } : undefined,
+      cmd === "read_damage_note" && noted ? { damage: { databases: ["memories.db"] }, ask: [], info: [] } : undefined,
     );
     readAppConfig.mockReset().mockResolvedValue(baseConfig("nell"));
     writeAppConfig.mockReset().mockResolvedValue(undefined);
@@ -519,6 +519,18 @@ describe("App database repair notice (#838)", () => {
     noted = false;
     await vi.advanceTimersByTimeAsync(6000);
     await waitFor(() => expect(screen.queryByTestId("damage-notice")).toBeNull());
+  });
+
+  it("asks on the launch-failed screen, and a yes is followed by a Retry", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === "read_damage_note" ? { damage: null, ask: ["persona_config.json"], info: [] } : undefined,
+    );
+    ensureBridgeRunning.mockReset().mockRejectedValue(new Error("supervisor start failed (exit 1): cannot read"));
+    brainOverlayStatus.mockResolvedValue({ active_commit: null, confirmed: true, undo: "revert" });
+    render(<App />);
+    await screen.findByText(/Brain startup needs attention/);
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(ensureBridgeRunning).toHaveBeenCalledTimes(2));
   });
 });
 
