@@ -28,7 +28,8 @@ Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
 - a second repair process spawned while the first was still waiting keeps waiting until the note is gone;
 - a note that names several groups restores the good ones again at each repair process started while another one stays (no
-  verified copy, a folder in the way, or a failure), and keeps another set of files each time; its own retries do not;
+  verified copy, a folder in the way, or a failure; the window's watchdog starts one too when it restarts a crashed bridge),
+  and keeps another set of files each time; its own retries do not;
 - a repair that replayed nothing, killed after both renames and before the logs are kept aside, together with a note that no
   longer parses, leaves the old logs, and the next open finds the database behind its log and repairs it once more;
 - a process whose run record could not be written is neither ended nor waited for (S39).

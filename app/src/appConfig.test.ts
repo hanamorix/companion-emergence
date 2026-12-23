@@ -189,6 +189,7 @@ describe("ensureBridgeRunning: a database repair (#838 spec 8.5)", () => {
     const { resetBridgeCredentialCache } = await import("./bridge");
     resetBridgeCredentialCache();
     healthy = false;
+    noteState = undefined;
     vi.useFakeTimers();
     vi.stubEnv("DEV", false);
   });
@@ -209,7 +210,6 @@ describe("ensureBridgeRunning: a database repair (#838 spec 8.5)", () => {
     noteState = "cannot_be_read_or_fixed";
     await vi.advanceTimersByTimeAsync(60_000);
     await expect(caught).resolves.toBe(EXIT_1);
-    noteState = undefined;
   });
 
   it.each([

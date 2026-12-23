@@ -1076,7 +1076,10 @@ def _start_change_recording(
         _report_database(db_path, exc, "the open fails")
         raise
     log_path = _change_log_path(db_path)
-    log_there = dry_reads is None or _is_there(log_path)
+    try:
+        log_there = dry_reads is None or stat_path(log_path) is not None
+    except OSError:  # it cannot be told: a dry run then attaches nothing, so nothing can be made
+        log_there = False
     if log_there:
         _attach_log(conn, db_path, move_unusable=dry_reads is None)
     finding = _compare_change_counter(conn, db_path, log_path, dry_reads=dry_reads)
@@ -1091,14 +1094,6 @@ def _start_change_recording(
     if short and _attached_log(conn) is not None:
         _make_copy_due(db_path.parent)
     return True
-
-
-def _is_there(path: Path) -> bool:
-    """Whether something is at ``path``; False when that cannot be told."""
-    try:
-        return stat_path(path) is not None
-    except OSError:
-        return False
 
 
 def _hand_over(

@@ -1,9 +1,10 @@
 """The memory heal's one-time marker (#784 A4 item 2).
 
 The loader's memory heal (`persona_loader._heal_referenced_but_unregistered`) scans every active memory for a feeling name her
-vocabulary lacks. Since #803 every memory write checks its names, so a new orphan name cannot appear; only a vocabulary file that
-was reset, rebuilt or repaired can lose names. So the heal runs once, writes this marker, and later loads skip it. Every rebuild or
-repair of the file deletes the marker, so the next store-carrying load heals again.
+vocabulary lacks. Since #803 every memory write checks its names, so a new orphan name appears only where a file that was reset,
+rebuilt, repaired or replaced lost names, or where memories are restored with their names unchecked (`nell recover`, the
+add-back). So the heal runs once, writes this marker, and later loads skip it. Each of those deletes the marker, so the next
+store-carrying load heals again.
 
 The marker lives in `<persona>/cadence/vocab_heal_final.json`: `{"healed_at": <iso>, "healed": <n>}`. A marker that cannot be read
 counts as absent (the heal runs again, which costs only a scan). Unknown fields are ignored, so an older brain can read a newer one.

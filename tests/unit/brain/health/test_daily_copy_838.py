@@ -386,6 +386,8 @@ SUMMARY, FIRST, SECOND, THIRD = _said("summary", "so far 1"), _said("user", "tur
         pytest.param((FIRST, SECOND), (THIRD,), (SUMMARY,), 0, id="a-late-message-after-a-rollover"),
         # folded: the summary of the copy is archived, but the file held a later one, which is lost
         pytest.param((SUMMARY, FIRST), (SECOND,), (), 1, id="a-later-summary-lost"),
+        pytest.param((FIRST, SECOND), (THIRD,), (), 1, id="a-summary-the-app-did-not-move"),
+        pytest.param((FIRST, SECOND), (THIRD, BAD), (SUMMARY,), 1, id="a-damaged-line-in-the-new-file"),
     ],
 )
 def test_a_summary_put_back_is_reported_only_when_something_was_lost(persona, archived, live, successor, rows):
