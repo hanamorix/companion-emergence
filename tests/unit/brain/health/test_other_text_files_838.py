@@ -821,7 +821,7 @@ def test_a_sound_judge_is_never_set_aside(
     if case == "safetensors-no-memory":
         monkeypatch.setattr(judge_lora, "safetensors_damage", no_memory)
     elif case == "json-no-memory":
-        monkeypatch.setattr(judge_lora, "read_json", no_memory)
+        monkeypatch.setattr(judge_lora, "parse_json_bytes", no_memory)
     before = _tree(root)
     _daily_loads(store, monkeypatch, {"no-memory": MemoryError, "no-library": ImportError}.get(case, RuntimeError))
     for _step in range(2):

@@ -49,12 +49,12 @@ from typing import Any, Literal, NamedTuple
 
 from brain import tunables
 from brain.health import question_notice
-from brain.health.json_io import JsonFileError, Recovery, read_json, read_text_result
+from brain.health.json_io import read_text_result
 from brain.health.report import report_io_fault
 from brain.health.unreadable import read_fault
 from brain.memory.relevance_judge import label_for_score
-from brain.utils.atomic_write import save_with_backup_text
-from brain.utils.file_ops import list_dir, safetensors_damage, stat_path
+from brain.utils.atomic_write import BadContentError, parse_json_bytes, save_with_backup_text
+from brain.utils.file_ops import list_dir, read_bytes_stat, safetensors_damage, stat_path
 from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
@@ -448,15 +448,13 @@ def checkpoint_damage(folder: str | Path, *, contents: bool = True) -> str | Non
     for name in names:
         try:
             if name in _CHECKPOINT_JSON:
-                # muted: the judge has one entry in the notice, under its pointer (B45)
-                with question_notice.muted():
-                    read_json(folder / name, recover=Recovery.RAISE)  # json-io: ok -- #838 3.10: the raise is the verdict
+                # the shared byte read and JSON check, which repair, write and note nothing
+                parse_json_bytes(read_bytes_stat(folder / name)[0])
             elif _SAFETENSORS_WEIGHTS.fullmatch(name) and safetensors_damage(folder / name) is not None:
                 return name
-        except JsonFileError as exc:  # json-io: ok -- #838 3.10: the caller sets the judge aside
-            if exc.kind not in ("io", "missing"):
-                return name
-        except Exception:  # noqa: BLE001 - #838 B50: only the three kinds above are damage
+        except BadContentError:  # json-io: ok -- #838 3.10: the caller sets the judge aside
+            return name
+        except Exception:  # noqa: BLE001  # json-io: ok -- #838 B50: only the three kinds above are damage
             logger.warning("checkpoint_damage: %s was not checked", folder / name, exc_info=True)
     return None
 
