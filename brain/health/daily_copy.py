@@ -401,7 +401,7 @@ def ghost_is_work(persona_dir: Path, sid: str) -> bool:
     anything. An emptied buffer with a copy is the daily step's, so it does not make the clean-up due at every idle pass."""
     copy = stat_path(persona_dir / dev_constants.BACKUPS_DIRNAME / ACTIVE_FOLDER / f"{sid}.jsonl")
     live = stat_path(persona_dir / ACTIVE_FOLDER / f"{sid}.jsonl")
-    return copy is None or copy.size == 0 or (live is not None and live.size > 0)
+    return copy is None or (copy.is_file and copy.size == 0) or (live is not None and live.size > 0)
 
 
 def daily_copy(
@@ -424,8 +424,10 @@ def daily_copy(
     relative = _relative(persona_dir, path)
     copy = persona_dir / dev_constants.BACKUPS_DIRNAME / relative
     copy_st, live_st = stat_path(copy), stat_path(path)
-    if copy_st is not None and live_st is not None and (live_st.size, live_st.mtime_ns) == (copy_st.size, copy_st.mtime_ns):
-        return True
+    # unchanged: two files of one size and time. Windows gives a folder size 0, and a folder in a file's place is never unchanged.
+    if copy_st is not None and live_st is not None and copy_st.is_file and live_st.is_file:
+        if (live_st.size, live_st.mtime_ns) == (copy_st.size, copy_st.mtime_ns):
+            return True
     live = None
     if live_st is not None:
         data, key = read_bytes_stat(path)  # the bytes judged are the bytes copied; the time is the one they were read at
