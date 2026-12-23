@@ -10,15 +10,20 @@ Synthetic names only.
 
 from __future__ import annotations
 
+import builtins
+import io
 import json
 from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from brain import dev_constants
 from brain.health.json_io import JsonFileError
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
-from brain.recovery.engine import run_recovery
+from brain.recovery.engine import preflight_recovery, run_recovery
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
 pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
@@ -62,6 +67,24 @@ def _corrupt_copies(p):
     """The bytes of every damaged copy the heal left: beside the manifest (the old naming) or under damaged_files/."""
     found = [*p.glob("source-manifest.json.corrupt-*"), *(p / "damaged_files").glob("*/source-manifest.json")]
     return [c.read_bytes() for c in sorted(found)]
+
+
+@pytest.mark.parametrize("call", [lambda p: run_recovery(p, source_dir=None, dry_run=True),
+                                  lambda p: preflight_recovery(p, source_dir=None)], ids=["dry-run", "preflight"])
+def test_a_look_at_what_recovery_would_do_notes_no_unreadable_file(tmp_path, call):
+    p = _persona(tmp_path)
+    (p / "forgotten_memories.jsonl").write_bytes(b"{}\n")
+    real = builtins.open
+
+    def locked(file, *args, **kwargs):
+        if not isinstance(file, int) and Path(file).name == "forgotten_memories.jsonl":
+            raise PermissionError(13, "locked", str(file))
+        return real(file, *args, **kwargs)
+
+    with patch.object(builtins, "open", locked), patch.object(io, "open", locked), pytest.raises(OSError):
+        call(p)
+
+    assert not (p / dev_constants.QUESTION_NOTICE_FILENAME).exists()
 
 
 def test_an_unreadable_manifest_aborts_recovery_before_anything_changes(tmp_path):

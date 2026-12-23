@@ -262,6 +262,24 @@ def test_a_dry_run_reads_the_merge_writes_nothing_and_a_yes_repairs(tmp_path: Pa
     assert ids(json.loads(path.read_bytes())) == ["e1", "e2", "e3"]
 
 
+def test_a_dry_run_does_not_merge_backups_for_a_main_it_could_not_read(tmp_path: Path, monkeypatch):
+    path = _write(tmp_path, _ALL, (doc("e1", 5),))  # the one backup needs a repair itself, so no copy passes the whole check
+    real = json_io.read_bytes_stat
+
+    def locked(p):
+        if p == path:
+            raise PermissionError(13, "locked", str(p))
+        return real(p)
+
+    monkeypatch.setattr(json_io, "read_bytes_stat", locked)
+    reads = json_io.DryRunReads(tmp_path)
+
+    interests, _ = _load(tmp_path, dry_reads=reads)
+
+    assert "e1" not in [i.id for i in interests.interests]
+    assert [(d.path, d.state, d.copy) for d in reads.damaged] == [(path, "unreadable", None)]
+
+
 # --------------------------------------------------------------------------------------------------
 # A-70: the row
 # --------------------------------------------------------------------------------------------------

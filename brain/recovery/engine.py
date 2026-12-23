@@ -4,7 +4,7 @@ from __future__ import annotations
 import shutil
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +12,7 @@ from pathlib import Path
 from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.forgetting import graveyard
+from brain.health import question_notice
 from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
@@ -167,7 +168,8 @@ def run_recovery(
     started = time.monotonic()
     if source_dir is not None and source_dir.resolve() == persona_dir.resolve():
         raise ValueError("--from must not be the persona being recovered")
-    plan = _build_restore_plan(persona_dir, source_dir=source_dir, dry_reads=DryRunReads.of(dry_run, None, persona_dir))
+    with question_notice.muted() if dry_run else nullcontext():  # a dry run notes no unreadable file either
+        plan = _build_restore_plan(persona_dir, source_dir=source_dir, dry_reads=DryRunReads.of(dry_run, None, persona_dir))
     if dry_run:
         return RecoveryReport(
             persona=persona_dir.name, mode=plan.mode,
@@ -243,7 +245,8 @@ def run_recovery(
 
 def preflight_recovery(persona_dir: Path, *, source_dir: Path | None) -> dict:
     """Pure read — what recovery WOULD do. Used by the wizard preflight."""
-    plan = _build_restore_plan(persona_dir, source_dir=source_dir, read_only=True)
+    with question_notice.muted():
+        plan = _build_restore_plan(persona_dir, source_dir=source_dir, read_only=True)
     return {
         "mode": plan.mode,
         "missing": len(plan.missing) + len(plan.missing_summaries),

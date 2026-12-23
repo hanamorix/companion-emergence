@@ -1007,7 +1007,8 @@ def _read_dry(
     with question_notice.muted():
         walk = _walk(path, kind)
         merged = None
-        if kind.shape is not None and (walk.main == "damaged" or walk.source is None):
+        # no merge for a main that could not be read: a real run reports the fault and repairs nothing
+        if kind.shape is not None and walk.main != "unreadable" and (walk.main == "damaged" or walk.source is None):
             live = None
             if walk.main == "damaged":
                 try:

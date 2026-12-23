@@ -11,7 +11,6 @@ brain/body/energy_inputs.py::skip::3   # held: #838 level 2
 brain/bridge/call_counter.py::skip::3   # held: #838 level 2
 brain/bridge/cli_throttle.py::recover:seed_last_message_from_active_conversations::1   # held: #838 level 2
 brain/bridge/cli_throttle.py::skip::1   # held: #838 level 2
-brain/bridge/persona_state.py::skip::1   # held: #838 level 2
 brain/bridge/server.py::skip::2   # held: #838 level 2
 brain/bridge/shutdown_progress.py::skip::1   # held: #838 level 2
 brain/bridge/supervisor.py::skip::1   # held: #838 level 2
@@ -21,7 +20,6 @@ brain/emotion/vocabulary_file.py::recover:_note_written_key::1   # held: #838 le
 brain/emotion/vocabulary_file.py::recover:_transact::1   # held: #838 level 2
 brain/emotion/vocabulary_file.py::recover:remove_core_entries::1   # held: #838 level 2
 brain/emotion/vocabulary_file.py::skip::2   # held: #838 level 2
-brain/felt_time/__init__.py::skip::1   # held: #838 level 2
 brain/felt_time/chat_log.py::skip::1   # held: #838 level 2
 brain/files/protected_memory.py::skip::3   # held: #838 level 2
 brain/health/soul_candidate_repair.py::skip::1   # held: #838 level 2
