@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import shutil
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +63,7 @@ from brain.health.json_io import (
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.migrator.install_swap import (
+    install_build,
     install_over,
     output_build,
     refuse_if_in_use,
@@ -232,33 +232,20 @@ def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
     lock_path = _migrate_lock_path(lock_target)
     lock_fd = _acquire_migrate_lock(lock_path)
     try:
-        with output_build(args.output_dir) if args.output_dir is not None else nullcontext() as build:
+        if args.output_dir is None:
+            if lock_target.exists() and not args.force:
+                raise FileExistsError(f"Persona directory already exists: {lock_target}. Pass --force to back up and overwrite.")
+            refuse_if_in_use(lock_target)  # #754: before any work; install_over checks again at the swap
+        with output_build(args.output_dir) if args.output_dir is not None else install_build(lock_target) as build:
             return _migrate_emergence_kit_locked(args, build)
     finally:
         _release_migrate_lock(lock_path, lock_fd)
 
 
-def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, build: Path | None) -> MigrationReport:
-    """Migration body. ``build`` is the `--output` run's work folder, None for an install."""
+def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, work_dir: Path) -> MigrationReport:
+    """Migration body, writing into ``work_dir``, a new, empty build folder."""
     started = time.monotonic()
-
-    if build is not None:
-        work_dir = build
-        finalise_target: Path | None = None
-    else:
-        assert args.install_as is not None
-        final_dir = get_persona_dir(args.install_as)
-        if final_dir.exists() and not args.force:
-            raise FileExistsError(
-                f"Persona directory already exists: {final_dir}. "
-                "Pass --force to back up and overwrite."
-            )
-        refuse_if_in_use(final_dir)  # #754: before any work; install_over checks again at the swap
-        work_dir = final_dir.with_name(f"{args.install_as}.new")
-        if work_dir.exists():
-            shutil.rmtree(work_dir)
-        work_dir.mkdir(parents=True)
-        finalise_target = final_dir
+    finalise_target = None if args.install_as is None else get_persona_dir(args.install_as)
 
     memories_path = _kit_memory_file(args.input_dir) or args.input_dir
     with stops_import(memories_path):

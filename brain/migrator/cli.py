@@ -5,10 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sqlite3
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +20,7 @@ from brain.memory.store import MemoryStore
 from brain.migrator.install_swap import (
     OutputRefused,
     PersonaInUseError,
+    install_build,
     install_over,
     output_build,
     refuse_if_in_use,
@@ -154,7 +153,11 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
     was_owner = _vocabulary.is_bridge_owner()
     _vocabulary.set_bridge_owner(True)
     try:
-        with output_build(args.output_dir) if args.output_dir is not None else nullcontext() as build:
+        if args.output_dir is None:
+            if lock_target.exists() and not args.force:
+                raise FileExistsError(f"Persona directory already exists: {lock_target}. Pass --force to back up and overwrite.")
+            refuse_if_in_use(lock_target)  # #754: before any work; install_over checks again at the swap
+        with output_build(args.output_dir) if args.output_dir is not None else install_build(lock_target) as build:
             report = _run_migrate_locked(args, reader, build)
         print(format_report(report))  # after the swap: a refused run prints only its refusal (#754 review)
         return report
@@ -163,27 +166,9 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
         _release_migrate_lock(lock_path, lock_fd)
 
 
-def _run_migrate_locked(args: MigrateArgs, reader: OGReader, build: Path | None) -> MigrationReport:
-    """Migration body — runs under the migrate lock. ``build`` is the `--output` run's work folder, None for an install."""
-    # Determine the write directory.
-    if build is not None:
-        work_dir = build
-        finalise_target: Path | None = None
-    else:
-        assert args.install_as is not None
-        final_dir = get_persona_dir(args.install_as)
-        if final_dir.exists() and not args.force:
-            raise FileExistsError(
-                f"Persona directory already exists: {final_dir}. "
-                "Pass --force to back up and overwrite."
-            )
-        refuse_if_in_use(final_dir)  # #754: before any work; install_over checks again at the swap
-        # Write to <name>.new alongside the final dir for atomic rename.
-        work_dir = final_dir.with_name(f"{args.install_as}.new")
-        if work_dir.exists():
-            shutil.rmtree(work_dir)
-        work_dir.mkdir(parents=True)
-        finalise_target = final_dir
+def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> MigrationReport:
+    """Migration body — runs under the migrate lock and writes into ``work_dir``, a new, empty build folder."""
+    finalise_target = None if args.install_as is None else get_persona_dir(args.install_as)
 
     started = time.monotonic()
     not_read: list[LeftOut] = []
@@ -197,8 +182,8 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, build: Path | None)
     # brain/cli.py). The migrator acts as the owner of this work folder: a fresh `<name>.new` (the install path refused a persona in
     # use before any work) or the new folder of an `--output` run, which no bridge serves. It writes the new persona's first vocabulary file
     # through the shared function, so the memories created below are checked against that file and a new name is added, not
-    # discarded. The folder is always empty here (`output_build` makes it, and `<name>.new`
-    # is removed and re-created), so the file never exists yet. `add` writes no file when no name is accepted (a source with only
+    # discarded. The folder is always empty here (`output_build` or `install_build` made it
+    # new), so the file never exists yet. `add` writes no file when no name is accepted (a source with only
     # core feelings), and refuses core feelings, which the framework holds.
     # `vocabulary_emotions_migrated` counts the entries written (0 when the file could not be written; the entries that were written
     # when only some names failed).

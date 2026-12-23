@@ -393,7 +393,9 @@ def test_a_good_run_keeps_what_was_there(tmp_path, monkeypatch, capsys, what, so
     assert not (out / "voice.md").exists()
     assert _snapshot(neighbour) == beside
     assert sorted(p.name for p in out.parent.iterdir()) == sorted(["carol", "carol.new", *(b.name for b in backups)])
-    said = capsys.readouterr().out
+    printed = capsys.readouterr()
+    assert all(str(b) in printed.err for b in backups)  # the person is told where the old folder went
+    said = printed.out
     if (out / "migration-report.md").exists():
         said += (out / "migration-report.md").read_text(encoding="utf-8")
     assert "carol.new-" not in said  # the report's commands name the output folder

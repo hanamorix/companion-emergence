@@ -114,13 +114,38 @@ def refuse_output(out: Path, input_dir: Path, force: bool) -> None:
 
 
 @contextmanager
+def _dropped_if_stopped(build: Path) -> Iterator[None]:
+    """Remove ``build`` when the block ends with an error: a stopped import leaves no half-built folder. A swap refused
+    because the persona is in use keeps it: the build is finished (#754)."""
+    try:
+        yield
+    except PersonaInUseError:
+        raise
+    except BaseException:
+        # A build folder that cannot be removed stays behind; the error that stopped the run is the one raised.
+        with suppress(OSError):
+            file_ops.delete_tree(build)
+        raise
+
+
+@contextmanager
+def install_build(final_dir: Path) -> Iterator[Path]:
+    """The `<name>.new` folder an install builds in: whatever was there is cleared, and it is removed if the import stops."""
+    build = final_dir.with_name(f"{final_dir.name}.new")
+    file_ops.delete_tree(build)
+    file_ops.make_new_dir(build)
+    with _dropped_if_stopped(build):
+        yield build
+
+
+@contextmanager
 def output_build(out: Path) -> Iterator[Path]:
     """A new, empty folder beside ``out`` to build an `--output` run in. When the block ends without an error it is put at
     ``out`` by `install_over`, which keeps what was there as `<name>.backup-<time>`; after any other end it is removed and
     ``out`` is as it was. The name is new at each run, so a folder that was there before is never cleared."""
     build = out.with_name(f"{out.name}.new-{uuid.uuid4().hex[:8]}")
     file_ops.make_new_dir(build)
-    try:
+    with _dropped_if_stopped(build):
         yield build
         if file_ops.stat_path(out) is not None and not file_ops.list_dir(out):
             file_ops.remove_empty_dir(out)  # an empty output folder needs no backup beside it
@@ -128,11 +153,6 @@ def output_build(out: Path) -> Iterator[Path]:
             install_over(out, build)
         except PersonaInUseError as exc:  # a lock taken during the run; its own words speak of an installed persona
             raise OutputRefused(_output_in_use(out)) from exc
-    except BaseException:
-        # A build folder that cannot be removed stays behind; the error that stopped the run is the one raised.
-        with suppress(OSError):
-            file_ops.delete_tree(build)
-        raise
 
 
 class PersonaInUseError(RuntimeError):
@@ -210,4 +230,6 @@ def install_over(final_dir: Path, work_dir: Path) -> Path | None:
     finally:
         if fd is not None:
             release_lock(backup, fd)
+    # PLACEHOLDER WORDING (#838): the final text is the owner's. On stderr, apart from a `--json` report.
+    print(f"What was at {final_dir} is kept at {backup}.", file=sys.stderr)
     return backup

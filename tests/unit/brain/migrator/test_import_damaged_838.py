@@ -4,6 +4,7 @@ and says the import is incomplete. No byte of a source folder changes in any cas
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import sys
 from functools import partial
@@ -73,6 +74,7 @@ def _assert_stopped(home: Path, capsys, code: int, named: str) -> None:
     assert code == 1
     assert named in err and "Nothing was installed." in err and "Traceback" not in err
     assert not (home / "personas" / "bob").exists()
+    assert not (home / "personas" / "bob.new").exists()  # no half-built folder
 
 
 @pytest.mark.parametrize(
@@ -324,6 +326,34 @@ def _install(src: Path) -> Path:
         conn.close()
     _put(src / "persona_config.json", {"user_name": "Bob"})
     return src
+
+
+@pytest.mark.parametrize("left", ["closed", "wal-and-shm"])
+def test_reading_another_installs_databases_leaves_its_folder_as_it_is(tmp_path, home, capsys, left):
+    """The app's databases are in WAL mode: a plain read-only open would make their `-wal` and `-shm`, or rewrite a left
+    `-shm`."""
+    made = _install(tmp_path / "made")
+    src = tmp_path / "other"
+    conns = [sqlite3.connect(made / name) for name in ("memories.db", "hebbian.db")]
+    for conn, table in zip(conns, ("memories", "hebbian_edges"), strict=True):
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(f"INSERT INTO {table} VALUES ('b')")
+        conn.commit()
+    if left == "wal-and-shm":  # as an app that was killed leaves them; copied, so no connection of this process holds them
+        shutil.copytree(made, src)
+    for conn in conns:
+        conn.close()
+    if left == "closed":
+        shutil.copytree(made, src)
+    before = _snapshot(src)
+
+    command = ["--source", "companion-emergence", "--input", str(src)]
+    for how in (["--preflight"], ["--install-as", "bob", "--json"]):
+        args = build_parser().parse_args(command + how)
+        assert args.func(args) == 0
+        assert _snapshot(src) == before, how
+    preflight, report = (json.loads(line) for line in capsys.readouterr().out.strip().splitlines())
+    assert preflight["memory_count"] == 2 and report["memories_migrated"] == 2
 
 
 def test_a_damaged_config_of_another_install_stops_the_import(tmp_path, home, capsys):
