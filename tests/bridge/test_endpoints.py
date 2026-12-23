@@ -1021,6 +1021,7 @@ def test_post_voice_edit_accept_applies_diff_and_writes_three_places(
     assert evolutions[0].user_modified is False
 
 
+@pytest.mark.no_base_failure(reason="pin: the raw read found no old text in a damaged file either; the move to the text read must not change that")
 def test_post_voice_edit_accept_never_writes_the_starter_template_over_a_damaged_voice(persona_dir: Path) -> None:
     """A damaged voice.md with no valid copy reads as the starter template; an edit of that text must not replace the file."""
     from brain.chat.voice import DEFAULT_VOICE_TEMPLATE
