@@ -307,10 +307,16 @@ def test_an_unreadable_hand_written_file_goes_as_an_unreadable_file(tmp_path, mo
 @pytest.mark.parametrize(
     "files, actions",
     [
-        ({"d_mode.json": '{"mode": "sideways"}'}, []),
-        ({"d_mode.json": "{", "d_mode.json.bak1": '{"mode": "adaptive"}'}, ["restored_from_bak1"]),
+        pytest.param(
+            {"d_mode.json": '{"mode": "sideways"}'},
+            [],
+            id="unknown-word",
+            marks=pytest.mark.no_base_failure(reason="pin: a sound file with an unknown word stays in the log alone (B59 Q1)"),
+        ),
+        pytest.param(
+            {"d_mode.json": "{", "d_mode.json.bak1": '{"mode": "adaptive"}'}, ["restored_from_bak1"], id="good-backup"
+        ),
     ],
-    ids=["unknown-word", "good-backup"],
 )
 def test_a_d_mode_that_needs_no_notice(tmp_path, monkeypatch, files, actions) -> None:
     persona = _bob(tmp_path, monkeypatch)

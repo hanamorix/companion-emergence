@@ -119,7 +119,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     """Check every persona file. Heal what's healable; report anomalies.
 
     Reads each atomic-rewrite JSON file through that file's own loader (captures corruption + repairs in one shot), then the text
-    files through the shared text read, then opens each SQLite store so the constructor's PRAGMA integrity_check runs. Returns an
+    files through the shared text read (and, with the hand-written ``voicecraft.md``, ``d_mode.json``), then opens each SQLite store so the constructor's PRAGMA integrity_check runs. Returns an
     empty list when everything is healthy. Her vocabulary file (named by `VOCABULARY_FILENAME`) goes through its own accessor and is
     read first: see `_read_vocabulary`.
     """

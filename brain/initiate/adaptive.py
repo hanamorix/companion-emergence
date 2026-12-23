@@ -57,7 +57,7 @@ def load_d_mode(persona_dir: Path) -> DMode:
         logger.warning("d_mode.json cannot be used (%s); falling back to stateless", exc)
         return "stateless"
     mode = raw.get("mode")
-    if mode not in _VALID_MODES:
+    if not isinstance(mode, str) or mode not in _VALID_MODES:  # a list or object is no key of a set
         logger.warning("d_mode.json has unknown mode %r; falling back to stateless", mode)
         return "stateless"
     return mode  # type: ignore[return-value]
