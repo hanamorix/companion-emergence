@@ -98,6 +98,29 @@ def make_dirs(folder: str | Path) -> None:
     os.makedirs(folder, exist_ok=True)
 
 
+def make_new_dir(folder: str | Path) -> None:
+    """Make ``folder`` and its missing parents; anything already at ``folder`` raises ``FileExistsError``."""
+    os.makedirs(folder)
+
+
+def remove_empty_dir(folder: str | Path) -> None:
+    """``os.rmdir`` with the transient-failure retry: a folder that holds anything is refused, never emptied."""
+    retry_transient(os.rmdir, folder)
+
+
+def same_file(path: str | Path, other: str | Path) -> bool:
+    """True when both are there and are one file or folder, whatever the spelling of the paths (a case-blind disk, a link)."""
+    try:
+        return os.path.samefile(path, other)
+    except FileNotFoundError:
+        return False
+
+
+def is_mount(path: str | Path) -> bool:
+    """True when ``path`` is a mount point, as far as ``os.path.ismount`` sees (not every bind mount)."""
+    return os.path.ismount(path)
+
+
 def open_read(path: str | Path):
     """Open a file for reading bytes, for a caller that streams it; the caller closes the handle.
 

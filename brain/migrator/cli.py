@@ -8,7 +8,8 @@ import os
 import shutil
 import sqlite3
 import time
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,7 +19,14 @@ from brain.emotion import vocabulary_file
 from brain.health.json_io import write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
-from brain.migrator.install_swap import PersonaInUseError, install_over, refuse_if_in_use
+from brain.migrator.install_swap import (
+    OutputRefused,
+    PersonaInUseError,
+    install_over,
+    output_build,
+    refuse_if_in_use,
+    refuse_output,
+)
 from brain.migrator.left_out import (
     ImportStopped,
     LeftOut,
@@ -39,8 +47,6 @@ from brain.migrator.report import MigrationReport, format_report, write_source_m
 from brain.migrator.transform import SkippedMemory, transform_memory
 from brain.paths import get_persona_dir
 from brain.utils.atomic_write import save_with_backup_text
-
-_MIGRATOR_MARKER_FILES = frozenset({"migration-report.md", "source-manifest.json", "memories.db"})
 
 
 def _migrate_lock_path(target: Path) -> Path:
@@ -131,6 +137,9 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
     # itself; for --install-as it's the final persona dir (NOT the .new
     # working dir, since that gets rmtree'd inside the lock-held region).
     if args.output_dir is not None:
+        # Resolved once (`--output .` too), and every refusal comes before the migrate lock, a file beside the folder.
+        args = replace(args, output_dir=args.output_dir.resolve())
+        refuse_output(args.output_dir, args.input_dir, args.force)
         lock_target = args.output_dir
     else:
         assert args.install_as is not None
@@ -143,19 +152,20 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
     was_owner = _vocabulary.is_bridge_owner()
     _vocabulary.set_bridge_owner(True)
     try:
-        return _run_migrate_locked(args, reader)
+        with output_build(args.output_dir) if args.output_dir is not None else nullcontext() as build:
+            report = _run_migrate_locked(args, reader, build)
+        print(format_report(report))  # after the swap: a refused run prints only its refusal (#754 review)
+        return report
     finally:
         _vocabulary.set_bridge_owner(was_owner)
         _release_migrate_lock(lock_path, lock_fd)
 
 
-def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
-    """Migration body — runs under the migrate lock."""
+def _run_migrate_locked(args: MigrateArgs, reader: OGReader, build: Path | None) -> MigrationReport:
+    """Migration body — runs under the migrate lock. ``build`` is the `--output` run's work folder, None for an install."""
     # Determine the write directory.
-    if args.output_dir is not None:
-        work_dir = args.output_dir
-        _ensure_clobber_safe(work_dir, args.force, kind="output directory")
-        work_dir.mkdir(parents=True, exist_ok=True)
+    if build is not None:
+        work_dir = build
         finalise_target: Path | None = None
     else:
         assert args.install_as is not None
@@ -183,9 +193,9 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     # ---- vocabulary (written BEFORE the memories) ----
     # One of the two noted exceptions to "only the bridge writes her vocabulary" (#801 section 9; the other is the rebuild step in
     # brain/cli.py). The migrator acts as the owner of this work folder: a fresh `<name>.new` (the install path refused a persona in
-    # use before any work) or a cleared `--output` folder, which no bridge serves. It writes the new persona's first vocabulary file
+    # use before any work) or the new folder of an `--output` run, which no bridge serves. It writes the new persona's first vocabulary file
     # through the shared function, so the memories created below are checked against that file and a new name is added, not
-    # discarded. The folder is always empty here (`_ensure_clobber_safe` clears an `--output` folder under `--force`, and `<name>.new`
+    # discarded. The folder is always empty here (`output_build` makes it, and `<name>.new`
     # is removed and re-created), so the file never exists yet. `add` writes no file when no name is accepted (a source with only
     # core feelings), and refuses core feelings, which the framework holds.
     # `vocabulary_emotions_migrated` counts the entries written (0 when the file could not be written; the entries that were written
@@ -461,7 +471,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     _verify_sources_unchanged(args.input_dir, manifest)
 
     # ---- report + manifest artefacts ----
-    inspect_cmds = _inspect_cmds(work_dir) if args.output_dir is not None else []
+    inspect_cmds = _inspect_cmds(args.output_dir) if args.output_dir is not None else []
     install_cmd = _install_cmd(args.input_dir) if args.output_dir is not None else ""
     report = MigrationReport(
         memories_migrated=migrated_count,
@@ -508,41 +518,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     if finalise_target is not None:
         install_over(finalise_target, work_dir)  # #754: takes the start lock; raises PersonaInUseError while it is held
 
-    print(report_text)  # after the swap: a refused install prints only its refusal (#754 review)
     return report
-
-
-def _ensure_clobber_safe(path: Path, force: bool, kind: str) -> None:
-    """Refuse to clobber a non-empty dir without --force, and even with --force
-    refuse to clobber a directory that doesn't look like a prior migration
-    target (no migration-report.md / source-manifest.json / memories.db).
-
-    `kind` is a short noun phrase used in the error message (e.g.
-    "output directory"). Lowercase by contract — the function uppercases
-    the first character only, so mid-word capitalization is preserved.
-    """
-    label = kind[:1].upper() + kind[1:] if kind else kind
-    if not path.exists():
-        return
-    if not any(path.iterdir()):
-        return  # empty dir is safe to use
-    if not force:
-        raise FileExistsError(f"{label} is non-empty: {path}. Pass --force to overwrite.")
-    # --force: only clobber if the directory looks like a prior migration target
-    has_marker = any((path / m).exists() for m in _MIGRATOR_MARKER_FILES)
-    if not has_marker:
-        raise FileExistsError(
-            f"{label} {path} is not empty and does not contain any of "
-            f"{sorted(_MIGRATOR_MARKER_FILES)} — refusing to clobber an "
-            f"unrelated directory even with --force. Choose a different "
-            f"output path or remove the directory first."
-        )
-    # --force + has marker: safe to clobber
-    for child in path.iterdir():
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
 
 
 def _verify_sources_unchanged(og_dir: Path, manifest: list[FileManifest]) -> None:
@@ -670,14 +646,14 @@ def _dispatch(args: argparse.Namespace) -> int:
     """Argparse-compatible handler: convert Namespace → run the right
     migrator for the chosen ``--source`` (nellbrain or emergence-kit).
 
-    A forced install over a persona in use (#754), and a source that stops the import (#838 3.12), end with their plain
-    message and exit 1, not a traceback.
+    A forced install over a persona in use (#754), a source that stops the import and a refused `--output` folder (#838 3.12)
+    end with their plain message and exit 1, not a traceback.
     """
     import sys as _sys
 
     try:
         return _dispatch_source(args)
-    except (PersonaInUseError, ImportStopped) as exc:
+    except (PersonaInUseError, ImportStopped, OutputRefused) as exc:
         print(exc, file=_sys.stderr)
         return 1
 

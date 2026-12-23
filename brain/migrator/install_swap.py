@@ -4,18 +4,118 @@
 (`bridge.json.lock`) for its whole life, and every rebuild runs under it, so a migrate that swaps the folders while
 the lock is held lets that bridge or rebuild keep writing by path, into the newly installed persona. The migrators
 call `refuse_if_in_use` before any migration work and swap the folders with `install_over`, which takes the lock.
+
+`--output` goes the same way (#838 3.12): `refuse_output` before any work, then `output_build`, which builds in a new folder
+beside the output folder and puts it in place with `install_over`. Nothing that is in the output folder is deleted.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from brain.bridge.daemon import LOCKFILE, acquire_lock, release_lock
+from brain.bridge.daemon import LOCKFILE, acquire_lock, lock_holder, release_lock
+from brain.paths import get_home
+from brain.utils import file_ops
 
 _IS_WINDOWS = sys.platform.startswith("win")
+
+_MIGRATOR_MARKER_FILES = frozenset({"migration-report.md", "source-manifest.json", "memories.db"})
+
+
+class OutputRefused(RuntimeError):  # noqa: N818 - named for what it is, as `ImportStopped`
+    """An `--output` run that was refused. Nothing in the output folder was changed."""
+
+
+def ensure_clobber_safe(path: Path, force: bool) -> None:
+    """Refuse a non-empty `--output` folder without --force, and even with --force refuse one that doesn't look like a prior
+    migration target (no migration-report.md / source-manifest.json / memories.db). Deletes nothing."""
+    if not file_ops.list_dir(path):
+        return
+    if not force:
+        raise FileExistsError(f"Output directory is non-empty: {path}. Pass --force to overwrite.")
+    if not any(file_ops.stat_path(path / m) for m in _MIGRATOR_MARKER_FILES):
+        raise FileExistsError(
+            f"Output directory {path} is not empty and does not contain any of "
+            f"{sorted(_MIGRATOR_MARKER_FILES)} — refusing to clobber an "
+            f"unrelated directory even with --force. Choose a different "
+            f"output path or remove the directory first."
+        )
+
+
+def _lies_in(inner: Path, outer: Path) -> bool:
+    """True when `inner` is `outer` or lies in it, told by the file system (`samefile`: another spelling, a case-blind disk)
+    and, for a folder that is not there yet, by the text of the path. Both paths are resolved."""
+    return inner.is_relative_to(outer) or any(file_ops.same_file(p, outer) for p in (inner, *inner.parents))
+
+
+def _overlaps(a: Path, b: Path) -> bool:
+    return _lies_in(a, b) or _lies_in(b, a)
+
+
+def _output_in_use(out: Path) -> str:
+    return (  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+        f"The output folder {out} is in use: another process holds {out / LOCKFILE} or a file in it. Stop it first, or use "
+        "--install-as <name>. Nothing was changed."
+    )
+
+
+def refuse_output(out: Path, input_dir: Path, force: bool) -> None:
+    """Every refusal of an `--output` run (``out`` resolved), before any work; writes nothing."""
+    personas = get_home() / "personas"
+    entries = (personas / name for name in file_ops.list_dir(personas))
+    kindled = [personas, *(p for p in entries if (st := file_ops.stat_path(p)) is not None and st.is_dir)]
+    if any(_overlaps(out, folder.resolve()) for folder in kindled):
+        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            f"{out} is a kindled's own folder, lies in one or holds one (the kindleds are in {personas}). --output does not "
+            "write there. Use --install-as <name>, which keeps a backup of the kindled it replaces. Nothing was changed."
+        )
+    if _overlaps(out, input_dir.resolve()):
+        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            f"The input folder {input_dir} and the output folder {out} are the same folder, or one lies in the other. "
+            "Choose an output folder apart from the input. Nothing was changed."
+        )
+    # Accepted edge: a mount this does not see (a bind mount) makes the rename at the swap fail, with nothing moved. Windows
+    # does not rename a folder a process has as its current one; this process sees only its own, which is the shell's.
+    if file_ops.is_mount(out) or (_IS_WINDOWS and _lies_in(Path.cwd(), out)):
+        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            f"{out} cannot be moved aside: it is a mount point, or (on Windows) the current folder lies in it. Choose "
+            "another folder, or run the command from elsewhere. Nothing was changed."
+        )
+    # The probe that writes nothing. It reads a held lock with an unreadable process id as free; `install_over` takes the
+    # lock itself before it moves anything, and refuses then (accepted: only the work is lost).
+    if lock_holder(out) is not None:
+        raise OutputRefused(_output_in_use(out))
+    above = next(p for p in out.parents if file_ops.stat_path(p) is not None)
+    if not (file_ops.is_writable(above) and file_ops.is_writable(out)):
+        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            f"No right to write {out} or the folder it is in. Nothing was changed."
+        )
+    ensure_clobber_safe(out, force)
+
+
+@contextmanager
+def output_build(out: Path) -> Iterator[Path]:
+    """A new, empty folder beside ``out`` to build an `--output` run in. When the block ends without an error it is put at
+    ``out`` by `install_over`, which keeps what was there as `<name>.backup-<time>`; after any other end it is removed and
+    ``out`` is as it was. The name is new at each run, so a folder that was there before is never cleared."""
+    build = out.with_name(f"{out.name}.new-{uuid.uuid4().hex[:8]}")
+    file_ops.make_new_dir(build)
+    try:
+        yield build
+        if file_ops.stat_path(out) is not None and not file_ops.list_dir(out):
+            file_ops.remove_empty_dir(out)  # an empty output folder needs no backup beside it
+        try:
+            install_over(out, build)
+        except PersonaInUseError as exc:  # a lock taken during the run; its own words speak of an installed persona
+            raise OutputRefused(_output_in_use(out)) from exc
+    finally:
+        file_ops.delete_tree(build)  # not there any more after a swap
 
 
 class PersonaInUseError(RuntimeError):

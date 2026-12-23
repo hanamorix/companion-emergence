@@ -48,7 +48,8 @@ from __future__ import annotations
 
 import shutil
 import time
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ from brain.health.json_io import (
 )
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
-from brain.migrator.install_swap import install_over, refuse_if_in_use
+from brain.migrator.install_swap import install_over, output_build, refuse_if_in_use, refuse_output
 from brain.migrator.left_out import LeftOut, dropped_entries, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.migrator.transform import SkippedMemory, transform_memory
@@ -210,18 +211,6 @@ def _copy_personality_file(input_dir: Path, work_dir: Path) -> bool:
     return True
 
 
-def _ensure_clobber_safe(path: Path, force: bool, kind: str) -> None:
-    """Refuse to overwrite a non-empty target unless --force was given."""
-    if not path.exists():
-        return
-    if any(path.iterdir()):
-        if not force:
-            raise FileExistsError(
-                f"{kind} {path} already exists and is non-empty. "
-                "Pass --force to back up and overwrite."
-            )
-
-
 def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
     """Orchestrate an emergence-kit → companion-emergence migration, under the migrate lock for its target.
 
@@ -231,6 +220,8 @@ def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
     from brain.migrator.cli import _acquire_migrate_lock, _migrate_lock_path, _release_migrate_lock
 
     if args.output_dir is not None:
+        args = replace(args, output_dir=args.output_dir.resolve())  # resolved once (`--output .` too)
+        refuse_output(args.output_dir, args.input_dir, args.force)  # before the migrate lock, a file beside the folder
         lock_target = args.output_dir
     else:
         assert args.install_as is not None
@@ -238,18 +229,18 @@ def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
     lock_path = _migrate_lock_path(lock_target)
     lock_fd = _acquire_migrate_lock(lock_path)
     try:
-        return _migrate_emergence_kit_locked(args)
+        with output_build(args.output_dir) if args.output_dir is not None else nullcontext() as build:
+            return _migrate_emergence_kit_locked(args, build)
     finally:
         _release_migrate_lock(lock_path, lock_fd)
 
 
-def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationReport:
+def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, build: Path | None) -> MigrationReport:
+    """Migration body. ``build`` is the `--output` run's work folder, None for an install."""
     started = time.monotonic()
 
-    if args.output_dir is not None:
-        work_dir = args.output_dir
-        _ensure_clobber_safe(work_dir, args.force, kind="output directory")
-        work_dir.mkdir(parents=True, exist_ok=True)
+    if build is not None:
+        work_dir = build
         finalise_target: Path | None = None
     else:
         assert args.install_as is not None
