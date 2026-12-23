@@ -1299,8 +1299,8 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
         unrecoverable = replace(unrecoverable, row_written=_write_row(keep_root, unrecoverable, failure_of=path))
         if recover is Recovery.RESTORE:
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
-        # A kind that is never reset (voice.md, spec 3.10): the default is used in memory, the file is left as it is, and the
-        # offer to salvage it is ``load_voice``'s (6.5). The app's log says so even where no row is written (spec 6.2: a site that
+        # A kind that is never reset (voice.md, voicecraft.md, spec 3.10): the default is used in memory, the file is left as
+        # it is, and what the user is told or offered is the caller's (6.5). The app's log says so even where no row is written (spec 6.2: a site that
         # passes no persona folder has the log only). This is a producer of outcome "defaulted", with an I/O fault under DEFAULT.
         warn_throttled(
             logger,

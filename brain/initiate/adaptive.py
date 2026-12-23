@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from brain import prompt_strings
-from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_json
+from brain.health.json_io import JsonFileError, Recovery, append_jsonl, iter_jsonl, read_json
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,12 @@ def load_d_mode(persona_dir: Path) -> DMode:
     path = persona_dir / "d_mode.json"
     if not path.exists():
         return "stateless"
-    raw = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)  # unreadable/corrupt/non-object: {} (the module warns)
+    try:
+        # Written by hand, by no code of the app: a damaged one is restored from a backup, else left as it is, never reset.
+        raw = read_json(path, default=dict, expect=dict, recover=Recovery.RESTORE, persona_dir=persona_dir)
+    except JsonFileError as exc:  # json-io: ok -- the read has its own row; the mode is the default until the file is put right
+        logger.warning("d_mode.json cannot be used (%s); falling back to stateless", exc)
+        return "stateless"
     mode = raw.get("mode")
     if mode not in _VALID_MODES:
         logger.warning("d_mode.json has unknown mode %r; falling back to stateless", mode)

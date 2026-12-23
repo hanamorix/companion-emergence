@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
+from brain.health import question_notice
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS, is_damage
 from brain.health.json_io import (
@@ -37,12 +38,28 @@ logger = logging.getLogger(__name__)
 #   _AUTO_CREATE_TEXT_FILES — auto-generated from default template if missing.
 #     Currently only voice.md (chat engine relies on it being present after
 #     first call). Walker delegates to load_voice() which owns the template.
-#   _OPTIONAL_TEXT_FILES — optional reference docs. Skip silently if missing,
-#     heal-from-bak if damaged (NUL byte, bad UTF-8), no auto-create. Used for files like
-#     voicecraft.md that exist only when the persona's author chose to write
-#     them.
+#   voicecraft.md — optional reference doc the persona's author writes by hand
+#     (:func:`read_voicecraft`): no auto-create, and never reset.
 _AUTO_CREATE_TEXT_FILES: tuple[str, ...] = ("voice.md",)
-_OPTIONAL_TEXT_FILES: tuple[str, ...] = ("voicecraft.md",)
+_VOICECRAFT = "voicecraft.md"
+
+
+def read_voicecraft(persona_dir: Path) -> BrainAnomaly | None:
+    """Check ``voicecraft.md`` through the shared text read; the anomaly, if any. A damaged one with no valid backup is left as
+    it is (#838 3.10 [S218]: no code of the app writes it, so nothing could make it again), and the window is told while that
+    lasts. An empty one is no damage. ``OSError`` when it cannot be read."""
+    path = persona_dir / _VOICECRAFT
+    anomaly = None
+    if path.exists():  # optional; the text read would create a missing one
+        anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
+    why = None
+    if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
+        why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
+    try:
+        question_notice.tell_while_damaged(persona_dir, _VOICECRAFT, why)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next walk tells again
+        logger.warning("could not tell the user about %s (%s)", path, exc)
+    return anomaly
 
 
 def _read_vocabulary(path: Path, *, persona_dir: Path | None = None) -> BrainAnomaly | None:
@@ -136,18 +153,9 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
             anomalies.append(anomaly)
         break  # load_voice checks voice.md by name; only one auto-create file
 
-    # Optional text reference scan (voicecraft.md, future doc files) through the shared text read.
-    # Skip silently if missing (the text read would create an empty file). Heal from .bak if damaged (a NUL byte or bad UTF-8: an
-    # empty file is not damaged where the default is empty, #838 spec 2.2); no auto-create.
-    for name in _OPTIONAL_TEXT_FILES:
-        path = persona_dir / name
-        if not path.exists():
-            continue  # Optional file; absence is not an anomaly.
-        # Pass an empty-string default: when no backup is valid, the heal resets the file to empty rather than fabricating
-        # content. The anomaly signals the loss; the damaged bytes are kept aside 14 days.
-        anomaly = read_text_result(path, default=lambda: "", persona_dir=persona_dir).anomaly
-        if anomaly is not None:
-            anomalies.append(anomaly)
+    anomaly = read_voicecraft(persona_dir)
+    if anomaly is not None:
+        anomalies.append(anomaly)
 
     # SQLite integrity — constructors run PRAGMA integrity_check where available;
     # works.db is checked explicitly because WorksStore is optimized for hot
