@@ -144,10 +144,10 @@ extended marker splits only when the reply has no bare marker of that name, it i
 VERDICT) relative to every accepted marker, and it is the last of its name; a NOTES marker must be the first non-blank
 line, so no preamble is cut off; a VERDICT marker must be the last content of the reply (whatever its value) or carry a
 verdict the prompt offers (`close`, `continue`, `spawn:`), so a prose "Verdict: ..." line with text after it cannot end a
-section and drop that text. A reply with all three bare markers parses exactly as before. A reply with notes but no
-memory or no verdict text is recorded as a `parse_failures.jsonl` row (site `research_session`), so a layout the parser
-does not read is visible. Fires whose memory was lost to the old rule are recovered once, from the stored notes, by
-`brain/engines/research_recovery.py` (the close verdict and spawned topics of those fires are not replayed).
+section and drop that text. A reply with all three bare markers parses exactly as before. A reply with no memory
+or no verdict text, with notes or without, is recorded as a `parse_failures.jsonl` row (site `research_session`), so a
+layout the parser does not read is visible. Fires whose memory was lost to the old rule are recovered once, from the
+stored notes, by `brain/engines/research_recovery.py` (the close verdict and spawned topics of those fires are not replayed).
 
 Then, in order:
 1. Append NOTES block to `research/<id>.md` under the dated session header (atomic).

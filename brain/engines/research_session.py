@@ -53,8 +53,8 @@ class SessionOutput:
     verdict: str
     spawn_topics: tuple[str, ...]
     degraded: bool
-    # The sections of MEMORY and VERDICT that carry no text in the reply (both for a degraded reply). A reply with notes
-    # and a non-empty ``missing`` is a layout the parser did not read; the caller records it.
+    # The sections of MEMORY and VERDICT that carry no text in the reply (both for a degraded reply). A reply with a
+    # non-empty ``missing`` is a layout the parser did not read; the caller records it.
     missing: tuple[str, ...]
 
 

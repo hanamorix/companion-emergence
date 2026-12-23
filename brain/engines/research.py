@@ -355,17 +355,17 @@ class ResearchEngine:
                     )
             session = parse_session_output(reply)
 
-            # A reply with notes but no memory or no verdict is a layout the parser did not read (the prompt asks for
-            # all three every time): the memory, the close and the spawned topics of the fire are lost without a trace
-            # unless it is recorded (#591). The fire itself carries on unchanged.
-            if session.notes and session.missing:
+            # A reply with no memory or no verdict, with notes or without (#604), is a layout the parser did not read (the
+            # prompt asks for all three every time): the memory, the close and the spawned topics of the fire are lost
+            # without a trace unless it is recorded (#591). The fire itself carries on unchanged.
+            if session.missing:
                 record_parse_failure(
                     self.interests_path.parent,
                     site="research_session",
                     raw=raw,
                     error=(
                         "no NOTES marker, reply kept as notes"
-                        if session.degraded
+                        if session.degraded and session.notes
                         else "no readable " + " or ".join(session.missing) + " section in the reply"
                     ),
                 )
