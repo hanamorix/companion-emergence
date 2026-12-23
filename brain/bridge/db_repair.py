@@ -406,7 +406,8 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
             conn.commit()
     except ReplayImpossibleError as exc:  # json-io: ok -- #838 spec 8.7: the restore reports the reason
         return str(exc)
-    except sqlite3.Error as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; reported as above
+    # the layout step, a row or a commit (the second: SQLite's error text quotes a damaged file's bytes, so it is damage)
+    except (sqlite3.Error, UnicodeDecodeError) as exc:  # json-io: ok -- #838 spec 8.7: reported as above
         if is_not_the_files_fault(exc):
             raise
         return f"the change log cannot be applied: {exc}"

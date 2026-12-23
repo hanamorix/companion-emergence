@@ -13,7 +13,8 @@ rows are read before any `row_factory` exists, so they are plain tuples.
 
 Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes, after the
 memories FTS check. Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
-mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7).
+mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7). In the
+live pair a short ordinary index is damage too while the pair has a verified copy (`_mend_indexes`).
 
 A named `OpenProfile` holds what differs between callers: the busy timeout, the
 journal mode and its failure policy, autocommit, read-only and change recording. The connections
@@ -472,10 +473,8 @@ _first_open_lock = threading.RLock()
 # The rows of a failed integrity check that name only an index or a search index (newer SQLite words the second "fts5: ...").
 # Anything else (a page, a raised error) is left alone: REINDEX over a damaged tree can lose rows that could still be read.
 # `_mend_indexes` says when such rows are mended.
-_INDEX_ONLY_ROW = re.compile(
-    r"(row \d+ missing from index|wrong # of entries in index|non-unique entry in index"
-    r"|malformed inverted index for FTS5 table|fts5:) "
-)
+_ORDINARY_INDEX_ROW = re.compile(r"(row \d+ missing from index|wrong # of entries in index|non-unique entry in index) ")
+_INDEX_ONLY_ROW = re.compile(rf"{_ORDINARY_INDEX_ROW.pattern}|(malformed inverted index for FTS5 table|fts5:) ")
 
 
 def _is_covered(db_path: Path) -> bool:
@@ -532,18 +531,34 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
     A lock, or a full or read-only disk, raises its ``sqlite3.Error`` (not damage), a fault of the disk reported under ``live``.
 
     An index that holds such an entry is damage: either the table lost a write, and a rebuild would hide the lost row, or the
-    index did, and the file does not show which. The search indexes are always mended when nothing else is wrong.
+    index did, and the file does not show which. In the live ``memories.db`` and ``hebbian.db`` an index that is only short is
+    damage too while the pair has a verified copy (build answer B43): a lost table page can hold a delete and a newer change of
+    another row, and the copy with the replay brings both back. The search indexes are always mended when nothing else is wrong.
 
-    Accepted edges (build answer B42, P4):
+    Accepted edges (build answers B42, B43, P4):
     - when it was the index, the pair loses nothing (the replay), but the four databases without a change log lose what was
       written since their last hourly copy (it stays 14 days in the kept file);
-    - a lost delete looks like an index that is only short, so it is mended and the deleted row is back;
+    - where an index is mended (the four databases, the pair without a verified copy), a deleted row can be back, and other
+      rows of the same lost page can be back at older values;
+    - where the pair is repaired, a stale row that the app saved again before the damage was found keeps its old values,
+      because the log holds them as the newest; and when the replay cannot run in full, the copy alone goes back with the
+      offer to add the newer memories, although the index may have been the only fault;
+    - anywhere, a lost page that held no insert, no delete and no change of an indexed column shows nothing to any check, and
+      the next hourly copy takes its old values;
+    - a copy the hourly job is publishing at that moment (or left half published by a killed job) does not read as verified,
+      so the pair's index is mended;
     - the search index of ``works.db`` keeps its own copy of the text: if a lost write took a work out of that copy, the mend
-      leaves the work listed but not found by search; no text of the work is lost.
-    Added to B42's list (#838 step 23b): the same lost table page can hold a newer change of another row, in a column no index
-    covers. That change is lost and nothing in the file shows it."""
-    if found.__cause__ is not None or not all(_INDEX_ONLY_ROW.match(row) for row in found.detail.split("; ")):
+      leaves the work listed but not found by search; no text of the work is lost."""
+    rows = found.detail.split("; ")
+    if found.__cause__ is not None or not all(_INDEX_ONLY_ROW.match(row) for row in rows):
         return False
+    if db_path == live and live.name in PAIR_DATABASES and any(_ORDINARY_INDEX_ROW.match(row) for row in rows):
+        # imported here: `unreadable` imports this module
+        from brain.health import damage_note
+        from brain.health.unreadable import _database_copies_ok
+
+        if _database_copies_ok(damage_note.persona_dir_of(live), list(PAIR_DATABASES)):
+            return False
     try:
         with closing(sqlite3.connect(_file_uri(db_path, "rw"), uri=True, timeout=timeout, isolation_level=None)) as conn:
             with _write_transaction(conn):
@@ -1619,8 +1634,8 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
 
 
 def _check_log(log_path: Path, db_path: Path) -> None:
-    """``ReplayImpossibleError`` unless the change log of ``db_path`` is there and passes the integrity check (its indexes mended
-    as a database's are). A held log propagates, and so does a mend's full or read-only disk; a log that cannot be opened is one
+    """``ReplayImpossibleError`` unless the change log of ``db_path`` is there and passes the integrity check (a short index in it
+    is always mended). A held log propagates, and so does a mend's full or read-only disk; a log that cannot be opened is one
     that cannot be read (spec 8.7 (b))."""
     from brain.health.anomaly import BrainIntegrityError
 

@@ -572,8 +572,10 @@ def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool:
 
 
 def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
-    """Whether each of ``names`` has a copy a restore could use (spec 6.5, 8.3): it passes the integrity check, and for the pair
-    the pair record's size and counter match both copies."""
+    """Whether each of ``names`` has a verified copy a restore could go back to (spec 6.5, 8.3): it passes the integrity check,
+    and for the pair the pair record's size and counter match both copies. The replace offer asks, and so does the mend of a
+    short index of the live pair (8.7). Accepted edge (P4): a copy whose only fault is a short index counts as none here,
+    although the repair, which mends its temp, could use it (a disk that damaged the copy after it was checked)."""
     record: dict = {}
     try:
         if len(names) > 1:
@@ -589,7 +591,7 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
             found = stat_path(copy)
             if found is None:
                 return False
-            check_database_file(copy, caller="replace offer")
+            check_database_file(copy, caller="verified copy")
             if len(names) > 1:
                 entry = record.get(name)
                 if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy)):

@@ -448,11 +448,7 @@ def test_damage_to_the_write_ahead_log_is_found_by_the_open_and_repaired_in_full
     _assert_replayed(persona, expected, starts)
 
 
-def test_a_replayed_copy_that_fails_its_check_is_restored_without_the_replay(persona, starts, monkeypatch):
-    _remember(persona, "old")
-    _copy(persona)
-    _remember(persona, "newer")
-    copies = _state_of_copies(persona)
+def _fails_its_check(monkeypatch) -> None:
     real = db_repair.check_database_file
 
     def failing(path, *, caller, **kwargs):
@@ -461,6 +457,24 @@ def test_a_replayed_copy_that_fails_its_check_is_restored_without_the_replay(per
         real(path, caller=caller, **kwargs)
 
     monkeypatch.setattr(db_repair, "check_database_file", failing)
+
+
+def _meets_error_text_that_is_not_utf8(monkeypatch) -> None:
+    """At the layout step: the replay's own statements report theirs as a log that cannot be applied."""
+
+    def step(conn) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(db_repair.MemoryStore, "layout_setup", lambda path: step)
+
+
+@pytest.mark.parametrize("spoil", [_fails_its_check, _meets_error_text_that_is_not_utf8], ids=["check", "not-utf8"])
+def test_a_replayed_copy_that_fails_is_restored_without_the_replay(persona, starts, monkeypatch, spoil):
+    _remember(persona, "old")
+    _copy(persona)
+    _remember(persona, "newer")
+    copies = _state_of_copies(persona)
+    spoil(monkeypatch)
     _damage(persona / "memories.db")
     _write_note(persona)
 
