@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import numpy as np
 
 from brain import dev_constants, tunables
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
 from brain.utils.sqlite_open import (
@@ -3680,7 +3681,7 @@ class MemoryStore:
                 lowered,
             ).fetchall()
             df_by_term = {row["term"]: int(row["doc"]) for row in rows}
-        except sqlite3.Error:
+        except DATABASE_FAULTS:
             return {}
         stats: dict[str, tuple[int, float]] = {}
         for term in lowered:

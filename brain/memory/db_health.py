@@ -37,6 +37,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.health.anomaly import BrainAnomaly
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.report import report_anomaly, report_io_fault
 from brain.memory.store import MemoryStore
 
@@ -80,7 +81,7 @@ def _classify_error_message(msg: str) -> str:
     return "could_not_check"
 
 
-def _classify_error(exc: sqlite3.DatabaseError) -> str:
+def _classify_error(exc: Exception) -> str:
     """Classify by SQLite's error code first, then by message text (#318).
 
     The wording drifts across SQLite versions — the same FTS5 shadow-table
@@ -90,7 +91,11 @@ def _classify_error(exc: sqlite3.DatabaseError) -> str:
     from `memories` can repair it), and any other SQLITE_CORRUPT is the
     malformed case. `sqlite_errorcode` is absent on an exception built by
     hand rather than raised by SQLite; the message is the fallback there.
+
+    A ``UnicodeDecodeError`` is SQLite's error text quoting damaged bytes: malformed.
     """
+    if isinstance(exc, UnicodeDecodeError):
+        return "malformed"
     code = getattr(exc, "sqlite_errorcode", None)
     if code == sqlite3.SQLITE_CORRUPT_VTAB:
         return "damaged"
@@ -108,10 +113,10 @@ def _end_txn(conn: sqlite3.Connection) -> None:
         return
     try:
         conn.commit()
-    except sqlite3.DatabaseError:
+    except DATABASE_FAULTS:
         try:
             conn.rollback()
-        except sqlite3.DatabaseError:
+        except DATABASE_FAULTS:
             pass
 
 
@@ -127,7 +132,7 @@ def _create_and_backfill_fts(conn: sqlite3.Connection) -> tuple[str, str | None]
     whole lifetime (code-red-team pass 1, M2)."""
     try:
         MemoryStore.fts_create_schema_and_rebuild(conn)
-    except sqlite3.DatabaseError as exc:
+    except DATABASE_FAULTS as exc:
         _end_txn(conn)
         msg = str(exc)
         return _classify_error(exc), msg
@@ -140,7 +145,7 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     classify the outcome (S60). Ends the transaction on every branch."""
     try:
         MemoryStore.fts_integrity_check(conn)
-    except sqlite3.DatabaseError as exc:
+    except DATABASE_FAULTS as exc:
         msg = str(exc)
         low = msg.lower()
         if "no such table" in low:
@@ -184,7 +189,7 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     try:
         mem_rows = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         fts_rows = conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0]
-    except sqlite3.DatabaseError as exc:
+    except DATABASE_FAULTS as exc:
         _end_txn(conn)
         msg = str(exc)
         return _classify_error(exc), msg
@@ -222,7 +227,7 @@ def run_fts_health_check_once(db_path: str | Path) -> None:
         try:
             MemoryStore.fts_rebuild(conn)
             _end_txn(conn)
-        except sqlite3.DatabaseError as exc:
+        except DATABASE_FAULTS as exc:
             _end_txn(conn)
             logger.warning("memories_fts check of %s: %s (%s)", resolved, "rebuild_failed", exc)
             report_io_fault(resolved.parent, resolved, RuntimeError(f"the search index could not be rebuilt: {exc}"))

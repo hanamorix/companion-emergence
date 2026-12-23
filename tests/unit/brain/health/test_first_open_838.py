@@ -534,10 +534,6 @@ def _raises(error: type[Exception], read):
     return run
 
 
-def _preflight(persona: Path):
-    assert _count(persona) == 0
-
-
 def _replace_offer_look(persona: Path):
     assert unreadable.read_fault(persona / "memories.db") is None
 
@@ -547,7 +543,7 @@ def _replace_offer_look(persona: Path):
     [
         pytest.param("memories.db", _raises(BrainIntegrityError, _embeddings), "zero", id="embeddings"),
         pytest.param("memories.db", _raises(BrainIntegrityError, _embeddings), "missing", id="embeddings-missing"),
-        pytest.param("memories.db", _preflight, "zero", id="migrate-preflight"),
+        pytest.param("memories.db", _raises(sqlite3.DatabaseError, _count), "zero", id="migrate-preflight"),
         pytest.param("memories.db", _raises(sqlite3.DatabaseError, read_source_memories), "missing", id="recover-source"),
         pytest.param("hebbian.db", _raises(sqlite3.DatabaseError, read_source_edges), "zero", id="recover-source-links"),
         pytest.param("works.db", _walk_works, "zero", id="health-walker"),

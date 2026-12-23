@@ -7,14 +7,17 @@ Synthetic databases only.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from brain import dev_constants
 from brain.health import unreadable
-from brain.memory import known_names
+from brain.memory import db_health, known_names
+from brain.memory.store import MemoryStore
 from brain.migrator import companion_emergence
 from brain.recovery.source_reader import read_source_edges
 from brain.works.location import works_db_path
@@ -68,6 +71,22 @@ def _links_of_a_kept_aside_database(persona: Path) -> None:
     unread: list[str] = []
     assert read_source_edges(persona, unread=unread) == []
     assert len(unread) == 1
+
+
+def test_the_search_index_check_takes_error_text_that_is_not_utf8_for_a_damaged_index(tmp_path, monkeypatch):
+    # No file damage passes the check's own connect and fails only its statement, so the statement raises here.
+    def fails(conn):
+        b"\xff".decode()
+
+    persona = tmp_path / "bob"
+    persona.mkdir()
+    MemoryStore(persona / "memories.db").close()
+    db_health._reset_for_tests()
+    monkeypatch.setattr(MemoryStore, "fts_integrity_check", fails)
+    db_health.run_fts_health_check_once(persona / "memories.db")
+    log = (persona / dev_constants.HEARTBEAT_LOG_NAME).read_text(encoding="utf-8")
+    rows = [a for line in log.splitlines() for a in json.loads(line)["anomalies"]]
+    assert [r["action"] for r in rows] == ["reconstructed_from_memories"]
 
 
 @pytest.mark.parametrize(
