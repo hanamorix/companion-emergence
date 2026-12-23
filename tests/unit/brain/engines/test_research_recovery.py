@@ -460,6 +460,37 @@ def test_one_interest_is_handed_to_the_gate_per_pass_and_the_next_waits_for_the_
     assert research_recovery.has_recovery_work(tmp_path) is False  # all three interests done
 
 
+@pytest.mark.no_base_failure(
+    reason="closes a test gap (#604): the job was already wired in; nothing drove the real one through the central pass"
+)
+def test_the_supervisors_own_job_recovers_through_the_central_pass(tmp_path, store):
+    # The job is taken from the supervisor's real table and nothing in it is replaced; the pass gets a quiet chat.
+    from brain.bridge.central_cadence import run_central_pass
+    from tests.unit.brain.bridge.test_central_cadence import _real_jobs
+
+    fires = _build(tmp_path, {iid: [(_fire(iid, 0), _INLINE)] for iid in ("i1", "i2")})
+    jobs = [job for job in _real_jobs(tmp_path) if job.name == "research_recovery"]
+
+    def actions() -> list[str]:
+        return [d.action for d in run_central_pass(tmp_path, jobs, is_idle=lambda: True, slot_available=lambda: True)]
+
+    assert actions() == ["run", "completed"]
+    links = _log(tmp_path)
+    assert _queued_ids(tmp_path) == [links[("i1", fires[0].fired_at)]]  # one interest per pass, linked in the log
+    assert links[("i2", fires[1].fired_at)] is None
+    assert actions() == ["skip-not-due"]  # waits until the gate has dealt with the first candidate
+    _drain(store)
+    assert actions() == ["run", "completed"]
+    _drain(store)
+
+    for fire in fires:
+        memory = store.get(_log(tmp_path)[(fire.interest_id, fire.fired_at)], bump=False)
+        assert memory.content == _EXPECT_MEMORY[_INLINE].format(x=f"{fire.interest_id}-{fire.fired_at:%m%d}")
+        assert memory.created_at == fire.fired_at and memory.metadata["recovered_from_notes"] is True
+    assert json.loads((tmp_path / research_recovery.STATE_FILE).read_text(encoding="utf-8"))["done"] is True
+    assert actions() == ["skip-not-due"]  # finished for good
+
+
 def test_a_persona_sized_case_recovers_every_fire_exactly_once(tmp_path, store):
     spec = {f"i{n:02d}": [(_fire(f"i{n:02d}", d), _INLINE) for d in range(11 if n < 15 else 12)] for n in range(17)}
     fires = _build(tmp_path, spec)
