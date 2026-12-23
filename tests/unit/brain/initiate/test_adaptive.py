@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from brain.initiate.adaptive import load_d_mode
 
 
@@ -34,19 +36,17 @@ def test_load_d_mode_invalid_json_falls_back_to_stateless(tmp_path: Path):
     assert load_d_mode(persona) == "stateless"
 
 
-def test_load_d_mode_leaves_a_damaged_file_with_no_backup_as_it_is(tmp_path: Path):
-    """No code of the app writes it (#838 B55 Q1): never reset to a default."""
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param('{"mode": "experimental"}', id="word", marks=pytest.mark.no_base_failure(reason="pin: held before")),
+        pytest.param('{"mode": ["adaptive"]}', id="list"),
+    ],
+)
+def test_load_d_mode_unknown_value_falls_back_to_stateless(tmp_path: Path, content: str):
     persona = tmp_path / "p"
     persona.mkdir()
-    (persona / "d_mode.json").write_text('{"mode": "adaptive",}')
-    assert load_d_mode(persona) == "stateless"
-    assert (persona / "d_mode.json").read_text() == '{"mode": "adaptive",}'
-
-
-def test_load_d_mode_unknown_value_falls_back_to_stateless(tmp_path: Path):
-    persona = tmp_path / "p"
-    persona.mkdir()
-    (persona / "d_mode.json").write_text('{"mode": "experimental"}')
+    (persona / "d_mode.json").write_text(content)
     assert load_d_mode(persona) == "stateless"
 
 

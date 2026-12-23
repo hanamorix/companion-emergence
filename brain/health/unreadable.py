@@ -360,14 +360,14 @@ OFFERS = {
 }
 
 
-def _look_at_voicecraft(persona_dir: Path) -> None:
-    """Bring the information notice about ``voicecraft.md`` up to date: it goes by itself once the file is sound."""
+def _look_at_hand_written(persona_dir: Path, name: str) -> None:
+    """Bring the information notice about the hand-written file ``name`` up to date: it goes by itself once that file is sound."""
     from brain.health import walker  # the walker loads every file's loader
 
     try:
-        walker.read_voicecraft(persona_dir)
+        walker.read_hand_written(persona_dir, name)
     except Exception:  # one notice must not stop the look; it stays for the next
-        logger.exception("voicecraft.md could not be looked at")
+        logger.exception("%s could not be looked at", name)
 
 
 def _look_at_offers(persona_dir: Path) -> None:
@@ -380,7 +380,7 @@ def _look_at_offers(persona_dir: Path) -> None:
         return
     for name, entry in files.items():
         if entry.get("question") == question_notice.HAND_WRITTEN:
-            _look_at_voicecraft(persona_dir)
+            _look_at_hand_written(persona_dir, name)
             continue
         if entry.get("question") not in OFFERS:
             continue

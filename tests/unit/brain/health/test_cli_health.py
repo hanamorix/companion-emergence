@@ -148,6 +148,19 @@ def test_cli_health_check_corrupt_file_self_heals(monkeypatch, tmp_path: Path, c
     assert "⚠️" in out or "WARNING" in out or "user_preferences.json" in out
 
 
+def test_cli_health_check_names_an_unreadable_file_and_goes_on(monkeypatch, tmp_path: Path, capsys):
+    monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
+    persona_dir = _setup_persona(tmp_path / "personas")
+    (persona_dir / "voicecraft.md").mkdir()
+
+    rc = main(["health", "check", "--persona", "testpersona"])
+
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "❌  voicecraft.md: could not be read or repaired (" in out
+    assert "hebbian.db: OK" in out
+
+
 def test_cli_health_check_unhealable_returns_exit_2(monkeypatch, tmp_path: Path):
     """SQLite corruption → ❌ + exit 2."""
     monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))

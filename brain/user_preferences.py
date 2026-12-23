@@ -103,12 +103,15 @@ def read_raw_keys(path: Path, *, dry_reads: DryRunReads | None = None, persona_d
 
     Used by HeartbeatConfig.load to distinguish "file omits this field, fall
     back to heartbeat_config.json" from "file sets this field to its default
-    value, override heartbeat_config.json". Returns empty set for a missing file,
+    value, override heartbeat_config.json". Returns empty set for a missing or unreadable file,
     corrupt JSON or a non-object payload. With ``dry_reads`` (a ``--dry-run`` command's collector) the read is the read-only walk:
     a damaged file is recorded in the collector (a later load of the same file by ``UserPreferences.load`` supplies the repair
     a yes makes) and the keys of the copy the walk read are returned.
     """
-    # CONTENT: a missing, corrupt or non-object file is the empty set; an unreadable one still raises.
+    # DEFAULT (#838 B60): a file that cannot be read is the empty set, as a missing one, so the heartbeat's tick and `nell research`
+    # go on; the same holds for a fault met while a damaged file is repaired. The fault is reported as any unreadable file, and
+    # nothing is written over the file.
+    # Accepted edge (P4): a fault that begins between this read and UserPreferences.load's of the same file raises: one tick is lost.
     return set(
-        read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict, dry_reads=dry_reads, persona_dir=persona_dir).keys()
+        read_json(path, default=dict, recover=Recovery.DEFAULT, expect=dict, dry_reads=dry_reads, persona_dir=persona_dir).keys()
     )

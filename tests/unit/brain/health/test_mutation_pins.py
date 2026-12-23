@@ -2,13 +2,13 @@
 
 Each RAISE/CONTENT site is exercised with a read fault that is NOT a directory (a denied open), so a site
 demoted to DEFAULT is caught, and a destructive step cannot fail on its own and hide the demotion.
+``read_raw_keys`` is DEFAULT on purpose (#838 B60): its pin expects the empty set.
 The best-effort/encoder pins call the real writers with a NaN row. Nothing touches a persona directory.
 """
 
 from __future__ import annotations
 
 import ast
-import builtins
 import json
 import logging
 import math
@@ -19,29 +19,8 @@ from types import SimpleNamespace
 import pytest
 
 from brain.health import json_io as jio
-from brain.utils import file_ops
 
 NOW = datetime(2026, 1, 1, 12, tzinfo=UTC)
-
-
-@pytest.fixture
-def deny(monkeypatch):
-    """deny("needle"): any open() by json_io or file_ops of a path containing the needle raises PermissionError (not a directory)."""
-    real_open = builtins.open
-    needles: list[str] = []
-
-    def fake_open(file, *a, **k):
-        if any(n in str(file) for n in needles):
-            raise PermissionError(13, "denied")
-        return real_open(file, *a, **k)
-
-    monkeypatch.setattr(jio, "open", fake_open, raising=False)  # the streaming readers open through json_io
-    monkeypatch.setattr(file_ops, "open", fake_open, raising=False)  # the whole-file reads open through file_ops
-
-    def add(needle: str) -> None:
-        needles.append(needle)
-
-    return add
 
 
 # ---------------------------------------------------------------------------------------------
@@ -82,7 +61,7 @@ def test_mut_prune_does_not_shrink_the_log_when_the_read_fails_midway(tmp_path: 
     assert path.read_bytes() == before
 
 
-def test_mut_user_preferences_read_raw_keys_raises_on_an_unreadable_file(tmp_path: Path, deny) -> None:
+def test_mut_user_preferences_read_raw_keys_is_empty_for_an_unreadable_file(tmp_path: Path, deny) -> None:
     from brain.user_preferences import read_raw_keys
 
     p = tmp_path / "user_preferences.json"
@@ -90,9 +69,9 @@ def test_mut_user_preferences_read_raw_keys_raises_on_an_unreadable_file(tmp_pat
     assert read_raw_keys(p) == {"dream_every_hours"}
     p.write_bytes(b"\xff{")
     assert read_raw_keys(p, persona_dir=tmp_path) == set()  # bad content, repaired: the empty set
+    p.write_text('{"dream_every_hours": 3}')
     deny("user_preferences.json")
-    with pytest.raises(OSError):
-        read_raw_keys(p)
+    assert read_raw_keys(p) == set()  # as if the file were not there (#838 B60)
 
 
 def test_mut_og_soul_and_reflex_log_and_soul_candidates_raise_on_an_unreadable_source(tmp_path: Path, deny) -> None:

@@ -203,6 +203,8 @@ def held_or_full(path: Path, exc: OSError) -> bool:
     if winerror in (32, 33) or exc.errno in _HELD_OR_FULL:
         return True
     # Windows gives a sharing violation met by an open or a read as a bare PermissionError, as it gives missing rights.
+    # Accepted edge (#838, a failing disk): its C runtime can give a read error of the disk the same way (not seen here), which
+    # is then taken for a held file: the zip stays as it is and is not made new.
     return os.name == "nt" and isinstance(exc, PermissionError) and winerror is None and not _access_denied(path)
 
 
@@ -254,6 +256,9 @@ def rebuild_zip(
             raise exc
 
     old: zipfile.ZipFile | None = None
+    # Accepted edge (#838 B59, 7.9): members with whole data behind a damaged list are not searched for; what only they held is
+    # lost from the backup, and the old zip is kept 14 days. An upload on the disk goes into the new zip here; a conversation
+    # whose file is on the disk comes back with a later daily copy and weekly run.
     list_damaged = False
     try:
         with _as_os_error(zip_path):

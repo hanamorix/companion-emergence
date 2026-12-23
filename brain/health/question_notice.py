@@ -18,7 +18,7 @@ closed.
 
 Besides ``replace`` there are three offers, each put at ``ask`` by the code that finds the problem (:func:`offer`), with the
 window's words in ``why``: ``voice`` (``voice.md``), ``add_back`` (under the kept-aside folder of a restore) and ``new_key``
-(the link key). The looks drop an offer whose problem is gone. An entry of the question ``voicecraft`` asks nothing either:
+(the link key). The looks drop an offer whose problem is gone. An entry of the question ``hand_written`` asks nothing either:
 it stands for the information notice about that damaged file and remembers its Close (:func:`tell_while_damaged`).
 
 A fourth question, ``salvage``, is not listed here: its words are in the damage note, the window writes its answer as a request
@@ -79,7 +79,7 @@ NEW_KEY = "new_key"
 SALVAGE = "salvage"
 #: A file written by hand that is damaged: nothing is asked. Its entry under ``files`` only remembers a Close, as a "no" is
 #: remembered; what the window shows is an ``info`` entry (:func:`tell_while_damaged`).
-HAND_WRITTEN = "voicecraft"
+HAND_WRITTEN = "hand_written"
 #: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
 _ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "io_fault", NEW_KEY: "key_invalid"}
 QUESTIONS = (*_ROW_KINDS, SALVAGE)
