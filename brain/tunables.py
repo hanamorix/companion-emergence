@@ -362,12 +362,13 @@ def _notice_path() -> Path:
 def _write_marker(record: dict[str, Any]) -> None:
     """Persist the notice beside tunables.toml, best effort: a failure is logged and NEVER stops the boot pass."""
     path = _notice_path()
+    outcome = record.pop("outcome", "")  # how the caller's read went: the file is not read again for it
     try:
         with file_lock(path):
             if record["kind"] == "unreadable":  # a rewrite keeps where the question stands (#838 6.5)
                 previous = _read_marker()
                 was = previous.get("state") if previous is not None and previous["kind"] == "unreadable" else None
-                record = {**record, "state": _question_state(was, toml_io.read_toml_result(_file_path()).outcome)}
+                record = {**record, "state": _question_state(was, outcome)}
             write_json(path, record, indent=2, fsync=False, nonfinite="null")
     except OSError:  # json-io: ok -- #838 6.5: the notice is not written and the app log says so; a later read tries again
         # the filesystem (a lock or a write): telling the user must never break bridge startup
@@ -419,7 +420,7 @@ def _note_problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -
         marker = _read_marker()
         if marker is not None and all(marker.get(key) == value for key, value in record.items()):
             return  # already recorded for this very file state
-        _write_marker({**record, "at": datetime.now(UTC).isoformat()})
+        _write_marker({**record, "at": datetime.now(UTC).isoformat(), "outcome": res.outcome})
     except (OSError, RecursionError):  # RecursionError: tables nested too deep to walk
         logger.warning("tunables: could not record the notice about %s", path, exc_info=True)
 
