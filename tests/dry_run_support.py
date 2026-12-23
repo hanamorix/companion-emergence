@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -100,6 +102,17 @@ def damage(path: Path) -> bytes:
     """Overwrite ``path`` with bytes that are not JSON (its ``.bak1`` stays valid); the bytes written."""
     path.write_bytes(DAMAGED_BYTES)
     return DAMAGED_BYTES
+
+
+def bad_error_text(path: Path) -> None:
+    """Damage a database so that SQLite's own error text is not UTF-8: one table's name and SQL in the schema made garbage."""
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute(
+            "UPDATE sqlite_master SET name = CAST(x'ff' AS TEXT), tbl_name = CAST(x'ff' AS TEXT), sql = 'CREATE nonsense' "
+            "WHERE rowid = (SELECT min(rowid) FROM sqlite_master WHERE type = 'table')"
+        )
+        conn.commit()
 
 
 def damage_all(persona: Path) -> list[str]:

@@ -14,9 +14,13 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from brain.soul.crystallization import Crystallization
 from brain.utils.sqlite_open import open_store_connection
+
+if TYPE_CHECKING:
+    from brain.health.json_io import DryRunReads
 
 
 @dataclass
@@ -71,7 +75,7 @@ class SoulStore:
     if the database is corrupt.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, dry_reads: DryRunReads | None = None) -> None:
         self._db_path = str(db_path)
         # The integrity check is always on (no opt-out). The open sequence
         # (check, WAL, busy_timeout) is shared: see brain.utils.sqlite_open.
@@ -82,6 +86,7 @@ class SoulStore:
             caller="SoulStore",
             integrity_check=True,
             setup=self._finish_open,
+            dry_reads=dry_reads,  # a `--dry-run` command's collector
         )
 
     def _finish_open(self, conn: sqlite3.Connection) -> None:

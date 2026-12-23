@@ -111,6 +111,8 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
         label = _damaged_label(found, persona_dir)
         if found.state == "lost_changes":
             print(f"{label}: has lost saved changes (damaged); not repaired.", file=sys.stderr)
+        elif found.state == "damaged_database":
+            print(f"{label}: is damaged; not repaired. The app may be running on it.", file=sys.stderr)
         elif found.state == "unreadable" and found.copy is not None:
             print(f"{label}: could not be read, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
         elif found.state == "unreadable":
@@ -136,7 +138,7 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
         label = _damaged_label(found, persona_dir)
         if isinstance(result, OSError):
             print(f"{label}: could not be repaired ({result}).", file=sys.stderr)  # wording: owner, end of build
-        elif found.state == "lost_changes":
+        elif found.state == "lost_changes" or result is False:  # False: a damaged database whose open was refused
             print(f"{label}: the repair has been started.", file=sys.stderr)  # wording: owner, end of build
         else:
             print(f"{label}: repaired.", file=sys.stderr)  # wording: owner, end of build
@@ -157,8 +159,9 @@ def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[ar
             with question_notice.muted():  # a dry run writes nothing, so it notes no unreadable file either
                 code = handler(args)
         except BrainIntegrityError as exc:
-            # A database that lost changes refuses its open (#838 spec 8.6); the dry run still reports it and offers the repair.
-            if not any(found.state == "lost_changes" for found in args.dry_reads.damaged):
+            # A damaged database (#838 spec 3.6) or one that lost changes (8.6) refuses its open; the dry run still reports it and
+            # offers the repair.
+            if not any(found.state in ("lost_changes", "damaged_database") for found in args.dry_reads.damaged):
                 raise
             print(str(exc), file=sys.stderr)
             code = 1
@@ -1163,8 +1166,9 @@ def _dream_handler(args: argparse.Namespace) -> int:
         if refused is not None:
             return refused
         hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db", dry_reads=reads)
-        soul_store = SoulStore(str(persona_dir / "crystallizations.db"))
+        soul_store = None
         try:
+            soul_store = SoulStore(str(persona_dir / "crystallizations.db"), dry_reads=reads)
             provider = get_provider(provider_name)
             engine = DreamEngine(
                 store=store,
@@ -1188,7 +1192,8 @@ def _dream_handler(args: argparse.Namespace) -> int:
                 skipped_reason = str(exc)
         finally:
             hebbian.close()
-            soul_store.close()
+            if soul_store is not None:
+                soul_store.close()
     finally:
         store.close()
 
@@ -2126,7 +2131,7 @@ def _soul_review_handler(args: argparse.Namespace) -> int:
         from brain.soul.review import review_pending_candidates
         from brain.soul.store import SoulStore
 
-        soul_store = SoulStore(str(persona_dir / "crystallizations.db"))
+        soul_store = SoulStore(str(persona_dir / "crystallizations.db"), dry_reads=reads)
         try:
             report = review_pending_candidates(
                 persona_dir,
@@ -3387,7 +3392,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _build_migrate_parser(subparsers)
     from brain.recovery.cli import build_parser as _build_recover_parser
-    _build_recover_parser(subparsers)
+    _build_recover_parser(subparsers, _offers_repair)
 
     dream_sub = subparsers.add_parser(
         "dream",
