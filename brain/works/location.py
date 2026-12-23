@@ -21,7 +21,12 @@ from pathlib import Path
 from brain import dev_constants
 from brain.health.anomaly import BrainIntegrityError
 from brain.utils.file_lock import file_lock
-from brain.utils.sqlite_open import OpenProfile, database_copy_path, open_store_connection
+from brain.utils.sqlite_open import (
+    OpenProfile,
+    database_copy_path,
+    look_before_connect,
+    open_store_connection,
+)
 
 WORKS_DB_FILENAME = "works.db"
 _LEGACY_SUBDIR = "data"
@@ -73,6 +78,7 @@ def _merge_legacy(live: Path, legacy: Path) -> None:
         with file_lock(live):
             if not legacy.is_file():  # another process merged it while this one waited
                 return
+            look_before_connect(legacy, "works merge")  # _copy_rows connects to it by ATTACH
             _copy_rows(live, legacy)
             _retire(legacy)
     except (sqlite3.Error, OSError, WorksMergeCheckError, BrainIntegrityError) as exc:

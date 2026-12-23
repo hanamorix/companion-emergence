@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import shutil
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +17,13 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery.report import RecoveryReport
 from brain.recovery.source_reader import read_source_edges, read_source_memories
+from brain.utils.sqlite_open import (
+    PAIR_DATABASES,
+    copy_database,
+    look_before_connect,
+    open_copy_source,
+    remove_database_files,
+)
 
 
 @dataclass
@@ -177,11 +186,26 @@ def run_recovery(
     # Her vocabulary file is grown state, not derivable from memories.db
     # alone — back it up alongside the dbs so recover never silently drops a
     # persona's learned vocabulary (the warmth/crystallization bug).
-    for name in ("memories.db", "hebbian.db", VOCABULARY_FILENAME):
+    # The databases with the shared copy, which holds the write-ahead log's rows too, and with no integrity check: the copy
+    # records each file as it is (#838 spec 8.10). One that cannot be copied stops the recovery with nothing restored.
+    for name in (*PAIR_DATABASES, VOCABULARY_FILENAME):
         src_file = persona_dir / name
-        if src_file.is_file():
-            shutil.copy2(src_file, backup_dir / name)
+        if name == VOCABULARY_FILENAME:  # not a database: a byte copy
+            if src_file.is_file():
+                shutil.copy2(src_file, backup_dir / name)
+            continue
+        if not look_before_connect(src_file, "recover"):
+            continue
+        remove_database_files(backup_dir / name)  # a recovery in the same second reuses the folder
+        try:
+            with closing(open_copy_source(src_file)) as source:
+                copy_database(source, backup_dir / name)
+        except sqlite3.Error as exc:
+            raise sqlite3.DatabaseError(f"{src_file} could not be copied, nothing was restored: {exc}") from exc
     backup = str(backup_dir)
+    # This open checks the links' integrity: a damaged hebbian.db stops the recovery before anything is applied, not half way
+    # through. (memories.db was opened and checked by the plan.)
+    HebbianMatrix(persona_dir / "hebbian.db").close()
 
     counts = _apply_memory_restores(persona_dir, plan)
     repaired, pruned = _repair_edges(persona_dir, plan)

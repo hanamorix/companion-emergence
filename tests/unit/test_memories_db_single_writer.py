@@ -100,9 +100,7 @@ READER_EXCEPTIONS: dict[tuple[str, str], str] = {
 }
 
 # (file, function) -> the database a raw connect there opens. Neither memories.db nor hebbian.db.
-RAW_OPENS: dict[tuple[str, str], str] = {
-    ("brain/memory/known_names.py", "_confirmed_corrupt"): "known_names.db, to ask SQLite whether it is damaged.",
-}
+RAW_OPENS: dict[tuple[str, str], str] = {}
 
 _WRITE_VERBS = ("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")
 _WRITE_VERB_RE = re.compile(r"\b(?:" + "|".join(_WRITE_VERBS) + r")\b")

@@ -18,7 +18,12 @@ from brain.health.json_io import (
     anomaly_kind_for,
     read_text_result,
 )
-from brain.utils.sqlite_open import check_database_file, check_failed, is_lock_error
+from brain.utils.sqlite_open import (
+    check_database_file,
+    check_failed,
+    is_lock_error,
+    look_before_connect,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -164,12 +169,13 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
 
                     SoulStore(db_path=db_path).close()
                 else:  # works.db
-                    try:
-                        # This check only reads (mode=ro), outside the shared open: it is how damage is found (#838 spec 8.5).
-                        check_database_file(db_path, caller="health walker", read_only=True)
-                    except BrainIntegrityError as exc:
-                        check_failed(db_path, exc, finder="health walker")
-                        raise
+                    # This check only reads (mode=ro), outside the shared open: it is how damage is found (#838 spec 8.5).
+                    if look_before_connect(db_path, "health walker"):
+                        try:
+                            check_database_file(db_path, caller="health walker", read_only=True)
+                        except BrainIntegrityError as exc:
+                            check_failed(db_path, exc, finder="health walker")
+                            raise
                     from brain.works.store import WorksStore
 
                     WorksStore(db_path).schema_version()

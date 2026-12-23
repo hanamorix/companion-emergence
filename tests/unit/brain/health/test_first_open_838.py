@@ -1,5 +1,6 @@
-"""#838 step 24, first half (spec 8.1, 8.5, 8.7, 6.4; A-27, A-31; build answers B18, B27): the first-open check of the shared
-open, the index rebuild, the refusal's row and the reader exceptions.
+"""#838 steps 24 and 25 (spec 8.1, 8.5, 8.7, 6.4; A-27, A-31, A-63; build answers B14, B18, B27): the first-open check of the
+shared open, the index rebuild, the refusal's row, the reader exceptions and the test for an empty or missing database before
+every connect.
 
 Synthetic persona "bob" only; the stop's acts are recorded by ``tests/conftest.py::_no_real_stop``.
 """
@@ -15,15 +16,21 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
-from brain.health import walker
+from brain.health import damage_note, unreadable, walker
 from brain.health.anomaly import BrainIntegrityError
-from brain.memory import db_health
+from brain.initiate.resonance import MemoryActivationBaseline
+from brain.kindled_link.store import KindledLinkStore
+from brain.memory import db_health, known_names
 from brain.memory.embedding_matrix import EmbeddingMatrix
+from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.migrator import companion_emergence
-from brain.recovery.source_reader import read_source_memories
+from brain.recovery.source_reader import read_source_edges, read_source_memories
+from brain.soul.store import SoulStore
 from brain.utils import log_throttle, sqlite_open
 from brain.utils.sqlite_open import OpenProfile, open_store_connection
+from brain.works.location import works_db_path
+from brain.works.store import WorksStore
 
 NOTE = dev_constants.DAMAGE_NOTE_FILENAME
 
@@ -257,3 +264,181 @@ def test_the_health_walker_checks_works_db_with_a_read_only_open(persona, monkey
     walker.walk_persona(persona)
 
     assert seen == [True]
+
+
+# ---- an empty or missing database, before every connect (step 25) -------------------------------------------------------------
+
+
+def _emptied(path: Path, how: str) -> None:
+    """A database that has a copy, then is missing or zero bytes."""
+    _make(path)
+    path.with_name(path.name + ".bak1").write_bytes(path.read_bytes())
+    if how == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"")
+
+
+def _kept(persona: Path) -> list[str]:
+    folder = persona / dev_constants.DAMAGED_FILES_DIRNAME
+    return sorted(p.name for p in folder.rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize(
+    ("name", "noted", "how"),
+    [
+        pytest.param("memories.db", ["memories.db", "hebbian.db"], "missing", id="pair-missing"),
+        pytest.param("memories.db", ["memories.db", "hebbian.db"], "zero", id="pair-zero"),
+        pytest.param("known_names.db", ["known_names.db"], "missing", id="single-missing"),
+        pytest.param("memory_activation_baseline.db", None, "zero", id="rebuildable-zero"),
+    ],
+)
+def test_an_emptied_database_is_damage_and_is_never_connected_to(persona, _no_real_stop, name, noted, how):
+    _emptied(persona / name, how)
+    copy = (persona / f"{name}.bak1").read_bytes()
+    (persona / f"{name}-wal").write_bytes(b"committed changes")
+    (persona / f"{name}-journal").write_bytes(b"journal")
+
+    for _ in range(2):
+        with pytest.raises(BrainIntegrityError):
+            _open(persona / name)
+
+    assert not (persona / name).exists() or (persona / name).stat().st_size == 0
+    assert (persona / f"{name}.bak1").read_bytes() == copy
+    assert _kept(persona) == [f"{name}-wal"] and (persona / f"{name}-journal").exists()
+    if noted is None:
+        assert _note(persona) is None and _no_real_stop == []
+    else:
+        assert _note(persona)["databases"] == noted and [call[0] for call in _no_real_stop] == ["spawn"]
+
+
+@pytest.mark.parametrize("zero", [False, True], ids=["missing", "zero"])
+def test_a_new_database_opens_and_a_log_without_it_is_kept_aside(persona, _no_real_stop, zero):
+    path = persona / "crystallizations.db"
+    if zero:
+        path.write_bytes(b"")
+    (persona / "crystallizations.db-wal").write_bytes(b"orphan")
+    (persona / "crystallizations.db-shm").write_bytes(b"orphan")
+
+    _open(path)
+
+    assert _kept(persona) == ["crystallizations.db-shm", "crystallizations.db-wal"]
+    assert _note(persona) is None and _no_real_stop == []
+    assert [(r["action"], r["file"]) for r in _rows(persona)] == [("kept_aside", "crystallizations.db")]
+
+
+@pytest.mark.parametrize("fault", ["look", "linked-folder"])
+def test_a_look_that_fails_or_a_log_that_cannot_be_kept_aside_connects_to_nothing(
+    persona, tmp_path, _no_real_stop, monkeypatch, fault
+):
+    """A disk or permission fault is no damage. A -wal that cannot be kept aside (its folder links out of the persona folder)
+    stays where it is, and nothing connects, which would delete it."""
+    if fault == "look":
+        path = persona / "memories.db"
+
+        def refuse(db_path):
+            raise PermissionError("no")
+
+        monkeypatch.setattr(sqlite_open, "database_file_state", refuse)
+    else:
+        (tmp_path / "outside").mkdir()
+        try:
+            (persona / "kindled_link").symlink_to(tmp_path / "outside", target_is_directory=True)
+        except OSError:
+            pytest.skip("no symlinks here")
+        path = persona / "kindled_link" / "kindled_link.db"
+        path.with_name("kindled_link.db-wal").write_bytes(b"committed changes")
+
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        _open(path)
+
+    assert not path.exists() and _note(persona) is None and _no_real_stop == []
+    if fault == "linked-folder":
+        assert path.with_name("kindled_link.db-wal").read_bytes() == b"committed changes"
+    assert {r["kind"] for r in _rows(persona)} == {"io_fault"}
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_a_database_another_process_is_creating_is_not_damage(persona, _no_real_stop, journal):
+    """With no copy a database in the middle of its first write is a new one: nothing is noted or moved. In WAL mode SQLite
+    writes the main file before there is a -wal, which is why the -wal is looked for first."""
+    path = persona / "works.db"
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute(f"PRAGMA journal_mode = {journal}")
+        assert journal == "DELETE" or (path.stat().st_size > 0 and not path.with_name("works.db-wal").exists())
+        other.execute("BEGIN IMMEDIATE")
+        other.execute("CREATE TABLE t(a)")
+
+        sqlite_open.look_before_connect(path, "test")
+
+        other.execute("COMMIT")
+        assert other.execute("SELECT count(*) FROM t").fetchone() == (0,)
+
+    assert _note(persona) is None and _no_real_stop == [] and _kept(persona) == []
+
+
+def test_a_brand_new_persona_opens_every_database_with_no_finding(persona, _no_real_stop):
+    """No file and no copy, for every database of the set; also a database that an update of the app adds."""
+    (persona / "kindled_link").mkdir()
+    MemoryStore(persona / "memories.db").close()
+    HebbianMatrix(persona / "hebbian.db").close()
+    SoulStore(persona / "crystallizations.db").close()
+    WorksStore(persona / "works.db").schema_version()
+    KindledLinkStore(persona / "kindled_link" / "kindled_link.db").close()
+    MemoryActivationBaseline(persona / "memory_activation_baseline.db").close()
+    assert known_names.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
+
+    assert all(
+        (persona / name).stat().st_size > 0
+        for name in damage_note.STOPPING_DATABASES | damage_note.REBUILDABLE_DATABASES
+        if name != "data/works.db"
+    )
+    assert _note(persona) is None and _no_real_stop == [] and _rows(persona) == []
+
+
+def _walk_works(persona: Path):
+    assert [(a.file, a.kind) for a in walker.walk_persona(persona) if a.file == "works.db"] == [
+        ("works.db", "sqlite_integrity_fail")
+    ]
+
+
+def _raises(error: type[Exception], read):
+    def run(persona: Path):
+        with pytest.raises(error):
+            read(persona)
+
+    return run
+
+
+def _preflight(persona: Path):
+    assert _count(persona) == 0
+
+
+def _replace_offer_look(persona: Path):
+    assert unreadable.read_fault(persona / "memories.db") is None
+
+
+@pytest.mark.parametrize(
+    ("name", "read", "how"),
+    [
+        pytest.param("memories.db", _raises(BrainIntegrityError, _embeddings), "zero", id="embeddings"),
+        pytest.param("memories.db", _raises(BrainIntegrityError, _embeddings), "missing", id="embeddings-missing"),
+        pytest.param("memories.db", _preflight, "zero", id="migrate-preflight"),
+        pytest.param("memories.db", _raises(sqlite3.DatabaseError, read_source_memories), "missing", id="recover-source"),
+        pytest.param("hebbian.db", _raises(sqlite3.DatabaseError, read_source_edges), "zero", id="recover-source-links"),
+        pytest.param("works.db", _walk_works, "zero", id="health-walker"),
+        pytest.param("data/works.db", works_db_path, "zero", id="works-merge"),
+        pytest.param("memories.db", _replace_offer_look, "zero", id="replace-offer-look"),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:works_db_path")
+def test_no_other_connect_reaches_an_emptied_database(persona, _no_real_stop, name, read, how):
+    _emptied(persona / name, how)
+    wal = persona / f"{name}-wal"
+    wal.write_bytes(b"committed changes")
+
+    read(persona)
+
+    assert not (persona / name).exists() or (persona / name).stat().st_size == 0
+    # a connect would have deleted the -wal: it is where it was, or the own folder's test kept it aside
+    assert wal.exists() or _kept(persona) == [wal.name]

@@ -89,6 +89,7 @@ from pathlib import Path
 import numpy as np
 
 from brain import dev_constants
+from brain.utils.sqlite_open import look_before_connect
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +265,8 @@ class EmbeddingMatrix:
         `EmbeddingMatrix.put()` is the backstop against a genuinely wrong-dim
         vector reaching `_vectors` (see that method).
         """
+        if not look_before_connect(self._db_path, "embedding matrix"):
+            return {}
         # This only reads: a mode=ro open, outside the shared open and its refusal (#838 spec 8.5).
         # memdb-single-writer reader exception: this only SELECTs id and embedding from
         # memories.db (plus PRAGMA busy_timeout). It stays outside MemoryStore for now (owner
