@@ -241,6 +241,23 @@ def test_c4_a_backup_that_cannot_be_read_is_an_io_fault_not_damage_and_nothing_i
     assert archive.read_bytes() == _damaged("tail") and not (persona / "damaged_files").exists()
 
 
+def test_c4_a_folder_in_a_backups_place_is_not_passed_over_as_an_empty_copy(persona, monkeypatch):
+    archive = persona / NAME
+    archive.write_bytes(_damaged("tail"))
+    (persona / (BAK + "1")).mkdir()
+    (persona / (BAK + "2")).write_bytes(_gz([0, 1, 2, 3]))
+    real = log_rotation.stat_path
+
+    def as_on_windows(path):  # a folder there has size 0
+        found = real(path)
+        return found._replace(size=0) if found is not None and found.is_dir else found
+
+    monkeypatch.setattr(log_rotation, "stat_path", as_on_windows)
+    with pytest.raises(JsonFileError):
+        read_year_archive(archive, persona)
+    assert archive.read_bytes() == _damaged("tail") and not (persona / "damaged_files").exists()
+
+
 def test_c5_the_repair_leaves_the_chain_as_it_was_even_when_the_publish_fails_three_times(persona, monkeypatch):
     archive = persona / NAME
     archive.write_bytes(_damaged("tail"))
