@@ -16,6 +16,7 @@ import math
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -393,6 +394,11 @@ def run_pass(
                     "lived_age_hours": lived_age_now if lived_age_now is not None else 0.0,
                     "reason": reason,
                     "final_member_count": len(closed.members),
+                    # read back by a replay of the log, which would otherwise lose them
+                    "max_member_emotion_normalised": closed.max_member_emotion_normalised,
+                    "dominant_non_grief_emotion": (
+                        None if closed.dominant_non_grief_emotion is None else list(closed.dominant_non_grief_emotion)
+                    ),
                 },
             )
             counts["closed"] += 1
@@ -507,26 +513,7 @@ def _compute_arc_close_emotion_inputs(
 
 def _replace(arc: Arc, **changes: Any) -> Arc:
     """Frozen-Arc replace helper."""
-    return Arc(
-        id=changes.get("id", arc.id),
-        state=changes.get("state", arc.state),
-        seed_anchor_type=changes.get("seed_anchor_type", arc.seed_anchor_type),
-        seed_anchor_ref=changes.get("seed_anchor_ref", arc.seed_anchor_ref),
-        seed_memory_ids=changes.get("seed_memory_ids", arc.seed_memory_ids),
-        title=changes.get("title", arc.title),
-        opened_at_iso=changes.get("opened_at_iso", arc.opened_at_iso),
-        lived_age_at_open=changes.get("lived_age_at_open", arc.lived_age_at_open),
-        last_extended_at_iso=changes.get("last_extended_at_iso", arc.last_extended_at_iso),
-        closed_at_iso=changes.get("closed_at_iso", arc.closed_at_iso),
-        lived_age_at_close=changes.get("lived_age_at_close", arc.lived_age_at_close),
-        members=changes.get("members", arc.members),
-        max_member_emotion_normalised=changes.get(
-            "max_member_emotion_normalised", arc.max_member_emotion_normalised
-        ),
-        dominant_non_grief_emotion=changes.get(
-            "dominant_non_grief_emotion", arc.dominant_non_grief_emotion
-        ),
-    )
+    return dataclass_replace(arc, **changes)
 
 
 __all__ = ["run_pass"]

@@ -85,11 +85,14 @@ class Members:
 
 @dataclass(frozen=True)
 class Parts:
-    """An object with named parts: the top level of a file, or an object inside it. Part names are unique across the file."""
+    """An object with named parts: the top level of a file, or an object inside it. Part names are unique across the file.
+    ``unset`` names a part of the top level written as null by a repair (the arcs' "last pass": null forces the replay of the
+    log until a pass has saved again, also after a crash between the repair and that save)."""
 
     parts: Mapping[str, Value | Items | Members | Parts]
     always: bool = True
     sometimes: bool = False
+    unset: str | None = None
 
 
 Shape = Parts | Items | Members
@@ -165,7 +168,7 @@ def _twice_inside(value: Any) -> bool:
     return False
 
 
-def _writable(value: Any) -> bool:
+def writable(value: Any) -> bool:
     """The strict writer can write it (no NaN or Infinity) and no key stands twice in it."""
     try:
         json.dumps(value, allow_nan=False)  # asks whether the strict writer can write it; nothing is written
@@ -203,7 +206,7 @@ class _Read:
 
 def _walk(value: Any, shape: Any, path: Path_, out: _Read, theirs: set[Path_], had: set[Path_], strict: bool) -> None:
     def ok(part: Any, item: Any) -> bool:
-        return _accept(part, item) and (not strict or _writable(item))
+        return _accept(part, item) and (not strict or writable(item))
 
     if isinstance(shape, Items):
         for item in value:
@@ -957,8 +960,8 @@ class _Merge:
                 if hit:
                     put(Entry(path, name, hit[0].value), n)
                     break
-        unknown = [e for e in read.carried if _writable(e.value)]
-        unwritable = [_label(e.path, "") for e in read.carried if not _writable(e.value)]
+        unknown = [e for e in read.carried if writable(e.value)]
+        unwritable = [_label(e.path, "") for e in read.carried if not writable(e.value)]
         dropped: list[Entry] = []
         unknown_back: list[Entry] = []
         if not read.parsed and newest is not None:
@@ -1047,6 +1050,22 @@ class _Merge:
         return document
 
 
+class Copy(NamedTuple):
+    """One copy of a file, for an owner that puts the copies together itself (the emotion state's recovery, #838 3.8)."""
+
+    good: list[Entry]
+    named: list[tuple[Path_, str]]  # wrong entries whose name reads
+    parsed: bool
+    filled: list[Path_]  # parts missing or of the wrong type
+    unknown: dict[str, Any]  # top-level names nobody declared, those the strict writer can write
+
+
+def read_copy(raw: bytes, shape: Shape) -> Copy:
+    read = _read(raw, shape, set(), set())
+    unknown = {e.name: e.value for e in read.carried if len(e.path) == 1 and writable(e.value)}
+    return Copy(read.good, read.named, read.parsed, read.filled, unknown)
+
+
 def damaged(raw: bytes, shape: Shape) -> bool:
     """Whether a backup copy has a damaged place of its own (a part only newer versions wrote is not one)."""
     return _read(raw, shape, set(), set()).damaged
@@ -1065,6 +1084,8 @@ def repair(live: bytes | None, backups: Mapping[int, bytes], shape: Shape) -> Re
         number, raw = newest, backups[newest]
     merged = merger.merge(raw, number)
     data = merger.build(shape, (), merged.entries, merged.unknown, merged.read, number)
+    if isinstance(shape, Parts) and shape.unset is not None:
+        data[shape.unset] = None
     if not number:
         return Repair(data, merged.put_back, merged.left_out, merged.maybe, merged.newest, merger.consulted)
     # nothing of the live file reads: all of it comes from that backup and the ones behind it

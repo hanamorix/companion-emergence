@@ -88,7 +88,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
 
     # Imported here: `brain.engines.heartbeat` imports this module, and the loaders import json_io, the health package and the
     # engines. `heartbeat_config.json` comes after `user_preferences.json` because `HeartbeatConfig.load_with_anomaly` merges the
-    # preferences file through `UserPreferences.load` (a read that heals once step 10 turns DEFAULT reads into heals), and the walk's
+    # preferences file through `UserPreferences.load` (a read that repairs, like every read), and the walk's
     # own read of that file must be the first one, so it is the one that reports. The loaders also log their own per-file lines on
     # every walk (an arc whose trigger names her vocabulary lacks, a reflex file not found at INFO): the walk runs at each `/health`
     # poll and each heartbeat walk, and none of these lines is throttled here.

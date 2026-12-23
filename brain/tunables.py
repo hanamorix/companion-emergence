@@ -363,7 +363,8 @@ def _marker_is_active(marker: dict[str, Any]) -> bool:
 
 
 def current_notice() -> dict[str, Any] | None:
-    """The persisted notice about tunables.toml, or None. A PURE READ: never writes, never raises.
+    """The persisted notice about tunables.toml, or None. Never records anything and never raises (a damaged notice file is
+    repaired, like any read).
 
     Called on every `/persona/state` poll by every bridge, so a fact recorded by whichever process found the file
     unreadable reaches the user whichever persona they are looking at. ``line`` and ``column`` are None when the parser gave none.

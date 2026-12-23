@@ -8,7 +8,7 @@ Everything file-I/O specific lives here; what a default value *means* ("no data 
 
 Reading a whole file::
 
-    read_json(path, default=dict)                              # fail soft, evidence logged
+    read_json(path, default=dict)                              # repaired when damaged; the default when it cannot be read
     read_json(path, recover=Recovery.RAISE)                    # fail closed: JsonFileError
     read_json_result(path, default=f, recover=Recovery.HEAL)   # keep the damaged bytes aside + restore + anomaly
     read_json_walk(path, expect=dict, validate=check)          # read-only: path, then .bak1-.bak3; says which copy won
@@ -16,13 +16,12 @@ Reading a whole file::
     read_json_result(path, default=f, recover=..., dry_reads=r)  # a --dry-run command's read: the same walk, nothing written;
                                                                # r (DryRunReads) collects the files found damaged (#838 S99)
 
-Recovery policies: DEFAULT returns ``default()`` and leaves the file (an I/O fault too); CONTENT does the same for bad
-content but raises on an I/O fault; RAISE raises
-:class:`JsonFileError`; RESTORE restores the freshest valid backup (or a valid ``fallbacks``
-sibling) and otherwise raises, leaving the corrupt file exactly where it is (for a file whose
-default would mean "deny"); HEAL is RESTORE that resets
-to ``default()`` when nothing is valid. A file that merely cannot be *read* (kind ``io``) is
-never kept aside by any policy. A heal keeps the damaged bytes (and the corrupt backups it walks past) under
+Recovery policies: on bad content every policy but two heals. HEAL restores the freshest valid backup (or a valid
+``fallbacks`` sibling) and resets to ``default()`` when nothing is valid; DEFAULT and CONTENT heal the same way and differ from
+it only in a file that cannot be read (DEFAULT returns ``default()``, CONTENT raises) and in a missing one. RAISE raises
+:class:`JsonFileError` and leaves the file, for a caller that repairs it itself; RESTORE restores and otherwise raises, leaving
+the corrupt file exactly where it is (for a file whose default would mean "deny"). A file that merely cannot be *read* (kind
+``io``) is never kept aside by any policy. A heal keeps the damaged bytes (and the corrupt backups it walks past) under
 ``damaged_files/<stamp>/`` of the persona folder it is given (``persona_dir=`` of ``read_json`` and ``read_json_result``; #838 5.1) and
 writes a row of that folder's alarm log (``brain.health.report``, spec 6.1); it keeps nothing and writes no row when it is given none.
 Every repair, a heal of damage and the restore of a missing file alike, first applies 5.1's root order: a file under neither the persona
@@ -60,8 +59,7 @@ This module is now the only whole-file heal, JSON and text (the legacy ``attempt
 text heal ``attempt_heal_text`` are gone); beside it, :func:`read_json_walk` is the one READ-ONLY walk of a file and its backups,
 for a reader that must not heal. Two legacy helpers remain for the held felt-time files only: ``attempt_heal.save_with_backup``
 and ``jsonl_reader.iter_jsonl_skipping_corrupt``; ``jsonl_reader`` also still owns the line parser this module
-imports. ``Recovery.CONTENT`` is for a caller whose handler swallowed bad content but never an I/O fault: a
-migration never widens what a caller swallows.
+imports. ``Recovery.CONTENT`` is for a caller that lets an I/O fault propagate.
 """
 
 from __future__ import annotations
@@ -192,10 +190,8 @@ def _dumps(
 
 class Recovery(enum.Enum):
     DEFAULT = "default"
-    # CONTENT: bad content (empty, malformed, bad encoding, wrong shape or schema) takes the default exactly
-    # as DEFAULT does, but an I/O fault raises JsonFileError(kind="io") exactly as RAISE does. For a caller
-    # whose handler swallowed bad content and let OSError propagate: a migration never widens what a
-    # caller swallows.
+    # CONTENT: bad content is healed as under DEFAULT, but an I/O fault raises JsonFileError(kind="io") exactly as
+    # RAISE does. For a caller that lets OSError propagate.
     CONTENT = "content"
     RAISE = "raise"
     RESTORE = "restore"
@@ -483,9 +479,9 @@ def read_json_result(
     and its offer to repair. Its yes-repair is this read under ``Recovery.HEAL`` with the collector's persona folder. A caller that
     repairs passes none.
 
-    ``default`` is a zero-argument factory (called per use). It is required for DEFAULT, RESTORE
-    and HEAL; under RAISE it applies only to a missing file. ``expect`` is a type (or tuple) the
-    top-level value must be; ``validate`` raises to reject. ``fallbacks`` (RESTORE/HEAL only) are
+    ``default`` is a zero-argument factory (called per use). It is required for every policy but RAISE, under which it
+    applies only to a missing file; a reset writes it, so it has the file's own shape. ``expect`` is a type (or tuple) the
+    top-level value must be; ``validate`` raises to reject. ``fallbacks`` (not under RAISE) are
     sibling files tried in preference to the backup chain when they are valid and not older than
     the freshest valid backup. A fallback is *removed* when installed (left if the delete keeps failing), so it must be a throwaway
     sibling (a stray ``.tmp``); one that resolves to the live file or a backup is a ValueError.
@@ -517,7 +513,7 @@ def read_json_result(
             persona_dir=dry_reads.persona_dir,
             entries=entries,
         )
-        heals = recover in (Recovery.HEAL, Recovery.RESTORE)
+        heals = recover in (Recovery.HEAL, Recovery.RESTORE)  # a loader's own read, preferred for the yes-repair
         return _read_dry(path, default, kind, dry_reads, repair, heals)
     return _read(
         path,
@@ -599,12 +595,17 @@ def _read(path, default, recover, kind: _Kind, fallbacks, waited: bool, *, perso
     try:
         return JsonRead(kind.check(raw), "ok", sig=sig)
     except BadContentError as bad:
-        if recover in (Recovery.DEFAULT, Recovery.CONTENT):
-            _report(path, bad.kind, bad.cause, "using the default")
-            return JsonRead(default(), "defaulted", bad.kind)
         if recover is Recovery.RAISE:
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
-        return _heal(path, bad, sig, default, recover, kind, fallbacks, persona_dir=persona_dir)
+        try:
+            return _heal(path, bad, sig, default, recover, kind, fallbacks, persona_dir=persona_dir)
+        except JsonFileError as exc:
+            # DEFAULT keeps its handling of an I/O fault (spec 3.3) when the repair itself meets one: the default, tried again at
+            # the next read. 5.1's refusal has no OSError behind it and is raised, so an import stops on a damaged source (3.12).
+            # Accepted edge (P4): a writer that leaves bad content, or removes the file, while the repair runs raises, as for HEAL.
+            if recover is Recovery.DEFAULT and isinstance(exc.__cause__, OSError):
+                return JsonRead(default(), "defaulted", "io")
+            raise
 
 
 def _missing(path, default, recover, kind: _Kind, fallbacks, waited: bool, *, persona_dir: Path | None = None) -> JsonRead:
@@ -848,6 +849,41 @@ class JsonWalk:
     main: Literal["ok", "missing", "unreadable", "damaged"] = "ok"
 
 
+def read_copies(path: Path) -> list[tuple[str, bytes]]:
+    """``(label, bytes)`` of ``path`` ("main") and then of ``.bak1``..``.bak3``, newest first, those that can be read.
+    Read-only. For the one reader that puts a damaged file together from its copies itself (the emotion state's recovery
+    rebuild, #838 3.8)."""
+    path = _as_path(path)
+    out: list[tuple[str, bytes]] = []
+    for label, candidate in (("main", path), *((bak.name.rsplit(".", 1)[1], bak) for bak in _backups(path))):
+        try:
+            out.append((label, read_bytes_stat(candidate)[0]))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _report(candidate, "io", exc, "trying the next copy")
+    return out
+
+
+def report_owner_repair(path: Path, persona_dir: Path, detail: str, *, left_out: bool, keep_copy: bool) -> None:
+    """For a damaged file whose own owner writes the repaired content (the emotion state): with ``keep_copy``, keep the damaged
+    main whole in ``damaged_files/<stamp>/``; write the repair's row, saying ``detail``. Call it before the write. Raises
+    ``OSError`` when the copy cannot be kept."""
+    now = datetime.now(UTC)
+    kept = link_aside(path, persona_dir, _filename_safe_timestamp(now)).relative_to(persona_dir).as_posix() if keep_copy else None
+    anomaly = BrainAnomaly(
+        timestamp=now,
+        file=path.name,
+        kind="schema_mismatch",
+        action="entries_left_out" if left_out else "entries_put_back",
+        quarantine_path=kept,
+        likely_cause=_classify_cause(path),  # type: ignore[arg-type]
+        detail=detail,
+    )
+    logger.warning("%s: damaged; %s%s", path, detail, "" if kept is None else f"; kept aside as {kept}")
+    _write_row(persona_dir, anomaly)
+
+
 def read_json_walk(
     path: Path,
     *,
@@ -906,8 +942,9 @@ class DamagedRead:
     ``copy`` is the copy the walk read instead (``"bak1"``..), ``"merged"`` for a file with declared entries whose good entries
     were put together with the backups', or None when none was valid and the caller's default stood in.
     ``repair`` is what a yes does: the repairing read of that file, as its own reader makes it, or None when nothing a yes can do
-    (an unreadable main). ``heals`` says the repair is the file's own heal read (a reader's CONTENT or DEFAULT read is recorded too,
-    but a later heal read of the same file replaces it, so a yes resets to the loader's own default, never a raw-keys default)."""
+    (an unreadable main). ``heals`` says the repair is the file's own HEAL or RESTORE read (a reader's CONTENT or DEFAULT read is
+    recorded too, but a later HEAL read of the same file replaces it, so a yes resets to the loader's own default, never a
+    raw-keys default)."""
 
     path: Path
     state: Literal["damaged", "unreadable"]
@@ -1125,14 +1162,14 @@ def _saved_at(bak: Path) -> str:
 
 
 _NOT_KNOWN = "what stood in the damaged part is not known"
-_MAYBE_NEWER = "something newer than that backup may be missing"
+MAYBE_NEWER = "something newer than that backup may be missing"
 
 
 def _whole_note(chosen_bak: tuple[int, Path] | None) -> str:
     """The report's sentence for a file with declared entries of which nothing read: restored whole, or reset."""
     if chosen_bak is None:
         return _NOT_KNOWN
-    return f"nothing in the file reads; bak{chosen_bak[0]} saved {_saved_at(chosen_bak[1])} restored whole; {_MAYBE_NEWER}"
+    return f"nothing in the file reads; bak{chosen_bak[0]} saved {_saved_at(chosen_bak[1])} restored whole; {MAYBE_NEWER}"
 
 
 def _entries_detail(path: Path, merged: entry_repair.Repair, cause: str) -> str:
@@ -1149,7 +1186,7 @@ def _entries_detail(path: Path, merged: entry_repair.Repair, cause: str) -> str:
     if merged.left_out:
         said.append("not put back: " + ", ".join(merged.left_out))
     if merged.maybe_missing:
-        said.append(_NOT_KNOWN if merged.backup is None else _MAYBE_NEWER)
+        said.append(_NOT_KNOWN if merged.backup is None else MAYBE_NEWER)
     return " | ".join(said)
 
 
@@ -1216,8 +1253,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
         # A kind that is never reset (voice.md, spec 3.10): the default is used in memory, the file is left as it is, and the
         # offer to salvage it is a later step (6.5). The app's log says so even where no row is written (spec 6.2: a site that
-        # passes no persona folder has the log only). outcome "defaulted" has a live producer here: step 10's deletion of the
-        # dead `outcome == "defaulted"` tests (3.12) must leave this one alone.
+        # passes no persona folder has the log only). This is a producer of outcome "defaulted", with an I/O fault under DEFAULT.
         warn_throttled(
             logger,
             f"json_io:{path}:left_as_is",

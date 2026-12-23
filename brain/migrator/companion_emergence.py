@@ -80,7 +80,8 @@ def _count_rows(db: Path, table: str) -> int:
 
 def _read_source_lived_age(input_dir: Path) -> float:
     """Read lived_age_hours from the source's felt_time_state.json without
-    mutating it. 0.0 if absent or unreadable (fresh-brain default)."""
+    mutating it. 0.0 if absent or unreadable (fresh-brain default); a
+    damaged one raises, which stops the import."""
     data = read_json(input_dir / "felt_time_state.json", default=dict, expect=dict)
     try:
         return float(data.get("lived_age_hours", 0.0))

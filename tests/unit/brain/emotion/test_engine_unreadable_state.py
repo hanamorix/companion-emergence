@@ -55,7 +55,7 @@ def _copy(persona: Path, suffix: str) -> Path:
     return base.with_name(base.name + suffix)
 
 
-def _damage(persona: Path, suffixes: tuple[str, ...] = ("", ".bak1", ".bak2")) -> dict[str, bytes]:
+def _damage(persona: Path, suffixes: tuple[str, ...] = ("", ".bak1", ".bak2", ".bak3")) -> dict[str, bytes]:
     """Leave the state file and its backups unreadable, each with its own bytes; return name -> bytes."""
     for _ in range(4):
         save(persona, simple_state(saved_at=T35))

@@ -296,7 +296,7 @@ class HeartbeatState:
             dry_reads=dry_reads,
             persona_dir=persona_dir,
         )
-        if res.outcome in ("reset", "defaulted"):
+        if res.outcome in ("reset", "defaulted"):  # "defaulted": a dry run's walk found no copy that reads
             return None, res.anomaly
         return cls._parse_state_data(res.data), res.anomaly
 

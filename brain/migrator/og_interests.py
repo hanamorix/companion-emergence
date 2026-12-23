@@ -52,7 +52,7 @@ def extract_interests_from_og(
 
 def extract_soul_names_best_effort(og_dir: Path) -> set[str]:
     """Read soul names from NellBrain/data/nell_soul.json. Best-effort; returns
-    empty set if file missing/corrupt.
+    empty set if the file is missing; a damaged one raises.
     """
     candidates = [
         og_dir / "nell_soul.json",
@@ -61,7 +61,7 @@ def extract_soul_names_best_effort(og_dir: Path) -> set[str]:
     ]
     for path in candidates:
         if path.exists():
-            # CONTENT: corrupt content is an empty set (best-effort); an unreadable file still raises.
+            # CONTENT: a damaged or unreadable source raises; it is another install's file and is left as it is.
             data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict)
             names: set[str] = set()
             for c in data.get("crystallizations", []):

@@ -38,6 +38,7 @@ import logging
 from pathlib import Path
 
 from brain import dev_constants
+from brain.health.entries import Parts, Value
 from brain.health.json_io import read_json, write_json
 from brain.self_model.gap import Gap
 from brain.utils.file_lock import LockTimeoutError, locked_within
@@ -66,16 +67,20 @@ def _audit_path(persona_dir: Path) -> Path:
     return persona_dir / _AUDIT_FILENAME
 
 
+_COUNTER_NAMES = ("gaps_surfaced", "reconciles_called")
+# One entry per counter (#838 3.13, 3.16), so a damaged one keeps the other.
+_ENTRIES = Parts({name: Value(int, written=(int,), default=int) for name in _COUNTER_NAMES})
+
+
 def load_audit(persona_dir: Path) -> dict:
-    """Return {gaps_surfaced, reconciles_called}.  Missing file → zeros (fail-open)."""
-    raw = read_json(_audit_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
-    try:
-        return {
-            "gaps_surfaced": int(raw.get("gaps_surfaced", 0)),
-            "reconciles_called": int(raw.get("reconciles_called", 0)),
-        }
-    except (TypeError, ValueError):
-        return {"gaps_surfaced": 0, "reconciles_called": 0}
+    """Return {gaps_surfaced, reconciles_called}, with any name the app does not know.  Missing file → zeros (fail-open)."""
+    raw = read_json(
+        _audit_path(persona_dir),
+        default=lambda: dict.fromkeys(_COUNTER_NAMES, 0),
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
+    )
+    return {**raw, **{name: int(raw.get(name, 0)) for name in _COUNTER_NAMES}}
 
 
 def _save_audit(persona_dir: Path, audit: dict) -> None:

@@ -82,14 +82,18 @@ from brain.emotion.engine_utils import (
     _hold,  # the one hold-to-0-10 rule, shared with the fold (same package, no second copy)
     day_of,
 )
+from brain.health import entries as entry_repair
+from brain.health.entries import Members, Parts, Value
 from brain.health.json_io import (
     Recovery,
     append_jsonl,
     iter_jsonl_raw,
     keep_lines_aside,
+    read_copies,
     read_json,
     read_json_walk,
     read_jsonl_from,
+    report_owner_repair,
     rewrite_jsonl_lines,
     write_json,
     write_jsonl,
@@ -908,6 +912,12 @@ def _rows_through_from(data: Mapping, label: str) -> int | None:
     return None
 
 
+def _unknown_names(data: Mapping, known: tuple[str, ...]) -> dict:
+    """The saved names this app does not know, to be written back (#838 3.13); a value the strict writer refuses (NaN) is not
+    carried, or no later save would go through."""
+    return {k: v for k, v in data.items() if k not in known and entry_repair.writable(v)}
+
+
 def state_from_json(data: dict, *, label: str = "state") -> EngineState:
     """The `EngineState` of a state that passed `validate_state`.
 
@@ -934,6 +944,7 @@ def state_from_json(data: dict, *, label: str = "state") -> EngineState:
             long=Average(_hold(float(emotion["long"]["avg"])), float(emotion["long"]["weight"])),
             last_entry_day=emotion["last_entry_day"],
             snapshot=_snapshot_from_json(name, emotion.get("snapshot"), label),
+            extra=_unknown_names(emotion, _EMOTION_KEYS),
         )
 
     def optional(key: str) -> datetime | None:
@@ -951,6 +962,7 @@ def state_from_json(data: dict, *, label: str = "state") -> EngineState:
         queue_line=_queue_line_from(data, label),
         switch_over_at=optional("switch_over_at"),
         rows_through=_rows_through_from(data, label),
+        extra=_unknown_names(data, (*_POSITION_KEYS, "repeats", "emotions")),
     )
 
 
@@ -973,6 +985,7 @@ def state_to_json(state: EngineState) -> dict:
     emotions: dict[str, dict] = {}
     for name, emotion in state.emotions.items():
         emotions[name] = {
+            **emotion.extra,
             "short": {"avg": emotion.short.avg, "weight": emotion.short.weight},
             "long": {"avg": emotion.long.avg, "weight": emotion.long.weight},
             "last_entry_day": emotion.last_entry_day,
@@ -988,6 +1001,7 @@ def state_to_json(state: EngineState) -> dict:
             ],
         }
     return {
+        **state.extra,
         "saved_at": _iso(state.saved_at, "saved_at"),
         "reset_at": _optional_iso(state.reset_at, "reset_at"),
         "last_update": _optional_iso(state.last_update, "last_update"),
@@ -1004,26 +1018,103 @@ def state_to_json(state: EngineState) -> dict:
     }
 
 
-def save_state(persona_dir: Path, state: EngineState, *, verify: bool = False) -> bool:
+def save_state(
+    persona_dir: Path, state: EngineState, *, verify: bool = False, repaired: str | None = None, left_out: bool = False
+) -> bool:
     """Write the state file atomically with three backups, compact. The caller holds the lock and has set `state.saved_at`.
 
     Does not change `state`. Serialization is strict: a non-finite number fails before any file is touched. With `verify=True`
     the file is read back under the same lock as the write and `.bak1` is put back if it is not what was written; the result is
     False then (the rebuild treats that as a failed check). Without it the result is True once the write is done.
 
-    A damaged current file is set aside like any other (#838 7.1), except when `read_state`'s walk finds no usable copy at
-    all: then nothing is kept aside and it moves into the backup slots (S78).
+    `repaired` says what `state` was put together from, for a caller that did not load it from the main file (a catch-up of a
+    backup, a recovery rebuild; #838 3.8). When the main file is then damaged, it is kept whole in `damaged_files/`, the
+    report row says `repaired` (`left_out`: something may be lost), and the new state takes its place without rotating it
+    into the backups. When nothing in any copy reads, no copy is kept and it moves into the backup slots (S78, S154).
+    Accepted edge (P4): a write that does not verify then has no backup put back; only a failing disk does that.
     """
     path = state_path(persona_dir)
+    backups = _BACKUPS
+    if repaired is not None and read_json_walk(path, expect=dict, validate=validate_state).main == "damaged":
+        reads = _anything_reads(path)
+        report_owner_repair(path, persona_dir, repaired, left_out=left_out or not reads, keep_copy=reads)
+        if reads:
+            backups = 0
     return write_json(
         path,
         state_to_json(state),
-        backups=_BACKUPS,
+        backups=backups,
         indent=None,
         verify=verify,
         persona_dir=persona_dir,
-        keep_no_copy=lambda: read_json_walk(path, expect=dict, validate=validate_state).source is None,
+        keep_no_copy=lambda: not _anything_reads(path),
     )
+
+
+# The file's entries (#838 3.13, 3.16): the shared position in time is one entry, each feeling is one. It is read by the walk and
+# put together by the recovery rebuild (`engine_rebuild`), never by json_io's heal: a feeling has to be brought to now first.
+_POSITION_KEYS = (
+    "saved_at", "reset_at", "last_update", "active_day", "persona_start_at", "switch_over_at", "queue_line", "rows_through",
+)
+_EMOTION_KEYS = ("short", "long", "last_entry_day", "snapshot")
+
+
+def _check_position(value: dict) -> None:
+    validate_state({**value, "emotions": {}})
+
+
+def _check_feeling(value: object) -> None:
+    validate_state({"saved_at": "2000-01-01T00:00:00Z", "emotions": {"feeling": value}})
+
+
+_ENTRIES = Parts(
+    {
+        "position": Value(_check_position, keys=_POSITION_KEYS),
+        "repeats": Members(lambda value: None),  # a bad record is dropped on its own by `state_from_json`
+        "emotions": Members(_check_feeling),
+    }
+)
+
+
+class StateCopy(NamedTuple):
+    """One copy of the state file whose time position reads: the position and the feelings that read, the names of those that
+    do not, and whether its list of feelings is whole (in a copy that did not parse, or whose ``emotions`` is missing or not an
+    object, a feeling it lacks may have been lost)."""
+
+    state: EngineState
+    bad: frozenset[str]
+    whole: bool
+    label: str  # "main", "bak1".."bak3"
+
+
+def state_copies(persona_dir: Path) -> list[StateCopy]:
+    """Every copy of the state whose time position reads, newest first (the main file, then the backups). Read-only."""
+    path = state_path(persona_dir)
+    out: list[StateCopy] = []
+    for label, raw in read_copies(path):
+        good, named, parsed, filled, unknown = entry_repair.read_copy(raw, _ENTRIES)
+        position = next((e.value for e in good if e.path == ("position",)), None)
+        if position is None:
+            continue
+        feelings: dict[str, object] = {}
+        bad = {name for part, name in named if part == ("emotions",)}
+        for entry in good:
+            if entry.path != ("emotions",):
+                continue
+            try:  # with the copy's own position: a feeling dated after its active day is not usable with it
+                validate_state({**position, "emotions": {entry.name: entry.value}})
+            except ValueError:
+                bad.add(entry.name)
+            else:
+                feelings[entry.name] = entry.value
+        repeats = {e.name: e.value for e in good if e.path == ("repeats",)}
+        state = state_from_json({**unknown, **position, "repeats": repeats, "emotions": feelings}, label=f"{path} (a copy)")
+        out.append(StateCopy(state, frozenset(bad), parsed and ("emotions",) not in filled, label))
+    return out
+
+
+def _anything_reads(path: Path) -> bool:
+    return any(entry_repair.read_copy(raw, _ENTRIES).good for _label, raw in read_copies(path))
 
 
 class LoadedState(NamedTuple):
@@ -1041,6 +1132,7 @@ class LoadedState(NamedTuple):
     source: str | None
     problem: str | None
     shifts: Mapping[str, int] | None = None
+    switched_at: datetime | None = None  # the switch-over time read out of a copy when no whole state can be read
 
     @property
     def caught_up(self) -> bool:
@@ -1061,7 +1153,10 @@ def read_state(persona_dir: Path) -> LoadedState:
             path,
         )
     if walk.problem is not None:
-        return LoadedState(None, None, None, walk.problem)
+        # An unreadable state can still say that the persona was switched over, so it goes to the recovery rebuild, which keeps
+        # what reads, and not to the first rebuild (#838 3.8).
+        held = [c.state.switch_over_at for c in state_copies(persona_dir)] if walk.problem == "unreadable" else []
+        return LoadedState(None, None, None, walk.problem, switched_at=next((at for at in held if at is not None), None))
     if walk.source != "main":
         count_throttled(
             logger,
@@ -1575,9 +1670,9 @@ def switch_over_state(loaded: LoadedState) -> bool | None:
 
     There is no switch file: the first rebuild at start-up writes `switch_over_at` into the state file, in its one verified
     write, and every later save keeps it, so "switched" is the loaded state holding it (any copy the walk accepted, main or a
-    backup, so a persona recovered from a backup copy stays switched). True: the loaded state holds `switch_over_at`. False: it
-    holds none, or there is no state file at all. None: the state exists but no copy can be read (`loaded.problem` is
-    "unreadable"): that cannot say either way. Owner 2026-11-05: "If the system can't tell if its switched, assume its not."
+    backup, so a persona recovered from a backup copy stays switched). True: the loaded state holds `switch_over_at`, or no
+    whole copy reads and one copy's time position holds it. False: it holds none, or there is no state file at all. None: the
+    state exists and neither a whole copy nor a position with the time can be read: that cannot say either way. Owner 2026-11-05: "If the system can't tell if its switched, assume its not."
     The engine reads None as not switched and never remembers it. The start-up does not skip on it (Planning B31 SW4, owner
     S79): it decides from the database's x10 record (`nudge_scale_fix`) and runs the first-mode rebuild, whose state write
     replaces the unreadable state like any other (owner S88; its normal backup rotation, nothing moved aside); the drain and the
@@ -1598,4 +1693,6 @@ def switch_over_state(loaded: LoadedState) -> bool | None:
     """
     if loaded.state is not None:
         return loaded.state.switch_over_at is not None
+    if loaded.switched_at is not None:
+        return True
     return None if loaded.problem == "unreadable" else False

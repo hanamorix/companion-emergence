@@ -9,6 +9,7 @@ import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
+from brain.health.entries import Members
 from brain.health.json_io import Recovery, read_json, write_json
 from brain.utils.log_throttle import count_throttled, warn_throttled
 
@@ -21,11 +22,19 @@ _MIN_SECONDS_BETWEEN = 90.0  # debounce window (tunable); ~replaces the old 4-tu
 _SUPPRESS_LOG_INTERVAL_S = 3600.0
 
 
+def _check_kind(value: object) -> None:
+    if datetime.fromisoformat(value["last_reflection_ts"]).tzinfo is None:  # type: ignore[index]
+        raise ValueError("a time without a zone")
+
+
+# One entry per kind (#838 3.13, 3.16): a bad one costs one debounce pause, not a model call on every turn.
+_ENTRIES = Members(_check_kind)
+
+
 def _load(persona_dir: Path) -> dict:
-    # CONTENT: a missing, corrupt or non-object file is {}; an unreadable one raises, and the caller fails open.
-    # A bad entry under one kind (bad shape or stamp) still fails open each turn: it waits for the per-entry repair design (#838).
+    # CONTENT: a damaged file is repaired; an unreadable one raises, and the caller fails open.
     return read_json(
-        persona_dir / "reflection_state.json", default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        persona_dir / "reflection_state.json", default=dict, recover=Recovery.CONTENT, entries=_ENTRIES, persona_dir=persona_dir
     )
 
 

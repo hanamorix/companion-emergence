@@ -895,14 +895,15 @@ def test_a_run_record_with_more_fields_than_today_keeps_the_known_ones(tmp_path:
     assert state.emotions["joy"].snapshot[0].run == RunRecord("2026-06-05", -1, "2026-06-08")
 
 
-def test_a_state_still_holding_the_dropped_oldest_entry_field_is_valid_and_it_is_not_written_back(tmp_path: Path) -> None:
-    """A state written by a development build carries `oldest_entry_at`; whatever it holds, the state stays usable and the key goes at the next save."""
+def test_a_state_still_holding_the_dropped_oldest_entry_field_is_valid_and_it_is_carried_unread(tmp_path: Path) -> None:
+    """A state written by a development build carries `oldest_entry_at`; whatever it holds, the state stays usable. Nothing reads
+    the key, and like any name the app does not know it is written back (#838 3.13)."""
     for value in ("not a time", [], 5, None, "2026-06-01T00:00:00Z"):
         data = _valid_json()
         data["oldest_entry_at"] = value
         engine_files.validate_state(data)
         state = engine_files.state_from_json(data, label=f"leftover {tmp_path}")
-        assert "oldest_entry_at" not in engine_files.state_to_json(state)
+        assert engine_files.state_to_json(state)["oldest_entry_at"] == value
         assert not hasattr(state, "oldest_entry_at")
 
 

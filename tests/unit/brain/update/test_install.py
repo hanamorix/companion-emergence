@@ -280,7 +280,8 @@ def test_failed_swap_keeps_the_active_overlay(tmp_path, monkeypatch):
 
 
 @pytest.mark.usefixtures("fast_install")
-def test_a_named_folder_with_a_bad_stamp_is_never_touched(tmp_path):
+def test_a_named_folder_with_a_bad_stamp_is_never_touched(tmp_path, monkeypatch):
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))  # the overlay is under the data home: a bad stamp is repaired there
     finds = tmp_path / "finds"
     finds.mkdir()
     brain_whl = _wheel(finds, "companion-emergence", "9.9.9", BRAIN_OK)
@@ -308,6 +309,7 @@ def test_a_named_folder_with_a_bad_stamp_is_never_touched(tmp_path):
 
 @pytest.mark.usefixtures("fast_install")
 def test_fresh_name_never_reuses_a_named_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))  # the overlay is under the data home
     finds = tmp_path / "finds"
     finds.mkdir()
     brain_whl = _wheel(finds, "companion-emergence", "9.9.9", BRAIN_OK)
@@ -423,10 +425,11 @@ def test_stamp_only_unnamed_folder_is_reinstalled_not_reused(tmp_path):
 
 
 @pytest.mark.usefixtures("fast_install")
-def test_redirected_name_that_exists_on_disk_unnamed_is_replaced(tmp_path):
+def test_redirected_name_that_exists_on_disk_unnamed_is_replaced(tmp_path, monkeypatch):
     """Deferred T3: when the canonical name is already named by current.json and the
     counter picks an `-r<n>` name that happens to already exist on disk but isn't
     itself named (a stray leftover), the leftover is replaced, not reused."""
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))  # the overlay is under the data home
     finds = tmp_path / "finds"
     finds.mkdir()
     brain_whl = _wheel(finds, "companion-emergence", "9.9.9", BRAIN_OK)

@@ -25,11 +25,12 @@ from brain.health.json_io import JsonFileError, Recovery
     [b"", b"{not json", b"\xff\xfe\x00bad", b"[1, 2]", b"   \n"],
     ids=["empty", "malformed", "bad-utf8", "wrong-shape", "blank"],
 )
-def test_pc8_content_bad_content_returns_the_default(tmp_path: Path, payload: bytes) -> None:
+def test_pc8_content_bad_content_is_repaired(tmp_path: Path, payload: bytes) -> None:
     p = tmp_path / "state.json"
     p.write_bytes(payload)
-    assert jio.read_json(p, default=lambda: {"d": 1}, recover=Recovery.CONTENT, expect=dict) == {"d": 1}
-    assert p.read_bytes() == payload  # the file is left alone
+    got = jio.read_json(p, default=lambda: {"d": 1}, recover=Recovery.CONTENT, expect=dict, persona_dir=tmp_path)
+    assert got == {"d": 1}
+    assert json.loads(p.read_bytes()) == {"d": 1}
 
 
 def test_pc8_content_missing_file_returns_the_default(tmp_path: Path) -> None:

@@ -12,15 +12,25 @@ from pathlib import Path
 
 import pytest
 
+from brain import forgetting
 from brain.bridge import call_counter
+from brain.chat import pass2_queue, reflection_gate
 from brain.creative import dna
 from brain.emotion import vocabulary_file
 from brain.engines import daemon_state, heartbeat, reflex, research
+from brain.files import protected_memory
 from brain.health import entries as entry_repair
 from brain.health import json_io
+from brain.ingest import extraction_backfill, ingest_utils
+from brain.initiate import new_sources
+from brain.maker import charge
 from brain.migrator.og_reflex import migrate_reflex_arcs
+from brain.narrative_memory import state as arcs
 from brain.persona_config import _ENTRIES as PERSONA_ENTRIES
 from brain.persona_config import PersonaConfig
+from brain.self_model import resolve
+from brain.self_model import state as self_model_state
+from brain.update import overlay
 from tests.source_tree import brain_trees
 
 _T = "2026-12-01T10:00:00Z"
@@ -93,6 +103,62 @@ def _section(theme: str) -> dict:
 
 
 _LATER = {"a newer version": ["wrote", "this"]}
+
+
+def _gap(day: str) -> dict:
+    return {
+        "per_channel": {"joy": 1.0},
+        "magnitude": 1.0,
+        "unnamed_pressure": 0.0,
+        "note": None,
+        "status": "open",
+        "first_seen_ts": f"{day}T10:00:00+00:00",
+        "last_seen_ts": f"{day}T11:00:00+00:00",
+        "sustained_ticks": 1,
+        "channel_cooldowns": {},
+        "directions": {"joy": 1},
+        "mood": "unknown field",
+    }
+
+
+def _record(record_id: str) -> dict:
+    return {"id": record_id, "kind": "monologue", "monologue_text": "tides", "mood": "unknown field"}
+
+
+def _target(sid: str) -> dict:
+    return {
+        "sid": sid,
+        "cutoff_ts": _T,
+        "from_ts": _T,
+        "to_ts": _T,
+        "rows": 2,
+        "seen": 0,
+        "done_through_ts": None,
+        "failures": 0,
+        "status": "open",
+        "mood": "unknown field",
+    }
+
+
+def _arc_of(arc_id: str) -> dict:
+    return {
+        "id": arc_id,
+        "state": "open",
+        "seed_anchor_type": "dream",
+        "seed_anchor_ref": "r",
+        "seed_memory_ids": ["m"],
+        "title": arc_id,
+        "opened_at_iso": _T,
+        "lived_age_at_open": 1.0,
+        "last_extended_at_iso": _T,
+        "closed_at_iso": None,
+        "lived_age_at_close": None,
+        "members": [],
+        "max_member_emotion_normalised": 0.0,
+        "dominant_non_grief_emotion": None,
+        "mood": "unknown field",
+    }
+
 
 # file -> (a healthy document with unknown names in it, the place of one entry, a wrong value there, what is left there when no
 # backup has it: ``...`` for left out)
@@ -185,6 +251,76 @@ _FILES: dict[str, tuple[dict, tuple, object, object]] = {
         {**_section("a dream"), "intensity": "loud"},
         ...,
     ),
+    "self_model_state.json": (
+        {
+            "current_gap": _gap("2026-12-04"),
+            "gap_history": [_gap("2026-12-01"), _gap("2026-12-02"), _gap("2026-12-03")],
+            "later": _LATER,
+        },
+        ("gap_history", 1),
+        {**_gap("2026-12-02"), "magnitude": "big"},
+        ...,
+    ),
+    "forgetting_state.json": ({"m1": 1, "m2": 2, "m3": 3}, ("m2",), "often", ...),
+    "extraction_chunked_since.json": (
+        {"sessions": {"s1": _T, "s2": _T, "s3": _T}, "later": _LATER},
+        ("sessions", "s2"),
+        "never",
+        ...,
+    ),
+    "pass2_queue.json": ([_record("r1"), _record("r2"), _record("r3")], (1,), {"id": "r2", "kind": 5}, ...),
+    "gate_thresholds.json": (
+        {"reflex_confidence_min": 0.5, "meta_max_queue_depth": 3, "research_freshness_minutes": 12.5, "later": _LATER},
+        ("meta_max_queue_depth",),
+        "many",
+        ...,
+    ),
+    "reflection_state.json": (
+        {kind: {"last_reflection_ts": _T, "mood": "unknown field"} for kind in ("attunement", "monologue", "other")},
+        ("monologue",),
+        5,
+        ...,
+    ),
+    "maker_charge.json": (
+        {
+            "charge": 3.0,
+            "emotion_part": 1.0,
+            "soul_part": 1.0,
+            "dream_part": 1.0,
+            "last_tick_ts": _T,
+            "last_fire_ts": _T,
+            "prior_soul_count": 4,
+            "later": _LATER,
+        },
+        ("prior_soul_count",),
+        "many",
+        0,
+    ),
+    "self_model_audit.json": ({"gaps_surfaced": 3, "reconciles_called": 2, "later": _LATER}, ("gaps_surfaced",), "many", 0),
+    "extraction_backfill_state.json": (
+        {
+            "schema_version": 1,
+            "plan_id": "p1",
+            "status": "armed",
+            "mode": "heads",
+            "cutoff_ts": _T,
+            "sessions_cut_earlier": 0,
+            "created_at": _T,
+            "targets": [_target("s1"), _target("s2"), _target("s3")],
+            "counters": dict.fromkeys(extraction_backfill._COUNTERS, 2),
+            "later": _LATER,
+        },
+        ("targets", 1),
+        {**_target("s2"), "rows": "many"},
+        ...,
+    ),
+    # its "last pass" is null: a repair writes it so (the arcs' log is then replayed)
+    "arcs_state.json": (
+        {"open": {"a1": _arc_of("a1"), "a2": _arc_of("a2")}, "recently_closed": [], "last_pass_ts_iso": None, "later": _LATER},
+        ("open", "a2"),
+        5,
+        ...,
+    ),
 }
 
 
@@ -207,6 +343,26 @@ def _load(name: str, persona: Path, **kwargs):
         return heartbeat.HeartbeatConfig._load_internal(path, persona_dir=persona, **kwargs)
     if name == "heartbeat_state.json":
         return heartbeat.HeartbeatState.load(path, persona_dir=persona)
+    if name == "self_model_state.json":
+        return self_model_state.load_or_recover(persona)[0]
+    if name == "forgetting_state.json":
+        return forgetting._load_forgetting_state(persona)
+    if name == "extraction_chunked_since.json":
+        return ingest_utils._chunked_since(path, persona_dir=persona, **kwargs)
+    if name == "pass2_queue.json":
+        return pass2_queue._load_queue_unlocked(persona)
+    if name == "gate_thresholds.json":
+        return new_sources.load_gate_thresholds(persona)
+    if name == "reflection_state.json":
+        return reflection_gate._load(persona)
+    if name == "maker_charge.json":
+        return charge.load_charge(persona)
+    if name == "self_model_audit.json":
+        return resolve.load_audit(persona)
+    if name == "extraction_backfill_state.json":
+        return extraction_backfill.load_state(persona)
+    if name == "arcs_state.json":
+        return arcs.load_or_recover(persona)
     return daemon_state.load_daemon_state(persona)[0]
 
 
@@ -223,6 +379,26 @@ def _save(name: str, persona: Path, loaded) -> None:
         daemon_state.update_daemon_state(
             persona, daemon_type="research", dominant_emotion="joy", intensity=3, theme="t", summary="s"
         )
+    elif name == "self_model_state.json":
+        self_model_state.save(persona, loaded)
+    elif name == "forgetting_state.json":
+        forgetting._persist_forgetting_state(persona, loaded)
+    elif name == "extraction_chunked_since.json":
+        ingest_utils.mark_chunked_extraction(persona, "s9", None)
+    elif name == "pass2_queue.json":
+        pass2_queue.enqueue(_record("r9"), persona_dir=persona)
+    elif name == "gate_thresholds.json":
+        return  # hand-set: the app never writes it
+    elif name == "reflection_state.json":
+        reflection_gate._atomic_write(persona, loaded)
+    elif name == "maker_charge.json":
+        charge.save_charge(persona, loaded)
+    elif name == "self_model_audit.json":
+        resolve._save_audit(persona, loaded)
+    elif name == "extraction_backfill_state.json":
+        extraction_backfill.update_state(persona, lambda current: current)
+    elif name == "arcs_state.json":
+        arcs.save_state(persona, loaded)
     else:
         loaded.save(path, persona_dir=persona)
 
@@ -276,7 +452,11 @@ def test_a_healthy_file_is_not_touched_and_a_save_keeps_what_the_app_does_not_kn
 
     _save(name, tmp_path, loaded)
     saved = json.loads(path.read_bytes())
-    assert saved.get("later") == _LATER
+    if isinstance(healthy, list):  # a file that is one list: no names of its own
+        assert saved[0]["mood"] == healthy[0]["mood"]
+        return
+    if "later" in healthy:
+        assert saved.get("later") == _LATER
     for key, value in healthy.items():  # every unknown field of an entry survives too
         first = value[0] if isinstance(value, list) and value else value
         if isinstance(first, dict) and "mood" in first and key != "emotional_residue":  # a fire writes a new residue
@@ -285,9 +465,25 @@ def test_a_healthy_file_is_not_touched_and_a_save_keeps_what_the_app_does_not_kn
     assert not _rows(tmp_path)
 
 
+_NO_DRY_RUN = (  # their loaders are reached by no dry-run mode and take no collector
+    "creative_dna.json",
+    "heartbeat_state.json",
+    "daemon_state.json",
+    "self_model_state.json",
+    "forgetting_state.json",
+    "pass2_queue.json",
+    "gate_thresholds.json",
+    "reflection_state.json",
+    "maker_charge.json",
+    "self_model_audit.json",
+    "extraction_backfill_state.json",
+    "arcs_state.json",
+)
+
+
 @pytest.mark.parametrize(
     "name",
-    [n for n in _FILES if n not in ("creative_dna.json", "heartbeat_state.json", "daemon_state.json")],
+    [n for n in _FILES if n not in _NO_DRY_RUN],
 )
 def test_a_dry_run_reads_the_merge_and_writes_nothing(tmp_path: Path, name: str):
     healthy, at, wrong, _left = _FILES[name]
@@ -317,6 +513,28 @@ _SHAPES = {
     "heartbeat_config.json": heartbeat._CONFIG_ENTRIES,
     "heartbeat_state.json": heartbeat._STATE_ENTRIES,
     "daemon_state.json": daemon_state._ENTRIES,
+    "self_model_state.json": self_model_state._ENTRIES,
+    "forgetting_state.json": forgetting._ENTRIES,
+    "extraction_chunked_since.json": ingest_utils._CHUNKED_SINCE_ENTRIES,
+    "pass2_queue.json": pass2_queue._ENTRIES,
+    "gate_thresholds.json": new_sources._ENTRIES,
+    "reflection_state.json": reflection_gate._ENTRIES,
+    "maker_charge.json": charge._ENTRIES,
+    "self_model_audit.json": resolve._ENTRIES,
+    "extraction_backfill_state.json": extraction_backfill._ENTRIES,
+    "arcs_state.json": arcs._ENTRIES,
+    # the two files of no persona, swept here; their reads are in test_flip_838
+    "background_calls.json": call_counter._ENTRIES,
+    "protected_identities.json": protected_memory._ENTRIES,
+    "current.json": overlay._ENTRIES,
+}
+# a healthy document of each swept file that is not in _FILES
+_OTHERS: dict[str, dict] = {
+    "background_calls.json": {
+        "days": {f"2026-12-0{n}": {"counts": {"bob": {"job": {"m": 2}}}, "hours": [0] * 24} for n in (1, 2, 3)}
+    },
+    "protected_identities.json": {f"/home/bob/{n}": [[1, n]] for n in (1, 2, 3)},
+    "current.json": {"active": {"dir": "d2", "commit": "c"}, "previous": {"dir": "d1", "commit": "b"}},
 }
 _DAMAGE = {"zero": b"\0", "bad": b"\xff", "quote": b'"', "brace": b"}", "lost": b""}
 
@@ -329,11 +547,10 @@ def _names(document: dict, shape) -> set:
 
 @pytest.mark.large_grid(reason="A-66 to A-68: each declared file, each kind of damage, positions through the whole file", ids=50)
 @pytest.mark.parametrize("kind", list(_DAMAGE))
-@pytest.mark.parametrize("name", [*_FILES, "background_calls.json"])
+@pytest.mark.parametrize("name", [*_FILES, *_OTHERS])
 def test_damage_anywhere_costs_nothing_a_backup_has_and_invents_nothing(name: str, kind: str):
-    day = {"counts": {"bob": {"job": {"m": 2}}}, "hours": [0] * 24}
-    healthy = _FILES[name][0] if name in _FILES else {"days": {f"2026-12-0{n}": day for n in (1, 2, 3)}}
-    shape = _SHAPES.get(name, call_counter._ENTRIES)
+    healthy = _FILES[name][0] if name in _FILES else _OTHERS[name]
+    shape = _SHAPES[name]
     raw = text(healthy)
     original = _names(healthy, shape)
     wrong = []
@@ -351,7 +568,9 @@ def test_damage_anywhere_costs_nothing_a_backup_has_and_invents_nothing(name: st
         if not original <= _names(merged, shape):
             wrong.append((a, "lost although the backup has it", original - _names(merged, shape)))
         if kind != "lost":
-            invented = [n for n in kept - original if n[0][0] not in ("later",)]
+            invented = [n for n in kept - original if n[0][:1] != ("later",)]
+            if kind == "quote":  # limit 2: one byte turned into exactly a quote can shorten a member's own name
+                invented = [n for n in invented if not any(o[0] == n[0] and o[1].endswith(n[1]) for o in original)]
             if invented and alone is not None and not alone.maybe_missing:
                 wrong.append((a, "an entry that was not in the file", invented))
     assert not wrong, wrong[:5]
@@ -460,11 +679,15 @@ def test_migrating_reflex_arcs_again_keeps_the_names_it_does_not_know(tmp_path: 
 # A-69: every read of a declared file goes through its loader
 # --------------------------------------------------------------------------------------------------
 
-_DECLARED = ("interests.json", "background_calls.json", *_FILES)
+_DECLARED = ("interests.json", *_FILES, *_OTHERS, "emotion_state.json")
 # names that stand for a declared file's path where a module builds it
-_PATH_NAMES = {"counts_path", "vocabulary_path", "VOCABULARY_FILENAME", "CREATIVE_DNA_FILENAME", "_STATE_FILENAME"}
-# another install's file, the source of an import: not the app's own, so it keeps RAISE (3.12)
-_EXEMPT = {"brain/migrator/companion_emergence.py"}
+_PATH_NAMES = {
+    "counts_path", "vocabulary_path", "VOCABULARY_FILENAME", "CREATIVE_DNA_FILENAME", "_STATE_FILENAME", "identities_path",
+    "_queue_path", "_audit_path", "_charge_path", "EMOTION_STATE_FILENAME", "FORGETTING_STATE_FILENAME",
+}
+# another install's file, the source of an import: not the app's own, so it keeps RAISE (3.12). The emotion state's owner reads
+# it with the walk and puts it together itself (3.8): a heal could not bring a feeling to now.
+_EXEMPT = {"brain/migrator/companion_emergence.py", "brain/emotion/engine_files.py"}
 
 
 def _mentions(node: ast.AST, assigned: dict[str, list[ast.AST]], seen: set[str]) -> bool:

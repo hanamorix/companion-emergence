@@ -234,6 +234,16 @@ _ENTRIES = Parts(
 )
 
 
+def _writable_entry(entry: dict) -> bool:
+    """Whether the read would keep this entry: the declaration's own check, asked before the write so a feeling is never
+    saved and then taken out at the next read."""
+    try:
+        _entry_to_emotion(entry)
+    except _ENTRY_ERRORS:
+        return False
+    return True
+
+
 def _match_registry(data: dict) -> int:
     """Make the registry hold exactly what a parsed vocabulary dict holds, plus the framework's own entries; the count of changes.
 
@@ -480,6 +490,9 @@ def add(
             }
             entry.update({k: v for k, v in fields.items() if k != "name"})
             entry = {"name": key, **entry}
+            if not _writable_entry(entry):
+                results[i] = NameResult(raw, None, "refused")
+                continue
             emotions.append(entry)
             index[key] = entry
             new_entries.append(entry)
@@ -534,6 +547,9 @@ def replace_fields(
             update = {k: v for k, v in fields.items() if k != "name"}
             if all(k in entry and entry[k] == v for k, v in update.items()):
                 results[raw] = NameResult(raw, _entry_name(entry), "used")
+                continue
+            if not _writable_entry({**entry, **update}):
+                results[raw] = NameResult(raw, None, "refused")
                 continue
             entry.update(update)
             touched.append(entry)

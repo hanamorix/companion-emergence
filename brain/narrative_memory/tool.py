@@ -14,7 +14,7 @@ from typing import Any
 
 from brain.health.json_io import Recovery, iter_jsonl
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.state import LOG_FILENAME, load_or_recover
+from brain.narrative_memory.state import LOG_FILENAME, _figures, load_or_recover
 
 
 def list_open_arcs(*, persona_dir: Path) -> dict[str, Any]:
@@ -184,6 +184,7 @@ def _reconstruct_arcs_from_log(log_path: Path, *, persona_dir: Path | None = Non
             arcs_by_id[arc_id]["state"] = "closed"
             arcs_by_id[arc_id]["closed_at_iso"] = event.get("ts_iso")
             arcs_by_id[arc_id]["lived_age_at_close"] = float(event.get("lived_age_hours", 0.0))
+            arcs_by_id[arc_id]["max_emotion"], arcs_by_id[arc_id]["dominant"] = _figures(event)
 
     out: list[Arc] = []
     for d in arcs_by_id.values():
@@ -209,6 +210,8 @@ def _reconstruct_arcs_from_log(log_path: Path, *, persona_dir: Path | None = Non
                     )
                     for m in d["members"]
                 ),
+                max_member_emotion_normalised=d.get("max_emotion", 0.0),
+                dominant_non_grief_emotion=d.get("dominant"),
             )
         )
     return out

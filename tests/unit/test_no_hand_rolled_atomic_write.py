@@ -57,7 +57,8 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # for the backup zips, which renames a finished, tested copy of a zip onto it (brain/health/backup_zip.py, #838 step 29, 7.9).
 # Plus three for the queue files that cannot be read: the rename aside, its undo (brain/health/unreadable.py) and the finishing of
 # a half-moved pair (brain/memory/pending.py, #838 step 26b, spec 2.3).
-EXPECTED_MARKERS = 22
+# Minus one for #838 step 10: protected_memory's own move of a corrupt file aside is gone (the shared heal does it).
+EXPECTED_MARKERS = 21
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

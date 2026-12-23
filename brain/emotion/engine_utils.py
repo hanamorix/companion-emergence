@@ -115,6 +115,7 @@ class EmotionState:
     long: Average = field(default_factory=Average)
     last_entry_day: str | None = None
     snapshot: list[SnapshotDay] = field(default_factory=list)
+    extra: dict = field(default_factory=dict)  # saved names this app does not know, written back as read (#838 3.13)
 
 
 @dataclass
@@ -145,6 +146,7 @@ class EngineState:
     queue_line: int = 0
     switch_over_at: datetime | None = None
     rows_through: int | None = None
+    extra: dict = field(default_factory=dict)  # saved names this app does not know, written back as read (#838 3.13)
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,7 @@ def copy_state(state: EngineState) -> EngineState:
                 Average(emotion.long.avg, emotion.long.weight),
                 emotion.last_entry_day,
                 list(emotion.snapshot),
+                emotion.extra,  # never changed in place
             )
             for name, emotion in state.emotions.items()
         },
@@ -304,6 +307,16 @@ def fold_average(average: Average, value: float, w: float) -> None:
     average.weight = weight
 
 
+def age_weights(state: EngineState, until: datetime) -> None:
+    """Age every weight from `last_update` up to `until` (not earlier), which becomes the reference time."""
+    if state.last_update is not None:
+        elapsed = (until - state.last_update).total_seconds() / 3600.0
+        for emotion in state.emotions.values():
+            emotion.short.weight *= decay(elapsed, dev_constants.EMOTION_SHORT_HALF_LIFE_H)
+            emotion.long.weight *= decay(elapsed, dev_constants.EMOTION_LONG_HALF_LIFE_D * 24.0)
+    state.last_update = until
+
+
 def _fold(
     state: EngineState,
     emotion: str,
@@ -324,12 +337,7 @@ def _fold(
     long_hours = dev_constants.EMOTION_LONG_HALF_LIFE_D * 24.0
     if state.last_update is None or at >= state.last_update:
         # In order: the entry ages every weight up to its own time and becomes the reference time.
-        if state.last_update is not None:
-            elapsed = (at - state.last_update).total_seconds() / 3600.0
-            for other in state.emotions.values():
-                other.short.weight *= decay(elapsed, short_hours)
-                other.long.weight *= decay(elapsed, long_hours)
-        state.last_update = at
+        age_weights(state, at)
         w_short = w_long = w
     else:
         # Before the reference time: the entry is pre-aged by its own age and ages nothing else. Both orders store the

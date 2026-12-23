@@ -386,7 +386,7 @@ def test_the_persona_is_the_passed_folder_else_the_attached_one_else_unknown(bra
 # --- the readers (S9, S24, S34) -------------------------------------------------------------------------------------
 
 
-def test_todays_total_is_home_wide_and_a_reader_never_changes_a_bad_file(brain_callers, at, tmp_path) -> None:
+def test_todays_total_is_home_wide_and_a_reader_repairs_a_bad_file(brain_callers, at, tmp_path) -> None:
     from brain.bridge import call_counter
 
     brain_callers.job("haiku", tmp_path / "wren")
@@ -394,9 +394,8 @@ def test_todays_total_is_home_wide_and_a_reader_never_changes_a_bad_file(brain_c
     assert call_counter.today_total(_AT) == 2
     assert call_counter.today_total(_AT + timedelta(days=1)) == 0
     _file().write_bytes(b"{broken")
-    assert call_counter.today_total(_AT) == 0 and call_counter.read_counts() == {}
-    assert _file().read_bytes() == b"{broken"  # a reader reads only: no heal, no write
-    assert not list(_file().parent.glob(f"{_file().name}.corrupt-*"))
+    assert call_counter.today_total(_AT) == 0
+    assert json.loads(_file().read_bytes()) == call_counter.read_counts()  # every read repairs what it finds (#838 S99)
 
 
 def test_nell_usage_prints_two_weeks_of_counts_and_hours_on_request(brain_callers, at, tmp_path, capsys) -> None:

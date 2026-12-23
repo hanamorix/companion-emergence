@@ -158,7 +158,8 @@ def count_model_start(model: str, persona_dir: Path | str | None, dry_reads: Dry
 
 
 def read_counts() -> dict:
-    """The counts file for readers (`nell usage`, `/health`): no lock, never writes or heals; a bad file reads as no data."""
+    """The counts file for readers (`nell usage`, `/health`): no counter lock; a damaged file is repaired, one that cannot
+    be read reads as no data."""
     try:
         return read_json(counts_path(), default=dict, entries=_ENTRIES, recover=Recovery.DEFAULT)
     except Exception:  # noqa: BLE001 - a reader shows nothing rather than failing

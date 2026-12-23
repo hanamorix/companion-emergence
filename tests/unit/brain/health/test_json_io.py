@@ -329,8 +329,8 @@ def test_cr2_malformed_empty_and_truncated_files_are_classified_and_recovered(
     rec = _policy(policy)
     if policy == "DEFAULT":
         r = jio.read_json_result(p, default=lambda: {"d": 1}, recover=rec)
-        assert (r.data, r.outcome, r.kind) == ({"d": 1}, "defaulted", kind)
-        assert p.read_bytes() == content
+        assert (r.data, r.outcome, r.kind) == ({"d": 1}, "reset", kind)
+        assert json.loads(p.read_text()) == {"d": 1}
     elif policy in ("RAISE", "RESTORE"):
         with pytest.raises(jio.JsonFileError) as exc:
             jio.read_json(p, default=lambda: {"d": 1}, recover=rec)
@@ -352,10 +352,7 @@ def test_cr3_invalid_utf8_is_recovered_like_malformed_json(
     p = tmp_path / "state.json"
     p.write_bytes(content)
     rec = _policy(policy)
-    if policy == "DEFAULT":
-        assert jio.read_json(p, default=dict, recover=rec) == {}
-        assert p.read_bytes() == content
-    elif policy in ("RAISE", "RESTORE"):
+    if policy in ("RAISE", "RESTORE"):
         with pytest.raises(jio.JsonFileError) as exc:
             jio.read_json(p, default=dict, recover=rec)
         assert exc.value.kind == "encoding" and not isinstance(exc.value, UnicodeDecodeError)
@@ -472,10 +469,7 @@ def test_cr6_wrong_top_level_type_is_a_shape_failure(tmp_path: Path, policy: str
     p = tmp_path / "state.json"
     p.write_text("[1, 2, 3]")
     rec = _policy(policy)
-    if policy == "DEFAULT":
-        r = jio.read_json_result(p, default=dict, expect=dict, recover=rec)
-        assert (r.outcome, r.kind, r.data) == ("defaulted", "shape", {})
-    elif policy == "HEAL":
+    if policy in ("DEFAULT", "HEAL"):
         r = jio.read_json_result(p, default=dict, expect=dict, recover=rec)
         assert (r.outcome, r.data) == ("reset", {}) and r.anomaly.kind == "schema_mismatch"
     else:
@@ -532,14 +526,6 @@ def test_cr6_a_validator_that_returns_passes_the_data_through(tmp_path: Path) ->
     # HEAL too: an accepted live file is returned as is, with no anomaly and nothing written beside it.
     healed = jio.read_json_result(p, default=dict, validate=seen.append, recover=jio.Recovery.HEAL)
     assert healed.data == {"a": 1} and healed.anomaly is None and _listing(tmp_path) == {"state.json": b'{"a": 1}'}
-
-
-def test_cr7_default_policy_never_modifies_the_file(tmp_path: Path) -> None:
-    p = tmp_path / "state.json"
-    p.write_bytes(b"garbage")
-    before = _listing(tmp_path)
-    jio.read_json(p, default=dict)
-    assert _listing(tmp_path) == before
 
 
 def test_cr7_raise_carries_path_kind_and_cause(tmp_path: Path) -> None:
@@ -603,7 +589,7 @@ def test_cr12_deeply_nested_json_is_malformed_not_a_recursion_error(tmp_path: Pa
     p = tmp_path / "deep.json"
     p.write_text(nested)
     r = jio.read_json_result(p, default=dict)
-    assert (r.outcome, r.kind) == ("defaulted", "malformed")
+    assert (r.outcome, r.kind) == ("reset", "malformed")
 
 
 def test_cr13_outcomes_and_read_json_equals_the_result_data(tmp_path: Path) -> None:
@@ -612,11 +598,12 @@ def test_cr13_outcomes_and_read_json_equals_the_result_data(tmp_path: Path) -> N
     bad.write_text("{nope")
     assert jio.read_json_result(ok, default=dict).outcome == "ok"
     assert jio.read_json_result(missing, default=dict).outcome == "missing"
-    assert jio.read_json_result(bad, default=dict).outcome == "defaulted"
+    assert jio.read_json_result(bad, default=dict).outcome == "reset"
     assert (
         jio.read_json(bad, default=lambda: {"z": 1})
         == jio.read_json_result(bad, default=lambda: {"z": 1}).data
     )
+    bad.write_text("{nope")
     (tmp_path / "bad.json.bak1").write_text('{"b": 2}')
     r = jio.read_json_result(bad, default=dict, recover=jio.Recovery.HEAL)
     assert (r.outcome, r.data) == ("restored", {"b": 2})
@@ -636,12 +623,12 @@ def _warnings(caplog, level=logging.WARNING):
 
 def test_cr10_a_fallback_logs_one_warning_with_path_kind_and_text(tmp_path: Path, caplog) -> None:
     p = tmp_path / "state.json"
-    p.write_text("{nope")
+    p.mkdir()  # an I/O fault: the one failure a default read leaves in place
     with caplog.at_level(logging.DEBUG):
         jio.read_json(p, default=dict)
     [rec] = _warnings(caplog)
     msg = rec.getMessage()
-    assert str(p) in msg and "malformed" in msg and "Expecting" in msg
+    assert str(p) in msg and "(io:" in msg
     assert rec.exc_info is not None
 
 
@@ -649,8 +636,8 @@ def test_cr10_repeats_within_the_interval_log_at_debug_and_other_paths_warn(
     tmp_path: Path, caplog
 ) -> None:
     a, b = tmp_path / "a.json", tmp_path / "b.json"
-    a.write_text("{nope")
-    b.write_text("{nope")
+    a.mkdir()
+    b.mkdir()
     with caplog.at_level(logging.DEBUG):
         for _ in range(3):
             jio.read_json(a, default=dict)
@@ -665,7 +652,7 @@ def test_cr10_the_warning_comes_back_after_the_interval(
     from brain.utils import log_throttle
 
     p = tmp_path / "a.json"
-    p.write_text("{nope")
+    p.mkdir()
     clock = [1000.0]
     monkeypatch.setattr(log_throttle.time, "monotonic", lambda: clock[0])
     with caplog.at_level(logging.DEBUG):

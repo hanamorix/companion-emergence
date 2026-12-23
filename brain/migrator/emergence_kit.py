@@ -115,7 +115,7 @@ def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
 
 def _read_emergence_kit_soul(input_dir: Path) -> dict[str, Any] | None:
     """Read ``soul_template.json`` if present."""
-    return read_json(input_dir / "soul_template.json", default=dict, expect=dict) or None  # missing/unreadable: None
+    return read_json(input_dir / "soul_template.json", default=dict, expect=dict) or None  # missing/unreadable: None; a damaged source raises
 
 
 def _import_kit_crystallizations(

@@ -18,6 +18,7 @@ from brain.felt_time.lived_age import IntensityDrivers
 from brain.felt_time.state import load_or_recover as load_felt_time
 from brain.forgetting import graveyard, policy, salience, tombstone
 from brain.forgetting.policy import Transition
+from brain.health.entries import Members
 from brain.health.json_io import read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore, _row_to_memory
@@ -27,14 +28,21 @@ log = logging.getLogger(__name__)
 FORGETTING_STATE_FILENAME = "forgetting_state.json"
 
 
+def _check_counter(value: object) -> None:
+    if not isinstance(value, (int, float)):
+        raise TypeError("a counter is a number")
+    int(value)  # NaN and Infinity do not convert
+
+
+# One entry per memory id (#838 3.13, 3.16): a damaged counter costs only itself.
+_ENTRIES = Members(_check_counter)
+
+
 def _load_forgetting_state(persona_dir: Path) -> dict[str, int]:
-    """Read consecutive_low_passes counters keyed by memory_id.
-    Corrupt file → all-zero counters (defensive)."""
-    data = read_json(persona_dir / FORGETTING_STATE_FILENAME, default=dict, expect=dict, persona_dir=persona_dir)
-    try:
-        return {k: int(v) for k, v in data.items() if isinstance(v, (int, float))}
-    except (TypeError, ValueError):
-        return {}
+    """Read consecutive_low_passes counters keyed by memory_id. A damaged file keeps its good counters and takes a damaged one
+    from a backup."""
+    data = read_json(persona_dir / FORGETTING_STATE_FILENAME, default=dict, entries=_ENTRIES, persona_dir=persona_dir)
+    return {k: int(v) for k, v in data.items()}
 
 
 def _persist_forgetting_state(persona_dir: Path, counters: dict[str, int]) -> None:

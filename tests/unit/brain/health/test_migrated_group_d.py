@@ -288,10 +288,11 @@ def test_group_d_writers_roundtrip_and_leave_no_temp(tmp_path: Path) -> None:
     assert (pd / "emotion_vocabulary.json").read_bytes().isascii()
     budget._save(pd, {"date": "d", "count": 1})
     assert json.loads(budget._budget_path(pd).read_text()) == {"date": "d", "count": 1}
-    pass2_queue._save_queue_unlocked(pd, [{"id": "x"}])
-    assert pass2_queue._load_queue_unlocked(pd) == [{"id": "x"}]
-    reflection_gate._atomic_write(pd, {"k": {"last_reflection_ts": "t"}})
-    assert reflection_gate._load(pd) == {"k": {"last_reflection_ts": "t"}}
+    pass2_queue._save_queue_unlocked(pd, [{"id": "x", "kind": "monologue"}])
+    assert pass2_queue._load_queue_unlocked(pd) == [{"id": "x", "kind": "monologue"}]
+    stamp = {"k": {"last_reflection_ts": "2026-01-01T00:00:00+00:00"}}
+    reflection_gate._atomic_write(pd, stamp)
+    assert reflection_gate._load(pd) == stamp
     _save_cursor(pd, "model-1", 42)
     assert _load_cursor(pd, "model-1") == 42
     assert _load_cursor(pd, "model-2") is None  # a model swap resets the cursor

@@ -25,7 +25,7 @@ READERS = {
 }
 #: Functions that read a path they are given, so their caller must name the folder.
 PATH_READERS = {
-    "_chunked_since_entries",
+    "_chunked_since",
     "_entry_timestamps",
     "_has_bad_line",
     "_is_queued",
@@ -72,15 +72,14 @@ _SOURCE = "another install's file, the source of an import"
 ALLOWED = {
     ("brain/bridge/call_counter.py", "count_model_start", "read_json"): _HOME,
     ("brain/bridge/call_counter.py", "read_counts", "read_json"): _HOME,
-    ("brain/files/protected_memory.py", "load", "read_json_result"): _HOME,
-    ("brain/files/protected_memory.py", "_read_for_update", "read_json_result"): _HOME,
-    ("brain/memory/relevance_judge.py", "_snapshot_complete", "read_json"): _HOME,
+    ("brain/files/protected_memory.py", "load", "read_json"): _HOME,
+    ("brain/files/protected_memory.py", "remember", "read_json"): _HOME,
+    ("brain/update/overlay.py", "_read", "read_json"): _HOME,
     ("brain/model_migration.py", "_marker_considered", "read_json_result"): _HOME,
     ("brain/tunables.py", "_read_marker", "read_json"): _HOME,
     ("brain/tunables_migration.py", "_fold", "read_json_result"): _HOME,
     ("brain/update/install.py", "apply_update", "read_json"): _HOME,
     ("brain/update/overlay.py", "loaded_overlay", "read_json"): _HOME,
-    ("brain/update/overlay.py", "read_state", "read_json"): _HOME,
     ("brain/creative/dna.py", "_default_factory", "read_json"): _BUNDLED,
     ("brain/engines/_interests.py", "_default_factory", "read_json"): _BUNDLED,
     ("brain/engines/_interests.py", "load", "read_json"): _BUNDLED,
@@ -96,7 +95,6 @@ ALLOWED = {
     ("brain/migrator/og_reflex_log.py", "migrate_reflex_log", "read_json"): _SOURCE,
     ("brain/migrator/og_soul.py", "extract_crystallizations_from_og", "read_json"): _SOURCE,
     ("brain/migrator/og_soul_candidates.py", "migrate_soul_candidates", "iter_jsonl"): _SOURCE,
-    ("brain/narrative_memory/state.py", "load_or_recover", "read_json"): "the arcs snapshot: held with step 10",
     ("brain/health/log_rotation.py", "trim_jsonl_by_age", "iter_jsonl_raw"): "felt-time's trim: held until step 31",
     ("brain/initiate/emit.py", "remove_candidate", "iter_jsonl_raw"): "writes its own row, with what follows from the fault",
 }

@@ -138,7 +138,6 @@ WRAPPER_READERS = {  # wrappers around the shared readers, one per row of L2-sit
     "read_session",  # ingest/buffer.py; L2 section 9 (bridge/server.py:779, body/energy_inputs.py:107)
     "read_session_after",  # ingest/buffer.py; L2 section 9 (ingest/pipeline.py:777)
     "read_counts",  # bridge/call_counter.py; L2 section 12.4 (call_counter.py handlers)
-    "_read_for_update",  # files/protected_memory.py; L2 section 12.4 (protected_memory.py handlers)
 }
 # Calls that hand a damaged file to a repair path. Qualified, so an unrelated `.rebuild()` does not exempt. Provisional:
 # the repair route of the #838 build steps 2 and 3 does not exist yet, so this exempts nothing today.
@@ -1470,7 +1469,7 @@ def test_cs2_i_the_pinned_name_sets_are_closed() -> None:
         "MemoryStore", "HebbianMatrix", "SoulStore", "WorksStore", "KindledLinkStore", "load_known_names",
         "MemoryActivationBaseline", "open_store_connection",
     }  # fmt: skip
-    assert WRAPPER_READERS == {"read_session", "read_session_after", "read_counts", "_read_for_update"}
+    assert WRAPPER_READERS == {"read_session", "read_session_after", "read_counts"}
     assert REPAIR_HANDOFFS == {"vocabulary_file.repair", "engine_rebuild.rebuild", "engine_rebuild.replay"}
 
 
