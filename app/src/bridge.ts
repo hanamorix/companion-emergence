@@ -206,11 +206,11 @@ export interface PersonaState {
    *  without the field degrade to no line shown. A paused job is not
    *  included. */
   background_jobs?: BackgroundJob[];
-  /** A `tunables.toml` the brain could not read (a syntax error, a duplicate key, not UTF-8). The file is left exactly as it is;
-   *  the defaults are in use until it is fixed. `line` and `column` (1-based) are where the parser stopped, null when it gave none;
-   *  `reason` is its short text. Persisted beside the file by whichever process found it, so every persona's bridge reports it
-   *  until the user fixes the file (#462). Null/absent when there is nothing to say. Optional so older bridge builds degrade to
-   *  no notice. */
+  /** A `tunables.toml` the brain could not read (a syntax error, a duplicate key, not UTF-8), or one holding a value of the wrong
+   *  type. The file is left exactly as it is; the settings that can be read are in use, and the others come from the start-up copy
+   *  or are the defaults. `line` and `column` (1-based) are where the parser stopped, null when it gave none; `reason` is its
+   *  short text. Persisted beside the file by whichever process found it, so every persona's bridge reports it until the user
+   *  fixes the file (#462). Null/absent when there is nothing to say. Optional so older bridge builds degrade to no notice. */
   tunables_notice?: TunablesNotice | null;
   /** The persona's switch-over did not complete and the bridge started anyway on the feelings saved before: the one-line
    *  `reason`, and `log_path`, the runtime log that holds the full error (null when the brain could not name it). The brain
@@ -228,10 +228,14 @@ export interface PersonaState {
 
 /** See `PersonaState.tunables_notice`. */
 export interface TunablesNotice {
-  kind: "unreadable";
+  kind: "unreadable" | "wrong_type";
   line: number | null;
   column: number | null;
   reason: string | null;
+  /** For `wrong_type`: the settings that hold a value of the wrong type. */
+  settings?: string[];
+  /** The settings in use from the start-up copy. */
+  from_copy?: string[];
 }
 
 /** See `PersonaState.embedding_download_notice`. */

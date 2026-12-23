@@ -8,9 +8,24 @@ describe("tunablesNoticeMessage", () => {
     expect(text).toContain("tunables.toml");
     expect(text).toContain("at line 7, column 12");
     expect(text).toContain("(Invalid statement)");
-    expect(text).toContain("your settings are not in effect and the defaults are being used");
+    expect(text).toContain("The settings that can still be read are in use");
     expect(text).toContain("The file was left as it is");
     expect(text).toContain("Fix that line to use your settings again");
+  });
+
+  it("names the settings with a wrong value and those taken from the copy", () => {
+    const text = tunablesNoticeMessage({
+      kind: "wrong_type",
+      line: null,
+      column: null,
+      reason: null,
+      settings: ["chat.a", "chat.b"],
+      from_copy: ["chat.a"],
+    });
+    expect(text).toContain("wrong type for chat.a, chat.b");
+    expect(text).toContain("Taken from the last start-up copy: chat.a.");
+    expect(text).not.toContain("could not be read");
+    expect(text).not.toContain("—");
   });
 
   it("names the line alone when there is no column", () => {

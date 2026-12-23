@@ -74,9 +74,10 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         switch-over did not complete and the bridge started on the state
         saved before, while the persona is not switched over (Hana's point 5
         on #633); `log_path` is the runtime log holding the error
-      - tunables_notice: {"kind", "line", "column", "reason"} | None — a
-        tunables.toml that could not be read and was left as it is, until the
-        user fixes it (#462)
+      - tunables_notice: {"kind", "line", "column", "reason", "settings",
+        "from_copy"} | None — a tunables.toml that could not be read, or holds
+        a value of the wrong type, and was left as it is, until the user fixes
+        it (#462)
 
     Never raises. Each subsystem failure contributes None / {} rather
     than propagating.
@@ -133,8 +134,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         # whichever process found it, so the window shows it until the persona is switched over: {"reason": <one line>,
         # "log_path": <the runtime log holding the error>}, else None. A pure read; the notice is cleared by its writer, never here.
         "rebuild_notice": _build_rebuild_notice(persona_dir),
-        # #462: a tunables.toml that could not be read, left as it is and persisted beside the file so EVERY bridge reports
-        # it until the user fixes it: {"kind": "unreadable", "line": <int | None>, "column": <int | None>, "reason": <text>}, else None.
+        # #462: a tunables.toml that could not be read, or holds a wrong value, left as it is and persisted beside the file so
+        # EVERY bridge reports it until the user fixes it (`tunables.current_notice`: kind "unreadable" or "wrong_type"), else None.
         "tunables_notice": tunables.current_notice(),
     }
 

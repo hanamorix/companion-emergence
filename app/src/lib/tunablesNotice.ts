@@ -15,9 +15,19 @@ export function cleanReason(reason: string | null): string {
   return kept.join("").slice(0, TUNABLES_NOTICE_REASON_MAX);
 }
 
-/** Plain-language text for a `tunables.toml` the brain could not read (#462, #529). The file is never repaired or reset:
- *  the text says where the problem is, that the defaults are in use meanwhile, and that the file was left as it is. */
+/** Plain-language text for a `tunables.toml` the brain could not read, or one with a value of the wrong type (#462, #529,
+ *  #838 10.1): where the problem is, what is in use meanwhile, and that the file was left as it is. Wording: owner, end of
+ *  build. */
 export function tunablesNoticeMessage(notice: TunablesNotice): string {
+  const fromCopy = (notice.from_copy ?? []).join(", ");
+  const copied = fromCopy ? ` Taken from the last start-up copy: ${fromCopy}.` : "";
+  if (notice.kind === "wrong_type") {
+    return (
+      `Your tunables.toml has a value of the wrong type for ${(notice.settings ?? []).join(", ")}, ` +
+      `so the last start-up copy's value or the default is in use there.${copied} The file was left as it is. ` +
+      `Correct the value to use your setting again.`
+    );
+  }
   const hasLine = typeof notice.line === "number";
   const where = hasLine
     ? ` at line ${notice.line}${typeof notice.column === "number" ? `, column ${notice.column}` : ""}`
@@ -26,7 +36,7 @@ export function tunablesNoticeMessage(notice: TunablesNotice): string {
   const why = reason ? ` (${reason})` : "";
   const fix = hasLine ? "Fix that line to use your settings again." : "Fix the file to use your settings again.";
   return (
-    `Your tunables.toml could not be read${where}${why}, so your settings are not in effect and the defaults are being used. ` +
-    `The file was left as it is. ${fix}`
+    `Your tunables.toml could not be read${where}${why}. The settings that can still be read are in use; the others come ` +
+    `from the last start-up copy or are the defaults.${copied} The file was left as it is. ${fix}`
   );
 }
