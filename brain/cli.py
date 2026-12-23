@@ -78,7 +78,7 @@ def _resolve_routing(
     The brain owns provider/searcher; CLI flags are developer overrides only,
     never written back. Per principle audit 2026-04-25 (PR-B). ``dry_reads``: a ``--dry-run`` command's collector.
     """
-    config = PersonaConfig.load(persona_dir / "persona_config.json", **dry_kwargs(dry_reads))
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir, **dry_kwargs(dry_reads))
     provider = getattr(args, "provider", None) or config.provider
     searcher = getattr(args, "searcher", None) or config.searcher
     return provider, searcher
@@ -114,6 +114,8 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
             print(f"{label}: could not be read; not repaired.", file=sys.stderr)
         elif found.copy is None:
             print(f"{label}: damaged and no backup is valid, so the default was used; not repaired.", file=sys.stderr)
+        elif found.copy == "merged":
+            print(f"{label}: damaged, so its good entries were read together with the backups'; not repaired.", file=sys.stderr)
         else:
             print(f"{label}: damaged, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
     if not any(found.repair is not None for found in damaged):
@@ -253,7 +255,7 @@ def _status_handler(args: argparse.Namespace) -> int:
         _print_bridge_status(state, persona_dir)
         return 1
 
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
     print(f"provider: {config.provider}")
     print(f"searcher: {config.searcher}")
     print(f"mcp_audit_log_level: {config.mcp_audit_log_level}")
@@ -285,16 +287,15 @@ def _supervisor_status_handler(args: argparse.Namespace) -> int:
 def _supervisor_repair_handler(args: argparse.Namespace) -> int:
     """`nell supervisor repair`: the repair process of a damaged database (#838 spec 8.5, 8.7). Internal: the stop spawns it.
 
-    It marks the note as running (the finder waits for that), ends the commands the stop could not end from inside
-    (``--end-command``) and then runs the repair (``brain.bridge.db_repair``).
+    It marks the note as running (the finder waits for that) and then runs the repair (``brain.bridge.db_repair``), which
+    ends every other command and the bridge before it touches a database.
     """
-    from brain.bridge import daemon, db_repair, stop_everything
+    from brain.bridge import daemon, db_repair
     from brain.health import damage_note
 
     persona_dir = get_persona_dir(args.persona)
     with daemon._runtime_log(persona_dir):  # noqa: SLF001 - the one transient attach of the runtime log
         damage_note.mark_repair_started(persona_dir)
-        stop_everything.end_for_repair(persona_dir, args.end_command)
         db_repair.run_repair(persona_dir)
     return 0
 
@@ -1455,7 +1456,9 @@ def _research_handler(args: argparse.Namespace) -> int:
             return refused
         provider = get_provider(provider_name)
         searcher = get_searcher(searcher_name)
-        heartbeat_config = HeartbeatConfig.load(persona_dir / "heartbeat_config.json", **dry_kwargs(reads))
+        heartbeat_config = HeartbeatConfig.load(
+            persona_dir / "heartbeat_config.json", persona_dir=persona_dir, **dry_kwargs(reads)
+        )
         engine = ResearchEngine(
             store=store,
             provider=provider,
@@ -1505,7 +1508,7 @@ def _interest_list_handler(args: argparse.Namespace) -> int:
     except JsonFileError as exc:
         print(f"Warning: the emotion vocabulary could not be read and was left as it is ({exc}).", file=sys.stderr)
     interests = InterestSet.load(
-        persona_dir / "interests.json", default_path=_default_interests_path()
+        persona_dir / "interests.json", default_path=_default_interests_path(), persona_dir=persona_dir
     )
     print(f"Interests for persona {args.persona!r} ({len(interests.interests)}):")
     for i in interests.interests:
@@ -1537,7 +1540,7 @@ def _growth_log_handler(args: argparse.Namespace) -> int:
     from brain.growth.log import read_growth_log
 
     log_path = persona_dir / "emotion_growth.log.jsonl"
-    events = read_growth_log(log_path, limit=args.limit)
+    events = read_growth_log(log_path, limit=args.limit, persona_dir=persona_dir)
     if args.type:
         events = [e for e in events if e.type == args.type]
 
@@ -1585,7 +1588,7 @@ def _health_show_handler(args: argparse.Namespace) -> int:
 
     # Collect recent anomaly records from the audit log.
     recent_treatments: list[dict] = []
-    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             from brain.utils.time import parse_iso_utc
 
@@ -1792,7 +1795,7 @@ def _soul_candidates_handler(args: argparse.Namespace) -> int:
         )
 
     candidates_path = persona_dir / "soul_candidates.jsonl"
-    records = read_jsonl(candidates_path, recover=Recovery.RAISE)
+    records = read_jsonl(candidates_path, recover=Recovery.RAISE, persona_dir=persona_dir)
     pending = [r for r in records if r.get("status", "auto_pending") == "auto_pending"]
 
     limit = getattr(args, "limit", None)
@@ -3638,7 +3641,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Internal: the repair of a damaged database (the stop that damage causes starts it).",
     )
     _add_persona_arg(s_repair)
-    s_repair.add_argument("--end-command", type=int, action="append", default=[], help=argparse.SUPPRESS)
     s_repair.set_defaults(func=_supervisor_repair_handler)
 
     s_restart = s_actions.add_parser(

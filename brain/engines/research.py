@@ -18,10 +18,12 @@ from pathlib import Path
 from brain import dev_constants, prompt_strings
 from brain.bridge.model_tier import TIER_BACKGROUND_CLASSIFIER, build_tier_provider
 from brain.bridge.provider import LLMProvider
+from brain.chat.voice import read_own_voice
 from brain.engines._interests import Interest, InterestSet, interests_lock, spawn_interest
 from brain.engines.heartbeat import HeartbeatConfig
 from brain.engines.research_notes import append_session_notes, read_notes_tail
 from brain.engines.research_session import extract_felt_lines, parse_session_output
+from brain.health.entries import Items, Parts
 from brain.health.json_io import DryRunReads, Recovery, dry_kwargs, read_json_result, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import Memory, MemoryStore
@@ -133,9 +135,11 @@ class ResearchFire:
     web_used: bool
     web_result_count: int
     output_memory_id: str | None  # None in dry-run
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
 
     def to_dict(self) -> dict:
         return {
+            **dict(self.extra),
             "interest_id": self.interest_id,
             "topic": self.topic,
             "fired_at": iso_utc(self.fired_at),
@@ -155,7 +159,13 @@ class ResearchFire:
             web_used=bool(data["web_used"]),
             web_result_count=int(data["web_result_count"]),
             output_memory_id=data.get("output_memory_id"),
+            extra=tuple((k, v) for k, v in data.items() if k not in _FIRE_KEYS),
         )
+
+
+_FIRE_KEYS = ("interest_id", "topic", "fired_at", "trigger", "web_used", "web_result_count", "output_memory_id")
+# The entries of research_log.json (#838 3.13, 3.16): each fire, named by interest and time.
+_FIRE_ENTRIES = Parts({"fires": Items(ResearchFire.from_dict, name=lambda raw: (raw["interest_id"], raw["fired_at"]))})
 
 
 @dataclass(frozen=True)
@@ -214,18 +224,25 @@ class ResearchEngine:
         now = datetime.now(UTC)
         reads = DryRunReads.of(dry_run, dry_reads, self.interests_path.parent)
 
-        interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path, **dry_kwargs(reads))
+        interests = InterestSet.load(
+            self.interests_path,
+            default_path=self.default_interests_path,
+            persona_dir=self.interests_path.parent,
+            **dry_kwargs(reads),
+        )
         # Load existing log so new fires append cumulatively (rather than
         # clobbering prior fire history on save). Cooldown logic is driven by
         # Interest.last_researched_at, not this log — the log is audit-trail only.
-        log = ResearchLog.load(self.research_log_path, **dry_kwargs(reads))
+        log = ResearchLog.load(self.research_log_path, persona_dir=self.research_log_path.parent, **dry_kwargs(reads))
 
         if not interests.interests:
             if dry_run:
                 if reads is not None and (self.interests_path.parent / "voice.md").exists():
                     reads.note(_SEEDING_SKIPPED_NOTE)
             elif self._seed_interests_from_voice():
-                interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
+                interests = InterestSet.load(
+                    self.interests_path, default_path=self.default_interests_path, persona_dir=self.interests_path.parent
+                )
         if not interests.interests:
             return ResearchResult(
                 fired=None,
@@ -239,7 +256,7 @@ class ResearchEngine:
         days_since = (
             days_since_human_override
             if days_since_human_override is not None
-            else days_since_human(now, persona_dir=self.interests_path.parent)
+            else days_since_human(now, persona_dir=self.interests_path.parent, read_only=dry_run)
         )
         emo_state = emotion_state_override
         from brain.emotion import engine
@@ -428,7 +445,9 @@ class ResearchEngine:
             # Applied to a fresh read under the lock: the model call above can take a while, and pass 2's spawn or the
             # heartbeat's bump may have saved the interests meanwhile (the winner's own pull_score included).
             with interests_lock(self.interests_path):
-                interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
+                interests = InterestSet.load(
+                    self.interests_path, default_path=self.default_interests_path, persona_dir=self.interests_path.parent
+                )
                 current = next((i for i in interests.interests if i.id == winner.id), None)
                 if current is not None:
                     new_status = "dormant" if session.verdict == "close" else current.status
@@ -475,7 +494,9 @@ class ResearchEngine:
                 try:
                     from brain.persona_config import PersonaConfig
 
-                    cfg = PersonaConfig.load(self.interests_path.parent / "persona_config.json")
+                    cfg = PersonaConfig.load(
+                        self.interests_path.parent / "persona_config.json", persona_dir=self.interests_path.parent
+                    )
                     user_name = cfg.user_name or user_name
                 except Exception:
                     user_name = "you"
@@ -561,10 +582,7 @@ class ResearchEngine:
         """
         from brain.utils.memory import list_conversation_memories
 
-        voice_path = self.interests_path.parent / "voice.md"
-        if not voice_path.exists():
-            return False
-        voice_text = voice_path.read_text(encoding="utf-8").strip()
+        voice_text = read_own_voice(self.interests_path.parent).strip()
         if not voice_text:
             return False
 
@@ -617,10 +635,12 @@ class ResearchEngine:
             ]
             # The model call is over: seed only if the list is still empty (pass 2's spawn may have added one meanwhile).
             with interests_lock(self.interests_path):
-                current = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
+                current = InterestSet.load(
+                    self.interests_path, default_path=self.default_interests_path, persona_dir=self.interests_path.parent
+                )
                 if current.interests:
                     return False
-                InterestSet(interests=tuple(new_interests)).save(
+                dataclasses.replace(current, interests=tuple(new_interests)).save(
                     self.interests_path, persona_dir=self.interests_path.parent
                 )
             logger.info(
@@ -918,20 +938,22 @@ class ResearchLog:
     """
 
     fires: tuple[ResearchFire, ...] = ()
+    extra: tuple[tuple[str, object], ...] = ()  # the file's members this app does not know, written back as read
 
     @classmethod
-    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> ResearchLog:
-        """Load the log; heal from .bak rotation if corrupt, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> ResearchLog:
+        """Load the log; a damaged one is repaired fire by fire, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
         nothing is healed: the walk's copy is read and a damaged file is recorded in the collector."""
         def _default_factory() -> dict:
             return {"version": 1, "fires": []}
 
-        def _schema_validator(data: object) -> None:
-            if not isinstance(data, dict) or not isinstance(data.get("fires"), list):
-                raise ValueError("research log schema invalid: missing 'fires' list")
-
         _res = read_json_result(
-            path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
+            path,
+            default=_default_factory,
+            recover=Recovery.HEAL,
+            entries=_FIRE_ENTRIES,
+            dry_reads=dry_reads,
+            persona_dir=persona_dir,
         )
         data, anomaly = _res.data, _res.anomaly
         if anomaly is not None:
@@ -941,15 +963,15 @@ class ResearchLog:
                 anomaly.action,
                 anomaly.file,
             )
-        fires_raw = data.get("fires", [])
-        return cls(fires=tuple(ResearchFire.from_dict(f) for f in fires_raw if isinstance(f, dict)))
+        fires = tuple(ResearchFire.from_dict(f) for f in data["fires"])
+        return cls(fires=fires, extra=tuple((k, v) for k, v in data.items() if k not in ("version", "fires")))
 
     def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
-        payload = {"version": 1, "fires": [f.to_dict() for f in self.fires]}
+        payload = {**dict(self.extra), "version": 1, "fires": [f.to_dict() for f in self.fires]}
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count, persona_dir=persona_dir)
 
     def appended(self, fire: ResearchFire) -> ResearchLog:
-        return ResearchLog(fires=self.fires + (fire,))
+        return dataclasses.replace(self, fires=self.fires + (fire,))

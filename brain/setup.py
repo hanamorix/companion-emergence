@@ -78,7 +78,7 @@ def write_persona_config(
 
     persona_dir.mkdir(parents=True, exist_ok=True)
     config_path = persona_dir / "persona_config.json"
-    cfg = PersonaConfig.load(config_path)
+    cfg = PersonaConfig.load(config_path, persona_dir=persona_dir)
     if user_name is not None:
         cfg.user_name = user_name.strip() or None
     if provider is not None:

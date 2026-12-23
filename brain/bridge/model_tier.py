@@ -503,7 +503,9 @@ def _provider_kind(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -
     from brain.persona_config import DEFAULT_PROVIDER, PersonaConfig
 
     cfg = Path(persona_dir) / "persona_config.json"
-    return PersonaConfig.load(cfg, **dry_kwargs(dry_reads)).provider if cfg.exists() else DEFAULT_PROVIDER
+    if not cfg.exists():
+        return DEFAULT_PROVIDER
+    return PersonaConfig.load(cfg, persona_dir=persona_dir, **dry_kwargs(dry_reads)).provider
 
 
 def build_tier_provider(persona_dir: Path, tier: str, *, dry_reads: DryRunReads | None = None) -> Any:

@@ -303,16 +303,16 @@ def _default_window_days() -> float:
     )
 
 
-def prune(path: Path, *, window_days: float | None = None, now: datetime | None = None) -> int:
+def prune(path: Path, *, window_days: float | None = None, now: datetime | None = None, persona_dir: Path | None = None) -> int:
     """Prune, then write any records that were buffered while the lock was held
     (S189). See ``_prune`` for the pruning rules; this wrapper never raises."""
     try:
-        return _prune(path, window_days=window_days, now=now)
+        return _prune(path, window_days=window_days, now=now, persona_dir=persona_dir)
     finally:
         flush_pending(path)
 
 
-def _prune(path: Path, *, window_days: float | None, now: datetime | None) -> int:
+def _prune(path: Path, *, window_days: float | None, now: datetime | None, persona_dir: Path | None = None) -> int:
     """Delete records older than the retention window; return how many were
     removed (0 if none, or on any failure). Never raises.
 
@@ -339,7 +339,7 @@ def _prune(path: Path, *, window_days: float | None, now: datetime | None) -> in
             # RAISE (a failed read must not shrink the log) + bad_lines (a line that does not parse is still
             # counted as un-agable and removed, so it cannot live forever).
             # Read the whole file first (as the byte read did), so the filter below sees one fixed snapshot.
-            rows = list(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True))
+            rows = list(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir))
             for line, record in rows:
                 ts = _record_ts(record)
                 if ts is not None and ts >= cutoff:

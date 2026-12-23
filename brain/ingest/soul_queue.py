@@ -82,11 +82,11 @@ def is_soul_candidate_queued(persona_dir: Path, *, session_id: str, text: str) -
     """
     return any(
         rec.get("session_id") == session_id and rec.get("text") == text
-        for rec in read_jsonl(_soul_candidates_path(persona_dir))
+        for rec in read_jsonl(_soul_candidates_path(persona_dir), persona_dir=persona_dir)
         if isinstance(rec, dict)
     )
 
 
 def list_soul_candidates(persona_dir: Path) -> list[dict]:
     """Read all candidates from soul_candidates.jsonl, skipping malformed lines."""
-    return read_jsonl(_soul_candidates_path(persona_dir), recover=Recovery.RAISE)
+    return read_jsonl(_soul_candidates_path(persona_dir), recover=Recovery.RAISE, persona_dir=persona_dir)

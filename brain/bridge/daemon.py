@@ -815,6 +815,8 @@ def cmd_start(args, *, out: dict | None = None) -> int:
         stop_rc = _stop_for_rebuild(persona_dir, args)
         if stop_rc != 0:
             return stop_rc
+        if _stopped_for_repair(persona_dir):  # the stopping bridge found damage: nothing is read under its note
+            return 2
         looked = _look_before_start(persona_dir)
         if _stopped_for_repair(persona_dir):
             return 2

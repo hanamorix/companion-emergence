@@ -60,7 +60,7 @@ def build_attunement_block(persona_dir: Path) -> str:
     from brain.pronouns import resolve
 
     try:
-        pr = resolve(PersonaConfig.load(persona_dir / "persona_config.json").user_pronouns)
+        pr = resolve(PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_pronouns)
     except Exception:  # noqa: BLE001 — prompt assembly must never break on config
         pr = resolve(None)
 

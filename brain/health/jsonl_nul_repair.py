@@ -216,14 +216,16 @@ def decide_lines(lines: list[tuple[str, bool]], failclosed: bool) -> _Plan:
     return _Plan(kept, out)
 
 
-def _read(path: Path) -> list[tuple[str, bool]]:
+def _read(path: Path, *, persona_dir: Path | None = None) -> list[tuple[str, bool]]:
     """Every line the reader yields, as ``(text, is_good)``; a read fault raises (a short list must never be rewritten)."""
-    return [(text, record is not None) for text, record in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True)]
+    lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
+    return [(text, record is not None) for text, record in lines]
 
 
-def _has_bad_line(path: Path) -> bool:
+def _has_bad_line(path: Path, *, persona_dir: Path | None = None) -> bool:
     """The unlocked scan: whether any line is bad. It acts on nothing; a clean file takes no lock."""
-    return any(record is None for _text, record in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True))
+    lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
+    return any(record is None for _text, record in lines)
 
 
 def _is_session_buffer(parts: tuple[str, ...]) -> bool:
@@ -355,7 +357,7 @@ def keep_damaged_lines(
     neither rewrites nor deletes the file. ``marker_held``: the caller holds the session's compaction marker. ``lock_held``: the
     caller holds the file's append lock, and keeps it. ``rowed`` gets an entry when the raised error already has its alarm row.
     Raises when the file cannot be read, the lines cannot be kept aside, or the rewrite fails; the file is then as it was."""
-    if not _has_bad_line(path):
+    if not _has_bad_line(path, persona_dir=persona_dir):
         return 0
     parts = path.relative_to(persona_dir).parts
     failclosed = is_fail_closed_jsonl(parts)
@@ -370,7 +372,7 @@ def keep_damaged_lines(
             # [#838 B7 S14M] accepted edge (P4): the whole file is read into memory here (E9): one 7.5 MB file took 3.2 s and
             # about 24 MB more at peak, measured on an SSD only; the hard-disk figure is not measured. In the pass it runs in
             # the background at quiet moments only.
-            plan = decide_lines(_read(path), failclosed)
+            plan = decide_lines(_read(path, persona_dir=persona_dir), failclosed)
         if not plan.kept:
             return 0  # only lines the pass leaves in place (#646), or the damage went while we waited
         try:
@@ -380,7 +382,7 @@ def keep_damaged_lines(
                 rowed.append(True)  # keep_lines_aside rows its own I/O faults (its refusal of a file outside the persona folder is unreachable here)
             raise
         with locks():
-            again = decide_lines(_read(path), failclosed)
+            again = decide_lines(_read(path, persona_dir=persona_dir), failclosed)
             if not again.kept:
                 return 0  # nothing left to move, or the file is gone: nothing is written (a deleted file is not recreated)
             if Counter(text for _p, text in again.kept) - Counter(text for _p, text in plan.kept):

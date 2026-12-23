@@ -69,7 +69,8 @@ def read(folder: Path) -> dict[str, Any]:
     one is healed by the read); ``OSError`` or ``ValueError`` when it cannot be read."""
     from brain.health.json_io import Recovery, read_json
 
-    data = read_json(notice_path(folder), default=dict, recover=Recovery.HEAL, expect=dict)
+    persona_dir = None if folder == get_home() else folder  # the home's own notice belongs to no persona (spec 6.2)
+    data = read_json(notice_path(folder), default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=persona_dir)
     files = data.get("files")
     info = data.get("info")
     data["files"] = {
@@ -164,7 +165,7 @@ def requests(persona_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
             continue
         path = persona_dir / name
         try:
-            data = read_json(path, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- #838 spec 6.5: a request
+            data = read_json(path, default=dict, recover=Recovery.RAISE, expect=dict, persona_dir=persona_dir)  # json-io: ok -- #838 spec 6.5: a request
         except JsonFileError as exc:  # json-io: ok -- #838 spec 6.5: a damaged answer is deleted, an unreadable one waits
             if exc.kind != "io":
                 logger.warning("a damaged answer %s is deleted (%s)", path, exc)

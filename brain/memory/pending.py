@@ -264,7 +264,7 @@ class PendingQueue:
             return []
         # Candidates the gate has CLAIMED but not yet settled (they wait in the processing file, for a whole login outage
         # when the classifier is deferred) are older than anything in the queue and must not become invisible.
-        rows = [*self._unsettled_processing(), *read_jsonl(self.path, recover=Recovery.RAISE)]
+        rows = [*self._unsettled_processing(), *read_jsonl(self.path, recover=Recovery.RAISE, persona_dir=self.persona_dir)]
         out: list[Memory] = []
         seen: set[str] = set()
         for entry in reversed(rows):
@@ -286,8 +286,8 @@ class PendingQueue:
         """The entries of the processing file that the settled file does not list. A lock-free read that never raises."""
         if not self.processing_path.exists():
             return []
-        marks = read_jsonl(self.settled_path) if self.settled_path.exists() else []
-        return _unsettled(read_jsonl(self.processing_path), marks)
+        marks = read_jsonl(self.settled_path, persona_dir=self.persona_dir) if self.settled_path.exists() else []
+        return _unsettled(read_jsonl(self.processing_path, persona_dir=self.persona_dir), marks)
 
     def enqueue_reappraisal(self, memory_id: str, *, source: str) -> None:
         """Enqueue an existing-memory importance re-appraise request (P3
@@ -405,7 +405,11 @@ class PendingQueue:
             leftovers: list[dict] = []
             had_files = self.processing_path.exists() or self.settled_path.exists()
             if self.processing_path.exists():
-                marks = read_jsonl(self.settled_path, recover=Recovery.RAISE) if self.settled_path.exists() else []
+                marks = (
+                    read_jsonl(self.settled_path, recover=Recovery.RAISE, persona_dir=self.persona_dir)
+                    if self.settled_path.exists()
+                    else []
+                )
                 kept, _ = read_keeping_damaged(self.processing_path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
                 leftovers = [e for e in _unsettled(kept, marks) if not self._still_aside(e)]
             queued, queue_damaged = (
@@ -492,7 +496,9 @@ class PendingQueue:
         taken: list[tuple[list[Path], list[dict]]] = []
         for path, its_marks in sorted(found, key=lambda item: _set_aside_date(item[0])):
             try:
-                done = [r for mark in its_marks for r in read_jsonl(mark, recover=Recovery.RAISE)]
+                done = [
+                    r for mark in its_marks for r in read_jsonl(mark, recover=Recovery.RAISE, persona_dir=self.persona_dir)
+                ]
                 rows, _ = read_keeping_damaged(path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
             except OSError as exc:  # json-io: ok -- 2.3: reported; the file stays and is read again at the next claim
                 report_io_fault(self.persona_dir, getattr(exc, "path", path), exc)
@@ -620,7 +626,7 @@ class PendingQueue:
         lines: list[bytes] = []
         multiplied: list[str] = []
         # RAISE: a file that cannot be read must stop the start-up, not be skipped and rewritten without its lines.
-        for text, entry in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True):
+        for text, entry in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=self.persona_dir):
             scaled = None if entry is None else _scaled_candidate(entry, factor, threshold)
             encoded = None
             if scaled is not None:

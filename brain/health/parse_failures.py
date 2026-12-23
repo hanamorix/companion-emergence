@@ -85,7 +85,7 @@ def count_recent(persona_dir: Path, *, hours: float = 24.0, now: datetime | None
     cutoff = (now or datetime.now(UTC)) - timedelta(hours=hours)
     counts: Counter[str] = Counter()
     # One bad line costs only itself (the module skips it); an unreadable file reads as empty with a warning.
-    for row in iter_jsonl(path):
+    for row in iter_jsonl(path, persona_dir=persona_dir):
         try:
             if row["ts"] and datetime.fromisoformat(row["ts"]) >= cutoff:
                 counts[str(row.get("site", "unknown"))] += 1

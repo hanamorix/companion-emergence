@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import prompt_strings
+from brain.chat.voice import read_own_voice
 from brain.health.report import report_io_fault
 from brain.initiate.adaptive import detect_drift
 from brain.initiate.audit import (
@@ -177,8 +178,7 @@ def _process_one_candidate(
                     "voice-edit review: SoulStore read failed for %s",
                     candidate.candidate_id,
                 )
-            voice_path = persona_dir / "voice.md"
-            current_voice = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+            current_voice = read_own_voice(persona_dir)
             decision_result = compose_decision_voice_edit(
                 provider,
                 proposal=proposal,
@@ -333,7 +333,7 @@ def _process_one_candidate(
 
             try:
                 _pron = _resolve_pronouns(
-                    PersonaConfig.load(persona_dir / "persona_config.json").user_pronouns
+                    PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_pronouns
                 )
             except Exception:  # noqa: BLE001
                 _pron = _resolve_pronouns(None)
@@ -429,7 +429,7 @@ def run_initiate_review_tick(
 
     companion_name = persona_dir.name
     try:
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         user_name = cfg.user_name or "you"
     except Exception:
         user_name = "you"
@@ -441,7 +441,7 @@ def run_initiate_review_tick(
         outbound_block = "(no recent outbound)"
     voice_template_path = persona_dir / "voice.md"
     if voice_template_path.exists():
-        voice_template = voice_template_path.read_text(encoding="utf-8")
+        voice_template = read_own_voice(persona_dir)
     tick_id = f"t_{now.strftime('%Y%m%dT%H%M%S')}_{secrets.token_hex(2)}"
 
     # #533 (S8, S11): one background slot for the whole tick, taken before the gate's providers are built and held

@@ -461,7 +461,7 @@ def test_an_upgrade_after_a_downgrade_keeps_the_settings_and_folds_what_the_olde
 
 def test_the_pass_through_field_holds_raw_values_and_save_reemits_them_only_while_non_empty(tmp_path) -> None:
     p = tmp_path / "persona_config.json"
-    p.write_text(json.dumps({"provider": "claude-cli", "model": "banana", "tier_models": {"x": 1}}))
+    p.write_text(json.dumps({"provider": "claude-cli", "searcher": "ddgs", "model": "banana", "tier_models": {"x": 1}}))
     cfg = PersonaConfig.load(p)
     assert cfg.legacy_model_settings == {"model": "banana", "tier_models": {"x": 1}}  # never interpreted
     cfg.save(p)
@@ -490,23 +490,22 @@ def test_a_wizard_fixture_config_with_a_saved_sonnet_migrates_to_the_shipped_def
 # ---------------------------------------------------------------------------
 
 
-def test_a_content_damaged_persona_file_is_skipped_and_does_not_block_the_others(caplog) -> None:
+def test_a_content_damaged_persona_file_is_repaired_and_does_not_block_the_others() -> None:
     bad = _persona("broken", opened="2026-05-01T00:00:00Z")
     (bad / "persona_config.json").write_text("{not json", encoding="utf-8")
     _persona("fine", model="opus", opened="2026-01-01T00:00:00Z")
-    with caplog.at_level(logging.INFO):
-        migrate_persona_models(_home(), None)
+    migrate_persona_models(_home(), None)
     assert _overrides()[_CHAT] == "claude-opus-5"
-    assert (bad / "persona_config.json").read_text() == "{not json"  # never healed or quarantined by another persona's start
-    assert not list(bad.glob("persona_config.json.corrupt-*"))
-    assert "broken" in caplog.text and json.loads(_marker().read_text())["personas_skipped"] == ["broken"]
+    assert _cfg("broken")["provider"] == "claude-cli"  # repaired as every read repairs it, the damaged bytes kept
+    assert [p.read_text() for p in bad.glob("damaged_files/*/persona_config.json")] == ["{not json"]
+    assert json.loads(_marker().read_text())["personas_skipped"] == []
 
 
-def test_clearing_a_damaged_persona_file_leaves_it_and_does_not_raise() -> None:
+def test_clearing_a_damaged_persona_file_repairs_it_and_does_not_raise() -> None:
     bad = _persona("broken", opened="2026-05-01T00:00:00Z")
     (bad / "persona_config.json").write_text("{not json", encoding="utf-8")
     model_migration._clear_persona(bad, True, frozenset())
-    assert (bad / "persona_config.json").read_text() == "{not json"
+    assert _cfg("broken")["provider"] == "claude-cli"
     # an I/O fault is not damage: it still raises
     (bad / "persona_config.json").unlink()
     (bad / "persona_config.json").mkdir()
@@ -517,14 +516,14 @@ def test_clearing_a_damaged_persona_file_leaves_it_and_does_not_raise() -> None:
 def test_a_persisting_io_fault_is_skipped_with_a_warning_naming_the_persona(monkeypatch, caplog) -> None:
     _persona("unreadable", model="claude-opus-4-9", opened="2026-05-01T00:00:00Z")
     _persona("fine", model="opus", opened="2026-01-01T00:00:00Z")
-    real = model_migration.read_json_result
+    real = model_migration.read_persona_config
 
     def flaky(path, **kw):
         if "unreadable" in str(path):
             raise JsonFileError(path, "io", "denied")
         return real(path, **kw)
 
-    monkeypatch.setattr(model_migration, "read_json_result", flaky)
+    monkeypatch.setattr(model_migration, "read_persona_config", flaky)
     with caplog.at_level(logging.WARNING):
         migrate_persona_models(_home(), None)
     assert _overrides()[_CHAT] == "claude-opus-5"
@@ -536,7 +535,7 @@ def test_no_lock_is_held_while_the_persona_files_are_read(monkeypatch) -> None:
     from brain.utils.file_lock import file_lock
 
     _persona("a", model="opus", opened="2026-01-01T00:00:00Z")
-    real = model_migration.read_json_result
+    real = model_migration.read_persona_config
     free_during_reads: list[bool] = []
 
     def probing(path, **kw):
@@ -544,7 +543,7 @@ def test_no_lock_is_held_while_the_persona_files_are_read(monkeypatch) -> None:
             free_during_reads.append(bool(got_marker and got_tun))
         return real(path, **kw)
 
-    monkeypatch.setattr(model_migration, "read_json_result", probing)
+    monkeypatch.setattr(model_migration, "read_persona_config", probing)
     migrate_persona_models(_home(), None)
     assert free_during_reads and all(free_during_reads)
 

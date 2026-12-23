@@ -49,11 +49,11 @@ def queue_key(candidate: InitiateCandidate) -> QueueKey:
     return (candidate.kind, candidate.source, candidate.source_id)
 
 
-def _is_queued(queue: Path, key: QueueKey) -> bool:
+def _is_queued(queue: Path, key: QueueKey, *, persona_dir: Path | None = None) -> bool:
     # The raw reader goes past a line the parser cannot load, so one such line does not stop every emit.
     return any(
         (row.get("kind"), row.get("source"), row.get("source_id")) == key
-        for _text, row in iter_jsonl_raw(queue, recover=Recovery.RAISE)
+        for _text, row in iter_jsonl_raw(queue, recover=Recovery.RAISE, persona_dir=persona_dir)
     )
 
 
@@ -85,7 +85,7 @@ def emit_initiate_candidate(
 
     # Dedupe check against existing queue contents.
     try:
-        queued = _is_queued(queue, key)
+        queued = _is_queued(queue, key, persona_dir=persona_dir)
     except OSError as first:
         try:
             with file_lock(queue):
@@ -94,7 +94,7 @@ def emit_initiate_candidate(
             moved = False
         if not moved:
             raise first
-        queued = _is_queued(queue, key)
+        queued = _is_queued(queue, key, persona_dir=persona_dir)
     if queued:
         return
 
@@ -139,7 +139,7 @@ def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
         candidates: list[tuple[InitiateCandidate, datetime]] = []
         rejected: list[tuple[int, str]] = []
         try:
-            lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True)
+            lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
             for position, (text, record) in enumerate(lines, start=1):
                 try:
                     candidates.append(_candidate_from_row(record or {}))
@@ -221,7 +221,7 @@ def read_candidates(persona_dir: Path) -> list[InitiateCandidate]:
     queue = persona_dir / dev_constants.OUTREACH_QUEUE_FILENAME
     out: list[InitiateCandidate] = []
     # RAISE: a failed read must not look like an empty queue.
-    for text, raw in iter_jsonl_raw(queue, recover=Recovery.RAISE, bad_lines=True):
+    for text, raw in iter_jsonl_raw(queue, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir):
         if raw is None:
             verdict = classify_line(text)
             if verdict.unloadable:

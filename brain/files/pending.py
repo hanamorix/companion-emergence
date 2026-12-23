@@ -69,20 +69,20 @@ def create(persona_dir: Path, *, op: str, resolved_path: str, content: str,
     return rid
 
 
-def _read(p: Path) -> dict | None:
+def _read(p: Path, *, persona_dir: Path | None = None) -> dict | None:
     """One record, or None. A missing record is normal; an unreadable or non-record one is reported once
     per interval by brain.health.json_io (#367), since it drops out of every listing. Writers replace the
     file atomically, so a reader never sees a half-written record; on Windows the module retries a transient
     PermissionError while a replace runs before it reports."""
-    return read_json(p, default=dict, expect=dict) or None
+    return read_json(p, default=dict, expect=dict, persona_dir=persona_dir) or None
 
 
 def get(persona_dir: Path, rid: str) -> dict | None:
-    return _read(_dir(persona_dir) / f"{rid}.json")
+    return _read(_dir(persona_dir) / f"{rid}.json", persona_dir=persona_dir)
 
 
 def _all(persona_dir: Path) -> list[dict]:
-    return [r for f in _dir(persona_dir).glob("*.json") if (r := _read(f)) is not None]
+    return [r for f in _dir(persona_dir).glob("*.json") if (r := _read(f, persona_dir=persona_dir)) is not None]
 
 
 def _age(r: dict, now: datetime) -> timedelta | None:

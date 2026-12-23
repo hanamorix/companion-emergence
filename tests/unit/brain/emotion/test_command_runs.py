@@ -371,7 +371,7 @@ def test_a_record_that_is_gone_when_it_is_checked_is_skipped_not_returned_as_unr
 ) -> None:
     path = _put(persona, live_other.pid, "this is not json {")
 
-    def removed_by_its_own_command(p: Path) -> None:
+    def removed_by_its_own_command(p: Path, **kw: object) -> None:
         p.unlink()  # the command ended and removed its record between the listing and the read
         return None
 

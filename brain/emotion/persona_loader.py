@@ -15,6 +15,7 @@ Spec: the 2026-04-25 vocabulary-split design, never committed and lost (#797).
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -61,7 +62,7 @@ def load_persona_vocabulary_with_anomaly(
     Returns (registry_changes, anomaly_or_None): the count of registry changes (added, replaced, removed) that made the registry match
     the file; an unchanged file, or an absent one with nothing to drop, gives 0.
       - Missing file → the copy matches that (non-framework entries dropped); with a store, the rebuild from memories. No anomaly.
-      - Corrupt file → (kept under damaged_files/ once a persona folder is passed), restore from .bak1/.bak2/.bak3 or reset to
+      - Corrupt file → (kept under damaged_files/ of `persona_dir`), restore from .bak1/.bak2/.bak3 or reset to
         empty default. Anomaly set.
       - Healthy file → the registry matches it, no anomaly.
     In the owner (`vocabulary.is_bridge_owner()`) a file holding a core name or twins is then cleaned (`vocabulary_file.clean_owner_file`).
@@ -162,7 +163,7 @@ def reload_copy(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir
         found_key, found_known = None, False
     try:
         try:
-            _count, res = vocabulary_file.reload(path, **dry_kwargs(dry_reads))
+            _count, res = vocabulary_file.reload(path, persona_dir=persona_dir, **dry_kwargs(dry_reads))
         except JsonFileError as damaged:
             if damaged.kind == "io":
                 raise
@@ -170,7 +171,7 @@ def reload_copy(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir
             # The names her memories use come back at the supervisor heartbeat's next explicit load (every 900 s by default, skipped while
             # a reply is in flight; the soul-review load, every 6 hours when its cadence is clean, re-adds them too). Until then her own
             # names are missing from the copy.
-            res, _changes = vocabulary_file.repair(path)  # it logged and raised if it could not
+            res, _changes = vocabulary_file.repair(path, persona_dir=persona_dir)  # it logged and raised if it could not
             _log_anomaly(res.anomaly)
     except (OSError, ValueError) as exc:  # json-io: ok -- 3.9 (an I/O fault or failed repair keeps the held copy); JsonFileError is both
         logger.warning(
@@ -215,7 +216,7 @@ def _load_followed(
 
     # Every process's load repairs a damaged file through the accessor (#838 B6), which ends with the registry matching the repaired
     # file; its count of registry changes is part of this load's count. `read_only` only means no store and no owner clean-up.
-    _res, registered = vocabulary_file.repair(path)
+    _res, registered = vocabulary_file.repair(path, persona_dir=persona_dir)
     data, anomaly = _res.data, _res.anomaly
 
     # Reconstruct from memories when reset_to_default fires on vocabulary.
@@ -235,15 +236,9 @@ def _load_followed(
             # Same kind (json_parse_error / schema_mismatch — that's why we needed
             # to reconstruct) and same forensic quarantine path; the heal path
             # advanced beyond reset.
-            from brain.health.anomaly import BrainAnomaly
-
-            anomaly = BrainAnomaly(
-                timestamp=anomaly.timestamp,
-                file=anomaly.file,
-                kind=anomaly.kind,
+            anomaly = replace(
+                anomaly,
                 action="reconstructed_from_memories",
-                quarantine_path=anomaly.quarantine_path,
-                likely_cause=anomaly.likely_cause,
                 detail=(
                     f"{anomaly.detail}; reconstructed "
                     f"{len(recon_data['emotions'])} entries from memories"
@@ -265,7 +260,7 @@ def _load_followed(
 
     # The memory heal runs once, behind a marker (#784 A4 item 2): since #803 every memory write checks its names, so only a file
     # that was rebuilt or repaired can lose names, and every rebuild or repair deletes the marker.
-    if store is not None and not vocab_heal_marker.is_healed(path):
+    if store is not None and not vocab_heal_marker.is_healed(path, persona_dir=persona_dir):
         registered += _heal_referenced_but_unregistered(path, store, persona_dir=persona_dir)
 
     return registered, anomaly

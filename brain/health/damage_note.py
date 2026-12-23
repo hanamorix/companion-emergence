@@ -23,6 +23,8 @@ from brain.works.location import WORKS_DB_RELATIVE_PATHS
 
 logger = logging.getLogger(__name__)
 
+# The note's state for a database that no retry by the timer can help: it is tried again at each start and first open.
+_CANNOT_FIX = "cannot_be_read_or_fixed"
 # Damage found in one of these, by its path relative to the persona folder, stops the whole app (spec 8.5, S79).
 STOPPING_DATABASES = frozenset(
     {
@@ -83,7 +85,7 @@ def note_exists(persona_dir: Path) -> bool:
 def noted_databases(persona_dir: Path) -> list[str]:
     """The databases the note names; empty when the note cannot be read (it still counts as present)."""
     try:
-        data = read_json(note_path(persona_dir), default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- #838 spec 8.5
+        data = read_note(persona_dir)
         return [str(name) for name in data.get("databases", [])]
     except (OSError, ValueError, TypeError):  # json-io: ok -- #838 spec 8.5: an unreadable note refuses every open
         return []
@@ -92,7 +94,7 @@ def noted_databases(persona_dir: Path) -> list[str]:
 def read_note(persona_dir: Path) -> dict:
     """The note's content, for the repair process. ``OSError`` when the file cannot be read, ``ValueError`` when what it holds
     is not the note."""
-    return read_json(note_path(persona_dir), default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- #838 spec 8.5
+    return read_json(note_path(persona_dir), default=dict, recover=Recovery.RAISE, expect=dict, persona_dir=persona_dir)  # json-io: ok -- #838 spec 8.5
 
 
 def write_note(persona_dir: Path, databases: list[str], finder: str, state: str = "waiting") -> None:
@@ -101,22 +103,28 @@ def write_note(persona_dir: Path, databases: list[str], finder: str, state: str 
     write_json(note_path(persona_dir), note)
 
 
-def _change(persona_dir: Path, field: str, value: str) -> None:
-    """Set one field of the note that is there, under its lock, so that a removed note is never written back (a second repair
+def _change(persona_dir: Path, fields: dict) -> None:
+    """Set fields of the note that is there, under its lock, so that a removed note is never written back (a second repair
     process marks the note while the first may be removing it). A note that cannot be read or written is logged and left:
     no repair fails over it."""
     try:
         with file_lock(note_path(persona_dir)):
             note = read_note(persona_dir) if note_exists(persona_dir) else {}
             if note:
-                write_json(note_path(persona_dir), {**note, field: value})
+                write_json(note_path(persona_dir), {**note, **fields})
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 8.5, 8.7: the state and the mark are advisory
-        logger.warning("could not record the repair's %s in %s (%s)", field, note_path(persona_dir), exc)
+        logger.warning("could not record the repair's %s in %s (%s)", ", ".join(fields), note_path(persona_dir), exc)
 
 
 def set_state(persona_dir: Path, state: str) -> None:
     """Record the repair's state in the note (spec 8.7), for the window; for the repair process only."""
-    _change(persona_dir, "state", state)
+    _change(persona_dir, {"state": state})
+
+
+def set_folders_in_the_way(persona_dir: Path, folders: list[str]) -> None:
+    """Record that a database cannot be read or fixed because these folders (persona-relative) are links that lead outside the
+    persona folder (spec 8.7, 8.11 step 7); for the repair process only."""
+    _change(persona_dir, {"state": _CANNOT_FIX, "folders": folders})
 
 
 def remove_note(persona_dir: Path) -> None:
@@ -126,8 +134,27 @@ def remove_note(persona_dir: Path) -> None:
 
 
 def refusal_words(persona_dir: Path) -> str:
-    """What a refused open and a start that finds the note say (spec 8.5): that a repair is pending, and of which database."""
-    names = ", ".join(noted_databases(persona_dir)) or "the note cannot be read"
+    """What a refused open and a start that finds the note say (spec 8.5): that a repair is pending, and of which database. With
+    a folder in the way, first which folder that is and what to do, then the suggestions of 8.11 step 7."""
+    noted = noted_databases(persona_dir)
+    names = ", ".join(noted) or "the note cannot be read"
+    try:
+        note = read_note(persona_dir)
+        folders = list(note["folders"]) if note["state"] == _CANNOT_FIX else []
+    except (OSError, ValueError, KeyError, TypeError):  # json-io: ok -- #838 spec 8.5: then the plain refusal
+        folders = []
+    if folders:
+        # The databases the folders hold; a linked change log folder holds the pair's logs.
+        behind = [
+            name
+            for name in noted
+            if Path(name).parent.as_posix() in folders or (name in PAIR_DATABASES and dev_constants.CHANGE_LOG_DIRNAME in folders)
+        ]
+        return (  # wording: owner, end of build
+            f"refused: {', '.join(str(persona_dir / folder) for folder in folders)} is a link to a place outside the "
+            f"kindled's folder and has to be put back in its place ({', '.join(behind)}). If that does not help, reinstall "
+            "the app, and if it still does not, file an issue on the project's GitHub page."
+        )
     return f"refused: damaged, repair pending ({names})"  # wording: owner, end of build
 
 
@@ -142,7 +169,7 @@ def repair_mark(persona_dir: Path) -> object:
 def mark_repair_started(persona_dir: Path) -> None:
     """The repair process's first act: a mark in the note that says it runs, which the finder that spawned it waits for. A
     launcher that ends well does not prove that the repair started (build answer B27)."""
-    _change(persona_dir, "repair", f"{os.getpid()} {iso_utc(datetime.now(UTC))}")
+    _change(persona_dir, {"repair": f"{os.getpid()} {iso_utc(datetime.now(UTC))}"})
 
 
 def write_note_once(persona_dir: Path, databases: list[str], finder: str) -> bool:

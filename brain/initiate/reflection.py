@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Literal
 
 from brain import prompt_strings
+from brain.chat.voice import read_own_voice
 from brain.health.json_io import append_text
 from brain.health.parse_failures import record_parse_failure
 from brain.initiate.d_call_schema import DCallRow, make_d_call_id
@@ -152,9 +153,11 @@ def build_system_message(
     if not voice_template_path.exists():
         return calibration_prefix + frame
     try:
-        voice = voice_template_path.read_text(encoding="utf-8").rstrip()
+        voice = read_own_voice(voice_template_path.parent).rstrip()
     except OSError as exc:
         logger.warning("voice template read failed (%s); omitting anchor", exc)
+        return calibration_prefix + frame
+    if not voice:  # damaged with no valid copy: no anchor rather than the starter template
         return calibration_prefix + frame
     return f"{calibration_prefix}{frame}\n\n=== Your voice ===\n{voice}\n"
 

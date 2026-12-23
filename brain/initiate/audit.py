@@ -96,7 +96,7 @@ def update_audit_state(
         # an append landing between the read and the replace used to be lost.
         with file_lock(path):
             # RAISE: the rows are rewritten below, so a failed read must not look like a short log.
-            lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True)
+            lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
             # The pass's own line handling (#838 4.2): the readable records of a NUL-damaged line take its place.
             plan = decide_lines([(text, rec is not None) for text, rec in lines], is_fail_closed_jsonl((path.name,)))
             for text in plan.out:
@@ -171,7 +171,7 @@ def read_recent_audit(
     path = persona_dir / "initiate_audit.jsonl"
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(hours=window_hours)
-    for rec in iter_jsonl(path, recover=Recovery.RAISE):
+    for rec in iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             row = AuditRow.from_dict(rec)
         except KeyError:
@@ -200,7 +200,7 @@ def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:
             except (KeyError, TypeError):
                 continue
     active = persona_dir / "initiate_audit.jsonl"
-    for raw in iter_jsonl(active, recover=Recovery.RAISE):
+    for raw in iter_jsonl(active, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             yield AuditRow.from_dict(raw)
         except (KeyError, TypeError):
@@ -222,7 +222,7 @@ def read_recent_d_calls(
     path = persona_dir / "initiate_d_calls.jsonl"
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(hours=window_hours)
-    for rec in iter_jsonl(path, recover=Recovery.RAISE):
+    for rec in iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             row = DCallRow.from_dict(rec)
         except KeyError:

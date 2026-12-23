@@ -31,11 +31,12 @@ from brain.utils import damaged_files, file_ops
 
 
 class Faults:
-    """Unreadable files (by inode, so a rename keeps the fault and a new file under the old name reads), and files another
-    program holds: their rename or delete is refused (by name)."""
+    """Unreadable files (by inode, so a rename keeps the fault and a new file under the old name reads), under their own name or
+    one that starts with it (a file moved aside; the name is compared too because a file system gives a deleted file's inode to
+    the next new file), and files another program holds: their rename or delete is refused (by name)."""
 
     def __init__(self, monkeypatch):
-        self.inodes: set[int] = set()
+        self.locked: set[tuple[int, str]] = set()
         self.no_rename: set[str] = set()
         self.no_delete: set[str] = set()
         real_open, real_replace, real_delete = builtins.open, file_ops.replace_file, file_ops.delete_file
@@ -43,7 +44,7 @@ class Faults:
         def guarded(file, mode="r", *args, **kwargs):
             if ("r" in mode or "+" in mode) and not isinstance(file, int):
                 with contextlib.suppress(FileNotFoundError):
-                    if Path(file).stat().st_ino in self.inodes:
+                    if self._holds(Path(file)):
                         raise PermissionError(13, "locked", str(file))
             return real_open(file, mode, *args, **kwargs)
 
@@ -66,10 +67,14 @@ class Faults:
         monkeypatch.setattr(sidecar_sweep, "delete_file", delete)
 
     def lock(self, path: Path) -> None:
-        self.inodes.add(path.stat().st_ino)
+        self.locked.add((path.stat().st_ino, path.resolve().name))
+
+    def _holds(self, path: Path) -> bool:
+        inode = path.stat().st_ino
+        return any(inode == held and path.resolve().name.startswith(name) for held, name in self.locked)
 
     def clear(self) -> None:
-        self.inodes.clear()
+        self.locked.clear()
         self.no_rename.clear()
         self.no_delete.clear()
 

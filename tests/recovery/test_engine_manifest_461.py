@@ -10,15 +10,20 @@ Synthetic names only.
 
 from __future__ import annotations
 
+import builtins
+import io
 import json
 from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from brain import dev_constants
 from brain.health.json_io import JsonFileError
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
-from brain.recovery.engine import run_recovery
+from brain.recovery.engine import preflight_recovery, run_recovery
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
 pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
@@ -59,9 +64,27 @@ def _count(p) -> int:
 
 
 def _corrupt_copies(p):
-    """Every damaged copy the heal left: beside the manifest (the old naming) or under damaged_files/. The read passes no persona
-    folder yet, so a heal keeps none (#838 5.1); the step that passes it turns the assertions below back to one kept copy."""
-    return sorted(p.glob("source-manifest.json.corrupt-*")) + sorted((p / "damaged_files").rglob("*"))
+    """The bytes of every damaged copy the heal left: beside the manifest (the old naming) or under damaged_files/."""
+    found = [*p.glob("source-manifest.json.corrupt-*"), *(p / "damaged_files").glob("*/source-manifest.json")]
+    return [c.read_bytes() for c in sorted(found)]
+
+
+@pytest.mark.parametrize("call", [lambda p: run_recovery(p, source_dir=None, dry_run=True),
+                                  lambda p: preflight_recovery(p, source_dir=None)], ids=["dry-run", "preflight"])
+def test_a_look_at_what_recovery_would_do_notes_no_unreadable_file(tmp_path, call):
+    p = _persona(tmp_path)
+    (p / "forgotten_memories.jsonl").write_bytes(b"{}\n")
+    real = builtins.open
+
+    def locked(file, *args, **kwargs):
+        if not isinstance(file, int) and Path(file).name == "forgotten_memories.jsonl":
+            raise PermissionError(13, "locked", str(file))
+        return real(file, *args, **kwargs)
+
+    with patch.object(builtins, "open", locked), patch.object(io, "open", locked), pytest.raises(OSError):
+        call(p)
+
+    assert not (p / dev_constants.QUESTION_NOTICE_FILENAME).exists()
 
 
 def test_an_unreadable_manifest_aborts_recovery_before_anything_changes(tmp_path):
@@ -86,7 +109,7 @@ def test_a_malformed_manifest_is_kept_aside_and_recovery_completes(tmp_path):
     report = run_recovery(p, source_dir=src, dry_run=False)
 
     assert report.memories_restored_full == 1
-    assert _corrupt_copies(p) == []
+    assert _corrupt_copies(p) == [b'{"a": ']
     live = json.loads((p / "source-manifest.json").read_text())
     assert _RECOVERY_KEYS <= set(live)
 
@@ -98,7 +121,7 @@ def test_a_manifest_of_the_wrong_shape_is_kept_aside_too(tmp_path):
 
     run_recovery(p, source_dir=src, dry_run=False)
 
-    assert _corrupt_copies(p) == []
+    assert _corrupt_copies(p) == [b"[1, 2]"]
     assert _RECOVERY_KEYS <= set(json.loads((p / "source-manifest.json").read_text()))
 
 
@@ -112,7 +135,7 @@ def test_a_malformed_manifest_with_a_valid_backup_is_restored_from_it(tmp_path):
 
     live = json.loads((p / "source-manifest.json").read_text())
     assert live["keep"] == "me" and _RECOVERY_KEYS <= set(live)
-    assert _corrupt_copies(p) == []
+    assert _corrupt_copies(p) == [b'{"a": ']
 
 
 def test_a_healthy_manifest_keeps_its_other_keys(tmp_path):

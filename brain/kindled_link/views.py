@@ -45,7 +45,7 @@ def relay_health(persona_dir) -> dict:
     from brain.health.json_io import read_jsonl
 
     # Fail-soft observability read: a missing or unreadable log reads as no events (the module warns).
-    rows = read_jsonl(Path(persona_dir) / "kindled_link" / "transport.jsonl")
+    rows = read_jsonl(Path(persona_dir) / "kindled_link" / "transport.jsonl", persona_dir=persona_dir)
 
     last_poll = last_push = None
     degraded: list[str] = []

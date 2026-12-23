@@ -40,6 +40,19 @@ def load_voice(persona_dir: Path) -> tuple[str, BrainAnomaly | None]:
     def _default() -> str:
         return DEFAULT_VOICE_TEMPLATE.format(persona_name=persona_name)
 
-    # The persona folder is not passed yet: step 9 passes it at every read site (one alarm-log row per anomaly, B5Q3).
-    res = read_text_result(path, default=_default, reset=False)
+    res = read_text_result(path, default=_default, reset=False, persona_dir=persona_dir)
     return res.data, res.anomaly
+
+
+def read_own_voice(persona_dir: Path) -> str:
+    """voice.md's text as the persona's own, for a caller that edits it or derives something from it.
+
+    "" when there is no file (nothing is written), and when the file is damaged with no valid copy: the starter template
+    ``load_voice`` returns then is not the persona's voice, so it must not be stored or sent as if it were.
+    """
+    if not (persona_dir / "voice.md").exists():
+        return ""
+    text, anomaly = load_voice(persona_dir)
+    if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
+        return ""
+    return text

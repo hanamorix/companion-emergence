@@ -37,7 +37,7 @@ def load_d_mode(persona_dir: Path) -> DMode:
     path = persona_dir / "d_mode.json"
     if not path.exists():
         return "stateless"
-    raw = read_json(path, default=dict, expect=dict)  # unreadable/corrupt/non-object: {} (the module warns)
+    raw = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)  # unreadable/corrupt/non-object: {} (the module warns)
     mode = raw.get("mode")
     if mode not in _VALID_MODES:
         logger.warning("d_mode.json has unknown mode %r; falling back to stateless", mode)
@@ -116,7 +116,7 @@ def read_recent_calibration_rows(
     Tolerant of missing file (yields nothing) and corrupt rows (skipped).
     """
     rows: list[CalibrationRow] = []
-    for rec in iter_jsonl(persona_dir / "d_calibration.jsonl", recover=Recovery.RAISE):
+    for rec in iter_jsonl(persona_dir / "d_calibration.jsonl", recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             rows.append(CalibrationRow.from_dict(rec))
         except KeyError:
@@ -184,7 +184,7 @@ def _read_all_d_calls(persona_dir: Path) -> list:
     from brain.initiate.d_call_schema import DCallRow
 
     rows = []
-    for rec in iter_jsonl(persona_dir / "initiate_d_calls.jsonl", recover=Recovery.RAISE):
+    for rec in iter_jsonl(persona_dir / "initiate_d_calls.jsonl", recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             rows.append(DCallRow.from_dict(rec))
         except KeyError:
