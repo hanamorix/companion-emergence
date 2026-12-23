@@ -9,14 +9,16 @@ from __future__ import annotations
 import errno
 import json
 import os
+import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from brain import dev_constants
-from brain.bridge import supervisor
+from brain.bridge import central_cadence, supervisor
 from brain.bridge.central_cadence import JobOutcome
 from brain.bridge.model_tier import MODEL_RELEVANCE_JUDGE
 from brain.engines import research_notes, research_recovery
@@ -353,6 +355,9 @@ def test_while_the_pointer_cannot_be_read_the_weekly_job_is_skipped_and_then_tra
     assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
     assert store.list_judge_knob_keys() == rows and _untrained(store) > 0
 
+    if pointer == b"adapter-0":  # there is a checkpoint to read: held until the maintenance pass has read it (B51)
+        assert job.run() == JobOutcome.SKIPPED
+        unreadable.run_unreadable_pass(persona)
     assert job.run() == JobOutcome.COMPLETED
     if pointer in (b"", BAD):  # damaged once it reads: rebuilt from the one checkpoint that was in use
         assert (root / "current").read_bytes() == b"adapter-0"
@@ -580,7 +585,7 @@ def test_a_failed_training_is_the_judges_fault_only_when_the_checkpoint_does_not
         _fail_reads(monkeypatch, "deep.bin")  # a file in a folder inside the checkpoint
     _weekly(store, persona)
     assert _entry(persona) == (None if loads else "found_once")
-    if not loads:  # while the entry stands the look reads the files, though the pointer reads
+    if not loads:  # found once: the step serves the base judge, though the pointer reads, and the pass looks
         assert judge_lora.resolve_current_checkpoint(persona) is None
         unreadable.run_unreadable_pass(persona)
         assert _entry(persona) == "lasting"
@@ -594,8 +599,12 @@ _LINKS = {
 }
 
 
-@pytest.mark.parametrize("blocked", ["move", "move-and-rename", "pointer-write", *_LINKS])
-def test_what_cannot_be_rebuilt_is_left_and_tried_again(
+def _unbuilt_rows(persona: Path) -> list[dict]:
+    return [r for r in _rows(persona) if "could not be rebuilt" in r["detail"]]
+
+
+@pytest.mark.parametrize("blocked", ["move", "move-and-rename", "pointer-write", "knob-rows", *_LINKS])
+def test_what_cannot_be_rebuilt_is_left_reported_and_counts_as_run(
     persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, blocked: str
 ) -> None:
     root, trained = _judge(store, persona, "u" if blocked == "pointer-write" else "uu")
@@ -618,13 +627,21 @@ def test_what_cannot_be_rebuilt_is_left_and_tried_again(
             faulty.setattr(judge_selftune, "replace_file", refuse)
         if blocked == "pointer-write":
             faulty.setattr(judge_lora, "save_with_backup_text", refuse)
+        if blocked == "knob-rows":  # an error of another kind stops the rebuild all the same
+
+            def locked(*_a, **_k):
+                raise sqlite3.OperationalError("database is locked")
+
+            faulty.setattr(MemoryStore, "list_judge_knob_keys", locked)
         outcomes = [job.run(), job.run()]
     if blocked == "move":
         assert outcomes[0] == JobOutcome.COMPLETED and not root.exists()
         [beside] = root.parent.glob("relevance_judge.*")
         assert (beside / "adapter-0" / "model.safetensors").read_bytes() == trained["adapter-0"]
         return
-    assert outcomes == [JobOutcome.SKIPPED] * 2 and _entry(persona) == "lasting"
+    assert outcomes == [JobOutcome.COMPLETED] * 2 and _entry(persona) == "lasting"
+    [row] = _unbuilt_rows(persona)  # one inside the throttle's interval, beside the read's own
+    assert "models/relevance_judge" in row["detail"]
     assert (root / "current").read_bytes() == b"adapter-0"
     if blocked in _LINKS:
         assert (persona / _LINKS[blocked][0]).is_symlink()
@@ -776,7 +793,7 @@ def test_a_damaged_checkpoint_is_set_aside_and_never_loaded_again(
     asked = _daily_loads(store, monkeypatch)
     supervisor._run_calibration_tick(persona, provider=object())
     if how != "missing":  # found when the load fails; the next step rebuilds, with no second look
-        assert asked == [str(root / "adapter-0")] and _entry(persona) == "found_once" and _tree(root) == before
+        assert asked == [str(root / "adapter-0")] and _entry(persona) == "lasting" and _tree(root) == before
         supervisor._run_calibration_tick(persona, provider=object())
     assert asked[-1] is None and len(asked) == (1 if how == "missing" else 2)  # the base judge
     assert _tree(_set_aside(persona, root, f"adapter-0/{name}")) == before
@@ -812,6 +829,7 @@ def test_a_sound_judge_is_never_set_aside(
         (folder / "adapter_config.json").write_bytes(b"{}")
         (folder / "tokenizer.json").unlink()
         question_notice.note(judge_lora.pointer_file(root), persona)  # an entry left by an I/O fault that has passed
+        unreadable.run_unreadable_pass(persona)
     elif case == "safetensors-not-importable":
         monkeypatch.setitem(sys.modules, "safetensors", None)
 
@@ -841,8 +859,8 @@ def test_a_damaged_checkpoint_is_not_trained_from(
     root, _trained = _judge(store, persona, "uu")
     _decisions(store)
     _damage(root / "adapter-0", name, how)
-    if how != "missing":
-        question_notice.note(judge_lora.pointer_file(root), persona)  # a load has failed
+    if how != "missing":  # a load has failed
+        judge_lora.report_load_fault(persona, judge_lora.read_pointer(root, persona_dir=persona))
     before = _tree(root)
     trained_from: list[Path | None] = []
 
@@ -865,10 +883,160 @@ def test_a_damaged_checkpoint_is_not_trained_from(
         assert job.run() == JobOutcome.COMPLETED and trained_from == [None]  # as when no judge was ever trained
         assert _tree(_set_aside(persona, root, f"adapter-0/{name}")) == before
         return
-    assert job.run() == JobOutcome.SKIPPED and trained_from == []
+    assert job.run() == JobOutcome.COMPLETED and trained_from == []  # counts as run, and trains nothing
     asked = _daily_loads(store, monkeypatch)
     supervisor._run_calibration_tick(persona, provider=object())
     assert asked == [None] and _tree(root) == before
+    assert len(_unbuilt_rows(persona)) == 1
+
+
+# ---- how often the checkpoint is read (#838 build answer B51) ----------------------------------------------------------------
+
+
+def _count_opens(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Every open of a file of a stored checkpoint, by the three ways the judge's code opens one, and every slot taken."""
+    seen: list[tuple[str, str]] = []
+
+    def count(module: object, attribute: str, kind: str) -> None:
+        real = getattr(module, attribute)
+
+        def counted(path, *args, **kwargs):
+            if Path(path).parent.name.startswith("adapter-"):
+                seen.append((kind, Path(path).name))
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(module, attribute, counted)
+
+    count(unreadable, "open_read", "read")
+    count(judge_lora, "read_bytes_stat", "json")
+    count(judge_lora, "safetensors_damage", "header")
+
+    @contextmanager
+    def slot(*, now=None):  # noqa: ARG001
+        seen.append(("slot", ""))
+        yield True
+
+    monkeypatch.setattr(supervisor.cli_throttle, "background_slot", slot)
+    return seen
+
+
+def _idle_passes(persona: Path, job_name: str, passes: int = 60) -> int:
+    """``passes`` idle passes of the supervisor's loop over one gated job, the job due at the first; how often it ran."""
+    jobs = [j for j in _real_jobs(persona) if j.name == job_name]
+
+    def one(now: datetime) -> list:
+        return central_cadence.run_central_pass(
+            persona, jobs, is_idle=lambda: True, slot_available=lambda: True, now_wall=lambda: now
+        )
+
+    one(datetime.now(UTC))  # writes the job's cadence
+    later = datetime.now(UTC) + timedelta(days=30)
+    return sum(d.action == "run" for _ in range(passes) for d in one(later))
+
+
+_STATES = ["no-entry", "found-once", "sound", "damaged", "does-not-read", "cannot-move", "pointer-written-anew"]
+
+
+@pytest.mark.large_grid(reason="B51: the reads counted for each state of the entry, in the weekly and the daily step", ids=14)
+@pytest.mark.parametrize("state", _STATES)
+@pytest.mark.parametrize("job_name", ["weekly_selftune", "daily_calibration"])
+def test_the_checkpoint_is_read_once_in_a_run_and_not_at_all_while_found_once(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, job_name: str, state: str
+) -> None:
+    root, _trained = _judge(store, persona, "u" if state == "pointer-written-anew" else "uu")
+    files = sorted(p.name for p in (root / "adapter-0").iterdir())
+    _decisions(store)
+    loaded: list[str | None] = []
+    monkeypatch.setattr(relevance_judge, "label_calibration_sample", lambda *a, **k: loaded.append(k["full_model_dir"]) or 0)
+    faulty = pytest.MonkeyPatch()
+    if state in ("found-once", "sound"):  # a read fault that has passed
+        with monkeypatch.context() as passing:
+            _fail_reads(passing, "current")
+            if state == "sound":
+                _make_lasting(persona)
+            else:
+                assert judge_lora.resolve_current_checkpoint(persona) is None
+    elif state == "damaged":
+        _damage(root / "adapter-0", "config.json", "cut")
+        judge_lora.report_load_fault(persona, judge_lora.read_pointer(root, persona_dir=persona))
+    elif state in ("does-not-read", "cannot-move"):
+        _fail_reads(monkeypatch, "model.safetensors")
+        judge_lora.report_load_fault(persona, judge_lora.read_pointer(root, persona_dir=persona))
+        unreadable.run_unreadable_pass(persona)
+    if state == "cannot-move":
+
+        def refuse(*_a, **_k):
+            raise PermissionError(errno.EACCES, "held by another program")
+
+        monkeypatch.setattr(damaged_files, "replace_file", refuse)
+        monkeypatch.setattr(judge_selftune, "replace_file", refuse)
+    seen = _count_opens(monkeypatch)
+    if state == "pointer-written-anew":  # the pointer does not read until it is written
+        _fail_reads(faulty, "current")
+        _make_lasting(persona)
+        real = judge_lora.save_with_backup_text
+
+        def save(*args, **kwargs):
+            faulty.undo()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(judge_lora, "save_with_backup_text", save)
+    try:
+        ran = _idle_passes(persona, job_name)
+    finally:
+        faulty.undo()
+
+    opens = [o for o in seen if o[0] != "slot"]
+    assert len(opens) == len(set(opens))  # one read in a run is handed on and never made again
+    read = sorted(name for kind, name in opens if kind == "read")
+    if state in ("no-entry", "found-once"):
+        assert opens == []
+    elif state in ("does-not-read", "cannot-move"):  # the read stops at the file that fails
+        assert set(read) < set(files)
+    else:
+        assert read == files and seen[0] == ("slot", "")  # asked for before the read
+    skipped = state == "found-once" and job_name == "weekly_selftune"
+    assert ran == (60 if skipped else 1)
+    assert _entry(persona) == {"found-once": "found_once", "cannot-move": "lasting"}.get(state)
+    if job_name == "daily_calibration":
+        serves = state in ("no-entry", "sound", "pointer-written-anew")
+        assert loaded == [str(root / "adapter-0") if serves else None]
+    else:
+        assert (_untrained(store) == 0) == (state not in ("found-once", "cannot-move"))
+
+
+@pytest.mark.parametrize("at_start", [False, True], ids=["pass", "start-look"])
+def test_the_pass_reads_the_checkpoint_once_and_a_start_look_not_at_all(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, at_start: bool
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    question_notice.note(judge_lora.pointer_file(root), persona)
+    seen = _count_opens(monkeypatch)
+    unreadable.run_unreadable_pass(persona, at_start=at_start)
+    read = sorted(name for kind, name in seen if kind == "read")
+    assert read == ([] if at_start else sorted(p.name for p in (root / "adapter-0").iterdir()))
+    assert _entry(persona) == ("found_once" if at_start else None)
+
+
+@pytest.mark.parametrize("found_by", ["a-look-missing-a-file", "a-failed-load", "the-pass"])
+def test_damage_is_lasting_at_once_and_a_later_read_fault_does_not_lower_it(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, found_by: str
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    question_notice.note(judge_lora.pointer_file(root), persona)  # found once
+    if found_by == "a-look-missing-a-file":
+        _damage(root / "adapter-0", "tokenizer.json", "missing")
+        assert judge_lora.read_pointer(root, persona_dir=persona).state == "bad_checkpoint"
+    else:
+        _damage(root / "adapter-0", "config.json", "cut")
+        if found_by == "the-pass":
+            unreadable.run_unreadable_pass(persona)
+        else:  # the step loaded before the entry was written
+            judge_lora.report_load_fault(persona, judge_lora.PointerRead("ok", "adapter-0"))
+    assert _entry(persona) == "lasting"
+    _fail_reads(monkeypatch, "current")
+    assert judge_lora.read_pointer(root, persona_dir=persona).state == "unreadable"
+    assert _entry(persona) == "lasting"
 
 
 @pytest.mark.parametrize(("name", "how"), [("tokenizer.json", "missing"), ("config.json", "cut")])
