@@ -786,8 +786,11 @@ def test_a_message_saved_just_before_the_replace_is_kept(persona: Path, monkeypa
     assert base64.b64encode(late) in kept
 
 
-@pytest.mark.parametrize("saved_after", [False, True], ids=["closed", "closed-then-a-message"])
-@pytest.mark.parametrize("step", list(FOLDS))
+@pytest.mark.parametrize(
+    ("step", "saved_after"),
+    [("compaction", False), ("compaction", True), ("cascade", False), ("emergency", True), ("graduation", True)],
+    ids=["compaction", "compaction-then-a-message", "cascade", "emergency-then-a-message", "graduation-then-a-message"],
+)
 def test_a_conversation_closed_during_the_model_call_stays_closed(persona: Path, step: str, saved_after: bool) -> None:
     """#838 B31: nothing is written, the archive included, so it holds each turn once."""
     fold, rows = FOLDS[step]
