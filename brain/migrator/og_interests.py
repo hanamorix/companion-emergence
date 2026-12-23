@@ -17,13 +17,15 @@ from brain.utils.time import iso_utc, parse_iso_utc
 
 
 def extract_interests_from_og(
-    og_interests_path: Path, *, soul_names: set[str]
+    og_interests_path: Path, *, soul_names: set[str], dropped: list[str] | None = None
 ) -> list[dict[str, Any]]:
     """Return new-schema interest dicts extracted from OG nell_interests.json.
 
     Raises FileNotFoundError if the path doesn't exist, ValueError if it
     can't be parsed. soul_names is lowercased for case-insensitive match.
+    An item that cannot be used is left out, its reason added to ``dropped``.
     """
+    dropped = [] if dropped is None else dropped
     if not og_interests_path.exists():
         raise FileNotFoundError(f"OG interests file not found: {og_interests_path}")
 
@@ -43,10 +45,13 @@ def extract_interests_from_og(
     result: list[dict[str, Any]] = []
     for item in og_items:
         if not isinstance(item, dict):
+            dropped.append("an interest that is not an object")
             continue
         transformed = _transform_interest(item, soul_lower)
-        if transformed is not None:
-            result.append(transformed)
+        if transformed is None:
+            dropped.append("an interest with a part missing")
+            continue
+        result.append(transformed)
     return result
 
 
@@ -64,8 +69,9 @@ def extract_soul_names_best_effort(og_dir: Path) -> set[str]:
             # CONTENT: a damaged or unreadable source raises; it is another install's file and is left as it is.
             data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict)
             names: set[str] = set()
-            for c in data.get("crystallizations", []):
-                who = c.get("who_or_what", "")
+            crystals = data.get("crystallizations")
+            for c in crystals if isinstance(crystals, list) else []:
+                who = c.get("who_or_what", "") if isinstance(c, dict) else ""
                 if isinstance(who, str) and who:
                     names.update(w.lower() for w in who.split() if len(w) > 2)
             return names
