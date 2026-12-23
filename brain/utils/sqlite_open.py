@@ -489,7 +489,7 @@ def _report_database(conn: _RecordingConnection, db_path: Path, exc: sqlite3.Err
     warn_throttled(
         logger,
         f"change-log:{db_path}",
-        "the database %s could not be used at the open (%s): %s",
+        "the database %s could not be used (%s): %s",
         db_path,
         exc,
         effect,
@@ -594,7 +594,7 @@ def unrecorded_transaction(conn: sqlite3.Connection) -> Iterator[None]:
     logged = False
     if recording:
         if conn.unstarted is not None:
-            conn._start()
+            conn._start(wait=False)
         logged = _attached_log(conn) is not None
         _detach_log(conn)
     try:
@@ -671,8 +671,11 @@ def _install_change_recording(conn: sqlite3.Connection, *, wait: bool = True) ->
                 _raise_counter_past_log(conn, log_path.stem)
         except (sqlite3.Error, OSError) as exc:
             layout_ids = None
-            # preparing the log locks the database too: a lock with the log free is the database's
-            if is_lock_error(exc) and _log_lock_fault(conn) is None:
+            # preparing the log locks the database too: a lock with the log free is the database's. The usual wait has just
+            # been spent, so this only asks whether the log is held now
+            with _no_wait(conn):
+                database_held = is_lock_error(exc) and _log_lock_fault(conn) is None
+            if database_held:
                 _report_database(conn, db_path, exc, "its changes on this connection are counted, not recorded")
             else:
                 _report_unrecorded(db_path, log_path, exc)
@@ -984,19 +987,30 @@ def _file_uri(db_path: str | Path, mode: str) -> str:
     return f"{Path(db_path).absolute().as_uri()}?mode={mode}"
 
 
-def _clear_slice(conn: sqlite3.Connection, log: str, up_to: int) -> bool:
-    """Delete the lowest rows numbered ``up_to`` or below in one transaction, doubling the batch until another one would take the
-    time the lock is held past ``CHANGE_LOG_CLEAR_SLICE_S`` (the next batch takes about as long as all before it). True while
-    rows may be left."""
+def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
+    """Delete the rows numbered ``up_to`` or below, lowest first, one transaction a slice. The next slice's row count comes from
+    how long the last one held the write lock, its commit included (a commit costs with the bytes it frees). The shortest hold
+    since the last one-row slice is what a commit costs on this disk whatever its size; a slice aims to hold the lock no more
+    than ``CHANGE_LOG_CLEAR_SLICE_S`` past that, so a slow disk never keeps the slices at one row. The count at most doubles,
+    from one row. The checkpoint runs after the commit, with the lock free."""
     table = _quoted(log)
     delete = f"DELETE FROM {table} WHERE seq IN (SELECT seq FROM {table} WHERE seq <= ? ORDER BY seq LIMIT ?)"  # noqa: S608
-    with _write_transaction(conn):
-        started, rows = time.monotonic(), 1
-        while conn.execute(delete, (up_to, rows)).rowcount:
-            if (time.monotonic() - started) * 2 >= dev_constants.CHANGE_LOG_CLEAR_SLICE_S:
-                return True
-            rows *= 2
-    return False
+    conn.execute("PRAGMA wal_autocheckpoint = 0")
+    rows, shortest = 1, float("inf")
+    while True:
+        with _write_transaction(conn):
+            started = time.monotonic()
+            deleted = conn.execute(delete, (up_to, rows)).rowcount
+        held = time.monotonic() - started
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        if deleted < rows:
+            return
+        # measured again at every one-row slice: a disk that turns slower would else hold the slices at one row for good
+        shortest = held if rows == 1 else min(shortest, held)
+        grown = held - shortest
+        fits = rows * dev_constants.CHANGE_LOG_CLEAR_SLICE_S / grown if grown else 2 * rows
+        rows = max(1, int(min(2 * rows, fits)))
+        time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
 
 
 def clear_change_log(db_path: str | Path, up_to: int) -> None:
@@ -1018,8 +1032,7 @@ def clear_change_log(db_path: str | Path, up_to: int) -> None:
         with closing(sqlite3.connect(_file_uri(log_path, "rw"), uri=True, timeout=default_profile().busy_timeout_s)) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
                 return
-            while _clear_slice(conn, log, up_to):
-                time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
+            _clear_in_slices(conn, log, up_to)
     except (sqlite3.Error, OSError) as exc:
         from brain.health.report import report_io_fault
 

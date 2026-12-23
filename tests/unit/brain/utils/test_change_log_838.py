@@ -15,6 +15,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -200,6 +201,7 @@ def _without_the_peak_column(persona: Path) -> Path:
     with closing(MemoryStore(db)) as store:
         store.create(Memory.create_new("a note", "fact", "self"))
     _raw(db, """UPDATE memories SET emotions_json = '{"joy": 7.0}'""", "ALTER TABLE memories DROP COLUMN peak_emotion_intensity")
+    _run(db)  # the log knows this layout, so the open has nothing to write to it before the column is added
     return db
 
 
@@ -409,6 +411,7 @@ def test_a_database_that_cannot_be_written_opens_though_no_counter_can_be_made(t
 
 DATABASE_ROW = ("io_fault", "data.db")
 DATA_LOG_ROW = ("io_fault", "change_log/data_changes.db")
+# The held-lock tests run out a real, short busy wait: SQLite's own wait takes no injected clock.
 NO_WAIT_PROFILE = OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True)
 
 
@@ -488,8 +491,9 @@ def test_a_counter_that_cannot_be_made_refuses_every_row_change_until_it_can(
 def test_a_held_log_stops_neither_the_counter_nor_the_write_that_makes_it(tmp_path, journal, database_held_at_the_open):
     db = tmp_path / "data.db"
     _raw(db, "PRAGMA journal_mode = WAL", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    _log_path(db).parent.mkdir()
-    _raw(_log_path(db), f"PRAGMA journal_mode = {journal}", "CREATE TABLE other (x)")
+    _run(db)  # the log gets its tables, so that nothing but the look at its lock meets the holder
+    _raw(db, "DROP TABLE change_counter")
+    _raw(_log_path(db), f"PRAGMA journal_mode = {journal}")
     database_holder = sqlite3.connect(db, isolation_level=None)
     log_holder = sqlite3.connect(_log_path(db), isolation_level=None)
     with closing(database_holder), closing(log_holder):
@@ -517,12 +521,18 @@ def test_a_connection_that_records_fails_while_the_log_is_held(tmp_path):
     assert _counter(db) == 3
 
 
-def test_a_held_database_whose_log_needs_preparing_is_not_reported_as_an_unusable_log(tmp_path):
-    db = tmp_path / "data.db"
+def _log_that_needs_preparing(persona: Path) -> Path:
+    """A database with its counter whose log file is gone, so the next open has to write the log's tables."""
+    db = persona / "data.db"
     _raw(db, "PRAGMA journal_mode = WAL", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
     _run(db, "INSERT INTO t VALUES (1)")
     for path in _log_path(db).parent.iterdir():
         path.unlink()
+    return db
+
+
+def test_a_held_database_whose_log_needs_preparing_is_not_reported_as_an_unusable_log(tmp_path):
+    db = _log_that_needs_preparing(tmp_path)
     with closing(sqlite3.connect(db, isolation_level=None)) as holder:
         holder.execute("BEGIN IMMEDIATE")
         conn = _open(db, profile=NO_WAIT_PROFILE)
@@ -531,6 +541,17 @@ def test_a_held_database_whose_log_needs_preparing_is_not_reported_as_an_unusabl
             with pytest.raises(sqlite3.OperationalError, match="locked"):
                 conn.execute("INSERT INTO t VALUES (2)")
     assert DATABASE_ROW in _rows(tmp_path) and DATA_LOG_ROW not in _rows(tmp_path)
+
+
+def test_a_held_log_that_needs_preparing_is_waited_for_once(tmp_path):
+    db = _log_that_needs_preparing(tmp_path)
+    _raw(_log_path(db), "PRAGMA journal_mode = WAL", "CREATE TABLE other (x)")
+    with closing(sqlite3.connect(_log_path(db), isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()  # time is what is under test: one busy wait of 1 s, not two
+        _open(db, profile=OpenProfile(1.0, record_changes=True)).close()
+        assert time.monotonic() - started < 1.8
+    assert _rows(tmp_path) == [DATA_LOG_ROW]
 
 
 @pytest.mark.parametrize(
@@ -556,32 +577,44 @@ def test_a_store_opens_without_waiting_for_the_counter_and_records_once_the_hold
         started = time.monotonic()  # time is what is under test: the open must not sit out the 10 s busy wait
         opened = store(db)
         assert time.monotonic() - started < 5.0
+        opened._conn.execute("PRAGMA busy_timeout = 50")  # the refused write below need not sit out the wait
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            write(opened)
     with closing(opened):
         write(opened)
     assert _counter(db) == len(_log(db)) > 0
 
 
-def test_a_clearing_lets_writers_in_between_slices_and_one_cut_short_is_finished_by_the_next(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("holds", "lowest_left"),
+    [
+        ((1.0, 1.0, 1.0), [2, 4, 8]),  # a slow disk, every commit alike: the slices go on doubling
+        ((0.0, 1.0, 1.0), [2, 4, 5]),  # the hold grows with the rows: back to one row a slice
+        ((0.0, 1.0, 1.0, 1.0, 1.0), [2, 4, 5, 7, 11]),  # the disk turns slow: one row is measured again, then they grow
+    ],
+    ids=["commit-cost-alone", "cost-with-rows", "disk-turns-slow"],
+)
+def test_a_clearing_sizes_its_slices_by_the_time_held_and_lets_writers_in_between(tmp_path, monkeypatch, holds, lowest_left):
     db = tmp_path / "data.db"
     _raw(db, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    _run(db, *(f"INSERT INTO t VALUES ({i})" for i in range(6)))
-    monkeypatch.setattr(dev_constants, "CHANGE_LOG_CLEAR_SLICE_S", 0.0)  # every slice is one row
+    _run(db, *(f"INSERT INTO t VALUES ({i})" for i in range(12)))
+    ticks = iter([tick for held in holds for tick in (0.0, held)])  # the clock at each slice's start and end
     pauses = []
 
     def pause(seconds):
         with closing(sqlite3.connect(_log_path(db), timeout=0, isolation_level=None)) as writer:
             writer.execute("BEGIN IMMEDIATE")  # raises "database is locked" if the clearing still held the lock
-        pauses.append([e["seq"] for e in _log(db)])
-        if len(pauses) == 2:
+        pauses.append(_log(db)[0]["seq"])
+        if len(pauses) == len(holds):
             raise OSError("cut short")
 
-    monkeypatch.setattr(sqlite_open.time, "sleep", pause)
-    sqlite_open.clear_change_log(db, 5)
-    assert pauses == [[2, 3, 4, 5, 6], [3, 4, 5, 6]]
+    monkeypatch.setattr(sqlite_open, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=pause))
+    sqlite_open.clear_change_log(db, 11)
+    assert pauses == lowest_left
     assert _rows(tmp_path) == [DATA_LOG_ROW]
-    monkeypatch.setattr(sqlite_open.time, "sleep", lambda seconds: None)
-    sqlite_open.clear_change_log(db, 5)
-    assert [e["seq"] for e in _log(db)] == [6]
+    monkeypatch.undo()
+    sqlite_open.clear_change_log(db, 11)  # the next one finishes what was cut short
+    assert [e["seq"] for e in _log(db)] == [12]
 
 
 def _insert(conn: sqlite3.Connection) -> None:
