@@ -19,7 +19,10 @@ from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.reflection import DDecision, DReflectionResult
 from brain.initiate.schemas import SemanticContext
 from brain.utils import damaged_files, log_throttle
+from tests import deep_nesting
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable
 
 
 @pytest.fixture(autouse=True)
@@ -175,10 +178,10 @@ def test_an_entry_that_cannot_be_taken_out_is_not_sent_and_the_next_run_sends_it
 
 
 def test_a_line_that_cannot_be_loaded_stays_and_the_entries_around_it_are_each_sent_once(
-    tmp_path, monkeypatch, decision, sent
+    tmp_path, monkeypatch, decision, sent, deep_is_unloadable
 ) -> None:
     monkeypatch.setattr(review, "check_send_allowed", gates.check_send_allowed)  # the real pause between two sends
-    bad = b"[" * 100_000 + b"\n"
+    bad = deep_nesting.DEEP_MARKER.encode() + b"\n"
     _emit(tmp_path, "a")
     with _queue(tmp_path).open("ab") as fh:
         fh.write(bad)
