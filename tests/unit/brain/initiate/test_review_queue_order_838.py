@@ -285,7 +285,7 @@ def test_after_three_gate_failures_one_entry_that_fails_does_not_stop_the_others
 def test_a_twin_the_review_cannot_use_does_not_stand_in_for_a_set_aside_entry(tmp_path) -> None:
     _emit(tmp_path)
     aside = damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-01T00-00-00Z", flat=True)
-    row =json.loads(_lines(aside)[0]) | {"candidate_id": "unusable", "ts": 5}
+    row = json.loads(_lines(aside)[0]) | {"candidate_id": "unusable", "ts": 5}
     _queue(tmp_path).write_text(json.dumps(row) + "\n")
 
     emit.take_in_leftover_candidates(tmp_path)

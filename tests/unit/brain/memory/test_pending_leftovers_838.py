@@ -60,7 +60,8 @@ class Faults:
             real_replace(src, dst)
 
         def delete(path):
-            if "damaged_files" in Path(path).parts and any(Path(path).name.startswith(f"{n}.") for n in self.no_delete):
+            name = Path(path).name
+            if "damaged_files" in Path(path).parts and any(name == n or name.startswith(f"{n}.") for n in self.no_delete):
                 raise PermissionError(13, "held", str(path))
             real_delete(path)
 
@@ -448,7 +449,11 @@ def test_the_clean_up_takes_a_set_aside_pair_as_one(persona, store, faults, unre
         queue.processing_path.unlink()
     _aside(persona, queue.settled_path)
     if undeletable:
-        faults.no_delete.add(undeletable)
+        faults.no_delete.add(f"{undeletable}.{STAMP}")
+    _add(queue, "later larch")  # a later batch, looked at after the pair: a failed delete must not spare it
+    queue.path.rename(queue.processing_path)
+    faults.lock(queue.processing_path)
+    damaged_files.move_aside(queue.processing_path, persona, "2026-12-01T00-00-01Z", flat=True)
 
     sweep_stale_sidecars(persona, now=datetime(2026, 12, 16, tzinfo=UTC))
 
