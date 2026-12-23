@@ -12,10 +12,12 @@ from typing import Any
 
 from brain.forgetting import graveyard
 from brain.memory.relevance import names_in
-from brain.tools.naming import TOOL_PREFIX_SLOT
 
 
 def recall_forgotten(*, arguments: dict[str, Any], persona_dir: Path) -> dict[str, Any]:
+    # Here, not above: brain.tools imports this module (dispatch).
+    from brain.tools.naming import TOOL_PREFIX_SLOT
+
     query = arguments.get("query")
     if not query or not isinstance(query, str):
         raise ValueError(f"{TOOL_PREFIX_SLOT}recall_forgotten requires a non-empty 'query' string")

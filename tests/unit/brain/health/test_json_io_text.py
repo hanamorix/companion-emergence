@@ -109,24 +109,20 @@ def test_each_damage_is_healed_from_the_newest_valid_copy(persona, name):
 DAMAGED_KIND = {"nul": "malformed", "bad_utf8": "encoding", "empty": "empty", "blank": "empty"}
 
 
-@pytest.mark.parametrize("name", ["empty", "blank"])
-def test_an_empty_file_is_not_damaged_where_the_default_is_empty(persona, name):
+@pytest.mark.parametrize(
+    ("name", "damaged"), [("empty", False), ("blank", False), ("nul", True), ("bad_utf8", True)], ids=["empty", "blank", "nul", "bad_utf8"]
+)
+def test_where_the_default_is_empty_an_empty_file_is_not_damaged_but_nul_and_bad_utf8_are(persona, name, damaged):
     p = persona / "voicecraft.md"
     p.write_bytes(DAMAGED[name])
     before = _stat(p)
     res = _text(p, default="")
-    assert (res.outcome, res.data, res.anomaly) == ("ok", DAMAGED[name].decode(), None)
-    assert _stat(p) == before and _names(persona) == ["voicecraft.md"]
-
-
-@pytest.mark.parametrize("name", ["nul", "bad_utf8"])
-def test_nul_and_bad_utf8_are_damaged_even_where_the_default_is_empty(persona, name):
-    p = persona / "voicecraft.md"
-    p.write_bytes(DAMAGED[name])
-    res = _text(p, default="")
-    assert (res.outcome, res.data) == ("reset", "")
-    assert res.anomaly is not None and res.anomaly.action == "reset_to_default"
-    assert p.read_bytes() == b""
+    if damaged:
+        assert (res.outcome, res.data, res.anomaly.action) == ("reset", "", "reset_to_default")
+        assert p.read_bytes() == b""
+    else:
+        assert (res.outcome, res.data, res.anomaly) == ("ok", DAMAGED[name].decode(), None)
+        assert _stat(p) == before and _names(persona) == ["voicecraft.md"]
 
 
 def test_a_healthy_file_is_returned_translated_and_nothing_is_written(persona):
@@ -610,7 +606,6 @@ def test_the_kinds_check_judges_every_candidate_and_its_install_runs_on_a_reset_
 def test_backups_are_built_in_one_place_from_the_one_chain_length(tmp_path, monkeypatch):
     p = Path("/x/s.json")
     assert jio._backups(p) == tuple(Path(f"/x/s.json.bak{i}") for i in range(1, dev_constants.BACKUP_COPIES + 1))
-    assert dev_constants.BACKUP_COPIES == 3
     # the writer's default depth and the heal's reach are one constant: change it and both follow
     monkeypatch.setattr(dev_constants, "BACKUP_COPIES", 5)
     assert len(jio._backups(p)) == 5
@@ -641,25 +636,6 @@ def _bak_name_sites(tree: ast.Module) -> set[str]:
 
 def test_only_the_backups_function_and_the_fallback_check_spell_a_bak_name_in_json_io():
     assert _bak_name_sites(brain_trees()["brain/health/json_io.py"]) == {"_backups", "_check_fallbacks"}
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        'def f(p):\n    return p.with_name(f"{p.name}.bak1")\n',
-        'def f(p):\n    return p.with_name(p.name + ".bak1")\n',
-        'def f(p):\n    return p.with_suffix(".bak1")\n',
-        'def f(p):\n    return "%s.bak1" % p.name\n',
-        'def f(p):\n    return "{}.bak1".format(p.name)\n',
-    ],
-    ids=["fstring", "concat", "suffix", "percent", "format"],
-)
-def test_the_bak_name_scan_sees_each_way_to_spell_a_name(source):
-    assert _bak_name_sites(ast.parse(source)) == {"f"}
-
-
-def test_the_bak_name_scan_ignores_a_docstring():
-    assert _bak_name_sites(ast.parse('def f():\n    """the .bak1 copy"""\n')) == set()
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

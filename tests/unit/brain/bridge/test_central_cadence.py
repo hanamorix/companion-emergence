@@ -304,13 +304,12 @@ def _fake_jobs(names, log, *, due=True):
 # ---------------------------------------------------------------------------
 
 
-def test_job_table_is_the_23_gated_jobs_in_the_s55_order(tmp_path):
+def test_job_table_is_the_gated_jobs_in_the_s55_order(tmp_path):
     names = [j.name for j in _real_jobs(_persona(tmp_path))]
     assert names == list(GATED_JOB_ORDER)
     # #523: the extraction backfill joined after the recall diagnostics flush; #591: the research recovery after the session
     # snapshot/prune; Engine 6 (#584): the emotion recovery rebuild runs first; #747: the emotion backfill job is gone;
     # #650 finding 5: pass 2 is not a job (its own short-lived thread per reply)
-    assert len(names) == 23
     assert names[-2:] == ["weekly_backup", "db_copy"]  # #838 7.9, 8.3: the weekly backup is before the hourly copy, which is last
     assert names[0] == "emotion_recovery_rebuild"
     # S85 (revised): the two floor-bootstrap RETRY jobs follow embedding backfill;

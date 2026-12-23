@@ -42,37 +42,23 @@ def _kept(persona: Path) -> list[bytes]:
     return out
 
 
-def test_a_run_after_a_torn_record_gives_the_swallowed_record_back_and_the_whole_original_line_is_kept(persona):
-    swallowed = b'{"b":2}'
-    torn_line = b'{"event": "arc_op' + b"\0" * 20 + swallowed
-    p = _write(persona, "x.jsonl", b'{"a":1}\n' + torn_line + b'\n{"c":3}\n')
+@pytest.mark.parametrize(
+    ("original", "repaired"),
+    [
+        pytest.param(b'{"event": "arc_op' + b"\0" * 20 + b'{"b":2}', [b'{"b":2}'], id="after-a-torn-record"),
+        pytest.param(b"\0" * 30 + b'{"b":2}', [b'{"b":2}'], id="lead"),
+        pytest.param(b'{"b":2}' + b"\0" * 30, [b'{"b":2}'], id="trail"),
+        pytest.param(b'{"a":1}' + b"\0" * 5 + b'{"b":2}', [b'{"a":1}', b'{"b":2}'], id="between-two-records"),
+    ],
+)
+def test_a_line_with_a_nul_run_gives_its_records_back_and_the_whole_original_line_is_kept(persona, original, repaired):
+    p = _write(persona, "x.jsonl", b'{"a":0}\n' + original + b'\n{"c":3}\n')
 
     report = run_jsonl_nul_repair(persona)
 
-    assert p.read_bytes() == b'{"a":1}\n{"b":2}\n{"c":3}\n'  # the fragment is gone, the record is whole
-    assert _kept(persona) == [torn_line]  # one record: the original line, NUL bytes and all
+    assert p.read_bytes() == b"".join(line + b"\n" for line in [b'{"a":0}', *repaired, b'{"c":3}'])
+    assert _kept(persona) == [original]  # one record: the original line, NUL bytes and all
     assert report.kept_aside == {"x.jsonl": 1}
-
-
-@pytest.mark.parametrize("name", ["lead", "trail"])
-def test_a_line_that_reads_after_its_nul_run_is_cleared_stays_cleared_and_its_original_bytes_are_kept(persona, name):
-    original = b"\0" * 30 + b'{"b":2}' if name == "lead" else b'{"b":2}' + b"\0" * 30
-    p = _write(persona, "x.jsonl", b'{"a":1}\n' + original + b'\n{"c":3}\n')
-
-    run_jsonl_nul_repair(persona)
-
-    assert p.read_bytes() == b'{"a":1}\n{"b":2}\n{"c":3}\n'
-    assert _kept(persona) == [original]
-
-
-def test_a_run_between_two_records_on_one_line_gives_both_back(persona):
-    original = b'{"a":1}' + b"\0" * 5 + b'{"b":2}'
-    p = _write(persona, "x.jsonl", original + b"\n")
-
-    run_jsonl_nul_repair(persona)
-
-    assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}]
-    assert _kept(persona) == [original]
 
 
 @pytest.mark.parametrize(

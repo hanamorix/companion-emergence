@@ -108,25 +108,10 @@ def test_each_of_the_logs_gets_a_copy(persona):
     assert {name: _copy_of(persona, name).read_bytes() for name in LOGS} == dict.fromkeys(LOGS, _body(ONE))
 
 
-@pytest.mark.parametrize(
-    ("name", "field"),
-    [
-        ("forgotten_memories.jsonl", "memory_id"),
-        ("initiate_audit.jsonl", "audit_id"),
-        ("initiate_d_calls.jsonl", "d_call_id"),
-        ("d_calibration.jsonl", "candidate_id"),
-    ],
-)
-def test_the_live_version_of_a_record_wins_by_its_id(persona, name, field):
-    log = persona / name
+def _changed_and_lost(name: str, field: str) -> tuple[str, list[bytes], list[bytes], list[bytes]]:
+    """A table row: record r1 is changed and r2 is lost; the live version of r1 wins by its id."""
     first, changed, second = (json.dumps({field: i, "v": v}).encode() for i, v in [("r1", 1), ("r1", 2), ("r2", 1)])
-    log.write_bytes(_body(first, second))
-    run_daily_copies(persona)
-    log.write_bytes(_body(changed))  # r1 changed, r2 lost
-
-    run_daily_copies(persona)
-
-    assert log.read_bytes() == _body(changed, second)
+    return name, [first, second], [changed], [changed, second]
 
 
 def _grow(persona: Path, log: Path) -> None:
@@ -183,10 +168,15 @@ _M_A, _M_B = _memory("m1", "first"), _memory("m1", "second")
         ("forgotten_memories.jsonl", [_M_A, _M_B], [_M_B], [_M_A, _M_B]),
         ("consolidation_archive.jsonl", [ONE, TWO], [BIG_INT, BAD], [ONE, TWO, BIG_INT]),
         ("monologue_digest.jsonl", [ONE, TWO], [TWO, NEW], [ONE, TWO, NEW]),
+        _changed_and_lost("forgotten_memories.jsonl", "memory_id"),
+        _changed_and_lost("initiate_audit.jsonl", "audit_id"),
+        _changed_and_lost("initiate_d_calls.jsonl", "d_call_id"),
+        _changed_and_lost("d_calibration.jsonl", "candidate_id"),
     ],
     ids=[
         "emptied", "emptied-then-appended", "cut", "cut-then-grown", "missing", "line-taken-out", "line-damaged",
         "one-of-two-equal", "bad-line-in-copy", "two-of-one-id", "unloadable-line-stays", "digest-line-lost",
+        "live-wins-memory", "live-wins-audit", "live-wins-d-call", "live-wins-calibration",
     ],
 )
 def test_lost_records_are_put_back_and_the_old_copy_kept(persona, name, before, after, expected):

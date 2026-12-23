@@ -16,6 +16,7 @@ from brain.health.json_io import (
     _short_detail,
     anomaly_kind_for,
     read_text_result,
+    system_error,
 )
 from brain.utils.sqlite_open import (
     check_database_file,
@@ -66,7 +67,7 @@ def _read_vocabulary(path: Path, *, persona_dir: Path | None = None) -> BrainAno
             action="alarmed_unrecoverable",
             quarantine_path=None,
             likely_cause=_classify_cause(path),
-            detail=_short_detail(exc),
+            detail=_short_detail(system_error(exc, path)),
             # an I/O fault of the read has json_io's own row (B5Q3); a lock timeout or a failed repair has none
             row_written=persona_dir is not None and isinstance(exc, JsonFileError) and exc.kind == "io",
         )

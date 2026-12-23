@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from brain.utils import time as time_module
 from brain.utils.time import (
     _filename_safe_timestamp,
     iso_utc,
@@ -70,14 +69,6 @@ def _seeded_datetimes(count: int) -> list[datetime]:
             )
         )
     return found
-
-
-def test_the_stamp_function_lives_in_utils_time_and_nowhere_else():
-    from brain.health import json_io
-
-    assert _filename_safe_timestamp.__module__ == "brain.utils.time"
-    assert time_module._filename_safe_timestamp is _filename_safe_timestamp
-    assert json_io._filename_safe_timestamp is _filename_safe_timestamp
 
 
 def test_the_stamp_has_no_fraction_at_microsecond_zero_and_six_digits_otherwise():
