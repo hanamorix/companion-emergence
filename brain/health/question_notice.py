@@ -146,7 +146,8 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None)
         if merged is not None:
             in_use = _settings_in_use(persona_dir, path)
             touched = dict.fromkeys([*(name for name, _backup in merged.put_back), *merged.left_out])
-            said = "; ".join(f"{name} is now {json.dumps(in_use[name], default=str)}" for name in touched if name in in_use)
+            shown = {name: json.dumps(in_use[name], default=str) for name in touched if name in in_use}  # json-io: ok -- words, no file
+            said = "; ".join(f"{name} is now {value}" for name, value in shown.items())
             if not said and (touched or not merged.maybe_missing):
                 return
         why = f"it was damaged and repaired: {said or 'what the damaged part held is not known'}"  # wording: owner, end of build

@@ -369,7 +369,8 @@ def _write_marker(record: dict[str, Any]) -> None:
                 was = previous.get("state") if previous is not None and previous["kind"] == "unreadable" else None
                 record = {**record, "state": _question_state(was, toml_io.read_toml_result(_file_path()).outcome)}
             write_json(path, record, indent=2, fsync=False, nonfinite="null")
-    except OSError:  # the filesystem (a lock or a write): telling the user must never break bridge startup
+    except OSError:  # json-io: ok -- #838 6.5: the notice is not written and the app log says so; a later read tries again
+        # the filesystem (a lock or a write): telling the user must never break bridge startup
         logger.warning(
             "tunables: could not write the notice file %s; the app will not be told about the unreadable tunables.toml",
             path, exc_info=True,
