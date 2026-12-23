@@ -30,8 +30,9 @@ Accepted edges of the replace offer (#838 6.5, P4):
 * a single linked file, or a file in a linked folder, is never asked about, and where it would be restored, rebuilt or
   moved aside without asking it is only reported too: nothing is changed through a link (B33; the app makes no such link
   itself). A persona folder or app home that is itself reached through a link is no linked file;
-* a file of no persona (the home's) is never asked about: the settings file keeps its own notice and question (not built), and
-  where another home file's kept copy would go is not settled;
+* a file of no persona (the home's) is never on the list: the settings file keeps its own notice and question
+  (``brain.tunables``), whose answer comes through the same answer files, and where another home file's kept copy would go is
+  not settled;
 * the link key has no second copy yet, so it is never asked about;
 * a database another program only holds is not one that cannot be read.
 """
@@ -51,7 +52,7 @@ from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-from brain import dev_constants
+from brain import dev_constants, tunables
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
@@ -299,7 +300,14 @@ def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Pa
         logger.exception("the answers of %s could not be carried out", persona_dir)
         failed = set()
     if at_start:
-        _ask_again(persona_dir, failed)
+        try:
+            _ask_again(persona_dir, failed)
+        except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: an unreadable notice must not stop the look
+            logger.warning("the question notice of %s cannot be read (%s)", persona_dir, exc)
+    try:
+        tunables.look_at_question(at_start=at_start and tunables.FILE_NAME not in failed)
+    except Exception:  # the settings file's notice must not stop the look at the others
+        logger.exception("the look at the settings file's notice failed")
     offers: list[Path] = []
     for path in question_notice.noted(persona_dir):
         try:
@@ -339,10 +347,10 @@ def mark_looked(persona_dir: Path) -> None:
 
 def _take_mark(persona_dir: Path, within_s: float) -> bool:
     stamps: list[object] = []
-    question_notice.update(persona_dir, lambda data: stamps.append(data.pop("looked_at", None)))
-    try:
+    try:  # an unreadable notice holds no mark: the look is made
+        question_notice.update(persona_dir, lambda data: stamps.append(data.pop("looked_at", None)))
         age = (datetime.now(UTC) - parse_iso_utc(str(stamps[0]))).total_seconds()
-    except ValueError:
+    except (OSError, ValueError):
         return False
     return 0 <= age <= within_s
 
@@ -360,8 +368,9 @@ def _ask_again(persona_dir: Path, failed: set[str]) -> None:
 
 def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
     """Carry out the waiting answers (spec 6.5); the files a yes could not settle are returned. Only a file the notice asks about
-    ("ask") is acted on. A yes reads each file once more and leaves one that reads; the others are replaced by the newest valid
-    backup, the databases last, through the damage note (at a start the start itself then finds it; a running bridge stops).
+    ("ask") is acted on; the settings file by its own notice, first. A yes reads each file once more and leaves one that
+    reads; the others are replaced by the newest valid backup, the databases last, through the damage note (at a start the
+    start itself then finds it; a running bridge stops).
     An answer file is deleted only after it was carried out, so one an app was killed in the middle of is carried out again.
     """
     persona_dir = Path(persona_dir)
@@ -376,6 +385,14 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
                 closed.add(name)
             else:
                 answers[name] = request["answer"]
+    failed: set[str] = set()
+    settings = answers.pop(tunables.FILE_NAME, None)
+    if settings is not None:
+        if not _answer_settings(persona_dir, settings):
+            failed.add(tunables.FILE_NAME)
+        for path, request in waiting:  # carried out: it must not run again, on a later question, without a new press
+            if request["answer"] != "close" and request["files"] == [tunables.FILE_NAME]:
+                delete_file(path)
     listed = question_notice.read(persona_dir)["files"]
     answers = {name: a for name, a in answers.items() if listed.get(name, {}).get("state") == question_notice.ASK}
     refused = {name for name, answer in answers.items() if answer == "no"}
@@ -390,7 +407,6 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
     for name in sorted(refused):
         _record_answer(persona_dir, name, "no")
 
-    failed: set[str] = set()
     databases: list[str] = []
     for name in sorted(n for n, answer in answers.items() if answer == "yes" and classify(n) is FileClass.OFFER):
         path = persona_dir / name
@@ -416,6 +432,37 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
 
             stop_everything.stop_for_damage(persona_dir, stop, "replace offer")  # does not return when this is the bridge
     return failed
+
+
+def _answer_settings(persona_dir: Path, answer: str) -> bool:
+    """The answer to the settings file's own question (6.5, 10.1), given in ``persona_dir``, which keeps the damaged file and
+    is told what was done; False when a yes could not settle it. Rows for a file of no persona go to the app log (6.2)."""
+    try:
+        if not tunables.question_open():
+            return True
+        logger.warning("the user answered %s about %s", answer, tunables.FILE_NAME)
+        if answer == "no":
+            tunables.refuse_question()
+            return True
+        # a start's look runs before the bridge imports them, and the repair judges lines and types by the registered names
+        from brain.bridge.server import _import_setting_modules
+
+        _import_setting_modules()
+        settled, words = tunables.repair_on_yes(persona_dir)
+    except Exception as exc:  # the other answers and the look go on
+        logger.exception("the answer about %s could not be carried out", tunables.FILE_NAME)
+        settled, words = False, f"it could not be repaired: {exc}. You can correct it by hand."  # wording: owner, end of build
+    try:
+        if not settled:
+            # Accepted edge (#838 6.5, P4): a yes that met only a passing fault (a busy lock, a write that failed) is a "no" too,
+            # so the question comes back at the next start.
+            tunables.refuse_question()
+            _could_not(persona_dir, tunables.FILE_NAME, words)
+        elif words:
+            question_notice.add_info(persona_dir, tunables.FILE_NAME, words, repaired=True)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the repair stands, the app log says what happened
+        logger.warning("could not tell the user about %s: %s (%s)", tunables.FILE_NAME, words, exc)
+    return settled
 
 
 def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> list[str]:
@@ -461,10 +508,9 @@ def _could_not(persona_dir: Path, name: str, why: str) -> None:
     def change(data: dict) -> None:
         if name in data["files"]:
             data["files"][name]["state"] = question_notice.NO
-        entry = {"question": question_notice.REPLACE, "file": name, "why": why, "at": iso_utc(datetime.now(UTC))}
-        data["info"] = [other for other in data["info"] if other.get("file") != name] + [entry]
 
     question_notice.update(persona_dir, change)
+    question_notice.add_info(persona_dir, name, why)
 
 
 def _record(persona_dir: Path, name: str, action: AnomalyAction, detail: str) -> None:

@@ -66,6 +66,20 @@ describe("DamageNotice: the question", () => {
     expect(ensureBridgeRunning).toHaveBeenCalledTimes(starts);
   });
 
+  it.each([
+    ["Yes", "yes"],
+    ["No", "no"],
+  ])("the settings file has its own question: %s names that file alone", async (button, answer) => {
+    mockInvoke.mockImplementation(async (cmd) =>
+      cmd === "write_question_answer" ? undefined : { damage: null, ask: [], info: [], settings: true },
+    );
+    render(<DamageNotice persona="bob" />);
+    const box = await screen.findByTestId("settings-question");
+    expect(box).toHaveTextContent("tunables.toml");
+    fireEvent.click(within(box).getByRole("button", { name: button }));
+    await waitFor(() => expect(presses()).toEqual([{ persona: "bob", answer, files: ["tunables.toml"] }]));
+  });
+
   it("a yes runs the screen's Retry where it has one", async () => {
     const onYes = vi.fn();
     render(<DamageNotice persona="bob" onYes={onYes} />);

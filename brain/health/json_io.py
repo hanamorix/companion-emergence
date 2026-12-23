@@ -1300,6 +1300,8 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
     # One alarm-log row per repair, after the repair is done (spec 6.1); not throttled. Appended inside the heal lock: the append takes
     # only the log's own lock, and nothing that holds that lock takes a heal lock, so the order is one way.
     anomaly = replace(anomaly, row_written=_write_row(keep_root, anomaly))
+    if kind.shape is not None and keep_root is not None:
+        question_notice.tell_repaired(keep_root, path, merged, quarantine)
     return JsonRead(data, outcome, bad.kind, anomaly)  # type: ignore[arg-type]
 
 

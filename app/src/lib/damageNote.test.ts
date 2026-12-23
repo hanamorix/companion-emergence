@@ -14,8 +14,8 @@ beforeEach(() => {
 });
 
 describe("readDamageNotices", () => {
-  const full = { damage: { databases: ["works.db"] }, ask: ["soul.json"], info: [{ file: "a.json", why: "w" }] };
-  const none = { damage: null, ask: [], info: [] };
+  const full = { damage: { databases: ["works.db"] }, ask: ["soul.json"], info: [{ file: "a.json", why: "w" }], settings: true };
+  const none = { damage: null, ask: [], info: [], settings: false };
 
   it.each([
     ["everything", async () => full, full],

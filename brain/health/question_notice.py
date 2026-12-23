@@ -9,8 +9,11 @@ files of no persona::
 
 A read that could not get a file's bytes calls :func:`note`, which adds it as ``found_once``. The bridge's looks
 (``brain.health.unreadable``) make it ``ask``, the only state the window asks about. A "no" makes it ``no`` until the next
-start. ``info`` entries tell the user what a yes could not do and stay until closed. ``looked_at`` is left by a start command
-for the bridge it starts, so that the two make one look.
+start. ``info`` entries tell the user what a yes could not do, and which settings of theirs a repair changed; they stay until
+closed. ``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
+
+Accepted edge (#838 6.5, P4): a Close names the file, so it drops every entry of that file, also one that arrived between
+the press and the carry-out.
 
 **The requests**, ``question_request*.json`` in the persona folder, one file per button press, written by the window (to a
 temporary name, then renamed) and deleted here once carried out::
@@ -27,10 +30,13 @@ else.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import json
 import logging
 import os
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,8 +45,15 @@ from brain.paths import get_home
 from brain.utils.damaged_files import relative_to_persona
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, list_dir
+from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
+
+#: The persona's files whose settings the user makes: a repair of one is told (#838 6.5, decided by file).
+#: ``gate_thresholds.json`` joins them when its entries are declared (15 row 10).
+USER_SETTINGS_FILES = ("persona_config.json", "heartbeat_config.json")
+#: Fields of their loaded form that are no setting the user makes.
+_NOT_THE_USERS = frozenset({"last_opened_at", "legacy_model_settings", "extra"})
 
 FOUND_ONCE = "found_once"
 ASK = "ask"
@@ -91,6 +104,57 @@ def update(folder: Path, change: Callable[[dict[str, Any]], object]) -> None:
         change(data)
         if repr(data) != before:
             write_json(path, data)
+
+
+def add_info(folder: Path, name: str, why: str, *, repaired: bool = False) -> None:
+    """Tell the user ``why`` about the file ``name``, until they close it. What a repair changed (``repaired``) is kept beside
+    the entries already there; anything else takes the place of the file's earlier entry of its own kind."""
+    entry: dict[str, Any] = {"question": REPLACE, "file": name, "why": why, "at": iso_utc(datetime.now(UTC))}
+    if repaired:
+        entry["repaired"] = True
+
+    def change(data: dict[str, Any]) -> None:
+        if not repaired:
+            data["info"] = [other for other in data["info"] if other.get("file") != name or other.get("repaired")]
+        data["info"].append(entry)
+
+    update(folder, change)
+
+
+def _settings_in_use(persona_dir: Path, path: Path) -> dict[str, Any]:
+    """The user's settings of one of ``USER_SETTINGS_FILES`` as its own loader reads them. The read is a dry one: this runs
+    inside the file's heal, so it must not heal or lock."""
+    from brain.health.json_io import DryRunReads
+
+    if path.name == "persona_config.json":
+        from brain.persona_config import PersonaConfig as Config
+    else:
+        from brain.engines.heartbeat import HeartbeatConfig as Config
+    config = Config.load(path, persona_dir=persona_dir, dry_reads=DryRunReads(persona_dir))
+    return {f.name: getattr(config, f.name) for f in dataclasses.fields(config) if f.name not in _NOT_THE_USERS}
+
+
+def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None) -> None:
+    """After a repair of ``path``: when it is a file of the user's settings, say which now have another value and where the
+    damaged file is kept. ``merged`` is the entry repair's ``Repair``, None when nothing in the file read (restored whole or
+    reset): then, as when the lost settings' names cannot be read, only the file and the kept copy are named. A repair that
+    changed nothing of the user's says nothing. Never raises: the repair stands."""
+    if path.name not in USER_SETTINGS_FILES:
+        return
+    try:
+        said = ""
+        if merged is not None:
+            in_use = _settings_in_use(persona_dir, path)
+            touched = dict.fromkeys([*(name for name, _backup in merged.put_back), *merged.left_out])
+            said = "; ".join(f"{name} is now {json.dumps(in_use[name], default=str)}" for name in touched if name in in_use)
+            if not said and (touched or not merged.maybe_missing):
+                return
+        why = f"it was damaged and repaired: {said or 'what the damaged part held is not known'}"  # wording: owner, end of build
+        if kept is not None:
+            why += f"; the damaged file is kept at {kept}"  # wording: owner, end of build
+        add_info(persona_dir, path.name, why, repaired=True)
+    except Exception:  # noqa: BLE001 - telling must not undo a repair
+        logger.warning("could not tell the user about the repair of %s", path, exc_info=True)
 
 
 def _located(path: Path, persona_dir: Path | None) -> tuple[Path, str] | None:

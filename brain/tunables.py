@@ -26,8 +26,9 @@ An unreadable file (syntax error, duplicate key, not UTF-8) is LEFT ALONE: no wr
 ``repair_from_copy``, which the user's yes runs, does. The reader uses every setting it can still read, takes a damaged one from
 the startup copy, else from its default, and a notice (``tunables.notice.json``) names the failing line and column so the user
 can fix that line. A value of the wrong type is taken from the copy or the default in the same way, in a file that parses too,
-and has its own notice (#838 10.1). Ops tier ONLY. Physiology (forgetting, emotion, salience, cadences) is
-fenced by the user-surface principle and must not gain keys here, with
+and has its own notice (#838 10.1). The notice of a file that cannot be read or does not parse also holds the state of
+the window's question whether to repair it (``"state"``, the question notice's own states; #838 6.5). Ops tier ONLY.
+Physiology (forgetting, emotion, salience, cadences) is fenced by the user-surface principle and must not gain keys here, with
 ONE named exception: ``chat.idle_lull_seconds`` (below, ``CHAT_IDLE_LULL_SECONDS``),
 the single ops-timing key that gates every background/cadence caller via
 ``is_chat_idle`` (brain/bridge/cli_throttle.py). No other ops-timing key
@@ -46,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants, paths
+from brain.health import question_notice
 from brain.health.json_io import read_json, write_json
 from brain.utils import toml_io
 from brain.utils.atomic_write import copy_checked
@@ -57,7 +59,7 @@ from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
 
-_FILE_NAME = "tunables.toml"
+FILE_NAME = "tunables.toml"  # also what the window's answer file names it (#838 6.5)
 _NOTICE_FILE_NAME = "tunables.notice.json"
 
 _lock = threading.Lock()
@@ -99,7 +101,7 @@ class TunablesWriteError(OSError):
 
 
 def _file_path() -> Path:
-    return paths.get_home() / _FILE_NAME
+    return paths.get_home() / FILE_NAME
 
 
 def register(key: str, default: Any, description: str = "") -> Any:
@@ -362,6 +364,10 @@ def _write_marker(record: dict[str, Any]) -> None:
     path = _notice_path()
     try:
         with file_lock(path):
+            if record["kind"] == "unreadable":  # a rewrite keeps where the question stands (#838 6.5)
+                previous = _read_marker()
+                was = previous.get("state") if previous is not None and previous["kind"] == "unreadable" else None
+                record = {**record, "state": _question_state(was, toml_io.read_toml_result(_file_path()).outcome)}
             write_json(path, record, indent=2, fsync=False, nonfinite="null")
     except OSError:  # the filesystem (a lock or a write): telling the user must never break bridge startup
         logger.warning(
@@ -401,10 +407,12 @@ def _problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> dic
 
 
 def _note_problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> None:
-    """Persist the file's notice for every bridge, once per file change (best effort)."""
+    """Persist the file's notice for every bridge, once per file change (best effort); one with nothing left to say goes,
+    so that the window, which reads the notice and not the file, stops asking."""
     try:
         record = _problem(path, res, registry)
         if record is None:
+            _drop_inactive_marker()
             return
         record["mtime_ns"] = path.stat().st_mtime_ns
         marker = _read_marker()
@@ -495,6 +503,95 @@ def _drop_inactive_marker() -> None:
                 _notice_path().unlink(missing_ok=True)
     except Exception:  # noqa: BLE001 — housekeeping must never break bridge startup
         logger.warning("tunables: could not clear the notice file", exc_info=True)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The settings file's own question (#838 6.5): may a damaged file be repaired from the start-up copy?
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _question_state(was: str | None, outcome: str) -> str:
+    """Where the question stands for a file that reads as ``outcome``, ``was`` being where it stood. A "no" stays. It is asked
+    when a yes has something to do (the start-up copy reads; a file that cannot be read is no link), at once for a file that
+    does not parse, and for one that cannot be read at the look after the first failed read."""
+    if was == question_notice.NO:
+        return question_notice.NO
+    path = _file_path()
+    askable = toml_io.read_toml_result(_copy_path(path)).outcome == "ok" and not (outcome == "io" and is_link(path))
+    if askable and (outcome == "damaged" or was == question_notice.ASK):
+        return question_notice.ASK
+    return question_notice.FOUND_ONCE
+
+
+def _unreadable_marker() -> dict[str, Any] | None:
+    marker = _read_marker()
+    return marker if marker is not None and marker["kind"] == "unreadable" else None
+
+
+def look_at_question(*, at_start: bool) -> None:
+    """One look of a bridge: the notice of a problem that is gone, or of a file that is gone, leaves; one that stays is asked
+    about (the second look), a "no" only again at a start (``at_start``)."""
+    _drop_inactive_marker()
+    if _unreadable_marker() is None:
+        return
+    with file_lock(_notice_path()):
+        marker = _unreadable_marker()
+        if marker is None or (marker.get("state") == question_notice.NO and not at_start):
+            return
+        outcome = toml_io.read_toml_result(_file_path()).outcome
+        if outcome == "missing":
+            delete_file(_notice_path())
+        elif outcome in ("damaged", "io"):
+            state = _question_state(question_notice.ASK, outcome)
+            if state != marker.get("state"):
+                write_json(_notice_path(), {**marker, "state": state}, indent=2, fsync=False, nonfinite="null")
+
+
+def question_open() -> bool:
+    """Is the window asking about the settings file?"""
+    marker = _unreadable_marker()
+    return marker is not None and marker.get("state") == question_notice.ASK
+
+
+def refuse_question() -> None:
+    """A "no": the question is not asked again before the next start. The notice and its line stay."""
+    with file_lock(_notice_path()):
+        marker = _unreadable_marker()
+        if marker is not None:
+            write_json(_notice_path(), {**marker, "state": question_notice.NO}, indent=2, fsync=False, nonfinite="null")
+
+
+def repair_on_yes(persona_dir: Path) -> tuple[bool, str]:
+    """A yes: run the repair. ``(settled, the words for the user)``; no words when the file reads again and is left alone."""
+    report = repair_from_copy(persona_dir)
+    if report["refused"] is not None:
+        where = f" (the damage is at line {report['line']})" if report["line"] else ""
+        # wording: owner, end of build
+        return False, f"the app could not repair it{where}: {report['refused']}. You can correct it by hand."
+    if not report["changed"]:
+        _drop_inactive_marker()
+        return True, ""
+    return True, _repair_words(report)
+
+
+def _repair_words(report: dict[str, Any]) -> str:
+    """What the repair did: each setting put back with its value, what became a comment, and the kept copy. Wording: owner,
+    end of build."""
+    if report.get("whole"):
+        said = ["the whole start-up copy was put in its place"]
+    else:
+        said = [
+            f"{name} is now {toml_io.dumps_value(value)} ({source})"
+            for key, source in (("from_copy", "from the start-up copy"), ("default", "the default"))
+            for name, value in report.get(key, {}).items()
+        ]
+        said += [f"{name}: its other spelling is now in use" for name in report.get("took_over", [])]
+        if report.get("left_out"):
+            said.append(f"left out: {', '.join(report['left_out'])}")
+        if report.get("commented"):
+            said.append(f"lines made comments: {', '.join(map(str, report['commented']))}")
+    said.append(f"the damaged file is kept at {report['kept']}")
+    return "it was repaired: " + "; ".join(said)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -786,7 +883,7 @@ def repair_from_copy(persona_dir: Path) -> dict[str, Any]:
             if report["refused"] is None:
                 taken = datetime.fromtimestamp(stat_path(_copy_path(path)).mtime_ns / 1e9, UTC).isoformat()
                 kept = link_aside(
-                    persona_dir / _FILE_NAME, persona_dir, _filename_safe_timestamp(datetime.now(UTC)),
+                    persona_dir / FILE_NAME, persona_dir, _filename_safe_timestamp(datetime.now(UTC)),
                     source=toml_io.write_target(path),
                 )
                 try:
