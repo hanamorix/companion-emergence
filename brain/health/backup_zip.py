@@ -2,19 +2,24 @@
 
 A member is named by the file's path relative to the persona folder and is compressed with bzip2. A member is added once and
 never replaced. A zip is never changed in place: its members are added to a copy, each is read back right after it is written,
-the copy is checked, and only then does it take the zip's place. A zip that cannot be read, or fails its check, is left byte
-for byte. A run that is asked to stop between two files publishes what it has; the next one adds the rest.
+the copy is checked, and only then does it take the zip's place. ``add_to_zip`` leaves a zip that cannot be read, or fails its
+check, byte for byte; the weekly step then makes a new one from what still reads (``rebuild_zip``). A run that is asked to stop
+between two files publishes what it has; the next one adds the rest.
 """
 
 from __future__ import annotations
 
+import errno
 import io
 import lzma
+import os
+import shutil
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import NamedTuple
 
 from brain.utils.atomic_write import copy_synced, fsync_dir, fsync_file
 from brain.utils.file_ops import delete_file, make_dirs, open_read, replace_file, stat_path
@@ -32,11 +37,28 @@ def _as_os_error(zip_path: Path) -> Iterator[None]:
         raise OSError(f"{zip_path} is damaged: {exc}") from exc
 
 
+def _lists_all(zf: zipfile.ZipFile) -> bool:
+    """Whether the list of members read holds as many as the zip's end record says. ``zipfile`` does not compare them, so a
+    changed length in the list drops the members behind it without an error. (Private names of ``zipfile``: its one reading of
+    the end record, zip64 included.)"""
+    end = zipfile._EndRecData(zf.fp)
+    return end is None or len(zf.infolist()) == end[zipfile._ECD_ENTRIES_TOTAL]
+
+
+def _open(zip_path: Path) -> zipfile.ZipFile:
+    """``zip_path`` open for reading; ``BadZipFile`` for one whose list of members is shorter than it says."""
+    zf = zipfile.ZipFile(zip_path)
+    if not _lists_all(zf):
+        zf.close()
+        raise zipfile.BadZipFile("its list of members is not whole")
+    return zf
+
+
 def member_names(zip_path: Path) -> set[str]:
     """The members of ``zip_path`` (none for a missing zip). ``OSError`` for a zip that cannot be read."""
     if stat_path(zip_path) is None:
         return set()
-    with _as_os_error(zip_path), zipfile.ZipFile(zip_path) as zf:
+    with _as_os_error(zip_path), _open(zip_path) as zf:
         return set(zf.namelist())
 
 
@@ -110,7 +132,7 @@ def add_to_zip(
         with _as_os_error(zip_path):
             if stat_path(zip_path) is not None:
                 # Read mode first: append mode takes a file that is no zip and writes a new archive behind it.
-                with zipfile.ZipFile(zip_path) as zf:
+                with _open(zip_path) as zf:
                     existing = {info.filename: info.CRC for info in zf.infolist()}
                     listed = [_entry(info) for info in zf.infolist()]
                     old_length = zf.start_dir
@@ -167,3 +189,152 @@ def add_to_zip(
                 delete_file(staged)
     fsync_dir(zip_path.parent)  # the loose copies are deleted next
     return held | dict.fromkeys(added, True)
+
+
+# A held file, or no room: nothing is changed and the run is tried again as it is (spec 7.8).
+_HELD_OR_FULL = (errno.EBUSY, errno.ETXTBSY, errno.EAGAIN, errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+
+
+def held_or_full(path: Path, exc: OSError) -> bool:
+    """Whether ``exc``, met on ``path``, says that another program holds the file or that there is no room."""
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (32, 33) or exc.errno in _HELD_OR_FULL:
+        return True
+    # Windows gives a sharing violation met by an open or a read as a bare PermissionError, as it gives missing rights.
+    return os.name == "nt" and isinstance(exc, PermissionError) and winerror is None and not _access_denied(path)
+
+
+def _access_denied(path: Path) -> bool:
+    """Whether Windows says that the rights to read ``path`` are missing (error 5), asked with full sharing."""
+    import _winapi
+
+    try:
+        handle = _winapi.CreateFile(str(path), 0x80000000, 7, 0, 3, 0, 0)  # GENERIC_READ, shared for all, OPEN_EXISTING
+    except OSError as exc:
+        return exc.winerror == 5
+    _winapi.CloseHandle(handle)
+    return False
+
+
+class Rebuilt(NamedTuple):
+    """What ``rebuild_zip`` made of a damaged zip."""
+
+    held: dict[str, bool]  # per name read from the disk, as ``add_to_zip`` returns it
+    lost: list[str]  # the old zip's listed members that no longer read
+    list_damaged: bool  # its list could not be read, or not whole: what only it held is not known
+
+
+def rebuild_zip(
+    zip_path: Path,
+    sources: Iterable[tuple[str, Callable[[], bytes | None]]],
+    *,
+    new_bytes: Callable[[set[str]], int],
+    before_swap: Callable[[Rebuilt], Path],
+    any_fault_is_damage: bool,
+    should_stop: Callable[[], bool] | None = None,
+) -> Rebuilt | None:
+    """Make ``zip_path``, which is damaged, new from its members that still read and from ``sources`` (#838 spec 7.8). None, with
+    nothing changed, when no damage is found in it.
+
+    A member of the old zip is taken over with its check number. A held file or no room raises; so does another fault with an
+    error number (one that may pass), unless ``any_fault_is_damage`` (the file could not be read at the last weekly run either),
+    where it only loses what it keeps from being read. ``new_bytes(old names)`` is about what ``sources`` will add, for the look
+    at the free space. ``before_swap`` sets the old zip aside and says so, and returns where it is kept: until then the old zip
+    stays in place, and the new one that takes it holds every member the old one still gave.
+
+    ``should_stop`` is asked before each old member and each source. A stop before the last old member is carried publishes
+    nothing (accepted, P4: that run's work is lost); a later one publishes what is there."""
+    should_stop = should_stop or (lambda: False)
+
+    def unless_damage(exc: OSError) -> None:
+        if held_or_full(zip_path, exc) or not (any_fault_is_damage or exc.errno in (None, errno.EINVAL)):
+            raise exc
+
+    old: zipfile.ZipFile | None = None
+    list_damaged = False
+    try:
+        with _as_os_error(zip_path):
+            old = zipfile.ZipFile(zip_path)
+            list_damaged = not _lists_all(old)
+    except OSError as exc:
+        unless_damage(exc)
+        list_damaged = True
+    staged = zip_path.with_name(f"{zip_path.name}.next")
+    written: dict[str, int] = {}
+    held: dict[str, bool] = {}
+    lost: list[str] = []
+    try:
+        infos = [] if old is None else old.infolist()
+        found = stat_path(zip_path)
+        # The old zip is there already; the new one holds at most its bytes and the added ones; the kept one is a copy
+        # where no hard link can be made.
+        needed = 2 * (0 if found is None else found.size) + new_bytes({info.filename for info in infos})
+        if shutil.disk_usage(zip_path.parent).free < needed:
+            raise OSError(errno.ENOSPC, f"no room to make {zip_path.name} new")
+        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_BZIP2) as out:
+
+            def put(name: str, data: bytes) -> None:
+                out.writestr(name, data)
+                _test_member(out, out.getinfo(name))
+                written[name] = zlib.crc32(data)
+
+            for info in infos:
+                if should_stop():
+                    return Rebuilt({}, [], list_damaged)
+                try:
+                    with _as_os_error(zip_path):
+                        data = old.read(info)
+                except OSError as exc:
+                    unless_damage(exc)
+                    lost.append(info.filename)
+                    continue
+                put(info.filename, data)
+            if not (list_damaged or lost):
+                return None
+            for name, read in sources:
+                if should_stop():
+                    break
+                data = read()
+                if data is None:
+                    continue
+                if name not in written:
+                    put(name, data)
+                held[name] = written[name] == zlib.crc32(data)
+        with zipfile.ZipFile(staged) as zf:
+            if [(info.filename, info.CRC) for info in zf.infolist()] != list(written.items()):
+                raise OSError(f"{staged} failed its check; {zip_path.name} is left as it was")
+        fsync_file(staged)
+        if old is not None:
+            old.close()  # Windows renames no open file
+        rebuilt = Rebuilt(held, lost, list_damaged)
+        kept = before_swap(rebuilt)
+        try:
+            replace_file(staged, zip_path)  # atomic-write: ok -- publishes the finished, checked zip by rename
+        except OSError:
+            if stat_path(zip_path) is None:
+                replace_file(kept, zip_path)  # atomic-write: ok -- the moved zip goes back to its place
+            else:
+                delete_file(kept)  # a second name of the zip, which stays
+            raise
+    finally:
+        if old is not None:
+            old.close()
+        # With the zip's place empty the new file is the newest there is: ``take_over_staged`` puts it there.
+        if stat_path(zip_path) is not None:
+            with suppress(OSError):
+                delete_file(staged)
+    fsync_dir(zip_path.parent)
+    return rebuilt
+
+
+def take_over_staged(zip_path: Path) -> None:
+    """A run that was killed after it had moved the old zip aside (no hard links there) left the new one beside an empty place:
+    put it there. An unfinished one has no list of members and is left to be written over."""
+    staged = zip_path.with_name(f"{zip_path.name}.next")
+    if stat_path(zip_path) is not None or stat_path(staged) is None:
+        return
+    try:
+        member_names(staged)
+    except OSError:
+        return
+    replace_file(staged, zip_path)  # atomic-write: ok -- the checked zip of the killed run takes its place
