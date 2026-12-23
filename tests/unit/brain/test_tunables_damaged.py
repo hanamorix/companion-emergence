@@ -78,9 +78,16 @@ _CASES = {
     ),
     "open-list": _case(_line(_GOOD, _N[1], b'"a.n" = [7\n'), {"a.n": (7, "copy")}, _GOOD),
     "open-triple-quote": _case(
-        _line(_GOOD, b'"mine"  # note\n', b'"""mine\nmore of it\n'),
+        _line(_GOOD, b'"mine"  # note\n', b'"""mine\nmore of it\na.f = 9.5\n'),
         {"a.s": ("mine", "copy")},
-        _line(_GOOD, b'"mine"  # note\n', b'"mine"\n# more of it\n\n'),
+        _line(_GOOD, b'"mine"  # note\n', b'"mine"\n# more of it\n# a.f = 9.5\n\n'),
+    ),
+    "copy-value-of-the-wrong-type": _case(
+        _line(_GOOD, _N[1], b'"a.n" = = 7\n'),
+        {"a.n": (1, "default")},
+        _line(_GOOD, _N[1], b'"a.n" = 1\n'),
+        copy=_line(_GOOD, _N[1], b'"a.n" = "x"\n'),
+        defaulted=["a.n"],
     ),
     "given-twice": _case(
         _line(_GOOD, _N[1], b'"a.n" = 8\n"a.n" = 9\n'),
@@ -166,7 +173,7 @@ _CASES = {
 }
 
 
-@pytest.mark.large_grid(reason="A-72 asks each damage with and without a startup copy", ids=46)
+@pytest.mark.large_grid(reason="A-72 asks each damage with and without a startup copy", ids=50)
 @pytest.mark.parametrize("with_copy", [True, False], ids=["copy", "no-copy"])
 @pytest.mark.parametrize("case", _CASES)
 def test_a_damaged_file_is_read_in_part_left_alone_and_repaired_only_on_a_yes(home, persona, case, with_copy):
@@ -391,6 +398,14 @@ def test_a_wrong_value_reads_from_the_copy_and_never_replaces_the_good_one(home,
     (home / _FILE).write_bytes(_BEFORE)
     assert tunables.current_notice() is None
     assert tunables.reading()[name] == (good[name], "file")
+
+
+def test_a_setting_a_parsing_file_does_not_have_is_its_default_not_the_copys(home):
+    tunables.register("a.n", 1)
+    (home / _COPY).write_bytes(_GOOD)
+    (home / _FILE).write_bytes(b"")
+
+    assert tunables.get_tunable("a.n", 1) == 1
 
 
 def test_a_wrong_value_typed_while_the_bridge_runs_gets_its_notice(home):
