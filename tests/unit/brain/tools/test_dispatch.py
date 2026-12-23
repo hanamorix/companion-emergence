@@ -373,3 +373,12 @@ def test_dispatch_recall_arc(tmp_path):
     ctx = _make_ctx(tmp_path)
     result = dispatch("recall_arc", {"query": "nonexistent"}, **ctx)
     assert result["match_type"] == "none"
+
+
+def test_get_body_state_tells_her_to_leave_an_unknown_session_length_out() -> None:
+    """A given 0.0 is taken as a real answer (above), so the argument text must not suggest it for "I don't know"."""
+    from brain.tools.schemas import SCHEMAS
+
+    text = SCHEMAS["get_body_state"]["parameters"]["properties"]["session_hours"]["description"]
+    assert "0.0" not in text
+    assert "Leave this out" in text
