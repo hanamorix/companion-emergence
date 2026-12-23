@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import stat
 import threading
 from pathlib import Path
@@ -147,8 +148,97 @@ def test_no_usable_copy_raises_and_makes_no_key(persona, caplog, key, sib, rec):
 
     assert (_bytes(persona / KEY), _bytes(persona / SIB)) == (key, sib)
     assert _record(persona) == (None if rec is None else _id(rec))
-    assert _rows(persona) == [(KEY_NAME, "key_invalid", STUCK)]
+    assert _rows(persona) == [(KEY_NAME, "key_invalid", STUCK), (KEY_NAME, "key_invalid", "new_key_offered")]
+    assert question_notice.read(persona)["files"][KEY]["state"] == question_notice.ASK
+    assert _kept(persona) == {Path(rel).name: data for rel, data in ((KEY, key), (SIB, sib)) if data is not None}
     _assert_no_key_bytes(persona, caplog)
+
+
+def _press(persona: Path, answer: str) -> None:
+    body = {"question": "new_key", "answer": answer, "files": [KEY]}
+    (persona / "question_request_0000000000001.json").write_text(json.dumps(body), encoding="utf-8")
+    unreadable.answer_requests(persona)
+
+
+def _new_key_offered(persona: Path) -> None:
+    with pytest.raises((ValueError, OSError)):
+        KindledIdentity.load_or_create(persona)
+    assert question_notice.read(persona)["files"][KEY]["question"] == "new_key"
+
+
+@pytest.mark.parametrize(
+    "key, sib", [pytest.param(BAD, BAD, id="both-damaged"), pytest.param(None, None, id="both-missing-with-a-record")]
+)
+def test_a_yes_makes_a_new_key_with_its_copy_and_record_and_a_no_makes_none(persona, caplog, key, sib):
+    _plant(persona, key, sib, A)
+    _new_key_offered(persona)
+
+    _press(persona, "no")
+    assert (_bytes(persona / KEY), _bytes(persona / SIB)) == (key, sib)
+    assert question_notice.read(persona)["files"][KEY]["state"] == question_notice.NO
+    unreadable.run_unreadable_pass(persona, at_start=True)  # asked again at the next start
+    assert question_notice.read(persona)["files"][KEY]["state"] == question_notice.ASK
+
+    _press(persona, "yes")
+
+    assert (persona / SIB).read_bytes() == (persona / KEY).read_bytes() != A
+    assert _record(persona) == KindledIdentity.load_or_create(persona).key_id != _id(A)
+    assert question_notice.read(persona)["files"] == {}
+    kept = list((persona / "damaged_files").glob("*/kindled_link/*"))
+    assert len(kept) == (0 if key is None else 4)  # kept when asked, and once more before the new key
+    assert (KEY_NAME, "key_invalid", "new_key_answered") in _rows(persona)
+
+
+@pytest.mark.parametrize(
+    "case, outcome",
+    [
+        pytest.param("a-copy-came-back", "key-stays", id="a-copy-came-back"),
+        pytest.param("good-copy-cannot-be-put-back", "no", id="good-copy-cannot-be-put-back"),
+        pytest.param("cannot-keep-aside", "no", id="cannot-keep-aside"),
+        pytest.param("sibling-unreadable", "no", id="sibling-unreadable"),
+    ],
+)
+def test_a_yes_makes_no_key(persona, locked, case, outcome):
+    _plant(persona, BAD, BAD, None)
+    _new_key_offered(persona)
+    shutil.rmtree(persona / "damaged_files")
+    if case == "a-copy-came-back":
+        (persona / SIB).write_bytes(B)
+    elif case == "good-copy-cannot-be-put-back":
+        (persona / SIB).write_bytes(B)
+        (persona / "damaged_files").write_bytes(b"in the way")
+    elif case == "cannot-keep-aside":
+        (persona / "damaged_files").write_bytes(b"in the way")
+    else:
+        locked.lock(persona / SIB)
+    key = (persona / KEY).read_bytes()
+
+    _press(persona, "yes")
+
+    listed = question_notice.read(persona)["files"]
+    if outcome == "key-stays":
+        assert KindledIdentity.load_or_create(persona).key_id == _id(B)
+        assert KEY not in listed
+    else:
+        assert (persona / KEY).read_bytes() == key
+        assert listed[KEY]["state"] == question_notice.NO
+        assert question_notice.read(persona)["info"]
+
+
+@pytest.mark.parametrize("case", ["keep-aside-fails", "sibling-unreadable"])
+def test_no_new_key_is_asked_about_while_a_copy_may_be_good_or_cannot_be_kept(persona, locked, case):
+    _plant(persona, BAD, BAD, A)
+    if case == "keep-aside-fails":
+        (persona / "damaged_files").write_bytes(b"in the way")
+    else:
+        locked.lock(persona / SIB)
+
+    with pytest.raises((ValueError, OSError)):
+        KindledIdentity.load_or_create(persona)
+
+    assert question_notice.read(persona)["files"].get(KEY, {}).get("question") != "new_key"
+    locked.unlock()
+    assert ((persona / KEY).read_bytes(), (persona / SIB).read_bytes()) == (BAD, BAD)
 
 
 @pytest.mark.parametrize("write", ["create", "rotate"])

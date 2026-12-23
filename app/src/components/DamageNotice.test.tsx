@@ -80,6 +80,23 @@ describe("DamageNotice: the question", () => {
     await waitFor(() => expect(presses()).toEqual([{ persona: "bob", answer, files: ["tunables.toml"] }]));
   });
 
+  it.each([
+    ["Yes", "yes"],
+    ["No", "no"],
+  ])("an offer has its own box: %s answers that offer's question for its file", async (button, answer) => {
+    const offers = [{ question: "new_key", file: "kindled_link/identity_ed25519.key", why: "a new key?" }];
+    mockInvoke.mockImplementation(async (cmd) =>
+      cmd === "write_question_answer" ? undefined : { damage: null, ask: [], info: [], offers },
+    );
+    render(<DamageNotice persona="bob" />);
+    const box = await screen.findByTestId("offer-question");
+    expect(box).toHaveTextContent("a new key?");
+    fireEvent.click(within(box).getByRole("button", { name: button }));
+    await waitFor(() =>
+      expect(presses()).toEqual([{ persona: "bob", answer, files: [offers[0].file], question: "new_key" }]),
+    );
+  });
+
   it("a yes runs the screen's Retry where it has one", async () => {
     const onYes = vi.fn();
     render(<DamageNotice persona="bob" onYes={onYes} />);

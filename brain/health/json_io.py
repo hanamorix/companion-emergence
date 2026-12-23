@@ -580,7 +580,7 @@ def read_text_result(
     healed by the one heal: the newest valid ``.bak1``..``.bak3``, else, with ``reset=True``, ``default()`` written over it (outcome
     ``restored`` / ``reset``). With ``reset=False`` (``voice.md``) and no valid copy the file is left as it is, nothing is written
     over it, the result is ``default()`` in memory with outcome ``defaulted`` and an ``alarmed_unrecoverable`` anomaly (the offer to
-    salvage it is a later step, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
+    salvage it is ``load_voice``'s, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
     write has always been; a missing file with backups is NOT restored) and returned with outcome ``missing``.
 
     ``entries`` declares the blocks of a file that is repaired block by block (``brain.health.entries.Blocks``, #838 3.10): the good
@@ -1296,7 +1296,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
         if recover is Recovery.RESTORE:
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
         # A kind that is never reset (voice.md, spec 3.10): the default is used in memory, the file is left as it is, and the
-        # offer to salvage it is a later step (6.5). The app's log says so even where no row is written (spec 6.2: a site that
+        # offer to salvage it is ``load_voice``'s (6.5). The app's log says so even where no row is written (spec 6.2: a site that
         # passes no persona folder has the log only). This is a producer of outcome "defaulted", with an I/O fault under DEFAULT.
         warn_throttled(
             logger,

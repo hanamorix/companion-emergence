@@ -5,7 +5,8 @@ human-verifiable phrase. Identity keys ONLY sign; they never encrypt bodies
 The key is kept twice (#838 9.3): the key file, a second copy beside it (the sibling) and a record of the key's
 fingerprint. Every write of the key writes them in that order, under the key's lock. Every load checks them under the
 same lock: a missing or damaged copy is written from the other one, the record says which of two differing copies is
-right, and with neither copy usable the load raises and no new key is made."""
+right, and with neither copy usable the load raises. A new key is then made only on the user's yes to the window's
+question (6.5)."""
 from __future__ import annotations
 
 import contextlib
@@ -20,12 +21,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from brain.health import question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly
 from brain.health.json_io import JsonFileNotFound, Recovery, read_json, read_key, write_json
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.utils.atomic_write import BadContentError, save_bytes_atomic
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, make_private, read_bytes_stat, stat_path
+from brain.utils.file_ops import delete_file, is_link, make_private, read_bytes_stat, stat_path
+from brain.utils.time import _filename_safe_timestamp
 
 
 def _raw_pub(pub: Ed25519PublicKey) -> bytes:
@@ -130,8 +134,8 @@ def _write_sibling(persona_dir: Path, key_path: Path, raw: bytes) -> bool:
         return True
     except OSError as exc:
         report_io_fault(persona_dir, sibling, exc)
-        # Accepted edge (#838 9.3, P4; a failing disk): when the sibling cannot be removed either and the record write fails too,
-        # both still name the old key, and the next load puts the old key back over the new one.
+        # Accepted edge (#838 9.3, P4; a failing disk): when the sibling cannot be read or removed either and the record write
+        # fails too, both still name the old key, and the next load puts the old key back over the new one.
         with contextlib.suppress(OSError):  # the fault is reported above
             if read_bytes_stat(sibling)[0] != raw:
                 delete_file(sibling)
@@ -180,6 +184,104 @@ def write_key(key_path: Path, raw: bytes) -> None:
     _write_record(persona_dir, key_path, raw)
 
 
+def _damaged_copies(key_path: Path) -> list[Path] | None:
+    """For a key with neither copy valid: the copies that are there, each damaged (none: both are missing and the record
+    says there was a key). None when a copy is a key, or with the key, the copy and the record all missing. ``OSError`` when
+    neither is seen to be a key and one cannot be read: it may still be good, so no new key is asked about or made (B44)."""
+    damaged, unread = [], None
+    for path in (key_path, sibling_path(key_path)):
+        try:
+            raw = read_bytes_stat(path)[0]
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            unread = exc
+            continue
+        try:
+            check_key(raw)
+        except BadContentError:
+            damaged.append(path)
+            continue
+        return None
+    if unread is not None:
+        raise unread
+    if not damaged and stat_path(key_path.with_name(_RECORD_FILENAME)) is None:
+        return None
+    return damaged
+
+
+def _keep_copies_aside(persona_dir: Path, copies: list[Path]) -> None:
+    """Keep the damaged copies under one folder of ``damaged_files/`` (9.3); ``OSError`` when one cannot be, or is reached
+    through a link."""
+    stamp = _filename_safe_timestamp(datetime.now(UTC))
+    for path in copies:
+        if is_link(path) or keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
+            raise OSError(f"{path.name} is reached through a link, so no copy of it is kept")
+        link_aside(path, persona_dir, stamp)
+
+
+def _offer_new_key(persona_dir: Path, key_path: Path) -> None:
+    """After a load that failed: with neither copy valid, keep the damaged ones aside and ask whether to make a new key (9.3,
+    6.5). A load that finds the question does nothing. Never raises: the load's own error goes on to its caller."""
+    name = f"{_KEY_DIRNAME}/{_KEY_FILENAME}"
+    try:
+        if name in question_notice.read(persona_dir)["files"]:
+            return
+        damaged = _damaged_copies(key_path)
+    except (OSError, ValueError):  # json-io: ok -- #838 9.3: a copy or the notice that cannot be read; the load reports it
+        return
+    if damaged is None:
+        return
+    kept = " The damaged files are kept." if damaged else ""  # wording: owner, end of build
+    why = (  # wording: owner, end of build
+        "The link key cannot be repaired. If a new key is made, everyone paired with this kindled has to pair again. "
+        f"Make a new key?{kept}"
+    )
+    try:
+        _keep_copies_aside(persona_dir, damaged)
+        question_notice.offer(persona_dir, question_notice.NEW_KEY, name, why)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 9.3: reported here, and the next load tries again
+        # not report_io_fault: that would list the key to be replaced, and a listed key is not asked about
+        report_anomaly(
+            persona_dir,
+            BrainAnomaly(
+                timestamp=datetime.now(UTC),
+                file=key_path.name,
+                kind="io_fault",
+                action="alarmed_unrecoverable",
+                quarantine_path=None,
+                likely_cause="unknown",
+                detail=f"no new key is asked about, a damaged copy cannot be kept aside: {exc}"[:500],
+            ),
+            failure_of=f"{key_path}:keep-aside",
+        )
+
+
+def look_new_key(persona_dir: Path, name: str, entry: dict) -> str | None:
+    """The offer stands while neither copy is valid; ``OSError`` (the offer stays) while one cannot be read."""
+    return None if _damaged_copies(persona_dir / name) is None else str(entry.get("why"))
+
+
+def accept_new_key(persona_dir: Path, name: str) -> str:
+    """A yes: the load check once more under the key's lock, so that a key that came back is never written over; only with
+    neither copy valid even then, keep the damaged files aside again and make a new key. Raises, with no key made, when a
+    copy cannot be read, a good second copy cannot be put back, or a damaged file cannot be kept."""
+    key_path = persona_dir / name
+    with file_lock(key_path):
+        if all(stat_path(p) is None for p in (key_path, sibling_path(key_path), key_path.with_name(_RECORD_FILENAME))):
+            return ""  # nothing of a key is left: the next load makes one, as on a first start
+        try:
+            _checked_key(persona_dir, key_path)
+            return ""
+        except OSError:  # json-io: ok -- #838 9.3: the load check found no key to use; which case is looked at below
+            damaged = _damaged_copies(key_path)
+            if damaged is None:
+                raise
+        _keep_copies_aside(persona_dir, damaged)
+        KindledIdentity._create_locked(key_path)
+    return ""
+
+
 def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
     """The load check of 9.3 (the caller holds ``file_lock(key_path)``): the bytes of the right key, with the second copy
     and the record made to match. Raises when no copy can be used, or the key itself could not be repaired.
@@ -208,6 +310,7 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
                 "the key is missing and there is no copy of it to use; no new key is made",
                 failure=True,
             )
+        _offer_new_key(persona_dir, key_path)
         raise
     try:
         other = read_bytes_stat(sibling)[0]
