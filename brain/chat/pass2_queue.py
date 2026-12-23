@@ -80,10 +80,12 @@ from typing import Any
 
 from brain.health.json_io import read_json, write_json
 from brain.utils.file_lock import file_lock
+from brain.utils.log_throttle import count_throttled
 
 log = logging.getLogger(__name__)
 
 _MAX_QUEUE: int = 200
+_EMPTY_QUEUE_BYTES = len(b"[]\n")  # a queue saved empty; a longer file that reads as empty was damaged
 
 _lock = threading.Lock()
 
@@ -136,8 +138,16 @@ def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
     in-memory deque).
     """
     persona_dir = Path(persona_dir)
-    with _lock, file_lock(_queue_path(persona_dir)):
+    path = _queue_path(persona_dir)
+    with _lock, file_lock(path):
+        size = path.stat().st_size if path.exists() else 0
         items = _load_queue_unlocked(persona_dir)
+        if not items and size > _EMPTY_QUEUE_BYTES:
+            # #501: counted here, once per loss: a damaged file reads as empty on every poll, but only this save replaces it.
+            count_throttled(
+                log, "pass2_queue:damaged_file", logging.WARNING,
+                "pass2_queue: the saved queue (%d bytes) could not be read; its items are lost", size,
+            )
         if len(items) >= _MAX_QUEUE:
             dropped = items.pop(0)
             log.warning(

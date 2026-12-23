@@ -69,6 +69,13 @@ def test_count_throttled_counts_every_firing_and_logs_loudly_once_per_interval(m
     assert all(r.exc_info is None for r in recs)
 
 
+def test_counts_since_start_sums_per_site_and_keeps_the_rest_of_a_key_out(caplog):
+    """#501: /health shows this. A key's tail can be a path or an emotion's name; it must not get there."""
+    for key in ("gate:too_soon", "gate:too_soon", "state:unreadable:/home/x/persona", r"state:unreadable:C:\x\persona", "bare"):
+        log_throttle.count_throttled(LOG, key, logging.INFO, "fired")
+    assert log_throttle.counts_since_start() == {"gate:too_soon": 2, "state:unreadable": 2, "bare": 1}
+
+
 def test_warn_and_count_do_not_cross_throttle_on_the_same_key(caplog):
     """Regression (#368 review): warn_throttled and count_throttled shared one
     interval table, so a gate counted under key K silenced a later failure
