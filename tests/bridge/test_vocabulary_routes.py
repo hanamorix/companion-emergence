@@ -121,13 +121,13 @@ def test_add_ignores_any_field_that_is_not_an_entry_field(persona_dir: Path) -> 
 
 
 def test_add_on_a_file_damaged_under_the_running_bridge_heals_it_and_then_writes_the_name(persona_dir: Path) -> None:
-    # The owner's write first follows the file, and the owner's reload repairs a damaged file (no persona folder is passed yet, #838 5.1: no damaged copy is kept).
+    # The owner's write first follows the file, and the owner's reload repairs a damaged file, keeping it aside.
     with _client(persona_dir) as c:
         (persona_dir / FILE).write_text(json.dumps({"version": 1, "emotions": "not a list"}), encoding="utf-8")
         r = c.post("/vocabulary/add", json={"items": [{"name": "word_a"}]}, headers=AUTH)
     assert r.json()["results"][0]["outcome"] == "used"
     assert [e["name"] for e in _entries(persona_dir)] == ["word_a"]
-    assert not list(persona_dir.glob(f"{FILE}.corrupt-*")) and not (persona_dir / "damaged_files").exists()
+    assert not list(persona_dir.glob(f"{FILE}.corrupt-*")) and list(persona_dir.glob(f"damaged_files/*/{FILE}"))
 
 
 @pytest.mark.no_base_failure(reason="the pin of the old cannot_write answer on a damaged file, kept for the case where the repair itself fails: on base nothing repaired on an add, so the add was cannot_write as well")

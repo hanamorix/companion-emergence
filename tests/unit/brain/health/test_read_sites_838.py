@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import gzip
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,7 +18,13 @@ from brain.emotion import vocabulary_file
 from brain.engines.daemon_state import load_daemon_state
 from brain.engines.heartbeat import HeartbeatConfig
 from brain.forgetting import graveyard
-from brain.health.json_io import Recovery, iter_jsonl, read_jsonl, read_jsonl_tail, read_keeping_damaged
+from brain.health.json_io import (
+    Recovery,
+    iter_jsonl,
+    read_jsonl,
+    read_jsonl_tail,
+    read_keeping_damaged,
+)
 from brain.initiate.reflection import build_system_message
 from brain.initiate.voice_reflection import run_voice_reflection_tick
 from brain.paths import cadence_state_path
@@ -122,9 +129,8 @@ def test_the_alarm_log_read_under_its_own_lock_writes_no_row_into_itself(persona
     [
         ("soul_candidates.jsonl", lambda p, ro: soul_review._load_soul_candidates(p, read_only=ro)),
         ("forgotten_memories.jsonl", lambda p, ro: graveyard.read_all(p, read_only=ro)),
-        ("active_conversations/s1.jsonl", lambda p, ro: days_since_human(datetime.now(UTC), persona_dir=p, read_only=ro)),
     ],
-    ids=["soul-candidates", "graveyard", "last-user-turn"],
+    ids=["soul-candidates", "graveyard"],
 )
 def test_a_dry_run_writes_no_row_for_an_unreadable_file(persona: Path, name: str, read, read_only: bool) -> None:
     (persona / name).mkdir(parents=True)
@@ -156,6 +162,17 @@ def test_the_persona_voice_is_never_the_starter_template(
     if backup is not None:
         (persona / "voice.md.bak1").write_bytes(backup)
     assert read_own_voice(persona) == expected
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs a file the user may not read")
+@pytest.mark.parametrize("read_only", [True, False], ids=["dry-run", "real-run"])
+def test_a_dry_run_writes_no_row_for_an_unreadable_conversation(persona: Path, read_only: bool) -> None:
+    buffer = persona / "active_conversations" / "s1.jsonl"
+    buffer.parent.mkdir()
+    buffer.write_bytes(b"{}\n")
+    buffer.chmod(0)
+    days_since_human(datetime.now(UTC), persona_dir=persona, read_only=read_only)
+    assert bool(_rows(persona)) is not read_only
 
 
 def test_the_outreach_gate_gets_no_template_as_the_voice_anchor(persona: Path) -> None:

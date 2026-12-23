@@ -113,7 +113,6 @@ def test_every_persona_file_read_passes_its_persona_folder():
     found = [
         (path, function, _name(call.func), call.lineno)
         for path, tree in brain_trees().items()
-        if path != "brain/health/json_io.py"  # the readers themselves
         for function, call in _calls(tree)
         if _reads_a_persona_path(path, call) and _absent({k.arg: k.value for k in call.keywords}.get("persona_dir"))
     ]

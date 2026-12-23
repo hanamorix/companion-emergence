@@ -539,8 +539,9 @@ def test_read_current_vocabulary_names_corrupt_quarantines_restores_bak(
     # Anomaly captures the heal action so caller can surface to audit log
     assert anomaly is not None
     assert anomaly.action == "restored_from_bak1"
-    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
-    assert not list(persona_dir.glob("emotion_vocabulary.json.corrupt-*")) and not (persona_dir / "damaged_files").exists()
+    # the damaged bytes are kept under damaged_files/, nothing beside the file
+    assert not list(persona_dir.glob("emotion_vocabulary.json.corrupt-*"))
+    assert [p.read_text(encoding="utf-8") for p in persona_dir.glob("damaged_files/*/emotion_vocabulary.json")] == ["{corrupt{{"]
 
 
 def test_read_current_vocabulary_names_corrupt_no_bak_resets_to_default(
