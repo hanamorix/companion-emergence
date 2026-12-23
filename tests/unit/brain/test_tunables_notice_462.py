@@ -176,19 +176,22 @@ def test_a_content_failure_notice_still_waits_for_the_file_to_parse_even_when_th
     assert tunables.current_notice() is None
 
 
-@pytest.mark.parametrize("make", ["corrupt", "directory", "list"])
-def test_current_notice_on_a_bad_marker_returns_none_and_adds_no_file_of_its_own(tunables, tmp_path, make):
-    """A damaged marker is repaired by the read (#838 S99), which leaves its heal lock; nothing else appears."""
-    marker = tmp_path / _NOTICE
-    if make == "corrupt":
-        marker.write_bytes(b"{nope")
-    elif make == "directory":
-        marker.mkdir()
-    else:
-        marker.write_text("[1]")
+@pytest.mark.parametrize("make", ["directory"])
+def test_current_notice_on_a_bad_marker_returns_none_and_writes_nothing(tunables, tmp_path, make):
+    (tmp_path / _NOTICE).mkdir()
     before = sorted(p.name for p in tmp_path.iterdir())
     assert tunables.current_notice() is None
-    assert sorted(p.name for p in tmp_path.iterdir() if not p.name.endswith(".heal.lock")) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("damaged", [b"{nope", b"[1]"], ids=["corrupt", "list"])
+def test_current_notice_repairs_a_damaged_marker_and_returns_none(tunables, tmp_path, damaged):
+    """#838 S99: the read repairs it to the empty default and leaves its heal lock; nothing else appears."""
+    marker = tmp_path / _NOTICE
+    marker.write_bytes(damaged)
+    assert tunables.current_notice() is None
+    assert _marker(tmp_path) == {}
+    assert [p.name for p in tmp_path.iterdir() if not p.name.endswith(".heal.lock")] == [_NOTICE]
 
 
 def test_current_notice_with_a_missing_home_returns_none(tunables, tmp_path, monkeypatch):
