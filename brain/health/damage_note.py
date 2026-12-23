@@ -89,11 +89,17 @@ def note_exists(persona_dir: Path) -> bool:
     return stat_path(note_path(persona_dir)) is not None
 
 
+def _system_error(exc: OSError) -> OSError:
+    """The system's error without the file's name, which the words and the row give themselves: Python's text quotes the name,
+    with its backslashes doubled on Windows."""
+    return OSError(exc.errno, exc.strerror)
+
+
 def unseen_words(persona_dir: Path, exc: OSError) -> str:
     """What is said when it cannot be told whether there is a note (spec 8.5): the file, the system's error, and that the app can
     go on once it can be read. No damage and no repair is claimed, and no start by itself is promised."""
     return (  # wording: owner, end of build
-        f"refused: {note_path(persona_dir)} cannot be looked at ({exc}). "
+        f"refused: {note_path(persona_dir)} cannot be looked at ({_system_error(exc)}). "
         "The app can go on once this file can be read again; start it again then."
     )
 
@@ -103,7 +109,7 @@ def report_unseen(persona_dir: Path, exc: OSError) -> str:
     report_io_fault(
         persona_dir,
         note_path(persona_dir),
-        exc,
+        _system_error(exc),
         note="the app can go on once this file can be read again",  # wording: owner, end of build
     )
     return unseen_words(persona_dir, exc)
