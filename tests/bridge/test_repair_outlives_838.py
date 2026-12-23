@@ -172,9 +172,9 @@ kernel32.FreeConsole()
 """
 
 
-def _kill_on_close_job(handle: int, *, breakaway: bool) -> Callable[[], None]:
+def _kill_on_close_job(handle: int, *, breakaway: bool) -> tuple[Callable[[], None], Callable[[int], bool]]:
     """Put the process of ``handle`` in a new job that dies with its handle, which lets a child leave it only with
-    ``breakaway``; returns the job's end."""
+    ``breakaway``; returns the job's end and the test whether a process is in it."""
     import ctypes
     from ctypes import wintypes
 
@@ -214,7 +214,19 @@ def _kill_on_close_job(handle: int, *, breakaway: bool) -> Callable[[], None]:
             kernel32.TerminateJobObject(job, 1)
             kernel32.CloseHandle(open_job.pop())
 
-    return end
+    def holds(pid: int) -> bool:
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        process = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        assert process, ctypes.get_last_error()  # type: ignore[attr-defined]
+        inside = wintypes.BOOL()
+        try:
+            assert kernel32.IsProcessInJob(process, job, ctypes.byref(inside)), ctypes.get_last_error()  # type: ignore[attr-defined]
+        finally:
+            kernel32.CloseHandle(process)
+        return bool(inside.value)
+
+    return end, holds
 
 
 class Tree:
@@ -244,7 +256,7 @@ class Tree:
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(shim), str(REPO_ROOT), env.get("PYTHONPATH", "")]))
         self.env = env
         self.started: list[subprocess.Popen] = []
-        self.jobs: list[Callable[[], None]] = []  # each ends its Windows job object, once
+        self.jobs: list[tuple[Callable[[], None], Callable[[int], bool]]] = []  # the Windows job: its end (once), membership
         self.deadline = time.monotonic() + LIMIT_S
 
     def start(self, label: str, code: str, *args: object, **kwargs: Any) -> subprocess.Popen:
@@ -285,7 +297,7 @@ class Tree:
 
     def end_all(self) -> None:
         """Kill every recorded process that is still itself, the repair before what it could start, until none is left."""
-        for end_job in self.jobs:
+        for end_job, _holds in self.jobs:
             end_job()
         quiet, deadline = 0, time.monotonic() + 30
         while quiet < 3 and time.monotonic() < deadline:
@@ -325,6 +337,7 @@ def test_the_repair_and_its_bridge_outlive_the_process_that_found_the_damage(tre
     persona, work = tree.persona, tree.work
     setup = tree.start("setup", SETUP, persona)
     assert setup.wait(timeout=LIMIT_S) == 0, tree.report()
+    assert tree.records(), "the sitecustomize did not load: nothing more is started, it could not be hooked or ended"
     holder = tree.start("holder", HOLDER, persona, work)
     tree.wait_for("the start lock to be held", (work / "held").exists)
 
@@ -352,6 +365,8 @@ def test_the_repair_and_its_bridge_outlive_the_process_that_found_the_damage(tre
     tree.wait_for("the finder's stop to return", (work / "stopped").exists)
     sentinel = tree.wait_for("the sentinel", lambda: tree.role("import time; time.sleep(120)  # sentinel839"))
     repair = tree.wait_for("the repair process", lambda: tree.role("repair"))
+    for _end, holds in tree.jobs:  # it left the job that lets it, and stayed in the one that does not
+        assert holds(repair["pid"]) == (case == "sealed job"), tree.report()
 
     if ends_by_itself:
         assert finder.wait(timeout=LIMIT_S) == 0, tree.report()
@@ -363,7 +378,7 @@ def test_the_repair_and_its_bridge_outlive_the_process_that_found_the_damage(tre
             closer = tree.start("closer", CLOSE_CONSOLE, finder.pid, work)
             assert closer.wait(timeout=LIMIT_S) not in (1, 3, 4, 5), tree.report()
         elif tree.jobs:
-            tree.jobs[0]()
+            tree.jobs[0][0]()
         else:
             assert os.getpgid(finder.pid) == finder.pid != os.getpgrp()
             os.killpg(finder.pid, signal.SIGKILL)
