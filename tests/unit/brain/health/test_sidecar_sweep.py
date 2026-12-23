@@ -110,7 +110,10 @@ def _assert_left_alone_and_logged(tmp_path: Path, caplog, names: list[str]) -> N
     [
         # Names every OS can create: Windows refuses a colon and drops a trailing space (the two rows below keep those forms on POSIX).
         pytest.param(
-            lambda: ["junk_a838", "unfixed", "2026-04-25T18-30", _stamp(timedelta(days=30)) + "-1", _stamp(timedelta(days=30)) + "_x"],
+            lambda: [
+                "junk_a838", "unfixed", "2026-04-25T18-30", _stamp(timedelta(days=30)) + "-1", _stamp(timedelta(days=30)) + "_x",
+                "9999-12-31T00-00-00Z",  # no date 14 days after it: taken as not a stamp
+            ],
             id="not-stamps",
         ),
         pytest.param(

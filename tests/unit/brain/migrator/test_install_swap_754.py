@@ -478,7 +478,7 @@ def test_a_start_during_a_companion_emergence_copy_is_refused_at_the_swap(tmp_pa
     assert (build / "source-manifest.json").is_file()  # built and finished in .new, left for the next run
 
 
-def test_a_forced_companion_emergence_install_swaps_its_build_in(tmp_path, monkeypatch):
+def test_a_forced_companion_emergence_install_swaps_its_build_in(tmp_path, monkeypatch, capsys):
     from brain.migrator.companion_emergence import (
         CompanionEmergenceMigrateArgs,
         migrate_companion_emergence,
@@ -494,6 +494,7 @@ def test_a_forced_companion_emergence_install_swaps_its_build_in(tmp_path, monke
     migrate_companion_emergence(CompanionEmergenceMigrateArgs(input_dir=src, install_as="nell", force=True))
     (backup,) = persona.parent.glob("nell.backup-*")
     assert (backup / "memories.db").read_bytes() == b"live"
+    assert str(backup) in capsys.readouterr().err  # the person is told where the old folder went
     assert (persona / "source-manifest.json").is_file() and (persona / "persona_config.json").is_file()
     assert not (persona / "stale.txt").exists() and not leftover.exists()
 

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.creative.dna import check_tendency, check_text, save_creative_dna
-from brain.health.json_io import JsonFileError, read_json_result
+from brain.health.json_io import Recovery, read_json
 from brain.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -38,10 +38,8 @@ def migrate_creative_dna(*, persona_dir: Path, og_root: Path, dropped: list[str]
     og_path = og_root / "data" / "nell_creative_dna.json"
     if not og_path.exists():
         return False
-    read = read_json_result(og_path, default=dict, expect=dict)  # a damaged source raises and is left as it is
-    if read.kind == "io":
-        raise JsonFileError(og_path, "io", "could not be read")  # PLACEHOLDER WORDING (#838)
-    og = read.data
+    # RAISE: a damaged or unreadable source raises and is left as it is.
+    og = read_json(og_path, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
     if not og:
         return False
 
