@@ -203,6 +203,8 @@ def held_or_full(path: Path, exc: OSError) -> bool:
     if winerror in (32, 33) or exc.errno in _HELD_OR_FULL:
         return True
     # Windows gives a sharing violation met by an open or a read as a bare PermissionError, as it gives missing rights.
+    # Accepted edge (#838, a failing disk): its C runtime can give a read error of the disk the same way (not seen here), which
+    # is then taken for a held file: the zip stays as it is and is not made new.
     return os.name == "nt" and isinstance(exc, PermissionError) and winerror is None and not _access_denied(path)
 
 

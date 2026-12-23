@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
-from brain.health import weekly_backup
+from brain.health import backup_zip, weekly_backup
 from brain.health.backup_zip import add_to_zip
 from brain.health.daily_copy import run_daily_copies
 from brain.health.weekly_backup import run_weekly_backups
@@ -170,7 +170,10 @@ def _damage(target: Path, damage: str, monkeypatch) -> None:
 
 
 def _refuse_reads(target: Path, monkeypatch, fault: OSError) -> None:
-    """Every read open of the zip raises ``fault`` for as long as this file is at its place."""
+    """Every read open of the zip raises ``fault`` for as long as this file is at its place. A ``PermissionError`` stands for
+    missing rights: Windows gives a held file the same error and is asked which it is, so that answer is given too."""
+    if isinstance(fault, PermissionError):
+        monkeypatch.setattr(backup_zip, "_access_denied", lambda _path: True)
     real, inode = io.open, target.stat().st_ino
 
     def open_(file, mode="r", *args, **kwargs):
@@ -276,7 +279,7 @@ def _keep_by(mode: str, monkeypatch) -> None:
     """How the damaged zip can be set aside: a hard link, a copy where there are none, or only a move."""
 
     def refused(*_args, **_kwargs):
-        raise OSError(errno.EPERM, "no hard links")
+        raise OSError(errno.EOPNOTSUPP, "no hard links")  # not EPERM: a PermissionError reads as a held file on Windows
 
     if mode != "hard-links":
         monkeypatch.setattr(os, "link", refused)
@@ -371,9 +374,11 @@ def test_a_refused_replace_keeps_the_damaged_zip_in_place_and_keeps_no_second_na
     _keep_by(mode, monkeypatch)
     before = target.read_bytes()
     real = os.replace
+    swaps: list[str] = []
 
     def refused(src, dst, *args, **kwargs):
         if str(dst) == str(target) and str(src).endswith(".next"):
+            swaps.append(str(src))
             raise OSError(errno.EBUSY, "Device or resource busy")
         return real(src, dst, *args, **kwargs)
 
@@ -381,7 +386,7 @@ def test_a_refused_replace_keeps_the_damaged_zip_in_place_and_keeps_no_second_na
 
     run_weekly_backups(persona)
 
-    assert target.read_bytes() == before and _kept(persona) == []
+    assert swaps and target.read_bytes() == before and _kept(persona) == []
 
 
 def test_a_damaged_upload_is_put_back_before_its_damaged_zip_is_made_new(persona: Path, monkeypatch) -> None:
