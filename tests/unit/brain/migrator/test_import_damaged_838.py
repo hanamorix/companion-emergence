@@ -27,7 +27,9 @@ def home(tmp_path: Path, monkeypatch) -> Path:
 
 def _put(path: Path, content: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(content, bytes):
+    if content is None:
+        path.mkdir()  # there, but reading it fails
+    elif isinstance(content, bytes):
         path.write_bytes(content)
     elif isinstance(content, str):
         path.write_text(content)
@@ -84,8 +86,24 @@ def _assert_stopped(home: Path, capsys, code: int, named: str) -> None:
         ("data/hebbian_state.json", _BROKEN),
         ("data/nell_soul.json", _BROKEN),
         ("reflex_engine.py", "REFLEX_ARCS = {"),
+        ("data/memories_v2.json", [_memory("m1", "\ud800")]),
+        (
+            "data/nell_soul.json",
+            {"crystallizations": [{"id": "c1", "moment": "\ud800", "love_type": "craft", "why_it_matters": "w", "crystallized_at": _WHEN}]},
+        ),
     ],
-    ids=["memories", "memory-not-an-object", "link-ids", "link-id-not-text", "matrix", "link-state", "soul", "reflex-syntax"],
+    ids=[
+        "memories",
+        "memory-not-an-object",
+        "link-ids",
+        "link-id-not-text",
+        "matrix",
+        "link-state",
+        "soul",
+        "reflex-syntax",
+        "memory-unstorable",
+        "soul-unstorable",
+    ],
 )
 def test_a_damaged_source_of_the_old_app_stops_before_anything_is_installed(tmp_path, home, capsys, rel, content):
     src = tmp_path / "src"
@@ -108,8 +126,17 @@ def test_a_damaged_source_of_the_old_app_stops_before_anything_is_installed(tmp_
         ("data/nell_creative_dna.json", _BROKEN),
         ("data/nell_creative_dna.json", {"writing_style": 5}),
         ("reflex_engine.py", "x = 1\n"),
+        ("data/nell_creative_dna.json", None),
     ],
-    ids=["interests", "interests-not-a-list", "reflex-log", "creative-dna", "creative-dna-shape", "reflex-no-arcs"],
+    ids=[
+        "interests",
+        "interests-not-a-list",
+        "reflex-log",
+        "creative-dna",
+        "creative-dna-shape",
+        "reflex-no-arcs",
+        "creative-dna-unreadable",
+    ],
 )
 def test_another_damaged_source_of_the_old_app_is_left_out_and_named(tmp_path, home, capsys, rel, content):
     src = tmp_path / "src"
@@ -247,8 +274,13 @@ def test_damaged_kit_memories_stop_the_import(tmp_path, home, capsys, name, cont
 
 @pytest.mark.parametrize(
     ("content", "expected"),
-    [(_BROKEN, "malformed"), ({"crystallizations": [{"id": "c1"}, "x"]}, "2 entries"), ({"crystallizations": {"a": 1}}, "1 ")],
-    ids=["damaged", "entries", "not-a-list"],
+    [
+        (_BROKEN, "malformed"),
+        ({"crystallizations": [{"id": "c1"}, "x", {"id": "c2", "moment": "m", "resonance": float("inf")}]}, "2 entries"),
+        ({"crystallizations": {"a": 1}}, "1 "),
+        (None, "io: could not be read"),
+    ],
+    ids=["damaged", "entries", "not-a-list", "unreadable"],
 )
 def test_a_damaged_kit_soul_is_left_out_and_named(tmp_path, home, capsys, content, expected):
     src = _kit(tmp_path / "kit")

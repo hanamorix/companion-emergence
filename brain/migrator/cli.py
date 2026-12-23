@@ -242,7 +242,8 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
             seen_ids.add(mem.id)
             # The names were checked in `transform_memory` above (the importance is derived from what the check keeps), so the store
             # does not run the check a second time: one check per memory, on every path.
-            store.create(mem, fold=False, check_names=False)
+            with stops_import(memories_path, UnicodeError):  # a lone surrogate in the text cannot be stored
+                store.create(mem, fold=False, check_names=False)
             migrated_count += 1
     finally:
         store.close()
@@ -351,7 +352,8 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         try:
             for crystal in soul_crystals:
                 try:
-                    soul_store.create(crystal)
+                    with stops_import(soul_path, UnicodeError):  # a lone surrogate in the text cannot be stored
+                        soul_store.create(crystal)
                 except sqlite3.IntegrityError:
                     dropped.append("an id that is there twice")
                     continue

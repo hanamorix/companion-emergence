@@ -126,7 +126,7 @@ def _read_emergence_kit_soul(input_dir: Path) -> dict[str, Any] | None:
     path = input_dir / "soul_template.json"
     read = read_json_result(path, default=dict, expect=dict)
     if read.kind == "io":
-        raise JsonFileError(path, "io")
+        raise JsonFileError(path, "io", "could not be read")  # PLACEHOLDER WORDING (#838)
     return read.data or None
 
 
@@ -176,7 +176,7 @@ def _import_kit_crystallizations(
                 crystallized_at = datetime.now(UTC)
             try:
                 resonance_val = int(round(float(raw.get("resonance", 8))))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 resonance_val = 8
             crystal = Crystallization(
                 id=str(crystal_id),
@@ -294,7 +294,8 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationRep
                 continue
             seen_ids.add(mem.id)
             # an import keeps the names it brings: it must not lose a feeling
-            store.create(mem, fold=False, check_names=False)
+            with stops_import(memories_path, UnicodeError):  # a lone surrogate in the text cannot be stored
+                store.create(mem, fold=False, check_names=False)
             migrated_count += 1
     finally:
         store.close()

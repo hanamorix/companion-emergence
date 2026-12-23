@@ -40,7 +40,7 @@ def migrate_creative_dna(*, persona_dir: Path, og_root: Path, dropped: list[str]
         return False
     read = read_json_result(og_path, default=dict, expect=dict)  # a damaged source raises and is left as it is
     if read.kind == "io":
-        raise JsonFileError(og_path, "io")
+        raise JsonFileError(og_path, "io", "could not be read")  # PLACEHOLDER WORDING (#838)
     og = read.data
     if not og:
         return False
@@ -94,11 +94,8 @@ def _migrate_tendencies(og_tendencies: Any, mtime: str, reasoning: str) -> dict[
     """Coerce both OG schema variants to {active, emerging, fading}.
 
     Defensive against malformed OG payloads: int / str / None / anything
-    other than list-or-dict returns the empty shape rather than crashing
-    the migration mid-run with AttributeError. The migrator's outer
-    try/except (OSError, JSONDecodeError, ValueError) does NOT catch
-    AttributeError, so a single corrupted file would have killed an
-    otherwise-healthy migration.
+    other than list-or-dict returns the empty shape, so the rest of the
+    file is still taken in (the caller names what was dropped).
     """
     if isinstance(og_tendencies, list):
         return {
