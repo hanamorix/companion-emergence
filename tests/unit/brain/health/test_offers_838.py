@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -12,16 +13,19 @@ from pathlib import Path
 
 import pytest
 
-from brain.bridge import db_repair
+from brain import dev_constants
+from brain.bridge import daemon, db_repair
 from brain.chat.voice import DEFAULT_VOICE_TEMPLATE, load_voice
-from brain.health import question_notice, unreadable
+from brain.health import damage_note, question_notice, unreadable
 from brain.health.alarm import compute_pending_alarms
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from tests.unit.brain.bridge.test_db_repair_838 import (
+    PAIR,
     Killed,
     _contents,
     _damage,
+    _kept,
     _note,
     _remember,
     _stage,
@@ -159,16 +163,18 @@ def _offer(persona: Path) -> tuple[str, dict]:
     return name, entry
 
 
-def test_the_offer_is_written_before_the_logs_go_and_a_kill_keeps_the_first_one(persona, starts, _no_real_stop, monkeypatch):
+def test_the_offer_is_written_before_a_file_moves_and_a_kill_keeps_the_first_one(
+    persona, starts, _no_real_stop, monkeypatch
+):
     _lost_newer(persona)
-    real = db_repair.set_change_log_aside
+    real = db_repair.move_database_aside
     seen = []
 
-    def set_aside(*args):
+    def move(*args, **kwargs):
         seen.append(dict(_files(persona)))
-        return real(*args)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(db_repair, "set_change_log_aside", set_aside)
+    monkeypatch.setattr(db_repair, "move_database_aside", move)
     _stage(monkeypatch, db_repair.damage_note, "remove_note", 1, Killed())
     with pytest.raises(Killed):
         _repair(persona)
@@ -179,10 +185,123 @@ def test_the_offer_is_written_before_the_logs_go_and_a_kill_keeps_the_first_one(
 
     assert _note(persona) is None
     assert _offer(persona) == (name, entry), "the first offer and its folder stay"
-    assert "could not be replayed" in entry["why"]
+    assert "could not be redone" in entry["why"]
     assert "The damaged file is kept until 2" in entry["why"] and entry["why"].endswith("this question goes with it.")
     assert (persona / name / "memories.db").exists()
     assert sum(row[2] == "add_back_offered" for row in _rows(persona)) == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "nth"),
+    [
+        pytest.param("move_database_aside", 1, id="before-the-first-move"),
+        pytest.param("move_database_aside", 2, id="keeping-hebbian"),
+        pytest.param("replace_file", 3, id="before-the-first-rename"),
+        pytest.param("replace_file", 4, id="between-the-renames"),
+        pytest.param("set_change_log_aside", 1, id="after-the-renames"),
+    ],
+)
+def test_after_a_kill_the_offer_names_the_folder_with_the_damaged_original(
+    persona, starts, _no_real_stop, monkeypatch, name, nth
+):
+    _lost_newer(persona)
+    original = (persona / "memories.db").read_bytes()
+    with monkeypatch.context() as patch:
+        _stage(patch, db_repair, name, nth, Killed())
+        with pytest.raises(Killed):
+            _repair(persona)
+
+    _repair(persona)
+
+    folder, _entry = _offer(persona)
+    assert (persona / folder / "memories.db").read_bytes() == original
+    _press(persona, "add_back", "yes", folder)
+    assert _contents(persona) == ["latest", "newer", "newest", "old"]
+
+
+def _unwritable_notice(monkeypatch) -> list[bool]:
+    """The notice cannot be written while the list's one item is True."""
+    broken = [True]
+    real = question_notice.update
+
+    def update(folder, change):
+        if broken[0]:
+            raise OSError(errno.ENOSPC, "no room", str(question_notice.notice_path(folder)))
+        return real(folder, change)
+
+    monkeypatch.setattr(question_notice, "update", update)
+    return broken
+
+
+def test_an_offer_that_cannot_be_written_is_held_and_holds_up_nothing(persona, starts, _no_real_stop, monkeypatch):
+    _lost_newer(persona)
+    original = (persona / "memories.db").read_bytes()
+    found_at = _note(persona)["found_at"]
+    broken = _unwritable_notice(monkeypatch)
+    waited: list = []
+
+    def sleep(seconds: float) -> None:
+        waited.append((seconds, len(starts), daemon.lock_holder(persona)))
+        if len(waited) == 3:
+            damage_note.write_note(persona, list(PAIR), "a later finding")
+            broken[0] = False
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert waited == [(30.0, 1, None), (60.0, 1, None), (300.0, 1, None)], "started, the lock free, at the delays"
+    folder, entry = _offer(persona)
+    assert entry["found_at"] == found_at
+    assert (persona / folder / "memories.db").read_bytes() == original
+    assert len(_kept(persona, "memories.db")) == 1, "one restore, one kept set"
+    assert [a["kind"] for a in _anomalies(persona) if a["file"] == "questions.json"] == ["io_fault"]
+
+
+def test_a_held_offer_is_tried_while_the_app_does_not_start(persona, starts, _no_real_stop, monkeypatch):
+    _lost_newer(persona)
+    broken = _unwritable_notice(monkeypatch)
+    offered: list = []
+
+    def start(args, **kwargs):
+        offered.append(bool(_files(persona)))
+        return 0 if offered[-1] else 1
+
+    monkeypatch.setattr(daemon, "cmd_start", start)
+
+    def sleep(seconds: float) -> None:
+        broken[0] = False
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert offered == [False, True]
+
+
+def test_a_held_offer_ends_when_the_kept_folder_is_gone(persona, starts, _no_real_stop, monkeypatch):
+    _lost_newer(persona)
+    broken = _unwritable_notice(monkeypatch)
+    waited: list = []
+
+    def sleep(seconds: float) -> None:
+        waited.append(seconds)
+        assert len(waited) < 4, "still trying"
+        if len(waited) == 2:
+            shutil.rmtree(persona / dev_constants.DAMAGED_FILES_DIRNAME)
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert waited == [30.0, 60.0]
+    broken[0] = False
+    assert _files(persona) == {}
+
+
+@pytest.mark.parametrize("empty", [Path.unlink, lambda path: path.write_bytes(b"")], ids=["missing", "zero-bytes"])
+def test_no_offer_when_the_damaged_memories_db_held_nothing(persona, starts, _no_real_stop, empty):
+    _lost_newer(persona)
+    empty(persona / "memories.db")
+
+    _repair(persona)
+
+    assert _note(persona) is None and _files(persona) == {}
+    assert "restored_without_replay" in [a["action"] for a in _anomalies(persona)]
 
 
 def test_a_yes_adds_what_the_restored_database_lacks(persona, starts, _no_real_stop):

@@ -130,14 +130,40 @@ def read_note(persona_dir: Path) -> dict:
 
 
 def write_note(
-    persona_dir: Path, databases: list[str], finder: str, state: str = "waiting", *, older: str | None = None
+    persona_dir: Path,
+    databases: list[str],
+    finder: str,
+    state: str = "waiting",
+    *,
+    older: str | None = None,
+    begun: list[str] | None = None,
 ) -> None:
     """Write the note. After the first writing (:func:`write_note_once`) only the repair process calls this. ``older`` names the
-    database that was older than the app's own records of it (spec 8.6), for the row of its repair and the window's notice."""
+    database that was older than the app's own records of it (spec 8.6), for the row of its repair and the window's notice.
+    ``begun``: see :func:`set_begun`."""
     note = {"databases": databases, "found_at": iso_utc(datetime.now(UTC)), "finder": finder, "state": state}
     if older is not None:
         note["older"] = older
+    if begun:
+        note["begun"] = begun
     write_json(note_path(persona_dir), note)
+
+
+def set_begun(persona_dir: Path, names: list[str]) -> None:
+    """Record that the repair is about to move the files of ``names`` (spec 8.5): from then on what lies in place is not to be
+    trusted, and a repair that finds this makes no look for them and starts over. No record of how far a restore came. For the
+    repair process only. ``OSError`` or ``ValueError`` when it cannot be written, or there is no note: then nothing is moved."""
+    with file_lock(note_path(persona_dir)):
+        note = read_note(persona_dir)
+        if not note:
+            raise OSError(errno.ENOENT, "the damage note is gone", str(note_path(persona_dir)))
+        write_json(note_path(persona_dir), {**note, "begun": sorted({*note.get("begun", []), *names})})
+
+
+def set_older(persona_dir: Path, older: str | None) -> None:
+    """Make the note's ``older`` what the repair's look found (spec 8.5), None for none; for the repair process only."""
+    if noted_field(persona_dir, "older") != older:
+        _change(persona_dir, {"older": older})
 
 
 def noted_field(persona_dir: Path, key: str) -> object:
@@ -201,16 +227,17 @@ def unreadable_words(names: list[str]) -> str:
     return f"{', '.join(names)} cannot be read or fixed."  # wording: owner, end of build
 
 
-def set_cannot_fix(persona_dir: Path, folders: list[str], unreadable: list[str]) -> None:
+def set_cannot_fix(persona_dir: Path, folders: list[str], unreadable: list[str], said_of_them: list[str]) -> None:
     """Record that a database cannot be read or fixed, with the words the window and a refused open say (spec 8.11 step 7):
-    first the folders that are links leading outside the persona folder, then the databases nothing can be read of, then what
-    to try. For the repair process only.
+    first the folders that are links leading outside the persona folder, then the databases nothing can be read of, with
+    ``said_of_them`` (that SQLite's program did not finish), then what to try. For the repair process only.
 
     Accepted edge (P4): on a disk too full to take the note, the note keeps the state it had, and the window shows that state
     although the repair has ended, until the next start or command."""
     said = [folder_words(persona_dir, folders)] if folders else []
     if unreadable:
         said.append(unreadable_words(unreadable))
+    said += said_of_them
     said.append(  # wording: owner, end of build
         "If that does not help, reinstall the app, and if it still does not, file an issue on the project's GitHub page."
         if folders

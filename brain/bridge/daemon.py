@@ -142,9 +142,13 @@ def acquire_lock(persona_dir: Path, *, blocking: bool = False, _relocks_left: in
         os.close(fd)
         return acquire_lock(persona_dir, blocking=blocking, _relocks_left=_relocks_left - 1)
 
-    os.ftruncate(fd, 0)
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.write(fd, str(os.getpid()).encode())
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:  # a full disk: a lock the caller never got is not left held
+        release_lock(persona_dir, fd)
+        raise
     return fd
 
 

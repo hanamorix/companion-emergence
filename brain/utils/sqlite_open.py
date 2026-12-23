@@ -109,6 +109,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -1486,6 +1487,33 @@ def _compare_change_counter(
         return None
 
 
+def lost_changes(db_path: str | Path) -> str | None:
+    """What the open's comparison says ``db_path`` has lost (`_finding`: "behind_copy" or "log_ahead"), None when nothing, told
+    with none of the open's effects, for the repair's look before it changes anything (spec 8.5): nothing is stopped, reported,
+    moved or made. A missing database counts as 0 and is not made; a log that is not there is not made; a log that cannot be
+    read counts as none, as at the open, which detaches it. A held log raises its ``sqlite3.Error``; a pair record that cannot
+    be read raises its ``OSError``."""
+    db_path = Path(db_path)
+    if db_path.name not in PAIR_DATABASES:
+        return None
+    log_path = _change_log_path(db_path)
+    copy = _newest_copy_counter(db_path)
+    there = database_file_state(db_path) is DatabaseFile.PRESENT
+    source = open_copy_source(db_path, untouched_uri_options(db_path)) if there else sqlite3.connect(":memory:", uri=True)
+    with closing(source) as conn:
+        log = None
+        if stat_path(log_path) is not None:
+            try:  # not a byte of the log's side files changes either: it can lie behind a linked folder
+                uri = _file_uri(log_path, "ro") + untouched_uri_options(log_path)
+                conn.execute(f"ATTACH DATABASE ? AS {_LOG_SCHEMA}", (uri,))
+                log = _log_high_water(conn, log_path.stem)
+            except integrity_retry.DATABASE_FAULTS as exc:
+                if is_lock_error(exc):
+                    raise
+        finding = _finding(_database_counter(conn) if there else 0, log, copy)
+    return finding if finding in _LOST_CHANGES else None
+
+
 def _warn_finding(db_path: Path, finding: str) -> None:
     warn_throttled(
         logger,
@@ -1947,27 +1975,38 @@ _SALVAGE_COPY = "damaged"
 _SALVAGE_RECOVERED = "recovered"
 _SALVAGE_OUT = "salvaged"
 _LOST_AND_FOUND = "lost_and_found"  # the table ``.recover`` makes for rows it cannot place
+_SALVAGE_ERRORS = "errors.txt"  # what SQLite's program says while it loads
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window flashes on Windows
+# The codes Windows ends a program with that could not be started (a library or an entry point is missing, a bad image):
+# such a program counts as not there (#838 B58).
+_WINDOWS_NOT_STARTED = frozenset({0xC0000135, 0xC0000139, 0xC0000142, 0xC000007B})
 
 
 def salvage_database(
-    source: Path, workdir: Path, *, needs: str | None = None, in_part: list[str] | None = None
+    source: Path,
+    workdir: Path,
+    *,
+    needs: str | None = None,
+    in_part: list[str] | None = None,
+    stopped: list[str] | None = None,
 ) -> Path | None:
     """A new database in ``workdir`` with what can be read of ``source``, which passes the integrity check; None when nothing
     can be read of it (no table at all, or every reading fails). ``needs`` names a table without which it is not the database
     at all, and which a damaged file has to give a row of (``memories`` of ``memories.db``, or a yes would start the kindled
     empty; a file that passes its check and holds none had none, build answer B53). ``in_part`` gets the source's name when a
-    damaged file that was read could not be read to the end.
+    damaged file that was read could not be read to the end. ``stopped`` gets why SQLite's program did not finish, when it was
+    there and did not (spec 8.11): the file may then hold more than was read.
 
     A source that passes its check is copied as it is. Otherwise SQLite's own program reads it (``.recover``), and Python's
     reading does when the program is not there, fails, or gives no table or a file that fails the check. Each reading gets a
     fresh copy. A held file, a full disk or a disk error raises: it says nothing about the data.
 
-    Accepted edges (P4): a program that is there and does not finish (its time limit, a kill) with Python's reading giving
-    nothing counts as nothing readable; a loss that no read of the damaged file's tables runs into is not told."""
+    Accepted edges (P4; build answer B58): a program that is there and does not finish (its time limit, a kill) with Python's
+    reading giving nothing counts as nothing readable, and it is not run a second time; a loss that no read of the damaged
+    file's tables runs into is not told."""
     out = workdir / _SALVAGE_OUT
     try:
-        for reading in (_copy_if_sound, _recover_with_program, _read_with_python):
+        for reading in (_copy_if_sound, partial(_recover_with_program, stopped=stopped), _read_with_python):
             copy = _fresh_copy(source, workdir)
             remove_database_files(out)
             sound = reading is _copy_if_sound
@@ -1979,7 +2018,7 @@ def salvage_database(
                 raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(workdir))
         return None
     finally:  # the next database's reading needs the room
-        for name in (_SALVAGE_COPY, _SALVAGE_RECOVERED):
+        for name in (_SALVAGE_COPY, _SALVAGE_RECOVERED, _SALVAGE_ERRORS):
             remove_database_files(workdir / name)
 
 
@@ -2072,10 +2111,28 @@ def _copy_if_sound(copy: Path, out: Path) -> bool:
     return True
 
 
-def _recover_with_program(copy: Path, out: Path) -> bool:
+def _why_unfinished(codes: list[int], errors: Path) -> str | None:
+    """Why the two runs of SQLite's program, which ended with ``codes``, did not finish; None for an ordinary error. Its own
+    cap on what it may write ends it like one, so it is told by what SQLite wrote to ``errors``.
+
+    Accepted edge (#838 B58, P4): on Windows a program that another one ended looks like an ordinary error."""
+    with errors.open("rb") as said:  # one line per refused statement: read line by line, it can be long
+        if any(b"database or disk is full" in line for line in said):
+            return "it reached the limit on how much it may write"  # wording: owner, end of build
+    for code in codes:
+        # SIGPIPE: the other side had ended, and its own code says why
+        if code < 0 and -code != getattr(signal, "SIGPIPE", None):
+            return f"it was ended by signal {-code}"  # wording: owner, end of build
+        if code >= 0xC0000000 and code not in _WINDOWS_NOT_STARTED:
+            return f"it crashed, with code {code:#x}"  # wording: owner, end of build
+    return None
+
+
+def _recover_with_program(copy: Path, out: Path, *, stopped: list[str] | None = None) -> bool:
     """SQLite's program: ``.recover`` of ``copy`` into a new file by the same program, which is then read into ``out`` as
     Python reads (that builds the search indexes anew). The program gets bare file names and runs in their folder, so no path
-    of the user's is an argument; it runs for a limited time and can write a limited number of pages."""
+    of the user's is an argument; it runs for a limited time and can write a limited number of pages. ``stopped``: see
+    `salvage_database`."""
     program = bundled_sqlite3()
     if program is None:
         return False
@@ -2087,12 +2144,21 @@ def _recover_with_program(copy: Path, out: Path) -> bool:
     common = [str(program), "-safe", "-init", os.devnull]  # -init: no ~/.sqliterc changes what it prints
     # "defensive off": without it some builds refuse to put the virtual tables back
     into = ["-cmd", ".dbconfig defensive off", "-cmd", f"PRAGMA max_page_count={cap // 4096};", recovered.name]
-    run = partial(subprocess.Popen, cwd=copy.parent, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+    run = partial(subprocess.Popen, cwd=copy.parent, creationflags=_NO_WINDOW)
     deadline = time.monotonic() + dev_constants.SALVAGE_PROGRAM_TIMEOUT_S
+    errors = copy.with_name(_SALVAGE_ERRORS)
     try:
-        with run([*common, copy.name, ".recover"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as read:
+        with (
+            errors.open("wb") as said,
+            run(
+                [*common, copy.name, ".recover"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as read,
+        ):
             try:
-                with run([*common, *into], stdin=read.stdout, stdout=subprocess.DEVNULL) as load:
+                with run([*common, *into], stdin=read.stdout, stdout=subprocess.DEVNULL, stderr=said) as load:
                     read.stdout.close()  # so that the reader ends when the loader does
                     try:
                         load.wait(deadline - time.monotonic())
@@ -2103,6 +2169,8 @@ def _recover_with_program(copy: Path, out: Path) -> bool:
                 read.kill()
     except subprocess.TimeoutExpired:
         logger.warning("salvage: SQLite's program passed its time limit; using Python's reading")
+        if stopped is not None:
+            stopped.append("it passed its time limit")  # wording: owner, end of build
         return False
     except OSError as exc:
         logger.warning("salvage: SQLite's program could not be run (%s); using Python's reading", exc)
@@ -2114,6 +2182,9 @@ def _recover_with_program(copy: Path, out: Path) -> bool:
             load.returncode,
             cap,
         )
+        why = _why_unfinished([read.returncode, load.returncode], errors)
+        if why is not None and stopped is not None:
+            stopped.append(why)
         return False
     return _read_with_python(recovered, out)
 

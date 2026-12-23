@@ -7,12 +7,14 @@ run, and ``sleep`` is replaced, so no test waits, spawns or touches a running br
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -331,6 +333,7 @@ def test_a_killed_repair_leaves_the_note_and_the_next_one_finishes(
 
     assert {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR} == copies
     assert len(starts) == 1
+    assert "damage_not_found" not in [r["action"] for r in _rows(persona)], "what had begun is not looked at"
     _assert_restored(persona)
 
 
@@ -685,6 +688,7 @@ def test_a_passing_failure_beside_a_folder_in_the_way_is_retried(
         _make_db(persona / name)
     assert db_copy.copy_databases(persona)
     _damage(persona / "crystallizations.db")
+    _damage(persona / "data" / "works.db")
     _move_behind_a_link(persona, "data", tmp_path / "outside")
     _write_note(persona, ["data/works.db", "crystallizations.db"])
     _stage(monkeypatch, db_repair, "replace_file", 2, OSError("injected"))
@@ -694,6 +698,139 @@ def test_a_passing_failure_beside_a_folder_in_the_way_is_retried(
 
     assert seen == ["failed"] and _note(persona)["state"] == "cannot_be_read_or_fixed"
     assert _old_rows(persona / "crystallizations.db") == [("old",)] and starts == []
+
+
+# ---- the look before anything is changed (build answer B55) ------------------------------------------------------------------
+
+
+def _older_version_writes(persona: Path) -> None:
+    """Fifty memories as a version without the change log writes them: no counter and no log row moves."""
+    with closing(sqlite3.connect(persona / "memories.db", isolation_level=None)) as conn:
+        conn.execute("CREATE TEMP TABLE one AS SELECT * FROM memories LIMIT 1")
+        for i in range(50):
+            conn.execute("UPDATE one SET id = ?, content = ?", (f"m{i}", f"written by the older version {i}"))
+            conn.execute("INSERT INTO memories SELECT * FROM one")
+
+
+def _left_from_a_salvage(persona: Path) -> None:
+    (persona / dev_constants.SALVAGE_DIRNAME).mkdir()
+    (persona / "memories.db.restore.tmp").write_bytes(b"from a failed attempt")
+    body = {"question": "salvage", "answer": "yes", "files": []}
+    (persona / "question_request_0000000000001.json").write_text(json.dumps(body), encoding="utf-8")
+
+
+def _hebbian_gone_without_a_trace(persona: Path) -> None:
+    (persona / "hebbian.db").unlink()
+    (persona / "hebbian.db.bak1").unlink()
+    (persona / RECORD).unlink()
+    shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+
+
+@pytest.mark.parametrize(
+    "since",
+    [
+        pytest.param(lambda persona: None, id="healthy"),
+        pytest.param(_older_version_writes, id="written-by-an-older-version"),
+        pytest.param(_left_from_a_salvage, id="temps-and-a-waiting-answer-left"),
+        pytest.param(_hebbian_gone_without_a_trace, id="links-gone-and-nothing-says-there-were-any"),
+    ],
+)
+def test_a_note_whose_damage_is_gone_is_removed_and_nothing_is_moved(persona, starts, _no_real_stop, since):
+    _copied_persona(persona)
+    _write_note(persona)
+    since(persona)
+    before = _contents(persona)
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert _note(persona) is None and len(starts) == 1 and _contents(persona) == before
+    assert not (persona / dev_constants.DAMAGED_FILES_DIRNAME).exists()
+    assert [r["file"] for r in _rows(persona) if r["action"] == "damage_not_found"] == [NOTE]
+    assert not list(persona.glob("*.restore.tmp")) and not list(persona.glob("question_request*"))
+    assert not (persona / dev_constants.SALVAGE_DIRNAME).exists()
+
+
+def _held_by_a_writer(persona: Path, monkeypatch) -> Callable[[], None]:
+    holder = sqlite3.connect(persona / "works.db", isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    return holder.close
+
+
+def _held_on_windows(persona: Path, monkeypatch) -> Callable[[], None]:
+    """Windows gives SQLite a held file as "cannot open"; the plain read says who is to blame."""
+    refused = sqlite3.OperationalError("unable to open database file")
+    refused.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+    real = db_repair.check_database_file
+    monkeypatch.setattr(db_repair, "check_database_file", _fail_nth(real, 1, refused))
+    monkeypatch.setattr(db_repair, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
+    return lambda: None
+
+
+@pytest.mark.parametrize("hold", [_held_by_a_writer, _held_on_windows], ids=["busy", "cannot-open-on-windows"])
+def test_a_held_database_is_a_failed_attempt_and_is_not_replaced(persona, starts, _no_real_stop, monkeypatch, hold):
+    _make_db(persona / "works.db")
+    assert db_copy.copy_databases(persona)
+    with closing(sqlite3.connect(persona / "works.db")) as conn, conn:
+        conn.execute("INSERT INTO t VALUES ('since the copy')")
+    _write_note(persona, ["works.db"])
+    release = hold(persona, monkeypatch)
+    seen: list = []
+
+    def sleep(seconds: float) -> None:
+        seen.append((_note(persona)["state"], "begun" in _note(persona)))
+        release()
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert seen == [("failed", False)]
+    assert _old_rows(persona / "works.db") == [("old",), ("since the copy",)]
+    assert _note(persona) is None and len(starts) == 1 and not _kept(persona, "works.db")
+
+
+def test_the_note_says_begun_before_a_move_and_nothing_moves_when_it_cannot(persona, starts, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    monkeypatch.setattr(damage_note, "set_begun", _fail_nth(damage_note.set_begun, 1, OSError("no room")))
+    begun_at_move: list = []
+    real = db_repair.move_database_aside
+
+    def move(*args, **kwargs):
+        begun_at_move.append(_note(persona).get("begun"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(db_repair, "move_database_aside", move)
+    failed: list = []
+
+    def sleep(seconds: float) -> None:
+        failed.append(((persona / "memories.db").read_bytes() == GARBAGE, list(begun_at_move)))
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert failed == [(True, [])]
+    assert begun_at_move == [sorted(PAIR)] * 2
+    _assert_restored(persona)
+
+
+def test_a_group_that_is_back_leaves_the_note_and_is_not_restored_again(persona, starts, _no_real_stop, monkeypatch):
+    names = ["works.db", "crystallizations.db"]
+    for name in names:
+        _make_db(persona / name)
+    assert db_copy.copy_databases(persona)
+    for name in names:
+        _damage(persona / name)
+    _write_note(persona, names)
+    with monkeypatch.context() as patch:
+        _stage(patch, db_repair, "replace_file", 4, Killed())  # the second group's swap
+        with pytest.raises(Killed):
+            db_repair.run_repair(persona, sleep=_no_sleep)
+    assert _note(persona)["databases"] == ["crystallizations.db"]
+    _new_process()
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert len(_kept(persona, "works.db")) == 1, "the finished group is not restored again"
+    assert _note(persona) is None and len(starts) == 1
 
 
 def test_a_timed_retry_does_not_restore_a_restored_group_again(persona, starts, _no_real_stop, monkeypatch):

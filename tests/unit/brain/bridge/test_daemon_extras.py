@@ -654,6 +654,20 @@ def test_acquire_lock_succeeds_on_fresh_persona_dir(tmp_path: Path) -> None:
     assert (persona_dir / daemon.LOCKFILE).exists()
 
 
+def test_a_pid_that_cannot_be_written_leaves_no_lock_held(tmp_path: Path, monkeypatch) -> None:
+    def full_disk(*args):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon.os, "write", full_disk)
+        with pytest.raises(OSError, match="No space left"):
+            daemon.acquire_lock(tmp_path)
+
+    fd = daemon.acquire_lock(tmp_path)
+    assert fd is not None
+    daemon.release_lock(tmp_path, fd)
+
+
 def test_acquire_lock_content_is_irrelevant_only_the_os_lock_matters(
     tmp_path: Path,
 ) -> None:

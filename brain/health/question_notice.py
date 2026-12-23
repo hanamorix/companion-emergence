@@ -150,14 +150,35 @@ def record(persona_dir: Path, question: str, name: str, verb: str, detail: str) 
     )
 
 
-def offer(persona_dir: Path, question: str, name: str, why: str, **extra: str | None) -> None:
+def offer(
+    persona_dir: Path,
+    question: str,
+    name: str,
+    why: str,
+    *,
+    stands: Callable[[str], bool] | None = None,
+    **extra: str | None,
+) -> None:
     """Ask ``why`` about ``name``: a new entry at ``ask``, with its row. A file already listed is left as it is, and a dry run
-    writes nothing. ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
+    writes nothing. ``OSError`` or ``ValueError`` when the notice cannot be read or written.
+
+    ``stands``: one offer per finding. The entries of this question with the same ``found_at`` (not None) are of this finding;
+    when ``stands`` says so of one of them nothing changes, else the new offer takes their place, under their own name too."""
     if _muted.get():
         return
     made: list[str] = []
 
     def change(data: dict[str, Any]) -> None:
+        if stands is not None and extra.get("found_at") is not None:
+            same = [
+                other
+                for other, entry in data["files"].items()
+                if entry.get("question") == question and entry.get("found_at") == extra["found_at"]
+            ]
+            if any(stands(other) for other in same):
+                return
+            for other in same:
+                del data["files"][other]
         if name not in data["files"]:
             data["files"][name] = {"question": question, "state": ASK, "why": why, **extra}
             made.append(name)

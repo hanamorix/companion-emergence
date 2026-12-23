@@ -9,7 +9,7 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from brain import dev_constants
 from brain.emotion import vocab_heal_marker
@@ -176,30 +176,43 @@ def _create_missing(store: MemoryStore, plan: RestorePlan, unread: list[str] | N
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def offer_add_back(persona_dir: Path, stamp: str, copied: str, lost: str) -> None:
-    """Ask whether the memories of the kept-aside ``memories.db`` may be added back; written by the repair before the damage
-    note goes. ``stamp`` is the repair's kept-aside folder. With no kept ``memories.db`` there is nothing to add. A repair
-    that starts over (the same note) leaves the first offer, which names the folder that holds the damaged originals.
+class AddBack(NamedTuple):
+    """An offer to add back, as the repair holds it until it is written."""
 
-    Accepted edge (#838 8.7, P4): a repair killed between the swap and this write starts over from the copies; if it asks then,
-    its folder holds the restored database, not the damaged one."""
+    name: str  # the kept-aside folder of the damaged originals, persona-relative
+    why: str
+    found_at: str | None
+
+
+def add_back_offer(persona_dir: Path, stamp: str, copied: str, lost: str) -> AddBack:
+    """The offer to add the memories of the damaged ``memories.db`` back, made before the repair moves it, so its words hold
+    before and after the swap. ``stamp`` is the repair's kept-aside folder, ``copied`` the copy's time, ``lost`` why the
+    logged changes cannot be redone."""
     name = f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}"
-    if stat_path(persona_dir / name / "memories.db") is None:
-        return
     try:
         found_at = damage_note.read_note(persona_dir).get("found_at")
     except (OSError, ValueError):  # json-io: ok -- #838 spec 8.5: then this is taken for new damage
         found_at = None
-    listed = question_notice.read(persona_dir)["files"].values()
-    if found_at is not None and any(e.get("question") == question_notice.ADD_BACK and e.get("found_at") == found_at for e in listed):
-        return
     why = (  # wording: owner, end of build
-        f"The database was put back from the copy of {copied}, and the changes made after it could not be replayed ({lost}). "
+        f"The database is put back from the copy of {copied}: the changes made after it could not be redone ({lost}). "
         "What was saved after that time may be missing, more if the app was busy or off. Add back the newer memories from the "
         "kept damaged file? An added memory can carry damage that no check catches. "
         f"The damaged file is kept{until_words(name)}, and this question goes with it."
     )
-    question_notice.offer(persona_dir, question_notice.ADD_BACK, name, why, found_at=found_at)
+    return AddBack(name, why, found_at)
+
+
+def write_add_back(persona_dir: Path, offer: AddBack) -> None:
+    """Write ``offer`` into the question notice. One offer per finding: one that is there with its ``memories.db`` kept stays,
+    one whose folder holds none gives way. ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
+    question_notice.offer(
+        persona_dir,
+        question_notice.ADD_BACK,
+        offer.name,
+        offer.why,
+        stands=lambda name: stat_path(persona_dir / name / "memories.db") is not None,
+        found_at=offer.found_at,
+    )
 
 
 def look_add_back(persona_dir: Path, name: str, entry: dict[str, Any]) -> str | None:

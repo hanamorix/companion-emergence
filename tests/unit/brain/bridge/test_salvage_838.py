@@ -7,6 +7,7 @@ it is where the test is the user, so no test waits.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -164,17 +165,32 @@ def test_the_rows_that_come_back_are_the_original_s(tmp_path, monkeypatch, damag
     assert _query(out, "PRAGMA integrity_check") == [("ok",)]
 
 
+_STAND_IN = pytest.mark.skipif(sys.platform == "win32", reason="the stand-in program is a shell script")
+
+
+def _stand_in(folder: Path, does: str) -> Path:
+    program = folder / "stand-in-sqlite3"
+    program.write_text(f"#!/bin/sh\n{does}\n", encoding="utf-8")
+    program.chmod(0o755)
+    return program
+
+
+# why the program is said not to have finished (build answer B58); None: it is not said that way
 @pytest.mark.parametrize(
-    "program",
+    ("program", "why"),
     [
-        pytest.param("not-a-program", id="will-not-start"),
-        pytest.param(sys.executable, id="exits-with-an-error"),
-        pytest.param("timeout", id="time-limit", marks=_HAS_PROGRAM),
-        pytest.param("page-cap", id="page-cap", marks=_HAS_PROGRAM),
+        pytest.param("not-a-program", None, id="will-not-start"),
+        pytest.param(sys.executable, None, id="exits-with-an-error"),
+        pytest.param("timeout", "it passed its time limit", id="time-limit", marks=_HAS_PROGRAM),
+        pytest.param("page-cap", "it reached the limit on how much it may write", id="page-cap", marks=_HAS_PROGRAM),
+        pytest.param("kill -9 $$", "it was ended by signal 9", id="killed", marks=_STAND_IN),
+        pytest.param("kill -11 $$", "it was ended by signal 11", id="crashed", marks=_STAND_IN),
     ],
 )
-def test_a_program_that_cannot_be_used_leaves_python_s_reading(tmp_path, monkeypatch, program):
-    if program == "timeout":
+def test_a_program_that_cannot_be_used_leaves_python_s_reading(tmp_path, monkeypatch, program, why):
+    if program.startswith("kill"):
+        program = _stand_in(tmp_path, program)
+    elif program == "timeout":
         program = SQLITE3
         monkeypatch.setattr(dev_constants, "SALVAGE_PROGRAM_TIMEOUT_S", 0.0)
     elif program == "page-cap":  # its load stops at the cap
@@ -191,7 +207,32 @@ def test_a_program_that_cannot_be_used_leaves_python_s_reading(tmp_path, monkeyp
     workdir = tmp_path / "work"
     workdir.mkdir()
 
-    assert _query(sqlite_open.salvage_database(source, workdir), "SELECT * FROM m ORDER BY id") == original
+    stopped: list = []
+
+    assert _query(sqlite_open.salvage_database(source, workdir, stopped=stopped), "SELECT * FROM m ORDER BY id") == original
+    assert stopped == ([why] if why else [])
+
+
+@_STAND_IN
+@pytest.mark.parametrize("spoil", [None, "memories.db"], ids=["asked", "cannot-be-read"])
+def test_a_program_that_did_not_finish_is_said_in_the_question_or_the_notice(
+    persona, starts, _no_real_stop, monkeypatch, tmp_path, spoil
+):
+    _pair(persona)
+    _bad_index(persona / "memories.db", "idx_memories_domain")
+    if spoil:
+        _garbage(spoil)(persona)
+    program = _stand_in(tmp_path, "kill -9 $$")
+    monkeypatch.setattr(sqlite_open, "bundled_sqlite3", lambda: program)
+    _write_note(persona)
+
+    with contextlib.suppress(Killed):
+        db_repair.run_repair(persona, sleep=_user())
+
+    words = _note(persona)["words"]
+    assert _note(persona)["state"] == ("cannot_be_read_or_fixed" if spoil else "salvage_question")
+    said = "SQLite's recovery program did not finish reading memories.db (it was ended by signal 9)"
+    assert f"{said}, so the damaged file may hold more than was read." in words
 
 
 @pytest.mark.parametrize("reading", READINGS)
@@ -682,6 +723,8 @@ def test_a_hebbian_db_that_is_gone_gets_the_question_and_no_links(persona, start
         _run(persona / "hebbian.db", "CREATE TABLE t(x)", "DROP TABLE t")
     if copy:
         (persona / "hebbian.db.bak1").write_bytes(copy)
+    if not (log or record):  # nothing says that links were lost, so the look passes them: the memories are damaged too
+        _bad_index(persona / "memories.db", "idx_memories_domain")
 
     words = _ask(persona)
 
@@ -713,7 +756,6 @@ def _empty_damaged_memories(persona: Path) -> None:
         pytest.param(_empty_damaged_memories, None, None, id="no-memory-no-copy"),
         pytest.param(_no_memories_table, "garbage", None, id="no-table-copy-unreadable"),
         pytest.param(_garbage("memories.db"), "empty", "0 memories", id="the-kindled-had-none"),
-        pytest.param(lambda p: _run(p / "memories.db", "DELETE FROM memories"), None, "0 memories", id="sound-and-empty"),
     ],
 )
 def test_a_memories_db_that_gives_no_memory_counts_as_unreadable(persona, starts, _no_real_stop, live, copy, offered):

@@ -311,6 +311,7 @@ def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so
 def test_a_notice_without_the_kept_place_names_the_folder_and_no_day(persona, starts, _no_real_stop, monkeypatch):
     _remember(persona, "old")
     _copy(persona)
+    _damage(persona / "memories.db")  # not compared, so the finder's "older" stays
     damage_note.write_note(persona, list(PAIR), "test", older="memories.db")
     monkeypatch.setattr(damage_note, "set_older_kept", lambda *args: None)  # as a note that cannot be written leaves it
 
@@ -325,6 +326,7 @@ def test_a_repair_without_a_notice_still_ends(persona, starts, _no_real_stop, mo
     _remember(persona, "old")
     _copy(persona)
     unwritable = cause == "the-notice-cannot-be-written"
+    _damage(persona / "memories.db")
     damage_note.write_note(persona, list(PAIR), "test", older="memories.db" if unwritable else None)
     if unwritable:
 
