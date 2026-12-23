@@ -12,11 +12,12 @@ from unittest.mock import patch
 
 import pytest
 
+from brain import cli, dev_constants
 from brain.bridge import daemon, runner, state_file, stop_everything
 from brain.bridge import supervisor as supervisor_module
-from brain.health import db_copy, question_notice, unreadable
+from brain.health import damage_note, db_copy, question_notice, unreadable
 from brain.health.backup_zip import add_to_zip
-from brain.health.damage_note import noted_databases
+from brain.health.damage_note import noted_databases, write_note_once
 from brain.health.unreadable import answer_requests, run_unreadable_pass, start_look
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
@@ -200,6 +201,79 @@ def test_a_yes_that_fails_stays_no_for_that_start_and_tells_the_user_until_close
     assert question_notice.read(persona)["info"] == []
 
 
+@pytest.mark.parametrize("case", ["locked by a writer", "raises", "changes meanwhile"])
+def test_a_yes_that_cannot_be_carried_out_holds_nothing_else_up(persona, locked, monkeypatch, case):
+    stuck = _asked(persona, locked, "interests.json")
+    other = _asked(persona, locked, "persona_config.json")
+    _answer(persona, "yes", "interests.json", "persona_config.json")
+    monkeypatch.setattr(dev_constants, "SETTINGS_FILE_LOCK_WAIT_S", 0.2)
+    real_link = unreadable.link_aside
+
+    def link(path, *args):
+        if path == stuck:
+            if case == "raises":
+                raise RuntimeError("boom")
+            stuck.write_bytes(LIVE + b" ")  # another writer, after the first look at the file
+        return real_link(path, *args)
+
+    if case != "locked by a writer":
+        monkeypatch.setattr(unreadable, "link_aside", link)
+        answer_requests(persona)
+    else:
+        with file_lock(stuck):
+            answer_requests(persona)
+
+    assert other.read_bytes() == GOOD and _requests(persona) == []
+    assert _state(persona, "interests.json") == "no"
+    assert [entry["file"] for entry in question_notice.read(persona)["info"]] == ["interests.json"]
+
+
+@pytest.mark.parametrize("case", ["another database is noted", "the note cannot be written"])
+def test_a_yes_the_damage_note_cannot_take_counts_as_no(persona, monkeypatch, case):
+    _pair(persona, monkeypatch)
+    run_unreadable_pass(persona)
+    _answer(persona, "yes", "memories.db")
+    stops: list[object] = []
+    monkeypatch.setattr(stop_everything, "stop_for_damage", lambda *a: stops.append(a))
+
+    def full_disk(*_args):
+        raise OSError("disk full")
+
+    if case == "another database is noted":
+        write_note_once(persona, ["works.db"], "test")
+    else:
+        monkeypatch.setattr(damage_note, "write_note_once", full_disk)
+
+    answer_requests(persona)
+
+    assert stops == [] and _requests(persona) == []
+    assert _state(persona, "memories.db") == "no"
+    assert [entry["file"] for entry in question_notice.read(persona)["info"]] == ["memories.db"]
+
+
+def test_a_file_behind_a_linked_folder_is_not_asked_about_though_it_has_a_backup(persona, locked, tmp_path):
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    (persona / "active_conversations").symlink_to(elsewhere, target_is_directory=True)
+    _write(persona / "backups" / "active_conversations" / "s1.jsonl", GOOD)
+    _unreadable(persona, locked, "active_conversations/s1.jsonl")
+
+    run_unreadable_pass(persona)
+
+    assert _state(persona, "active_conversations/s1.jsonl") == "found_once"
+
+
+def test_a_dry_run_command_notes_nothing(persona, monkeypatch):
+    monkeypatch.setattr(cli, "offer_dry_run_repairs", lambda *_a: None)
+
+    def handler(_args):
+        question_notice.note(persona / "voice.md")
+        return 0
+
+    assert cli._offers_repair(handler)(SimpleNamespace(dry_run=True, persona="bob")) == 0
+    assert list(persona.iterdir()) == []
+
+
 def test_a_no_is_asked_again_at_a_start_and_a_gone_file_leaves(persona, locked):
     path = _asked(persona, locked)
     _answer(persona, "no", "persona_config.json")
@@ -371,7 +445,7 @@ def test_a_held_start_lock_leaves_the_look_to_its_holder(persona, monkeypatch):
     monkeypatch.setattr(unreadable, "run_unreadable_pass", lambda *a, **kw: pytest.fail("looked"))
     fd = daemon.acquire_lock(persona)
     try:
-        assert daemon._look_before_start(persona) is False
+        assert daemon._look_before_start(persona) is None
     finally:
         daemon.release_lock(persona, fd)
 

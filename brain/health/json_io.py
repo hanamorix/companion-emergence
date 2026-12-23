@@ -830,7 +830,8 @@ def read_json_walk(
     ``validate`` wins.
 
     The sanctioned read-only walk beside the heal path (:func:`_pick` serves the heal and rewrites the file; this does
-    not). Nothing is healed, quarantined, rotated or rewritten, no lock is taken, and nothing is created. For a reader
+    not). Nothing is healed, quarantined, rotated or rewritten and no lock of the file is taken; the one write is the question
+    notice, when the main file cannot be read. For a reader
     that must never touch a file another part owns, or that wants to know WHICH copy it got (a backup is older than the main
     file and its caller may need to catch it up). A copy that cannot be used (bad content, or an I/O fault such as a
     directory in place of the file) is skipped and reported through the throttled :func:`_report`; an absent copy is

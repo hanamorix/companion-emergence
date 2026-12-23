@@ -153,7 +153,7 @@ def read_energy_level(persona_dir: Path) -> float:
     Readers use this, not `load_or_recover` (which scans four log files on a miss). It reads through the same backup walk
     with the same validator as `load_or_recover` (main, then `.bak1`..`.bak3`), so on a corrupt main file the level and the
     lived age come from the same copy. Energy values are not part of that validator: a bad energy value never makes a copy
-    corrupt, it only gives the baseline. Keeps no copy of the file and writes nothing. No valid copy at all, or a field that
+    corrupt, it only gives the baseline. Keeps no copy of the file and writes nothing to it. No valid copy at all, or a field that
     is absent or not a finite number, gives the baseline.
     """
     walk = read_json_walk(persona_dir / STATE_FILENAME, expect=dict, validate=_validate_state_data)

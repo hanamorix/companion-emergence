@@ -142,8 +142,15 @@ def forget(path: Path, persona_dir: Path | None = None) -> None:
 
 
 def noted(persona_dir: Path) -> list[Path]:
-    """The files listed in the persona's notice and in the home's, sorted."""
-    return sorted(folder / name for folder in {Path(persona_dir), get_home()} for name in read(folder)["files"])
+    """The files listed in the persona's notice and in the home's, sorted. A notice that cannot be read is logged and lists
+    nothing, so that the other one is still looked at."""
+    found: list[Path] = []
+    for folder in {Path(persona_dir), get_home()}:
+        try:
+            found.extend(folder / name for name in read(folder)["files"])
+        except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: an unreadable notice is read again at the next look
+            logger.warning("the question notice of %s cannot be read (%s)", folder, exc)
+    return sorted(found)
 
 
 def requests(persona_dir: Path) -> list[tuple[Path, dict[str, Any]]]:

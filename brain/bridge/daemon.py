@@ -740,14 +740,14 @@ class BridgeReadiness:
     auth_token: str | None
 
 
-def _look_before_start(persona_dir: Path) -> bool:
-    """``start_look`` under the start lock, taken for the look alone; True when it was made. A lock that is held is a repair, a
-    rebuild or another start: that one, or the bridge, looks."""
+def _look_before_start(persona_dir: Path) -> bool | None:
+    """``start_look`` under the start lock, taken for the look alone; True when it was made. None when the lock is held (a repair,
+    a rebuild or another start): this start is refused then, before it reads anything."""
     from brain.health.unreadable import start_look
 
     fd = acquire_lock(persona_dir)
     if fd is None:
-        return False
+        return None
     try:
         return start_look(persona_dir)
     finally:
@@ -780,7 +780,10 @@ def cmd_start(args, *, out: dict | None = None) -> int:
     if running and getattr(args, "attach", False):
         return _refuse_already_running(persona_dir, out)
     # The look at the question notice comes before this command reads any of the kindled's files (#838 6.5, B29).
-    looked = not running and _look_before_start(persona_dir)
+    looked = False if running else _look_before_start(persona_dir)
+    if looked is None:
+        print(_LOCK_HELD_MSG, file=sys.stderr)
+        return 2
     needed = _rebuild_needed(persona_dir, running)
     if needed and running:
         stop_rc = _stop_for_rebuild(persona_dir, args)

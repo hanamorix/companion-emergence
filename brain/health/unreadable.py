@@ -63,7 +63,7 @@ from brain.paths import get_home
 from brain.utils import toml_io
 from brain.utils.atomic_write import save_bytes_atomic
 from brain.utils.damaged_files import link_aside, move_aside, relative_to_persona
-from brain.utils.file_lock import file_lock
+from brain.utils.file_lock import file_lock, locked_within
 from brain.utils.file_ops import (
     delete_file,
     list_dir,
@@ -288,7 +288,11 @@ def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Pa
     (``at_start``) every "no" is asked again, and no file is touched without a yes. One file's failure never stops the rest.
     """
     persona_dir = Path(persona_dir)
-    failed = answer_requests(persona_dir, at_start=at_start)
+    try:
+        failed = answer_requests(persona_dir, at_start=at_start)
+    except Exception:  # an answer that cannot be carried out must not stop the look
+        logger.exception("the answers of %s could not be carried out", persona_dir)
+        failed = set()
     if at_start:
         _ask_again(persona_dir, failed)
     offers: list[Path] = []
@@ -388,18 +392,24 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
         if name.endswith(".db"):
             databases.append(name)
             continue
-        why = _restore(persona_dir, path, FileClass.OFFER, wait=True)
+        try:
+            why = _restore(persona_dir, path, FileClass.OFFER, wait=True)
+        except Exception as exc:  # one file must not hold the other answers, or be asked about for ever
+            logger.exception("the replacement of %s failed", path)
+            why = f"it could not be replaced: {exc}"  # wording: owner, end of build
         if why is not None:
             _could_not(persona_dir, name, why)
             failed.add(name)
         _record_answer(persona_dir, name, "yes")
     stop = _note_databases(persona_dir, databases, failed)
-    for path, _request in waiting:
-        delete_file(path)
-    if stop and not at_start:
-        from brain.bridge import stop_everything
+    try:
+        for path, _request in waiting:
+            delete_file(path)
+    finally:  # the note is written: an answer that cannot be deleted must not keep the app from stopping
+        if stop and not at_start:
+            from brain.bridge import stop_everything
 
-        stop_everything.stop_for_damage(persona_dir, stop, "replace offer")  # does not return when this is the bridge
+            stop_everything.stop_for_damage(persona_dir, stop, "replace offer")  # does not return when this is the bridge
     return failed
 
 
@@ -422,7 +432,14 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
     if not noted:
         return []
     try:
-        damage_note.write_note_once(persona_dir, noted, "replace offer")
+        if not damage_note.write_note_once(persona_dir, noted, "replace offer"):
+            # a note was there already: only the databases it names are repaired by it
+            covered = set(damage_note.noted_databases(persona_dir))
+            for name in [n for n, group in wanted.items() if not set(group) <= covered]:
+                _could_not(persona_dir, name, "another database is being repaired")  # wording: owner, end of build
+                failed.add(name)
+                del wanted[name]
+            noted = sorted({database for group in wanted.values() for database in group})
     except (OSError, ValueError) as exc:
         for name in wanted:
             _could_not(persona_dir, name, f"the damage note could not be written: {exc}")  # wording: owner, end of build
@@ -496,15 +513,15 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
     """Whether each of ``names`` has a copy a restore could use (spec 6.5, 8.3): it passes the integrity check, and for the pair
     the pair record's size and counter match both copies."""
     record: dict = {}
-    if len(names) > 1:
-        record = read_json(
-            persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME,
-            default=dict,
-            recover=Recovery.HEAL,
-            expect=dict,
-            persona_dir=persona_dir,
-        )
     try:
+        if len(names) > 1:
+            record = read_json(
+                persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME,
+                default=dict,
+                recover=Recovery.HEAL,
+                expect=dict,
+                persona_dir=persona_dir,
+            )
         for name in names:
             copy = database_copy_path(persona_dir / name)
             found = stat_path(copy)
@@ -515,7 +532,7 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
                 entry = record.get(name)
                 if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy)):
                     return False
-    except (sqlite3.Error, OSError, BrainIntegrityError) as exc:
+    except (sqlite3.Error, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 spec 6.5: no usable copy, so no question
         logger.warning("a copy of %s cannot be used (%s)", names, exc)
         return False
     return True
@@ -635,7 +652,8 @@ def _newest_valid_backup(persona_dir: Path, path: Path) -> tuple[bytes, AnomalyA
         data, _sig = read_bytes_stat(copy)
         if _valid(path, data):
             return data, action, found.mode
-    zip_name = None if relative is None else _ZIPS.get(relative.parts[0])
+    # only a file directly in such a folder is in its zip (not the poison folder below the conversations)
+    zip_name = None if relative is None or len(relative.parts) != 2 else _ZIPS.get(relative.parts[0])
     if zip_name is None:
         return None
     data = read_member(
@@ -681,16 +699,25 @@ def _valid(path: Path, data: bytes) -> bool:
 
 def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool = False) -> str | None:
     """RESTORE, CLASS_C, REBUILD, and OFFER on a yes. Under the locks the file's writers take (``<name>.lock`` for an appender,
-    then ``<name>.heal.lock`` for a whole-file save), waiting only with ``wait``: else a busy file is left for the next pass. The
-    file is read once more inside the locks, and its stat key is checked again just before anything changes. The reason when
-    nothing could be put over it."""
-    with file_lock(path, blocking=wait) as appends:
-        if not appends:
-            return None
-        with file_lock(path.with_name(path.name + ".heal"), blocking=wait) as saves:
-            if not saves:
-                return None
+    then ``<name>.heal.lock`` for a whole-file save). Without ``wait`` a busy file is left for the next pass; with it the locks
+    are waited for a bounded time (a stuck holder must not hang a start) and ``LockTimeoutError`` is raised. The file is read
+    once more inside the locks, and its stat key is checked again just before anything changes. The reason when nothing could be
+    put over it."""
+    heal = path.with_name(path.name + ".heal")
+    if wait:
+        bound = dev_constants.SETTINGS_FILE_LOCK_WAIT_S  # the bound a bridge start already waits for a settings lock
+        with locked_within(path, bound), locked_within(heal, bound):
             done = _replace(persona_dir, path, file_class)
+    else:
+        with file_lock(path, blocking=False) as appends:
+            if not appends:
+                return None
+            with file_lock(heal, blocking=False) as saves:
+                if not saves:
+                    return None
+                done = _replace(persona_dir, path, file_class)
+    if done == _CHANGED:
+        return "it changed while it was being replaced"  # wording: owner, end of build
     if done is None:
         return None
     # Outside the locks: the alarm log may be the very file, and its append takes that lock.
@@ -714,9 +741,12 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool
     return None
 
 
-def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[AnomalyAction | None, Path, OSError] | None:
-    """The change itself, locks held. None: the file reads again, or changed, so nothing is done. A None action: nothing could be
-    put over it, the live file is as it was."""
+_CHANGED = "changed"
+
+
+def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[AnomalyAction | None, Path, OSError] | str | None:
+    """The change itself, locks held. None: the file reads again, so nothing is done. ``_CHANGED``: it changed meanwhile, so
+    nothing is done. A None action: nothing could be put over it, the live file is as it was."""
     before = stat_path(path)
     fault = read_fault(path)
     if before is None or fault is None:
@@ -729,13 +759,13 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
             return None, path, fault
         stamp = _filename_safe_timestamp(datetime.now(UTC))
         if _changed(path, before.key):
-            return None
+            return _CHANGED
         if backup is None:
             return "reset_to_default", move_aside(path, persona_dir, stamp), fault
         data, action, mode = backup
         kept = link_aside(path, persona_dir, stamp)  # the unreadable bytes stay, and the live path is never absent
         if _changed(path, before.key):
-            return None
+            return _CHANGED
         save_bytes_atomic(path, data, mode=mode)
         replaced = True
     except OSError as exc:
