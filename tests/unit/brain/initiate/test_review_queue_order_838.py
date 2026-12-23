@@ -127,11 +127,11 @@ def test_an_entry_the_review_cannot_use_is_reported_and_kept_and_the_others_are_
 
 def test_a_mark_survives_a_later_take_in_so_three_faults_send_nothing_twice(tmp_path, monkeypatch, decision, sent) -> None:
     _emit(tmp_path)
-    first = damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-01T00-00-00Z")
+    first = damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-01T00-00-00Z", flat=True)
     with monkeypatch.context() as held:
         held.setattr(emit, "delete_file", _full_disk)  # fault 1: the first file cannot be deleted
         emit.take_in_leftover_candidates(tmp_path)
-    damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-02T00-00-00Z")  # fault 2: moved again
+    damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-02T00-00-00Z", flat=True)  # fault 2: moved again
     real = emit.iter_jsonl_raw
 
     def first_unreadable(path, **kwargs):
@@ -284,8 +284,8 @@ def test_after_three_gate_failures_one_entry_that_fails_does_not_stop_the_others
 
 def test_a_twin_the_review_cannot_use_does_not_stand_in_for_a_set_aside_entry(tmp_path) -> None:
     _emit(tmp_path)
-    aside = damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-01T00-00-00Z")
-    row = json.loads(_lines(aside)[0]) | {"candidate_id": "unusable", "ts": 5}
+    aside = damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-01T00-00-00Z", flat=True)
+    row =json.loads(_lines(aside)[0]) | {"candidate_id": "unusable", "ts": 5}
     _queue(tmp_path).write_text(json.dumps(row) + "\n")
 
     emit.take_in_leftover_candidates(tmp_path)
@@ -296,9 +296,9 @@ def test_a_twin_the_review_cannot_use_does_not_stand_in_for_a_set_aside_entry(tm
 def test_of_two_entries_for_the_same_outreach_the_newer_one_stays(tmp_path, decision, sent) -> None:
     for stamp in ("2026-12-01T00-00-00Z", "2026-12-02T00-00-00Z"):
         _emit(tmp_path, candidate_id=stamp)
-        damaged_files.move_aside(_queue(tmp_path), tmp_path, stamp)
+        damaged_files.move_aside(_queue(tmp_path), tmp_path, stamp, flat=True)
 
     emit.take_in_leftover_candidates(tmp_path)
 
     assert [c.candidate_id for c in read_candidates(tmp_path)] == ["2026-12-02T00-00-00Z"]
-    assert list(tmp_path.glob("damaged_files/*/initiate_candidates.jsonl")) == []
+    assert list(tmp_path.glob("damaged_files/initiate_candidates.jsonl.*")) == []

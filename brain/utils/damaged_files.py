@@ -1,8 +1,9 @@
 """Where a repair keeps a damaged file aside, and which folders of a persona folder the file walks skip (#838, spec 5.1, 5.4).
 
 One function builds the path of a kept-aside file: ``<persona>/damaged_files/<stamp>/<the file's path relative to the
-persona folder>``; ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob, a damaged database set) and
-``link_aside`` the one that keeps a file aside WITHOUT moving it (a hard link, a copy where links are unsupported: the live path is
+persona folder>`` (a queue file that cannot be read gets no stamp folder: ``damaged_files/<name>.<stamp>``, read back by
+``queue_file_of``); ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob, a damaged database set, a
+queue file) and ``link_aside`` the one that keeps a file aside WITHOUT moving it (a hard link, a copy where links are unsupported: the live path is
 never absent). The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
 copy, a backup) are constants in ``brain.dev_constants`` (``DAMAGED_FILES_DIRNAME``, ``RECOVER_BACKUP_PREFIX``,
 ``BACKUPS_DIRNAME``), and ``is_skipped_dir_name`` is the one list the JSONL pass and the database walk read. Beside it,
@@ -19,6 +20,7 @@ from __future__ import annotations
 import enum
 import errno
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -75,8 +77,28 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
     return KeepAside.NONE if is_within_authorized(path, get_home()) else KeepAside.NOT_REPAIRED
 
 
-def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0) -> Path:
-    """The place ``path`` is kept aside at: ``persona_dir/damaged_files/<stamp>/<path relative to persona_dir>``.
+#: The queue files that are set aside straight into ``damaged_files/`` (#838 2.3).
+_QUEUE_FILENAMES = (
+    dev_constants.PENDING_QUEUE_FILENAME,
+    dev_constants.PENDING_PROCESSING_FILENAME,
+    dev_constants.PENDING_SETTLED_FILENAME,
+    dev_constants.OUTREACH_QUEUE_FILENAME,
+)
+
+
+def queue_file_of(filename: str) -> tuple[str, str] | None:
+    """``(the queue file's own name, its date)`` of a name in ``damaged_files/`` that a queue file was set aside under,
+    ``<name>.<stamp>``; None for any other name. The date is returned as written, without the ``-<n>`` of a taken name; it may
+    not be a stamp. The one reading of these names, for the mover's readers: the take-ins and the clean-up."""
+    for name in _QUEUE_FILENAMES:
+        if filename.startswith(f"{name}."):
+            return name, re.sub(r"(?<=Z)-\d+$", "", filename[len(name) + 1 :])
+    return None
+
+
+def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0, *, flat: bool = False) -> Path:
+    """The place ``path`` is kept aside at: ``persona_dir/damaged_files/<stamp>/<path relative to persona_dir>``, or with
+    ``flat`` (a queue file that cannot be read, #838 2.3) ``persona_dir/damaged_files/<file name>.<stamp>``.
 
     Makes the folders down to the file's parent and nothing else; the file itself is the caller's to link, copy or move.
     ``attempt`` > 0 appends ``-<attempt>`` to the file name, for a caller that loops on ``FileExistsError`` because the name
@@ -92,23 +114,25 @@ def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0)
     if attempt < 0:
         raise ValueError(f"attempt must not be negative: {attempt}")
     relative = relative_to_persona(persona_dir, path)
-    destination = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp / relative
+    folder = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
+    destination = folder / f"{relative.name}.{stamp}" if flat else folder / stamp / relative
     if attempt:
         destination = destination.with_name(f"{destination.name}-{attempt}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     return destination
 
 
-def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None) -> Path:
-    """Move ``path`` to ``kept_aside_path(persona_dir, path, stamp)`` with one atomic rename; a taken name gets ``-<n>``.
+def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None, flat: bool = False) -> Path:
+    """Move ``path`` to ``kept_aside_path(persona_dir, path, stamp, flat=flat)`` with one atomic rename; a taken name gets
+    ``-<n>``.
 
     ``source`` is the file moved when it is not ``path`` itself (a save's copy of the current file, kept under ``path``'s name).
 
     The one mover for a file that is moved, not linked, into ``damaged_files/``: json_io's corrupt backups, the shared save's
     damaged current file (``atomic_write``), a queue file that cannot be read (``brain.health.unreadable.move_queue_aside``), a
     damaged blob (``brain.health.blob_repair``) and the files of a damaged database set (``sqlite_open.move_database_aside``). The caller has run :func:`keep_aside_decision` and got ``PERSONA``, and holds whatever lock
-    its own repair needs: a name already taken in the stamp folder is skipped, so a clash with another event's folder is not
-    possible and a clash inside one event only happens for two files of one name. Raises ``FileNotFoundError`` when ``path`` is
+    its own repair needs: a name already taken is skipped, so a clash with another event's stamp folder is not possible and
+    a clash inside one event only happens for two files of one name (with ``flat``, one file name under one stamp). Raises ``FileNotFoundError`` when ``path`` is
     gone (another process moved it first; the caller decides what that means) and ``OSError`` for any other failure.
     The rename keeps whatever file is at ``path`` when it runs. Two movers of one path that overlap CAN BOTH succeed on Windows (seen in
     CI as two rows for one move; the likely mechanism, reasoned and not confirmed there: the rename opens the source and renames the
@@ -117,7 +141,7 @@ def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     does, ``dev_constants.DAMAGED_BLOB_MOVE_LOCK_NAME``).
     """
     for attempt in range(100):
-        target = kept_aside_path(persona_dir, path, stamp, attempt)
+        target = kept_aside_path(persona_dir, path, stamp, attempt, flat=flat)
         if os.path.lexists(target):
             continue
         replace_file(source or path, target)  # atomic-write: ok -- moves a damaged file (a corrupt backup, a damaged blob) aside into damaged_files/, a rename of a finished file (a repair), not a write
@@ -175,7 +199,7 @@ _FAIL_CLOSED_ROOT_FILES = frozenset(
         "forgotten_memories.jsonl",
         "removed_arcs.jsonl",
         "initiate_audit.jsonl",
-        "initiate_candidates.jsonl",
+        dev_constants.OUTREACH_QUEUE_FILENAME,
     }
 )
 _FAIL_CLOSED_FOLDERS = frozenset({"active_conversations", "archived_conversations"})

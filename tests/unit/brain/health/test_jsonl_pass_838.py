@@ -316,17 +316,15 @@ def test_c2b_the_fail_closed_names_are_the_names_their_owners_use():
     from brain.ingest.soul_queue import _SOUL_CANDIDATES_FILENAME
     from tests.source_tree import brain_sources
 
-    # the two initiate files are literals at their owners (no constant): tie the list to the owners' source text
-    sources = brain_sources()
-    assert '"initiate_audit.jsonl"' in sources["brain/initiate/audit.py"]
-    assert '"initiate_candidates.jsonl"' in sources["brain/initiate/emit.py"]
+    # the initiate audit file is a literal at its owner (no constant): tie the list to the owner's source text
+    assert '"initiate_audit.jsonl"' in brain_sources()["brain/initiate/audit.py"]
     for name in (
         _SOUL_CANDIDATES_FILENAME,
         _ARCHIVE_FILENAME,
         GRAVEYARD_FILENAME,
         REMOVED_ARCS_FILENAME,
         "initiate_audit.jsonl",
-        "initiate_candidates.jsonl",
+        dev_constants.OUTREACH_QUEUE_FILENAME,
     ):
         assert damaged_files.is_fail_closed_jsonl((name,)), name
     assert damaged_files.is_fail_closed_jsonl(("active_conversations", "s1.jsonl"))
