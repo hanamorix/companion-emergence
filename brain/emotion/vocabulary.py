@@ -1,8 +1,8 @@
 """Emotion vocabulary — the typed taxonomy + persona extension registry.
 
 Baseline: 30 emotions (12 core + 14 complex + 4 body) shipped with the framework.
-Personas extend via register() — typically via the persona-loader at
-engine startup, which reads `{persona_dir}/emotion_vocabulary.json`.
+A persona's own entries come from `{persona_dir}/emotion_vocabulary.json`. They are registered at start-up and again
+whenever the file changes, from any thread, and only by `vocabulary_file`, under its `_REGISTRY_LOCK` (#784).
 The 4 personal emotions the migrator still ships (emergence, anchor_pull,
 creative_hunger, freedom_ache) are per-persona. See spec 2026-04-25-vocabulary-split-design.md.
 
@@ -400,6 +400,9 @@ def register(emotion: Emotion) -> None:
 
     The entry keeps its own spelling (`Emotion.name`, the spelling in her vocabulary file); it is stored under the tidied form
     of that name, so `get` finds it by any spelling that tidies the same (#801 section 3).
+
+    The check and the insert are two steps, so the caller holds `vocabulary_file._REGISTRY_LOCK`, as for `replace_entry` and
+    `_unregister`. The lock is not taken here: it is not re-entrant, and the callers hold it over a whole sync or registry step.
 
     Raises ValueError if an emotion whose name tidies the same is already registered.
     """
