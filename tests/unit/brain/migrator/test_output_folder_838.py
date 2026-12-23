@@ -126,8 +126,16 @@ SPELLINGS = ("direct", "link", "dot_dot", "other_case")
 EVERY_WAY = [(source, force) for source in SOURCES for force in (True, False)]  # both imports, with and without --force
 
 
+_CASE_BLIND = pytest.mark.no_base_failure(reason="skipped on a disk that tells upper from lower case")
+
+
 @pytest.mark.parametrize(
-    "target,spelling", [(t, s) for t in TARGETS for s in SPELLINGS], ids=[f"{t}-{s}" for t in TARGETS for s in SPELLINGS]
+    "target,spelling",
+    [
+        pytest.param(t, s, marks=[_CASE_BLIND] if s == "other_case" else [], id=f"{t}-{s}")
+        for t in TARGETS
+        for s in SPELLINGS
+    ],
 )
 def test_a_kindleds_own_folder_is_refused(tmp_path, home, capsys, target, spelling):
     personas = home / "personas"
