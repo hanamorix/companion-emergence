@@ -9,18 +9,22 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from brain.bridge.provider import FakeProvider
 from brain.engines import research_recovery
 from brain.engines.consolidation import Decision, run_consolidation
-from brain.engines.research import ResearchFire, ResearchLog, build_research_memory
+from brain.engines.research import ResearchEngine, ResearchFire, ResearchLog, build_research_memory
 from brain.engines.research_notes import append_session_notes, notes_path
 from brain.memory.pending import PendingQueue
 from brain.memory.store import MemoryStore
+from brain.search.base import NoopWebSearcher
 
+DEFAULT_INTERESTS_PATH = Path(__file__).parents[4] / "brain" / "engines" / "default_interests.json"
 _PROMOTE_ALL = lambda _c, _ctx: Decision("new")  # noqa: E731
 _DROP_ALL = lambda _c, _ctx: Decision("duplicate")  # noqa: E731
 
@@ -611,3 +615,82 @@ def test_a_foreign_or_damaged_state_file_does_not_wedge_recovery(tmp_path, store
     _run_to_the_end(store)
     assert store.count() == len(fires)
     assert json.loads((tmp_path / research_recovery.STATE_FILE).read_text(encoding="utf-8"))["done"] is True
+
+
+# ---- a research run at the same time (`nell research` beside the supervisor's job, #604) -------------------------------------
+
+_LIVE_REPLY = "NOTES:\nnew findings\n\nMEMORY:\nA fresh session.\n\nVERDICT:\ncontinue"
+
+
+def _research_tick(persona_dir: Path, store: MemoryStore, during_session=lambda: None) -> ResearchFire:
+    """One real research tick; ``during_session`` runs inside its session model call, after it has read the log."""
+
+    class _Provider(FakeProvider):
+        def generate(self, prompt: str, *, system: str | None = None) -> str:
+            if "=== Your open interests ===" in prompt:
+                return '{"choice": "i1", "why": "curious"}'
+            during_session()
+            return _LIVE_REPLY
+
+    result = ResearchEngine(
+        store=store,
+        provider=_Provider(),
+        searcher=NoopWebSearcher(),
+        persona_name="Test",
+        persona_system_prompt="You are Test.",
+        interests_path=persona_dir / "interests.json",
+        research_log_path=persona_dir / "research_log.json",
+        default_interests_path=DEFAULT_INTERESTS_PATH,
+    ).run_tick(trigger="manual", days_since_human_override=5.0)
+    assert result.fired is not None
+    return result.fired
+
+
+def test_links_made_while_a_research_session_runs_survive_its_own_save(tmp_path, store):
+    (old,) = _build(tmp_path, {"i1": [(_fire("i1", 0), _INLINE)]})
+    new = _research_tick(tmp_path, store, during_session=lambda: research_recovery.run_recovery(tmp_path, store))
+    # Recovery is marked done, so a link lost here would never be made again.
+    assert research_recovery._load_state(tmp_path)["done"] is True
+    links = _log(tmp_path)
+    assert links[("i1", old.fired_at)] == research_recovery._memory_id(old)
+    assert len(links) == 2 and new.output_memory_id in links.values()
+
+
+def test_a_fire_logged_while_recovery_is_linking_is_not_overwritten(tmp_path, store, monkeypatch):
+    (old,) = _build(tmp_path, {"i1": [(_fire("i1", 0), _INLINE)]})
+    real_save = ResearchLog.save
+    linking = threading.Event()  # recovery has read the log and is about to save it
+    logged = threading.Event()  # the research tick has saved its fire
+    errors: list[BaseException] = []
+
+    def recover() -> None:
+        try:
+            own = MemoryStore(tmp_path / "memories.db")
+            try:
+                research_recovery.run_recovery(tmp_path, own)
+            finally:
+                own.close()
+        except BaseException as exc:  # noqa: BLE001 - shown by the assert below
+            errors.append(exc)
+
+    recovery = threading.Thread(target=recover, daemon=True)
+
+    def save(self, path, **kwargs):
+        if threading.current_thread() is recovery:
+            linking.set()
+            logged.wait(1.0)  # with the lock, the other save can't happen until this one is over
+        real_save(self, path, **kwargs)
+
+    monkeypatch.setattr(ResearchLog, "save", save)
+
+    def start_recovery() -> None:
+        recovery.start()
+        assert linking.wait(30)
+
+    new = _research_tick(tmp_path, store, during_session=start_recovery)
+    logged.set()
+    recovery.join(30)
+    assert not recovery.is_alive() and errors == []
+    links = _log(tmp_path)
+    assert new.output_memory_id in links.values(), "the research tick's own fire was overwritten"
+    assert links[("i1", old.fired_at)] == research_recovery._memory_id(old)
