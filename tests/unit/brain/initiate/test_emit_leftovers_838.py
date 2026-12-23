@@ -7,6 +7,7 @@ import contextlib
 import io
 import itertools
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -79,12 +80,40 @@ def _sent(persona: Path) -> list[str]:
 
 def _leftovers(persona: Path) -> list[Path]:
     """The queue files in ``damaged_files/``."""
-    return sorted(persona.glob("damaged_files/*/initiate_candidates.jsonl"))
+    return sorted(persona.glob("damaged_files/initiate_candidates.jsonl.*"))
 
 
 def _aside(persona: Path, stamp: str = "2026-12-01T00-00-00Z") -> Path:
-    """Move the queue into a stamp folder, as a fault would."""
-    return damaged_files.move_aside(_queue(persona), persona, stamp)
+    """Move the queue into ``damaged_files/``, as a fault would."""
+    return damaged_files.move_aside(_queue(persona), persona, stamp, flat=True)
+
+
+@pytest.mark.parametrize("folder", ["damaged_files/2026-12-01T00-00-00Z", "damaged_files"])
+def test_only_damaged_files_itself_unlistable_stops_the_review(tmp_path, monkeypatch, folder):
+    _emit(tmp_path, "a")
+    (tmp_path / "damaged_files" / "2026-12-01T00-00-00Z").mkdir(parents=True)
+    real = os.listdir
+
+    def listdir(path="."):
+        if Path(path) == tmp_path / folder:
+            raise PermissionError(13, "denied", str(path))
+        return real(path)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "listdir", listdir)
+        if folder == "damaged_files":
+            with pytest.raises(PermissionError):
+                _tick(tmp_path)
+            assert _sent(tmp_path) == []
+            (row,) = (tmp_path / "heartbeats.log.jsonl").read_text().splitlines()
+            assert json.loads(row)["anomalies"][0]["file"] == "damaged_files"
+        else:
+            _tick(tmp_path)
+            assert len(_sent(tmp_path)) == 1
+
+    _tick(tmp_path)
+
+    assert len(_sent(tmp_path)) == 1
 
 
 @pytest.mark.parametrize("met_by", ["emit", "review"])

@@ -14,9 +14,9 @@ reads it once more. Only if it still cannot be read does the file's class decide
 * ``LEAVE``: the engine's own files (its owner repairs them) and the live process records.
 
 The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
-write or the gate run that meets the fault moves the file into ``damaged_files/<stamp>/`` at once (:func:`move_queue_aside`) and
-goes on with a fresh one. The queue's own code takes it in from there once it reads; after 14 days the clean-up deletes it with
-its folder (owner S159).
+write or the gate run that meets the fault moves the file straight into ``damaged_files/``, under its own name with the date
+behind it (:func:`move_queue_aside`), and goes on with a fresh one. The queue's own code takes it in from there once it reads;
+one that still cannot be read after 14 days is deleted by the clean-up (owner S159).
 
 A path in no list is left as it is and reported. The lists are 2.4's placements; ``CLASS_C`` is apart from ``RESTORE`` only because
 2.4 places them differently. Patterns are relative to the persona folder (to the home for ``HOME_FILES``), ``*`` within one name.
@@ -60,11 +60,11 @@ from brain.health.blob_repair import name_sha
 from brain.health.integrity_retry import TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
 from brain.health.json_io import BadContentError, Recovery, parse_json_bytes, read_json
 from brain.health.jsonl_reader import classify_line
-from brain.health.report import report_anomaly, report_io_fault
+from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.paths import get_home
 from brain.utils import toml_io
 from brain.utils.atomic_write import save_bytes_atomic
-from brain.utils.damaged_files import link_aside, move_aside, relative_to_persona
+from brain.utils.damaged_files import link_aside, move_aside, queue_file_of, relative_to_persona
 from brain.utils.file_lock import file_lock, locked_within
 from brain.utils.file_ops import (
     delete_file,
@@ -158,7 +158,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "consolidation_archive.jsonl",
             "pending_candidates*.jsonl",  # queued memories and writes that nothing can make again
             "pending_writes/*.json",
-            "initiate_candidates.jsonl",  # the queue of reach-outs not yet reviewed
+            dev_constants.OUTREACH_QUEUE_FILENAME,  # the queue of reach-outs not yet reviewed
             "monologue_digest.jsonl",  # the Feed's inner-monologue entries
             "consolidation_quarantine.jsonl",  # the only copy of the candidates the gate set aside
         ),
@@ -797,29 +797,24 @@ def _reset(path: Path) -> None:
 
 
 def queue_leftovers(live: Path) -> list[Path]:
-    """The files moved into ``damaged_files/`` from the queue file ``live``, oldest stamp folder first. A name the mover had to
-    suffix (``<name>-<n>``) counts. A folder that cannot be listed raises: read as empty, it could hide the half of a pair.
+    """The files moved into ``damaged_files/`` from the queue file ``live``, oldest date first. Only ``damaged_files/`` itself
+    is listed. When it cannot be, one alarm row names it and the error is raised: read as empty, it could hide half of a pair.
 
-    Accepted edge (#838 2.3, P4): so one stamp folder that cannot be listed, whatever it holds, fails every gate run and
-    outreach review until it can be listed or the clean-up takes it; nothing is lost meanwhile."""
+    Accepted edge (#838 2.3, P4): while ``damaged_files/`` cannot be listed, every gate run and outreach review stops and tries
+    again next time (the two small jobs that run with the review stand still with it). No memory is lost; no message is
+    reviewed or sent, and once 6 wait, new ones of some kinds are refused, as always at 6. The app makes this folder itself,
+    and no such case has been reported."""
     folder = live.parent / dev_constants.DAMAGED_FILES_DIRNAME
-    return [
-        folder / stamp / name
-        for stamp in list_dir(folder)
-        if (found := stat_path(folder / stamp)) is not None and found.is_dir
-        for name in list_dir(folder / stamp)
-        if name.startswith(live.name)
-    ]
+    with reporting_io_fault(live.parent, folder):
+        names = list_dir(folder)
+    found = [(queued[1], folder / name) for name in names if (queued := queue_file_of(name)) and queued[0] == live.name]
+    return [path for _date, path in sorted(found)]
 
 
 def move_queue_aside(persona_dir: Path, files: Sequence[Path]) -> bool:
-    """Move queue files that belong together into one ``damaged_files/`` stamp folder when any of them cannot be read (2.3).
+    """Move queue files that belong together into ``damaged_files/``, under one date, when any of them cannot be read (2.3).
     The caller holds the queue's lock. True: nothing unreadable is left under a live name. False: a move failed (reported), and
-    the ones already moved are moved back where that works.
-
-    Accepted edges (#838 2.3, P4): the 14-day clean-up deletes the folder by its stamp's age alone (owner S159), so a file
-    that could be read again but that no run took in by then (the app was closed) is lost with its entries; a failed move
-    leaves the empty stamp folder, which the clean-up takes."""
+    the ones already moved are moved back where that works."""
     faults = {path: fault for path in files if (fault := read_fault(path)) is not None}
     if not faults:
         return True
@@ -833,7 +828,7 @@ def move_queue_aside(persona_dir: Path, files: Sequence[Path]) -> bool:
         if stat_path(path) is None:
             continue
         try:
-            aside = move_aside(path, persona_dir, stamp)
+            aside = move_aside(path, persona_dir, stamp, flat=True)
         except OSError as exc:
             report_io_fault(persona_dir, path, exc)
             for live, gone in moved:

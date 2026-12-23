@@ -293,15 +293,32 @@ def _long_conversation(persona: Path, path: str) -> tuple[dict, ...]:
     return rows
 
 
-@pytest.mark.parametrize("path", PATHS)
-def test_a_path_leaves_a_conversation_it_cannot_judge(persona: Path, path: str) -> None:
+def _folders_stat_as_on_windows(monkeypatch, empty_file: Path) -> None:
+    """A folder has size 0, and one made next to ``empty_file`` may carry its modified time."""
+    real, written = daily_copy.stat_path, empty_file.stat().st_mtime_ns
+
+    def stat(path):
+        st = real(path)
+        return st._replace(size=0, mtime_ns=written) if st is not None and st.is_dir else st
+
+    monkeypatch.setattr(daily_copy, "stat_path", stat)
+
+
+# The paths that delete an emptied buffer.
+EMPTIED = {"ghost": PATHS["ghost"], "close-emptied": _close}
+
+
+@pytest.mark.parametrize("path", [*PATHS, "close-emptied"])
+def test_a_path_leaves_a_conversation_it_cannot_judge(persona: Path, monkeypatch, path: str) -> None:
     rows = _long_conversation(persona, path)
-    if path == "ghost":
+    if path in EMPTIED:
         rows = ()
         _write(persona)
     unreadable = _copy_folder(persona)  # only the daily step reads the copy: nothing else stops the path
+    if path in EMPTIED:  # an empty buffer and a folder can look alike to a stat
+        _folders_stat_as_on_windows(monkeypatch, _buffer(persona))
 
-    PATHS[path](persona)
+    (PATHS | EMPTIED)[path](persona)
 
     assert _buffer(persona).read_bytes() == _body(*rows)
     assert list_active_sessions(persona) == [SID]
@@ -348,14 +365,22 @@ def test_a_conversation_folder_linked_elsewhere_is_backed_up_and_shortened(
     assert (persona / dev_constants.BACKUPS_DIRNAME / folder).is_dir()
 
 
-@pytest.mark.parametrize("cause", ["live", "copy", "segment", "pointer", "successor", "folder", "file-over-busy"])
-def test_what_cannot_be_told_is_not_now_and_names_the_file(persona: Path, cause: str) -> None:
+@pytest.mark.parametrize(
+    "cause", ["live", "live-beside-an-empty-copy", "copy", "segment", "pointer", "successor", "folder", "file-over-busy"]
+)
+def test_what_cannot_be_told_is_not_now_and_names_the_file(persona: Path, monkeypatch, cause: str) -> None:
     _write(persona, ONE, TWO)
     run_daily_copies(persona)
     copy = persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl"
     if cause == "live":
         _buffer(persona).unlink()
         _buffer(persona).mkdir()
+        fault = f"active_conversations/{SID}.jsonl"
+    elif cause == "live-beside-an-empty-copy":
+        copy.write_bytes(b"")
+        _buffer(persona).unlink()
+        _buffer(persona).mkdir()
+        _folders_stat_as_on_windows(monkeypatch, copy)
         fault = f"active_conversations/{SID}.jsonl"
     elif cause == "copy":
         _write(persona, ONE)
@@ -656,17 +681,21 @@ def test_a_step_that_rewrites_or_deletes_a_buffer_keeps_its_damaged_lines(person
         (_body(b"{torn"), True, True, True),
         (b"", True, True, False),
         (b"", False, False, True),
+        (b"", "a-folder", True, False),  # the daily step's to report: not due at every idle pass
     ],
-    ids=["every-line-damaged", "emptied", "really-empty"],
+    ids=["every-line-damaged", "emptied", "really-empty", "a-folder-for-a-copy"],
 )
-def test_the_ghost_clean_up_deletes_only_a_really_empty_buffer(persona: Path, left, copied, stays, work) -> None:
-    if copied:
+def test_the_ghost_clean_up_deletes_only_a_really_empty_buffer(persona: Path, monkeypatch, left, copied, stays, work) -> None:
+    if copied is True:
         _write(persona, ONE)
         run_daily_copies(persona)
     _buffer(persona).write_bytes(left)
+    if copied == "a-folder":
+        _copy_folder(persona)
+        _folders_stat_as_on_windows(monkeypatch, _buffer(persona))
 
     assert supervisor._snapshot_has_work(persona) is work
     _delete_ghost_buffer(persona, SID)
 
     assert _buffer(persona).exists() is stays
-    assert (persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl").exists() is copied
+    assert (persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl").exists() is bool(copied)

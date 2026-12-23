@@ -166,9 +166,17 @@ REBUILD_NOTICE_FILENAME: str = "rebuild_notice.json"
 COMMAND_RUNS_DIRNAME: str = "command_runs"
 # Folders of the PERSONA directory that hold copies that look live (a kept-aside database set, a plain `.jsonl` copy, a backup),
 # so the JSONL pass and the database walk skip them (#838 spec 5.1, 5.4; `brain.utils.damaged_files`). `damaged_files` holds one
-# subfolder per repair event; `recover-backup-<ts>` is what `nell recover` makes before it restores (a prefix, kept lower case:
-# `is_skipped_dir_name` compares a folded name with it); `backups` holds the daily and weekly copies (#838 spec 7.8).
+# subfolder per repair event and, straight in it, the queue files that could not be read (below); `recover-backup-<ts>` is what
+# `nell recover` makes before it restores (a prefix, kept lower case: `is_skipped_dir_name` compares a folded name with it);
+# `backups` holds the daily and weekly copies (#838 spec 7.8).
 DAMAGED_FILES_DIRNAME: str = "damaged_files"
+# The files of the two queues, at the persona root: the memories waiting for the gate (with the batch a gate run has claimed and
+# its marks) and the reach-outs not yet reviewed. One that cannot be read is moved straight into `damaged_files/`, under its own
+# name with the date behind it (#838 2.3; `brain.utils.damaged_files.queue_file_of` reads such a name).
+PENDING_QUEUE_FILENAME: str = "pending_candidates.jsonl"
+PENDING_PROCESSING_FILENAME: str = "pending_candidates.processing.jsonl"
+PENDING_SETTLED_FILENAME: str = "pending_candidates.settled.jsonl"
+OUTREACH_QUEUE_FILENAME: str = "initiate_candidates.jsonl"
 # The folder of the change logs of `memories.db` and `hebbian.db`, one SQLite file each, and nothing else (#838 spec 8.4,
 # `brain.utils.sqlite_open`). `is_skipped_dir_name` compares a folded name with it, so it is kept lower case.
 CHANGE_LOG_DIRNAME: str = "change_log"

@@ -439,7 +439,8 @@ def _load_archive(archive: Path) -> _Archive:
     added = 0
     for backup in _backups(archive):
         st = stat_path(backup)  # an I/O fault on a backup is not damage (2.3): it raises, and nothing is repaired from an older copy
-        if st is None or st.size == 0:
+        # Only a file can be an empty copy: Windows gives a folder size 0, and what cannot be read is not empty (2.3).
+        if st is None or (st.is_file and st.size == 0):
             continue
         copy = _read_stream(backup, gz=True)
         if copy.error is not None:
