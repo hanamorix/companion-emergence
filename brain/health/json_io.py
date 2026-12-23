@@ -2143,8 +2143,8 @@ def append_text(
 ) -> int | None:
     """Append ``text`` (encoded as UTF-8) to a text file in ONE write; return the bytes written, or None if nothing was.
 
-    The text counterpart of :func:`append_jsonl`, for append-only files that are not JSONL (``draft_space.md``, the
-    CLI crash log) (#781). Same lock, torn-tail newline, fsync and ``on_error`` rules: an unclean machine stop can
+    The text counterpart of :func:`append_jsonl`, for append-only files that are not JSONL (the CLI crash log) (#781).
+    Same lock, torn-tail newline, fsync and ``on_error`` rules: an unclean machine stop can
     leave a just-appended block as NUL bytes (#618), so appends are fsynced unless the caller passes ``fsync=False``
     with a ``# fsync off:`` comment giving the reason.
     """
