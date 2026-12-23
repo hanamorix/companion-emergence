@@ -818,15 +818,23 @@ pub struct DamageNotices {
     pub info: Vec<QuestionInfo>,
 }
 
+/// The shared listing of a folder the app only reads: the names in it, none when it cannot be listed.
+fn names_in(dir: &std::path::Path) -> impl Iterator<Item = String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+}
+
 /// The files the waiting answer files name, as (those with a yes or a no, those with a close).
 fn waiting_answers(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
     let (mut answered, mut closed) = (Vec::new(), Vec::new());
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for name in names_in(dir) {
         if !(name.starts_with(QUESTION_REQUEST_PREFIX) && name.ends_with(".json")) {
             continue;
         }
-        let Ok(Some(raw)) = read_if_present(&entry.path()) else { continue };
+        let Ok(Some(raw)) = read_if_present(&dir.join(&name)) else { continue };
         let request: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
         if request["question"] != "replace" {
             continue;

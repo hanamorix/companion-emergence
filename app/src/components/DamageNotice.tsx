@@ -11,6 +11,8 @@
  * Accepted edges (P4): when the repair process is killed with the window open, the damage note stays and so does its notice,
  * until the next start, command or opening of the window starts the repair again (spec 8.5, 8.7). A yes pressed while a
  * start is still running that then fails leaves its answer for the next start (Retry); the question stays closed until then.
+ * An answer that cannot be written (a full or failing disk) is only logged and the question stays, so the press can be made
+ * again; a start after a yes that fails is logged too, and the answer waits for the next start.
  */
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";

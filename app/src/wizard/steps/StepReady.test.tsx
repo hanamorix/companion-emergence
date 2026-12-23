@@ -19,9 +19,14 @@ vi.mock("../../appConfig", () => ({
 vi.mock("../../bridge", () => ({
   fetchPersonaState: (...args: unknown[]) => fetchPersonaState(...args),
 }));
-const readDamageNote = vi.fn(async (): Promise<{ databases: string[] } | null> => null);
+const readDamageNotices = vi.fn(async () => ({
+  damage: null as { databases: string[] } | null,
+  ask: [] as string[],
+  info: [] as { file: string; why: string }[],
+}));
 vi.mock("../../lib/damageNote", () => ({
-  readDamageNote: () => readDamageNote(),
+  NO_NOTICES: { damage: null, ask: [], info: [] },
+  readDamageNotices: () => readDamageNotices(),
   damageNoticeMessage: () => "repairing",
 }));
 // WizardShell pulls in nothing else dangerous — no mock needed.
@@ -96,7 +101,7 @@ describe("StepReady (P2-11 + P4-2)", () => {
 
   it("(#838) shows the repair notice while the start waits, and a long repair is not a state timeout", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    readDamageNote.mockResolvedValueOnce({ databases: ["memories.db"] });
+    readDamageNotices.mockResolvedValueOnce({ damage: { databases: ["memories.db"] }, ask: [], info: [] });
     let repaired: () => void = () => undefined;
     ensureBridgeRunning.mockReturnValue(new Promise<void>((r) => (repaired = r)));
     fetchPersonaState.mockResolvedValue(freshState({}));
