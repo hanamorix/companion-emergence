@@ -48,9 +48,7 @@ def extract_crystallizations_from_og(
     that's an anomaly.
     """
     # RAISE: a missing file is ([], []); a damaged, non-object or unreadable one raises and is left as it is.
-    data = read_json(
-        og_data_dir / "nell_soul.json", default=dict, recover=Recovery.RAISE, expect=dict
-    )  # json-io: ok -- 3.12 (migration source)
+    data = read_json(og_data_dir / "nell_soul.json", default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
     if not data:
         return [], []
 
