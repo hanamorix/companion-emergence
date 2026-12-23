@@ -11,7 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { fetchHealth, resetBridgeCredentialCache } from "./bridge";
 import { alongside, waitForHealth, type EngineProgressCallback } from "./lib/engineProgress";
 import { HEALTH_WAIT_MS, STATUS_POLL_MS } from "./lib/requestTimeout";
-import { readDamageNote } from "./lib/damageNote";
+import { CANNOT_FIX, readDamageNote } from "./lib/damageNote";
 import { errString } from "./lib/errString";
 
 export interface AppConfig {
@@ -121,12 +121,18 @@ async function awaitStartedBridge(persona: string, onProgress?: EngineProgressCa
 
 /** Return once the bridge answers; throw `failure` (the start's error) when it does not. While the damage note exists only
  *  the note is read, with no time limit: the repair waits without one, removes the note and then starts the bridge (#838
- *  spec 8.7). The note is read again after a wait that failed, so damage found during it is waited for too. A note that
- *  cannot be looked at is waited for the same way; no repair runs for it, so once it can be read the start's error follows
- *  unless something else has started the bridge. */
+ *  spec 8.7). A note that says "cannot be read or fixed" ends the wait with `failure`, since that repair has ended. The note is
+ *  read again after a wait that failed, so damage found during it is waited for too. A note that cannot be looked at is
+ *  waited for the same way; no repair runs for it, so once it can be read the start's error follows unless something else
+ *  has started the bridge. */
 async function awaitBridgeAfter(persona: string, failure: unknown, onProgress?: EngineProgressCallback): Promise<void> {
   for (;;) {
-    while (await readDamageNote(persona)) await new Promise<void>((r) => setTimeout(r, STATUS_POLL_MS));
+    while (await readDamageNote(persona)) {
+      await new Promise<void>((r) => setTimeout(r, STATUS_POLL_MS));
+      // Looked at after the wait, so that the repair a Retry starts has a moment to replace the state an earlier one left.
+      // Accepted edge (P4): a repair that takes longer to say so shows the error once more; the next Retry waits.
+      if ((await readDamageNote(persona))?.state === CANNOT_FIX) throw failure;
+    }
     if (await awaitStartedBridge(persona, onProgress)) return;
     if (!(await readDamageNote(persona))) throw failure;
   }

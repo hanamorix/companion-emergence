@@ -89,8 +89,6 @@ _DATABASE_ACTIONS = frozenset(
         "salvage_offered",
         "salvage_agreed",
         "restored_without_replay",
-        "add_back_offered",
-        "add_back_answered",
         "rebuildable_put_back",
         "rebuildable_rebuilt",
         "database_unfixable",
@@ -100,7 +98,7 @@ _DATABASE_ACTIONS = frozenset(
 # The one table of which actions may go with which kind (#838 spec 6.1, "their legal pairs"). `brain.health.report` warns about a row
 # whose pair is not here and still writes it, so a naming slip never loses a row; a test pins this table to the two Literals above.
 # The alarm's other rules apply to every kind (`alarm.py`): a kind of `sqlite_integrity_fail` fires it on ONE row, so every database action
-# (an offer or an answer too) is an alarm until acknowledged; `reset_to_default` on an identity file fires it on one row; six rows of any
+# (the salvage's offer and agreement too) is an alarm until acknowledged; `reset_to_default` on an identity file fires it on one row; six rows of any
 # kind for one file inside seven days fire it; an acknowledgement names a file, so it clears every kind of that file's name.
 LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
@@ -117,6 +115,8 @@ LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
                 "reset_to_default",
                 "replace_offered",
                 "replace_answered",
+                "add_back_offered",  # an offer, not a fault: the restore's own rows raise the database's alarm
+                "add_back_answered",
                 "kept_aside",  # the tuned judge rebuilt after a lasting fault (3.10)
             }
         ),

@@ -15,6 +15,7 @@ import pytest
 from brain.bridge import db_repair
 from brain.chat.voice import DEFAULT_VOICE_TEMPLATE, load_voice
 from brain.health import question_notice, unreadable
+from brain.health.alarm import compute_pending_alarms
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from tests.unit.brain.bridge.test_db_repair_838 import (
@@ -212,6 +213,17 @@ def _pair(folder: Path, memories: dict[str, str], links: list[tuple[str, str, fl
     with closing(HebbianMatrix(folder / "hebbian.db")) as hebbian:
         for a, b, weight in links:
             hebbian.ensure_edge(a, b, weight)
+
+
+def test_an_offer_and_a_late_answer_name_the_database_and_raise_no_alarm(persona):
+    name = "damaged_files/20261223T000000.000000Z"
+    _pair(persona / name, {"a": "good"}, [])
+
+    question_notice.offer(persona, "add_back", name, "why")
+    _press(persona, "add_back", "no", name)
+
+    assert _rows(persona) == [("memories.db", "io_fault", f"add_back_{verb}") for verb in ("offered", "answered")]
+    assert compute_pending_alarms(persona) == []
 
 
 def test_a_yes_adds_only_and_holds_link_weights_to_their_range(persona, monkeypatch):

@@ -825,6 +825,9 @@ def open_store_connection(
             _refuse_or_record(path, dry_refuse=dry_refuse)
         try:
             present = covered and look_before_connect(path, caller, dry_refuse)
+            if dry_reads is not None and covered and not present:
+                # A dry run writes nothing (spec 3.6): it makes no database. The store reads an empty one in memory.
+                return open_store_connection(":memory:", caller=caller, integrity_check=False, profile=profile, setup=setup)
             before = _file_id(path) if covered and os.name != "nt" else None
             if present and dry_refuse is not None:
                 _dry_run_check(path, caller, integrity_check, dry_refuse)
@@ -878,7 +881,7 @@ def _set_up(
         if profile.busy_timeout_s is not None:
             conn.execute(f"PRAGMA busy_timeout = {int(profile.busy_timeout_s * 1000)}")
         if recording:
-            _start_change_recording(conn, Path(db_path), caller=caller, dry_reads=dry_reads)
+            recording = _start_change_recording(conn, Path(db_path), caller=caller, dry_reads=dry_reads)
             installed_for = _schema_version(conn)
         if setup is not None:
             setup(conn)
@@ -1054,8 +1057,10 @@ def _log_lock_fault(conn: sqlite3.Connection) -> Exception | None:
 
 def _start_change_recording(
     conn: sqlite3.Connection, db_path: Path, *, caller: str, dry_reads: DryRunReads | None
-) -> None:
-    """Attach the database's change log, compare the two (before this connection writes anything) and install the triggers.
+) -> bool:
+    """Attach the database's change log, compare the two (before this connection writes anything) and install the triggers;
+    False when none were installed, which is a ``--dry-run`` command's open of a database with no log or no counter: it writes
+    nothing (spec 3.6, 8.6), so it makes neither, and still compares.
 
     A database that lost committed changes is handed to the repair and the open refused, before anything is written to it (spec
     8.6). One that is ahead by more than one, on a connection that records, makes the hourly copy due.
@@ -1070,17 +1075,25 @@ def _start_change_recording(
     except integrity_retry.DATABASE_FAULTS as exc:
         _report_database(db_path, exc, "the open fails")
         raise
-    _attach_log(conn, db_path, move_unusable=dry_reads is None)
     log_path = _change_log_path(db_path)
+    try:
+        log_there = dry_reads is None or stat_path(log_path) is not None
+    except OSError:  # it cannot be told: a dry run then attaches nothing, so nothing can be made
+        log_there = False
+    if log_there:
+        _attach_log(conn, db_path, move_unusable=dry_reads is None)
     finding = _compare_change_counter(conn, db_path, log_path, dry_reads=dry_reads)
     if finding in _LOST_CHANGES:
         _hand_over(conn, db_path, finding, finder=caller, dry_reads=dry_reads)
+    if dry_reads is not None and not (log_there and _has_counter(conn)):
+        return False
     short = finding == "log_behind" and dry_reads is None  # a dry run writes no row and makes no copy due
     if short:
         _report_log_behind(db_path, log_path)
     _install_change_recording(conn, db_path, dry_reads=dry_reads)
     if short and _attached_log(conn) is not None:
         _make_copy_due(db_path.parent)
+    return True
 
 
 def _hand_over(

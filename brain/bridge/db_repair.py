@@ -27,8 +27,9 @@ to be complete, which is how a note that can no longer be read is rebuilt.
 Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
 - a second repair process spawned while the first was still waiting keeps waiting until the note is gone;
-- a note that names several groups restores the good ones again at each attempt made while another one stays (no verified
-  copy, or a folder in the way), and keeps another set of files each time;
+- a note that names several groups restores the good ones again at each repair process started while another one stays (no
+  verified copy, a folder in the way, or a failure; the window's watchdog starts one too when it restarts a crashed bridge),
+  and keeps another set of files each time; its own retries do not;
 - a repair that replayed nothing, killed after both renames and before the logs are kept aside, together with a note that no
   longer parses, leaves the old logs, and the next open finds the database behind its log and repairs it once more;
 - a process whose run record could not be written is neither ended nor waited for (S39).
@@ -179,9 +180,10 @@ def _repair(persona_dir: Path, sleep: Callable[[float], None]) -> bool:
     """Restore and remove the note; True when the app is to be started. Failed attempts are retried here, the lock held."""
     failures = 0
     stamp = _filename_safe_timestamp(datetime.now(UTC))  # one kept-aside folder for this repair, however often it tries
+    restored: set[str] = set()  # the databases already put back, which a retry leaves as they are
     while _note_there(persona_dir, if_unseen=True):
         try:
-            return _attempt(persona_dir, stamp)
+            return _attempt(persona_dir, stamp, restored)
         except Exception as exc:  # noqa: BLE001 - whatever failed, the app stays stopped and the repair tries again
             logger.error("repair of %s failed: %s", persona_dir.name, exc, exc_info=True)
             damage_note.set_state(persona_dir, "failed")
@@ -193,8 +195,9 @@ def _repair(persona_dir: Path, sleep: Callable[[float], None]) -> bool:
     return False
 
 
-def _attempt(persona_dir: Path, stamp: str) -> bool:
-    """One repair from the copies. False leaves the note: no verified copy (a later step), or a folder in the way."""
+def _attempt(persona_dir: Path, stamp: str, restored: set[str]) -> bool:
+    """One repair from the copies. False leaves the note: no verified copy (a later step), or a folder in the way. A group in
+    ``restored`` is done; one is added to it once its restore has returned."""
     names = _noted(persona_dir)
     groups = []
     if any(name in PAIR_DATABASES for name in names):
@@ -202,12 +205,15 @@ def _attempt(persona_dir: Path, stamp: str) -> bool:
     groups += [[name] for name in names if name not in PAIR_DATABASES]
     without_copy, in_the_way = [], set()
     for group in groups:
+        if restored.issuperset(group):
+            continue
         # before anything of the group is changed
         folder = _folder_in_the_way(persona_dir, [persona_dir / name for name in group])
         if folder is None:
             damage_note.set_state(persona_dir, "restoring")
             try:
                 _restore(persona_dir, group, stamp, older=damage_note.noted_field(persona_dir, "older"))
+                restored.update(group)
             except _FolderInTheWayError as exc:  # a change log that would have to be moved
                 folder = str(exc)
             except _NoVerifiedCopyError as exc:

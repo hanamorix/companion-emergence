@@ -19,7 +19,7 @@ import pytest
 
 from brain import dev_constants
 from brain.health import log_rotation
-from brain.health.daily_copy import run_daily_copies
+from brain.health.daily_copy import run_conversation_copies, run_daily_copies
 from brain.health.jsonl_reader import UnloadableJsonlLineError
 from brain.health.log_rotation import rotate_age_archive_yearly
 from brain.initiate import audit
@@ -370,6 +370,45 @@ def test_a_rotation_that_cannot_keep_a_damaged_line_leaves_the_log(persona):
 
     assert log.read_bytes() == before
     assert not (persona / "soul_audit.2025.jsonl.gz").exists()
+
+
+def _said(speaker: str, text: str) -> bytes:
+    return json.dumps({"ts": f"2026-12-01T10:00:0{text[-1]}+00:00", "speaker": speaker, "text": text}).encode()
+
+
+SUMMARY, FIRST, SECOND, THIRD = _said("summary", "so far 1"), _said("user", "turn 2"), _said("user", "turn 3"), _said("user", "turn 4")
+
+
+@pytest.mark.parametrize(
+    "archived, live, successor, rows",
+    [
+        # rolled over: the app moved every line of the copy, and a late message made the file anew
+        pytest.param((FIRST, SECOND), (THIRD,), (SUMMARY,), 0, id="a-late-message-after-a-rollover"),
+        # folded: the summary of the copy is archived, but the file held a later one, which is lost
+        pytest.param((SUMMARY, FIRST), (SECOND,), (), 1, id="a-later-summary-lost"),
+        pytest.param((FIRST, SECOND), (THIRD,), (), 1, id="a-summary-the-app-did-not-move"),
+        pytest.param((FIRST, SECOND), (THIRD, BAD), (SUMMARY,), 1, id="a-damaged-line-in-the-new-file"),
+    ],
+)
+def test_a_summary_put_back_is_reported_only_when_something_was_lost(persona, archived, live, successor, rows):
+    sid, copied = "s1", (SUMMARY, FIRST, SECOND)
+    for name, lines in (
+        (f"backups/active_conversations/{sid}.jsonl", copied),
+        (f"archived_conversations/{sid}.000.jsonl", archived),
+        (f"active_conversations/{sid}.jsonl", live),
+        ("active_conversations/s2.jsonl", successor),
+    ):
+        if lines:
+            (persona / name).parent.mkdir(parents=True, exist_ok=True)
+            (persona / name).write_bytes(_body(*lines))
+    if successor:
+        (persona / f"active_conversations/{sid}.rolled_to").write_text(json.dumps({"successor": "s2"}), encoding="utf-8")
+
+    run_daily_copies(persona)
+    run_conversation_copies(persona)
+
+    assert (persona / f"active_conversations/{sid}.jsonl").read_bytes().startswith(SUMMARY + b"\n")
+    assert _actions(persona).count("records_put_back") == rows
 
 
 def test_the_compaction_tick_makes_the_copies_before_it_compacts(persona, monkeypatch):

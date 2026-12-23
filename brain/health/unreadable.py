@@ -63,6 +63,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 from brain import dev_constants, tunables
+from brain.emotion import vocab_heal_marker
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
@@ -947,6 +948,10 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
         kept = link_aside(path, persona_dir, stamp)  # the unreadable bytes stay, and the live path is never absent
         if _changed(path, before.key):
             return _CHANGED
+        if path.name == VOCABULARY_FILENAME:
+            # An older copy may lack names her memories use: the next store-carrying load heals again. Cleared BEFORE the
+            # copy goes over the file, so a kill between the two cannot leave the older file behind a set marker.
+            vocab_heal_marker.clear(path)
         if path.suffix == ".key":
             link_identity.write_key(path, data)  # the key's own write order, under the lock held here (6.5 item 6)
         else:

@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants
+from brain.emotion import vocab_heal_marker
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
+from brain.emotion.vocabulary_file import vocabulary_path
 from brain.forgetting import graveyard
 from brain.health import damage_note, question_notice
 from brain.health.integrity_retry import DATABASE_FAULTS
@@ -219,6 +221,7 @@ def add_back(persona_dir: Path, name: str) -> str:
         valid = {r["id"] for r in store._conn.execute("SELECT id FROM memories")}
     finally:
         store.close()
+        vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked
     hebbian = HebbianMatrix(persona_dir / "hebbian.db")
     try:
         _link(hebbian, plan, valid)
@@ -241,6 +244,9 @@ def _apply_memory_restores(persona_dir: Path, plan: RestorePlan) -> dict[str, in
             counts["unfaded"] += 1
     finally:
         store.close()
+        # Memories are made with their names unchecked, also by a run that failed part-way: the next store-carrying load adds
+        # back what her vocabulary lacks. Accepted edge (P4): a run that is killed leaves the marker until it is run again.
+        vocab_heal_marker.clear(vocabulary_path(persona_dir))
     return counts
 
 

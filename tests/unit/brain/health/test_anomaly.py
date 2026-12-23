@@ -88,8 +88,8 @@ SPEC_6_1 = {
     "salvage offered and agreed": [("sqlite_integrity_fail", "salvage_offered"), ("sqlite_integrity_fail", "salvage_agreed")],
     "restore without replay": [("sqlite_integrity_fail", "restored_without_replay")],
     "add-back offered and answered": [
-        ("sqlite_integrity_fail", "add_back_offered"),
-        ("sqlite_integrity_fail", "add_back_answered"),
+        ("io_fault", "add_back_offered"),
+        ("io_fault", "add_back_answered"),
     ],
     "voice.md salvage or replace offered and answered": [("json_parse_error", "voice_offered"), ("json_parse_error", "voice_answered")],
     "new key offered and answered": [("key_invalid", "new_key_offered"), ("key_invalid", "new_key_answered")],

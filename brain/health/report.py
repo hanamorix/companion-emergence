@@ -110,7 +110,9 @@ def reporting_io_fault(persona_dir: Path, path: Path) -> Iterator[None]:
         raise
 
 
-def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: str | None = None, note: str | None = None) -> bool:
+def report_io_fault(
+    persona_dir: Path, path: Path, exc: BaseException, *, file: str | None = None, note: str | None = None, look_again: bool = True
+) -> bool:
     """Write the row of a file that could not be read or moved (kind ``io_fault``, action ``alarmed_unrecoverable``, spec 6.1) and
     return True if a row was written. Throttled per kind and file, as :func:`report_anomaly` does for ``failure_of``; never raises.
 
@@ -121,9 +123,11 @@ def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: 
     ``note`` says what follows from the fault. It stands ahead of the error in the detail, so the cut never takes it, and its row
     is throttled on its own, so another reporter's earlier row of the same file does not swallow it.
 
-    The path is also noted in the question notice for a later look's second read (``brain.health.unreadable``, spec 2.3).
+    The path is also noted in the question notice for a later look's second read (``brain.health.unreadable``, spec 2.3),
+    unless ``look_again`` is False: a row about a file that was read.
     """
-    question_notice.note(path, persona_dir)
+    if look_again:
+        question_notice.note(path, persona_dir)
     # The path leaves the error only where the row's name says which file it is: a bare name in a subfolder does not (a copy under
     # backups/ has the live file's name).
     if file is not None or path.parent == persona_dir:
