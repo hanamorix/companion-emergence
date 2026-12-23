@@ -51,7 +51,7 @@ from brain.utils import toml_io
 from brain.utils.atomic_write import copy_checked
 from brain.utils.damaged_files import link_aside
 from brain.utils.file_lock import LockTimeoutError, file_lock, locked_within
-from brain.utils.file_ops import delete_file
+from brain.utils.file_ops import delete_file, is_link, stat_path
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import _filename_safe_timestamp
 
@@ -294,10 +294,10 @@ def _unreadable_text(path: Path, res: toml_io.TomlRead) -> str:
 
 def _stat_sig(path: Path) -> tuple[int, int, int] | None:
     try:
-        st = path.stat()
+        found = stat_path(path)
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
+    return None if found is None else found.key
 
 
 def _load_values_locked() -> tuple[dict[str, Any], dict[str, Any], bool]:
@@ -411,7 +411,7 @@ def _note_problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -
         if marker is not None and all(marker.get(key) == value for key, value in record.items()):
             return  # already recorded for this very file state
         _write_marker({**record, "at": datetime.now(UTC).isoformat()})
-    except OSError:
+    except (OSError, RecursionError):  # RecursionError: tables nested too deep to walk
         logger.warning("tunables: could not record the notice about %s", path, exc_info=True)
 
 
@@ -427,9 +427,12 @@ def _still_wrong(marker: dict[str, Any]) -> list[str]:
     res = toml_io.read_toml_result(_file_path())
     if res.outcome != "ok":
         return []
-    registry = _registry_snapshot()[0]
-    wrong = _wrong(_file_values(res.data, registry), registry)
-    return [name for name in marker.get("settings", []) if name in wrong]
+    # A copy taken without _lock: a caller may hold the notice file's lock, and _lock's holder waits for that one.
+    registry = dict(_registry)
+    values = _file_values(res.data, registry)
+    wrong = _wrong(values, registry)
+    # A name this process has not registered (a command line process knows few) cannot be judged, so it is not dropped.
+    return [name for name in marker.get("settings", []) if name in wrong or (name not in registry and name in values)]
 
 
 def _marker_is_active(marker: dict[str, Any]) -> bool:
@@ -725,6 +728,7 @@ def _default_lines_from_copy(data: bytes, copy: bytes, names: list[str]) -> byte
     """Put the copy's own ``# default:`` line over each value taken from it: that line is the app's, and without it a setting the
     user never changed would no longer follow a new default."""
     doc, cdoc = toml_io.TomlDocument.from_bytes(data), toml_io.TomlDocument.from_bytes(copy)
+    doc.use_common_line_end()  # an added line takes the ending most lines have, as repair_toml's inserts do
     for name in names:
         theirs = cdoc.comment_above(name)
         found = _recorded_default(theirs)[0]
@@ -766,7 +770,7 @@ def repair_from_copy(persona_dir: Path) -> dict[str, Any]:
             copy = toml_io.read_toml_result(_copy_path(path))
             if copy.outcome != "ok":
                 report["refused"] = "there is no start-up copy to take from"
-            elif res.outcome == "io" and path.is_symlink():
+            elif res.outcome == "io" and is_link(path):
                 report["refused"] = "the file is a link; nothing older is put over what it leads to"
             elif res.outcome == "io":
                 data = copy.raw
@@ -780,7 +784,7 @@ def repair_from_copy(persona_dir: Path) -> dict[str, Any]:
                 if data is not None and not found["whole"]:
                     data = _default_lines_from_copy(data, copy.raw, list(found["from_copy"]))
             if report["refused"] is None:
-                taken = datetime.fromtimestamp(_copy_path(path).stat().st_mtime, UTC).isoformat()
+                taken = datetime.fromtimestamp(stat_path(_copy_path(path)).mtime_ns / 1e9, UTC).isoformat()
                 kept = link_aside(
                     persona_dir / _FILE_NAME, persona_dir, _filename_safe_timestamp(datetime.now(UTC)),
                     source=toml_io.write_target(path),

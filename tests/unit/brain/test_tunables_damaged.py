@@ -6,6 +6,7 @@ The file is never written without the yes (``repair_from_copy``). Synthetic name
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 
 import pytest
@@ -165,6 +166,7 @@ _CASES = {
 }
 
 
+@pytest.mark.large_grid(reason="A-72 asks each damage with and without a startup copy", ids=46)
 @pytest.mark.parametrize("with_copy", [True, False], ids=["copy", "no-copy"])
 @pytest.mark.parametrize("case", _CASES)
 def test_a_damaged_file_is_read_in_part_left_alone_and_repaired_only_on_a_yes(home, persona, case, with_copy):
@@ -354,6 +356,7 @@ _WRONG = {
 }
 
 
+@pytest.mark.large_grid(reason="A-72 asks each wrong value with and without a startup copy", ids=16)
 @pytest.mark.parametrize("with_copy", [True, False], ids=["copy", "no-copy"])
 @pytest.mark.parametrize("case", _WRONG)
 def test_a_wrong_value_reads_from_the_copy_and_never_replaces_the_good_one(home, persona, case, with_copy):
@@ -398,3 +401,21 @@ def test_a_wrong_value_typed_while_the_bridge_runs_gets_its_notice(home):
 
     assert tunables.current_notice()["settings"] == ["a.n"]
     assert (home / _NOTICE).exists()
+
+    tunables._reset_for_tests()  # a process that does not know the name keeps the notice
+    tunables.sync_file()
+    assert tunables.current_notice()["settings"] == ["a.n"]
+
+
+def test_reading_the_notice_never_waits_for_the_settings_lock(home):
+    """A read holds the settings lock while it takes the notice file's: the notice side must not want it (a deadlock)."""
+    tunables.register("a.n", 1)
+    (home / _FILE).write_bytes(b'"a.n" = "x"\n')
+    tunables.get_tunable("a.n", 1)
+    found = []
+    reader = threading.Thread(target=lambda: found.append(tunables.current_notice()), daemon=True)
+
+    with tunables._lock:
+        reader.start()
+        reader.join(1.5)
+        assert found and found[0]["settings"] == ["a.n"]

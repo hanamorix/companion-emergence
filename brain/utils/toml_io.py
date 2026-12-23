@@ -481,6 +481,21 @@ def _chain(parsed: dict[str, Any]) -> tuple[str, ...]:
     return tuple(path)
 
 
+def _split_lines(text: str) -> list[tuple[str, str]]:
+    """``[(line, its line end)]``: "\\n", "\\r\\n", or "" for a last line with no final newline."""
+    pieces = text.split("\n")
+    lines: list[tuple[str, str]] = []
+    for k, piece in enumerate(pieces):
+        if k == len(pieces) - 1:
+            if piece:
+                lines.append((piece, ""))
+        elif piece.endswith("\r"):
+            lines.append((piece[:-1], "\r\n"))
+        else:
+            lines.append((piece, "\n"))
+    return lines
+
+
 @dataclass
 class _Line:
     content: str
@@ -522,18 +537,14 @@ class TomlDocument:
         """Parse ``raw`` (raises :class:`TomlFileError`, ``damaged``, with the failing line) and keep it as lines."""
         text = _decode(raw, path)
         parse_toml(text, path=path)
-        pieces = text.split("\n")
-        eol = "\r\n" if len(pieces) > 1 and pieces[0].endswith("\r") else "\n"
-        lines: list[_Line] = []
-        for k, piece in enumerate(pieces):
-            if k == len(pieces) - 1:
-                if piece:
-                    lines.append(_Line(piece, ""))
-            elif piece.endswith("\r"):
-                lines.append(_Line(piece[:-1], "\r\n"))
-            else:
-                lines.append(_Line(piece, "\n"))
+        lines = [_Line(content, term) for content, term in _split_lines(text)]
+        eol = "\r\n" if lines and lines[0].term == "\r\n" else "\n"
         return cls(lines, raw.startswith(_BOM), eol, path)
+
+    def use_common_line_end(self) -> None:
+        """Give lines added from now on the ending most lines have, not the first line's."""
+        ends = [ln.term for ln in self._lines if ln.term]
+        self._eol = "\r\n" if 2 * ends.count("\r\n") > len(ends) else "\n"
 
     # -- output -------------------------------------------------------------------------------------------
     def text(self) -> str:
@@ -768,21 +779,6 @@ def _app_form(s: str, registry: dict[str, Any]) -> bool:
     )
 
 
-def _split_damaged(raw: bytes) -> tuple[bool, list[tuple[str, str]]]:
-    """``(has a BOM, [(line, its line end)])`` of a file that may not be UTF-8."""
-    pieces = (raw[len(_BOM) :] if raw.startswith(_BOM) else raw).decode("utf-8", "surrogateescape").split("\n")
-    lines: list[tuple[str, str]] = []
-    for k, piece in enumerate(pieces):
-        if k == len(pieces) - 1:
-            if piece:
-                lines.append((piece, ""))
-        elif piece.endswith("\r"):
-            lines.append((piece[:-1], "\r\n"))
-        else:
-            lines.append((piece, "\n"))
-    return raw.startswith(_BOM), lines
-
-
 def _array_block(texts: list[str], i: int) -> int | None:
     """The line after the undamaged ``[[name]]`` block that starts at ``texts[i]``, or None when it does not read."""
     for k in range(i + 1, len(texts) + 1):
@@ -805,7 +801,7 @@ def _empty_table_name(s: str) -> str | None:
         return None
     try:
         found = _leaves(parse_toml(s))
-    except TomlFileError:
+    except _LINE_ERRORS:
         return None
     return ".".join(next(iter(found))) if list(found.values()) == [{}] else None
 
@@ -823,7 +819,8 @@ def _read_damaged(raw: bytes, registry: dict[str, Any], copy_names: set[str]):
     After any damaged line, and until the next header that reads, a name counts only when the app or the copy knows it at that
     place, and a short name only when no other section has the same one: the damage may have taken a header with it.
     """
-    bom, lines = _split_damaged(raw)
+    bom = raw.startswith(_BOM)
+    lines = _split_lines((raw[len(_BOM) :] if bom else raw).decode("utf-8", "surrogateescape"))  # the file may not be UTF-8
     texts = [s for s, _ in lines]
     known = set(registry) | copy_names
     items: list[list[Any]] = []
@@ -1019,7 +1016,7 @@ def repair_toml(
             eq = x[1] if kind == "named" else (_damaged_key(lines[i][0]) or (path, None))[1]
             if name in done or name in names or got is None or eq is None:
                 new = comment_out(i, j)
-                if name not in done and name not in names:
+                if name not in done and name not in names and name not in report["left_out"]:
                     report["left_out"].append(name)
             else:
                 s = lines[i][0]
@@ -1047,7 +1044,7 @@ def repair_toml(
     text = "".join(s + term for s, term in seq)
     try:
         doc = TomlDocument.from_bytes((_BOM if bom else b"") + text.encode("utf-8"))
-        doc._eol = "\r\n" if 2 * sum(t == "\r\n" for _, t in lines) > sum(bool(t) for _, t in lines) else "\n"
+        doc.use_common_line_end()
         for name, value in top:
             want[name] = value
             doc.insert(name, value, comments(name, None))
@@ -1058,7 +1055,7 @@ def repair_toml(
                 want[name], report[got[1]][name] = got[0], got[0]
             elif name in cp and name not in done and name not in want:
                 report["left_out"].append(name)
-    except (TomlFileError, UnicodeEncodeError) as exc:
+    except (TomlFileError, UnicodeEncodeError, RecursionError) as exc:  # a header too deep to walk
         report["refused"] = str(exc)
         return None, report
     if any(kind == "lost" for kind, *_ in items):  # a setting written two ways: the other spelling is now in force

@@ -35,8 +35,9 @@ export function tunablesNoticeMessage(notice: TunablesNotice): string {
   const reason = cleanReason(notice.reason);
   const why = reason ? ` (${reason})` : "";
   const fix = hasLine ? "Fix that line to use your settings again." : "Fix the file to use your settings again.";
-  return (
-    `Your tunables.toml could not be read${where}${why}. The settings that can still be read are in use; the others come ` +
-    `from the last start-up copy or are the defaults.${copied} The file was left as it is. ${fix}`
-  );
+  // No line: the file could not be read at all, so nothing is read from it.
+  const inUse = hasLine
+    ? `. The settings that can still be read are in use; the others come from the last start-up copy or are the defaults.`
+    : `, so the settings read before stay in use, or else the defaults.`;
+  return `Your tunables.toml could not be read${where}${why}${inUse}${copied} The file was left as it is. ${fix}`;
 }
