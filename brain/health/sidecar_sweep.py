@@ -26,6 +26,10 @@ Three families accumulate in the persona folder and nothing reaped them (the fir
   them; otherwise the entries are deleted first and the marks after, and a delete that fails stops there (entries without
   their marks would be worked on a second time). Marks alone are deleted (owner S159).
 
+* ``models/relevance_judge.<stamp>/`` — a judge folder set aside beside itself because it could not be moved into
+  ``damaged_files/`` (#838 3.10). Dated by the stamp in its name and deleted in the same way. A folder of either kind that
+  cannot be deleted, or only in part, is reported.
+
 Both older families are forensic residue with a shelf life. Live ``<file>.lock`` sidecars
 are NOT touched: ``brain.utils.file_lock`` documents that removing them
 between operations races the lock itself. ``.bak`` rotation is bounded on
@@ -42,7 +46,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from brain import dev_constants
+from brain.health.report import report_io_fault
 from brain.health.unreadable import read_fault
+from brain.memory.judge_lora import champion_dir
 from brain.utils.damaged_files import queue_file_of
 from brain.utils.file_ops import delete_file, delete_tree, list_dir, stat_path
 from brain.utils.log_throttle import warn_throttled
@@ -68,6 +74,38 @@ def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float) -> boo
     return age > timedelta(days=max_age_days)
 
 
+def _delete_if_expired(persona_dir: Path, entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:
+    """Delete the set-aside folder ``entry``, dated ``stamp``, when it is old enough; True when it was. One that cannot be
+    deleted, or only in part, is reported."""
+    try:
+        st = stat_path(entry)
+        if st is None or not st.is_dir or not _expired(entry, stamp, now, max_age_days):
+            return False  # only folders are set-aside folders
+        delete_tree(entry)
+    except (OSError, ValueError) as exc:
+        warn_throttled(logger, f"sidecar_sweep:damaged_files:{entry.name}", "sidecar sweep: could not remove %s: %s", entry, exc, exc_info=False)
+        report_io_fault(persona_dir, entry, exc)
+        return False
+    logger.info("sidecar sweep: removed kept-aside folder %s", entry)
+    return True
+
+
+def _sweep_judge_folders(persona_dir: Path, *, now: datetime, max_age_days: float) -> list[Path]:
+    """The judge folders set aside beside themselves (``<judge folder>.<stamp>``); what was removed."""
+    judge = champion_dir(persona_dir)
+    try:
+        names = list_dir(judge.parent)
+    except OSError as exc:
+        warn_throttled(logger, f"sidecar_sweep:judge:{persona_dir}", "sidecar sweep: could not list %s: %s", judge.parent, exc, exc_info=False)
+        return []
+    prefix = f"{judge.name}."
+    return [
+        judge.parent / name
+        for name in names
+        if name.startswith(prefix) and _delete_if_expired(persona_dir, judge.parent / name, name[len(prefix) :], now, max_age_days)
+    ]
+
+
 def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: float) -> list[Path]:
     """Delete what in ``persona_dir/damaged_files`` is dated more than ``max_age_days`` before ``now``: the stamp folders, and
     the queue files that cannot be read any more (module docstring). Returns what was removed. Never raises: one failure is
@@ -82,13 +120,13 @@ def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: floa
     now_utc = lenient_utc(now)
     if now_utc is None:
         return []
+    removed = _sweep_judge_folders(persona_dir, now=now_utc, max_age_days=max_age_days)
     folder = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
     try:
         names = list_dir(folder)
     except OSError as exc:
         warn_throttled(logger, f"sidecar_sweep:damaged_files:{persona_dir}", "sidecar sweep: could not list %s: %s", folder, exc, exc_info=False)
-        return []
-    removed: list[Path] = []
+        return removed
     # The queue files, the marks of a batch with its entries. Told apart by name, before any stat: a file whose stat fails must
     # not drop out of its pair and leave the marks to look alone.
     queued: dict[tuple[str, str], list[tuple[bool, Path]]] = {}
@@ -100,15 +138,8 @@ def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: floa
             batch = dev_constants.PENDING_PROCESSING_FILENAME if marks else live
             queued.setdefault((stamp, batch), []).append((marks, entry))
             continue
-        try:
-            st = stat_path(entry)
-            if st is None or not st.is_dir or not _expired(entry, name, now_utc, max_age_days):
-                continue  # only folders are stamp folders
-            delete_tree(entry)
+        if _delete_if_expired(persona_dir, entry, name, now_utc, max_age_days):
             removed.append(entry)
-            logger.info("sidecar sweep: removed kept-aside folder %s", entry)
-        except (OSError, ValueError) as exc:
-            warn_throttled(logger, f"sidecar_sweep:damaged_files:{name}", "sidecar sweep: could not remove %s: %s", entry, exc, exc_info=False)
     for (stamp, _batch), files in queued.items():
         files.sort()  # the entries ahead of their marks
         if not _expired(files[0][1], stamp, now_utc, max_age_days):

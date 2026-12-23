@@ -60,7 +60,9 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # Plus two for the repair of a damaged database (brain/bridge/db_repair.py, #838 step 24, 8.7): a temp copy put in place over
 # a temp that is there, and a checked copy published over the damaged database.
 # Minus one for #838 step 10: protected_memory's own move of a corrupt file aside is gone (the shared heal does it).
-EXPECTED_MARKERS = 21
+# Plus one for a judge folder that cannot move into damaged_files/: it is renamed beside itself (brain/memory/judge_selftune.py,
+# #838 step 11e, spec 3.10).
+EXPECTED_MARKERS = 22
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

@@ -136,7 +136,8 @@ def unseen(persona, monkeypatch) -> Path:
 
 
 def _says_unseen(said: str, path: Path) -> None:
-    assert str(path) in said and "Permission denied" in said and "start it again then" in said
+    assert said.count(str(path)) == 1 and "Permission denied" in said and "start it again then" in said
+    assert said.count(path.name) == 1, "no second, quoted copy of the path (its backslashes doubled on Windows)"
     assert "damaged, repair" not in said and "repair pending" not in said
 
 
@@ -149,7 +150,8 @@ def test_an_open_that_cannot_tell_whether_there_is_a_note_is_refused_with_no_rep
     assert not integrity_retry.is_damage(refused.value) and not sqlite_open.is_lock_error(refused.value)
     assert not (persona / "memories.db").exists() and _no_real_stop == []
     assert [(r["kind"], r["file"]) for r in _rows(persona)] == [("io_fault", NOTE)]
-    _says_unseen(_rows(persona)[0]["detail"].replace("can go on once", "start it again then"), unseen)
+    detail = _rows(persona)[0]["detail"]  # the row names the file in `file`
+    assert "can go on once" in detail and "Permission denied" in detail and unseen.name not in detail
 
 
 @pytest.mark.parametrize(("command", "code"), [("start", 2), ("run", 0)])

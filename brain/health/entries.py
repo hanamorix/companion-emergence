@@ -1108,10 +1108,8 @@ class Blocks:
     starts: tuple[Start, ...]
 
 
-def _blocks(raw: bytes, shape: Blocks) -> tuple[list[str], int]:
-    """(the good blocks of ``raw`` without the empty lines around them, the number of damaged blocks). One damaged byte in the empty
-    lines after a block costs nothing."""
-    text = _UNREADABLE.sub(DAMAGE, raw.decode("utf-8", "surrogateescape")).replace("\r\n", "\n").replace("\r", "\n")
+def split_blocks(text: str, shape: Blocks) -> list[str]:
+    """``text`` (with ``\\n`` line ends) cut where each block starts: the pieces join back into it."""
     cuts = {0}
     # a start is looked for after every line break, and after a damaged byte, since the line break itself can be what was damaged
     for i in [0, *(m.end() for m in re.finditer(f"[\n{DAMAGE}]", text))]:
@@ -1120,7 +1118,14 @@ def _blocks(raw: bytes, shape: Blocks) -> tuple[list[str], int]:
             if found and start.certain(found.group()):
                 cuts.add(i)
     places = sorted(cuts) + [len(text)]
-    out = [re.sub(rf"\n\n*{DAMAGE}?\n*$", "", text[a:b]).strip("\n") for a, b in zip(places, places[1:], strict=False)]
+    return [text[a:b] for a, b in zip(places, places[1:], strict=False)]
+
+
+def _blocks(raw: bytes, shape: Blocks) -> tuple[list[str], int]:
+    """(the good blocks of ``raw`` without the empty lines around them, the number of damaged blocks). One damaged byte in the empty
+    lines after a block costs nothing."""
+    text = _UNREADABLE.sub(DAMAGE, raw.decode("utf-8", "surrogateescape")).replace("\r\n", "\n").replace("\r", "\n")
+    out = [re.sub(rf"\n\n*{DAMAGE}?\n*$", "", piece).strip("\n") for piece in split_blocks(text, shape)]
     return [b for b in out if b and DAMAGE not in b], sum(DAMAGE in b for b in out)
 
 

@@ -793,7 +793,9 @@ def label_calibration_sample(
     per-candidate.
 
     FAULT ISOLATION (spec: "must not crash the tick or the bridge"):
-      - judge construction failure -> logged, returns 0, no rows touched.
+      - judge construction failure -> logged, returns 0, no rows touched;
+        `progress_out["load_failed"]` (if a dict was passed) is set True, so
+        that the caller can look at the checkpoint's files (#838 B49).
       - one row's failure -> logged, that row is skipped (stays unlabeled,
         eligible for a later tick's sample) — does not stop the pass.
       - one candidate's failure within an otherwise-fine row -> logged,
@@ -841,6 +843,8 @@ def label_calibration_sample(
             logger.exception(
                 "calibration judge: failed to construct the local judge provider — skipping this pass"
             )
+            if progress_out is not None:
+                progress_out["load_failed"] = True
             return 0
 
     # F2c inc4a: this persona's fitted Platt knob for THIS judge, or
