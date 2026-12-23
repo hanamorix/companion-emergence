@@ -99,8 +99,8 @@ class FileClass(enum.Enum):
 
 
 #: The first pattern that matches wins. A database in ``REBUILDABLE_DATABASES`` (``damage_note``, the one list) is rebuilt, not
-#: offered (2.3, S79): its put-back needs the database swap and is its own step (15, row 37), so until then it is on no list here
-#: and is reported and left. Every other database is ``OFFER``.
+#: offered (2.3, S79), so it is on no list here: a damaged one is put back by the maintenance pass
+#: (``db_repair.put_back_rebuildable``), and one that only cannot be read is reported and left. Every other database is ``OFFER``.
 PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
     (
         FileClass.LEAVE,

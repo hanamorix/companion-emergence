@@ -10,8 +10,8 @@ one unit in ``dev_constants.DB_PAIR_RECORD_FILENAME``.
 Before any connection each database is looked at (``sqlite_open.database_file_state``). One that is missing or zero bytes is never
 connected to: with a copy it is damaged, reported (``sqlite_integrity_fail``), and its copy is left as it is, and for the pair
 neither copy is replaced; with no copy it is a database not filled yet. Damage in a database that stops the app then runs the stop
-(``brain.bridge.stop_everything``); a rebuildable one is only refused (spec 8.5). A copy that fails its check is a report and no
-finding of damage.
+(``brain.bridge.stop_everything``); a rebuildable one is refused, and put back by the maintenance pass
+(``brain.bridge.db_repair.put_back_rebuildable``, spec 8.5). A copy that fails its check is a report and no finding of damage.
 
 Once the pair and its record are published, each of the two change logs is cleared up to the counter stored in that database's
 new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported there and the copy stands.
@@ -176,8 +176,12 @@ def _temp(db: Path) -> Path:
 
 def _accept_copy(copy: Path, db: Path) -> None:
     """The one place a finished copy of ``db`` is accepted as the next ``.bak1``: it raises when the copy must not replace the
-    old one. Today that is the integrity check, which reads the whole copy (spec 8.3)."""
+    old one. That is the integrity check, which reads the whole copy (spec 8.3), and a copy with no table: ``db`` had bytes when
+    the job looked at it, so it was emptied since. A database still being created waits for the next run."""
     check_database_file(copy, caller=f"database copy of {db.name}")
+    with closing(open_copy_source(copy)) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+            raise BrainIntegrityError(str(db), "the copy holds no tables; the database was emptied while it was copied")
 
 
 def _publish(copy: Path, db: Path) -> None:

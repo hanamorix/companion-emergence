@@ -7,14 +7,15 @@ the note and its report rows are written once, and one process spawns the repair
 Order. A finder that is neither the bridge nor under it ends the bridge first. A finder that is the bridge, or under it, ends it
 last, because ending the bridge ends the finder; until then the bridge can still write, for the time it takes to end the other
 commands and to start the repair (accepted, P4). A command that is a parent of the finder cannot be ended from inside its own
-tree, so the spawned process ends it (and asks the bridge to end first, so that doing so cannot cut the finder off before it
-asked); when no repair process could be started, the finder ends its parents itself, each alone, as its last act before the
-bridge.
+tree, so the finder does not try: the spawned process ends it, as it ends every command with a run record for as long as it
+waits (:func:`end_for_repair`); when no repair process could be started, the finder ends its parents itself, each alone, as its
+last act before the bridge.
 
 Accepted edges (#838 step 23, P4): a note that cannot be written (a full or read-only disk) still ends everything, but no repair
-follows and the next open meets the damage again; a command whose run record could not be written or read is missed; two
-commands that find damage in the same instant can each freeze the other while ending it, and stay so until ended by hand; a
-process that is killed part way leaves the rest running until the next finder.
+follows and the next open meets the damage again; a command whose run record could not be written is missed, and one whose
+record cannot be read is not ended by the finder; two commands that find damage in the same instant can each freeze the other
+while ending it, and stay so until ended by hand; a process that is killed part way leaves the rest running until the next
+finder.
 """
 
 from __future__ import annotations
@@ -105,14 +106,13 @@ def stop_for_damage(persona_dir: Path, databases: list[str], finder: str) -> Non
         logger.warning("no bridge of %s is known: ending the other commands only", persona_dir)
     elif not under_bridge:
         _end_bridge(persona_dir, bridge, under_bridge=False)
-    parents = _end_commands(persona_dir, bridge_pid=None if bridge is None else bridge.pid, chain=chain)
-    pids = [record["pid"] for record in parents]
+    _, parents = _end_commands(persona_dir, bridge_pid=None if bridge is None else bridge.pid, chain=chain)
     mark = damage_note.repair_mark(persona_dir)  # before the spawn: the repair's own mark is a new one
     started = False  # with no note (writer is None) a repair has nothing to repair by
     if writer:
-        started = _spawn_once(persona_dir, pids)
+        started = _spawn_once(persona_dir)
     elif writer is False:
-        started = spawn_repair_if_needed(persona_dir, pids)
+        started = spawn_repair_if_needed(persona_dir)
     if parents and not (started and _repair_marked(persona_dir, mark)):
         # No repair process could be started: this process ends its own parents itself, each alone, as its very last act
         # (spec 8.5), because one of them, such as a chat in the terminal, can go on writing to the damaged database.
@@ -125,11 +125,11 @@ def stop_for_damage(persona_dir: Path, databases: list[str], finder: str) -> Non
             _end_bridge(persona_dir, bridge, under_bridge=True)
 
 
-def spawn_repair_if_needed(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> bool:
+def spawn_repair_if_needed(persona_dir: Path) -> bool:
     """Spawn the repair for a note that is already there, once per process, unless a repair is running (spec 8.5, S81). True
     when this call started one."""
     if str(persona_dir) not in _spawned and not _repair_running(persona_dir):
-        return _spawn_once(persona_dir, end)
+        return _spawn_once(persona_dir)
     return False
 
 
@@ -144,19 +144,38 @@ def _repair_marked(persona_dir: Path, before: object) -> bool:
     return False
 
 
-def end_for_repair(persona_dir: Path, pids: list[int]) -> None:
-    """The repair process's part of the stop: end the commands the finder could not (its own ancestors)."""
-    if not pids or _stop_is_off(persona_dir):
-        return
-    bridge = _bridge_to_end(persona_dir)
-    if bridge is not None:
-        _end_bridge(persona_dir, bridge, under_bridge=False)
-    for record in _records(persona_dir):
-        if record.get("pid") in pids:
-            _end_command(record)
+def end_for_repair(persona_dir: Path, told: set[object]) -> bool:
+    """One look of the repair's wait (spec 8.7 (a), S180): ask the bridge for its hard exit when there is one, end every other
+    command with a run record, and return True while any run record is left.
+
+    The bridge is the one ``bridge.json`` names, else the holder of the start lock when its command line proves it is this
+    persona's bridge: a command or another repair that holds the lock is not taken for it. The bridge is asked before any
+    command is ended, and again when the request is no longer on the disk. A bridge or a command that this process runs under
+    is left alone: ending it would end the repair. ``told`` is the caller's memory of what it has already logged."""
+    if _stop_is_off(persona_dir):
+        return _records(persona_dir, told) != []
+    chain = _own_chain()
+    bridge = _bridge(persona_dir)
+    if bridge is None or state_file.bridge_liveness(bridge, persona_dir) == state_file.GONE:
+        holder = daemon.lock_holder(persona_dir)
+        bridge = _process(holder) if state_file.prove_bridge_cmdline(holder, persona_dir, persona_dir.name) else None
+    if bridge is not None and bridge.pid in chain:
+        _log_once(told, ("parent", bridge.pid), "repair: the bridge (pid %s) runs this repair; waiting for it", bridge.pid)
+    elif bridge is not None:
+        key = ("bridge", bridge.pid, bridge.pid_token)
+        request = shutdown_progress.read_record(persona_dir, shutdown_progress.REQUEST_FILENAME)
+        lost = bridge.pid_token and not process_identity.names_this_bridge(request, bridge.pid, bridge.pid_token)
+        if key not in told or lost:
+            _log_once(told, key, "repair: asking the bridge (pid %s) to exit, and waiting for it", bridge.pid)
+            _end_bridge(persona_dir, bridge, under_bridge=False, told=told)
+    left, ancestors = _end_commands(persona_dir, bridge_pid=None if bridge is None else bridge.pid, chain=chain, told=told)
+    for record in ancestors:
+        pid = record.get("pid")
+        _log_once(told, ("parent", pid), "repair: command %s runs this repair and cannot be ended by it; waiting", pid)
+    return left
 
 
-def spawn_repair(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> bool:
+def spawn_repair(persona_dir: Path) -> bool:
     """Start ``nell supervisor repair`` for ``persona_dir`` as a process that is not a descendant of this one and survives it.
 
     Under a systemd service on Linux the unit's ``KillMode=mixed`` ends every process of the unit when the bridge exits, so the
@@ -169,7 +188,7 @@ def spawn_repair(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> bo
     from brain.paths import get_persona_dir
 
     if _stop_is_off(persona_dir):
-        return
+        return False
     try:
         is_persona = get_persona_dir(persona_dir.name).resolve() == persona_dir.resolve()
     except (ValueError, OSError):
@@ -180,8 +199,6 @@ def spawn_repair(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> bo
     python, env = daemon.bridge_python()
     env = dict(os.environ if env is None else env)
     argv = [python, "-P", "-m", "brain.cli", "supervisor", "repair", "--persona", persona_dir.name]
-    for pid in end:
-        argv += ["--end-command", str(pid)]
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
@@ -211,11 +228,11 @@ def _unit_takes(name: str, value: str) -> bool:
     return bool(_ENV_NAME.fullmatch(name)) and all(char.isprintable() or char in "\t\n" for char in value)
 
 
-def _spawn_once(persona_dir: Path, end: tuple[int, ...] | list[int]) -> bool:
+def _spawn_once(persona_dir: Path) -> bool:
     if str(persona_dir) in _spawned:
         return False
     _spawned.add(str(persona_dir))
-    return spawn_repair(persona_dir, end)
+    return spawn_repair(persona_dir)
 
 
 def _bridge(persona_dir: Path) -> state_file.BridgeState | None:
@@ -233,10 +250,13 @@ def _bridge_to_end(persona_dir: Path) -> state_file.BridgeState | SimpleNamespac
     if bridge is not None and bridge.pid is not None:
         return bridge
     holder = daemon.lock_holder(persona_dir)
-    if holder is None:
-        return None
-    token = process_identity.token_of(holder)
-    return SimpleNamespace(pid=holder, pid_token=token if process_identity.is_token(token) else None)
+    return None if holder is None else _process(holder)
+
+
+def _process(pid: int) -> SimpleNamespace:
+    """A bridge known by its process alone."""
+    token = process_identity.token_of(pid)
+    return SimpleNamespace(pid=pid, pid_token=token if process_identity.is_token(token) else None)
 
 
 def _own_chain() -> set[int]:
@@ -259,7 +279,13 @@ def _repair_running(persona_dir: Path) -> bool:
     return bridge is None or holder != bridge.pid
 
 
-def _end_bridge(persona_dir: Path, bridge: state_file.BridgeState | SimpleNamespace, *, under_bridge: bool) -> None:
+def _end_bridge(
+    persona_dir: Path,
+    bridge: state_file.BridgeState | SimpleNamespace,
+    *,
+    under_bridge: bool,
+    told: set[object] | None = None,
+) -> None:
     """Ask the bridge for its hard exit. When the request cannot be written (a full or read-only disk), end it by its process:
     its whole tree from outside, only itself from inside its tree (ending the tree would freeze this process in it)."""
     try:
@@ -271,11 +297,11 @@ def _end_bridge(persona_dir: Path, bridge: state_file.BridgeState | SimpleNamesp
             ),
         )
     except OSError as exc:
-        logger.error("could not ask the bridge (pid %s) to exit (%s); ending its process", bridge.pid, exc)
+        _log_once(told, ("ask", bridge.pid), "could not ask the bridge (pid %s) to exit (%s); ending its process", bridge.pid, exc)
         if under_bridge:
             _kill_process(bridge.pid, bridge.pid_token)
         else:
-            _end_command({"pid": bridge.pid, "pid_token": bridge.pid_token})
+            _end_command({"pid": bridge.pid, "pid_token": bridge.pid_token}, told)
 
 
 def _kill_process(pid: int, token: str | None) -> None:
@@ -291,20 +317,34 @@ def _kill_process(pid: int, token: str | None) -> None:
         logger.error("could not kill process %s (%s)", pid, exc)
 
 
-def _records(persona_dir: Path) -> list[dict]:
+def _log_once(told: set[object] | None, key: object, message: str, *args: object) -> None:
+    """Log ``message`` at error level, once per ``key`` for a caller that keeps ``told`` (a wait that looks again and again)."""
+    if told is not None:
+        if key in told:
+            return
+        told.add(key)
+    logger.error(message, *args)
+
+
+def _records(persona_dir: Path, told: set[object] | None = None) -> list[dict] | None:
+    """The live run records; None when they cannot be listed."""
     from brain.emotion import engine_files
 
     try:
         return engine_files.live_command_runs(persona_dir)
     except OSError as exc:
-        logger.error("could not list the running commands of %s (%s); none is ended", persona_dir, exc)
-        return []
+        _log_once(told, "list", "could not list the running commands of %s (%s); none is ended", persona_dir, exc)
+        return None
 
 
-def _end_commands(persona_dir: Path, *, bridge_pid: int | None, chain: set[int]) -> list[dict]:
-    """End every live run record but the bridge's and this process's chain; return the chain's records (its parents')."""
+def _end_commands(
+    persona_dir: Path, *, bridge_pid: int | None, chain: set[int], told: set[object] | None = None
+) -> tuple[bool, list[dict]]:
+    """End every live run record but the bridge's and this process's chain. Returns whether any record was there (True also
+    when they cannot be listed) and the chain's records (its parents')."""
+    records = _records(persona_dir, told)
     ancestors = []
-    for record in _records(persona_dir):
+    for record in records or []:
         pid = record.get("pid")
         if pid == bridge_pid:
             continue
@@ -312,19 +352,21 @@ def _end_commands(persona_dir: Path, *, bridge_pid: int | None, chain: set[int])
             if pid != os.getpid():
                 ancestors.append(record)
             continue
-        _end_command(record)
-    return ancestors
+        _end_command(record, told)
+    return records != [], ancestors
 
 
-def _end_command(record: dict) -> None:
+def _end_command(record: dict, told: set[object] | None = None) -> None:
     pid, token = record.get("pid"), record.get("pid_token")
     try:
         result = _kill_command(pid, token if isinstance(token, str) else None)
     except Exception as exc:  # noqa: BLE001 - one command that cannot be ended must not keep the others running
-        logger.error("could not end the running command %s (%s: %s)", pid, type(exc).__name__, exc)
-        return
-    if not result.succeeded:
-        logger.error("could not end the running command %s: %s", pid, result.message)
+        failure = f"{type(exc).__name__}: {exc}"
+    else:
+        if result.succeeded:
+            return
+        failure = result.message
+    _log_once(told, (pid, token), "could not end the running command %s (record command_runs/%s.json): %s", pid, pid, failure)
 
 
 def _kill_command(pid: int, token: str | None) -> kill.KillResult:

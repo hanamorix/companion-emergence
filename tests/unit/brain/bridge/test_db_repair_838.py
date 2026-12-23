@@ -11,13 +11,18 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
+import psutil
 import pytest
 
-from brain import dev_constants
-from brain.bridge import daemon, db_repair, stop_everything
+from brain import dev_constants, process_identity
+from brain.bridge import daemon, db_repair, kill, shutdown_progress, state_file, stop_everything
+from brain.bridge.stop_everything import _kill_command as real_kill_command
 from brain.emotion import engine_files
 from brain.health import damage_note, db_copy
 from brain.health.anomaly import BrainIntegrityError
@@ -413,14 +418,283 @@ def test_the_repair_waits_until_nothing_uses_the_databases(persona, starts, _no_
     assert starts == [] and (persona / "memories.db").read_bytes() == GARBAGE
 
 
-def test_a_start_that_fails_is_tried_again_at_the_delays(persona, _no_real_stop, monkeypatch):
+@pytest.mark.parametrize(
+    ("results", "running", "stopped_by_user", "waited", "rows", "left"),
+    [
+        pytest.param([1, 2, 0], False, False, [30.0, 60.0], 1, [], id="returns-a-failure"),
+        pytest.param([RuntimeError("no"), 0], False, False, [30.0], 1, [], id="raises"),
+        pytest.param([1], True, False, [], 0, [], id="a-bridge-is-running"),
+        pytest.param([1, 0], False, True, [30.0], 1, [0], id="the-last-stop-is-the-users"),
+    ],
+)
+def test_a_start_that_fails_is_tried_again_at_the_delays(
+    persona, _no_real_stop, monkeypatch, results, running, stopped_by_user, waited, rows, left
+):
     _copied_persona(persona)
     _write_note(persona)
     _damage(persona / "memories.db")
-    results = [1, 2, 0]
-    monkeypatch.setattr(daemon, "cmd_start", lambda args, **kwargs: results.pop(0))
-    waited: list = []
 
-    db_repair.run_repair(persona, sleep=waited.append)
+    def start(args, **kwargs):
+        monkeypatch.setattr(state_file, "is_running", lambda persona_dir: running)
+        if stopped_by_user:
+            stopped = SimpleNamespace(phase="stopped", stop_reason=daemon.REASON_USER_STOP)
+            monkeypatch.setattr(state_file, "read", lambda persona_dir: stopped)
+        result = results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-    assert waited == [30.0, 60.0] and results == []
+    monkeypatch.setattr(daemon, "cmd_start", start)
+    seen: list = []
+
+    db_repair.run_repair(persona, sleep=seen.append)
+
+    assert seen == waited and results == left
+    faults = [r["file"] for r in _rows(persona) if r["kind"] == "io_fault"]
+    assert faults == [daemon.LOCKFILE] * rows, "throttled; a row of the start, not of a database"
+
+
+def test_a_bridge_record_that_cannot_be_read_ends_no_retry(persona, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _write_note(persona)
+    _damage(persona / "memories.db")
+    results = [1, 0]
+
+    def unreadable(persona_dir):
+        raise OSError("fault")
+
+    def start(args, **kwargs):
+        monkeypatch.setattr(state_file, "is_running", unreadable)
+        return results.pop(0)
+
+    monkeypatch.setattr(daemon, "cmd_start", start)
+    seen: list = []
+
+    db_repair.run_repair(persona, sleep=seen.append)
+
+    assert seen == [30.0] and results == []
+
+
+# ---- a folder that is a link -------------------------------------------------------------------------------------------------
+
+
+def _make_db(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t(x)")
+        conn.execute("INSERT INTO t VALUES ('old')")
+        conn.commit()
+
+
+def _old_rows(path: Path) -> list:
+    with closing(sqlite3.connect(path)) as conn:
+        return conn.execute("SELECT x FROM t").fetchall()
+
+
+def _move_behind_a_link(persona: Path, folder: str, outside: Path) -> None:
+    (persona / folder).rename(outside)
+    (persona / folder).symlink_to(outside, target_is_directory=True)
+
+
+def _files(folder: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in folder.iterdir()}
+
+
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+@pytest.mark.parametrize("name", ["data/works.db", "kindled_link/kindled_link.db"])
+def test_a_database_behind_a_linked_folder_is_left_until_the_folder_is_back(
+    persona, starts, _no_real_stop, tmp_path, requires_symlinks, name, copy
+):
+    _make_db(persona / name)
+    _make_db(persona / "crystallizations.db")
+    assert db_copy.copy_databases(persona)
+    if not copy:
+        (persona / f"{name}.bak1").unlink()
+    _damage(persona / name)
+    _damage(persona / "crystallizations.db")
+    folder, outside = name.split("/")[0], tmp_path / "outside"
+    _move_behind_a_link(persona, folder, outside)
+    before = _files(outside)
+    _write_note(persona, [name, "crystallizations.db"])
+
+    db_repair.run_repair(persona, sleep=_no_sleep)  # no timer: the repair ends
+
+    assert _files(outside) == before and not _kept(persona, name), "nothing of it changed"
+    assert _old_rows(persona / "crystallizations.db") == [("old",)], "the other one is restored"
+    note = _note(persona)
+    assert (note["state"], note["folders"], starts) == ("cannot_be_read_or_fixed", [folder], [])
+    words = damage_note.refusal_words(persona)
+    assert str(persona / folder) in words.split(". ")[0]
+    assert name in words and "reinstall" in words and "GitHub" in words and "cannot be read" not in words
+
+    (persona / folder).unlink()
+    outside.rename(persona / folder)
+    _new_process()
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    if copy:
+        assert _old_rows(persona / name) == [("old",)] and _note(persona) is None and len(starts) == 1
+        restored = [r["detail"] for r in _rows(persona) if r["action"] == "database_restored" and r["file"] == name]
+        assert restored and "restored from the copy of " in restored[0]
+    else:
+        assert _note(persona)["state"] == "no_verified_copy"
+
+
+@pytest.mark.parametrize(
+    ("copy", "state"), [(True, "cannot_be_read_or_fixed"), (False, "no_verified_copy")], ids=["copy", "no-copy"]
+)
+def test_a_linked_change_log_folder_stops_only_a_repair_that_would_move_a_log(
+    persona, starts, _no_real_stop, tmp_path, requires_symlinks, copy, state
+):
+    _copied_persona(persona)
+    if not copy:
+        (persona / "hebbian.db.bak1").unlink()
+    _damage(persona / "memories.db")
+    _move_behind_a_link(persona, dev_constants.CHANGE_LOG_DIRNAME, tmp_path / "outside")
+    before = (_files(tmp_path / "outside"), {name: (persona / name).read_bytes() for name in PAIR})
+    _write_note(persona)
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert (_files(tmp_path / "outside"), {name: (persona / name).read_bytes() for name in PAIR}) == before
+    assert not list(persona.glob("*.restore.tmp")) and not _kept(persona, "memories.db")
+    assert (_note(persona)["state"], starts) == (state, [])
+
+
+def test_a_passing_failure_beside_a_folder_in_the_way_is_retried(
+    persona, starts, _no_real_stop, monkeypatch, tmp_path, requires_symlinks
+):
+    for name in ("data/works.db", "crystallizations.db"):
+        _make_db(persona / name)
+    assert db_copy.copy_databases(persona)
+    _damage(persona / "crystallizations.db")
+    _move_behind_a_link(persona, "data", tmp_path / "outside")
+    _write_note(persona, ["data/works.db", "crystallizations.db"])
+    _stage(monkeypatch, db_repair, "replace_file", 2, OSError("injected"))
+    seen: list = []
+
+    db_repair.run_repair(persona, sleep=lambda seconds: seen.append(_note(persona)["state"]))
+
+    assert seen == ["failed"] and _note(persona)["state"] == "cannot_be_read_or_fixed"
+    assert _old_rows(persona / "crystallizations.db") == [("old",)] and starts == []
+
+
+def test_a_database_file_that_is_a_link_becomes_a_plain_file(persona, starts, _no_real_stop, tmp_path, requires_symlinks):
+    path, outside = persona / "works.db", tmp_path / "elsewhere.db"
+    _make_db(path)
+    assert db_copy.copy_databases(persona)
+    path.rename(outside)
+    _damage(outside)
+    path.symlink_to(outside)
+    _write_note(persona, ["works.db"])
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert not path.is_symlink() and _old_rows(path) == [("old",)]
+    assert outside.read_bytes() == GARBAGE and len(starts) == 1
+
+
+# ---- ending what uses the databases, on processes of the test's own ----------------------------------------------------------
+
+
+@pytest.fixture
+def children(monkeypatch, _no_real_stop):
+    """Starts sleeping processes of the test's own, which the real ``kill_command`` may end."""
+    monkeypatch.setattr(stop_everything, "_kill_command", real_kill_command)
+    started: list[subprocess.Popen] = []
+
+    def start(*argv: str) -> subprocess.Popen:
+        started.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv]))
+        return started[-1]
+
+    yield start
+    for child in started:
+        child.kill()
+        child.wait()
+
+
+def _record(persona: Path, child: subprocess.Popen, token: str | None = "own") -> None:
+    path = engine_files.command_run_path(persona, child.pid)
+    path.parent.mkdir(exist_ok=True)
+    token = process_identity.token_of(child.pid) if token == "own" else token
+    path.write_text(json.dumps({"pid": child.pid, "pid_token": token}), encoding="utf-8")
+
+
+def test_the_repair_ends_every_command_it_can_tell_and_waits_for_the_rest(
+    persona, starts, children, monkeypatch, caplog
+):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    first, late, untold, reused, parent = (children() for _ in range(5))
+    _record(persona, first)
+    _record(persona, untold, None)
+    _record(persona, reused, "another-process")  # its writer is gone and the pid names something else
+    _record(persona, parent)
+    monkeypatch.setattr(stop_everything, "_own_chain", lambda: {os.getpid(), parent.pid})
+    waits: list = []
+
+    def sleep(seconds: float) -> None:
+        first.poll(), late.poll()  # reap the ended ones
+        waits.append(seconds)
+        assert len(waits) < 100 and starts == []
+        if len(waits) == 1:
+            _record(persona, late)  # recorded during the wait
+        if len(waits) == 4:
+            assert untold.poll() is None and parent.poll() is None, "waited for"
+            for child in (untold, parent):  # they end by themselves
+                child.kill()
+                child.wait()
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert first.poll() is not None and late.poll() is not None
+    assert reused.poll() is None, "a reused pid is not ended"
+    said = [r.getMessage() for r in caplog.records]
+    assert len([line for line in said if f"could not end the running command {untold.pid} " in line]) == 1
+    assert len([line for line in said if f"command {parent.pid} runs this repair" in line]) == 1
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize(
+    ("known_by", "asked"),
+    [("bridge-file", True), ("lock-and-command-line", True), ("lock-only", False), ("over-the-repair", False)],
+)
+def test_the_bridge_is_asked_to_exit_and_not_ended_as_a_command(
+    persona, starts, children, monkeypatch, caplog, known_by, asked
+):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    argv = ["brain.bridge.runner", "--persona-dir", str(persona)] if known_by == "lock-and-command-line" else []
+    bridge = children(*argv)
+    monkeypatch.setattr(daemon, "lock_holder", lambda persona_dir: bridge.pid if bridge.poll() is None else None)
+    if known_by in ("bridge-file", "over-the-repair"):
+        named = SimpleNamespace(pid=bridge.pid, pid_token=process_identity.token_of(bridge.pid))
+        monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: named)
+    if known_by == "over-the-repair":
+        monkeypatch.setattr(stop_everything, "_own_chain", lambda: {os.getpid(), bridge.pid})
+    if asked or known_by == "over-the-repair":
+        _record(persona, bridge)  # it has a run record, as a bridge does
+    seen: list = []
+
+    def sleep(seconds: float) -> None:
+        request = shutdown_progress.read_record(persona, shutdown_progress.REQUEST_FILENAME)
+        seen.append(None if request is None else request["pid"])
+        assert bridge.poll() is None, "not ended as a command"
+        if len(seen) == 1:
+            shutdown_progress.delete_record(persona, shutdown_progress.REQUEST_FILENAME)  # lost: asked again
+        if len(seen) == 3:
+            bridge.kill()  # its hard exit
+            bridge.wait()
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert seen == [bridge.pid if asked else None] * 3
+    assert len(starts) == 1
+    over = [r for r in caplog.records if "runs this repair; waiting" in r.getMessage()]
+    assert len(over) == (1 if known_by == "over-the-repair" else 0)
+
+
+def test_a_tree_that_is_ended_never_holds_this_process():
+    assert os.getpid() not in [child.pid for child in kill._children(psutil.Process(os.getppid()))]

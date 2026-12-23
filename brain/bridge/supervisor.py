@@ -1405,6 +1405,14 @@ def _build_gated_jobs(
                 logger.exception("supervisor pending-write sweep raised")
             # Resolve writes a crash stranded in 'committing' (#344). Own try/except inside.
             _run_pending_reconcile_tick(persona_dir)
+            # A damaged rebuildable database is put back from its copy, or cleared for a rebuild (#838 8.5). This thread also
+            # runs the reach-out review, so never during a tick.
+            try:
+                from brain.bridge import db_repair
+
+                db_repair.put_back_rebuildable(persona_dir)
+            except Exception:
+                logger.exception("supervisor put-back of a rebuildable database raised")
             # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176) and the aged stamp folders and unreadable queue files of damaged_files/ (#838).
             try:
                 from brain.health import sidecar_sweep as _sidecar_sweep
