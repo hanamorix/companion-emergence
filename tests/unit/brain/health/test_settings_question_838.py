@@ -250,8 +250,10 @@ def test_a_damaged_notice_stops_no_look_and_is_not_asked_about(home, persona, im
     _write(home, _BAD)
     folder = home if notice == _NOTICE else persona
     (folder / notice).write_bytes(b"\0\0")
+    tunables._reset_values_cache()
+    tunables.reading()  # a start reads the settings file before its look
     assert unreadable.start_look(persona, marked_within_s=60) is True
-    assert _state(home) in (None, "ask", "found_once")
+    assert _state(home) == "ask"
     for where in (home, persona):
         assert notice not in question_notice.read(where)["files"]
         assert all(entry["file"] != notice for entry in question_notice.read(where)["info"])

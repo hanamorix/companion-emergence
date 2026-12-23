@@ -11,7 +11,8 @@ reads it once more. Only if it still cannot be read does the file's class decide
 * ``REBUILD``: the newest valid backup, else it is moved aside, so that the next read finds it missing and takes its default or
   rebuilds it.
 * ``RESET`` (files of no persona, in the app's home): removed, no copy kept, app log only.
-* ``LEAVE``: the engine's own files (its owner repairs them), the live process records and the tuned judge's pointer.
+* ``LEAVE``: the engine's own files (its owner repairs them), the live process records, the tuned judge's pointer and a rolled
+  conversation's pointer to the one that follows it.
 
 The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
 write or the gate run that meets the fault moves the file straight into ``damaged_files/``, under its own name with the date
