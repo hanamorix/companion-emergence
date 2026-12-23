@@ -79,7 +79,7 @@ import zlib
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from itertools import islice
@@ -279,18 +279,21 @@ def _row_root(path: Path, persona_dir: Path | None) -> Path | None:
     return persona_dir if keep_aside_decision(path, persona_dir) is KeepAside.PERSONA else None
 
 
-def _write_row(root: Path | None, anomaly: BrainAnomaly, *, failure_of: Path | None = None) -> None:
+def _write_row(root: Path | None, anomaly: BrainAnomaly, *, failure_of: Path | None = None) -> bool:
     """Write ``anomaly`` as a row of ``root``'s alarm log (spec 6.1); nothing when ``root`` is None. A repair passes no
     ``failure_of``; a failure passes its file's path and is throttled per kind and file. Never raises (the report function logs).
 
-    A site that passes ``persona_dir`` has its row written here and must not also report the ``JsonRead.anomaly`` it gets back
-    (step 9 moves each site)."""
+    Returns whether the anomaly's row is this module's: written now, or (a failure) left out because it was written inside the
+    throttle interval. The ``JsonRead.anomaly`` handed back says so in ``row_written``, and a caller that writes its own rows
+    leaves those out (B5Q3). A repair whose append failed returns False, so the caller's row still records it. Accepted edge
+    (#838 P4): a failure whose append failed returns True too."""
     if root is None:
-        return
+        return False
     # report imports this module at module level: this function-level import is the one cycle break, taken at the first row
     from brain.health.report import report_anomaly
 
-    report_anomaly(root, anomaly, failure_of=failure_of)
+    written = report_anomaly(root, anomaly, failure_of=failure_of)
+    return written or failure_of is not None
 
 
 def _io_fault(path: Path, exc: BaseException, root: Path | None) -> JsonFileError:
@@ -525,10 +528,7 @@ def read_text_result(
     salvage it is a later step, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
     write has always been; a missing file with backups is NOT restored) and returned with outcome ``missing``.
 
-    ``persona_dir`` is as for :func:`read_json_result`. The moved callers pass none until step 9 passes the persona folder at every
-    read site (B5Q3: one row per anomaly), so until then a text heal keeps no damaged copy and writes no row. Accepted edges
-    (#838 P4, R2): a ``voicecraft.md`` with a NUL byte or invalid UTF-8 and no valid backup is reset to empty with no damaged copy
-    in that interim (today it is left alone); a blank backup is a valid copy for a reader whose default is empty, so it is chosen
+    ``persona_dir`` is as for :func:`read_json_result`. Accepted edges (#838 P4, R2): a blank backup is a valid copy for a reader whose default is empty, so it is chosen
     ahead of a real older one (no brain code writes ``voicecraft.md`` or keeps a chain for it); a competing writer that leaves bad
     content while a restore runs raises ``JsonFileError`` (the JSON heal's edge, ``_after_change``), which ``load_voice`` does not
     catch; the root order refuses a damaged file under neither root with ``JsonFileError`` kind ``io`` (production personas sit
@@ -740,8 +740,7 @@ def _heal(
     # Spec 5.1's root order (B4Q1), decided for EVERY heal before the lock is taken so a refused file gets no sidecar: the persona
     # folder passed holds the file (kept aside under it); else the file is under the data home (no persona, nothing kept aside, the
     # heal still restores or resets); else it is under neither root and is not repaired, whether or not a persona folder was passed.
-    # Accepted edge (#838 5.1, P4): until a site passes its persona folder, its heals keep no damaged copy, and a persona folder
-    # that is a symlink out of the data home is refused by a site that passes none (step 9 passes the folder at every site).
+    # A site that passes no persona folder (a file of no persona) keeps no damaged copy.
     keep_root: Path | None = None
     decision = keep_aside_decision(path, persona_dir)
     if decision is KeepAside.NOT_REPAIRED:
@@ -1069,7 +1068,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
             likely_cause=likely_cause,  # type: ignore[arg-type]
             detail=detail,
         )
-        _write_row(keep_root, unrecoverable, failure_of=path)
+        unrecoverable = replace(unrecoverable, row_written=_write_row(keep_root, unrecoverable, failure_of=path))
         if recover is Recovery.RESTORE:
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
         # A kind that is never reset (voice.md, spec 3.10): the default is used in memory, the file is left as it is, and the
@@ -1147,7 +1146,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
     )
     # One alarm-log row per repair, after the repair is done (spec 6.1); not throttled. Appended inside the heal lock: the append takes
     # only the log's own lock, and nothing that holds that lock takes a heal lock, so the order is one way.
-    _write_row(keep_root, anomaly)
+    anomaly = replace(anomaly, row_written=_write_row(keep_root, anomaly))
     return JsonRead(data, outcome, bad.kind, anomaly)  # type: ignore[arg-type]
 
 
@@ -1157,9 +1156,7 @@ def _restore_missing(path, default, recover, kind: _Kind, fallbacks, *, persona_
     Nothing is damaged here, so nothing is kept aside; the restore is still a repair, so 5.1's root order runs once, after the
     no-backup exit and before the heal lock and any install (B5Q1): a file under neither the persona folder nor the data home is
     refused (``JsonFileError`` kind ``io``, the file left missing, the backup untouched, as for a damaged file). ``persona_dir``,
-    when it holds the file, makes the restore a row of that persona's alarm log, and is passed on to the re-read.
-    Accepted edge (#838 5.1, P4): a persona folder that is a symlink out of the data home is refused by a site that passes no
-    persona folder, as its damaged file already is (step 9 passes the folder at every site)."""
+    when it holds the file, makes the restore a row of that persona's alarm log, and is passed on to the re-read."""
     candidates = [*_backups(path), *fallbacks]
     if not any(c.exists() for c in candidates):
         return None  # nothing to restore from; do not create a sidecar (or directories) for a first run
@@ -1199,7 +1196,7 @@ def _restore_missing_locked(path, kind: _Kind, fallbacks, keep_root: Path | None
         detail=detail,
     )
     logger.warning("%s was missing; %s", path, action)
-    _write_row(keep_root, anomaly)
+    anomaly = replace(anomaly, row_written=_write_row(keep_root, anomaly))
     return JsonRead(data, "restored", "missing", anomaly), False
 
 
@@ -1444,13 +1441,16 @@ class _StrictLineError(Exception):
 
 
 def iter_jsonl(
-    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT
+    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT, persona_dir: Path | str | None = None
 ) -> Iterator[dict]:
     """Yield the dict records of a JSONL file (``.gz`` by suffix), skipping bad lines with a warning.
 
     A missing file yields nothing. ``strict=True`` raises ``JsonFileError(kind="line")`` on the first bad
     line (after yielding the good ones before it); a line the JSON parser cannot load (an integer past the digit limit, nesting too deep) stops the read with ``UnloadableJsonlLineError`` (#646) in either mode. An I/O failure (including a truncated gz) ends the
     iteration with a throttled warning (DEFAULT) or raises ``JsonFileError(kind="io")`` (RAISE).
+
+    ``persona_dir`` is the persona folder that holds the file: an I/O failure is then also a row of its alarm log (spec 6.1,
+    3.12). Without it, or for the alarm log itself, no row is written. The same holds for the other JSONL readers that take it.
     """
     path = _as_path(path)
     _check_jsonl_recover(recover)
@@ -1459,7 +1459,7 @@ def iter_jsonl(
     except FileNotFoundError:
         return
     except _JSONL_IO_ERRORS as exc:
-        yield from _io_stop(path, exc, recover)
+        yield from _io_stop(path, exc, recover, persona_dir)
         return
     try:
         with opener as fh:
@@ -1467,22 +1467,34 @@ def iter_jsonl(
     except _StrictLineError as exc:
         raise JsonFileError(exc.path, "line", exc.reason, exc.line) from exc
     except _JSONL_IO_ERRORS as exc:
-        yield from _io_stop(path, exc, recover)
+        yield from _io_stop(path, exc, recover, persona_dir)
 
 
-def _io_stop(path: Path, exc: BaseException, recover: Recovery) -> Iterator[dict]:
-    unreadable_marks.note(path)  # the maintenance pass reads it once more (spec 2.3); a damaged gzip stream reads and is dropped
+def _jsonl_row_root(path: Path, exc: BaseException, persona_dir: Path | str | None) -> Path | None:
+    """:func:`_row_root` for a JSONL read that stopped, with two exceptions that write no row: a gzip stream that does not
+    decompress is damage, not an I/O fault (spec 2.2), and the alarm log itself (and its rotated copies) is read by code that
+    holds its lock, which the row's append takes again."""
+    if persona_dir is None or isinstance(exc, (gzip.BadGzipFile, EOFError, zlib.error)):
+        return None
+    if path.name.startswith(dev_constants.HEARTBEAT_LOG_NAME.removesuffix("jsonl")):
+        return None
+    return _row_root(path, _as_path(persona_dir))
+
+
+def _io_stop(path: Path, exc: BaseException, recover: Recovery, persona_dir: Path | str | None = None) -> Iterator[dict]:
+    # also notes the path, which the maintenance pass reads once more (spec 2.3; a damaged gzip stream reads and is dropped)
+    fault = _io_fault(path, exc, _jsonl_row_root(path, exc, persona_dir))
     if recover is Recovery.RAISE:
-        raise JsonFileError(path, "io", _short(exc)) from exc
+        raise fault from exc
     _report(path, "io", exc, "stopped reading; returning what was read")
     return
     yield  # pragma: no cover - makes this a generator
 
 
 def read_jsonl(
-    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT
+    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT, persona_dir: Path | str | None = None
 ) -> list[dict]:
-    return list(iter_jsonl(path, strict=strict, recover=recover))
+    return list(iter_jsonl(path, strict=strict, recover=recover, persona_dir=persona_dir))
 
 
 def iter_jsonl_raw(
@@ -1492,6 +1504,7 @@ def iter_jsonl_raw(
     recover: Recovery = Recovery.DEFAULT,
     bad_lines: bool = False,
     gzip_stream: bool | None = None,
+    persona_dir: Path | str | None = None,
 ) -> Iterator[tuple[str, dict | None]]:
     """Like :func:`iter_jsonl` but yields ``(line_text, record)``: the line without its terminator, exactly as read.
 
@@ -1512,7 +1525,7 @@ def iter_jsonl_raw(
     except FileNotFoundError:
         return
     except _JSONL_IO_ERRORS as exc:
-        yield from _io_stop(path, exc, recover)  # type: ignore[misc]
+        yield from _io_stop(path, exc, recover, persona_dir)  # type: ignore[misc]
         return
     try:
         with opener as fh:
@@ -1520,7 +1533,7 @@ def iter_jsonl_raw(
     except _StrictLineError as exc:
         raise JsonFileError(exc.path, "line", exc.reason, exc.line) from exc
     except _JSONL_IO_ERRORS as exc:
-        yield from _io_stop(path, exc, recover)  # type: ignore[misc]
+        yield from _io_stop(path, exc, recover, persona_dir)  # type: ignore[misc]
 
 
 def _stream_raw(
@@ -1689,7 +1702,8 @@ def read_keeping_damaged(
     path = _as_path(path)
     entries: list[dict] = []
     damaged: list[tuple[int, str]] = []
-    for position, (text, record) in enumerate(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True), start=1):
+    lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
+    for position, (text, record) in enumerate(lines, start=1):
         if record is None:
             damaged.append((position, text))
         else:
@@ -1756,7 +1770,7 @@ def read_jsonl_from(path: Path | str, start_line: int = 0) -> JsonlRead:
 
 
 def read_jsonl_tail(
-    path: Path, n: int, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT
+    path: Path, n: int, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT, persona_dir: Path | str | None = None
 ) -> list[dict]:
     """The records on the last ``n`` non-blank lines, read backwards in byte chunks (bounded I/O).
 
@@ -1778,15 +1792,15 @@ def read_jsonl_tail(
     if n <= 0:
         return []
     if path.suffix == ".gz":
-        return list(deque(iter_jsonl(path, strict=strict, recover=recover), maxlen=n))
+        return list(deque(iter_jsonl(path, strict=strict, recover=recover, persona_dir=persona_dir), maxlen=n))
     try:
         lines = _tail_lines(path, n)
     except FileNotFoundError:
         return []
     except _JSONL_IO_ERRORS as exc:
-        unreadable_marks.note(path)
+        fault = _io_fault(path, exc, _jsonl_row_root(path, exc, persona_dir))
         if recover is Recovery.RAISE:
-            raise JsonFileError(path, "io", _short(exc)) from exc
+            raise fault from exc
         _report(path, "io", exc, "returning no records")
         return []
     try:
@@ -1830,7 +1844,7 @@ def _tail_lines(path: Path, n: int) -> list[bytes]:
         return list(islice(_lines_backwards(f), n))[::-1]
 
 
-def iter_jsonl_reversed(path: Path | str) -> Generator[dict, None, None]:
+def iter_jsonl_reversed(path: Path | str, *, persona_dir: Path | str | None = None) -> Generator[dict, None, None]:
     """Yield the dict records of a ``.jsonl`` file from its last line back to its first, reading only as far back as the caller goes.
 
     For a reader that wants the newest row of some kind and stops there (``buffer.last_user_turn_ts``): the file is read in
@@ -1845,10 +1859,10 @@ def iter_jsonl_reversed(path: Path | str) -> Generator[dict, None, None]:
     path = _as_path(path)
     if path.suffix == ".gz":
         raise ValueError(f"iter_jsonl_reversed cannot read a compressed file backwards: {path}")
-    return _reversed_rows(path)
+    return _reversed_rows(path, persona_dir)
 
 
-def _reversed_rows(path: Path) -> Generator[dict, None, None]:
+def _reversed_rows(path: Path, persona_dir: Path | str | None) -> Generator[dict, None, None]:
     try:
         with open(path, "rb") as fh:
             for position, raw in enumerate(_lines_backwards(fh), start=1):
@@ -1866,7 +1880,7 @@ def _reversed_rows(path: Path) -> Generator[dict, None, None]:
     except FileNotFoundError:
         return
     except _JSONL_IO_ERRORS as exc:
-        yield from _io_stop(path, exc, Recovery.DEFAULT)
+        yield from _io_stop(path, exc, Recovery.DEFAULT, persona_dir)
 
 
 def _payload(records, nonfinite: Nonfinite = "raise") -> bytes:

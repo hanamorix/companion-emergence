@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import Literal
@@ -123,6 +123,9 @@ class BrainAnomaly:
     quarantine_path: str | None  # the kept-aside copy, relative to the persona folder (damaged_files/<stamp>/...); None if none was kept
     likely_cause: LikelyCause
     detail: str
+    # True when the json_io read that returned this anomaly has written its own alarm-log row for it, so a caller's own row
+    # leaves it out (one row per anomaly, #838 B5Q3). Not part of the row itself.
+    row_written: bool = field(default=False, compare=False)
 
     def to_dict(self) -> dict:
         return {
