@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -34,11 +35,22 @@ def _setup(monkeypatch):
 
 
 @pytest.fixture
-def decision(monkeypatch):
+def composed() -> list[str]:
+    """One item per decision composition reached."""
+    return []
+
+
+@pytest.fixture
+def decision(monkeypatch, composed):
     """The decision composition reaches, for a message and for a voice proposal."""
     chosen = ["send_quiet"]
+
+    def decide(*_args, **_kwargs):
+        composed.append(chosen[0])
+        return DecisionResult(chosen[0], "x")
+
     for name in ("compose_decision", "compose_decision_voice_edit"):
-        monkeypatch.setattr(review, name, lambda *_a, **_k: DecisionResult(chosen[0], "x"))
+        monkeypatch.setattr(review, name, decide)
     return chosen
 
 
@@ -93,8 +105,12 @@ def _full_disk(*_args, **_kwargs):
         {"emotional_snapshot": {
             "vector": {}, "rolling_baseline_mean": 0, "rolling_baseline_stdev": 0, "current_resonance": 0, "delta_sigma": None,
         }},
+        {"emotional_snapshot": {
+            "vector": {}, "rolling_baseline_mean": 0, "rolling_baseline_stdev": 0, "current_resonance": 0,
+            "delta_sigma": 10**400,
+        }},
     ],
-    ids=["list-id", "object-id", "list-candidate-id", "mark", "no-zone", "number-ts", "no-links", "list-meta", "no-delta"],
+    ids=["list-id", "object-id", "list-candidate-id", "mark", "no-zone", "number-ts", "no-links", "list-meta", "no-delta", "huge"],
 )
 def test_an_entry_the_review_cannot_use_is_reported_and_kept_and_the_others_are_sent(tmp_path, decision, sent, bad) -> None:
     _emit(tmp_path, "good")
@@ -141,7 +157,7 @@ def test_a_mark_survives_a_later_take_in_so_three_faults_send_nothing_twice(tmp_
     ids=["quiet", "notify", "voice-proposal"],
 )
 def test_an_entry_that_cannot_be_taken_out_is_not_sent_and_the_next_run_sends_it_once(
-    tmp_path, monkeypatch, decision, sent, kind, chosen
+    tmp_path, monkeypatch, decision, composed, sent, kind, chosen
 ) -> None:
     decision[0] = chosen
     _emit(tmp_path, "a", kind)
@@ -151,6 +167,7 @@ def test_an_entry_that_cannot_be_taken_out_is_not_sent_and_the_next_run_sends_it
         _tick(tmp_path)
 
     assert sent == [] and _lines(tmp_path / "initiate_audit.jsonl") == []
+    assert len(composed) == 1  # the run took no further entry
     assert len(read_candidates(tmp_path)) == 2
     assert (_queue(tmp_path).name, "io_fault") in _reported(tmp_path)
 
@@ -223,6 +240,38 @@ def test_a_draft_is_written_only_once_its_entry_is_out(tmp_path, monkeypatch, se
     _tick(tmp_path)
 
     assert draft.read_text().count("demoted_by") == 1 and read_candidates(tmp_path) == [] and sent == []
+
+
+def test_after_three_gate_failures_one_entry_that_fails_does_not_stop_the_others(tmp_path, monkeypatch, decision, sent) -> None:
+    monkeypatch.setattr(review, "reflection_run", _filters("provider_error"))
+    monkeypatch.setattr(review, "read_recent_d_calls", lambda *_a, **_k: [SimpleNamespace(failure_type="timeout")] * 3)
+    checks: list[int] = []
+
+    def fails_once(*_args, **_kwargs):
+        checks.append(1)
+        if len(checks) == 1:
+            raise OSError("the audit log cannot be read")
+        return True, None
+
+    monkeypatch.setattr(review, "check_send_allowed", fails_once)
+    _emit(tmp_path, "a")
+    _emit(tmp_path, "b")
+
+    _tick(tmp_path)
+
+    assert sent == ["message"] and [c.source_id for c in read_candidates(tmp_path)] == ["a"]
+
+
+def test_a_twin_the_review_cannot_use_does_not_stand_in_for_a_set_aside_entry(tmp_path) -> None:
+    _emit(tmp_path)
+    aside = unreadable.leftover_path(_queue(tmp_path), "20261201T000000Z-aaaa")
+    _queue(tmp_path).replace(aside)
+    row = json.loads(_lines(aside)[0]) | {"candidate_id": "unusable", "ts": 5}
+    _queue(tmp_path).write_text(json.dumps(row) + "\n")
+
+    emit.take_in_leftover_candidates(tmp_path)
+
+    assert aside.exists()  # the only usable copy of that outreach
 
 
 def test_of_two_entries_for_the_same_outreach_the_newer_one_stays(tmp_path, decision, sent) -> None:

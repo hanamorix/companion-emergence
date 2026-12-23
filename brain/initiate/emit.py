@@ -34,7 +34,7 @@ from brain.initiate.schemas import (
     make_candidate_id,
 )
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file
+from brain.utils.file_ops import delete_file, stat_path
 
 logger = logging.getLogger(__name__)
 
@@ -158,8 +158,9 @@ def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
                     candidate_id=candidate.candidate_id,
                     leftover=_MARK_SEPARATOR.join(dict.fromkeys([*_marks(candidate), path.name])),
                 )
-                if not _is_queued(queue, queue_key(candidate)):  # a failed append is only logged
-                    raise OSError(f"{queue.name}: an entry of {path.name} was not written")
+                # A failed append is only logged; and a twin the review cannot use must not stand in for this entry.
+                if all(queue_key(queued) != queue_key(candidate) for queued in read_candidates(persona_dir)):
+                    raise OSError(f"{queue.name}: an entry of {path.name} is not in the queue")
             keep_lines_aside(queue, persona_dir, rejected)  # kept with the queue's own damaged lines
             delete_file(path)
         except OSError as exc:  # json-io: ok -- 2.3: reported; the file stays and its queued entries are held back
@@ -171,7 +172,7 @@ def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
 #: Between the file names in one ``leftover`` mark: no file name holds it.
 _MARK_SEPARATOR = "/"
 #: What :func:`_candidate_from_row` raises for a row the review cannot use.
-_UNUSABLE_ROW = (KeyError, TypeError, ValueError, AttributeError)
+_UNUSABLE_ROW = (KeyError, TypeError, ValueError, AttributeError, OverflowError)
 
 
 def _marks(candidate: InitiateCandidate) -> list[str]:
@@ -181,29 +182,31 @@ def _marks(candidate: InitiateCandidate) -> list[str]:
 
 def waits_on_a_leftover(persona_dir: Path, candidate: InitiateCandidate) -> bool:
     """Whether a set-aside queue file the candidate was taken in from is still there (#838 2.3)."""
-    return any((persona_dir / name).exists() for name in _marks(candidate))
+    return any(stat_path(persona_dir / name) is not None for name in _marks(candidate))
 
 
 def _candidate_from_row(row: dict[str, Any]) -> tuple[InitiateCandidate, datetime]:
     """A queue row as a candidate and its time. Raises one of ``_UNUSABLE_ROW`` for a row that would stop a review."""
     candidate = InitiateCandidate.from_dict(row)
     queued_at = datetime.fromisoformat(candidate.ts)
-    hash((candidate.candidate_id, *queue_key(candidate)))  # a list or an object here cannot go into a set
+    hash(queue_key(candidate))  # a list or an object here cannot go into a set
     context = candidate.semantic_context
-    snapshot = candidate.emotional_snapshot
-    if not (
-        queued_at.tzinfo is not None
-        and isinstance(candidate.leftover, str | None)
-        and isinstance(context.source_meta, dict | None)
-        and all(isinstance(memory_id, str) for memory_id in context.linked_memory_ids)
-        and (snapshot is None or isinstance(snapshot.delta_sigma, int | float))
+    if candidate.emotional_snapshot is not None:
+        format(candidate.emotional_snapshot.delta_sigma, ".2f")  # as the review's gate renders it
+    for field, usable in (
+        ("candidate_id", isinstance(candidate.candidate_id, str)),
+        ("ts (it has no time zone)", queued_at.tzinfo is not None),
+        ("leftover", isinstance(candidate.leftover, str | None)),
+        ("source_meta", isinstance(context.source_meta, dict | None)),
+        ("linked_memory_ids", all(isinstance(memory_id, str) for memory_id in context.linked_memory_ids)),
     ):
-        raise ValueError("a queue entry holds a value of the wrong kind")
+        if not usable:
+            raise ValueError(f"unusable {field}")
     return candidate, queued_at
 
 
 def read_candidates(persona_dir: Path) -> list[InitiateCandidate]:
-    """Return all queued candidates the review can use (oldest first).
+    """Return all queued candidates the review can use, in queue order.
 
     A row it cannot use is reported, skipped and left in the queue (#838 2.3, 6.1). Accepted edge (P4): while it is there,
     the same reach-out emitted again is refused as queued already.
@@ -224,7 +227,8 @@ def read_candidates(persona_dir: Path) -> list[InitiateCandidate]:
                     action="alarmed_unrecoverable",
                     quarantine_path=None,
                     likely_cause="unknown",
-                    detail=f"an entry cannot be used; it is skipped and kept in the queue: {type(exc).__name__}",
+                    detail=f"an entry cannot be used; it is skipped and kept in the queue: "
+                    f"{raw.get('candidate_id')!r:.80}: {type(exc).__name__}: {exc}"[:200],
                 ),
                 failure_of=queue,
             )

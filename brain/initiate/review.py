@@ -6,8 +6,8 @@ Per tick:
   1. Read up to cap_per_tick candidates from initiate_candidates.jsonl
   2. For each: run three-prompt pipeline (subject -> tone -> decision)
   3. If decision is a send, check the cost-cap gate
-  4. Write audit row (decision + gate result)
-  5. Remove the candidate from the queue (whether sent, held, or errored)
+  4. For a send: remove the candidate from the queue, then write the audit row,
+     then send. Otherwise (held, dropped, errored): write the row, then remove it
 
 A send takes the candidate out of the queue BEFORE its audit row is written and
 before it is sent (#838 B24): an entry that cannot be taken out is not sent, and

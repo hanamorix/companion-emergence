@@ -131,7 +131,10 @@ def add_to_zip(
                         make_dirs(zip_path.parent)
                         unfinished = True
                         if existing:
-                            if not copy_synced(zip_path, staged, should_stop=should_stop) or should_stop():
+                            copied = copy_synced(zip_path, staged, should_stop=should_stop)
+                            if not copied and stat_path(zip_path) is None:
+                                raise OSError(f"{zip_path} is gone")
+                            if not copied or should_stop():
                                 return held
                         out = zipfile.ZipFile(staged, "a" if existing else "w", compression=zipfile.ZIP_BZIP2)
                     out.writestr(name, data)
