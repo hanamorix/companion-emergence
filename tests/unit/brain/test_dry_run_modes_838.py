@@ -8,11 +8,15 @@ files that mode reads (measured with the persona's reads recorded in the oracle 
 from __future__ import annotations
 
 import json
+import shutil
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from brain import dev_constants
 from brain.bridge import stop_watch
 from brain.cli import main
 from brain.emotion import vocabulary
@@ -292,6 +296,33 @@ def test_a_dry_run_that_is_refused_still_names_what_it_read(
     _answer(monkeypatch, "n")
     assert main(_ROUTES["dream"][0]) == 2
     assert "persona_config.json" in capsys.readouterr().err
+
+
+_DATABASE_ROUTES = {mode: argv for mode, (argv, _expected) in _ROUTES.items()} | {"recover": ["recover", "--persona", "bob", "--dry-run"]}
+
+
+@pytest.mark.parametrize("held", ["no-databases", "databases-with-no-change-log"])
+@pytest.mark.parametrize("mode", list(_DATABASE_ROUTES))
+def test_a_dry_run_creates_no_database(mode: str, held: str, persona: Path) -> None:
+    """3.6: a dry run writes nothing, so it makes no store's database and no change log or counter beside one."""
+    shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+    for database in persona.glob("*.db*"):
+        if held == "no-databases":
+            if not (mode == "recover" and database.name == "memories.db"):  # recover takes a persona for one by that file
+                database.unlink()
+        elif database.suffix == ".db":
+            with closing(sqlite3.connect(database)) as conn:
+                conn.execute("DROP TABLE IF EXISTS change_counter")
+                conn.commit()
+    before = {row[0] for row in folder_listing(persona)}
+
+    main(_DATABASE_ROUTES[mode])
+
+    assert {row[0] for row in folder_listing(persona)} - before - _SOUL_ALLOWED == set()
+    if held != "no-databases":
+        for database in persona.glob("*.db"):
+            with closing(sqlite3.connect(database)) as conn:
+                assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'change_counter'").fetchone() is None, database
 
 
 @pytest.mark.no_base_failure(reason="neither command reads a persona file, so on base they already leave the folder as it was (A-21 for these two modes)")
