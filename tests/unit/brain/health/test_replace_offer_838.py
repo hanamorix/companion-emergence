@@ -137,8 +137,10 @@ def test_nothing_is_replaced_without_a_yes_for_a_question(persona, locked, case)
     elif case == "reads again":
         _answer(persona, "yes", "persona_config.json")
         locked.unlock()
-    elif case == "not asked":
-        _answer(persona, "yes", "voice.md", "../bob/persona_config.json")
+    elif case == "not asked":  # found once only, though it has a backup and could be replaced
+        _write(persona / "interests.json.bak1", GOOD)
+        path = _unreadable(persona, locked, "interests.json")
+        _answer(persona, "yes", "interests.json", "voice.md", "../bob/persona_config.json")
     elif case == "other question":
         _answer(persona, "yes", "persona_config.json", question="salvage")
     elif case == "malformed":
@@ -148,6 +150,7 @@ def test_nothing_is_replaced_without_a_yes_for_a_question(persona, locked, case)
     locked.unlock()
 
     assert path.read_bytes() == LIVE and _kept(persona) == []
+    assert (persona / "persona_config.json").read_bytes() == LIVE
     assert _state(persona, "persona_config.json") == {"no": "no", "reads again": None}.get(case, "ask")
     assert _requests(persona) == (["question_request_0000000000001.json"] if case == "other question" else [])
 
