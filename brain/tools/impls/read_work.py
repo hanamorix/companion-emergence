@@ -25,6 +25,8 @@ def read_work(id: str, *, persona_dir: Path) -> dict:
         _, content = read_markdown(persona_dir, id)
     except FileNotFoundError:
         return {"error": f"work {id!r} indexed but file missing"}
+    except OSError:  # an I/O fault goes to the caller: the read's JsonFileError is also a ValueError, and it is not a corrupt file
+        raise
     except ValueError as exc:
         return {"error": f"work {id!r} file corrupt: {exc}"}
     return {

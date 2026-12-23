@@ -29,6 +29,7 @@ from brain.health.json_io import (
     iter_jsonl_reversed,
     read_json,
     read_jsonl,
+    read_text_result,
     write_json,
     write_jsonl,
 )
@@ -211,18 +212,24 @@ def read_cursor(persona_dir: Path, session_id: str) -> str | None:
     Returns None when the cursor file is missing, empty, or its content
     doesn't parse as an ISO-8601 timestamp. Callers treat None as
     "extract from the beginning."
+
+    A damaged file is kept aside for 14 days and an empty one written
+    (#838 3.10). Accepted: the extraction then starts from the beginning
+    again; there is no backup, because an older cursor repeats work just
+    the same.
     """
     path = _cursor_path(persona_dir, session_id)
     if not path.exists():
         return None
+    # outside the try: an I/O fault raises (an OSError that is also a ValueError), it is not "no cursor"
+    text = read_text_result(path, default=str, persona_dir=persona_dir).data.strip()
+    if not text:
+        return None
     try:
-        text = path.read_text(encoding="utf-8").strip()
-        if not text:
-            return None
         datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return text
     except ValueError:
         return None
+    return text
 
 
 def write_cursor(persona_dir: Path, session_id: str, ts: str) -> None:
@@ -665,13 +672,17 @@ def _archive_marker_path(persona_dir: Path, session_id: str) -> Path:
 
 def read_archive_marker(persona_dir: Path, session_id: str) -> str | None:
     """Return the last completed archive-batch key for this session, or None
-    when the sidecar is missing, empty, or unreadable."""
+    when the sidecar is missing, empty, or unreadable.
+
+    A damaged marker is kept aside for 14 days and an empty one written
+    (#838 3.10). Accepted: the batch is then taken as not yet archived, so it
+    can be archived a second time; there is no backup for the same reason."""
     path = _archive_marker_path(persona_dir, session_id)
     if not path.exists():
         return None
     try:
-        text = path.read_text(encoding="utf-8").strip()
-    except OSError:
+        text = read_text_result(path, default=str, persona_dir=persona_dir).data.strip()
+    except OSError:  # json-io: ok -- 2.3: the read reported it; the batch is taken as not yet archived
         return None
     return text or None
 

@@ -377,7 +377,8 @@ class _Kind(NamedTuple):
     install: Callable[[Path, str], None]  # put this text over the file atomically, no chain (a reset or an installed fallback)
     reset: bool = True  # False: with no valid copy the file is left as it is and the default is used in memory
     fallback_text: Callable[[bytes, Any], str] = _raw_text  # the text a valid fallback is installed as: (its bytes, what check returned)
-    shape: entry_repair.Shape | None = None  # the declared entries of a file that is repaired entry by entry (#838 3.13)
+    # the declared entries (or blocks of text) of a file that is repaired entry by entry (#838 3.13, 3.10)
+    shape: entry_repair.Shape | entry_repair.Blocks | None = None
 
 
 def _json_kind(
@@ -409,7 +410,7 @@ def _json_kind(
     return _Kind(check, encode, install, shape=shape)
 
 
-def _text_kind(default: Callable[[], str], reset: bool) -> _Kind:
+def _text_kind(default: Callable[[], str], reset: bool, shape: entry_repair.Blocks | None = None) -> _Kind:
     def check(raw: bytes) -> str:
         return _check_text(raw, default)
 
@@ -422,7 +423,7 @@ def _text_kind(default: Callable[[], str], reset: bool) -> _Kind:
         # put through the platform-mode install above would otherwise get its CR doubled on Windows
         return data
 
-    return _Kind(check, str, install, reset, fallback_text)
+    return _Kind(check, str, install, reset, fallback_text, shape)
 
 
 def _backups(path: Path) -> tuple[Path, ...]:
@@ -537,6 +538,7 @@ def read_text_result(
     reset: bool = True,
     persona_dir: Path | str | None = None,
     dry_reads: DryRunReads | None = None,
+    entries: entry_repair.Blocks | None = None,
 ) -> JsonRead:
     """Read a whole plain-text file the app saves and heal it as :func:`read_json_result` heals JSON (``Recovery.HEAL``; #838 spec
     3.10). The one text read; ``JsonRead.data`` is the text. With ``dry_reads`` (a ``--dry-run`` command's collector, as for
@@ -557,6 +559,9 @@ def read_text_result(
     salvage it is a later step, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
     write has always been; a missing file with backups is NOT restored) and returned with outcome ``missing``.
 
+    ``entries`` declares the blocks of a file that is repaired block by block (``brain.health.entries.Blocks``, #838 3.10): the good
+    blocks are kept, a damaged one comes from the backups, and it is left out when none has it.
+
     ``persona_dir`` is as for :func:`read_json_result`. Accepted edges (#838 P4, R2): a blank backup is a valid copy for a reader whose default is empty, so it is chosen
     ahead of a real older one (no brain code writes ``voicecraft.md`` or keeps a chain for it); a competing writer that leaves bad
     content while a restore runs raises ``JsonFileError`` (the JSON heal's edge, ``_after_change``), which ``load_voice`` does not
@@ -568,9 +573,9 @@ def read_text_result(
     def translated_default() -> str:
         return _translate_newlines(default())
 
-    kind = _text_kind(default, reset)  # the kind only asks whether the default is blank, which the translation cannot change
+    kind = _text_kind(default, reset, entries)  # the kind only asks whether the default is blank, which the translation cannot change
     if dry_reads is not None:
-        repair = partial(read_text_result, path, default=default, reset=reset, persona_dir=dry_reads.persona_dir)
+        repair = partial(read_text_result, path, default=default, reset=reset, persona_dir=dry_reads.persona_dir, entries=entries)
         return _read_dry(path, translated_default, kind, dry_reads, repair, True)
     res = _read(
         path, translated_default, Recovery.HEAL, kind, (), waited=False, persona_dir=None if persona_dir is None else _as_path(persona_dir)
@@ -1103,7 +1108,9 @@ def _backup_bytes(path: Path) -> dict[int, bytes]:
     return out
 
 
-def _damaged_backups(path: Path, consulted: set[int], shape: entry_repair.Shape) -> list[tuple[Path, tuple[int, int, int]]]:
+def _damaged_backups(
+    path: Path, consulted: set[int], shape: entry_repair.Shape | entry_repair.Blocks
+) -> list[tuple[Path, tuple[int, int, int]]]:
     """The backups an entry repair read that hold a damaged place of their own: moved aside once the merged file is in place, as
     the whole-file heal moves the corrupt backups it walks past."""
     out: list[tuple[Path, tuple[int, int, int]]] = []

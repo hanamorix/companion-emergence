@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from brain.health import json_io
 from brain.memory import judge_lora, judge_selftune
 
 
@@ -106,14 +107,14 @@ def test_reap_skips_when_the_pointer_cannot_be_read(tmp_path: Path, monkeypatch:
     served = _place(root)
     leftover = _place(root, point=False)
     judge_lora.swap_champion_pointer(root, served)
-    real_read_text = Path.read_text
+    real_read = json_io.read_bytes_stat
 
-    def read_text(self, *a, **k):
-        if self.name == "current":
+    def read(path):
+        if path.name == "current":
             raise PermissionError("locked")
-        return real_read_text(self, *a, **k)
+        return real_read(path)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(json_io, "read_bytes_stat", read)
     judge_lora.reap_unreferenced(root)
     assert served.exists() and leftover.exists()
 

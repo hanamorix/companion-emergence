@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from brain.health.report import reporting_io_fault
+from brain.health.json_io import read_text_result
 from brain.utils.atomic_write import save_with_backup_text
 from brain.works import Work
 
@@ -107,13 +107,20 @@ def read_markdown(persona_dir: Path, work_id: str) -> tuple[Work, str]:
 
     Returns (Work, content). Frontmatter parsing is permissive: keys with
     empty values become None; word_count is coerced to int.
+
+    A damaged page (an empty one too) comes back from its newest valid backup
+    (#838 3.10). With none it is reported and left as it is, never reset,
+    because it exists nowhere else, and ValueError says so.
     """
     path = _work_path(persona_dir, work_id)
     if not path.exists():
         raise FileNotFoundError(f"work not found: {path}")
-    with reporting_io_fault(persona_dir, path):
-        text = path.read_text(encoding="utf-8")
-    return _parse_markdown(text)
+    # the default is not blank so that an empty page counts as damaged; it is never written over a page (reset=False), and the
+    # exists() check above keeps a missing page from being written (accepted: the app deletes no page, so none goes between)
+    res = read_text_result(path, default=lambda: "?", reset=False, persona_dir=persona_dir)
+    if res.outcome == "defaulted":
+        raise ValueError(f"damaged with no backup to restore, left as it is: {path}")
+    return _parse_markdown(res.data)
 
 
 def _parse_markdown(text: str) -> tuple[Work, str]:
