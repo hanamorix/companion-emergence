@@ -35,6 +35,7 @@ from brain import process_identity
 from brain.bridge import daemon, kill, shutdown, shutdown_progress, state_file
 from brain.health import damage_note
 from brain.health.anomaly import BrainAnomaly
+from brain.health.json_io import system_error
 from brain.health.report import report_anomaly, report_io_fault
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,8 @@ def stop_for_damage(persona_dir: Path, databases: list[str], finder: str, *, old
         writer = damage_note.write_note_once(persona_dir, databases, finder, older=older)
     except (OSError, ValueError) as exc:
         logger.error("could not write the damage note in %s (%s); stopping without it", persona_dir, exc)
-        report_io_fault(persona_dir, damage_note.note_path(persona_dir), exc)
+        # The note or its temp file: the row names the note, so neither needs its path in the error.
+        report_io_fault(persona_dir, damage_note.note_path(persona_dir), system_error(exc))
         writer = None
     if writer is False and _repair_running(persona_dir):
         return

@@ -15,6 +15,7 @@ from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.forgetting import graveyard
 from brain.health import damage_note, question_notice
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
@@ -293,7 +294,7 @@ def run_recovery(
         try:
             with closing(open_copy_source(src_file)) as source:
                 copy_database(source, backup_dir / name)
-        except sqlite3.Error as exc:
+        except DATABASE_FAULTS as exc:
             raise sqlite3.DatabaseError(f"{src_file} could not be copied, nothing was restored: {exc}") from exc
     backup = str(backup_dir)
     # This open checks the links' integrity: a damaged hebbian.db stops the recovery before anything is applied, not half way

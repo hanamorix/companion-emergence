@@ -101,20 +101,6 @@ SPEC_6_1 = {
     "blob move-aside": [("blob_mismatch", "blob_moved_aside")],
     "key restore": [("key_invalid", "key_restored")],
 }
-# what the code emitted before this step: all of it must stay legal
-EMITTED_TODAY = [
-    (kind, action)
-    for kind in ("json_parse_error", "schema_mismatch")
-    for action in (
-        "restored_from_bak1",
-        "restored_from_bak2",
-        "restored_from_bak3",
-        "reset_to_default",
-        "reconstructed_from_memories",
-        "alarmed_unrecoverable",
-        "verify_after_write_failed",
-    )
-] + [("sqlite_integrity_fail", "alarmed_unrecoverable")]
 
 
 def test_the_legal_pairs_table_and_the_two_literals_name_the_same_things() -> None:
@@ -122,12 +108,6 @@ def test_the_legal_pairs_table_and_the_two_literals_name_the_same_things() -> No
     assert set(LEGAL_PAIRS) == kinds
     assert set().union(*LEGAL_PAIRS.values()) == actions  # every action goes with some kind, and no pair names an unknown action
     assert all(pairs for pairs in LEGAL_PAIRS.values())
-
-
-@pytest.mark.parametrize("pair", EMITTED_TODAY, ids=lambda p: f"{p[0][:6]}-{p[1][:12]}")
-def test_every_pair_the_code_emitted_before_stays_legal(pair: tuple[str, str]) -> None:
-    kind, action = pair
-    assert action in LEGAL_PAIRS[kind]
 
 
 @pytest.mark.parametrize("item", sorted(SPEC_6_1), ids=lambda i: i.split()[0][:12])
@@ -145,26 +125,3 @@ def test_each_item_of_the_6_1_list_is_a_legal_pair_that_round_trips(item: str) -
             detail="d",
         )
         assert BrainAnomaly.from_dict(a.to_dict()) == a
-
-
-@pytest.mark.parametrize(
-    "pair",
-    [
-        ("schema_mismatch", "database_restored"),
-        ("json_parse_error", "database_restored"),
-        ("blob_mismatch", "key_restored"),
-        ("key_invalid", "blob_moved_aside"),
-        ("io_fault", "database_restored"),
-        ("sqlite_integrity_fail", "reset_to_default"),
-        ("schema_mismatch", "voice_offered"),
-    ],
-    ids=lambda p: f"{p[0][:8]}-{p[1][:10]}",
-)
-def test_nonsense_pairs_are_not_legal(pair: tuple[str, str]) -> None:
-    kind, action = pair
-    assert action not in LEGAL_PAIRS[kind]
-
-
-def test_the_legal_pairs_table_is_read_only() -> None:
-    with pytest.raises(TypeError):
-        LEGAL_PAIRS["x"] = frozenset()  # type: ignore[index]

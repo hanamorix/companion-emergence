@@ -312,7 +312,8 @@ def _io_fault(path: Path, exc: BaseException, root: Path | None) -> JsonFileErro
             action="alarmed_unrecoverable",
             quarantine_path=None,
             likely_cause="unknown",
-            detail=_short_detail(exc),
+            # The bare name says which file it is only for one that lies in the folder itself.
+            detail=_short_detail(system_error(exc, path) if path.parent == root else exc),
         ),
         failure_of=path,
     )
@@ -633,7 +634,7 @@ def _read(path, default, recover, kind: _Kind, fallbacks, waited: bool, *, perso
             return _heal(path, bad, sig, default, recover, kind, fallbacks, persona_dir=persona_dir)
         except JsonFileError as exc:
             # DEFAULT keeps its handling of an I/O fault (spec 3.3) when the repair itself meets one: the default, tried again at
-            # the next read. 5.1's refusal has no OSError behind it and is raised, so an import stops on a damaged source (3.12).
+            # the next read. 5.1's refusal has no OSError behind it and is raised.
             # Accepted edge (P4): a writer that leaves bad content, or removes the file, while the repair runs raises, as for HEAL.
             if recover is Recovery.DEFAULT and isinstance(exc.__cause__, OSError):
                 return JsonRead(default(), "defaulted", "io")
@@ -1452,6 +1453,17 @@ def _restore_missing_locked(path, kind: _Kind, fallbacks, keep_root: Path | None
 
 def _short_detail(exc: object) -> str:
     return str(exc)[:_DETAIL]
+
+
+def system_error(exc: object, named: Path | str | None = None) -> object:
+    """A system error without its file's name, for a row or words that name the file themselves: Python's text quotes the name, with
+    its backslashes doubled on Windows. With ``named``, only an error about that one file loses the name; one about another file (a
+    backup, a temp, a rename's two) keeps it, so the row or words still say which file failed. Anything else comes back as it is."""
+    if not isinstance(exc, OSError) or exc.filename is None:
+        return exc
+    if named is not None and (exc.filename2 is not None or str(exc.filename) != str(named)):
+        return exc
+    return OSError(exc.errno, exc.strerror, None, getattr(exc, "winerror", None))
 
 
 def report_damaged_at_save(path: Path, bad: BadContentError, persona_dir: Path | None, kept: Path | None) -> None:

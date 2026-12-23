@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -58,18 +58,25 @@ from brain.health.json_io import (
     JsonFileError,
     Recovery,
     read_json,
-    read_json_result,
     write_json,
 )
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
-from brain.migrator.install_swap import install_over, refuse_if_in_use
+from brain.migrator.install_swap import (
+    install_build,
+    install_over,
+    output_build,
+    refuse_if_in_use,
+    refuse_input_overlap,
+    refuse_output,
+)
 from brain.migrator.left_out import LeftOut, dropped_entries, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.migrator.transform import SkippedMemory, transform_memory
 from brain.paths import get_persona_dir
 from brain.soul.crystallization import Crystallization
 from brain.soul.store import SoulStore
+from brain.utils import file_ops
 
 
 @dataclass(frozen=True)
@@ -124,10 +131,7 @@ def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
 def _read_emergence_kit_soul(input_dir: Path) -> dict[str, Any] | None:
     """Read ``soul_template.json`` if present. None when it is not there; an unreadable or damaged source raises."""
     path = input_dir / "soul_template.json"
-    read = read_json_result(path, default=dict, expect=dict)
-    if read.kind == "io":
-        raise JsonFileError(path, "io", "could not be read")  # PLACEHOLDER WORDING (#838)
-    return read.data or None
+    return read_json(path, default=dict, recover=Recovery.RAISE, expect=dict) or None  # json-io: ok -- 3.12 (migration source)
 
 
 def _import_kit_crystallizations(
@@ -207,19 +211,8 @@ def _copy_personality_file(input_dir: Path, work_dir: Path) -> bool:
     if not src.is_file():
         return False
     shutil.copy2(src, work_dir / "personality.json")
+    file_ops.make_writable(work_dir / "personality.json")  # the copy takes the source's mode; a read-only source is common
     return True
-
-
-def _ensure_clobber_safe(path: Path, force: bool, kind: str) -> None:
-    """Refuse to overwrite a non-empty target unless --force was given."""
-    if not path.exists():
-        return
-    if any(path.iterdir()):
-        if not force:
-            raise FileExistsError(
-                f"{kind} {path} already exists and is non-empty. "
-                "Pass --force to back up and overwrite."
-            )
 
 
 def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
@@ -231,40 +224,30 @@ def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
     from brain.migrator.cli import _acquire_migrate_lock, _migrate_lock_path, _release_migrate_lock
 
     if args.output_dir is not None:
+        args = replace(args, output_dir=args.output_dir.resolve())  # resolved once (`--output .` too)
+        refuse_output(args.output_dir, args.input_dir, args.force)  # before the migrate lock, a file beside the folder
         lock_target = args.output_dir
     else:
         assert args.install_as is not None
         lock_target = get_persona_dir(args.install_as)
+        refuse_input_overlap(args.input_dir, lock_target)
     lock_path = _migrate_lock_path(lock_target)
     lock_fd = _acquire_migrate_lock(lock_path)
     try:
-        return _migrate_emergence_kit_locked(args)
+        if args.output_dir is None:
+            if lock_target.exists() and not args.force:
+                raise FileExistsError(f"Persona directory already exists: {lock_target}. Pass --force to back up and overwrite.")
+            refuse_if_in_use(lock_target)  # #754: before any work; install_over checks again at the swap
+        with output_build(args.output_dir) if args.output_dir is not None else install_build(lock_target) as build:
+            return _migrate_emergence_kit_locked(args, build)
     finally:
         _release_migrate_lock(lock_path, lock_fd)
 
 
-def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationReport:
+def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, work_dir: Path) -> MigrationReport:
+    """Migration body, writing into ``work_dir``, a new, empty build folder."""
     started = time.monotonic()
-
-    if args.output_dir is not None:
-        work_dir = args.output_dir
-        _ensure_clobber_safe(work_dir, args.force, kind="output directory")
-        work_dir.mkdir(parents=True, exist_ok=True)
-        finalise_target: Path | None = None
-    else:
-        assert args.install_as is not None
-        final_dir = get_persona_dir(args.install_as)
-        if final_dir.exists() and not args.force:
-            raise FileExistsError(
-                f"Persona directory already exists: {final_dir}. "
-                "Pass --force to back up and overwrite."
-            )
-        refuse_if_in_use(final_dir)  # #754: before any work; install_over checks again at the swap
-        work_dir = final_dir.with_name(f"{args.install_as}.new")
-        if work_dir.exists():
-            shutil.rmtree(work_dir)
-        work_dir.mkdir(parents=True)
-        finalise_target = final_dir
+    finalise_target = None if args.install_as is None else get_persona_dir(args.install_as)
 
     memories_path = _kit_memory_file(args.input_dir) or args.input_dir
     with stops_import(memories_path):

@@ -68,8 +68,14 @@ from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
 from brain.health.backup_zip import read_member
 from brain.health.blob_repair import name_sha
-from brain.health.integrity_retry import TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
-from brain.health.json_io import BadContentError, Recovery, parse_json_bytes, read_json
+from brain.health.integrity_retry import DATABASE_FAULTS, TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
+from brain.health.json_io import (
+    BadContentError,
+    Recovery,
+    parse_json_bytes,
+    read_json,
+    system_error,
+)
 from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.kindled_link import identity as link_identity
@@ -511,7 +517,8 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             words = OFFERS[wanted[name]][1](persona_dir, name)
         except Exception as exc:  # one offer must not hold the other answers
             logger.exception("the yes about %s could not be carried out", name)
-            _could_not(persona_dir, name, f"it could not be done: {exc}")  # wording: owner, end of build
+            why = f"it could not be done: {system_error(exc, persona_dir / name)}"  # wording: owner, end of build
+            _could_not(persona_dir, name, why)
             failed.add(name)
         else:
             question_notice.update(persona_dir, lambda data, name=name: data["files"].pop(name, None))
@@ -531,7 +538,7 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             why = _restore(persona_dir, path, FileClass.OFFER, wait=True)
         except Exception as exc:  # one file must not hold the other answers, or be asked about for ever
             logger.exception("the replacement of %s failed", path)
-            why = f"it could not be replaced: {exc}"  # wording: owner, end of build
+            why = f"it could not be replaced: {system_error(exc, path)}"  # wording: owner, end of build
         if why is not None:
             _could_not(persona_dir, name, why)
             failed.add(name)
@@ -565,7 +572,8 @@ def _answer_settings(persona_dir: Path, answer: str) -> bool:
         settled, words = tunables.repair_on_yes(persona_dir)
     except Exception as exc:  # the other answers and the look go on
         logger.exception("the answer about %s could not be carried out", tunables.FILE_NAME)
-        settled, words = False, f"it could not be repaired: {exc}. You can correct it by hand."  # wording: owner, end of build
+        why = system_error(exc, get_home() / tunables.FILE_NAME)
+        settled, words = False, f"it could not be repaired: {why}. You can correct it by hand."  # wording: owner, end of build
     try:
         if not settled:
             # Accepted edge (#838 6.5, P4): a yes that met only a passing fault (a busy lock, a write that failed) is a "no" too,
@@ -610,7 +618,7 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
             noted = sorted({database for group in wanted.values() for database in group})
     except (OSError, ValueError) as exc:
         for name in wanted:
-            _could_not(persona_dir, name, f"the damage note could not be written: {exc}")  # wording: owner, end of build
+            _could_not(persona_dir, name, f"the damage note could not be written: {system_error(exc)}")  # wording: owner, end of build
             failed.add(name)
         return []
     for database in noted:
@@ -662,8 +670,10 @@ def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool:
 
 
 def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
-    """Whether each of ``names`` has a copy a restore could use (spec 6.5, 8.3): it passes the integrity check, and for the pair
-    the pair record's size and counter match both copies."""
+    """Whether each of ``names`` has a verified copy a restore could go back to (spec 6.5, 8.3): it passes the integrity check,
+    and for the pair the pair record's size and counter match both copies. The replace offer asks, and so does the mend of a
+    short index of the live pair (8.7). Accepted edge (P4): a copy whose only fault is a short index counts as none here,
+    although the repair, which mends its temp, could use it (a disk that damaged the copy after it was checked)."""
     record: dict = {}
     try:
         if len(names) > 1:
@@ -679,12 +689,12 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
             found = stat_path(copy)
             if found is None:
                 return False
-            check_database_file(copy, caller="replace offer")
+            check_database_file(copy, caller="verified copy")
             if len(names) > 1:
                 entry = record.get(name)
                 if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy)):
                     return False
-    except (sqlite3.Error, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 spec 6.5: no usable copy, so no question
+    except (*DATABASE_FAULTS, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 spec 6.5: no usable copy, so no question
         logger.warning("a copy of %s cannot be used (%s)", names, exc)
         return False
     return True
@@ -761,7 +771,7 @@ def _database_fault(path: Path) -> OSError | None:
     except sqlite3.OperationalError as exc:
         if not is_lock_error(exc) and any(marker in str(exc).lower() for marker in TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS):
             return OSError(str(exc))
-    except sqlite3.DatabaseError:
+    except DATABASE_FAULTS:
         return None
     return None
 
@@ -895,7 +905,7 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool
     action, kept, fault = done
     if action is None:
         _report(persona_dir, path, fault)
-        return f"it could not be replaced: {fault}"  # wording: owner, end of build
+        return f"it could not be replaced: {system_error(fault, path)}"  # wording: owner, end of build
     question_notice.forget(path, persona_dir)
     report_anomaly(
         persona_dir,
@@ -906,7 +916,7 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool
             action=action,
             quarantine_path=relative_to_persona(persona_dir, kept).as_posix(),
             likely_cause="unknown",
-            detail=str(fault),
+            detail=str(system_error(fault, path)),
         ),
     )
     return None

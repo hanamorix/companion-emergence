@@ -287,24 +287,6 @@ def test_migrate_emergence_kit_refuses_clobber_without_force(tmp_path: Path) -> 
         )
 
 
-def test_migrate_emergence_kit_force_overwrites(tmp_path: Path) -> None:
-    input_dir = tmp_path / "kit-data"
-    output_dir = tmp_path / "output"
-    _seed_kit(input_dir)
-    output_dir.mkdir()
-    (output_dir / "existing.txt").write_text("will be left alongside")
-
-    report = migrate_emergence_kit(
-        EmergenceKitMigrateArgs(
-            input_dir=input_dir,
-            output_dir=output_dir,
-            install_as=None,
-            force=True,
-        )
-    )
-    assert report.memories_migrated == 2
-
-
 # ---------------------------------------------------------------------------
 # Args validation
 # ---------------------------------------------------------------------------

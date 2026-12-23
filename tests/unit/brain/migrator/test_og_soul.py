@@ -46,7 +46,7 @@ def test_missing_nell_soul_json_returns_empty(tmp_path: Path) -> None:
 
 
 def test_corrupt_json_stops_the_import_and_leaves_the_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A damaged source outside the data home is not repaired and not read as empty (#838 3.12)."""
+    """A damaged source is not repaired and not read as empty (#838 3.12)."""
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     source = tmp_path / "og"
     source.mkdir()

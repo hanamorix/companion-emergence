@@ -29,7 +29,7 @@ from typing import Any, Literal
 from brain import dev_constants
 from brain.health import question_notice
 from brain.health.anomaly import LEGAL_PAIRS, BrainAnomaly
-from brain.health.json_io import Nonfinite, _short_detail, append_jsonl
+from brain.health.json_io import Nonfinite, _short_detail, append_jsonl, system_error
 from brain.utils.log_throttle import due_throttled, warn_throttled
 from brain.utils.time import iso_utc
 
@@ -124,6 +124,10 @@ def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: 
     The path is also noted in the question notice for a later look's second read (``brain.health.unreadable``, spec 2.3).
     """
     question_notice.note(path, persona_dir)
+    # The path leaves the error only where the row's name says which file it is: a bare name in a subfolder does not (a copy under
+    # backups/ has the live file's name).
+    if file is not None or path.parent == persona_dir:
+        exc = system_error(exc, path)
     return report_anomaly(
         persona_dir,
         BrainAnomaly(

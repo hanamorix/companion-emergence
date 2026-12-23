@@ -28,7 +28,7 @@ import { computeWizardSteps } from "./wizardStepCounter";
 import { wizardInitModel } from "./chatModel";
 
 export type WizardMode = "fresh" | "migrate";
-export type VoiceTemplate = "default" | "nell-example" | "skip";
+export type VoiceTemplate = "default" | "example" | "skip";
 // MigrateSource is now canonical in appConfig.ts — imported above.
 // Re-export for consumers that import from Wizard.tsx directly.
 export type { MigrateSource };

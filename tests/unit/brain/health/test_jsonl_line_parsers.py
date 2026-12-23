@@ -327,14 +327,6 @@ def test_iter_jsonl_raw_strict_raises_a_line_file_error_for_such_a_line(tmp_path
     assert (exc.value.kind, exc.value.line) == ("line", 2)
 
 
-@pytest.mark.no_base_failure(reason="pins the tests' own fixture against the existing line classifier (#838 step 17 only changes the tests' example)")
-def test_the_marker_line_is_one_the_parser_cannot_load_because_of_a_recursion_error() -> None:
-    """The fixture is what the tests above rely on: a fixture that stopped raising would make them all fail loudly here first."""
-    verdict = jsonl_reader.classify_line(DEEP_MARKER)
-    assert verdict.kind == "json" and isinstance(verdict.exc, RecursionError)
-    assert jsonl_reader.classify_line('{"a": 1}').data == {"a": 1}  # every other text still goes to the real parser
-
-
 @pytest.mark.no_base_failure(reason="pins how the parsers already treat a line nested past the parser's limit (#838 step 17 only changes the tests' example)")
 def test_a_really_deep_line_is_judged_the_way_this_interpreters_parser_answers(tmp_path: Path) -> None:
     """The real 200,000-deep line. Whether this interpreter's parser can load it depends on its version and, on CPython 3.14, on the

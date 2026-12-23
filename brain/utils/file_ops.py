@@ -22,6 +22,7 @@ import shutil
 import stat
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -99,6 +100,29 @@ def make_dirs(folder: str | Path) -> None:
     os.makedirs(folder, exist_ok=True)
 
 
+def make_new_dir(folder: str | Path) -> None:
+    """Make ``folder`` and its missing parents; anything already at ``folder`` raises ``FileExistsError``."""
+    os.makedirs(folder)
+
+
+def remove_empty_dir(folder: str | Path) -> None:
+    """``os.rmdir`` with the transient-failure retry: a folder that holds anything is refused, never emptied."""
+    retry_transient(os.rmdir, folder)
+
+
+def same_file(path: str | Path, other: str | Path) -> bool:
+    """True when both are there and are one file or folder, whatever the spelling of the paths (a case-blind disk, a link)."""
+    try:
+        return os.path.samefile(path, other)
+    except FileNotFoundError:
+        return False
+
+
+def is_mount(path: str | Path) -> bool:
+    """True when ``path`` is a mount point, as far as ``os.path.ismount`` sees (not every bind mount)."""
+    return os.path.ismount(path)
+
+
 def open_read(path: str | Path):
     """Open a file for reading bytes, for a caller that streams it; the caller closes the handle.
 
@@ -135,6 +159,38 @@ def make_private(path: str | Path) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def make_writable(path: str | Path) -> None:
+    """Give the owner the right to write the file or folder at ``path``, and take off macOS's locked and append-only flags. A
+    symbolic link is left alone, and so is what it points to. Raises what the system raises."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    locks = stat.UF_IMMUTABLE | stat.UF_APPEND
+    if getattr(st, "st_flags", 0) & locks:
+        os.chflags(path, st.st_flags & ~locks)
+    os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IWUSR)
+
+
+def make_writable_tree(folder: str | Path) -> None:
+    """:func:`make_writable` on ``folder`` and everything in it; links and junctions are not walked into. What the system
+    refuses is passed over: the delete or write that follows says it."""
+    if os.path.islink(folder) or os.path.isjunction(folder):
+        return
+    for root, dirs, files in os.walk(folder):  # top down, so a folder is opened up before its files
+        dirs[:] = [d for d in dirs if not os.path.isjunction(os.path.join(root, d))]
+        for path in (root, *(os.path.join(root, name) for name in files)):
+            with suppress(OSError):
+                make_writable(path)
+
+
+def copy_mode(like: str | Path, folder: str | Path) -> None:
+    """Give ``folder`` the permissions of the folder ``like``, its owner always keeping full use of it. Nothing when ``like`` is
+    not there. Accepted edge: the group, and Windows' access lists, are not carried over."""
+    st = stat_path(like)
+    if st is not None:
+        os.chmod(folder, st.mode | stat.S_IRWXU)
 
 
 def delete_file(path: str | Path) -> None:

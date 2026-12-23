@@ -44,14 +44,31 @@ def persona(tmp_path, monkeypatch) -> Path:
     return folder
 
 
-def _add_index(path: Path) -> None:
+def _lose_page(path: Path, name: str) -> None:
+    """A table with an index, filled, and the page of ``name`` (the table or the index) as it was before the rows."""
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("CREATE TABLE zz(a TEXT, b TEXT)")
-        conn.executemany("INSERT INTO zz VALUES (?, ?)", [(f"a{n}", f"b{n}") for n in range(5)])
+        conn.execute("CREATE TABLE zz(a TEXT)")
         conn.execute("CREATE INDEX zz_i ON zz(a)")
-        conn.execute("PRAGMA writable_schema = ON")
-        conn.execute("UPDATE sqlite_master SET sql = 'CREATE INDEX zz_i ON zz(b)' WHERE name = 'zz_i'")
         conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        root = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0]
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        start = (root - 1) * size
+        old = path.read_bytes()[start : start + size]
+        conn.executemany("INSERT INTO zz VALUES (?)", [(f"a{n}",) for n in range(5)])
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with path.open("r+b") as fh:
+        fh.seek(start)
+        fh.write(old)
+
+
+def _short_index(path: Path) -> None:
+    _lose_page(path, "zz_i")
+
+
+def _stale_table(path: Path) -> None:
+    _lose_page(path, "zz")
 
 
 def _bad_pages(path: Path) -> None:
@@ -111,7 +128,8 @@ def _bad_search_index(path: Path) -> None:
 _KINDS = {
     "pages": _bad_pages,
     "pages-left-wal": _bad_pages_beside_a_left_wal,
-    "index": _add_index,
+    "index": _short_index,
+    "stale-table": _stale_table,
     "missing-wal-copy": _missing_beside_a_wal,
     "empty-wal-no-copy": _empty_beside_a_wal_with_no_copy,
     "missing-wal-no-copy": _missing_beside_a_wal_with_no_copy,
@@ -130,6 +148,7 @@ def _files(persona: Path) -> list:
 
 
 _CASES = [(mode, db, kind) for mode, (_argv, dbs) in _MODES.items() for db in dbs for kind in _KINDS]
+_CASES += [(mode, "memories.db", "search-index") for mode in ("recover", "reflex")]  # the one database with a search index
 
 
 @pytest.mark.parametrize(
@@ -143,7 +162,7 @@ _CASES = [(mode, db, kind) for mode, (_argv, dbs) in _MODES.items() for db in db
 def test_a_dry_run_names_a_damaged_database_and_changes_nothing(
     persona, _no_real_stop, monkeypatch, capsys, mode, db, kind, answer
 ):
-    _KINDS[kind](persona / db)
+    ({**_KINDS, "search-index": _bad_search_index}[kind])(persona / db)
     before = _files(persona)
     monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
     monkeypatch.setattr(stop_watch, "_interactive", lambda: bool(answer))
@@ -182,6 +201,8 @@ _YES = [
     ("dream", "memories.db", "index", _MENDED),
     ("dream", "hebbian.db", "index", _MENDED),
     ("soul-review", "crystallizations.db", "index", _MENDED),
+    ("dream", "memories.db", "stale-table", _STARTED),
+    ("soul-review", "crystallizations.db", "stale-table", _STARTED),
     ("recover", "memories.db", "search-index", _MENDED),
     ("reflex", "memories.db", "missing-wal-copy", _STARTED),
     ("recover", "memories.db", "missing-wal-copy", _STARTED),

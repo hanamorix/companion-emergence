@@ -203,7 +203,7 @@ The model stays the same. Everything around it grows: her memories and the links
 <details>
 <summary><b>Can I make my own Kindled, not Nell?</b></summary>
 <br>
-Yes, that's the point of the framework. <code>nell init</code> walks you through naming her, choosing a voice template, and optionally migrating from an older brain. The example voice is <code>brain/voice_templates/nell-voice.md</code>: rewrite it into your companion's voice and identity.
+Yes, that's the point of the framework. <code>nell init</code> walks you through naming her, choosing a voice template, and optionally migrating from an older brain. The example voice is <code>brain/voice_templates/example-voice.md</code>: rewrite it into your companion's voice and identity.
 </details>
 
 <details>
@@ -273,7 +273,7 @@ Builds you make yourself launch without the first-run warning. More in [INSTALL.
 |---|---|---|---|
 | Root (`KINDLED_HOME`) | `~/Library/Application Support/companion-emergence/` | `~/.local/share/companion-emergence/` | `%LOCALAPPDATA%\hanamorix\companion-emergence\` |
 | Companions | `<root>/personas/` | `<root>/personas/` | `<root>\personas\` |
-| Voice template | `<persona>/nell-voice.md` | (same) | (same) |
+| Voice template | `<persona>/voice.md` | (same) | (same) |
 | Logs | `~/Library/Logs/companion-emergence/` | `~/.local/state/companion-emergence/log/` | `%LOCALAPPDATA%\hanamorix\companion-emergence\Logs\` |
 
 Set `KINDLED_HOME` to move the root on any platform.

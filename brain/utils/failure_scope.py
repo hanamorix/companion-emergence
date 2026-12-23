@@ -25,6 +25,10 @@ The mapping is by exception TYPE, never by message text. Each branch states why 
 
 ``sqlite3.ProgrammingError`` is also what a CLOSED store and a store used from the wrong thread raise, for every item. So before
 anyone acts on an item verdict, :func:`settle_scope` confirms the store itself is usable with one cheap read.
+
+Accepted edge (#838 step 23g, P4): a damaged database whose SQLite error text is not UTF-8 raises ``UnicodeDecodeError``, which
+reads as ``"item"``; the probe raises on a damaged store and settles it. Met on one item while the probe still reads, that item is
+set aside with the error as evidence.
 """
 
 from __future__ import annotations
