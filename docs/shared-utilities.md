@@ -65,6 +65,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `handle_key` | brain/utils/file_ops.py | `stat_key` of the file an open handle holds, so the key of bytes just read compares with `stat_path(path).key` (used by `read_bytes_stat` and the blob check). |
 | `read_bytes_stat` | brain/utils/file_ops.py:75 | Read a whole file and return its bytes with the stat key taken from the open handle; retries a Windows sharing violation. |
 | `open_read` | brain/utils/file_ops.py:85 | Open a file for reading bytes (for a caller that streams it) with the read retry: a Windows sharing violation is retried, one attempt elsewhere; the caller closes it. |
+| `safetensors_damage` | brain/utils/file_ops.py | What the safetensors library's own reader says is wrong with a file (header and size, nothing loaded), or None when it opens; the library is imported only when called, and any other error raises. |
 | `replace_file` | brain/utils/file_ops.py:95 | `os.replace` of a file or folder with the transient-failure retry. |
 | `delete_file` | brain/utils/file_ops.py:100 | Delete a file with the retry; a missing file is not an error, a failure that persists raises, a folder raises IsADirectoryError at once on every system (never retried). |
 | `make_private` | brain/utils/file_ops.py | Best-effort owner-only mode (0o600) for a file that holds a secret; never raises; no effect on who may read it on Windows. |

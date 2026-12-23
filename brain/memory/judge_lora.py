@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import shutil
 import uuid
 from collections.abc import Callable, Sequence
@@ -52,8 +53,8 @@ from brain.health.json_io import read_text_result
 from brain.health.report import report_io_fault
 from brain.health.unreadable import read_fault
 from brain.memory.relevance_judge import label_for_score
-from brain.utils.atomic_write import save_with_backup_text
-from brain.utils.file_ops import list_dir, stat_path
+from brain.utils.atomic_write import BadContentError, parse_json_bytes, save_with_backup_text
+from brain.utils.file_ops import list_dir, read_bytes_stat, safetensors_damage, stat_path
 from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
@@ -61,9 +62,10 @@ logger = logging.getLogger(__name__)
 
 class PointerRead(NamedTuple):
     """What `read_pointer` answers: how the pointer reads, the name it holds, and whether the checkpoint it names holds the old
-    adapter layout (looked for only when `state` is "ok")."""
+    adapter layout (looked for only when the pointer names a stored checkpoint). `damaged` is the pointer's own damage,
+    `bad_checkpoint` that of the checkpoint it names."""
 
-    state: Literal["absent", "ok", "damaged", "unreadable"]
+    state: Literal["absent", "ok", "damaged", "unreadable", "bad_checkpoint"]
     name: str | None
     adapter: bool = False
 
@@ -335,6 +337,20 @@ def build_lora_retrain_fn(
 _CHAMPION_POINTER = "current"
 _ADAPTER_PREFIX = "adapter-"
 _ADAPTER_CONFIG_FILE = "adapter_config.json"
+#: the JSON files that the libraries save with a checkpoint (#838 3.10), each judged where it is there
+_CHECKPOINT_JSON = frozenset(
+    {
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "modules.json",
+        "sentence_bert_config.json",
+        "config_sentence_transformers.json",
+    }
+)
+#: the weights under the names the libraries write: one file or several, safetensors or `.bin`
+_SAFETENSORS_WEIGHTS = re.compile(r"model(-\d{5}-of-\d{5})?\.safetensors")
+_BIN_WEIGHTS = re.compile(r"pytorch_model(-\d{5}-of-\d{5})?\.bin")
 
 
 def champion_dir(persona_dir: str | Path) -> Path:
@@ -346,7 +362,7 @@ def champion_dir(persona_dir: str | Path) -> Path:
 def resolve_current_checkpoint(persona_dir: str | Path, *, read: PointerRead | None = None) -> Path | None:
     """The persona's CURRENT tuned judge (F2c inc7): the plain checkpoint dir
     its `current` pointer names, or `None` = the shared base judge (never
-    weight-tuned, or the pointer is absent/unreadable/dangling — absent-safe,
+    weight-tuned, the pointer is absent/unreadable/dangling, or the checkpoint is damaged — absent-safe,
     I9). The single source of truth for BOTH the weekly tick (what this week
     trains from and what the champion is) and the daily calibration tick's
     serve path. `read`: a `read_pointer` result the caller already has, used
@@ -404,6 +420,45 @@ def checkpoint_fault(folder: str | Path) -> OSError | None:
     return None
 
 
+def checkpoint_damage(folder: str | Path, *, contents: bool = True) -> str | None:
+    """The file of a stored checkpoint that is damaged (#838 3.10, build answer B50), or None.
+
+    Damage is only: `config.json`, the weights or `tokenizer.json` not there; with `contents`, one of the named JSON files that
+    does not decode, and the safetensors reader's own error on the weights. Anything else (too little memory, a library that
+    cannot be imported or is broken) decides nothing. No other file is judged, and the older adapter layout is not judged.
+    Raises `OSError` when the folder cannot be looked into.
+
+    Accepted (#838 B50, P4): changed bytes inside the weights load without an error, and changed words in a file that is still
+    JSON can keep the judge from loading, and so can another of the named files that is missing (older versions of the
+    libraries saved fewer of them, so a missing one proves nothing); the app keeps no checksum of a checkpoint. With changed
+    weights the judge loads and can score wrongly, and nothing says so; in the other two cases the training stands still and
+    only the app's log says so. A file that another program is writing in the folder at that moment (a sync tool, a copy by
+    hand) can look cut, and then a sound judge is set aside; it is there for 14 days."""
+    folder = Path(folder)
+    if stat_path(folder / _ADAPTER_CONFIG_FILE) is not None:
+        return None
+    names = list_dir(folder)
+    for needed in ("config.json", "tokenizer.json"):
+        if stat_path(folder / needed) is None:
+            return needed
+    if not any(_SAFETENSORS_WEIGHTS.fullmatch(name) or _BIN_WEIGHTS.fullmatch(name) for name in names):
+        return "model.safetensors"
+    if not contents:
+        return None
+    for name in names:
+        try:
+            if name in _CHECKPOINT_JSON:
+                # the shared byte read and JSON check, which repair, write and note nothing
+                parse_json_bytes(read_bytes_stat(folder / name)[0])
+            elif _SAFETENSORS_WEIGHTS.fullmatch(name) and safetensors_damage(folder / name) is not None:
+                return name
+        except BadContentError:  # json-io: ok -- #838 3.10: the caller sets the judge aside
+            return name
+        except Exception:  # noqa: BLE001  # json-io: ok -- #838 B50: only the three kinds above are damage
+            logger.warning("checkpoint_damage: %s was not checked", folder / name, exc_info=True)
+    return None
+
+
 def _fault_state(persona_dir: str | Path) -> str | None:
     """The state of the judge's one entry in the notice file (#838 B45), or None without one (or when the notice cannot be
     read). It is listed under the pointer's own path, whatever met the fault."""
@@ -437,11 +492,21 @@ def second_look(persona_dir: str | Path) -> None:
 
 def report_load_fault(persona_dir: str | Path, read: PointerRead) -> None:
     """After a training or a daily step that failed to load the current checkpoint of ``read``: when its files cannot be read (a
-    missing right and a file held by another program included), that is a fault on the judge (#838 B45, B49). Never raises."""
+    missing right and a file held by another program included), that is a fault on the judge (#838 B45, B49). When they read
+    and one of them is damaged (B50), the judge's entry is written too, so that the next look answers `bad_checkpoint`. Never
+    raises."""
     current = resolve_current_checkpoint(persona_dir, read=read)
-    if current is None or (fault := checkpoint_fault(current)) is None:
+    if current is None:
         return
-    report_io_fault(Path(persona_dir), current, fault)
+    if (fault := checkpoint_fault(current)) is not None:
+        report_io_fault(Path(persona_dir), current, fault)
+    else:
+        damaged = None
+        with contextlib.suppress(OSError):  # it read a moment ago: a fault now is met again at the next load
+            damaged = checkpoint_damage(current)
+        if damaged is None:
+            return
+        logger.warning("report_load_fault: %s is damaged: %s", current, damaged)
     question_notice.note(pointer_file(champion_dir(persona_dir)), Path(persona_dir))
 
 
@@ -454,8 +519,12 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
     `judge_selftune.repair_judge_pointer` rebuilds a damaged one where it can, and the judge one whose fault lasts. A missing
     pointer is `absent`, and nothing is written.
 
-    While the judge's entry stands (B45), the named checkpoint's files are read through, and only a look that has read them
-    takes the entry away."""
+    `bad_checkpoint` (B50): the named checkpoint lacks one of its three needed files, looked for at every look, or, while the
+    judge's entry stands, holds a damaged one. `judge_selftune.repair_judge_pointer` rebuilds the judge for it at once.
+
+    While the judge's entry stands (B45), the named checkpoint's files are read through and their contents checked
+    (`checkpoint_damage`), also after an entry that only an I/O fault wrote, and only a look that has read them and found no
+    damage takes the entry away."""
     pointer = pointer_file(champion_root)
     looked = pointer  # what the report names
     try:
@@ -475,12 +544,18 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
                 # stat_path, not exists(), which answers False for a folder it cannot look into (B40)
                 stat_path(looked)
                 answer = PointerRead("ok", name, stat_path(looked / _ADAPTER_CONFIG_FILE) is not None)
+                if checkpoint_damage(looked, contents=False) is not None:
+                    answer = PointerRead("bad_checkpoint", name)
         if persona_dir is not None and _fault_state(persona_dir) is not None:
-            if answer.state == "ok" and (fault := checkpoint_fault(looked)) is not None:
-                raise fault
-            # one that cannot be taken away now is tried again at the next look
-            with contextlib.suppress(OSError, ValueError):
-                question_notice.forget(pointer, Path(persona_dir))
+            if answer.state in ("ok", "bad_checkpoint"):
+                if (fault := checkpoint_fault(looked)) is not None:
+                    raise fault
+                if checkpoint_damage(looked) is not None:
+                    answer = PointerRead("bad_checkpoint", answer.name)
+            if answer.state != "bad_checkpoint":
+                # one that cannot be taken away now is tried again at the next look
+                with contextlib.suppress(OSError, ValueError):
+                    question_notice.forget(pointer, Path(persona_dir))
         return answer
     except OSError as exc:  # json-io: ok -- 2.3: reported here; nothing is moved, written or deleted for it
         if persona_dir is not None:
@@ -515,7 +590,7 @@ def reap_unreferenced(champion_root: str | Path, *, persona_dir: str | Path | No
     Windows, I13) is retried on the next tick, and a staged dir orphaned by a
     crash is cleaned up. SAFETY (#838 3.10): nothing is reaped while the pointer
     is damaged (empty, unreadable bytes, or a name that is no stored checkpoint)
-    or cannot be read. A stored dir the pointer names is kept even if it holds
+    or cannot be read, or while the checkpoint it names is damaged. A stored dir the pointer names is kept even if it holds
     an adapter. An absent pointer means no tuned model, so every `adapter-*`
     dir is a leftover."""
     root = Path(champion_root)
@@ -566,7 +641,7 @@ def pointer_file(champion_root: str | Path) -> Path:
 
 def resolve_champion_adapter(champion_root: str | Path, *, read: PointerRead | None = None) -> Path | None:
     """Read `current` (or take `read`) and return the stored subdir it names,
-    or `None` (absent or damaged pointer, or any read error). Fail-soft — a
+    or `None` (absent or damaged pointer, damaged checkpoint, or any read error). Fail-soft — a
     resolve failure must degrade to the base judge (I9), never crash the
     serve/tick path."""
     state, name, _ = read or read_pointer(champion_root)

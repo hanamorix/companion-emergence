@@ -6,11 +6,12 @@ permission problem still fails loudly. Replace, delete, the whole-file byte read
 ``brain/dev_constants.py`` (``FILE_RETRY_ATTEMPTS``, ``FILE_RETRY_SLEEP_S``, ``FILE_READ_ATTEMPTS``) and is read at the time of
 the call.
 
-Also here, because no shared function existed for them: :func:`list_dir` (the sorted names in a folder) and :func:`stat_path`
-(one ``os.stat``, with the key a cache compares). Neither creates anything. JSON and JSONL are read and written through
+Also here, because no shared function existed for them: :func:`list_dir` (the sorted names in a folder), :func:`stat_path`
+(one ``os.stat``, with the key a cache compares) and :func:`safetensors_damage` (the safetensors reader's verdict on a file,
+with that library imported only when it is called). None of them creates anything. JSON and JSONL are read and written through
 ``brain.health.json_io``, which reads its bytes with :func:`read_bytes_stat` and opens a file it streams with :func:`open_read`.
 
-This module sits below ``brain.utils.atomic_write`` and ``brain.health``: it imports only the standard library and
+This module sits below ``brain.utils.atomic_write`` and ``brain.health``: at import it takes only the standard library and
 ``brain.dev_constants``, so every module may call it without an import cycle.
 """
 
@@ -129,6 +130,20 @@ def open_read(path: str | Path):
     ``IsADirectoryError`` on Linux and macOS (on Windows a ``PermissionError``, retried like any other).
     """
     return retry_transient(open, path, "rb", attempts=dev_constants.FILE_READ_ATTEMPTS, windows_only=True)
+
+
+def safetensors_damage(path: str | Path) -> str | None:
+    """What the safetensors library's own reader says is wrong with the file at ``path``, or None when it opens. It checks the
+    header and the size and loads nothing. Only the reader's own error is an answer: a library that cannot be imported, too
+    little memory and a file that cannot be opened raise."""
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(path), framework="np"):  # "np": torch is not needed to open a file
+            pass
+    except SafetensorError as exc:
+        return str(exc)
+    return None
 
 
 def replace_file(src: str | Path, dst: str | Path) -> None:
