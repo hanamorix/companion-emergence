@@ -736,16 +736,24 @@ fn write_hard_exit_request_at(
 }
 
 /// The shared write for a request the app leaves in a persona folder: `text` and a newline, under a temporary name, then
-/// renamed to `name`, owner-only, so that a reader never sees half a file.
+/// renamed to `name`, owner-only, so that a reader never sees half a file. A write or a rename that fails takes the temporary
+/// file with it.
 fn write_request_file(dir: &std::path::Path, name: &str, text: &str) -> Result<(), String> {
     let tmp = dir.join(format!("{}.tmp-{}", name, std::process::id()));
-    std::fs::write(&tmp, format!("{}\n", text)).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    let written = std::fs::write(&tmp, format!("{}\n", text))
+        .map_err(|e| format!("write {}: {}", tmp.display(), e))
+        .and_then(|()| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("replace {}: {}", name, e))
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("replace {}: {}", name, e))
+    written
 }
 
 #[tauri::command]
@@ -3440,6 +3448,15 @@ mod question_notice_tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
         };
         assert_eq!(json(dir.path().join(&names[0])), json(fixtures().join("answer.json")));
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_put_in_place_leaves_no_temporary_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("question_request_0000000000001.json")).unwrap();
+        assert!(write_question_answer_at(dir.path(), 1, "yes", &strings(&["memories.db"])).is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["question_request_0000000000001.json"]);
     }
 }
 

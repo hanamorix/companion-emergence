@@ -47,7 +47,8 @@ export async function answerQuestion(persona: string, answer: "yes" | "no" | "cl
   await invoke("write_question_answer", { persona, answer, files });
 }
 
-/** PLACEHOLDER WORDING (#838, I10), these three and the buttons Yes, No and Close. */
+/** PLACEHOLDER WORDING (#838, I10): the question, the database sentences, an information entry, an answer that was not saved,
+ *  and the buttons Yes, No and Close. */
 export function questionMessage(files: string[]): string {
   return `[placeholder] ${files.length} file(s) cannot be read. Put the newest backup of each in its place?`;
 }
@@ -66,6 +67,11 @@ export function databaseWarnings(files: string[]): string[] {
 
 export function infoMessage({ file, why }: { file: string; why: string }): string {
   return `[placeholder] ${file}: ${why}`;
+}
+
+/** What a box says when its answer could not be saved, with the reason the write gave. */
+export function unsavedMessage(reason: string): string {
+  return `[placeholder] The answer could not be saved: ${reason}`;
 }
 
 /** PLACEHOLDER WORDING (#838, I10): the owner writes the text at the end of the build. */

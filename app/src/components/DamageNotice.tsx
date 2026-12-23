@@ -11,11 +11,11 @@
  * Accepted edges (P4): when the repair process is killed with the window open, the damage note stays and so does its notice,
  * until the next start, command or opening of the window starts the repair again (spec 8.5, 8.7). A yes pressed while a
  * start is still running that then fails leaves its answer for the next start (Retry); the question stays closed until then.
- * An answer that cannot be written (a full or failing disk) is only logged and the question stays, so the press can be made
- * again; a start after a yes that fails is logged too, and the answer waits for the next start.
+ * When an answer cannot be written (a full disk, no permission) the pressed box stays and says so, with the reason, until a
+ * press on it works or the box goes; a start after a yes that fails is only logged, and the answer waits for the next start.
  */
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ensureBridgeRunning } from "../appConfig";
 import {
   answerQuestion,
@@ -25,6 +25,7 @@ import {
   NO_NOTICES,
   questionMessage,
   readDamageNotices,
+  unsavedMessage,
   type DamageNotices,
 } from "../lib/damageNote";
 import { errString } from "../lib/errString";
@@ -43,6 +44,36 @@ const buttonStyle: CSSProperties = {
   color: "var(--text-mid)",
   border: "1px solid rgba(234,222,218,0.25)",
 };
+
+type Answer = "yes" | "no" | "close";
+
+/** A notice with its buttons. The words of an answer that was not saved are the box's own state, so they go when it does. */
+function AnswerBox({
+  testId,
+  answers,
+  send,
+  children,
+}: {
+  testId: string;
+  /** The buttons: what each says and the answer it gives. */
+  answers: [string, Answer][];
+  /** Why the answer was not saved, or null once it is. */
+  send: (answer: Answer) => Promise<string | null>;
+  children: ReactNode;
+}) {
+  const [unsaved, setUnsaved] = useState<string | null>(null);
+  return (
+    <NoticeBox testId={testId}>
+      {children}
+      {answers.map(([label, answer]) => (
+        <button key={answer} type="button" style={buttonStyle} onClick={() => void send(answer).then(setUnsaved)}>
+          {label}
+        </button>
+      ))}
+      {unsaved !== null && <div>{unsavedMessage(unsaved)}</div>}
+    </NoticeBox>
+  );
+}
 
 interface Props {
   persona: string;
@@ -71,26 +102,35 @@ export function DamageNotice({ persona, onYes }: Props) {
     };
   }, [refresh]);
 
-  async function press(answer: "yes" | "no" | "close", files: string[]) {
+  async function press(answer: Answer, files: string[]): Promise<string | null> {
     try {
       await answerQuestion(persona, answer, files);
     } catch (e) {
       console.warn("[damage notice] the answer was not written:", errString(e));
-      return; // the question stays
+      return errString(e); // the box stays
     }
     void refresh();
-    if (answer !== "yes") return;
+    if (answer !== "yes") return null;
     if (onYes) onYes();
     else ensureBridgeRunning(persona).catch((e) => console.warn("[damage notice] start:", errString(e)));
+    return null;
   }
 
   const { damage, ask, info } = notices;
   if (!damage && ask.length === 0 && info.length === 0) return null;
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "40vh", overflowY: "auto" }}>
+    // Keyed by persona, so that another kindled gets new boxes.
+    <div key={persona} style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "40vh", overflowY: "auto" }}>
       {damage && <NoticeBox testId="damage-notice">{damageNoticeMessage(damage)}</NoticeBox>}
       {ask.length > 0 && (
-        <NoticeBox testId="damage-question">
+        <AnswerBox
+          testId="damage-question"
+          answers={[
+            ["Yes", "yes"],
+            ["No", "no"],
+          ]}
+          send={(answer) => press(answer, ask)}
+        >
           <div>{questionMessage(ask)}</div>
           <ul style={{ maxHeight: 80, overflowY: "auto", textAlign: "left", margin: "4px 0" }}>
             {ask.map((file) => (
@@ -100,21 +140,17 @@ export function DamageNotice({ persona, onYes }: Props) {
           {databaseWarnings(ask).map((warning) => (
             <div key={warning}>{warning}</div>
           ))}
-          <button type="button" style={buttonStyle} onClick={() => void press("yes", ask)}>
-            Yes
-          </button>
-          <button type="button" style={buttonStyle} onClick={() => void press("no", ask)}>
-            No
-          </button>
-        </NoticeBox>
+        </AnswerBox>
       )}
       {info.map((entry) => (
-        <NoticeBox key={entry.file} testId="damage-info">
+        <AnswerBox
+          key={entry.file}
+          testId="damage-info"
+          answers={[["Close", "close"]]}
+          send={(answer) => press(answer, [entry.file])}
+        >
           <div>{infoMessage(entry)}</div>
-          <button type="button" style={buttonStyle} onClick={() => void press("close", [entry.file])}>
-            Close
-          </button>
-        </NoticeBox>
+        </AnswerBox>
       ))}
     </div>
   );
