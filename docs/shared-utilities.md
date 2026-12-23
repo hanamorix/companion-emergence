@@ -176,8 +176,8 @@ A file whose bytes cannot be read is noted by whoever meets the fault and dealt 
 | `note`, `noted`, `forget` | brain/utils/unreadable_marks.py | This process's set of files that could not be read: a reader notes, the maintenance pass takes. `json_io`'s readers and `report_io_fault` note already. |
 | `classify`, `FileClass` (class) | brain/health/unreadable.py | The one list of what each saved file is (data that would be lost, restorable, rebuildable, left alone): class a new saved-file kind here. |
 | `read_fault` | brain/health/unreadable.py | One read of a whole file (a database through SQLite): None when it reads or is gone, else the error. |
-| `move_queue_aside` | brain/health/unreadable.py | Rename a queue's files beside themselves when one cannot be read, so that work goes on with a fresh one; the caller holds the queue's lock. |
-| `queue_leftovers`, `leftover_path` | brain/health/unreadable.py | The set-aside files of a queue, by tag, and the name one gets. |
+| `move_queue_aside` | brain/health/unreadable.py | Move a queue's files into one `damaged_files/<stamp>/` folder when one cannot be read, so that work goes on with a fresh one; the caller holds the queue's lock. |
+| `queue_leftovers` | brain/health/unreadable.py | A queue file's copies in `damaged_files/`, oldest first. |
 
 ### `brain/health/parse_failures.py`
 

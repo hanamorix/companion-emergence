@@ -482,7 +482,10 @@ def _reset(path: Path) -> None:
 
 def queue_leftovers(live: Path) -> list[Path]:
     """The files moved into ``damaged_files/`` from the queue file ``live``, oldest stamp folder first. A name the mover had to
-    suffix (``<name>-<n>``) counts. A folder that cannot be listed raises: read as empty, it could hide the half of a pair."""
+    suffix (``<name>-<n>``) counts. A folder that cannot be listed raises: read as empty, it could hide the half of a pair.
+
+    Accepted edge (#838 2.3, P4): so one stamp folder that cannot be listed, whatever it holds, fails every gate run and
+    outreach review until it can be listed or the clean-up takes it; nothing is lost meanwhile."""
     folder = live.parent / dev_constants.DAMAGED_FILES_DIRNAME
     return [
         folder / stamp / name

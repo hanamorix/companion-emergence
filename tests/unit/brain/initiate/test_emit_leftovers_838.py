@@ -112,8 +112,13 @@ def test_an_unreadable_queue_is_moved_and_its_entries_keep_their_time_and_id_whe
     _tick(tmp_path)
     assert _sent(tmp_path) == [new.candidate_id, old.candidate_id]
 
+    locked.add(_queue(tmp_path).stat().st_ino)
+    _emit(tmp_path, "later")
+    sweep_stale_sidecars(tmp_path, now=datetime.now(UTC) + timedelta(days=15))
+    assert _leftovers(tmp_path) == []
 
-@pytest.mark.parametrize("fault", ["write-fails", "delete-fails", "stop-before-delete"])
+
+@pytest.mark.parametrize("fault",["write-fails", "delete-fails", "stop-before-delete"])
 def test_a_take_in_that_does_not_finish_sends_nothing_twice(tmp_path, monkeypatch, fault):
     _emit(tmp_path, "a")
     _emit(tmp_path, "b")
