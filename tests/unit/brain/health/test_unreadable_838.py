@@ -120,8 +120,11 @@ def _rows(persona: Path) -> list[dict]:
         ("research_log.json", None, None, None),
         ("arcs_state.json", None, b"", "reset_to_default"),
         ("active_conversations/poison/s1.span.jsonl", None, b"", "reset_to_default"),
-        # the engine's own files and the live process records
+        ("active_conversations/s1.cursor", None, b"", "reset_to_default"),
+        ("archived_conversations/s1.archived", None, b"", "reset_to_default"),
+        # the engine's own files, the live process records and the judge's pointer
         ("state/emotion_state.json", "state/emotion_state.json.bak1", None, None),
+        ("models/relevance_judge/current", "models/relevance_judge/current.bak1", None, None),
         ("bridge.json", "bridge.json.bak1", None, None),
         # in no list
         ("something_new.json", "something_new.json.bak1", None, None),

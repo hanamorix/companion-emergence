@@ -15,7 +15,7 @@ import pytest
 
 from brain.bridge.model_tier import MODEL_RELEVANCE_JUDGE
 from brain.engines import research_notes, research_recovery
-from brain.health import json_io
+from brain.health import json_io, question_notice
 from brain.health.json_io import DryRunReads
 from brain.ingest import buffer, extraction_backfill
 from brain.memory import judge_lora, judge_selftune, relevance_judge
@@ -123,6 +123,25 @@ def test_the_backfill_dry_run_writes_nothing_for_a_damaged_cursor(persona: Path)
     reads = DryRunReads(persona)
     assert extraction_backfill._read_cursor(persona, SID, reads) is None
     assert path.read_bytes() == BAD and _kept(persona) == [] and _rows(persona) == []
+    assert [found.path for found in reads.damaged] == [path]
+
+
+def test_the_backfill_dry_run_writes_no_row_and_no_notice_for_an_unreadable_cursor(
+    persona: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = buffer._cursor_path(persona, SID)
+    path.write_text(TS, encoding="utf-8")
+    real = json_io.read_bytes_stat
+
+    def refuse(found):
+        if found == path:
+            raise PermissionError(errno.EACCES, "locked")
+        return real(found)
+
+    monkeypatch.setattr(json_io, "read_bytes_stat", refuse)
+    reads = DryRunReads(persona)
+    assert extraction_backfill._read_cursor(persona, SID, reads) is None
+    assert _rows(persona) == [] and question_notice.noted(persona) == []
     assert [found.path for found in reads.damaged] == [path]
 
 
@@ -269,6 +288,7 @@ def test_a_pointer_that_cannot_be_read_deletes_nothing(
     assert (root / "current").read_bytes() == b"adapter-0"
     assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
     assert store.list_judge_knob_keys() == rows
+    assert [(r["file"], r["kind"]) for r in _rows(persona)] == [("current", "io_fault")]
 
 
 def test_the_daily_step_rebuilds_the_pointer(persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> None:

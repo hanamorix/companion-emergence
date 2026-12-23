@@ -47,6 +47,7 @@ from typing import Any, Literal
 
 from brain import tunables
 from brain.health.json_io import read_text_result
+from brain.health.report import report_io_fault
 from brain.memory.relevance_judge import label_for_score
 from brain.utils.atomic_write import save_with_backup_text
 from brain.utils.file_ops import list_dir, stat_path
@@ -383,8 +384,11 @@ def read_pointer(
             return "damaged", None
         name = res.data.strip()
         return ("ok" if name in stored_checkpoints(champion_root) else "damaged"), name
-    except OSError:  # json-io: ok -- 2.3: reported by the read; nothing is moved, written or deleted for it
+    except OSError as exc:  # json-io: ok -- 2.3: reported here; nothing is moved, written or deleted for it
         logger.warning("read_pointer: cannot read %s", pointer, exc_info=True)
+        if persona_dir is not None:
+            # a look or a listing that failed has no row yet; one the read wrote stands for this one (throttled per file)
+            report_io_fault(Path(persona_dir), pointer, exc)
         return "unreadable", None
 
 
