@@ -63,7 +63,13 @@ from brain.health.json_io import (
 )
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
-from brain.migrator.install_swap import install_over, output_build, refuse_if_in_use, refuse_output
+from brain.migrator.install_swap import (
+    install_over,
+    output_build,
+    refuse_if_in_use,
+    refuse_input_overlap,
+    refuse_output,
+)
 from brain.migrator.left_out import LeftOut, dropped_entries, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.migrator.transform import SkippedMemory, transform_memory
@@ -222,6 +228,7 @@ def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
     else:
         assert args.install_as is not None
         lock_target = get_persona_dir(args.install_as)
+        refuse_input_overlap(args.input_dir, lock_target)
     lock_path = _migrate_lock_path(lock_target)
     lock_fd = _acquire_migrate_lock(lock_path)
     try:

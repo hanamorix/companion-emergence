@@ -25,6 +25,7 @@ from brain.migrator.install_swap import (
     install_over,
     output_build,
     refuse_if_in_use,
+    refuse_input_overlap,
     refuse_output,
 )
 from brain.migrator.left_out import (
@@ -144,6 +145,7 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
     else:
         assert args.install_as is not None
         lock_target = get_persona_dir(args.install_as)
+        refuse_input_overlap(args.input_dir, lock_target)
     lock_path = _migrate_lock_path(lock_target)
     lock_fd = _acquire_migrate_lock(lock_path)
     # The migrator is the vocabulary owner for its run (#801 section 9, SV8): no bridge serves the new work folder, so the store's
@@ -646,8 +648,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     """Argparse-compatible handler: convert Namespace → run the right
     migrator for the chosen ``--source`` (nellbrain or emergence-kit).
 
-    A forced install over a persona in use (#754), a source that stops the import and a refused `--output` folder (#838 3.12)
-    end with their plain message and exit 1, not a traceback.
+    A forced install over a persona in use (#754), a source that stops the import and a run refused for where it would write
+    (#838 3.12) end with their plain message and exit 1, not a traceback.
     """
     import sys as _sys
 

@@ -28,7 +28,7 @@ from typing import Any
 from brain import app_config, dev_constants
 from brain.bridge.daemon import lock_holder
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
-from brain.migrator.install_swap import PersonaInUseError, install_over, refuse_if_in_use
+from brain.migrator.install_swap import PersonaInUseError, install_over, refuse_if_in_use, refuse_input_overlap
 from brain.migrator.left_out import ImportStopped, LeftOut, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.paths import get_persona_dir
@@ -180,7 +180,9 @@ def migrate_companion_emergence(args: CompanionEmergenceMigrateArgs) -> Migratio
     """
     from brain.migrator.cli import _acquire_migrate_lock, _migrate_lock_path, _release_migrate_lock
 
-    lock_path = _migrate_lock_path(get_persona_dir(args.install_as))
+    target_dir = get_persona_dir(args.install_as)
+    refuse_input_overlap(args.input_dir, target_dir)
+    lock_path = _migrate_lock_path(target_dir)
     lock_fd = _acquire_migrate_lock(lock_path)
     try:
         return _migrate_companion_emergence_locked(args)

@@ -7,6 +7,8 @@ call `refuse_if_in_use` before any migration work and swap the folders with `ins
 
 `--output` goes the same way (#838 3.12): `refuse_output` before any work, then `output_build`, which builds in a new folder
 beside the output folder and puts it in place with `install_over`. Nothing that is in the output folder is deleted.
+
+An install calls `refuse_input_overlap` before any work, so it never writes into or clears the folder it reads.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import os
 import sys
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,7 +31,7 @@ _MIGRATOR_MARKER_FILES = frozenset({"migration-report.md", "source-manifest.json
 
 
 class OutputRefused(RuntimeError):  # noqa: N818 - named for what it is, as `ImportStopped`
-    """An `--output` run that was refused. Nothing in the output folder was changed."""
+    """A run refused for where it would write. Nothing was changed."""
 
 
 def ensure_clobber_safe(path: Path, force: bool) -> None:
@@ -56,6 +58,18 @@ def _lies_in(inner: Path, outer: Path) -> bool:
 
 def _overlaps(a: Path, b: Path) -> bool:
     return _lies_in(a, b) or _lies_in(b, a)
+
+
+def refuse_input_overlap(input_dir: Path, final_dir: Path) -> None:
+    """Refuse an install whose input folder is, lies in or holds what it writes to (#838 3.12): the persona's folder, or
+    `<name>.new`, which is cleared before the input is read. Writes nothing."""
+    source = input_dir.resolve()
+    for target in (final_dir, final_dir.with_name(f"{final_dir.name}.new")):
+        if _overlaps(source, target.resolve()):
+            raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+                f"The input folder {input_dir} is, lies in or holds {target}, which the install writes to. Copy the input to "
+                "a folder apart from the personas folder and import from there. Nothing was changed."
+            )
 
 
 def _output_in_use(out: Path) -> str:
@@ -114,8 +128,11 @@ def output_build(out: Path) -> Iterator[Path]:
             install_over(out, build)
         except PersonaInUseError as exc:  # a lock taken during the run; its own words speak of an installed persona
             raise OutputRefused(_output_in_use(out)) from exc
-    finally:
-        file_ops.delete_tree(build)  # not there any more after a swap
+    except BaseException:
+        # A build folder that cannot be removed stays behind; the error that stopped the run is the one raised.
+        with suppress(OSError):
+            file_ops.delete_tree(build)
+        raise
 
 
 class PersonaInUseError(RuntimeError):
@@ -166,7 +183,8 @@ def install_over(final_dir: Path, work_dir: Path) -> Path | None:
         final_dir.parent.mkdir(parents=True, exist_ok=True)
         os.rename(work_dir, final_dir)  # atomic-write: ok -- installs a persona directory (a directory rename), not a file write
         return None
-    backup = final_dir.with_name(f"{final_dir.name}.backup-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}")
+    # To the microsecond: a second swap of this folder within the same second must not meet the first one's backup.
+    backup = final_dir.with_name(f"{final_dir.name}.backup-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%f')}")
     fd: int | None = acquire_lock(final_dir)
     if fd is None:
         raise PersonaInUseError(final_dir)

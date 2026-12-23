@@ -1,5 +1,6 @@
 """#838 3.12 (A-82): `nell migrate --output` deletes nothing. It refuses a kindled's own folder, a folder that overlaps the input
 and a folder in use; otherwise it builds beside the output folder and moves what was there to `<name>.backup-<time>`.
+`--install-as` refuses an input folder that overlaps the persona's folder or its `<name>.new`.
 
 Every path here is under ``tmp_path``: :func:`_run` asserts it before each run."""
 
@@ -18,8 +19,10 @@ import pytest
 
 from brain.bridge.daemon import LOCKFILE, acquire_lock, release_lock
 from brain.memory.store import Memory, MemoryStore
+from brain.migrator import install_swap
 from brain.migrator.cli import build_parser
 from brain.paths import get_home
+from brain.utils import file_ops
 
 SOURCES = ("nellbrain", "emergence-kit")
 
@@ -238,6 +241,79 @@ def test_a_folder_that_is_no_earlier_output_is_refused(tmp_path):
         ended = _run(tmp_path, source, input_dir, out, force=force)
         assert ended.startswith("traceback FileExistsError"), (source, force, ended)
         assert _snapshot(tmp_path) == before
+
+
+# --- `--install-as` writes into the persona's folder and its `<name>.new`: an input there is refused -------------------------
+
+INSTALL_SOURCES = (*SOURCES, "companion-emergence")
+INPUT_AT = ("new", "in_new", "own", "in_own", "personas", "data_home", "link")
+
+
+def _any_source(folder: Path) -> Path:
+    """One made-up folder that every one of the three imports would read."""
+    _source(folder, "nellbrain")
+    for name, table in (("memories.db", "memories"), ("hebbian.db", "hebbian_edges")):
+        conn = sqlite3.connect(folder / name)
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {table} (id TEXT)")
+        conn.commit()
+        conn.close()
+    (folder / "persona_config.json").write_text('{"user_name": "Bob"}', encoding="utf-8")
+    return folder
+
+
+@pytest.mark.parametrize("where", INPUT_AT)
+def test_an_install_whose_input_it_would_write_into_is_refused(tmp_path, home, capsys, where):
+    personas = home / "personas"
+    bob, new = personas / "bob", personas / "bob.new"
+    input_dir = {
+        "new": new,
+        "in_new": new / "data",
+        "own": bob,
+        "in_own": bob / "data",
+        "personas": personas,
+        "data_home": home,
+        "link": new,
+    }[where]
+    _any_source(input_dir)
+    if where == "link":
+        input_dir = _link(tmp_path / "to", new)
+    assert get_home() == home and str(input_dir.resolve()).startswith(str(tmp_path.resolve()) + os.sep)
+    before = _snapshot(tmp_path)
+    for source in INSTALL_SOURCES:
+        for force in (["--force"], []):
+            argv = ["--source", source, "--input", str(input_dir), "--install-as", "bob", "--force-preflight"]
+            args = build_parser().parse_args(argv + force)
+            assert (args.func(args), _snapshot(tmp_path)) == (1, before), (source, force)
+            assert str(input_dir) in capsys.readouterr().err
+
+
+def test_two_swaps_of_one_folder_in_one_second_both_keep_it(tmp_path, monkeypatch):
+    stamps = iter(datetime(2024, 1, 1, 12, 0, 0, micro, tzinfo=UTC) for micro in (1, 2))
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(stamps)
+
+    monkeypatch.setattr(install_swap, "datetime", _Clock)
+    live = _kindled(tmp_path / "carol")
+    for text in ("first", "second"):
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "note").write_text(text, encoding="utf-8")
+        install_swap.install_over(live, work)
+    kept = sorted(tmp_path.glob("carol.backup-*"))
+    assert [(kept[0] / "voice.md").exists(), (kept[1] / "note").read_text(encoding="utf-8")] == [True, "first"]
+
+
+def test_a_build_folder_that_cannot_be_removed_does_not_hide_why_the_run_stopped(tmp_path, monkeypatch):
+    def fail(_path):
+        raise OSError("cannot remove")
+
+    monkeypatch.setattr(file_ops, "delete_tree", fail)
+    with pytest.raises(ValueError, match="why the run stopped"):
+        with install_swap.output_build(tmp_path / "out"):
+            raise ValueError("why the run stopped")
 
 
 # --- a run that stops leaves the output as it was -------------------------------------------------------------------------
