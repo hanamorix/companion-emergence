@@ -74,7 +74,7 @@ from brain.bridge.model_tier import (
     TIER_BACKGROUND_HOUSEKEEPING,
     build_tier_provider,
 )
-from brain.bridge.provider import LLMProvider
+from brain.bridge.provider import ClaudeCliProvider, LLMProvider
 from brain.chat import pass2_queue
 from brain.chat.session import (
     has_prunable_empty_sessions,
@@ -3173,6 +3173,14 @@ def _run_calibration_tick(
     only when this tick actually has unlabeled rows to label (never at
     import time, never on the hot path).
 
+    **Expired login (#838 B56):** while the judge's entry is "lasting" and the Claude login has expired, a persona on that
+    provider could not finish the run (the rows the judge is unsure of need the login), so the judge's files (about 2.2 GB)
+    are not read, nothing is labelled, no floor is fit and the entry stays. The two log prunes run, and a damaged judge pointer
+    is written anew. A rebuild of the judge waits too, for a missing needed file or a pointer or folder that cannot be read
+    (the weekly step still does it). The run raises
+    ``ProviderAuthDeferred``, as an undecided row does: not done, tried again when the login is back or a re-probe is due.
+    Accepted: the expiry is known only once a call has met it, so after a start one such read can happen first.
+
     **Idle-gate:** unlike compaction (which skips only the BUSY session's own
     cascade/rollover, letting idle sessions' work proceed), this tick's work
     is corpus-global, not scoped to any one session — it reads/writes across
@@ -3208,10 +3216,6 @@ def _run_calibration_tick(
         store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
         stack.callback(store.close)
 
-        # #838 3.10: a damaged judge pointer is rebuilt where the database is at hand, before this step serves the judge
-        # Its look is the step's one look: the labelling below uses it (#838 B51); None: a judge that could not be rebuilt
-        pointer = repair_judge_pointer(store, persona_dir)
-
         pruned = store.prune_calibration_log()
         logger.info("calibration tick: pruned=%d calibration_log rows outside retention window", pruned)
 
@@ -3228,6 +3232,24 @@ def _run_calibration_tick(
             )
         except Exception:  # noqa: BLE001 — a diagnostics prune must not break the tick
             logger.exception("calibration tick: recall diagnostics prune failed")
+
+        from brain.memory import judge_lora
+
+        # #838 B56 (docstring): the provider is built here only in this rare state
+        if (
+            judge_lora.fault_is_lasting(persona_dir)
+            and provider_auth.login_expired()
+            and isinstance(provider or build_tier_provider(persona_dir, TIER_BACKGROUND_CLASSIFIER), ClaudeCliProvider)
+        ):
+            # second=True: under "lasting" a look reads no checkpoint and leaves the entry
+            look = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir, second=True)
+            if look.state == "damaged":
+                repair_judge_pointer(store, persona_dir, look, second=True)
+            raise provider_auth.ProviderAuthDeferred("judge files left unread while the login is expired")
+
+        # #838 3.10: a damaged judge pointer is rebuilt where the database is at hand, before this step serves the judge
+        # Its look is the step's one look: the labelling below uses it (#838 B51); None: a judge that could not be rebuilt
+        pointer = repair_judge_pointer(store, persona_dir)
 
         try:
             from brain.memory.relevance_judge import label_calibration_sample
@@ -3248,8 +3270,6 @@ def _run_calibration_tick(
             # Absent / unresolvable → base judge (I9).
             full_model_dir: str | None = None
             if judge is None and pointer is not None:
-                from brain.memory import judge_lora
-
                 current = judge_lora.resolve_current_checkpoint(persona_dir, read=pointer)
                 if current is not None:
                     full_model_dir = str(current)
