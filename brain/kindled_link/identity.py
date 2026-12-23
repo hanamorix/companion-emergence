@@ -3,10 +3,15 @@ human-verifiable phrase. Identity keys ONLY sign; they never encrypt bodies
 (crypto-decision doc §2). Private key persisted under the persona dir, 0600.
 
 The key is kept twice (#838 9.3): the key file, a second copy beside it (the sibling) and a record of the key's
-fingerprint. Every write of the key writes them in that order, under the key's lock. Every load checks them under the
-same lock: a missing or damaged copy is written from the other one, the record says which of two differing copies is
-right, and with neither copy usable the load raises. A new key is then made only on the user's yes to the window's
-question (6.5)."""
+fingerprint. Every write of the key goes second copy, key file, record, under the key's lock. Every load checks them
+under the same lock: a missing or damaged copy is written from the other one, the record says which of two differing
+copies is right, and with neither copy usable the load raises. A new key is then made only on the user's yes to the
+window's question (6.5).
+
+One exception to the record: when it names the second copy but the key file is dated later than the record, the key file
+wins. An older version of the app rotates by writing the key file alone, and so does a person who puts a key back by
+hand, while a byte that changed on the disk leaves the date as it is. A load that ends with the same key in both files
+and finds the key file dated later writes the record again."""
 from __future__ import annotations
 
 import contextlib
@@ -92,8 +97,8 @@ def _equals(wanted: bytes) -> Callable[[bytes], bytes]:
     """The check that only the copy chosen as right passes, so that the heal replaces the other one."""
 
     def check(raw: bytes) -> bytes:
-        if raw != wanted:
-            raise BadContentError("shape", ValueError("differs from the other copy of the key"))
+        if raw != wanted:  # the heal's row carries these words: both fingerprints, never the key
+            raise BadContentError("shape", ValueError(f"holds {_key_id(raw) or 'no key'}, not {_key_id(wanted)}"))
         return raw
 
     return check
@@ -133,19 +138,13 @@ def _write_secret(path: Path, raw: bytes) -> None:
 
 
 def _write_sibling(persona_dir: Path, key_path: Path, raw: bytes) -> bool:
-    """Write the second copy; False, reported, when it could not be. One that is left over would hold another key than the
-    one just written, and would be put over it if the key were damaged, so it is removed."""
+    """Write the second copy; False, reported, when it could not be."""
     sibling = sibling_path(key_path)
     try:
         _write_secret(sibling, raw)
         return True
     except OSError as exc:
         report_io_fault(persona_dir, sibling, exc)
-        # Accepted edge (#838 9.3, P4; a failing disk): when the sibling cannot be read or removed either and the record write
-        # fails too, both still name the old key, and the next load puts the old key back over the new one.
-        with contextlib.suppress(OSError):  # the fault is reported above
-            if read_bytes_stat(sibling)[0] != raw:
-                delete_file(sibling)
         return False
 
 
@@ -177,17 +176,35 @@ def _read_record(persona_dir: Path, key_path: Path) -> str | None:
 
 def matches_record(key_path: Path, raw: bytes) -> bool:
     """Whether ``raw`` may be offered as a copy of the key at ``key_path``: False only when a record that can be read names
-    another key (a flipped or stale copy)."""
+    another key (a flipped or stale copy).
+
+    Accepted edge (#838 9.3, P4): a key file that an older version of the app rotated and that then cannot be read is still
+    offered the older second copy the record names; it takes the user's yes, and the unreadable file is kept."""
     return _read_record(key_path.parent.parent, key_path) in (None, "", _key_id(raw))
 
 
+def _key_is_newer(key_path: Path) -> bool:
+    """Whether the key file is dated strictly later than the record, both there. Equal dates (a coarse file clock) are not."""
+    key, record = stat_path(key_path), stat_path(key_path.with_name(_RECORD_FILENAME))
+    return key is not None and record is not None and key.mtime_ns > record.mtime_ns
+
+
 def write_key(key_path: Path, raw: bytes) -> None:
-    """Every write of the key, in 9.3's order: the key, its second copy, the fingerprint record. The caller holds
-    ``file_lock(key_path)``. A failure of the key write raises; one of the other two is reported, leaves the key as
-    written, and the next load makes it good."""
+    """Every write of the key, in 9.3's order: its second copy, the key file, the fingerprint record. The caller holds
+    ``file_lock(key_path)``. A failure of the key write raises; one of the other two is reported and does not stop it, and
+    the next load makes it good. A write killed after the second copy leaves the old key in use, which the peers know."""
     persona_dir = key_path.parent.parent
+    copied = _write_sibling(persona_dir, key_path, raw)
     _write_secret(key_path, raw)
-    _write_sibling(persona_dir, key_path, raw)
+    if not copied:
+        # A second copy left over holds another key and would be put over this one if it were damaged, so it is removed, now
+        # that the key is written. Accepted edge (#838 9.3, P4; a failing disk): when it cannot be read or removed either and
+        # the record write fails too, both name the old key; the new key file still wins by its date, and the old key comes
+        # back only where the two dates are equal (a coarse file clock).
+        sibling = sibling_path(key_path)
+        with contextlib.suppress(OSError):  # the fault is reported by the write
+            if read_bytes_stat(sibling)[0] != raw:
+                delete_file(sibling)
     _write_record(persona_dir, key_path, raw)
 
 
@@ -301,7 +318,14 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
     Accepted edges (#838 9.3, P4): with no second copy, the key is taken as it is and copied, record included (the row
     names both fingerprints when the record named another one), so damage that keeps the length is then not caught; with
     every file of the three gone a new key is made, as on a first start; a copy that can never be read again, with the other
-    one no key, keeps the link off (B44: the row says which file to put right)."""
+    one no key, keeps the link off (B44: the row says which file to put right).
+
+    Accepted edges of the date rule (#838 9.3, B55, P4): a key file put back with its old date (most copying keeps it), or
+    rotated while the clock was set back, loses against the second copy; a kindled's folder copied without its files' dates,
+    with a byte flipped in the key file before the first load, takes the damaged key; a rotate killed after both files and
+    before anybody is told leaves the others with the old key, as before. A key file dated ahead of the present clock (written
+    while the clock ran ahead) rightly wins, but the record stays dated before it: it is written again at every load, and
+    until that date has passed a flipped byte in the key file wins over the second copy, which is then kept aside."""
     sibling = sibling_path(key_path)
     try:
         raw = read_key(key_path, check=check_key, fallback=sibling, persona_dir=persona_dir)
@@ -344,11 +368,12 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
         return raw
 
     recorded = _read_record(persona_dir, key_path)
+    other_id = _key_id(other)
     if other != raw:
-        other_id = _key_id(other)
-        if other_id is not None and recorded == other_id:
+        if other_id is not None and recorded == other_id and not _key_is_newer(key_path):
             raw = read_key(key_path, check=_equals(other), fallback=sibling, persona_dir=persona_dir)
-        elif other_id is None or recorded == _key_id(raw):
+        elif other_id is None or recorded in (_key_id(raw), other_id):
+            make_private(key_path)  # the key file that stays may be one a person put back, readable by others
             try:
                 read_key(sibling, check=_equals(raw), fallback=key_path, persona_dir=persona_dir)
             except OSError:  # reported by the read; the key is good, so a second copy never stops it
@@ -363,8 +388,10 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
             )
             return raw
 
-    if recorded is not None and recorded != _key_id(raw):
-        if _write_record(persona_dir, key_path, raw) and recorded:
+    # Both files hold the key now. A key file dated later than the record (a heal just wrote it, or someone else did) gets the
+    # record written again: it would otherwise win over the second copy after a later flipped byte, which keeps the date.
+    if recorded is not None and (recorded != _key_id(raw) or _key_is_newer(key_path)):
+        if _write_record(persona_dir, key_path, raw) and recorded not in ("", _key_id(raw), other_id):
             _report(persona_dir, key_path.with_name(_RECORD_FILENAME), "key_restored", "the record named neither copy; rewritten")
     return raw
 
@@ -417,7 +444,7 @@ class KindledIdentity:
         """Generate a new keypair, write it atomically. Returns (new, old).
 
         The caller MUST use `old` to sign rotation notices before discarding it.
-        The key, its second copy and the record are overwritten through :func:`write_key`,
+        The second copy, the key file and the record are overwritten through :func:`write_key`,
         as at creation. `old` remains valid in memory
         throughout the caller's lifetime — only the on-disk files change."""
         old = cls.load_or_create(persona_dir)  # before the lock: file_lock is not re-entrant
