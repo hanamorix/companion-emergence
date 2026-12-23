@@ -514,13 +514,21 @@ def _put_back(
             mode = stat_path(copy).mode if live_st is None else live_st.mode
             lines = split_jsonl(data, path)
             head_row, body = _split_head(copy_lines, head)
-            lost = _matches(lines, body, keys, moved).count(None)
+            found = _matches(lines, body, keys, moved)
+            lost = found.count(None)
             headless = head_row is not None and (lost > 0 or live_st is not None) and not any(head(line) for line in lines)
             if not lost and not headless:
                 if key is not None:
                     _write_copy(copy, data, key[1], mode)
                 return True
             plan = decide_lines([(text, record is not None) for text, record in lines], is_fail_closed_jsonl(parts))
+            # Only the summary is missing, from a file made anew (no line of the copy is in it) after the app itself moved that
+            # summary, as for a late message to a rolled-over conversation: it is put back, and nothing was lost to report.
+            # Accepted edge (#838, P4): a later summary lost from a file that keeps none of the copy's turns reads the same.
+            nothing_lost = (
+                headless and not lost and not plan.kept and not any(i is not None and i < len(lines) for i in found)
+                and _was_moved(head_row, head, moved)
+            )
             if plan.kept:
                 keep_lines_aside(path, persona_dir, plan.kept)
             kept_lines = [(text, classify_line(text).data) for text in plan.out]
@@ -537,20 +545,27 @@ def _put_back(
             except OSError as exc:  # the old copy stays where it is; only the new one is not made
                 raise _CopyNotWrittenError(f"{copy}: the old copy cannot be kept aside: {exc}") from exc
             finally:  # the file is already repaired: the row is written even when the old copy cannot be kept aside
-                report_anomaly(
-                    persona_dir,
-                    BrainAnomaly(
-                        timestamp=datetime.now(UTC),
-                        file=path.name,
-                        kind="json_parse_error",
-                        action="records_put_back",
-                        quarantine_path=None if old is None else old.relative_to(persona_dir).as_posix(),
-                        likely_cause="unknown",
-                        detail=f"{lost + headless} record(s) the file had lost are in it again, from its daily copy",
-                    ),
-                )
+                if not nothing_lost:
+                    report_anomaly(
+                        persona_dir,
+                        BrainAnomaly(
+                            timestamp=datetime.now(UTC),
+                            file=path.name,
+                            kind="json_parse_error",
+                            action="records_put_back",
+                            quarantine_path=None if old is None else old.relative_to(persona_dir).as_posix(),
+                            likely_cause="unknown",
+                            detail=f"{lost + headless} record(s) the file had lost are in it again, from its daily copy",
+                        ),
+                    )
             _write_copy(copy, data, read_bytes_stat(path)[1][1], mode)
     return True
+
+
+def _was_moved(row: str, head: Callable[[Line], bool], moved: Callable[[], Sequence[Line]]) -> bool:
+    """Whether the app itself moved the head row ``row`` out of the file: it stands among the moved lines."""
+    wanted = turn_identity(classify_line(row).data)
+    return any(line[1] is not None and head(line) and turn_identity(line[1]) == wanted for line in moved())
 
 
 def _merge(lines: Sequence[str], copy_lines: Sequence[Line], found: Sequence[int | None]) -> list[str]:
