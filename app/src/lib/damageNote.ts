@@ -17,7 +17,12 @@ export interface DamageNote {
   unseen?: string | null;
   /** The brain's words when a database cannot be read or fixed (#838 spec 8.11 step 7). */
   words?: string | null;
+  /** The repair's state as the note holds it (#838 spec 8.7). */
+  state?: string | null;
 }
+
+/** The note's state for a repair that has ended: a database cannot be read or fixed (brain/health/damage_note.py). */
+export const CANNOT_FIX = "cannot_be_read_or_fixed";
 
 export interface DamageNotices {
   damage: DamageNote | null;

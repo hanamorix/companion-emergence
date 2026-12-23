@@ -33,8 +33,8 @@ from brain.migrator.install_swap import (
     PersonaInUseError,
     install_build,
     install_over,
-    refuse_if_in_use,
     refuse_input_overlap,
+    refuse_install_over,
 )
 from brain.migrator.left_out import ImportStopped, LeftOut, left_out, stops_import
 from brain.migrator.report import MigrationReport
@@ -209,13 +209,7 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
         raise ImportStopped(f"{args.input_dir}: {first['code']}: {first['message']} Nothing was installed.")
 
     target_dir = get_persona_dir(args.install_as)
-    if target_dir.exists():
-        if not args.force:
-            raise FileExistsError(
-                f"A Kindled named `{args.install_as}` already exists at {target_dir}. "
-                "Re-run with --force to back up and overwrite."
-            )
-        refuse_if_in_use(target_dir)  # #754: before any work; install_over checks again at the swap
+    refuse_install_over(target_dir, args.force)  # before any work
 
     # #838 3.12: a folder copied while its app runs can hold a change log ahead of the databases beside it. The probe writes
     # nothing in the source. Accepted edges (P4): a lock whose process id cannot be read, or that cannot be opened for writing,

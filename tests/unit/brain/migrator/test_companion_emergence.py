@@ -9,6 +9,7 @@ from brain.migrator.companion_emergence import (
     migrate_companion_emergence,
     preflight_companion_emergence,
 )
+from brain.migrator.install_swap import OutputRefused
 
 
 def _make_v012_persona(root: Path, name: str = "canary") -> Path:
@@ -132,7 +133,7 @@ def test_migrate_refuses_without_force_on_existing_target(tmp_path, monkeypatch)
     monkeypatch.setenv("KINDLED_HOME", str(kindled_home))
     (kindled_home / "personas" / "canary").mkdir(parents=True)
 
-    with pytest.raises(FileExistsError, match="already exists"):
+    with pytest.raises(OutputRefused, match="already exists"):
         migrate_companion_emergence(CompanionEmergenceMigrateArgs(
             input_dir=src, install_as="canary", force=False,
         ))

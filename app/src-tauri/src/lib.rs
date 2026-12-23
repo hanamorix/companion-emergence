@@ -799,6 +799,8 @@ pub struct DamageNote {
     pub unseen: Option<String>,
     /// The brain's words when a database cannot be read or fixed (spec 8.11 step 7).
     pub words: Option<String>,
+    /// The repair's state as the note holds it (spec 8.7); None when the note cannot be read or has none.
+    pub state: Option<String>,
 }
 
 /// The words the brain wrote into the note for the window while it is in `state`.
@@ -818,6 +820,7 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
                 databases: Vec::new(),
                 unseen: Some(format!("{}: {}", path.display(), e)),
                 words: None,
+                state: None,
             })
         }
     }
@@ -832,10 +835,12 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
         .and_then(|v| v.as_array())
         .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    let state = note.get("state").and_then(|v| v.as_str()).map(str::to_string);
     Some(DamageNote {
         databases,
         unseen: None,
         words: note_words(&note, "cannot_be_read_or_fixed"),
+        state,
     })
 }
 
@@ -3412,6 +3417,7 @@ mod damage_note_tests {
                 databases: vec!["memories.db".into(), "hebbian.db".into()],
                 unseen: None,
                 words: None,
+                state: Some("waiting".into()),
             })
         );
     }
@@ -3424,6 +3430,7 @@ mod damage_note_tests {
                 databases: Vec::new(),
                 unseen: None,
                 words: None,
+                state: None,
             })
         };
         let cases: [(Option<&str>, Option<DamageNote>); 5] = [
@@ -3437,6 +3444,7 @@ mod damage_note_tests {
                     databases: vec!["works.db".into()],
                     unseen: None,
                     words: None,
+                    state: None,
                 }),
             ),
         ];

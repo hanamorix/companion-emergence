@@ -651,6 +651,22 @@ def test_a_passing_failure_beside_a_folder_in_the_way_is_retried(
     assert _old_rows(persona / "crystallizations.db") == [("old",)] and starts == []
 
 
+def test_a_timed_retry_does_not_restore_a_restored_group_again(persona, starts, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _make_db(persona / "works.db")
+    assert db_copy.copy_databases(persona)
+    _damage(persona / "memories.db")
+    _damage(persona / "works.db")
+    _write_note(persona, [*PAIR, "works.db"])
+    _stage(monkeypatch, db_repair, "_restore", 2, OSError("injected"))  # the second group, once
+
+    db_repair.run_repair(persona, sleep=lambda seconds: None)
+
+    assert _note(persona) is None and _old_rows(persona / "works.db") == [("old",)]
+    restored = [row["file"] for row in _rows(persona) if row["action"].startswith(("database_", "restored_without"))]
+    assert restored.count("memories.db") == 1 and restored.count("works.db") == 1
+
+
 def test_a_database_file_that_is_a_link_becomes_a_plain_file(persona, starts, _no_real_stop, tmp_path, requires_symlinks):
     path, outside = persona / "works.db", tmp_path / "elsewhere.db"
     _make_db(path)

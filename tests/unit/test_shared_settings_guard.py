@@ -282,6 +282,7 @@ def test_fixture_g5_model_key_is_the_model_cases_and_set_values_is_r1d() -> None
     assert check_r1(fold, "brain/other.py", SETTINGS) != []  # the same function name elsewhere is not exempt
     assert [f.rule for f in check_g5("KEY = 'model.interactive_chat'\n", "brain/some/module.py")] == ["G5"]
     assert check_g5("KEY = 'model.interactive_chat'\n", "brain/bridge/model_tier.py") == []
+    assert check_g5("NAME = 'model.safetensors'\n", "brain/some/module.py") == []  # a file's name, not a key
 
 
 @_NBF_SYNTHETIC

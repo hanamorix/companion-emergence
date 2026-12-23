@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -380,6 +381,21 @@ def test_a_dry_run_records_a_database_behind_its_log_and_writes_nothing(tmp_path
     assert [(found.path, found.state) for found in reads.damaged] == [(db, "lost_changes")]
     reads.repair()  # the offer's yes
     assert damage_note.noted_databases(tmp_path) == ["memories.db", "hebbian.db"]
+
+
+def test_a_dry_run_with_no_change_log_still_tells_a_database_behind_its_copy(tmp_path, _no_real_stop):
+    db = tmp_path / "memories.db"
+    with closing(MemoryStore(db)) as store:
+        store.create(Memory.create_new("a note", "fact", "self"))
+    _raw(db, "UPDATE change_counter SET seq = 0")
+    shutil.rmtree(tmp_path / dev_constants.CHANGE_LOG_DIRNAME)
+    record = {name: {"counter": 5} for name in sqlite_open.PAIR_DATABASES}
+    (tmp_path / dev_constants.DB_PAIR_RECORD_FILENAME).write_text(json.dumps(record), encoding="utf-8")
+    reads = DryRunReads(tmp_path)
+    with pytest.raises(BrainIntegrityError):
+        MemoryStore(db, dry_reads=reads)
+    assert [found.state for found in reads.damaged] == ["lost_changes"]
+    assert not (tmp_path / dev_constants.CHANGE_LOG_DIRNAME).exists()
 
 
 def test_a_dry_run_whose_first_look_failed_still_writes_nothing(tmp_path, monkeypatch, _no_real_stop):

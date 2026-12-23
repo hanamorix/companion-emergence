@@ -107,9 +107,9 @@ STUCK = "alarmed_unrecoverable"
         pytest.param(BAD, A, None, A, {KEY_NAME: BAD}, [(KEY_NAME, RESTORED)], id="key-damaged-no-record"),
         pytest.param(None, A, A, A, {}, [(KEY_NAME, RESTORED)], id="key-missing"),
         pytest.param(A, BAD, A, A, {SIB_NAME: BAD}, [(SIB_NAME, RESTORED)], id="sibling-damaged"),
-        pytest.param(B, A, A, A, {KEY_NAME: B}, [(KEY_NAME, RESTORED)], id="stopped-between-key-and-sibling-or-flipped-key"),
-        pytest.param(A, B, A, A, {SIB_NAME: B}, [(SIB_NAME, RESTORED)], id="flipped-sibling"),
-        pytest.param(B, B, A, B, {}, [(REC_NAME, RESTORED)], id="stopped-between-sibling-and-record"),
+        pytest.param(B, A, A, A, {KEY_NAME: B}, [(KEY_NAME, RESTORED)], id="flipped-key"),
+        pytest.param(A, B, A, A, {SIB_NAME: B}, [(SIB_NAME, RESTORED)], id="flipped-sibling-or-stopped-after-the-second-copy"),
+        pytest.param(B, B, A, B, {}, [(REC_NAME, RESTORED)], id="stopped-between-key-and-record"),
         pytest.param(A, B, None, A, {}, [(KEY_NAME, STUCK)], id="differ-record-missing"),
         pytest.param(A, B, "kid_other", A, {}, [(KEY_NAME, STUCK)], id="differ-record-names-neither"),
     ],
@@ -129,6 +129,127 @@ def test_load_check(persona, caplog, key, sib, rec, used, kept, rows):
     assert _bytes(persona / SIB) == (used if decided else sib)
     assert _record(persona) == (_id(used) if decided else (None if rec is None else "kid_other"))
     _assert_no_key_bytes(persona, caplog)
+
+
+PAST = 1_700_000_000  # an even second, long before any write a test makes
+
+
+def _date(persona: Path, rel: str, seconds: float, grain: int = 1) -> None:
+    """Date ``rel`` at ``PAST + seconds``, as a file clock that keeps ``grain`` seconds would."""
+    ns = int((PAST + seconds) // grain * grain) * 1_000_000_000
+    os.utime(persona / rel, ns=(ns, ns))
+
+
+# both files hold a key, they differ, the record names the second copy's (A). Dates: key file, second copy, record.
+@pytest.mark.parametrize(
+    "dates, grain, used",
+    [
+        pytest.param((60, 0, 0), 1, B, id="older-app-rotated-or-put-back-with-a-new-date"),
+        pytest.param((-3600, 0, 0), 1, A, id="put-back-with-its-old-date"),
+        pytest.param((0, 0, 1), 1, A, id="a-flipped-byte-keeps-the-date"),
+        pytest.param((0, 0, 0), 1, A, id="equal-dates"),
+        pytest.param((1.5, 0, 0), 2, A, id="coarse-clock-rotated-within-its-step"),
+        pytest.param((2, 0, 1), 1, B, id="folder-copied-without-dates-with-a-flipped-byte"),  # accepted: the damaged key
+    ],
+)
+def test_two_good_keys_and_their_dates(persona, caplog, dates, grain, used):
+    caplog.set_level(logging.DEBUG)
+    _plant(persona, B, A, A)
+    for rel, seconds in zip((KEY, SIB, REC), dates, strict=True):
+        _date(persona, rel, seconds, grain)
+
+    for _ in range(2):
+        assert KindledIdentity.load_or_create(persona).key_id == _id(used)
+
+    replaced, lost = (SIB, A) if used == B else (KEY, B)
+    name = Path(replaced).name
+    assert _kept(persona) == {name: lost}
+    assert _rows(persona) == [(name, "key_invalid", RESTORED)]
+    said = (persona / "heartbeats.log.jsonl").read_text(encoding="utf-8")
+    assert f"holds {_id(lost)}, not {_id(used)}" in said
+    assert (_bytes(persona / KEY), _bytes(persona / SIB), _record(persona)) == (used, used, _id(used))
+    if posix:
+        for rel in {KEY, replaced}:  # planted 0644, as a hand-restored key is
+            assert stat.S_IMODE((persona / rel).stat().st_mode) == 0o600
+    _assert_no_key_bytes(persona, caplog)
+
+
+@pytest.mark.parametrize(
+    "key, key_date",
+    [pytest.param(BAD, 0, id="after-a-repair-of-the-key-file"), pytest.param(A, 60, id="same-key-dated-later")],
+)
+def test_a_key_file_dated_after_the_record_gets_the_record_written_again(persona, key, key_date):
+    _plant(persona, key, A, A)
+    for rel, seconds in ((KEY, key_date), (SIB, 0), (REC, 0)):
+        _date(persona, rel, seconds)
+
+    KindledIdentity.load_or_create(persona)
+    assert (persona / REC).stat().st_mtime > PAST + 60
+
+    date = (persona / KEY).stat().st_mtime_ns
+    (persona / KEY).write_bytes(B)  # one byte flipped on the disk: the date stays
+    os.utime(persona / KEY, ns=(date, date))
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+
+
+@pytest.mark.parametrize(
+    "key, sib, rec, used",
+    [
+        pytest.param(A, B, A, A, id="second-copy-unreadable"),
+        pytest.param(A, B, "kid_other", A, id="differ-and-the-record-names-neither"),
+        pytest.param(B, A, A, B, id="second-copy-cannot-be-kept-aside"),
+    ],
+)
+def test_the_record_is_not_made_newer_while_the_copies_are_not_one(persona, locked, request, key, sib, rec, used):
+    _plant(persona, key, sib, rec)
+    for rel, seconds in ((KEY, 60), (SIB, 0), (REC, 0)):
+        _date(persona, rel, seconds)
+    if "unreadable" in request.node.callspec.id:
+        locked.lock(persona / SIB)
+    elif "kept-aside" in request.node.callspec.id:
+        (persona / "damaged_files").write_bytes(b"in the way")
+    before = ((persona / REC).read_bytes(), (persona / REC).stat().st_mtime_ns)
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(used)
+
+    assert ((persona / REC).read_bytes(), (persona / REC).stat().st_mtime_ns) == before
+
+
+class _Killed(BaseException):
+    """Not an ``Exception``: no writer of the key catches it, as none would catch the process ending."""
+
+
+@pytest.mark.parametrize(
+    "writes, new_is_used",
+    [
+        pytest.param(1, False, id="after-the-second-copy"),
+        pytest.param(2, True, id="after-the-key-file"),
+        pytest.param(3, True, id="after-the-record"),
+    ],
+)
+def test_a_rotate_killed_after_each_of_its_writes(persona, monkeypatch, writes, new_is_used):
+    old = KindledIdentity.load_or_create(persona)
+    real, done = os.replace, []
+
+    def replace(src, dst):
+        real(src, dst)
+        if Path(dst).name in (KEY_NAME, SIB_NAME, REC_NAME):
+            done.append(Path(dst).name)
+            if len(done) == writes:
+                raise _Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace)
+        with pytest.raises(_Killed):
+            KindledIdentity.rotate(persona)
+    assert done == [SIB_NAME, KEY_NAME, REC_NAME][:writes]
+
+    used = KindledIdentity.load_or_create(persona)
+
+    assert (used.key_id != old.key_id) is new_is_used
+    assert (persona / SIB).read_bytes() == (persona / KEY).read_bytes()
+    assert _record(persona) == used.key_id
 
 
 @pytest.mark.parametrize(
@@ -255,11 +376,17 @@ def test_every_key_write_writes_the_copy_and_the_record(persona, write):
 
 @pytest.mark.parametrize(
     "failing",
-    [pytest.param([SIB], id="sibling"), pytest.param([REC], id="record"), pytest.param([SIB, REC], id="both")],
+    [
+        pytest.param([SIB], id="sibling"),
+        pytest.param([REC], id="record"),
+        pytest.param([SIB, REC], id="both"),
+        pytest.param([SIB, KEY], id="sibling-and-key"),
+    ],
 )
 def test_a_failed_copy_or_record_write_does_not_undo_a_rotation(persona, monkeypatch, failing):
-    KindledIdentity.load_or_create(persona)
+    old = KindledIdentity.load_or_create(persona)
     real, names = os.replace, [Path(p).name for p in failing]
+    rotates = KEY not in failing
 
     def replace(src, dst):
         if Path(dst).name in names:
@@ -268,9 +395,16 @@ def test_a_failed_copy_or_record_write_does_not_undo_a_rotation(persona, monkeyp
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", replace)
-        new, _old = KindledIdentity.rotate(persona)
+        if rotates:
+            new, _old = KindledIdentity.rotate(persona)
+        else:
+            new = old
+            with pytest.raises(OSError):
+                KindledIdentity.rotate(persona)
 
-    assert {(name, "io_fault", STUCK) for name in names} <= set(_rows(persona))
+    # a second copy that was not written is removed, but only once the key file holds the new key
+    assert (persona / SIB).exists() is (SIB not in failing or not rotates)
+    assert {(name, "io_fault", STUCK) for name in names if name != KEY_NAME} <= set(_rows(persona))
     assert KindledIdentity.load_or_create(persona).key_id == new.key_id
     assert (persona / SIB).read_bytes() == (persona / KEY).read_bytes()
     assert _record(persona) == new.key_id

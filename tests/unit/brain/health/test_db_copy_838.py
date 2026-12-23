@@ -23,7 +23,7 @@ from brain.bridge import supervisor
 from brain.bridge.central_cadence import JobOutcome
 from brain.bridge.events import EventBus
 from brain.bridge.provider import FakeProvider
-from brain.health import db_copy
+from brain.health import db_copy, question_notice
 from brain.health.alarm import compute_pending_alarms
 from brain.health.anomaly import BrainIntegrityError
 from brain.utils import log_throttle, sqlite_open
@@ -220,6 +220,7 @@ def test_a_commit_between_the_two_copies_discards_the_pair(persona, monkeypatch,
     assert _bak(persona, "kindled_link/kindled_link.db").read_bytes() != old["kindled_link/kindled_link.db"]
     assert [r["file"] for r in _rows(persona)] == ["memories.db", "hebbian.db"]
     assert all("written while it was being copied" in r["detail"] for r in _rows(persona))
+    assert question_notice.read(persona)["files"] == {}  # they were read: no second look at them
     assert _leftovers(persona) == []
 
 

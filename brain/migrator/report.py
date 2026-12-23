@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from brain.health.json_io import write_json
+from brain.migrator.install_swap import INSTALL_AS_NEEDS_FORCE
 from brain.migrator.left_out import LeftOut
 from brain.migrator.og import FileManifest
 from brain.migrator.transform import SkippedMemory
@@ -18,9 +19,14 @@ SourceKind = Literal["nellbrain", "emergence-kit", "companion-emergence"]
 
 # PLACEHOLDER WORDING (#838): the final texts are the owner's.
 _COMPLETE_HEADLINE = "Migration complete."
-_INCOMPLETE_HEADLINE = "Import incomplete: part of the source could not be read."
-_INCOMPLETE_ADVICE = (
-    "A new import builds the kindled anew, so put these files right and import again before you use this kindled."
+_INCOMPLETE_HEADLINE = "Import incomplete: part of the source could not be read or could not be used."
+_ADVICE_AFTER_INSTALL = (
+    "A new import builds the kindled anew, so put these files right and run the same command again with --force. The "
+    "kindled installed now is then replaced and kept as a backup beside it."
+)
+_ADVICE_AFTER_OUTPUT = (
+    "A new import starts over, so put these files right and run the same command again with --force. The output folder "
+    "written now is then replaced and kept as a backup beside it."
 )
 
 
@@ -66,10 +72,18 @@ class MigrationReport:
     source_kind: SourceKind = "nellbrain"
     left_out: list[LeftOut] = field(default_factory=list)  # any item makes the import incomplete
     uncounted: list[LeftOut] = field(default_factory=list)  # copied as they are, their rows not countable
+    output_run: bool = False  # written to an `--output` folder, not installed
 
     @property
     def headline(self) -> str:
         return _INCOMPLETE_HEADLINE if self.left_out else _COMPLETE_HEADLINE
+
+    @property
+    def advice(self) -> str | None:
+        """What to do about an incomplete import; None for a complete one."""
+        if not self.left_out:
+            return None
+        return _ADVICE_AFTER_OUTPUT if self.output_run else _ADVICE_AFTER_INSTALL
 
     def to_json(self) -> str:
         """Serialise the report to a JSON string suitable for machine parsing.
@@ -82,7 +96,7 @@ class MigrationReport:
         payload = asdict(self)
         payload["kind"] = "MigrationReport"
         payload["headline"] = self.headline
-        payload["advice"] = _INCOMPLETE_ADVICE if self.left_out else None
+        payload["advice"] = self.advice
         return json.dumps(payload, default=str)
 
 
@@ -211,6 +225,8 @@ def format_report(report: MigrationReport) -> str:
                 lines.append("")
             lines.append(f"  {step}. When satisfied, install as a persona:")
             lines.append(f"       {report.next_steps_install_cmd}")
+            if "--install-as" in report.next_steps_install_cmd:
+                lines.append(f"       {INSTALL_AS_NEEDS_FORCE}")
 
     if report.uncounted:
         lines.append("")
@@ -219,10 +235,10 @@ def format_report(report: MigrationReport) -> str:
 
     if report.left_out:
         lines.append("")
-        lines.append("Left out because it could not be read:")  # PLACEHOLDER WORDING (#838)
+        lines.append("Left out because it could not be read or could not be used:")  # PLACEHOLDER WORDING (#838)
         lines.extend(f"  - {item.file}: {item.reason}" for item in report.left_out)
         lines.append("")
-        lines.append(_INCOMPLETE_ADVICE)
+        lines.append(report.advice)
 
     return "\n".join(lines) + "\n"
 

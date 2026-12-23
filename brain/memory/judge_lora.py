@@ -63,11 +63,13 @@ logger = logging.getLogger(__name__)
 class PointerRead(NamedTuple):
     """What `read_pointer` answers: how the pointer reads, the name it holds, and whether the checkpoint it names holds the old
     adapter layout (looked for only when the pointer names a stored checkpoint). `damaged` is the pointer's own damage,
-    `bad_checkpoint` that of the checkpoint it names."""
+    `bad_checkpoint` that of the checkpoint it names, and `damaged_file` the file found damaged there, so that it is not looked
+    for again. An `unreadable` one carries a name when the fault was met on the checkpoint of that name."""
 
     state: Literal["absent", "ok", "damaged", "unreadable", "bad_checkpoint"]
     name: str | None
     adapter: bool = False
+    damaged_file: str | None = None
 
 # ---------------------------------------------------------------------------
 # Tunables (I3/I7) — shares the `judge_selftune.*` namespace with
@@ -471,60 +473,78 @@ def _fault_state(persona_dir: str | Path) -> str | None:
 
 
 def fault_is_lasting(persona_dir: str | Path) -> bool:
-    """Whether the maintenance pass's second look found the judge's fault still there (#838 B45)."""
+    """Whether the judge's entry is marked as lasting: a fault that the maintenance pass still found (#838 B45), or damage
+    (B51)."""
     return _fault_state(persona_dir) == question_notice.LASTING
 
 
-def second_look(persona_dir: str | Path) -> None:
-    """The maintenance pass's look at the judge (#838 2.3, 3.10): a fault still there is marked as lasting. Nothing else is
-    changed here; the next judge step rebuilds, because it needs the settings rows."""
-    persona_dir = Path(persona_dir)
-    if read_pointer(champion_dir(persona_dir), persona_dir=persona_dir).state != "unreadable":
-        return
+def _mark_lasting(persona_dir: str | Path) -> None:
+    """Mark the judge's entry, if there is one, as lasting. Never back down: `question_notice.note` leaves a listed entry as it
+    is. Never raises."""
     name = pointer_file(champion_dir("")).as_posix()
 
     def mark(data: dict) -> None:
         if name in data["files"]:
             data["files"][name]["state"] = question_notice.LASTING
 
-    question_notice.update(persona_dir, mark)
+    # one that cannot be marked now is marked at a later look
+    with contextlib.suppress(OSError, ValueError):
+        question_notice.update(Path(persona_dir), mark)
+
+
+def second_look(persona_dir: str | Path) -> None:
+    """The maintenance pass's look at the judge (#838 2.3, 3.10). While the entry is "found once" the files are read through; a
+    fault or damage still there is marked as lasting, sound files take the entry away. A "lasting" entry is left to the judge
+    steps: the look reads no checkpoint and does not take it away (B56). Nothing else is changed here; the next judge step
+    rebuilds, because it needs the settings rows."""
+    persona_dir = Path(persona_dir)
+    if read_pointer(champion_dir(persona_dir), persona_dir=persona_dir, second=True).state == "unreadable":
+        _mark_lasting(persona_dir)  # a damaged checkpoint is marked by the read itself
 
 
 def report_load_fault(persona_dir: str | Path, read: PointerRead) -> None:
     """After a training or a daily step that failed to load the current checkpoint of ``read``: when its files cannot be read (a
     missing right and a file held by another program included), that is a fault on the judge (#838 B45, B49). When they read
-    and one of them is damaged (B50), the judge's entry is written too, so that the next look answers `bad_checkpoint`. Never
-    raises."""
+    and one of them is damaged (B50), the judge's entry is written too, as lasting at once (B51), so that the next judge step
+    reads them and rebuilds. Never raises."""
     current = resolve_current_checkpoint(persona_dir, read=read)
     if current is None:
         return
+    damaged = None
     if (fault := checkpoint_fault(current)) is not None:
         report_io_fault(Path(persona_dir), current, fault)
     else:
-        damaged = None
         with contextlib.suppress(OSError):  # it read a moment ago: a fault now is met again at the next load
             damaged = checkpoint_damage(current)
         if damaged is None:
             return
         logger.warning("report_load_fault: %s is damaged: %s", current, damaged)
     question_notice.note(pointer_file(champion_dir(persona_dir)), Path(persona_dir))
+    if damaged is not None:
+        _mark_lasting(persona_dir)
 
 
-def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = None) -> PointerRead:
+def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = None, second: bool = False) -> PointerRead:
     """What the `current` pointer says, and the name it holds (#838 3.10): the one read of it. Never raises.
 
     `damaged`: not UTF-8, a NUL byte, empty (name None), or a name that is no stored checkpoint. `unreadable`: an I/O fault on the
     pointer, on listing the checkpoint folder, or on looking into the checkpoint the pointer names; it is reported, noted as the
-    judge's one entry, and the weekly step is skipped. Either way the pointer is left as it is;
+    judge's one entry, and the weekly step is skipped (also the answer, with nothing new to report, while the entry stands as
+    "found once", below). Either way the pointer is left as it is;
     `judge_selftune.repair_judge_pointer` rebuilds a damaged one where it can, and the judge one whose fault lasts. A missing
     pointer is `absent`, and nothing is written.
 
-    `bad_checkpoint` (B50): the named checkpoint lacks one of its three needed files, looked for at every look, or, while the
-    judge's entry stands, holds a damaged one. `judge_selftune.repair_judge_pointer` rebuilds the judge for it at once.
+    `bad_checkpoint` (B50): the named checkpoint lacks one of its three needed files, looked for at every look, or a look that
+    read its files through found a damaged one. `judge_selftune.repair_judge_pointer` rebuilds the judge for it at once.
 
-    While the judge's entry stands (B45), the named checkpoint's files are read through and their contents checked
-    (`checkpoint_damage`), also after an entry that only an I/O fault wrote, and only a look that has read them and found no
-    damage takes the entry away."""
+    While the judge's entry stands (B45), its state says who reads the named checkpoint's files through (about 2.2 GB) and
+    checks their contents (`checkpoint_damage`) (B51). "found once": a ``second`` look alone (the maintenance pass); any other
+    look answers `unreadable` without reading them and leaves the entry. "lasting": every look but a ``second`` one, which
+    neither reads them nor takes the entry away (B56). On a sound pointer only a look that has read them and found no damage
+    takes the entry away; damage makes it lasting at once.
+
+    Accepted (#838 B51, P4): a read fault that clears by itself can hold the weekly training back until the next maintenance
+    pass, up to about six hours."""
     pointer = pointer_file(champion_root)
     looked = pointer  # what the report names
     try:
@@ -544,15 +564,21 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
                 # stat_path, not exists(), which answers False for a folder it cannot look into (B40)
                 stat_path(looked)
                 answer = PointerRead("ok", name, stat_path(looked / _ADAPTER_CONFIG_FILE) is not None)
-                if checkpoint_damage(looked, contents=False) is not None:
-                    answer = PointerRead("bad_checkpoint", name)
-        if persona_dir is not None and _fault_state(persona_dir) is not None:
-            if answer.state in ("ok", "bad_checkpoint"):
+                if (missing := checkpoint_damage(looked, contents=False)) is not None:
+                    answer = PointerRead("bad_checkpoint", name, damaged_file=missing)
+        if persona_dir is not None and (entry := _fault_state(persona_dir)) is not None:
+            if second and entry == question_notice.LASTING:
+                return answer
+            if answer.state == "ok":
+                if not (second or entry == question_notice.LASTING):
+                    return PointerRead("unreadable", None)  # B51: found once, the pass has not looked yet
                 if (fault := checkpoint_fault(looked)) is not None:
                     raise fault
-                if checkpoint_damage(looked) is not None:
-                    answer = PointerRead("bad_checkpoint", answer.name)
-            if answer.state != "bad_checkpoint":
+                if (damaged := checkpoint_damage(looked)) is not None:
+                    answer = PointerRead("bad_checkpoint", answer.name, damaged_file=damaged)
+            if answer.state == "bad_checkpoint":
+                _mark_lasting(persona_dir)
+            else:
                 # one that cannot be taken away now is tried again at the next look
                 with contextlib.suppress(OSError, ValueError):
                     question_notice.forget(pointer, Path(persona_dir))
@@ -565,7 +591,7 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
             # Accepted (#838 P4): a `current` that is itself a folder is never noted (no saved file), so it is not rebuilt.
             question_notice.note(pointer, Path(persona_dir))
         warn_throttled(logger, f"judge_pointer:{looked}", "read_pointer: cannot read %s", looked)
-        return PointerRead("unreadable", None)
+        return PointerRead("unreadable", None if looked == pointer else looked.name)
 
 
 def discard_stored_dir(path: str | Path) -> None:
@@ -601,11 +627,11 @@ def reap_unreferenced(champion_root: str | Path, *, persona_dir: str | Path | No
         return
     if found is None or not found.is_dir:
         return
-    state, name, _ = read_pointer(root, persona_dir=persona_dir)
-    if state not in ("ok", "absent"):
-        logger.warning("reap_unreferenced: %s is %s; skipping this tick", pointer_file(root), state)
+    read = read_pointer(root, persona_dir=persona_dir)
+    if read.state not in ("ok", "absent"):
+        logger.warning("reap_unreferenced: %s is %s; skipping this tick", pointer_file(root), read.state)
         return
-    cleanup_stale_adapters(root, keep_names=[name] if name else [])
+    cleanup_stale_adapters(root, keep_names=[read.name] if read.name else [])
 
 
 def staged_adapter_path(champion_root: str | Path) -> Path:
@@ -644,8 +670,8 @@ def resolve_champion_adapter(champion_root: str | Path, *, read: PointerRead | N
     or `None` (absent or damaged pointer, damaged checkpoint, or any read error). Fail-soft — a
     resolve failure must degrade to the base judge (I9), never crash the
     serve/tick path."""
-    state, name, _ = read or read_pointer(champion_root)
-    return Path(champion_root) / name if state == "ok" and name else None
+    read = read or read_pointer(champion_root)
+    return Path(champion_root) / read.name if read.state == "ok" and read.name else None
 
 
 def cleanup_stale_adapters(champion_root: str | Path, keep_names: Sequence[str]) -> None:

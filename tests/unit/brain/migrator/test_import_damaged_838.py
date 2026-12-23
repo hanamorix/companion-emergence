@@ -152,7 +152,10 @@ def test_another_damaged_source_of_the_old_app_is_left_out_and_named(tmp_path, h
     assert code == 0 and (home / "personas" / "bob" / "memories.db").is_file()
     assert list(_names(report)) == [Path(rel).name] and all(_names(report).values())
     assert report["headline"].startswith("Import incomplete") and "builds the kindled anew" in report["advice"]
+    assert "run the same command again with --force" in report["advice"] and "kept as a backup" in report["advice"]
+    assert report["headline"].endswith("could not be used.")
     text = (home / "personas" / "bob" / "migration-report.md").read_text()
+    assert "Left out because it could not be read or could not be used:" in text
     assert text.startswith("Import incomplete") and Path(rel).name in text.split("Left out because")[1]
     assert text.rstrip().endswith(report["advice"])
     assert _snapshot(src) == before

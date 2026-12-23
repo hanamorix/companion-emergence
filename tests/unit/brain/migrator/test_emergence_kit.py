@@ -15,6 +15,7 @@ from brain.migrator.emergence_kit import (
     _read_emergence_kit_soul,
     migrate_emergence_kit,
 )
+from brain.migrator.install_swap import OutputRefused
 
 # ---------------------------------------------------------------------------
 # Read helpers
@@ -276,7 +277,7 @@ def test_migrate_emergence_kit_refuses_clobber_without_force(tmp_path: Path) -> 
     output_dir.mkdir()
     (output_dir / "existing.txt").write_text("don't clobber me")
 
-    with pytest.raises(FileExistsError, match="non-empty"):
+    with pytest.raises(OutputRefused, match="non-empty"):
         migrate_emergence_kit(
             EmergenceKitMigrateArgs(
                 input_dir=input_dir,

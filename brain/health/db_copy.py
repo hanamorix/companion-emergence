@@ -192,9 +192,9 @@ def _publish(copy: Path, db: Path) -> None:
     replace_file(copy, database_copy_path(db))  # atomic-write: ok -- publishes a finished, accepted database copy by rename
 
 
-def _report(persona_dir: Path, db: Path, exc: BaseException) -> None:
+def _report(persona_dir: Path, db: Path, exc: BaseException, *, look_again: bool = True) -> None:
     logger.warning("database copy failed or was discarded for %s (%s)", db, exc)
-    report_io_fault(persona_dir, db, exc, file=relative_to_persona(persona_dir, db).as_posix())
+    report_io_fault(persona_dir, db, exc, file=relative_to_persona(persona_dir, db).as_posix(), look_again=look_again)
 
 
 def _copy_one(persona_dir: Path, db: Path) -> None:
@@ -245,7 +245,8 @@ def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
                     after.append(_data_version(source))
         if before != after:
             for db in pair:
-                _report(persona_dir, db, RuntimeError("copy discarded: the database was written while it was being copied"))
+                why = RuntimeError("copy discarded: the database was written while it was being copied")
+                _report(persona_dir, db, why, look_again=False)  # it was read
             return False
         for at, temp in zip(pair, temps, strict=True):
             _accept_copy(temp, at)

@@ -11,8 +11,8 @@ reads it once more. Only if it still cannot be read does the file's class decide
 * ``REBUILD``: the newest valid backup, else it is moved aside, so that the next read finds it missing and takes its default or
   rebuilds it.
 * ``RESET`` (files of no persona, in the app's home): removed, no copy kept, app log only.
-* ``LEAVE``: the engine's own files (its owner repairs them), the live process records, the tuned judge's pointer and a rolled
-  conversation's pointer to the one that follows it.
+* ``LEAVE``: the engine's own files (its owner repairs them), the live process records, the tuned judge's pointer and the
+  files of its stored checkpoints, and a rolled conversation's pointer to the one that follows it.
 
 The tuned judge's entry, listed under its pointer's path, stands for a fault on the pointer, its folder or the checkpoint it
 names (3.10): the pass makes the judge's own second look and marks a fault still there as lasting, for the next judge step to
@@ -63,6 +63,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 from brain import dev_constants, tunables
+from brain.emotion import vocab_heal_marker
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
@@ -137,6 +138,14 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             # the tuned judge's pointer: moved aside it would read as absent, and the judge clean-ups then delete every
             # stored checkpoint (3.10)
             "models/relevance_judge/current",
+            # the files of a stored checkpoint: the judge's folder is one whole, rebuilt by the judge steps (3.10); one file
+            # moved or put back on its own would leave a mixed judge
+            "models/relevance_judge/*/config.json",
+            "models/relevance_judge/*/tokenizer.json",
+            "models/relevance_judge/*/tokenizer_config.json",
+            "models/relevance_judge/*/modules.json",
+            "models/relevance_judge/*/sentence_bert_config.json",
+            "models/relevance_judge/*/config_sentence_transformers.json",
             # the link key's second copy and its fingerprint record (9.3): the key's load writes them
             "kindled_link/identity_ed25519.copy.key",
             "kindled_link/identity_fingerprint.json",
@@ -939,6 +948,10 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
         kept = link_aside(path, persona_dir, stamp)  # the unreadable bytes stay, and the live path is never absent
         if _changed(path, before.key):
             return _CHANGED
+        if path.name == VOCABULARY_FILENAME:
+            # An older copy may lack names her memories use: the next store-carrying load heals again. Cleared BEFORE the
+            # copy goes over the file, so a kill between the two cannot leave the older file behind a set marker.
+            vocab_heal_marker.clear(path)
         if path.suffix == ".key":
             link_identity.write_key(path, data)  # the key's own write order, under the lock held here (6.5 item 6)
         else:
