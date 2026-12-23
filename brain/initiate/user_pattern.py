@@ -122,7 +122,7 @@ def _compute_ignore_streak(persona_dir: Path) -> int:
     if not audit_path.exists():
         return 0
 
-    rows = read_jsonl(audit_path, recover=Recovery.RAISE)
+    rows = read_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir)
     return _ignore_streak_from_rows(rows)
 
 
@@ -140,7 +140,7 @@ def _read_ignore_streak_window(persona_dir: Path, n: int) -> list[dict]:
     included closes that gap by construction.
     """
     path = persona_dir / _COLD_START_STREAK_AUDIT_FILENAME
-    rows = read_jsonl_tail(path, n + _TIE_MARGIN, recover=Recovery.RAISE)
+    rows = read_jsonl_tail(path, n + _TIE_MARGIN, recover=Recovery.RAISE, persona_dir=persona_dir)
     if len(rows) <= n:
         return rows  # whole read fits inside the nominal window; no tie risk
     # rows are in original file order (oldest first); the naive cutoff would
@@ -238,7 +238,7 @@ def _archived_user_turn_times(persona_dir: Path, cutoff: datetime, seen: set[tup
 
     times: list[datetime] = []
     for path in archived_files_written_since(persona_dir, cutoff):
-        for row in iter_jsonl(path):
+        for row in iter_jsonl(path, persona_dir=persona_dir):
             if row.get("speaker") != "user":  # the #621 rule, as in the active scan
                 continue
             ts = lenient_utc(row.get("ts"))
@@ -273,7 +273,7 @@ def _build_hour_histogram(
     from brain.ingest.buffer import turn_identity
 
     for jsonl_file in conversations_dir.glob("*.jsonl"):
-        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE):
+        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE, persona_dir=persona_dir):
             # Only the user's rows (#621): the kindled's are "assistant", plus
             # "image" annotation rows and the compaction "summary" row.
             if row.get("speaker") != "user":
@@ -332,7 +332,7 @@ def _read_valid_reply_lags(persona_dir: Path) -> list[float]:
         return []
 
     lags: list[float] = []
-    for row in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for row in iter_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         if row.get("decision") not in _SEND_DECISIONS:
             continue
         delivery = row.get("delivery") or {}
@@ -410,7 +410,7 @@ def _daily_scan_conversations(
     from brain.ingest.buffer import turn_identity
 
     for jsonl_file in conversations_dir.glob("*.jsonl"):
-        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE):
+        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE, persona_dir=persona_dir):
             # Only the user's rows (#621): the kindled's are "assistant", plus
             # "image" annotation rows and the compaction "summary" row.
             if row.get("speaker") != "user":

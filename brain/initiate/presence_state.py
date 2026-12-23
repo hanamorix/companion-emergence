@@ -83,7 +83,7 @@ def _state_path(persona_dir: Path) -> Path:
 def load_presence_state(persona_dir: Path) -> PresenceState:
     """Load the persisted presence state; fail-open to the cold sentinel on
     any missing/corrupt/malformed file."""
-    raw = read_json(_state_path(persona_dir), default=dict, expect=dict)
+    raw = read_json(_state_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
     if not raw:
         return _SENTINEL
     try:

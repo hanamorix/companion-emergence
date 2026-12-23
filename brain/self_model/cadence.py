@@ -78,7 +78,7 @@ def load(persona_dir: Path) -> SelfModelCadenceState:
 
     Fail-safe toward running, not toward silence.
     """
-    data = read_json(_state_path(persona_dir), default=dict, expect=dict)
+    data = read_json(_state_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
     cf = data.get("consecutive_failures", 0)
     if not isinstance(cf, int) or cf < 0:
         cf = 0
@@ -104,7 +104,7 @@ def load_or_init(
 
     Returns ``(state, created)``.
     """
-    data = read_json(_state_path(persona_dir), default=dict, expect=dict)
+    data = read_json(_state_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
     next_at = _parse_ts(data.get("next_reflection_at"))
     if next_at is not None:
         cf = data.get("consecutive_failures", 0)

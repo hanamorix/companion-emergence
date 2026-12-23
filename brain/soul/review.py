@@ -265,10 +265,12 @@ def parse_decision(raw: str, candidate_id: str) -> Decision:
 # ── Candidate file I/O ────────────────────────────────────────────────────────
 
 
-def _load_soul_candidates(persona_dir: Path) -> list[dict]:
-    """Read soul_candidates.jsonl, skipping corrupt lines."""
+def _load_soul_candidates(persona_dir: Path, *, read_only: bool = False) -> list[dict]:
+    """Read soul_candidates.jsonl, skipping corrupt lines. ``read_only`` (a dry run) writes no alarm-log row."""
     # RAISE: _save_soul_candidates rewrites the file from this read, so a failed read must not look like a short file.
-    return read_jsonl(persona_dir / "soul_candidates.jsonl", recover=Recovery.RAISE)
+    return read_jsonl(
+        persona_dir / "soul_candidates.jsonl", recover=Recovery.RAISE, persona_dir=None if read_only else persona_dir
+    )
 
 
 def _save_soul_candidates(persona_dir: Path, records: list[dict]) -> None:
@@ -569,7 +571,7 @@ def _review_pending_candidates_locked(
     from brain.bridge import cli_throttle
     from brain.soul.audit import append_audit_entry  # noqa: F401  used below
 
-    records = _load_soul_candidates(persona_dir)
+    records = _load_soul_candidates(persona_dir, read_only=dry_run)
     pending_indices = [
         i
         for i, r in enumerate(records)
