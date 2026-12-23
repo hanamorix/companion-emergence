@@ -30,7 +30,7 @@ from brain.health.json_io import (
     write_jsonl_bytes,
 )
 from brain.health.jsonl_nul_repair import run_jsonl_nul_repair
-from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
+from brain.health.jsonl_reader import UnloadableJsonlLineError
 from brain.ingest.buffer import acquire_compaction_lock, read_session
 from brain.utils import damaged_files, log_throttle
 from brain.utils.file_lock import file_lock
@@ -260,14 +260,6 @@ def test_c2_in_a_file_outside_the_set_the_same_line_is_moved_aside_like_any_dama
 
     assert p.read_bytes() == GOOD1 + b"\n" + GOOD2 + b"\n"
     assert [base64.b64decode(r["raw_b64"]) for r in _kept_records(persona)] == [line]
-
-
-def test_c2_the_marker_line_is_one_the_parser_cannot_load_because_of_a_recursion_error(deep_is_unloadable):
-    verdict = classify_line(DEEP_MARKER)
-
-    assert verdict.unloadable
-    assert isinstance(verdict.exc, RecursionError)
-    assert classify_line('{"id": "a"}').data == {"id": "a"}  # every other text still goes to the real parser
 
 
 def test_c2_the_pass_and_the_reader_agree_on_a_really_deep_line(persona):

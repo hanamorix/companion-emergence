@@ -23,7 +23,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 from brain.health import question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly
-from brain.health.json_io import JsonFileNotFound, Recovery, read_json, read_key, write_json
+from brain.health.json_io import (
+    JsonFileNotFound,
+    Recovery,
+    read_json,
+    read_key,
+    system_error,
+    write_json,
+)
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.utils.atomic_write import BadContentError, save_bytes_atomic
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
@@ -256,7 +263,7 @@ def _offer_new_key(persona_dir: Path, key_path: Path) -> None:
                 action="alarmed_unrecoverable",
                 quarantine_path=None,
                 likely_cause="unknown",
-                detail=f"no new key is asked about, a damaged copy cannot be kept aside: {exc}"[:500],
+                detail=f"no new key is asked about, a damaged copy cannot be kept aside: {system_error(exc, key_path)}"[:500],
             ),
             failure_of=f"{key_path}:keep-aside",
         )

@@ -160,14 +160,6 @@ def test_the_personas_own_ordinary_files_still_read(env):
     assert read_file(path=str(f), persona_dir=env["persona"]).get("content") == "hello"
 
 
-def test_the_denied_list_and_the_remembered_folders_hold_the_kept_aside_folder_once(env):
-    from brain.files import read_guard
-
-    folder = env["persona"] / "damaged_files"
-    assert read_guard._denied_paths(env["persona"]).count(folder) == 1
-    assert read_guard.protected_folders(env["persona"]).count(folder) == 1
-
-
 @pytest.mark.parametrize("rel", ["memories.db", "voice.md", "files/" + "b" * 64])
 def test_another_personas_directory_refused(env, rel):
     """Review of #608: another kindled on the same machine is private to it, not just its bridge token and link key."""

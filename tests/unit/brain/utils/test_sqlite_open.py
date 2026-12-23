@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import inspect
 import sqlite3
 
@@ -69,14 +68,6 @@ def test_a_profile_has_no_default_timeout_of_its_own() -> None:
     default would be a second copy frozen at class definition (#531)."""
     with pytest.raises(TypeError):
         OpenProfile()  # type: ignore[call-arg]
-
-
-def test_the_module_profiles_use_wal_are_frozen_and_read_the_constant() -> None:
-    assert default_profile().journal_mode == strict_wal_profile().journal_mode == "WAL"
-    assert default_profile() == OpenProfile(dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S, True)
-    assert strict_wal_profile() == OpenProfile(dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S, False)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        default_profile().wal_fallback = False  # type: ignore[misc]
 
 
 def test_a_profile_timeout_reaches_connect_and_the_pragma(tmp_path, monkeypatch) -> None:

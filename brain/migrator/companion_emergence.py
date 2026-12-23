@@ -39,6 +39,7 @@ from brain.migrator.install_swap import (
 from brain.migrator.left_out import ImportStopped, LeftOut, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.paths import get_persona_dir
+from brain.utils import file_ops
 from brain.utils.sqlite_open import DatabaseFile, database_file_state, untouched_uri_options
 
 
@@ -79,7 +80,7 @@ def _count_rows(db: Path, table: str) -> int:
     if state is not DatabaseFile.PRESENT:
         return 0
     # This only reads: a mode=ro open, outside the shared open (#838 spec 8.5), that makes and changes no file in the source
-    # folder (3.12).
+    # folder (3.12). Accepted edge (A-21): beside a `-wal` with no `-shm`, SQLite makes the `-shm` even so.
     # memdb-single-writer reader exception: only a SELECT COUNT(*) of a SOURCE persona's
     # tables (memories.db among them) for the migrate preflight. It stays outside
     # MemoryStore for now (owner ruling); the scanner is tests/unit/test_memories_db_single_writer.py.
@@ -226,6 +227,8 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
     with install_build(target_dir) as work_dir:
         with stops_import(args.input_dir):  # a file that cannot be copied is named in the error
             shutil.copytree(args.input_dir, work_dir, dirs_exist_ok=True)  # `install_build` made it, empty
+        file_ops.make_writable_tree(work_dir)  # the copy takes the source's modes (a disc, a read-only mount): not these
+        file_ops.copy_mode(target_dir, work_dir)  # #838: the folder itself keeps the mode of the kindled it replaces
 
         not_read: list[LeftOut] = []
         try:

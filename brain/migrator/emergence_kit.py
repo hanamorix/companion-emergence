@@ -76,6 +76,7 @@ from brain.migrator.transform import SkippedMemory, transform_memory
 from brain.paths import get_persona_dir
 from brain.soul.crystallization import Crystallization
 from brain.soul.store import SoulStore
+from brain.utils import file_ops
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,7 @@ def _copy_personality_file(input_dir: Path, work_dir: Path) -> bool:
     if not src.is_file():
         return False
     shutil.copy2(src, work_dir / "personality.json")
+    file_ops.make_writable(work_dir / "personality.json")  # the copy takes the source's mode; a read-only source is common
     return True
 
 

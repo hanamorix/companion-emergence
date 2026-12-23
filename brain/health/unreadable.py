@@ -69,7 +69,13 @@ from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityErro
 from brain.health.backup_zip import read_member
 from brain.health.blob_repair import name_sha
 from brain.health.integrity_retry import DATABASE_FAULTS, TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
-from brain.health.json_io import BadContentError, Recovery, parse_json_bytes, read_json
+from brain.health.json_io import (
+    BadContentError,
+    Recovery,
+    parse_json_bytes,
+    read_json,
+    system_error,
+)
 from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.kindled_link import identity as link_identity
@@ -503,7 +509,8 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             words = OFFERS[wanted[name]][1](persona_dir, name)
         except Exception as exc:  # one offer must not hold the other answers
             logger.exception("the yes about %s could not be carried out", name)
-            _could_not(persona_dir, name, f"it could not be done: {exc}")  # wording: owner, end of build
+            why = f"it could not be done: {system_error(exc, persona_dir / name)}"  # wording: owner, end of build
+            _could_not(persona_dir, name, why)
             failed.add(name)
         else:
             question_notice.update(persona_dir, lambda data, name=name: data["files"].pop(name, None))
@@ -523,7 +530,7 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             why = _restore(persona_dir, path, FileClass.OFFER, wait=True)
         except Exception as exc:  # one file must not hold the other answers, or be asked about for ever
             logger.exception("the replacement of %s failed", path)
-            why = f"it could not be replaced: {exc}"  # wording: owner, end of build
+            why = f"it could not be replaced: {system_error(exc, path)}"  # wording: owner, end of build
         if why is not None:
             _could_not(persona_dir, name, why)
             failed.add(name)
@@ -557,7 +564,8 @@ def _answer_settings(persona_dir: Path, answer: str) -> bool:
         settled, words = tunables.repair_on_yes(persona_dir)
     except Exception as exc:  # the other answers and the look go on
         logger.exception("the answer about %s could not be carried out", tunables.FILE_NAME)
-        settled, words = False, f"it could not be repaired: {exc}. You can correct it by hand."  # wording: owner, end of build
+        why = system_error(exc, get_home() / tunables.FILE_NAME)
+        settled, words = False, f"it could not be repaired: {why}. You can correct it by hand."  # wording: owner, end of build
     try:
         if not settled:
             # Accepted edge (#838 6.5, P4): a yes that met only a passing fault (a busy lock, a write that failed) is a "no" too,
@@ -602,7 +610,7 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
             noted = sorted({database for group in wanted.values() for database in group})
     except (OSError, ValueError) as exc:
         for name in wanted:
-            _could_not(persona_dir, name, f"the damage note could not be written: {exc}")  # wording: owner, end of build
+            _could_not(persona_dir, name, f"the damage note could not be written: {system_error(exc)}")  # wording: owner, end of build
             failed.add(name)
         return []
     for database in noted:
@@ -889,7 +897,7 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool
     action, kept, fault = done
     if action is None:
         _report(persona_dir, path, fault)
-        return f"it could not be replaced: {fault}"  # wording: owner, end of build
+        return f"it could not be replaced: {system_error(fault, path)}"  # wording: owner, end of build
     question_notice.forget(path, persona_dir)
     report_anomaly(
         persona_dir,
@@ -900,7 +908,7 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool
             action=action,
             quarantine_path=relative_to_persona(persona_dir, kept).as_posix(),
             likely_cause="unknown",
-            detail=str(fault),
+            detail=str(system_error(fault, path)),
         ),
     )
     return None

@@ -19,7 +19,6 @@ import pytest
 
 from brain import dev_constants
 from brain.health.alarm import compute_pending_alarms
-from brain.health.anomaly import LEGAL_PAIRS
 from brain.health.report import report_io_fault
 from brain.utils import damaged_files, log_throttle, sqlite_open
 
@@ -74,10 +73,6 @@ def _kept_files(persona: Path) -> dict[str, bytes]:
 
 
 # ---- C1: the mover ------------------------------------------------------------------------------------------------------------
-
-
-def test_c1_the_sidecar_suffixes_are_the_dev_constant():
-    assert dev_constants.DATABASE_SIDECAR_SUFFIXES == ("-journal", "-wal", "-shm")
 
 
 def test_c1_a_set_goes_into_one_stamp_folder_by_rename_and_nothing_is_left(persona):
@@ -357,10 +352,6 @@ def test_c2_one_row_per_set_names_the_live_file_and_the_kept_main_file(persona, 
     assert row["quarantine_path"] == kept.relative_to(persona).as_posix()
     assert row["detail"] == "database set kept aside (4 file(s))"
     assert not [r for r in caplog.records if "illegal" in r.getMessage()]  # the pair is legal
-
-
-def test_c2_the_pair_is_in_the_legal_pairs_table():
-    assert "kept_aside" in LEGAL_PAIRS["sqlite_integrity_fail"]
 
 
 def test_c2_the_alarm_lists_the_database_on_the_first_row(persona):

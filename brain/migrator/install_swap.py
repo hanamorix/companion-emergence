@@ -34,10 +34,15 @@ class OutputRefused(RuntimeError):  # noqa: N818 - named for what it is, as `Imp
     """A run refused for where it would write. Nothing was changed."""
 
 
+def _holds_nothing(folder: Path) -> bool:
+    """True when ``folder`` has nothing in it but the start lock, which a swap that did not happen leaves behind."""
+    return set(file_ops.list_dir(folder)) <= {LOCKFILE}
+
+
 def ensure_clobber_safe(path: Path, force: bool) -> None:
     """Refuse a non-empty `--output` folder without --force, and even with --force refuse one that doesn't look like a prior
     migration target (no migration-report.md / source-manifest.json / memories.db). Deletes nothing."""
-    if not file_ops.list_dir(path):
+    if _holds_nothing(path):
         return
     if not force:
         raise FileExistsError(f"Output directory is non-empty: {path}. Pass --force to overwrite.")
@@ -81,6 +86,15 @@ def _output_in_use(out: Path) -> str:
 
 def refuse_output(out: Path, input_dir: Path, force: bool) -> None:
     """Every refusal of an `--output` run (``out`` resolved), before any work; writes nothing."""
+    for path in (out, *out.parents):
+        try:
+            found = file_ops.stat_path(path)
+        except NotADirectoryError:  # it lies under the file
+            continue
+        if found is not None and not found.is_dir:
+            raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+                f"{path} is a file, so {out} cannot be a folder. Choose another output folder. Nothing was changed."
+            )
     personas = get_home() / "personas"
     entries = (personas / name for name in file_ops.list_dir(personas))
     kindled = [personas, *(p for p in entries if (st := file_ops.stat_path(p)) is not None and st.is_dir)]
@@ -113,6 +127,26 @@ def refuse_output(out: Path, input_dir: Path, force: bool) -> None:
     ensure_clobber_safe(out, force)
 
 
+def _remove_build(build: Path) -> None:
+    """Delete a build folder, also one that holds a copy of a folder without write permission."""
+    file_ops.make_writable_tree(build)
+    file_ops.delete_tree(build)
+
+
+def _name_left_backups(final_dir: Path) -> None:
+    """With nothing at ``final_dir``, name the backups beside it: a run killed between the two renames of a swap leaves that."""
+    if file_ops.stat_path(final_dir) is not None:
+        return
+    with suppress(OSError):  # a folder that cannot be listed: nothing to name, and the run goes on as it would
+        for name in file_ops.list_dir(final_dir.parent):
+            if name.startswith(f"{final_dir.name}.backup-"):
+                print(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+                    f"There is nothing at {final_dir}, and an earlier import left {final_dir.parent / name}: it holds what "
+                    "was there before that import. Rename it back if you want it.",
+                    file=sys.stderr,
+                )
+
+
 @contextmanager
 def _dropped_if_stopped(build: Path) -> Iterator[None]:
     """Remove ``build`` when the block ends with an error: a stopped import leaves no half-built folder. A swap refused
@@ -122,19 +156,29 @@ def _dropped_if_stopped(build: Path) -> Iterator[None]:
     except PersonaInUseError:
         raise
     except BaseException:
-        # A build folder that cannot be removed stays behind; the error that stopped the run is the one raised.
-        with suppress(OSError):
-            file_ops.delete_tree(build)
+        # A build folder that cannot be removed stays behind and is named; the error that stopped the run is the one raised.
+        try:
+            _remove_build(build)
+        except OSError as exc:  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            print(f"{build} could not be removed ({exc}). Remove it by hand.", file=sys.stderr)
         raise
 
 
 @contextmanager
 def install_build(final_dir: Path) -> Iterator[Path]:
     """The `<name>.new` folder an install builds in: whatever was there is cleared, and it is removed if the import stops."""
+    _name_left_backups(final_dir)
     build = final_dir.with_name(f"{final_dir.name}.new")
-    file_ops.delete_tree(build)
+    try:
+        _remove_build(build)
+    except OSError as exc:
+        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            f"{build}, left by an earlier run, could not be removed ({exc}). Remove it by hand, then run again. "
+            "Nothing was changed."
+        ) from exc
     file_ops.make_new_dir(build)
     with _dropped_if_stopped(build):
+        file_ops.copy_mode(final_dir, build)  # private while it is filled, when the kindled's folder is
         yield build
 
 
@@ -143,16 +187,20 @@ def output_build(out: Path) -> Iterator[Path]:
     """A new, empty folder beside ``out`` to build an `--output` run in. When the block ends without an error it is put at
     ``out`` by `install_over`, which keeps what was there as `<name>.backup-<time>`; after any other end it is removed and
     ``out`` is as it was. The name is new at each run, so a folder that was there before is never cleared."""
+    _name_left_backups(out)
     build = out.with_name(f"{out.name}.new-{uuid.uuid4().hex[:8]}")
     file_ops.make_new_dir(build)
     with _dropped_if_stopped(build):
+        file_ops.copy_mode(out, build)  # private while it is filled, when `out` is
         yield build
-        if file_ops.stat_path(out) is not None and not file_ops.list_dir(out):
-            file_ops.remove_empty_dir(out)  # an empty output folder needs no backup beside it
         try:
             install_over(out, build)
         except PersonaInUseError as exc:  # a lock taken during the run; its own words speak of an installed persona
-            raise OutputRefused(_output_in_use(out)) from exc
+            with suppress(OSError):  # one that cannot be deleted is named by `_dropped_if_stopped`
+                _remove_build(build)
+            # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            gone = " What this run built was deleted." if file_ops.stat_path(build) is None else ""
+            raise OutputRefused(_output_in_use(out) + gone) from exc
 
 
 class PersonaInUseError(RuntimeError):
@@ -191,12 +239,24 @@ def refuse_if_in_use(final_dir: Path) -> None:
     release_lock(final_dir, fd)
 
 
+def _where_it_is(final_dir: Path, work_dir: Path, backup: Path) -> str:
+    """What a swap that did not run to its end says about the folder that was at ``final_dir``."""
+    # PLACEHOLDER WORDING (#838): the final text is the owner's.
+    if file_ops.stat_path(work_dir) is None:  # the new folder was renamed
+        kept = "" if file_ops.stat_path(backup) is None else f" What was there is kept at {backup}."
+        return f"Stopped. The new folder is in place at {final_dir}.{kept}"
+    if file_ops.stat_path(backup) is None:
+        return f"Stopped. What was at {final_dir} is there as before."
+    return f"Stopped. What was at {final_dir} is now at {backup}: rename it back."
+
+
 def install_over(final_dir: Path, work_dir: Path) -> Path | None:
     """Move the live `final_dir` to `<name>.backup-<UTC time>` and rename `work_dir` into its place, under the start lock.
+    An error or Ctrl+C between the two renames puts the old folder back, and where it is gets printed.
 
-    Returns the backup folder, or None when there was no live folder. Raises `PersonaInUseError`, with nothing moved,
-    while the lock is held. The lock is taken before the first rename and let go after the second, so no start,
-    rebuild or bridge can run in between; the locked file moves with the old folder into the backup, and
+    Returns the backup folder, or None when there was no live folder or it held nothing (no backup is kept then). Raises
+    `PersonaInUseError`, with nothing moved, while the lock is held. The lock is taken before the first rename and let go
+    after the second, so no start, rebuild or bridge can run in between; the locked file moves with the old folder into the backup, and
     `release_lock` only closes the fd, so no second lock file is ever created at the path.
     """
     if not final_dir.exists():
@@ -205,6 +265,7 @@ def install_over(final_dir: Path, work_dir: Path) -> Path | None:
         return None
     # To the microsecond: a second swap of this folder within the same second must not meet the first one's backup.
     backup = final_dir.with_name(f"{final_dir.name}.backup-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%f')}")
+    empty = _holds_nothing(final_dir)
     fd: int | None = acquire_lock(final_dir)
     if fd is None:
         raise PersonaInUseError(final_dir)
@@ -220,16 +281,24 @@ def install_over(final_dir: Path, work_dir: Path) -> Path | None:
             if not _IS_WINDOWS:
                 raise
             raise PersonaInUseError(final_dir, exc) from exc
-        try:
-            os.rename(work_dir, final_dir)  # atomic-write: ok -- installs a persona directory (a directory rename), not a file write
-        except BaseException:
-            # A file held open in the build (antivirus on Windows) fails this rename: put the live folder back rather
-            # than leave the persona path empty with the live folder in the backup. Still under the lock on POSIX.
-            os.rename(backup, final_dir)  # atomic-write: ok -- puts a persona directory back from its backup (a directory rename), not a file write
-            raise
+        os.rename(work_dir, final_dir)  # atomic-write: ok -- installs a persona directory (a directory rename), not a file write
+        if empty:
+            with suppress(OSError):  # an empty folder needs no backup beside it; one that cannot go is named below
+                file_ops.delete_file(backup / LOCKFILE)
+                file_ops.remove_empty_dir(backup)
+                return None
+        # PLACEHOLDER WORDING (#838): the final text is the owner's. On stderr, apart from a `--json` report.
+        print(f"What was at {final_dir} is kept at {backup}.", file=sys.stderr)
+    except BaseException:
+        # A file held open in the build (antivirus on Windows) fails the second rename, and Ctrl+C can come between the
+        # two: put the live folder back rather than leave its path empty. Still under the lock on POSIX. Accepted edge: a
+        # second Ctrl+C, or a kill, can stop this too; the next import to that name then names the backup.
+        if file_ops.stat_path(final_dir) is None:
+            with suppress(OSError):
+                os.rename(backup, final_dir)  # atomic-write: ok -- puts a persona directory back from its backup (a directory rename), not a file write
+        print(_where_it_is(final_dir, work_dir, backup), file=sys.stderr)
+        raise
     finally:
         if fd is not None:
             release_lock(backup, fd)
-    # PLACEHOLDER WORDING (#838): the final text is the owner's. On stderr, apart from a `--json` report.
-    print(f"What was at {final_dir} is kept at {backup}.", file=sys.stderr)
     return backup
