@@ -266,11 +266,14 @@ def _untrained(store: MemoryStore) -> int:
 
 
 def _refuse(monkeypatch: pytest.MonkeyPatch, fault: str, after: int = 0) -> None:
-    """An I/O fault on reading or looking at the pointer, or on listing its folder, from the call after the first ``after``."""
+    """An I/O fault on reading or looking at the pointer, on listing its folder, or on looking at the checkpoint it names or into
+    it, from the call after the first ``after``."""
     module, name, hit = {
         "read": (json_io, "read_bytes_stat", "current"),
         "stat": (file_ops.os, "stat", "current"),
         "list": (file_ops.os, "listdir", "relevance_judge"),
+        "checkpoint": (file_ops.os, "stat", "adapter_config.json"),
+        "checkpoint-folder": (file_ops.os, "stat", "adapter-0"),
     }[fault]
     real = getattr(module, name)
     calls = []
@@ -279,17 +282,22 @@ def _refuse(monkeypatch: pytest.MonkeyPatch, fault: str, after: int = 0) -> None
         if Path(path).name == hit:
             calls.append(path)
             if len(calls) > after:
-                raise OSError(errno.EIO, "bad sector")
+                raise OSError(errno.EIO, "bad sector", str(path))  # a failed stat or listing names its path
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(module, name, refuse)
 
 
-@pytest.mark.large_grid(reason="A-80 (2): each way the pointer cannot be read, and a folder that cannot be listed", ids=6)
+@pytest.mark.large_grid(
+    reason="A-80 (2): each way the pointer or its checkpoint cannot be read, and a folder that cannot be listed", ids=8
+)
 @pytest.mark.parametrize(
     ("fault", "pointer"),
-    [("read", b"adapter-0"), ("stat", b"adapter-0"), ("list", b"adapter-0"), ("list", None), ("list", b""), ("list", BAD)],
-    ids=["read", "stat", "list", "list-no-pointer", "list-empty", "list-bad-bytes"],
+    [
+        ("read", b"adapter-0"), ("stat", b"adapter-0"), ("list", b"adapter-0"), ("list", None), ("list", b""), ("list", BAD),
+        ("checkpoint", b"adapter-0"), ("checkpoint-folder", b"adapter-0"),
+    ],
+    ids=["read", "stat", "list", "list-no-pointer", "list-empty", "list-bad-bytes", "checkpoint", "checkpoint-folder"],
 )
 def test_while_the_pointer_cannot_be_read_the_weekly_job_is_skipped_and_then_trains(
     persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -310,8 +318,11 @@ def test_while_the_pointer_cannot_be_read_the_weekly_job_is_skipped_and_then_tra
         _refuse(faulty, fault)
         faulty.setattr(supervisor, "MemoryStore", opened)
         assert [job.run(), job.run()] == [JobOutcome.SKIPPED] * 2
-    assert len([r for r in caplog.records if r.levelname == "WARNING" and "read_pointer" in r.getMessage()]) == 1
-    assert [r["kind"] for r in _rows(persona) if r["kind"] == "io_fault"] == ["io_fault"]
+        assert judge_lora.resolve_current_checkpoint(persona) is None  # the base judge serves meanwhile
+    named = "adapter-0" if fault.startswith("checkpoint") else "current"
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "read_pointer" in r.getMessage()]
+    assert len(warned) == 1 and warned[0].endswith(named)
+    assert [r["file"] for r in _rows(persona) if r["kind"] == "io_fault"] == [named]
     assert ((root / "current").read_bytes() if pointer is not None else None) == pointer
     assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
     assert store.list_judge_knob_keys() == rows and _untrained(store) > 0
