@@ -128,7 +128,8 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 |---|---|---|
 | `OpenProfile` (class) | brain/utils/sqlite_open.py:82 | Settings that differ per store: busy timeout, journal mode and WAL-failure policy, autocommit, read-only, and `record_changes` (change log and compare at open, #838 spec 8.4, 8.6). |
 | `PAIR_DATABASES` | brain/utils/sqlite_open.py | `memories.db` and `hebbian.db`: recorded, compared, copied and restored together. |
-| `install_change_recording` | brain/utils/sqlite_open.py | (Re)create a connection's recording triggers from its tables' own columns; a store's setup calls it before it writes into a column it has just added. |
+| `unrecorded_transaction` | brain/utils/sqlite_open.py | One write transaction with no recording trigger and no change log, for a layout change whose filling is worked out from the rows themselves (#838 spec 8.4, the peak column). |
+| `is_lock_error` | brain/utils/sqlite_open.py | True when a SQLite error says someone else held a database (busy or locked). |
 | `stored_counter` | brain/utils/sqlite_open.py | The change counter held in a database file, read with no write. |
 | `clear_change_log` | brain/utils/sqlite_open.py | Delete a database's change-log rows up to the counter stored in its published copy (#838 spec 8.3); a failure is reported, never raised. |
 | `close_on_error` | brain/utils/sqlite_open.py:102 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |

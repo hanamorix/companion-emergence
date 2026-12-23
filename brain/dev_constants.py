@@ -172,6 +172,10 @@ DAMAGED_FILES_DIRNAME: str = "damaged_files"
 # The folder of the change logs of `memories.db` and `hebbian.db`, one SQLite file each, and nothing else (#838 spec 8.4,
 # `brain.utils.sqlite_open`). `is_skipped_dir_name` compares a folded name with it, so it is kept lower case.
 CHANGE_LOG_DIRNAME: str = "change_log"
+# How long one slice of a change log's clearing holds the log's write lock, and the pause after it (`sqlite_open.clear_change_log`).
+# It is the longest sleep of SQLite's busy handler (its retry delays end at 100 ms), so a writer that is waiting retries at least
+# about once inside every pause, and no writer waits much longer than one slice and one such sleep.
+CHANGE_LOG_CLEAR_SLICE_S: float = 0.1
 # The persona-folder lock a damaged blob's move holds (`brain.health.blob_repair.move_damaged_blob_aside`): the file name `file_lock`
 # turns into the sidecar `<persona folder>/damaged_blob.move.lock`. One lock per persona folder, so two movers of one blob take turns
 # (#838 spec 9.2: one move, one row; on Windows two overlapping renames of one path can both succeed).

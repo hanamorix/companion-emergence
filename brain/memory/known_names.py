@@ -163,9 +163,6 @@ _PENDING_READD_SCHEMA = (
     " asked_at TEXT NOT NULL)"
 )
 
-_SQLITE_BUSY = 5
-_SQLITE_LOCKED = 6
-
 #: The longest name admitted, in characters, from every source (S153). The one limit that
 #: stands in for the old character rule; the extraction prompts' fences are the other.
 MAX_NAME_LENGTH = 100
@@ -523,14 +520,6 @@ def _open(path: Path, profile: sqlite_open.OpenProfile) -> sqlite3.Connection:
     return sqlite_open.open_store_connection(path, caller="known_names", integrity_check=False, profile=profile)
 
 
-def _is_locked(exc: sqlite3.OperationalError) -> bool:
-    code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int):
-        return (code & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED)
-    msg = str(exc).lower()
-    return "locked" in msg or "busy" in msg
-
-
 def _read_rows(path: Path) -> KnownNames:
     """Read the list through a read-only connection with no busy wait.
 
@@ -547,7 +536,7 @@ def _read_rows(path: Path) -> KnownNames:
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
             return EMPTY
-        raise _TransientError(str(exc), busy=_is_locked(exc)) from exc
+        raise _TransientError(str(exc), busy=sqlite_open.is_lock_error(exc)) from exc
     except sqlite3.DatabaseError as exc:
         logger.warning(
             "known names: %s is not a readable database (%s); reading as empty", path, exc

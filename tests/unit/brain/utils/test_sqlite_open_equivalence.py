@@ -311,7 +311,7 @@ def run_case(kind, target, integrity, tmp_path, monkeypatch, *, configure=None, 
 
     # Change recording (#838) adds its own statements to the two recorded stores' opens; these snapshots pin the sequence every
     # store shares, so it is left out here (`test_change_log_838.py` covers it).
-    monkeypatch.setattr(sqlite_open, "_start_change_recording", lambda conn, db_path: None)
+    monkeypatch.setattr(sqlite_open, "_start_change_recording", lambda conn, db_path, **_: None)
     monkeypatch.setattr(sqlite_open, "_schema_version", lambda conn: None)
     rec, conn, error = open_store(kind, path, integrity, getter)
     return rec, conn, error
