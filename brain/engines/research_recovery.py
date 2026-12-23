@@ -85,7 +85,7 @@ def _fire_date(fire: ResearchFire) -> str:
 
 def _load_state(persona_dir: Path) -> dict:
     """The state file, read tolerantly: an unknown key is ignored and a value of the wrong type counts as absent."""
-    data = read_json(persona_dir / STATE_FILE, default=dict)
+    data = read_json(persona_dir / STATE_FILE, default=dict, persona_dir=persona_dir)
     if not isinstance(data, dict):
         data = {}
     counts = data.get("counts")
@@ -134,7 +134,7 @@ def _recoverable_blocks(persona_dir: Path, interest_id: str) -> dict[str, list[s
 
 def _scopes(persona_dir: Path) -> dict[str, str]:
     """Interest id -> scope, read as plain data: nothing is healed, quarantined or defaulted."""
-    data = read_json(persona_dir / "interests.json", default=dict, recover=Recovery.DEFAULT)
+    data = read_json(persona_dir / "interests.json", default=dict, recover=Recovery.DEFAULT, persona_dir=persona_dir)
     items = data.get("interests", []) if isinstance(data, dict) else []
     return {i["id"]: i["scope"] for i in items if isinstance(i, dict) and "id" in i and isinstance(i.get("scope"), str)}
 
@@ -156,9 +156,9 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     if state.get("done"):
         return dict.fromkeys(_COUNTERS, 0)
     log_path = persona_dir / "research_log.json"
-    log = ResearchLog.load(log_path) if log_path.exists() else ResearchLog()
+    log = ResearchLog.load(log_path, persona_dir=persona_dir) if log_path.exists() else ResearchLog()
     journal_path = persona_dir / JOURNAL_FILE
-    journal = {r["key"]: r["memory_id"] for r in read_jsonl(journal_path) if "key" in r and "memory_id" in r} \
+    journal = {r["key"]: r["memory_id"] for r in read_jsonl(journal_path, persona_dir=persona_dir) if "key" in r and "memory_id" in r} \
         if journal_path.exists() else {}
     skipped = set(state.get("skipped", []))
     deferred = _DEFERRED.setdefault(str(persona_dir), set())
@@ -186,7 +186,9 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
         _link(persona_dir, log_path, linked)
 
     remaining = [
-        f for f in ResearchLog.load(log_path).fires if f.output_memory_id is None and _fire_key(f) not in skipped
+        f
+        for f in ResearchLog.load(log_path, persona_dir=persona_dir).fires
+        if f.output_memory_id is None and _fire_key(f) not in skipped
     ] if log_path.exists() else []
     before = state["counts"]
     totals = {k: (before[k] if isinstance(before.get(k), int) else 0) + counts[k] for k in _COUNTERS}
@@ -310,7 +312,7 @@ def _link(persona_dir: Path, log_path: Path, linked: dict[str, str]) -> None:
     pre = persona_dir / PRE_RECOVERY_LOG
     if not pre.exists():
         save_with_backup_text(pre, log_path.read_text(encoding="utf-8"), keep_backups=False, newline="\n")
-    log = ResearchLog.load(log_path)
+    log = ResearchLog.load(log_path, persona_dir=persona_dir)
     fires = tuple(
         dataclasses.replace(f, output_memory_id=linked[_fire_key(f)])
         if f.output_memory_id is None and _fire_key(f) in linked else f

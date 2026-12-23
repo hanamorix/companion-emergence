@@ -137,14 +137,14 @@ class InterestSet:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[InterestSet, BrainAnomaly | None]:
         """Load with self-healing from .bak rotation if corrupt. With ``dry_reads`` (a ``--dry-run`` command's collector) nothing
         is healed: the walk's copy is read and a damaged file is recorded in the collector.
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
-          - Corrupt file → (kept under damaged_files/ once a persona folder is passed), restore from .bak1/.bak2/.bak3 or write
+          - Corrupt file → (kept under damaged_files/ of ``persona_dir``), restore from .bak1/.bak2/.bak3 or write
             default; parse the result with existing per-entry coercion.
         """
         def _default_factory() -> dict:
@@ -156,7 +156,12 @@ class InterestSet:
                 raise ValueError("interests schema invalid: missing 'interests' list")
 
         res = read_json_result(
-            path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
+            path,
+            default=_default_factory,
+            recover=Recovery.HEAL,
+            validate=_schema_validator,
+            dry_reads=dry_reads,
+            persona_dir=persona_dir,
         )
         data, anomaly = res.data, res.anomaly
 
@@ -170,7 +175,9 @@ class InterestSet:
         return cls(interests=tuple(out)), anomaly
 
     @classmethod
-    def load(cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None) -> InterestSet:
+    def load(
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
+    ) -> InterestSet:
         """Load interests; on corrupt file, heal (restore or reset), log WARNING. ``dry_reads``: see ``load_with_anomaly``."""
         source_path = path if path.exists() else default_path
         if source_path != path:
@@ -188,7 +195,9 @@ class InterestSet:
                     continue
             return cls(interests=tuple(out))
 
-        instance, anomaly = cls.load_with_anomaly(path, default_path=default_path, dry_reads=dry_reads)
+        instance, anomaly = cls.load_with_anomaly(
+            path, default_path=default_path, dry_reads=dry_reads, persona_dir=persona_dir
+        )
         if anomaly is not None:
             logger.warning(
                 "InterestSet anomaly detected: %s action=%s file=%s",

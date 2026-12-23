@@ -217,7 +217,7 @@ class ReflexArcSet:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[ReflexArcSet, BrainAnomaly | None]:
         """Load arcs with self-healing from .bak rotation if corrupt.
 
@@ -226,7 +226,7 @@ class ReflexArcSet:
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
-          - Corrupt file → (kept under damaged_files/ once a persona folder is passed), restore from .bak1/.bak2/.bak3 or
+          - Corrupt file → (kept under damaged_files/ of ``persona_dir``), restore from .bak1/.bak2/.bak3 or
             reset to default_path content.
           - Per-arc validation failures skip that arc, log warning, keep others.
         """
@@ -251,7 +251,12 @@ class ReflexArcSet:
             anomaly = None
         else:
             _res = read_json_result(
-                path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
+                path,
+                default=_default_factory,
+                recover=Recovery.HEAL,
+                validate=_schema_validator,
+                dry_reads=dry_reads,
+                persona_dir=persona_dir,
             )
             data, anomaly = _res.data, _res.anomaly
 
@@ -265,9 +270,13 @@ class ReflexArcSet:
         return cls(arcs=_arcs_with_known_names(arcs, path.parent, dry_reads)), anomaly
 
     @classmethod
-    def load(cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None) -> ReflexArcSet:
+    def load(
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
+    ) -> ReflexArcSet:
         """Load arcs from path; on corrupt file, heal (restore or reset), log WARNING. ``dry_reads``: see ``load_with_anomaly``."""
-        instance, anomaly = cls.load_with_anomaly(path, default_path=default_path, dry_reads=dry_reads)
+        instance, anomaly = cls.load_with_anomaly(
+            path, default_path=default_path, dry_reads=dry_reads, persona_dir=persona_dir
+        )
         if anomaly is not None:
             logger.warning(
                 "ReflexArcSet anomaly detected: %s action=%s file=%s",
@@ -291,7 +300,7 @@ class ReflexLog:
     fires: tuple[ArcFire, ...] = field(default_factory=tuple)
 
     @classmethod
-    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> ReflexLog:
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> ReflexLog:
         """Load the log; heal from .bak rotation if corrupt, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
         nothing is healed: the walk's copy is read and a damaged file is recorded in the collector."""
         def _default_factory() -> dict:
@@ -302,7 +311,12 @@ class ReflexLog:
                 raise ValueError("reflex log schema invalid: missing 'fires' list")
 
         _res = read_json_result(
-            path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator, dry_reads=dry_reads
+            path,
+            default=_default_factory,
+            recover=Recovery.HEAL,
+            validate=_schema_validator,
+            dry_reads=dry_reads,
+            persona_dir=persona_dir,
         )
         data, anomaly = _res.data, _res.anomaly
         if anomaly is not None:
@@ -364,8 +378,10 @@ class ReflexEngine:
         now = datetime.now(UTC)
         reads = DryRunReads.of(dry_run, dry_reads, self.log_path.parent)
 
-        arc_set = ReflexArcSet.load(self.arcs_path, default_path=self.default_arcs_path, **dry_kwargs(reads))
-        log = ReflexLog.load(self.log_path, **dry_kwargs(reads))
+        arc_set = ReflexArcSet.load(
+            self.arcs_path, default_path=self.default_arcs_path, persona_dir=self.arcs_path.parent, **dry_kwargs(reads)
+        )
+        log = ReflexLog.load(self.log_path, persona_dir=self.log_path.parent, **dry_kwargs(reads))
 
         if not arc_set.arcs:
             return ReflexResult(
@@ -384,7 +400,7 @@ class ReflexEngine:
         # persona dir — same pattern used at line 450 below for prompt
         # composition. days_since_human reads the user's last turn from the
         # conversation files under it (the later of the active buffers and the archive).
-        days_since = days_since_human(now, persona_dir=self.log_path.parent)
+        days_since = days_since_human(now, persona_dir=self.log_path.parent, read_only=dry_run)
 
         eligible, skipped = self._evaluate(
             arc_set.arcs,

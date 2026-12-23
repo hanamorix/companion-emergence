@@ -139,8 +139,7 @@ def test_walk_corrupt_voicecraft_no_bak_resets_to_empty(tmp_path: Path) -> None:
 
     Empty default (rather than fabricated content) is intentional: voicecraft
     is reference content the user wrote; we don't pretend to reconstruct it.
-    The anomaly tells the user it was lost; they restore from VCS. No damaged copy is kept until step 9 of #838 passes the
-    persona folder at every read site (an accepted interim edge, noted in the walker).
+    The anomaly tells the user it was lost; they restore from VCS. The damaged bytes are kept aside.
     """
     persona = _setup_persona(tmp_path)
     (persona / "voicecraft.md").write_bytes(b"caf\xe9 \xff")  # corrupt, no bak

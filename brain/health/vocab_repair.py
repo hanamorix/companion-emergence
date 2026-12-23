@@ -69,7 +69,7 @@ def _state_path(persona_dir: Path) -> Path:
 def _load_state(persona_dir: Path) -> dict:
     # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is {}, no state.
     return read_json(
-        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
     )
 
 
@@ -91,7 +91,8 @@ def should_run_vocab_repair(persona_dir: Path) -> bool:
     supervisor only asks at startup, so the retry cadence is once per bridge
     start, bounded by _DESCRIBE_BATCH per run.
     """
-    data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir)).data  # a missing file holds no entry
+    # a missing file holds no entry
+    data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir).data
     return any(isinstance(entry, dict) and _is_placeholder(entry) for entry in data["emotions"])
 
 
@@ -116,7 +117,7 @@ def run_vocab_repair(
     prior_described = int(existing.get("described", 0)) if prior_complete else 0
 
     vocab_path = vocabulary_file.vocabulary_path(persona_dir)
-    data = _read_vocabulary_with_entries(vocab_path)
+    data = _read_vocabulary_with_entries(vocab_path, persona_dir=persona_dir)
     if data is None:  # no file: nothing to repair
         return _write_and_return(persona_dir, repaired=0, described=0)
 
@@ -138,7 +139,7 @@ def run_vocab_repair(
         vocab_heal_marker.clear(vocab_path)  # entries left her file: the next store-carrying load heals again (#784 A4 item 2)
         # The file changed under us: the steps below work from what it holds now.
         # Read the same way as above: a file damaged or removed since the merge's write is repaired or found missing here.
-        data = _read_vocabulary_with_entries(vocab_path)
+        data = _read_vocabulary_with_entries(vocab_path, persona_dir=persona_dir)
         if data is None:
             return _write_and_return(persona_dir, repaired=0, described=0)
 
@@ -250,9 +251,9 @@ def _is_old_stub(entry: dict) -> bool:
     return _is_placeholder(entry) and entry.get("decay_half_life_days") == _OLD_STUB_DECAY_DAYS
 
 
-def _read_vocabulary_with_entries(vocab_path: Path) -> dict | None:
+def _read_vocabulary_with_entries(vocab_path: Path, *, persona_dir: Path | None = None) -> dict | None:
     """Her vocabulary file as a dict that holds an `emotions` list (a damaged one is repaired first), or None when there is no file."""
-    res = vocabulary_file.repair_and_clean(vocab_path)
+    res = vocabulary_file.repair_and_clean(vocab_path, persona_dir=persona_dir)
     return None if res.outcome == "missing" else res.data
 
 

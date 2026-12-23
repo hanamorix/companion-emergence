@@ -91,13 +91,14 @@ def read_behavioral_log(
     path: Path,
     *,
     since: datetime | None = None,
+    persona_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Read all entries (or those at-or-after `since`) oldest-first.
 
     Corrupt lines are skipped silently via read_jsonl.
     Missing file returns empty list.
     """
-    entries = read_jsonl(path, recover=Recovery.RAISE)
+    entries = read_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)
     if since is None:
         return entries
     cutoff_iso = iso_utc(since)

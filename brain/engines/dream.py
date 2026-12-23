@@ -95,7 +95,7 @@ class DreamEngine:
         dry_run: bool = False,
     ) -> DreamResult:
         eng = self._live_engine()
-        seed = self._select_seed(seed_id=seed_id, lookback_hours=self.lookback_hours, eng=eng)
+        seed = self._select_seed(seed_id=seed_id, lookback_hours=self.lookback_hours, eng=eng, dry_run=dry_run)
         neighbours = self._spread_activate(
             seed,
             depth=self.depth,
@@ -167,7 +167,7 @@ class DreamEngine:
         return eng if eng.is_live() else None
 
     def _select_seed(
-        self, *, seed_id: str | None, lookback_hours: int, eng: EmotionEngine | None
+        self, *, seed_id: str | None, lookback_hours: int, eng: EmotionEngine | None, dry_run: bool = False
     ) -> Memory:
         if seed_id is not None:
             mem = self.store.get(seed_id, bump=False)  # ticked by run_cycle once the dream is dreamed (#587)
@@ -208,7 +208,7 @@ class DreamEngine:
             # No grief_event filter on either path.
             mood = EmotionalState()
         crystallizations = self.soul_store.list_active() if self.soul_store else []
-        recent = self._recent_seed_ids(self.refractory_window)
+        recent = self._recent_seed_ids(self.refractory_window, persona_dir=None if dry_run else self.persona_dir)
 
         return dream_seeds.select_seed(
             candidates,
@@ -223,12 +223,12 @@ class DreamEngine:
             w_refractory=self.w_refractory,
         )
 
-    def _recent_seed_ids(self, window: int) -> list[str]:
+    def _recent_seed_ids(self, window: int, *, persona_dir: Path | None = None) -> list[str]:
         """Seed ids from the last `window` dream-log entries (deterministic)."""
         if self.log_path is None:
             return []
         ids: list[str] = []
-        for rec in iter_jsonl(self.log_path, recover=Recovery.RAISE):
+        for rec in iter_jsonl(self.log_path, recover=Recovery.RAISE, persona_dir=persona_dir):
             sid = rec.get("seed_id")
             if sid:
                 ids.append(sid)

@@ -39,7 +39,7 @@ _AUTO_CREATE_TEXT_FILES: tuple[str, ...] = ("voice.md",)
 _OPTIONAL_TEXT_FILES: tuple[str, ...] = ("voicecraft.md",)
 
 
-def _read_vocabulary(path: Path) -> BrainAnomaly | None:
+def _read_vocabulary(path: Path, *, persona_dir: Path | None = None) -> BrainAnomaly | None:
     """Check her vocabulary file; the anomaly, if any.
 
     Any process hands a damaged file to its accessor (`vocabulary_file.repair_and_clean`: restore a backup or reset, and in the owner
@@ -50,7 +50,7 @@ def _read_vocabulary(path: Path) -> BrainAnomaly | None:
     from brain.emotion import vocabulary_file
 
     try:
-        return vocabulary_file.repair_and_clean(path).anomaly
+        return vocabulary_file.repair_and_clean(path, persona_dir=persona_dir).anomaly
     except (OSError, ValueError) as exc:  # JsonFileError is both; LockTimeoutError is an OSError
         logger.warning("walk_persona: %s could not be read or repaired (%s: %s)", path.name, type(exc).__name__, exc)
         kind = exc.kind if isinstance(exc, JsonFileError) else "io"
@@ -62,6 +62,8 @@ def _read_vocabulary(path: Path) -> BrainAnomaly | None:
             quarantine_path=None,
             likely_cause=_classify_cause(path),
             detail=_short_detail(exc),
+            # an I/O fault of the read has json_io's own row (B5Q3); a lock timeout or a failed repair has none
+            row_written=persona_dir is not None and isinstance(exc, JsonFileError) and exc.kind == "io",
         )
 
 
@@ -80,7 +82,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     # lookup repairs a damaged file, so the walk would find it healthy and report nothing (#838 spec 3.9, B13Q1).
     # Accepted edge (#838 B13Q1, P4): when the first read fails, that lookup tries the repair again, so one walk can wait out the
     # vocabulary lock's timeout twice.
-    anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)
+    anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME, persona_dir=persona_dir)
     if anomaly is not None:
         anomalies.append(anomaly)
 
@@ -97,12 +99,18 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     from brain.user_preferences import UserPreferences
 
     loaders = (
-        ("user_preferences.json", lambda p: UserPreferences.load_with_anomaly(p)[1]),
-        ("persona_config.json", lambda p: PersonaConfig.load_with_anomaly(p)[1]),
-        ("heartbeat_config.json", lambda p: HeartbeatConfig.load_with_anomaly(p)[1]),
-        ("heartbeat_state.json", lambda p: HeartbeatState.load_with_anomaly(p)[1]),
-        ("interests.json", lambda p: InterestSet.load_with_anomaly(p, default_path=DEFAULT_INTERESTS_PATH)[1]),
-        ("reflex_arcs.json", lambda p: ReflexArcSet.load_with_anomaly(p, default_path=DEFAULT_ARCS_PATH)[1]),
+        ("user_preferences.json", lambda p: UserPreferences.load_with_anomaly(p, persona_dir=persona_dir)[1]),
+        ("persona_config.json", lambda p: PersonaConfig.load_with_anomaly(p, persona_dir=persona_dir)[1]),
+        ("heartbeat_config.json", lambda p: HeartbeatConfig.load_with_anomaly(p, persona_dir=persona_dir)[1]),
+        ("heartbeat_state.json", lambda p: HeartbeatState.load_with_anomaly(p, persona_dir=persona_dir)[1]),
+        (
+            "interests.json",
+            lambda p: InterestSet.load_with_anomaly(p, default_path=DEFAULT_INTERESTS_PATH, persona_dir=persona_dir)[1],
+        ),
+        (
+            "reflex_arcs.json",
+            lambda p: ReflexArcSet.load_with_anomaly(p, default_path=DEFAULT_ARCS_PATH, persona_dir=persona_dir)[1],
+        ),
     )
     for name, load in loaders:
         anomaly = load(persona_dir / name)
@@ -130,10 +138,8 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
         if not path.exists():
             continue  # Optional file; absence is not an anomaly.
         # Pass an empty-string default: when no backup is valid, the heal resets the file to empty rather than fabricating
-        # content. The anomaly signals the loss; the user can restore the original from VCS. The persona folder is not passed
-        # yet (step 9, one alarm-log row per anomaly, B5Q3), so until then no damaged copy is kept: a voicecraft.md with a NUL
-        # byte or invalid UTF-8 and no valid backup is reset to empty (today it is left alone). #838 step 8, P4.
-        anomaly = read_text_result(path, default=lambda: "").anomaly
+        # content. The anomaly signals the loss; the damaged bytes are kept aside 14 days.
+        anomaly = read_text_result(path, default=lambda: "", persona_dir=persona_dir).anomaly
         if anomaly is not None:
             anomalies.append(anomaly)
 

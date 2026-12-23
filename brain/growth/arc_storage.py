@@ -68,7 +68,7 @@ def append_removed_arc(
 def read_removed_arcs(persona_dir: Path) -> list[dict]:
     """Read all graveyard entries oldest-first. Skips corrupt lines."""
     # RAISE: this is the grace gate against re-creating a removed arc; an unreadable file must not read as "none".
-    return read_jsonl(persona_dir / GRAVEYARD_FILENAME, recover=Recovery.RAISE)
+    return read_jsonl(persona_dir / GRAVEYARD_FILENAME, recover=Recovery.RAISE, persona_dir=persona_dir)
 
 
 def recently_removed_names(
@@ -121,7 +121,7 @@ def read_arc_snapshot(persona_dir: Path) -> list[ReflexArc] | None:
     def _default() -> dict:
         return {"version": 1, "snapshot_at": "", "arcs": []}
 
-    _res = read_json_result(path, default=_default, recover=Recovery.HEAL)
+    _res = read_json_result(path, default=_default, recover=Recovery.HEAL, persona_dir=persona_dir)
     data, anomaly = _res.data, _res.anomaly
     if anomaly is not None:
         logger.warning(

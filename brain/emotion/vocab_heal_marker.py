@@ -29,9 +29,9 @@ def marker_path(vocab_path: Path) -> Path:
     return cadence_state_path(Path(vocab_path).parent, MARKER_FILENAME)
 
 
-def is_healed(vocab_path: Path) -> bool:
+def is_healed(vocab_path: Path, *, persona_dir: Path | None = None) -> bool:
     """Whether the final heal already ran for this vocabulary file. An unreadable or malformed marker counts as absent."""
-    data = read_json(marker_path(vocab_path), default=dict, expect=dict)
+    data = read_json(marker_path(vocab_path), default=dict, expect=dict, persona_dir=persona_dir)
     return isinstance(data.get("healed_at"), str)
 
 

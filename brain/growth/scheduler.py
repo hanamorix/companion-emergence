@@ -217,7 +217,7 @@ def _read_current_vocabulary_names(
     vocab_path = vocabulary_file.vocabulary_path(persona_dir)
     anomaly = None
     if vocabulary.is_bridge_owner() and vocab_path.exists() and dry_reads is None:
-        anomaly = vocabulary_file.read(vocab_path, recover=Recovery.HEAL).anomaly
+        anomaly = vocabulary_file.read(vocab_path, recover=Recovery.HEAL, persona_dir=persona_dir).anomaly
         if anomaly is not None:
             logger.warning(
                 "growth scheduler: emotion_vocabulary at %s anomaly %s (action=%s); "

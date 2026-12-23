@@ -74,7 +74,7 @@ def _build_corpus(
     # 1. Fire log — load from reflex_log.json (raw, defensive)
     fire_log_path = persona_dir / "reflex_log.json"
     all_fires: list[ArcFire] = []
-    raw = read_json(fire_log_path, default=dict, expect=dict)  # missing/corrupt/unreadable: no fires (module warns)
+    raw = read_json(fire_log_path, default=dict, expect=dict, persona_dir=persona_dir)  # missing/corrupt/unreadable: no fires (module warns)
     for f in raw.get("fires", []):
         try:
             all_fires.append(ArcFire.from_dict(f))
@@ -192,7 +192,7 @@ def _build_corpus(
     growth_path = persona_dir / "emotion_growth.log.jsonl"
     growth_in_window = []
     try:
-        window = [ev for ev in read_growth_log(growth_path) if ev.timestamp >= growth_cutoff]
+        window = [ev for ev in read_growth_log(growth_path, persona_dir=persona_dir) if ev.timestamp >= growth_cutoff]
         # An `emotion_added` event names a feeling: it is checked when read (spec section 6), shown in the spelling her vocabulary
         # uses, and left out when her vocabulary no longer holds it. Other event types name arcs, not feelings. Reading the
         # biography adds no name.
@@ -376,7 +376,7 @@ def crystallize_reflex(
     )
     try:
         from brain.persona_config import PersonaConfig
-        _cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        _cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         _user_name = _cfg.user_name or "the user"
     except Exception:
         _user_name = "the user"

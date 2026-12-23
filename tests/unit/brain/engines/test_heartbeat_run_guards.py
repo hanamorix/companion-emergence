@@ -118,10 +118,10 @@ def test_the_state_is_read_only_after_the_lock_is_held(tmp_path: Path, monkeypat
         real_load = heartbeat_module.HeartbeatState.load_with_anomaly
         observations: list[bool] = []  # every call, not just the last
 
-        def _spy_load(path):  # noqa: ANN001
+        def _spy_load(path, **kw):  # noqa: ANN001
             with file_lock(path, blocking=False) as could_also_acquire:
                 observations.append(not could_also_acquire)
-            return real_load(path)
+            return real_load(path, **kw)
 
         monkeypatch.setattr(heartbeat_module.HeartbeatState, "load_with_anomaly", staticmethod(_spy_load))
 

@@ -90,19 +90,19 @@ class HeartbeatConfig:
     growth_every_hours: float = 168.0  # weekly default
 
     @classmethod
-    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> HeartbeatConfig:
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> HeartbeatConfig:
         """Load heartbeat_config.json, then merge user_preferences.json if present.
 
         `path` points at heartbeat_config.json. user_preferences.json is
         looked up next to it (`path.parent / "user_preferences.json"`).
         ``dry_reads``: a ``--dry-run`` command's collector; both files are then read without repairing.
         """
-        cfg, _ = cls.load_with_anomaly(path, dry_reads=dry_reads)
+        cfg, _ = cls.load_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
         return cfg
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, dry_reads: DryRunReads | None = None
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[HeartbeatConfig, BrainAnomaly | None]:
         """Load heartbeat_config.json (with self-healing), then merge user_preferences.
 
@@ -110,7 +110,7 @@ class HeartbeatConfig:
         internal-load stage; user_preferences merge never raises anomalies.
         With ``dry_reads`` nothing is healed (the anomaly is None) and a damaged file is recorded in the collector.
         """
-        cfg, anomaly = cls._load_internal_with_anomaly(path, dry_reads=dry_reads)
+        cfg, anomaly = cls._load_internal_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
 
         # Merge user_preferences.json — only override fields explicitly
         # present in the file, so a user_preferences.json that omits
@@ -119,9 +119,9 @@ class HeartbeatConfig:
         from brain.user_preferences import UserPreferences, read_raw_keys
 
         user_prefs_path = path.parent / "user_preferences.json"
-        explicit_keys = read_raw_keys(user_prefs_path, dry_reads=dry_reads)
+        explicit_keys = read_raw_keys(user_prefs_path, dry_reads=dry_reads, persona_dir=persona_dir)
         if "dream_every_hours" in explicit_keys:
-            prefs = UserPreferences.load(user_prefs_path, dry_reads=dry_reads)
+            prefs = UserPreferences.load(user_prefs_path, dry_reads=dry_reads, persona_dir=persona_dir)
             cfg = replace(cfg, dream_every_hours=prefs.dream_every_hours)
         return cfg, anomaly
 
@@ -163,20 +163,20 @@ class HeartbeatConfig:
 
     @classmethod
     def _load_internal_with_anomaly(
-        cls, path: Path, *, dry_reads: DryRunReads | None = None
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[HeartbeatConfig, BrainAnomaly | None]:
         """Load heartbeat_config.json with self-healing from .bak rotation.
 
         Returns (cfg, anomaly_or_None). The outer load() uses the anomaly-dropping
         wrapper _load_internal to preserve existing call sites unchanged.
         """
-        res = read_json_result(path, default=dict, recover=Recovery.HEAL, dry_reads=dry_reads)
+        res = read_json_result(path, default=dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir)
         return cls._parse_internal_data(res.data), res.anomaly
 
     @classmethod
-    def _load_internal(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> HeartbeatConfig:
+    def _load_internal(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> HeartbeatConfig:
         """Load heartbeat_config.json only — the developer-calibration layer."""
-        cfg, anomaly = cls._load_internal_with_anomaly(path, dry_reads=dry_reads)
+        cfg, anomaly = cls._load_internal_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
         if anomaly is not None:
             logger.warning(
                 "HeartbeatConfig anomaly detected: %s action=%s file=%s",
@@ -249,13 +249,13 @@ class HeartbeatState:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, dry_reads: DryRunReads | None = None
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[HeartbeatState | None, BrainAnomaly | None]:
         """Load state with self-healing from .bak rotation if corrupt.
 
         Returns (state_or_None, anomaly_or_None).
           - Missing file → (None, None) — normal first-tick path.
-          - Corrupt file → restore from .bak1/.bak2/.bak3 or reset (the damaged copy is kept under damaged_files/ once a persona folder is passed).
+          - Corrupt file → restore from .bak1/.bak2/.bak3 or reset (the damaged copy is kept under damaged_files/ of ``persona_dir``).
             If all baks are corrupt/missing, data=={} → parse returns None → engine
             treats as first-ever tick and reinitialises (same safe recovery as before).
           - With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the walk's copy is parsed, a damaged
@@ -264,11 +264,11 @@ class HeartbeatState:
         if not path.exists():
             return None, None
 
-        res = read_json_result(path, default=dict, recover=Recovery.HEAL, dry_reads=dry_reads)
+        res = read_json_result(path, default=dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir)
         return cls._parse_state_data(res.data), res.anomaly
 
     @classmethod
-    def load(cls, path: Path) -> HeartbeatState | None:
+    def load(cls, path: Path, *, persona_dir: Path | None = None) -> HeartbeatState | None:
         """Load state; return None if the file is missing or corrupt.
 
         Returning None triggers the first-ever-tick defer path in the engine,
@@ -276,7 +276,7 @@ class HeartbeatState:
         file (user-facing crashes from a malformed JSON are worse UX than
         silently reinitialising).
         """
-        state, anomaly = cls.load_with_anomaly(path)
+        state, anomaly = cls.load_with_anomaly(path, persona_dir=persona_dir)
         if anomaly is not None:
             logger.warning(
                 "HeartbeatState anomaly detected: %s action=%s file=%s",
@@ -415,7 +415,9 @@ class HeartbeatEngine:
         now = datetime.now(UTC)
         reads = DryRunReads.of(dry_run, dry_reads, self.state_path.parent)
 
-        config, config_anomaly = HeartbeatConfig.load_with_anomaly(self.config_path, **dry_kwargs(reads))
+        config, config_anomaly = HeartbeatConfig.load_with_anomaly(
+            self.config_path, persona_dir=self.state_path.parent, **dry_kwargs(reads)
+        )
 
         # Cross-process guard (C30): only one heartbeat pass — bridge
         # supervisor, `nell heartbeat` CLI, or the shutdown close tick —
@@ -461,7 +463,9 @@ class HeartbeatEngine:
             if config_anomaly is not None:
                 tick_anomalies.append(config_anomaly)
 
-            state, state_anomaly = HeartbeatState.load_with_anomaly(self.state_path, **dry_kwargs(reads))
+            state, state_anomaly = HeartbeatState.load_with_anomaly(
+                self.state_path, persona_dir=self.state_path.parent, **dry_kwargs(reads)
+            )
             if state_anomaly is not None:
                 tick_anomalies.append(state_anomaly)
 
@@ -489,7 +493,7 @@ class HeartbeatEngine:
                     persona_dir = self.interests_path.parent
                 else:
                     persona_dir = self.state_path.parent
-                pending_alarms_count = len(compute_pending_alarms(persona_dir))
+                pending_alarms_count = len(compute_pending_alarms(persona_dir, read_only=dry_run))
 
                 if not dry_run:
                     fresh = HeartbeatState.fresh(trigger=trigger)
@@ -501,7 +505,7 @@ class HeartbeatEngine:
                             "initialized": True,
                             "note": "first-ever tick, work deferred",
                             "tick_count": 0,
-                            "anomalies": [a.to_dict() for a in tick_anomalies],
+                            "anomalies": [a.to_dict() for a in tick_anomalies if not a.row_written],  # one row each (B5Q3)
                             "pending_alarms_count": pending_alarms_count,
                         }
                     )
@@ -630,7 +634,7 @@ class HeartbeatEngine:
                 logger.info("heartbeat memory deferred this tick: %s", exc)
 
         # Compute pending alarms (always, before writing audit log).
-        pending_alarms_count = len(compute_pending_alarms(persona_dir))
+        pending_alarms_count = len(compute_pending_alarms(persona_dir, read_only=dry_run))
 
         # Write the heartbeat's own daemon_state entry (always, last in tick,
         # so it captures the full tick summary). Fault-isolated.
@@ -676,7 +680,7 @@ class HeartbeatEngine:
                         "error": growth_error,
                     },
                     "tick_count": state.tick_count,
-                    "anomalies": [a.to_dict() for a in tick_anomalies],
+                    "anomalies": [a.to_dict() for a in tick_anomalies if not a.row_written],  # one row each (B5Q3)
                     "pending_alarms_count": pending_alarms_count,
                 }
             )
@@ -843,7 +847,9 @@ class HeartbeatEngine:
 
         # Pass 2's spawn runs on its own thread: the read..save is one locked step (no model call inside it).
         with interests_lock(self.interests_path):
-            interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
+            interests = InterestSet.load(
+                self.interests_path, default_path=self.default_interests_path, persona_dir=self.interests_path.parent
+            )
             if not interests.interests:
                 return 0
 

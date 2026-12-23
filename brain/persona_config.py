@@ -177,23 +177,23 @@ class PersonaConfig:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, dry_reads: DryRunReads | None = None
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[PersonaConfig, BrainAnomaly | None]:
         """Load with self-healing from .bak rotation if corrupt.
 
         Returns (instance, anomaly_or_None). Missing file → defaults, no anomaly.
-        Corrupt file → restore from .bak1/.bak2/.bak3 or reset (kept under damaged_files/ once a persona folder is passed).
+        Corrupt file → restore from .bak1/.bak2/.bak3 or reset (kept under damaged_files/ of ``persona_dir``).
         With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the read walks the file and its backups and
         records a damaged file in the collector; the anomaly is None.
         """
         res = read_json_result(
-            path, default=_default_persona_config_dict, recover=Recovery.HEAL, dry_reads=dry_reads
+            path, default=_default_persona_config_dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir
         )
         return cls._parse_data(res.data), res.anomaly
 
     @classmethod
-    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> PersonaConfig:
-        instance, anomaly = cls.load_with_anomaly(path, dry_reads=dry_reads)
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> PersonaConfig:
+        instance, anomaly = cls.load_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
         if anomaly is not None:
             logger.warning(
                 "PersonaConfig anomaly detected: %s action=%s file=%s",

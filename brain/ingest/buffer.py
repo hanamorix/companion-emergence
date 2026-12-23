@@ -159,7 +159,7 @@ def read_session(persona_dir: Path, session_id: str) -> list[dict]:
     """Return the turns from a session buffer, skipping malformed lines (a line the JSON parser cannot load stops the read)."""
     # RAISE: compaction rewrites the buffer from this read and ingest advances its cursor on it, so a failed
     # read must raise (as it always did), never look like an empty session.
-    return read_jsonl(_session_path(persona_dir, session_id), recover=Recovery.RAISE)
+    return read_jsonl(_session_path(persona_dir, session_id), recover=Recovery.RAISE, persona_dir=persona_dir)
 
 
 def session_silence_minutes(turns: list[dict]) -> float:
@@ -265,7 +265,9 @@ def write_rolled_to(persona_dir: Path, session_id: str, successor_id: str) -> No
 def read_rolled_to(persona_dir: Path, session_id: str, *, recover: Recovery = Recovery.DEFAULT) -> str | None:
     """Return the successor sid this session rolled over to, or None if absent/malformed. With ``Recovery.RAISE`` a pointer that
     is there and cannot be used raises instead."""
-    data = read_json(_rolled_to_path(persona_dir, session_id), default=dict, recover=recover, expect=dict)
+    data = read_json(
+        _rolled_to_path(persona_dir, session_id), default=dict, recover=recover, expect=dict, persona_dir=persona_dir
+    )
     succ = data.get("successor")
     return succ if isinstance(succ, str) and succ else None
 
@@ -301,7 +303,7 @@ def _backoff_path(persona_dir: Path, session_id: str) -> Path:
 def read_backoff(persona_dir: Path, session_id: str) -> dict | None:
     """Return the backoff state ({failures: int, first_failure_at: str}, plus ``failing_end_ts`` when the failing chunk's end
     was recorded) or None if the file is missing, empty, or malformed."""
-    data = read_json(_backoff_path(persona_dir, session_id), default=dict, expect=dict)
+    data = read_json(_backoff_path(persona_dir, session_id), default=dict, expect=dict, persona_dir=persona_dir)
     if "failures" not in data or "first_failure_at" not in data:
         return None
     try:
@@ -467,7 +469,7 @@ def read_archive(persona_dir: Path, session_id: str) -> list[dict]:
     zero-length trailing segment left by a crash mid-roll)."""
     out: list[dict] = []
     for p in archive_files(persona_dir, session_id):
-        out.extend(read_jsonl(p, recover=Recovery.RAISE))
+        out.extend(read_jsonl(p, recover=Recovery.RAISE, persona_dir=persona_dir))
     return out
 
 
@@ -479,7 +481,7 @@ def read_archive(persona_dir: Path, session_id: str) -> list[dict]:
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _latest_user_ts_in_file(path: Path) -> datetime | None:
+def _latest_user_ts_in_file(path: Path, *, persona_dir: Path | None = None) -> datetime | None:
     """The ``ts`` of the last ``speaker == "user"`` row of one conversation file (the last in file order), or None.
 
     The file is read from its end backwards and the read stops at that row (``iter_jsonl_reversed``), so only a file with no
@@ -487,7 +489,7 @@ def _latest_user_ts_in_file(path: Path) -> datetime | None:
     skipped with a warning and the read goes on backwards. A bad line, including one the JSON parser cannot load, is skipped
     by the reader with its own warning, so it never hides an earlier user row. A file that cannot be read reads as empty
     (the reader warns)."""
-    with closing(iter_jsonl_reversed(path)) as rows:
+    with closing(iter_jsonl_reversed(path, persona_dir=persona_dir)) as rows:
         for row in rows:
             if row.get("speaker") != "user":
                 continue
@@ -502,7 +504,7 @@ def _latest_user_ts_in_file(path: Path) -> datetime | None:
     return None
 
 
-def _latest_user_ts_in_active_files(persona_dir: Path) -> datetime | None:
+def _latest_user_ts_in_active_files(persona_dir: Path, *, read_only: bool = False) -> datetime | None:
     try:
         session_ids = list_active_sessions(persona_dir)
     except OSError:
@@ -516,13 +518,13 @@ def _latest_user_ts_in_active_files(persona_dir: Path) -> datetime | None:
             path = _session_path(persona_dir, session_id)  # the folder exists (it was just listed): nothing is created
         except ValueError:
             continue  # a file name that is not a session id is not a session buffer
-        ts = _latest_user_ts_in_file(path)
+        ts = _latest_user_ts_in_file(path, persona_dir=None if read_only else persona_dir)
         if ts is not None and (latest is None or ts > latest):
             latest = ts
     return latest
 
 
-def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> datetime | None:
+def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str, *, read_only: bool = False) -> datetime | None:
     """The latest user ``ts`` of one archived session: its files from the last backwards, stopping at the first that holds one."""
     try:
         files = archive_files(persona_dir, session_id)
@@ -533,7 +535,7 @@ def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> da
         )
         return None
     for path in reversed(files):
-        ts = _latest_user_ts_in_file(path)
+        ts = _latest_user_ts_in_file(path, persona_dir=None if read_only else persona_dir)
         if ts is not None:
             return ts
     return None
@@ -585,7 +587,7 @@ def archived_files_written_since(persona_dir: Path, since: datetime) -> list[Pat
     return out
 
 
-def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> datetime | None:
+def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None, *, read_only: bool = False) -> datetime | None:
     """The later of ``best`` (the newest user ``ts`` already found, None for none) and the newest archived user ``ts``."""
     # Not ``_archived_conversations_dir``: it creates the folder. A missing folder lists as [].
     folder = persona_dir / "archived_conversations"
@@ -623,13 +625,13 @@ def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> date
     for mtime, session_id in visits:
         if best is not None and best >= mtime:
             break  # no later session can hold a turn newer than the best found, so no further file is opened
-        ts = _latest_user_ts_in_session_archive(persona_dir, session_id)
+        ts = _latest_user_ts_in_session_archive(persona_dir, session_id, read_only=read_only)
         if ts is not None and (best is None or ts > best):
             best = ts
     return best
 
 
-def last_user_turn_ts(persona_dir: Path) -> datetime | None:
+def last_user_turn_ts(persona_dir: Path, *, read_only: bool = False) -> datetime | None:
     """The ``ts`` (aware, UTC) of the user's last turn, from the conversation files, or None when no file holds one.
 
     Every conversation file is read from its end backwards to its last ``speaker == "user"`` row (``_latest_user_ts_in_file``).
@@ -639,8 +641,10 @@ def last_user_turn_ts(persona_dir: Path) -> datetime | None:
     a user turn, the walk ending as soon as the best ``ts`` found (the active one included) is not older than the next
     session's last-file modification time, so the read is bounded with no window constant. The answer is the later of the
     active files' and the archive's newest user ``ts``. A naive ``ts`` means UTC. Reads only: no folder is created.
+    ``read_only`` (a dry run) writes no alarm-log row for a file that cannot be read.
     """
-    return _latest_user_ts_in_archive(persona_dir, _latest_user_ts_in_active_files(persona_dir))
+    best = _latest_user_ts_in_active_files(persona_dir, read_only=read_only)
+    return _latest_user_ts_in_archive(persona_dir, best, read_only=read_only)
 
 
 # --- Archive commit marker (Bug 3: idempotent archive-under-crash-retry) -----
@@ -762,7 +766,7 @@ def acquire_compaction_lock(
     except FileExistsError:
         # Held — decide whether it is stale and reapable.
         reap = False
-        holder = read_json(path, default=dict, expect=dict)  # empty/torn payload (or unreadable): not alive
+        holder = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)  # empty/torn payload (or unreadable): not alive
         try:
             holder_pid = int(holder.get("pid", -1))
         except (TypeError, ValueError):

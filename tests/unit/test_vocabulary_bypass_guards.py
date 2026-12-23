@@ -217,12 +217,12 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the vocabulary repair's path: it reads through `vocabulary_file.repair_and_clean` and every change goes through vocabulary_file",
     ),
-    ("health/vocab_repair.py", "data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir)).data  # a missing file holds no entry"): (
+    ("health/vocab_repair.py", "data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir).data"): (
         1,
         "the placeholder check's read: through the accessor (`vocabulary_file.repair_and_clean`)",
     ),
     ("health/walker.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME)"): (
+    ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME, persona_dir=persona_dir)"): (
         1,
         "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs in any process, through vocabulary_file",
     ),

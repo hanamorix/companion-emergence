@@ -268,11 +268,11 @@ def load_daemon_state(
 
     Returns (state, anomaly).
       - Missing file → (DaemonState(), None) silently (first-ever tick path).
-      - Corrupt JSON → restore from .bak1/.bak2/.bak3 (kept under damaged_files/ once a persona folder is passed); if all
+      - Corrupt JSON → restore from .bak1/.bak2/.bak3 (the damaged copy is kept under damaged_files/); if all
         baks are also corrupt, returns (DaemonState(), anomaly).
     """
     path = persona_dir / _STATE_FILENAME
-    _res = read_json_result(path, default=dict, recover=Recovery.HEAL)
+    _res = read_json_result(path, default=dict, recover=Recovery.HEAL, persona_dir=persona_dir)
     raw_dict, anomaly = _res.data, _res.anomaly
     if not isinstance(raw_dict, dict):
         raw_dict = {}

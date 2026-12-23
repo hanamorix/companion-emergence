@@ -1973,12 +1973,11 @@ def test_heartbeat_corrupt_state_file_self_heals_and_records(tmp_path: Path) -> 
         anomaly_kinds = [a.kind for a in result.anomalies]
         assert "json_parse_error" in anomaly_kinds
 
-        # Audit log entry also has the anomaly
-        log_lines = engine.heartbeat_log_path.read_text().strip().splitlines()
-        entry = json.loads(log_lines[-1])
-        assert "anomalies" in entry
-        assert len(entry["anomalies"]) >= 1
-        assert entry["anomalies"][0]["kind"] == "json_parse_error"
+        # The alarm log has the repair once: the read's own row, and the tick's row leaves it out (B5Q3)
+        entries = [json.loads(line) for line in engine.heartbeat_log_path.read_text().strip().splitlines()]
+        rowed = [a["kind"] for entry in entries for a in entry["anomalies"]]
+        assert rowed == ["json_parse_error"]
+        assert entries[-1]["anomalies"] == []
     finally:
         store.close()
         hebbian.close()
@@ -2137,11 +2136,10 @@ def test_heartbeat_growth_anomaly_surfaces_in_audit_log(tmp_path: Path) -> None:
         assert len(vocab_anomalies) >= 1
         assert vocab_anomalies[0].action == "reset_to_default"
 
-        # Audit log also has it.
+        # The alarm log has it once: the read's own row, and the tick's row leaves it out (B5Q3).
         log_lines = (persona_dir / "heartbeats.log.jsonl").read_text().strip().splitlines()
-        last_entry = json.loads(log_lines[-1])
-        files_in_audit = {a["file"] for a in last_entry["anomalies"]}
-        assert "emotion_vocabulary.json" in files_in_audit
+        rowed = [a["file"] for line in log_lines for a in json.loads(line)["anomalies"]]
+        assert rowed == ["emotion_vocabulary.json"]
     finally:
         store.close()
         hebbian.close()

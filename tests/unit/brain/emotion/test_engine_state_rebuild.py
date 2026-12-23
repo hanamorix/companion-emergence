@@ -186,14 +186,14 @@ def test_no_bridge_her_file_is_read_read_only_for_the_run(tmp_path: Path) -> Non
     assert sorted(p.name for p in tmp_path.iterdir()) == [VOCAB]
 
 
-@pytest.mark.no_base_failure(reason="a pin of the old fault behavior kept: on base a file that was not JSON also left the built-in answer and was not touched")
+@pytest.mark.no_base_failure(reason="a pin of the old fault behavior kept: on base a file that could not be read also left the built-in answer")
 def test_no_bridge_and_an_unreadable_file_leave_the_built_in_answer(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    (tmp_path / VOCAB).write_text("{not json", encoding="utf-8")
+    (tmp_path / VOCAB).mkdir()  # there, and cannot be read
     engine = _engine(tmp_path)
     with caplog.at_level(logging.WARNING):
         assert engine.half_life("joy") == 3.0
         assert engine.half_life("unknown_word") == 14.0
-    assert (tmp_path / VOCAB).read_text(encoding="utf-8") == "{not json"  # read-only: nothing quarantined or reset
+    assert (tmp_path / VOCAB).is_dir()  # nothing quarantined or reset
 
 
 def test_the_bridge_answers_the_lookup_for_a_process_that_keeps_no_copy_and_each_call_asks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -62,22 +62,22 @@ class UserPreferences:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, dry_reads: DryRunReads | None = None
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[UserPreferences, BrainAnomaly | None]:
         """Load with self-healing from .bak rotation if corrupt.
 
         Returns (instance, anomaly_or_None). Missing file → defaults, no anomaly.
-        Corrupt file → restore from .bak1/.bak2/.bak3 or reset (kept under damaged_files/ once a persona folder is passed).
+        Corrupt file → restore from .bak1/.bak2/.bak3 or reset (kept under damaged_files/ of ``persona_dir``).
         With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the read walks and records a damaged file.
         """
         res = read_json_result(
-            path, default=_default_user_preferences_dict, recover=Recovery.HEAL, dry_reads=dry_reads
+            path, default=_default_user_preferences_dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir
         )
         return cls._parse_data(res.data), res.anomaly
 
     @classmethod
-    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None) -> UserPreferences:
-        instance, anomaly = cls.load_with_anomaly(path, dry_reads=dry_reads)
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> UserPreferences:
+        instance, anomaly = cls.load_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
         if anomaly is not None:
             logger.warning(
                 "UserPreferences anomaly detected: %s action=%s file=%s",
@@ -98,7 +98,7 @@ class UserPreferences:
         )
 
 
-def read_raw_keys(path: Path, *, dry_reads: DryRunReads | None = None) -> set[str]:
+def read_raw_keys(path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> set[str]:
     """Return the set of keys explicitly present in user_preferences.json.
 
     Used by HeartbeatConfig.load to distinguish "file omits this field, fall
@@ -109,4 +109,6 @@ def read_raw_keys(path: Path, *, dry_reads: DryRunReads | None = None) -> set[st
     a yes makes) and the keys of the copy the walk read are returned.
     """
     # CONTENT: a missing, corrupt or non-object file is the empty set; an unreadable one still raises.
-    return set(read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict, dry_reads=dry_reads).keys())
+    return set(
+        read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict, dry_reads=dry_reads, persona_dir=persona_dir).keys()
+    )

@@ -221,7 +221,10 @@ def progress_record(
 def read_progress(persona_dir: Path) -> dict[str, Any] | None:
     """The record as written, or None when missing or unreadable as a JSON object (like ``shutdown_progress.read_record``)."""
     try:
-        return read_json(progress_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict) or None
+        record = read_json(
+            progress_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        )
+        return record or None
     except Exception:  # noqa: BLE001 - an unreadable display record is "no record"
         return None
 
@@ -381,7 +384,9 @@ def rebuild_notice_record(*, pid: int, pid_token: str | None, reason: str) -> di
 def read_rebuild_notice(persona_dir: Path) -> dict[str, Any] | None:
     """The notice as written, or None when missing, unreadable as a JSON object, or without a text ``reason``. Never raises."""
     try:
-        record = read_json(rebuild_notice_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict)
+        record = read_json(
+            rebuild_notice_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        )
     except Exception:  # noqa: BLE001 - an unreadable display record is "no notice"
         return None
     reason = record.get("reason")
@@ -514,16 +519,16 @@ def register_command_run(persona_dir: Path) -> None:
     atexit.register(_remove_own_command_run, persona_dir)
 
 
-def _read_command_run(path: Path) -> dict[str, Any] | None:
+def _read_command_run(path: Path, *, persona_dir: Path | None = None) -> dict[str, Any] | None:
     """The record as written; None when its content is not a JSON object (or the file is gone). An I/O fault raises."""
-    return read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict) or None
+    return read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir) or None
 
 
 def _remove_own_command_run(persona_dir: Path) -> None:
     """The ``atexit`` step: delete this process's record, and only a record that names this process (pid and token)."""
     path = command_run_path(persona_dir, process_identity.own_pid())
     try:
-        record = _read_command_run(path)
+        record = _read_command_run(path, persona_dir=persona_dir)
         if isinstance(record, dict) and process_identity.is_own_identity(record.get("pid"), record.get("pid_token")):
             file_ops.delete_file(path)
     except Exception as exc:  # noqa: BLE001 - nothing may raise at interpreter exit
@@ -608,7 +613,7 @@ def live_command_runs(persona_dir: Path) -> list[dict[str, Any]]:
             continue
         path = folder / name
         try:
-            record = _read_command_run(path)
+            record = _read_command_run(path, persona_dir=persona_dir)
         except Exception as exc:  # noqa: BLE001 - an I/O fault: the record may name a live command, so the name pid decides
             warn_throttled(
                 logger,
@@ -1493,9 +1498,9 @@ def _change_file_records(persona_dir: Path, path: Path) -> list[dict]:
       every writer of the file, which 4.1's re-read under the file's own lock exists to stand in for.
     """
     try:
-        lines = list(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True))
+        lines = list(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir))
     except OSError:  # json-io: ok -- 4.6 (the fallback reads what it can and repairs nothing)
-        return [record for _text, record in iter_jsonl_raw(path)]  # a line the parser cannot load is skipped; an I/O failure ends the file there
+        return [record for _text, record in iter_jsonl_raw(path, persona_dir=persona_dir)]  # a line the parser cannot load is skipped; an I/O failure ends the file there
     damaged = [(position, text) for position, (text, record) in enumerate(lines, start=1) if record is None]
     if damaged:
         try:

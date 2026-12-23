@@ -68,7 +68,9 @@ def load_creative_dna(persona_dir: Path) -> dict[str, Any]:
         save_creative_dna(persona_dir, default)
         return default
 
-    _res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL, validate=_validate_schema)
+    _res = read_json_result(
+        path, default=_default_factory, recover=Recovery.HEAL, validate=_validate_schema, persona_dir=persona_dir
+    )
     data, anomaly = _res.data, _res.anomaly
     if anomaly is not None:
         logger.warning(
