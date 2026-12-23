@@ -301,6 +301,7 @@ def test_a_dry_run_that_is_refused_still_names_what_it_read(
 _DATABASE_ROUTES = {mode: argv for mode, (argv, _expected) in _ROUTES.items()} | {"recover": ["recover", "--persona", "bob", "--dry-run"]}
 
 
+@pytest.mark.large_grid(reason="each dry-run command opens its stores by its own path, and a missing database and a missing change log are made by different code", ids=14)
 @pytest.mark.parametrize("held", ["no-databases", "databases-with-no-change-log"])
 @pytest.mark.parametrize("mode", list(_DATABASE_ROUTES))
 def test_a_dry_run_creates_no_database(mode: str, held: str, persona: Path) -> None:

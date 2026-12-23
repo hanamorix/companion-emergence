@@ -184,6 +184,19 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
     ),
     ("health/unreadable.py", "VOCABULARY_FILENAME,"): (1, "the list of saved files' classes (" + _NAME_LIST + ")"),
     ("health/unreadable.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
+    ("health/unreadable.py", "if path.name == VOCABULARY_FILENAME:"): (
+        1,
+        "a yes that puts an older copy over her file clears the heal marker (the name is compared only)",
+    ),
+    ("recovery/engine.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (1, _IMPORT),
+    ("recovery/engine.py", "vocab_heal_marker.clear(vocabulary_path(persona_dir))"): (
+        1,
+        "recover's restores clear the heal marker (the path only finds the marker; her file is not opened)",
+    ),
+    ("recovery/engine.py", "vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked"): (
+        1,
+        "the add-back clears the heal marker (the path only finds the marker; her file is not opened)",
+    ),
     ("cli.py", "VOCABULARY_FILENAME,"): (1, "the walker's file list of `nell health check` (" + _NAME_LIST + ")"),
     ("cli.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
     ("cli.py", "load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)"): (
