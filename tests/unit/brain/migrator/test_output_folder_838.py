@@ -256,7 +256,13 @@ WAS_THERE = ("nothing", "empty", "earlier_output", "kindled_elsewhere", "dot", "
 GOOD_RUNS = [(what, source) for what in WAS_THERE for source in SOURCES]
 
 
-@pytest.mark.parametrize("what,source", GOOD_RUNS, ids=[f"{w}-{s}" for w, s in GOOD_RUNS])
+_AS_BEFORE = pytest.mark.no_base_failure(reason="a new or empty output folder is filled as before")
+
+
+@pytest.mark.parametrize(
+    "what,source",
+    [pytest.param(w, s, marks=[_AS_BEFORE] if w in ("nothing", "empty") else [], id=f"{w}-{s}") for w, s in GOOD_RUNS],
+)
 def test_a_good_run_keeps_what_was_there(tmp_path, monkeypatch, capsys, what, source):
     out = tmp_path / "other-home" / "personas" / "carol"
     out.parent.mkdir(parents=True)
