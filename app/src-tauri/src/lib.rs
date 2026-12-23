@@ -186,9 +186,12 @@ fn parse_app_config_at(path: &std::path::Path) -> Result<AppConfig, String> {
     Ok(cfg)
 }
 
+/// A file that cannot be read or parsed gets one line in the app's log, with the file and the error: it is on none of the
+/// brain's lists, only the window reads it (#838 B33). Accepted edge (P4): the window then goes on without it, so its two
+/// switches are back at their defaults.
 #[tauri::command]
-fn read_app_config() -> Result<AppConfig, String> {
-    parse_app_config_at(&app_config_path()?)
+fn read_app_config(app: tauri::AppHandle) -> Result<AppConfig, String> {
+    parse_app_config_at(&app_config_path()?).inspect_err(|e| brain_update::log_event(&app, "read app_config.json", e))
 }
 
 #[tauri::command]
@@ -729,15 +732,28 @@ fn write_hard_exit_request_at(
         "requested_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string(),
     });
     let text = serde_json::to_string_pretty(&body).map_err(|e| format!("encode request: {}", e))?;
-    let tmp = dir.join(format!("{}.tmp-{}", HARD_EXIT_REQUEST_FILE, std::process::id()));
-    std::fs::write(&tmp, text + "\n").map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    write_request_file(dir, HARD_EXIT_REQUEST_FILE, &text)
+}
+
+/// The shared write for a request the app leaves in a persona folder: `text` and a newline, under a temporary name, then
+/// renamed to `name`, owner-only, so that a reader never sees half a file. A write or a rename that fails takes the temporary
+/// file with it.
+fn write_request_file(dir: &std::path::Path, name: &str, text: &str) -> Result<(), String> {
+    let tmp = dir.join(format!("{}.tmp-{}", name, std::process::id()));
+    let written = std::fs::write(&tmp, format!("{}\n", text))
+        .map_err(|e| format!("write {}: {}", tmp.display(), e))
+        .and_then(|()| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("replace {}: {}", name, e))
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, dir.join(HARD_EXIT_REQUEST_FILE))
-        .map_err(|e| format!("replace {}: {}", HARD_EXIT_REQUEST_FILE, e))
+    written
 }
 
 #[tauri::command]
@@ -747,6 +763,156 @@ fn request_bridge_hard_exit(
     pid_token: Option<String>,
 ) -> Result<(), String> {
     write_hard_exit_request_at(&persona_dir(&persona)?, pid.map(|p| (p, pid_token)))
+}
+
+// ── #838: the damage note (spec 8.5) ──
+//
+// While a database is damaged the bridge is off, so the app reads the note itself (written by
+// brain/health/damage_note.py; the fixture in tests/fixtures/damage_note/ ties the two).
+
+const DAMAGE_NOTE_FILE: &str = "database_damage.json";
+
+/// The shared read for a file the app only reads: None when there is no file.
+fn read_if_present(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the window shows of the damage note.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct DamageNote {
+    /// The damaged databases by name; empty when the note cannot be read.
+    pub databases: Vec<String>,
+}
+
+/// The damage note of a persona folder, or None when there is none. A note that is there but cannot be read or parsed still
+/// counts (spec 8.5), with no database names.
+fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
+    let raw = match read_if_present(&dir.join(DAMAGE_NOTE_FILE)) {
+        Ok(None) => return None,
+        Ok(Some(raw)) => raw,
+        Err(_) => Vec::new(),
+    };
+    let note: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let databases = note
+        .get("databases")
+        .and_then(|v| v.as_array())
+        .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Some(DamageNote { databases })
+}
+
+// ── #838: the window's questions about damaged files (spec 6.5) ──
+//
+// The brain writes the question notice (brain/health/question_notice.py) and carries out the answer files the window
+// writes; tests/fixtures/question_notice/ ties the two.
+
+const QUESTION_NOTICE_FILE: &str = "questions.json";
+const QUESTION_REQUEST_PREFIX: &str = "question_request";
+
+/// What a yes could not do to one file, shown until the user closes it.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct QuestionInfo {
+    pub file: String,
+    pub why: String,
+}
+
+/// Everything about damaged files that the window shows.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct DamageNotices {
+    pub damage: Option<DamageNote>,
+    /// The files to ask about, in one question: may their newest backups be put in their place?
+    pub ask: Vec<String>,
+    pub info: Vec<QuestionInfo>,
+}
+
+/// The shared listing of a folder the app only reads: the names in it, none when it cannot be listed.
+fn names_in(dir: &std::path::Path) -> impl Iterator<Item = String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+}
+
+/// The files the waiting answer files name, as (those with a yes or a no, those with a close).
+fn waiting_answers(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let (mut answered, mut closed) = (Vec::new(), Vec::new());
+    for name in names_in(dir) {
+        if !(name.starts_with(QUESTION_REQUEST_PREFIX) && name.ends_with(".json")) {
+            continue;
+        }
+        let Ok(Some(raw)) = read_if_present(&dir.join(&name)) else { continue };
+        let request: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+        if request["question"] != "replace" {
+            continue;
+        }
+        let into = match request["answer"].as_str() {
+            Some("yes" | "no") => &mut answered,
+            Some("close") => &mut closed,
+            _ => continue,
+        };
+        into.extend(request["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)));
+    }
+    (answered, closed)
+}
+
+/// The notices of a persona folder. A notice that is missing, cannot be read or has another shape asks and tells nothing;
+/// so does an entry with an unknown question or state. A file with an answer waiting is not shown again for it, and while a
+/// damage note names a database that database is not asked about (a note that names none covers every database).
+fn read_damage_notices_at(dir: &std::path::Path) -> DamageNotices {
+    let damage = read_damage_note_at(dir);
+    // Before the notice: the brain writes the notice before it deletes an answer, so an answer not listed here has
+    // already changed what is read below.
+    let (answered, closed) = waiting_answers(dir);
+    let raw = read_if_present(&dir.join(QUESTION_NOTICE_FILE)).ok().flatten().unwrap_or_default();
+    let notice: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let repairing = |file: &str| match &damage {
+        Some(note) if note.databases.is_empty() => file.ends_with(".db"),
+        Some(note) => note.databases.iter().any(|database| database == file),
+        None => false,
+    };
+    let mut ask: Vec<String> = notice["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, entry)| entry["question"] == "replace" && entry["state"] == "ask")
+        .map(|(file, _)| file.clone())
+        .filter(|file| !answered.contains(file) && !repairing(file))
+        .collect();
+    ask.sort();
+    let info = notice["info"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["question"] == "replace")
+        .filter_map(|entry| {
+            let file = entry["file"].as_str()?.to_string();
+            let why = entry["why"].as_str().unwrap_or_default().to_string();
+            (!closed.contains(&file)).then_some(QuestionInfo { file, why })
+        })
+        .collect();
+    DamageNotices { damage, ask, info }
+}
+
+#[tauri::command]
+fn read_damage_note(persona: String) -> Result<DamageNotices, String> {
+    Ok(read_damage_notices_at(&persona_dir(&persona)?))
+}
+
+/// One answer file per button press, named for the time of the press in milliseconds: the only thing the window writes.
+fn write_question_answer_at(dir: &std::path::Path, ms: i64, answer: &str, files: &[String]) -> Result<(), String> {
+    let body = serde_json::json!({ "question": "replace", "answer": answer, "files": files });
+    let name = format!("{}_{:013}.json", QUESTION_REQUEST_PREFIX, ms);
+    write_request_file(dir, &name, &body.to_string())
+}
+
+#[tauri::command]
+fn write_question_answer(persona: String, answer: String, files: Vec<String>) -> Result<(), String> {
+    write_question_answer_at(&persona_dir(&persona)?, chrono::Utc::now().timestamp_millis(), &answer, &files)
 }
 
 /// `nell supervisor status --persona <p> --json` (files and process checks only, no HTTP). A timeout or a failure is
@@ -2328,6 +2494,8 @@ pub fn run() {
             force_restart_bridge,
             read_bridge_shutdown,
             request_bridge_hard_exit,
+            read_damage_note,
+            write_question_answer,
             bridge_status,
             run_init,
             run_migrate,
@@ -3128,6 +3296,167 @@ mod kindled_home_tests {
         assert!(!refused.success);
         assert_eq!(refused.exit_code, 73);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "my own nell");
+    }
+}
+
+#[cfg(test)]
+mod damage_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_note_the_brain_writes_is_read_by_name_and_shape() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("damage_note");
+        assert_eq!(
+            read_damage_note_at(&dir),
+            Some(DamageNote { databases: vec!["memories.db".into(), "hebbian.db".into()] })
+        );
+    }
+
+    #[test]
+    fn no_note_reads_as_none_and_any_note_that_is_there_counts() {
+        // (what is at the note's path, what is read)
+        let nameless = || Some(DamageNote { databases: Vec::new() });
+        let cases: [(Option<&str>, Option<DamageNote>); 5] = [
+            (None, None),
+            (Some("not json"), nameless()),
+            (Some("{}"), nameless()),
+            (Some(r#"{"databases": "memories.db"}"#), nameless()),
+            (
+                Some(r#"{"databases": ["works.db", 7]}"#),
+                Some(DamageNote { databases: vec!["works.db".into()] }),
+            ),
+        ];
+        for (content, expected) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            if let Some(content) = content {
+                std::fs::write(dir.path().join(DAMAGE_NOTE_FILE), content).unwrap();
+            }
+            assert_eq!(read_damage_note_at(dir.path()), expected, "{:?}", content);
+        }
+        // Something at the note's path that cannot be read as a file.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(DAMAGE_NOTE_FILE)).unwrap();
+        assert_eq!(read_damage_note_at(dir.path()), nameless());
+    }
+}
+
+#[cfg(test)]
+mod question_notice_tests {
+    use super::*;
+
+    fn fixtures() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("question_notice")
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn info(file: &str, why: &str) -> QuestionInfo {
+        QuestionInfo { file: file.into(), why: why.into() }
+    }
+
+    #[test]
+    fn the_notice_the_brain_writes_is_read_by_name_and_shape() {
+        assert_eq!(
+            read_damage_notices_at(&fixtures()),
+            DamageNotices {
+                damage: None,
+                ask: strings(&["memories.db", "persona_config.json"]),
+                info: vec![info("interests.json", "it could not be replaced: the disk is full")],
+            }
+        );
+    }
+
+    #[test]
+    fn only_what_stands_to_be_asked_or_told_is_shown() {
+        let notice = r#"{"files": {
+                "a.json": {"question": "replace", "state": "ask"},
+                "b.db": {"question": "replace", "state": "ask"},
+                "c.db": {"question": "replace", "state": "ask"},
+                "d.json": {"question": "replace", "state": "found_once"},
+                "e.json": {"question": "replace", "state": "no"},
+                "f.json": {"question": "replace", "state": "perhaps"},
+                "g.json": {"question": "voice", "state": "ask"},
+                "h.json": "ask"},
+            "info": [{"question": "replace", "file": "i.json", "why": "w"},
+                {"question": "voice", "file": "j.json", "why": "w"}, {"question": "replace"}, 7]}"#;
+        let answer = |answer: &str, file: &str| {
+            format!(r#"{{"question": "replace", "answer": "{answer}", "files": ["{file}"]}}"#)
+        };
+        let all = ["a.json", "b.db", "c.db"];
+        let told = || vec![info("i.json", "w")];
+        // (the notice, the damage note, a waiting file, what is asked, what is told)
+        let cases: Vec<(&str, Option<&str>, Option<(&str, String)>, &[&str], Vec<QuestionInfo>)> = vec![
+            (notice, None, None, &all, told()),
+            // shapes that ask and tell nothing
+            ("not json", None, None, &[], vec![]),
+            ("[]", None, None, &[], vec![]),
+            (r#"{"files": ["a.json"], "info": {"file": "i.json"}}"#, None, None, &[], vec![]),
+            // a damage note
+            (notice, Some(r#"{"databases": ["b.db"]}"#), None, &["a.json", "c.db"], told()),
+            (notice, Some("not json"), None, &["a.json"], told()),
+            // waiting answers
+            (notice, None, Some(("question_request_0000000000001.json", answer("yes", "a.json"))), &["b.db", "c.db"], told()),
+            (notice, None, Some(("question_request_0000000000001.json", answer("no", "a.json"))), &["b.db", "c.db"], told()),
+            (notice, None, Some(("question_request_0000000000001.json", answer("close", "i.json"))), &all, vec![]),
+            // not an answer: a half-written one, one of another question, an unknown answer
+            (notice, None, Some(("question_request_0000000000001.json.tmp-7", answer("yes", "a.json"))), &all, told()),
+            (notice, None, Some(("question_request_0000000000001.json", answer("yes", "a.json").replace("replace", "voice"))), &all, told()),
+            (notice, None, Some(("question_request_0000000000001.json", answer("maybe", "a.json"))), &all, told()),
+        ];
+        for (index, (content, note, waiting, ask, told)) in cases.into_iter().enumerate() {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join(QUESTION_NOTICE_FILE), content).unwrap();
+            if let Some(note) = note {
+                std::fs::write(dir.path().join(DAMAGE_NOTE_FILE), note).unwrap();
+            }
+            if let Some((name, body)) = waiting {
+                std::fs::write(dir.path().join(name), body).unwrap();
+            }
+            let read = read_damage_notices_at(dir.path());
+            assert_eq!(read.ask, strings(ask), "case {index}");
+            assert_eq!(read.info, told, "case {index}");
+        }
+        // No notice, and something at its path that cannot be read as a file.
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(read_damage_notices_at(dir.path()), DamageNotices { damage: None, ask: vec![], info: vec![] });
+        std::fs::create_dir(dir.path().join(QUESTION_NOTICE_FILE)).unwrap();
+        assert_eq!(read_damage_notices_at(dir.path()), DamageNotices { damage: None, ask: vec![], info: vec![] });
+    }
+
+    #[test]
+    fn an_answer_is_written_as_the_brain_reads_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_question_answer_at(dir.path(), 1, "yes", &strings(&["memories.db", "persona_config.json"])).unwrap();
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["question_request_0000000000001.json"]);
+        let json = |path: std::path::PathBuf| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        assert_eq!(json(dir.path().join(&names[0])), json(fixtures().join("answer.json")));
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_put_in_place_leaves_no_temporary_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("question_request_0000000000001.json")).unwrap();
+        assert!(write_question_answer_at(dir.path(), 1, "yes", &strings(&["memories.db"])).is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["question_request_0000000000001.json"]);
     }
 }
 

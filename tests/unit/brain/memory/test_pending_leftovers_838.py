@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import logging
+import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,21 +21,13 @@ import pytest
 from brain import dev_constants
 from brain.emotion import nudge_scale_fix
 from brain.engines.consolidation import Decision, UnusableClassifierReply, run_consolidation
-from brain.health import unreadable
-from brain.health.jsonl_nul_repair import run_jsonl_nul_repair
+from brain.health import sidecar_sweep, unreadable
 from brain.health.sidecar_sweep import sweep_stale_sidecars
-from brain.health.unreadable import leftover_path, queue_leftovers, run_unreadable_pass
+from brain.health.unreadable import queue_leftovers, run_unreadable_pass
 from brain.memory import pending as pending_module
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
-from brain.utils import file_ops, unreadable_marks
-
-
-@pytest.fixture(autouse=True)
-def _clean_marks():
-    yield
-    for path in unreadable_marks.noted():
-        unreadable_marks.forget(path)
+from brain.utils import damaged_files, file_ops
 
 
 class Faults:
@@ -60,15 +53,17 @@ class Faults:
             real_replace(src, dst)
 
         def delete(path):
-            if any(Path(path).name.startswith(name) for name in self.no_delete):
+            name = Path(path).name
+            if "damaged_files" in Path(path).parts and any(name == n or name.startswith(f"{n}.") for n in self.no_delete):
                 raise PermissionError(13, "held", str(path))
             real_delete(path)
 
         monkeypatch.setattr(builtins, "open", guarded)
         monkeypatch.setattr(io, "open", guarded)
         monkeypatch.setattr(unreadable, "replace_file", replace)
-        monkeypatch.setattr(file_ops, "replace_file", replace)
+        monkeypatch.setattr(damaged_files, "replace_file", replace)
         monkeypatch.setattr(file_ops, "delete_file", delete)
+        monkeypatch.setattr(sidecar_sweep, "delete_file", delete)
 
     def lock(self, path: Path) -> None:
         self.inodes.add(path.stat().st_ino)
@@ -115,8 +110,17 @@ def _stored(store: MemoryStore) -> list[str]:
     return sorted(m.content for m in store.list_by_type("dream"))
 
 
+STAMP = "2026-12-01T00-00-00Z"
+
+
 def _leftovers(persona: Path) -> list[Path]:
-    return sorted(p for p in persona.iterdir() if ".unreadable-" in p.name)
+    """The queue files in ``damaged_files/``."""
+    return sorted(persona.glob("damaged_files/pending_candidates*"))
+
+
+def _aside(persona: Path, live: Path) -> Path:
+    """Move a queue file into ``damaged_files/``, as a fault would."""
+    return damaged_files.move_aside(live, persona, STAMP, flat=True)
 
 
 def _claimed_batch(queue: PendingQueue) -> None:
@@ -136,7 +140,8 @@ def _reported(persona: Path) -> set[str]:
 
 
 @pytest.mark.parametrize("met_by", ["write", "gate"])
-def test_an_unreadable_queue_file_is_renamed_beside_the_queue_and_taken_in_once_it_reads(persona, store, faults, met_by):
+@pytest.mark.parametrize("end", ["reads again after 13 days", "cleaned up after 14 days"])
+def test_an_unreadable_queue_file_goes_to_damaged_files_and_is_taken_in_or_cleaned_up(persona, store, faults, met_by, end):
     queue = PendingQueue(persona)
     _add(queue, "old orchard")
     faults.lock(queue.path)
@@ -145,18 +150,23 @@ def test_an_unreadable_queue_file_is_renamed_beside_the_queue_and_taken_in_once_
         assert not queue.path.exists()
     _add(queue, "new nettle")
 
-    (leftover,) = _leftovers(persona)
+    (moved,) = _leftovers(persona)
+    assert moved.name.startswith(f"{queue.path.name}.") and moved.parent == persona / "damaged_files"
     _gate(store, persona)
-    sweep_stale_sidecars(persona, now=datetime.now(UTC) + timedelta(days=400))
+    sweep_stale_sidecars(persona, now=datetime.now(UTC) + timedelta(days=13))
 
     assert _stored(store) == ["new nettle"]
-    assert leftover.exists() and leftover.name in _reported(persona)
-    assert leftover in run_unreadable_pass(persona)
+    assert moved.exists() and moved.name in _reported(persona)
+    assert run_unreadable_pass(persona) == []  # reported, not offered for replacement
 
+    if end.startswith("cleaned"):
+        sweep_stale_sidecars(persona, now=datetime.now(UTC) + timedelta(days=15))
+        assert not moved.exists()
     faults.clear()
     _gate(store, persona)
+    _gate(store, persona)
 
-    assert _stored(store) == ["new nettle", "old orchard"]
+    assert _stored(store) == (["new nettle"] if end.startswith("cleaned") else ["new nettle", "old orchard"])
     assert _leftovers(persona) == []
 
 
@@ -170,8 +180,9 @@ def test_the_processing_file_and_its_marks_are_set_aside_and_come_back_together(
     _gate(store, persona)
 
     assert _stored(store) == ["cedar cones"]
-    assert len(queue_leftovers(queue.processing_path)) == 1
-    assert queue_leftovers(queue.processing_path).keys() == queue_leftovers(queue.settled_path).keys()
+    (processing,) = queue_leftovers(queue.processing_path)
+    stamp = processing.name.removeprefix(f"{queue.processing_path.name}.")
+    assert [mark.name for mark in queue_leftovers(queue.settled_path)] == [f"{queue.settled_path.name}.{stamp}"]
 
     faults.clear()
     _gate(store, persona)
@@ -180,12 +191,10 @@ def test_the_processing_file_and_its_marks_are_set_aside_and_come_back_together(
     assert _leftovers(persona) == []
 
 
-@pytest.mark.parametrize("moved", ["processing_path", "settled_path"])
-def test_a_stop_between_the_two_renames_is_finished_before_anything_is_promoted(persona, store, moved):
+def test_a_stop_between_the_two_moves_is_finished_before_anything_is_promoted(persona, store):
     queue = PendingQueue(persona)
     _claimed_batch(queue)
-    live = getattr(queue, moved)
-    live.replace(leftover_path(live, "20261201T000000Z-aaaa"))
+    _aside(persona, queue.processing_path)
 
     queue.scale_up_small_making_candidates(store)  # the next start runs before the next gate run
     _gate(store, persona)
@@ -225,8 +234,7 @@ def test_a_pair_that_cannot_be_renamed_fails_the_gate_run_and_keeps_every_claime
     queue = PendingQueue(persona)
     _claimed_batch(queue)
     if half_moved:
-        live = getattr(queue, half_moved)
-        live.replace(leftover_path(live, "20261201T000000Z-aaaa"))
+        _aside(persona, getattr(queue, half_moved))
     if locked:
         faults.lock(getattr(queue, locked))
     faults.no_rename.add(getattr(queue, held).name)
@@ -272,14 +280,14 @@ def test_a_set_aside_file_that_cannot_be_deleted_is_not_worked_on(persona, store
     faults.lock(live)
     _gate(store, persona)
     faults.clear()
-    faults.no_delete.add(live.name + ".unreadable-")
+    faults.no_delete.add(live.name)
     _add(queue, "cedar cones")
 
     _gate(store, persona)
     _gate(store, persona)
 
     assert _stored(store) == ["cedar cones"]
-    assert any(p.name.startswith(live.name) for p in _leftovers(persona))
+    assert any(p.name.startswith(f"{live.name}.") for p in _leftovers(persona))
     faults.clear()
     _gate(store, persona)
     assert _stored(store) == ["bravo boats", "cedar cones"]
@@ -325,7 +333,7 @@ def test_a_full_disk_renames_nothing(persona, monkeypatch):
 def test_a_stop_before_the_delete_leaves_the_entries_to_their_file_until_it_goes(persona, store, faults, monkeypatch):
     queue = PendingQueue(persona)
     _add(queue, "bravo boats")
-    queue.path.replace(leftover_path(queue.path, "20261201T000000Z-aaaa"))
+    _aside(persona, queue.path)
 
     def stop(path):
         raise SystemExit("stopped")
@@ -349,7 +357,7 @@ def test_an_entry_whose_id_is_already_in_the_database_does_not_stop_the_run(pers
     stored = _mem("old orchard")
     store.create(stored)
     queue.enqueue(replace(stored, content="another text entirely"), source="dream")  # the database refuses the id
-    queue.path.replace(leftover_path(queue.path, "20261201T000000Z-aaaa"))
+    _aside(persona, queue.path)
     _add(queue, "new nettle")
 
     _gate(store, persona)
@@ -402,6 +410,122 @@ def test_an_entry_that_cannot_be_set_aside_waits_alone_and_the_ones_behind_it_ar
     assert _stored(store).count("cedar cones") == 1 and not queue.processing_path.exists()
 
 
+_P, _S = "pending_candidates.processing.jsonl", "pending_candidates.settled.jsonl"
+
+
+@pytest.mark.parametrize(
+    ("unreadable_half", "undeletable", "moved", "stays", "stored"),
+    [
+        (None, None, "pair", [_P, _S], ["bravo boats"]),
+        (None, None, "pair, taken name", [_P, _S], ["bravo boats"]),
+        ("processing_path", None, "pair", [], []),
+        ("settled_path", None, "pair", [], []),
+        ("settled_path", _P, "pair", [_P, _S], []),
+        ("processing_path", _S, "pair", [_S], []),
+        (None, None, "marks alone", [], []),
+    ],
+    ids=["reads", "reads-taken-name", "entries-unreadable", "marks-unreadable", "entries-held", "marks-held", "marks-alone"],
+)
+def test_the_clean_up_takes_a_set_aside_pair_as_one(persona, store, faults, unreadable_half, undeletable, moved, stays, stored):
+    queue = PendingQueue(persona)
+    _claimed_batch(queue)
+    _add(queue, "old orchard")
+    alone = _aside(persona, queue.path)  # same date, not part of the pair
+    faults.lock(alone)
+    if unreadable_half:
+        faults.lock(getattr(queue, unreadable_half))
+    if moved != "marks alone":
+        entries = _aside(persona, queue.processing_path)
+        if moved.endswith("taken name"):
+            entries.rename(entries.with_name(f"{entries.name}-1"))
+    else:
+        queue.processing_path.unlink()
+    _aside(persona, queue.settled_path)
+    if undeletable:
+        faults.no_delete.add(f"{undeletable}.{STAMP}")
+    _add(queue, "later larch")  # a later batch, looked at after the pair: a failed delete must not spare it
+    queue.path.rename(queue.processing_path)
+    faults.lock(queue.processing_path)
+    damaged_files.move_aside(queue.processing_path, persona, "2026-12-01T00-00-01Z", flat=True)
+
+    sweep_stale_sidecars(persona, now=datetime(2026, 12, 16, tzinfo=UTC))
+
+    assert [p.name.partition(f".{STAMP}")[0] for p in _leftovers(persona)] == stays
+    faults.clear()
+    if not unreadable_half:
+        _gate(store, persona)
+        _gate(store, persona)
+        assert _stored(store) == stored and _leftovers(persona) == []
+
+
+def test_a_set_aside_file_with_no_readable_date_is_left_by_the_clean_up_and_still_taken_in(persona, store, faults):
+    queue = PendingQueue(persona)
+    _add(queue, "bravo boats")
+    undated = _aside(persona, queue.path)
+    undated = undated.rename(undated.with_name(f"{queue.path.name}.someday"))
+    faults.lock(undated)
+
+    sweep_stale_sidecars(persona, now=datetime.now(UTC) + timedelta(days=400))
+
+    assert undated.exists()
+    faults.clear()
+    _gate(store, persona)
+    assert _stored(store) == ["bravo boats"] and _leftovers(persona) == []
+
+
+def _unlistable(monkeypatch, folder: Path) -> None:
+    real = os.listdir
+
+    def listdir(path="."):
+        if Path(path) == folder:
+            raise PermissionError(13, "denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+
+
+@pytest.mark.parametrize("folder", ["damaged_files/2026-12-01T00-00-00Z", "damaged_files"])
+def test_only_damaged_files_itself_unlistable_stops_the_gate_run(persona, store, monkeypatch, folder):
+    queue = PendingQueue(persona)
+    _add(queue, "old orchard")
+    _aside(persona, queue.path)
+    _add(queue, "new nettle")
+    (persona / "damaged_files" / STAMP).mkdir()
+    with monkeypatch.context() as broken:
+        _unlistable(broken, persona / folder)
+        if folder == "damaged_files":
+            before = queue.path.read_bytes()
+            with pytest.raises(PermissionError):
+                _gate(store, persona)
+            assert _stored(store) == [] and queue.path.read_bytes() == before and "damaged_files" in _reported(persona)
+        else:
+            _gate(store, persona)
+            assert _stored(store) == ["new nettle", "old orchard"]
+
+    _gate(store, persona)
+
+    assert _stored(store) == ["new nettle", "old orchard"]
+
+
+@pytest.mark.parametrize("where", ["set aside", "live"])
+def test_a_claim_id_of_the_wrong_type_does_not_stop_the_gate_run(persona, store, where):
+    queue = PendingQueue(persona)
+    _claimed_batch(queue)
+    bravo = json.loads(queue.processing_path.read_text().splitlines()[1])
+    odd = {**bravo, "id": "odd", "content": "cedar cones", "_claim_id": ["x"]}
+    with queue.processing_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(odd) + "\n")
+    with queue.settled_path.open("a", encoding="utf-8") as fh:
+        fh.write('{"id": {"a": 1}}\n')
+    if where == "set aside":
+        _aside(persona, queue.processing_path)
+        _aside(persona, queue.settled_path)
+
+    _gate(store, persona)
+
+    assert _stored(store) == ["bravo boats", "cedar cones"]
+
+
 def _making(feelings: dict[str, float]) -> Memory:
     return Memory.create_new(content="a small song", memory_type="making", domain="interior", emotions=feelings)
 
@@ -435,7 +559,7 @@ def test_a_waiting_making_is_scaled_exactly_once(persona, store, faults, feeling
     entry = None
     for step in steps.split():
         if step == "aside":
-            queue.path.replace(leftover_path(queue.path, "20261201T000000Z-aaaa"))
+            _aside(persona, queue.path)
         elif step == "lock":
             faults.lock(queue.path)
         elif step == "unlock":
@@ -466,12 +590,3 @@ def test_the_gate_promotes_a_making_the_start_up_fix_skipped_at_its_new_size(per
     assert row._stored_emotions == pytest.approx({"pride": 1.2}) and row._stored_score == pytest.approx(1.2)
     (line,) = [r.getMessage() for r in caplog.records if "claimed candidate" in r.getMessage()]
     assert making.id in line
-
-
-def test_the_damaged_line_pass_leaves_a_set_aside_file_alone(persona):
-    leftover = leftover_path(persona / "pending_candidates.jsonl", "20261201T000000Z-aaaa")
-    leftover.write_bytes(b"not json\n")
-
-    run_jsonl_nul_repair(persona)
-
-    assert leftover.read_bytes() == b"not json\n"

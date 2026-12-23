@@ -12,7 +12,7 @@ import pytest
 from brain import tunables
 from brain.health import unreadable
 from brain.tunables_migration import migrate_legacy_json
-from brain.utils import atomic_write, unreadable_marks
+from brain.utils import atomic_write
 
 _FILE = "tunables.toml"
 _COPY = "tunables.toml.bak1"
@@ -26,8 +26,6 @@ def home(tmp_path, monkeypatch):
     tunables.register("area.added", 1, description="A thing.")
     yield tmp_path
     tunables._reset_for_tests()
-    for path in unreadable_marks.noted():
-        unreadable_marks.forget(path)
 
 
 def _start() -> None:

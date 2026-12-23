@@ -1,0 +1,56 @@
+// The damage note as the window reads it (#838 spec 8.5).
+
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+import { invoke } from "@tauri-apps/api/core";
+import { damageNoticeMessage, databaseWarnings, readDamageNote, readDamageNotices } from "./damageNote";
+
+const mockInvoke = vi.mocked(invoke);
+
+beforeEach(() => {
+  mockInvoke.mockReset();
+});
+
+describe("readDamageNotices", () => {
+  const full = { damage: { databases: ["works.db"] }, ask: ["soul.json"], info: [{ file: "a.json", why: "w" }] };
+  const none = { damage: null, ask: [], info: [] };
+
+  it.each([
+    ["everything", async () => full, full],
+    ["a note that names nothing", async () => ({ ...none, damage: { databases: [] } }), { ...none, damage: { databases: [] } }],
+    ["nothing", async () => none, none],
+    ["an answer that is not the notices", async () => ({ success: true }), none],
+    ["no answer", async () => undefined, none],
+    [
+      "a call that fails",
+      async () => {
+        throw "command read_damage_note not found";
+      },
+      none,
+    ],
+  ])("%s", async (_name, answer, expected) => {
+    mockInvoke.mockImplementation(answer);
+    await expect(readDamageNotices("alice")).resolves.toEqual(expected);
+    await expect(readDamageNote("alice")).resolves.toEqual(expected.damage);
+    expect(mockInvoke).toHaveBeenCalledWith("read_damage_note", { persona: "alice" });
+  });
+});
+
+describe("databaseWarnings", () => {
+  it.each([
+    [["soul.json"], 0],
+    [["works/works.db"], 1],
+    [["soul.json", "hebbian.db"], 2],
+  ])("%j carries %i sentences", (files, count) => {
+    expect(databaseWarnings(files)).toHaveLength(count);
+  });
+});
+
+describe("damageNoticeMessage", () => {
+  it("names the damaged databases, and reads without names", () => {
+    expect(damageNoticeMessage({ databases: ["memories.db", "hebbian.db"] })).toContain("memories.db, hebbian.db");
+    expect(damageNoticeMessage({ databases: [] })).toMatch(/repair is under way\.$/);
+  });
+});

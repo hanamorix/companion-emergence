@@ -10,7 +10,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { fetchHealth, resetBridgeCredentialCache } from "./bridge";
 import { alongside, waitForHealth, type EngineProgressCallback } from "./lib/engineProgress";
-import { HEALTH_WAIT_MS } from "./lib/requestTimeout";
+import { HEALTH_WAIT_MS, STATUS_POLL_MS } from "./lib/requestTimeout";
+import { readDamageNote } from "./lib/damageNote";
 import { errString } from "./lib/errString";
 
 export interface AppConfig {
@@ -118,6 +119,17 @@ async function awaitStartedBridge(persona: string, onProgress?: EngineProgressCa
   return waitForHealth(persona, () => fetchHealth(persona), HEALTH_WAIT_MS, onProgress); // each request is bounded
 }
 
+/** Return once the bridge answers; throw `failure` (the start's error) when it does not. While the damage note exists only
+ *  the note is read, with no time limit: the repair waits without one, removes the note and then starts the bridge (#838
+ *  spec 8.7). The note is read again after a wait that failed, so damage found during it is waited for too. */
+async function awaitBridgeAfter(persona: string, failure: unknown, onProgress?: EngineProgressCallback): Promise<void> {
+  for (;;) {
+    while (await readDamageNote(persona)) await new Promise<void>((r) => setTimeout(r, STATUS_POLL_MS));
+    if (await awaitStartedBridge(persona, onProgress)) return;
+    if (!(await readDamageNote(persona))) throw failure;
+  }
+}
+
 /**
  * Start the persona's bridge (`nell supervisor start`, which waits for /health). With `onProgress`, the engine's start-up
  * progress (its first rebuild, the scale update) is read every few seconds while that blocking call runs and handed to the
@@ -128,10 +140,11 @@ export async function ensureBridgeRunning(persona: string, onProgress?: EnginePr
   try {
     await alongside(persona, onProgress, () => invoke("ensure_bridge_running", { persona }));
   } catch (e) {
-    // A start already under way (exit 2) is not a failure: wait for that bridge instead (review R2-M1).
-    if (START_UNDER_WAY.test(errString(e))) {
-      if (await awaitStartedBridge(persona, onProgress)) return;
-      throw e;
+    // A start already under way (exit 2, review R2-M1), or one that found a damaged database (#838 spec 8.5), is not a
+    // failure: wait for that bridge instead.
+    if (START_UNDER_WAY.test(errString(e)) || (await readDamageNote(persona))) {
+      await awaitBridgeAfter(persona, e, onProgress);
+      return;
     }
     // Browser dev mode — Tauri's invoke is undefined. Treat as a no-op
     // and assume the bridge is already running externally; the next

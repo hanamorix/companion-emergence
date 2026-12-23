@@ -1,10 +1,12 @@
 """A saved file whose bytes cannot be read (#838 spec 2.3, 2.4): the one list of what each file is, and the rule.
 
-An I/O fault is not damage: no read moves, resets or overwrites anything. The reads note the path (``utils.unreadable_marks``) and
-:func:`run_unreadable_pass`, part of the maintenance job, reads it once more. Only if it still cannot be read does the file's class
-decide:
+An I/O fault is not damage: no read moves, resets or overwrites anything. The reads note the path in the question notice
+(``brain.health.question_notice``) and :func:`run_unreadable_pass`, run at each bridge start and as part of the maintenance job,
+reads it once more. Only if it still cannot be read does the file's class decide:
 
-* ``OFFER``: losing it is losing data. The app never puts anything over it; the path is returned for the replace offer (6.5).
+* ``OFFER``: losing it is losing data. Nothing is put over it without a yes (6.5, build answer B29): a persona's file with a
+  valid backup becomes a question in the notice, and only an answer file saying yes replaces it (:func:`answer_requests`). The
+  other classes act at a maintenance pass only, never at a start.
 * ``RESTORE`` and ``CLASS_C``: the newest valid backup is put over it without asking; with none it is reported and left.
 * ``REBUILD``: the newest valid backup, else it is moved aside, so that the next read finds it missing and takes its default or
   rebuilds it.
@@ -12,14 +14,26 @@ decide:
 * ``LEAVE``: the engine's own files (its owner repairs them) and the live process records.
 
 The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
-write or the gate run that meets the fault renames the file beside the queue at once (:func:`move_queue_aside`) and goes on with a
-fresh one. Such a leftover keeps every byte, is taken in by the queue's own code once it reads, and is never deleted by age.
+write or the gate run that meets the fault moves the file straight into ``damaged_files/``, under its own name with the date
+behind it (:func:`move_queue_aside`), and goes on with a fresh one. The queue's own code takes it in from there once it reads;
+one that still cannot be read after 14 days is deleted by the clean-up (owner S159).
 
 A path in no list is left as it is and reported. The lists are 2.4's placements; ``CLASS_C`` is apart from ``RESTORE`` only because
 2.4 places them differently. Patterns are relative to the persona folder (to the home for ``HOME_FILES``), ``*`` within one name.
 
 Accepted edge (#838 2.3, P4): a backup is checked by its file kind (JSON parses, every JSON line is an object, a gzip stream
-decompresses, TOML parses), not by the loader's own validator; a backup of the wrong shape is judged by the next read's heal.
+decompresses, TOML parses, text is UTF-8 with no NUL, a blob hashes to its name, a database passes its integrity check), not by
+the loader's own validator; a backup of the wrong shape is judged by the next read's heal.
+
+Accepted edges of the replace offer (#838 6.5, P4):
+
+* a single linked file, or a file in a linked folder, is never asked about, and where it would be restored, rebuilt or
+  moved aside without asking it is only reported too: nothing is changed through a link (B33; the app makes no such link
+  itself). A persona folder or app home that is itself reached through a link is no linked file;
+* a file of no persona (the home's) is never asked about: the settings file keeps its own notice and question (not built), and
+  where another home file's kept copy would go is not settled;
+* the link key has no second copy yet, so it is never asked about;
+* a database another program only holds is not one that cannot be read.
 """
 
 from __future__ import annotations
@@ -27,9 +41,9 @@ from __future__ import annotations
 import contextlib
 import enum
 import gzip
+import hashlib
 import logging
 import sqlite3
-import uuid
 import zlib
 from collections.abc import Sequence
 from contextlib import closing
@@ -39,18 +53,22 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
-from brain.health.anomaly import AnomalyAction, BrainAnomaly
+from brain.health import damage_note, question_notice
+from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
+from brain.health.backup_zip import read_member
+from brain.health.blob_repair import name_sha
 from brain.health.integrity_retry import TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
-from brain.health.json_io import BadContentError, parse_json_bytes
+from brain.health.json_io import BadContentError, Recovery, parse_json_bytes, read_json
 from brain.health.jsonl_reader import classify_line
-from brain.health.report import report_anomaly, report_io_fault
+from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.paths import get_home
-from brain.utils import toml_io, unreadable_marks
+from brain.utils import toml_io
 from brain.utils.atomic_write import save_bytes_atomic
-from brain.utils.damaged_files import link_aside, move_aside, relative_to_persona
-from brain.utils.file_lock import file_lock
+from brain.utils.damaged_files import link_aside, move_aside, queue_file_of, relative_to_persona
+from brain.utils.file_lock import file_lock, locked_within
 from brain.utils.file_ops import (
     delete_file,
+    is_link,
     list_dir,
     open_read,
     read_bytes_stat,
@@ -58,8 +76,14 @@ from brain.utils.file_ops import (
     stat_path,
 )
 from brain.utils.log_throttle import warn_throttled
-from brain.utils.sqlite_open import open_copy_source
-from brain.utils.time import _filename_safe_timestamp
+from brain.utils.sqlite_open import (
+    check_database_file,
+    database_copy_path,
+    is_lock_error,
+    open_copy_source,
+    stored_counter,
+)
+from brain.utils.time import _filename_safe_timestamp, iso_utc, parse_iso_utc
 from brain.works.location import WORKS_DB_FILENAME
 
 logger = logging.getLogger(__name__)
@@ -90,6 +114,8 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "bridge_hard_exit_request.json",
             "command_runs/*.json",
             dev_constants.DAMAGE_NOTE_FILENAME,  # it counts as present while unreadable; only the repair changes it (8.5)
+            dev_constants.QUESTION_NOTICE_FILENAME,
+            f"{dev_constants.QUESTION_REQUEST_PREFIX}*.json",  # the window's answers, not yet carried out
         ),
     ),
     (
@@ -132,11 +158,9 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "consolidation_archive.jsonl",
             "pending_candidates*.jsonl",  # queued memories and writes that nothing can make again
             "pending_writes/*.json",
-            "initiate_candidates.jsonl",  # the queue of reach-outs not yet reviewed
+            dev_constants.OUTREACH_QUEUE_FILENAME,  # the queue of reach-outs not yet reviewed
             "monologue_digest.jsonl",  # the Feed's inner-monologue entries
             "consolidation_quarantine.jsonl",  # the only copy of the candidates the gate set aside
-            "pending_candidates*.jsonl.unreadable-*",  # queue files renamed aside, not yet taken in (move_queue_aside)
-            "initiate_candidates.jsonl.unreadable-*",
         ),
     ),
     (
@@ -233,8 +257,11 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
     ),
 )
 
+#: ``app_config.json`` is on no list, a named exception (B33): only the app window reads it, so this pass never sees it. The
+#: window logs a failed read and goes on with its defaults.
 HOME_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
-    (FileClass.OFFER, ("tunables.toml", "tunables.json", "app_config.json")),
+    (FileClass.LEAVE, (dev_constants.QUESTION_NOTICE_FILENAME,)),
+    (FileClass.OFFER, ("tunables.toml", "tunables.json")),
     (
         FileClass.RESET,
         (
@@ -260,15 +287,23 @@ def classify(relative: str, *, home: bool = False) -> FileClass | None:
     return None
 
 
-def run_unreadable_pass(persona_dir: Path) -> list[Path]:
-    """Read each noted file of ``persona_dir`` (and of the home) once more and apply its class (2.3) to the ones that still cannot
-    be read; the data-loss files among them are returned, for the replace offer to take up. One file's failure never stops the rest.
+def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Path]:
+    """One look: carry out the waiting answers, then read each noted file of ``persona_dir`` (and of the home) once more. A file
+    that reads again or is gone leaves its notice; the data-loss files that still cannot be read are returned. At a start
+    (``at_start``) every "no" is asked again, and no file is touched without a yes. One file's failure never stops the rest.
     """
     persona_dir = Path(persona_dir)
+    try:
+        failed = answer_requests(persona_dir, at_start=at_start)
+    except Exception:  # an answer that cannot be carried out must not stop the look
+        logger.exception("the answers of %s could not be carried out", persona_dir)
+        failed = set()
+    if at_start:
+        _ask_again(persona_dir, failed)
     offers: list[Path] = []
-    for path in unreadable_marks.noted():
+    for path in question_notice.noted(persona_dir):
         try:
-            if _handle(persona_dir, path):
+            if _handle(persona_dir, path, at_start):
                 offers.append(path)
         except Exception as exc:  # one file must not stop the pass for the others
             logger.exception("unreadable pass: %s", path)
@@ -276,7 +311,239 @@ def run_unreadable_pass(persona_dir: Path) -> list[Path]:
     return offers
 
 
-def _handle(persona_dir: Path, path: Path) -> bool:
+def start_look(persona_dir: Path, *, marked_within_s: float | None = None) -> bool:
+    """The look of a bridge start, before anything reads the kindled's files or opens a store; True when it was made. With
+    ``marked_within_s`` (the bridge a start command starts) a mark that command left within that time means it has looked
+    already: the two make one look. Never raises: a start goes on."""
+    persona_dir = Path(persona_dir)
+    try:
+        if marked_within_s is not None and _take_mark(persona_dir, marked_within_s):
+            return False
+        run_unreadable_pass(persona_dir, at_start=True)
+    except Exception:  # noqa: BLE001 - a look never stops a start
+        logger.exception("the look at the question notice failed for %s", persona_dir)
+        return False
+    return True
+
+
+def mark_looked(persona_dir: Path) -> None:
+    """Left by a start command just before it starts the bridge, after its own look. Never raises.
+
+    Accepted edge (#838 6.5, P4): a start whose bridge never comes leaves the mark, and a bridge started another way within the
+    readiness window skips its look once."""
+    try:
+        question_notice.update(Path(persona_dir), lambda data: data.__setitem__("looked_at", iso_utc(datetime.now(UTC))))
+    except (OSError, ValueError) as exc:
+        logger.warning("could not mark the look of %s (%s)", persona_dir, exc)
+
+
+def _take_mark(persona_dir: Path, within_s: float) -> bool:
+    stamps: list[object] = []
+    question_notice.update(persona_dir, lambda data: stamps.append(data.pop("looked_at", None)))
+    try:
+        age = (datetime.now(UTC) - parse_iso_utc(str(stamps[0]))).total_seconds()
+    except ValueError:
+        return False
+    return 0 <= age <= within_s
+
+
+def _ask_again(persona_dir: Path, failed: set[str]) -> None:
+    """At a start every "no" becomes a question again, except one a yes of this start could not settle."""
+
+    def change(data: dict) -> None:
+        for name, entry in data["files"].items():
+            if entry.get("state") == question_notice.NO and name not in failed:
+                entry["state"] = question_notice.ASK
+
+    question_notice.update(persona_dir, change)
+
+
+def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
+    """Carry out the waiting answers (spec 6.5); the files a yes could not settle are returned. Only a file the notice asks about
+    ("ask") is acted on. A yes reads each file once more and leaves one that reads; the others are replaced by the newest valid
+    backup, the databases last, through the damage note (at a start the start itself then finds it; a running bridge stops).
+    An answer file is deleted only after it was carried out, so one an app was killed in the middle of is carried out again.
+    """
+    persona_dir = Path(persona_dir)
+    waiting = question_notice.requests(persona_dir)
+    if not waiting:
+        return set()
+    answers: dict[str, str] = {}
+    closed: set[str] = set()
+    for _path, request in waiting:
+        for name in (n for n in request["files"] if isinstance(n, str)):
+            if request["answer"] == "close":
+                closed.add(name)
+            else:
+                answers[name] = request["answer"]
+    listed = question_notice.read(persona_dir)["files"]
+    answers = {name: a for name, a in answers.items() if listed.get(name, {}).get("state") == question_notice.ASK}
+    refused = {name for name, answer in answers.items() if answer == "no"}
+
+    def settle(data: dict) -> None:
+        for name in refused:
+            if name in data["files"]:
+                data["files"][name]["state"] = question_notice.NO
+        data["info"] = [entry for entry in data["info"] if entry.get("file") not in closed]
+
+    question_notice.update(persona_dir, settle)
+    for name in sorted(refused):
+        _record_answer(persona_dir, name, "no")
+
+    failed: set[str] = set()
+    databases: list[str] = []
+    for name in sorted(n for n, answer in answers.items() if answer == "yes" and classify(n) is FileClass.OFFER):
+        path = persona_dir / name
+        if name.endswith(".db"):
+            databases.append(name)
+            continue
+        try:
+            why = _restore(persona_dir, path, FileClass.OFFER, wait=True)
+        except Exception as exc:  # one file must not hold the other answers, or be asked about for ever
+            logger.exception("the replacement of %s failed", path)
+            why = f"it could not be replaced: {exc}"  # wording: owner, end of build
+        if why is not None:
+            _could_not(persona_dir, name, why)
+            failed.add(name)
+        _record_answer(persona_dir, name, "yes")
+    stop = _note_databases(persona_dir, databases, failed)
+    try:
+        for path, _request in waiting:
+            delete_file(path)
+    finally:  # the note is written: an answer that cannot be deleted must not keep the app from stopping
+        if stop and not at_start:
+            from brain.bridge import stop_everything
+
+            stop_everything.stop_for_damage(persona_dir, stop, "replace offer")  # does not return when this is the bridge
+    return failed
+
+
+def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> list[str]:
+    """Write the damage note for the databases a yes was given for; the databases it names (empty: none). One that reads again is
+    left, one with no valid copy could not be settled. The note is the durable record of the yes: once it is written the entries
+    go, before the app is stopped."""
+    wanted: dict[str, list[str]] = {}
+    for name in names:
+        path = persona_dir / name
+        if read_fault(path) is None:
+            question_notice.forget(path, persona_dir)
+        elif _database_copies_ok(persona_dir, damage_note.databases_to_note(name)):
+            wanted[name] = damage_note.databases_to_note(name)
+        else:
+            _could_not(persona_dir, name, "it has no valid copy")  # wording: owner, end of build
+            failed.add(name)
+        _record_answer(persona_dir, name, "yes")
+    noted = sorted({database for group in wanted.values() for database in group})
+    if not noted:
+        return []
+    try:
+        if not damage_note.write_note_once(persona_dir, noted, "replace offer"):
+            # a note was there already: only the databases it names are repaired by it
+            covered = set(damage_note.noted_databases(persona_dir))
+            for name in [n for n, group in wanted.items() if not set(group) <= covered]:
+                _could_not(persona_dir, name, "another database is being repaired")  # wording: owner, end of build
+                failed.add(name)
+                del wanted[name]
+            noted = sorted({database for group in wanted.values() for database in group})
+    except (OSError, ValueError) as exc:
+        for name in wanted:
+            _could_not(persona_dir, name, f"the damage note could not be written: {exc}")  # wording: owner, end of build
+            failed.add(name)
+        return []
+    for database in noted:
+        question_notice.forget(persona_dir / database, persona_dir)
+    return noted
+
+
+def _could_not(persona_dir: Path, name: str, why: str) -> None:
+    """A yes that could not settle its file counts as "no", and an information entry says what failed and why."""
+
+    def change(data: dict) -> None:
+        if name in data["files"]:
+            data["files"][name]["state"] = question_notice.NO
+        entry = {"question": question_notice.REPLACE, "file": name, "why": why, "at": iso_utc(datetime.now(UTC))}
+        data["info"] = [other for other in data["info"] if other.get("file") != name] + [entry]
+
+    question_notice.update(persona_dir, change)
+
+
+def _record(persona_dir: Path, name: str, action: AnomalyAction, detail: str) -> None:
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=name.rsplit("/", 1)[-1],
+            kind="io_fault",
+            action=action,
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=detail,
+        ),
+    )
+
+
+def _record_answer(persona_dir: Path, name: str, answer: str) -> None:
+    _record(persona_dir, name, "replace_answered", f"the user answered {answer}")  # wording: owner, end of build
+
+
+def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
+    """Make the listed file a question (it has a valid backup) or take the question back; a "no" stays."""
+    made: list[str] = []
+
+    def change(data: dict) -> None:
+        entry = data["files"].get(name)
+        if entry is None or entry.get("state") == question_notice.NO:
+            return
+        state = question_notice.ASK if askable else question_notice.FOUND_ONCE
+        if askable and entry.get("state") != state:
+            made.append(name)
+        entry["state"] = state
+
+    question_notice.update(persona_dir, change)
+    if made:
+        _record(persona_dir, name, "replace_offered", "the user is asked to replace it")  # wording: owner, end of build
+
+
+def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool:
+    if path.name.endswith(".db"):
+        return _database_copies_ok(persona_dir, damage_note.databases_to_note(relative))
+    try:
+        return _newest_valid_backup(persona_dir, path) is not None
+    except OSError as exc:
+        _report(persona_dir, path, exc)
+        return False
+
+
+def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
+    """Whether each of ``names`` has a copy a restore could use (spec 6.5, 8.3): it passes the integrity check, and for the pair
+    the pair record's size and counter match both copies."""
+    record: dict = {}
+    try:
+        if len(names) > 1:
+            record = read_json(
+                persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME,
+                default=dict,
+                recover=Recovery.HEAL,
+                expect=dict,
+                persona_dir=persona_dir,
+            )
+        for name in names:
+            copy = database_copy_path(persona_dir / name)
+            found = stat_path(copy)
+            if found is None:
+                return False
+            check_database_file(copy, caller="replace offer")
+            if len(names) > 1:
+                entry = record.get(name)
+                if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy)):
+                    return False
+    except (sqlite3.Error, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 spec 6.5: no usable copy, so no question
+        logger.warning("a copy of %s cannot be used (%s)", names, exc)
+        return False
+    return True
+
+
+def _handle(persona_dir: Path, path: Path, at_start: bool) -> bool:
     """Apply the rule to one noted path; True when it is a data-loss file that still cannot be read."""
     home = linked = False
     try:
@@ -293,20 +560,30 @@ def _handle(persona_dir: Path, path: Path) -> bool:
             home = True
     file_class = classify(relative, home=home)
     if home and file_class is None:
-        return False  # another persona's file, or one this pass does not know: left noted for its own pass
+        return False  # one this pass does not know: left noted
+    # A database the damage note names is the repair's, not a question (B29).
+    if not home and relative.endswith(".db") and damage_note.note_exists(persona_dir):
+        if relative in (damage_note.noted_databases(persona_dir) or [relative]):
+            question_notice.forget(path, persona_dir)
+            return False
     if not path.is_symlink():
         fault = read_fault(path)
         if fault is None:
-            unreadable_marks.forget(path)
+            question_notice.forget(path, persona_dir)
             return False
     else:
         fault = OSError(f"{path} is a link; it is not followed or replaced")  # reported, never touched
         if path.exists() and read_fault(path) is None:
-            unreadable_marks.forget(path)
+            question_notice.forget(path, persona_dir)
             return False
+    if file_class is FileClass.OFFER and not home:
+        askable = not linked and not path.is_symlink() and _has_backup(persona_dir, path, relative)
+        _set_question(persona_dir, relative, askable)
     if file_class in (None, FileClass.LEAVE, FileClass.OFFER) or path.is_symlink() or linked:
         _report(persona_dir, path, fault)
         return file_class is FileClass.OFFER
+    if at_start:
+        return False
     if file_class is FileClass.RESET:
         _reset(path)
     else:
@@ -322,7 +599,7 @@ def _database_fault(path: Path) -> OSError | None:
         with closing(open_copy_source(path)) as conn:
             conn.execute("PRAGMA quick_check").fetchall()
     except sqlite3.OperationalError as exc:
-        if any(marker in str(exc).lower() for marker in TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS):
+        if not is_lock_error(exc) and any(marker in str(exc).lower() for marker in TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS):
             return OSError(str(exc))
     except sqlite3.DatabaseError:
         return None
@@ -348,7 +625,7 @@ def read_fault(path: Path) -> OSError | None:
 
 
 def _report(persona_dir: Path, path: Path, exc: BaseException) -> None:
-    """One throttled alarm-log row for a persona's file (6.1); the app log for a file of no persona. The path stays noted."""
+    """One throttled alarm-log row for a persona's file (6.1); the app log for a file of no persona."""
     try:
         if not path.is_relative_to(persona_dir):
             relative_to_persona(persona_dir, path)
@@ -360,33 +637,56 @@ def _report(persona_dir: Path, path: Path, exc: BaseException) -> None:
 
 def _newest_valid_backup(persona_dir: Path, path: Path) -> tuple[bytes, AnomalyAction, int] | None:
     """(bytes, the action that names the copy, its mode) of the newest copy of ``path`` that reads and passes its kind's check:
-    ``.bak1``.. then the daily copy (7.7). None when there is none. A copy that is there and cannot be read RAISES: an older copy
-    must not stand in for it, and the file must not be taken for one with no backup."""
+    ``.bak1``.. then the daily copy (7.7), then for a conversation file or an upload its member of the backup zip (7.8, 7.9).
+    None when there is none. A copy that is there and cannot be read RAISES: an older copy must not stand in for it, and the file
+    must not be taken for one with no backup."""
     chain: list[tuple[Path, AnomalyAction]] = [
         (path.with_name(f"{path.name}.bak{i}"), f"restored_from_bak{i}")  # type: ignore[misc]
         for i in range(1, dev_constants.BACKUP_COPIES + 1)
     ]
     try:
-        daily = persona_dir / dev_constants.BACKUPS_DIRNAME / relative_to_persona(persona_dir, path)
+        relative: Path | None = relative_to_persona(persona_dir, path)
     except ValueError:
-        pass  # a file of no persona (the home's ``tunables.toml``) has no daily copy
+        relative = None  # a file of no persona (the home's ``tunables.toml``) has no daily copy
     else:
-        chain.append((daily, "restored_from_copy"))
+        chain.append((persona_dir / dev_constants.BACKUPS_DIRNAME / relative, "restored_from_copy"))
     for copy, action in chain:
         found = stat_path(copy)
         if found is None:
             continue
         data, _sig = read_bytes_stat(copy)
-        if _valid(path.name, data):
+        if _valid(path, data):
             return data, action, found.mode
-    return None
+    # only a file directly in such a folder is in its zip (not the poison folder below the conversations)
+    zip_name = None if relative is None or len(relative.parts) != 2 else _ZIPS.get(relative.parts[0])
+    if zip_name is None:
+        return None
+    data = read_member(
+        persona_dir / dev_constants.BACKUPS_DIRNAME / zip_name, relative.as_posix(), check=lambda member: _valid(path, member)
+    )
+    found = stat_path(path)
+    return None if data is None or found is None else (data, "restored_from_copy", found.mode)
 
 
-def _valid(name: str, data: bytes) -> bool:
-    """Whether ``data`` is a valid copy of the file ``name`` (spec 2.2). An empty copy, or a kind with no check here, is not."""
+#: The backup zip that holds the copies of the files of a folder (7.8, 7.9).
+_ZIPS = {
+    "active_conversations": dev_constants.CONVERSATIONS_BACKUP_ZIP,
+    "archived_conversations": dev_constants.CONVERSATIONS_BACKUP_ZIP,
+    "images": dev_constants.UPLOADS_BACKUP_ZIP,
+    "files": dev_constants.UPLOADS_BACKUP_ZIP,
+}
+
+
+def _valid(path: Path, data: bytes) -> bool:
+    """Whether ``data`` is a valid copy of the file ``path`` (spec 2.2). An empty copy, or a kind with no check here, is not."""
     if not data:
         return False
+    name = path.name
+    if _ZIPS.get(path.parent.name) == dev_constants.UPLOADS_BACKUP_ZIP:  # an upload is named by its content
+        return hashlib.sha256(data).hexdigest() == name_sha(path)
     try:
+        if name.endswith(".md"):
+            return "\x00" not in data.decode("utf-8")
         if name.endswith(".gz"):
             data, name = gzip.decompress(data), name[: -len(".gz")]
         if name.endswith(".jsonl"):
@@ -397,30 +697,40 @@ def _valid(name: str, data: bytes) -> bool:
             return True
         if name.endswith(".toml"):
             return toml_io.result_from_bytes(data, Path(name)).outcome == "ok"
-    except (BadContentError, OSError, EOFError, zlib.error):
+    except (BadContentError, OSError, EOFError, zlib.error, UnicodeDecodeError):
         return False
     return False
 
 
-def _restore(persona_dir: Path, path: Path, file_class: FileClass) -> None:
-    """RESTORE, CLASS_C and REBUILD. Under the locks the file's writers take (``<name>.lock`` for an appender, then
-    ``<name>.heal.lock`` for a whole-file save), without waiting: a busy file is left for the next pass. The file is read once more
-    inside the locks, and its stat key is checked again just before anything changes."""
-    with file_lock(path, blocking=False) as appends:
-        if not appends:
-            return
-        with file_lock(path.with_name(path.name + ".heal"), blocking=False) as saves:
-            if not saves:
-                return
+def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool = False) -> str | None:
+    """RESTORE, CLASS_C, REBUILD, and OFFER on a yes. Under the locks the file's writers take (``<name>.lock`` for an appender,
+    then ``<name>.heal.lock`` for a whole-file save). Without ``wait`` a busy file is left for the next pass; with it the locks
+    are waited for a bounded time (a stuck holder must not hang a start) and ``LockTimeoutError`` is raised. The file is read
+    once more inside the locks, and its stat key is checked again just before anything changes. The reason when nothing could be
+    put over it."""
+    heal = path.with_name(path.name + ".heal")
+    if wait:
+        bound = dev_constants.SETTINGS_FILE_LOCK_WAIT_S  # the bound a bridge start already waits for a settings lock
+        with locked_within(path, bound), locked_within(heal, bound):
             done = _replace(persona_dir, path, file_class)
+    else:
+        with file_lock(path, blocking=False) as appends:
+            if not appends:
+                return None
+            with file_lock(heal, blocking=False) as saves:
+                if not saves:
+                    return None
+                done = _replace(persona_dir, path, file_class)
+    if done == _CHANGED:
+        return "it changed while it was being replaced"  # wording: owner, end of build
     if done is None:
-        return
+        return None
     # Outside the locks: the alarm log may be the very file, and its append takes that lock.
     action, kept, fault = done
     if action is None:
         _report(persona_dir, path, fault)
-        return
-    unreadable_marks.forget(path)
+        return f"it could not be replaced: {fault}"  # wording: owner, end of build
+    question_notice.forget(path, persona_dir)
     report_anomaly(
         persona_dir,
         BrainAnomaly(
@@ -433,15 +743,19 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass) -> None:
             detail=str(fault),
         ),
     )
+    return None
 
 
-def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[AnomalyAction | None, Path, OSError] | None:
-    """The change itself, locks held. None: the file reads again, or changed, so nothing is done. A None action: nothing could be
-    put over it, the live file is as it was."""
+_CHANGED = "changed"
+
+
+def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[AnomalyAction | None, Path, OSError] | str | None:
+    """The change itself, locks held. None: the file reads again, so nothing is done. ``_CHANGED``: it changed meanwhile, so
+    nothing is done. A None action: nothing could be put over it, the live file is as it was."""
     before = stat_path(path)
     fault = read_fault(path)
     if before is None or fault is None:
-        unreadable_marks.forget(path)
+        question_notice.forget(path, persona_dir)
         return None
     kept, replaced = None, False
     try:
@@ -450,13 +764,13 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
             return None, path, fault
         stamp = _filename_safe_timestamp(datetime.now(UTC))
         if _changed(path, before.key):
-            return None
+            return _CHANGED
         if backup is None:
             return "reset_to_default", move_aside(path, persona_dir, stamp), fault
         data, action, mode = backup
         kept = link_aside(path, persona_dir, stamp)  # the unreadable bytes stay, and the live path is never absent
         if _changed(path, before.key):
-            return None
+            return _CHANGED
         save_bytes_atomic(path, data, mode=mode)
         replaced = True
     except OSError as exc:
@@ -479,40 +793,42 @@ def _reset(path: Path) -> None:
             return
         delete_file(path)
     logger.warning("%s could not be read and was reset to its default", path)
-    unreadable_marks.forget(path)
+    question_notice.forget(path)
 
 
-#: Between a queue file's name and the tag of the rename that set it aside. The result ends neither in ``.jsonl`` nor in
-#: ``.jsonl.N``, so the passes that read or clean the persona folder leave it alone.
-QUEUE_LEFTOVER = ".unreadable-"
+def queue_leftovers(live: Path) -> list[Path]:
+    """The files moved into ``damaged_files/`` from the queue file ``live``, oldest date first. Only ``damaged_files/`` itself
+    is listed. When it cannot be, one alarm row names it and the error is raised: read as empty, it could hide half of a pair.
 
-
-def leftover_path(live: Path, tag: str) -> Path:
-    """The name ``live`` gets when it is set aside under ``tag``."""
-    return live.with_name(f"{live.name}{QUEUE_LEFTOVER}{tag}")
-
-
-def queue_leftovers(live: Path) -> dict[str, Path]:
-    """The files set aside from the queue file ``live``, by tag. A tag starts with its time, so sorted tags are oldest first."""
-    prefix = live.name + QUEUE_LEFTOVER
-    return {name[len(prefix) :]: live.parent / name for name in list_dir(live.parent) if name.startswith(prefix)}
+    Accepted edge (#838 2.3, P4): while ``damaged_files/`` cannot be listed, every gate run and outreach review stops and tries
+    again next time (the two small jobs that run with the review stand still with it). No memory is lost; no message is
+    reviewed or sent, and once 6 wait, new ones of some kinds are refused, as always at 6. The app makes this folder itself,
+    and no such case has been reported."""
+    folder = live.parent / dev_constants.DAMAGED_FILES_DIRNAME
+    with reporting_io_fault(live.parent, folder):
+        names = list_dir(folder)
+    found = [(queued[1], folder / name) for name in names if (queued := queue_file_of(name)) and queued[0] == live.name]
+    return [path for _date, path in sorted(found)]
 
 
 def move_queue_aside(persona_dir: Path, files: Sequence[Path]) -> bool:
-    """Set queue files that belong together aside, under one tag, when any of them cannot be read (2.3). The caller holds the
-    queue's lock. True: nothing unreadable is left under a live name. False: a rename failed (reported), and the ones already
-    renamed are renamed back where that works."""
+    """Move queue files that belong together into ``damaged_files/``, under one date, when any of them cannot be read (2.3).
+    The caller holds the queue's lock. True: nothing unreadable is left under a live name. False: a move failed (reported), and
+    the ones already moved are moved back where that works."""
     faults = {path: fault for path in files if (fault := read_fault(path)) is not None}
     if not faults:
         return True
-    tag = f"{_filename_safe_timestamp(datetime.now(UTC))}-{uuid.uuid4().hex[:8]}"
+    if any(is_link(path) for path in files):  # B33: a move would turn the user's link into a plain file
+        for path, fault in faults.items():
+            report_io_fault(persona_dir, path, fault)
+        return False
+    stamp = _filename_safe_timestamp(datetime.now(UTC))
     moved: list[tuple[Path, Path]] = []
     for path in files:
         if stat_path(path) is None:
             continue
-        aside = leftover_path(path, tag)
         try:
-            replace_file(path, aside)  # atomic-write: ok -- a rename of a whole file, nothing is written
+            aside = move_aside(path, persona_dir, stamp, flat=True)
         except OSError as exc:
             report_io_fault(persona_dir, path, exc)
             for live, gone in moved:

@@ -1,0 +1,81 @@
+/**
+ * What the window shows of damaged files (#838 spec 6.5, 8.5): the damage note while a database is repaired, the question
+ * whether backups may be put over files that cannot be read, and what a yes could not do. The bridge may be off (it is
+ * during a repair, and it cannot start on some unreadable files), so the app reads the persona folder through Rust
+ * (`read_damage_note`), and an answer is a file it leaves there for the brain.
+ *
+ * Its own module, not bridge.ts: appConfig.ts and the components read it, and it asks no bridge.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+
+export interface DamageNote {
+  /** The damaged databases by name; empty when the note cannot be read. */
+  databases: string[];
+}
+
+export interface DamageNotices {
+  damage: DamageNote | null;
+  /** The files to ask about, in one question. */
+  ask: string[];
+  info: { file: string; why: string }[];
+}
+
+export const NO_NOTICES: DamageNotices = { damage: null, ask: [], info: [] };
+
+/** The notices. A call that fails or answers something else (browser dev) is none: nothing is shown or asked. */
+export async function readDamageNotices(persona: string): Promise<DamageNotices> {
+  try {
+    const read = await invoke<DamageNotices>("read_damage_note", { persona });
+    return {
+      damage: Array.isArray(read?.damage?.databases) ? read.damage : null,
+      ask: Array.isArray(read?.ask) ? read.ask : [],
+      info: Array.isArray(read?.info) ? read.info : [],
+    };
+  } catch {
+    return NO_NOTICES;
+  }
+}
+
+/** The damage note, or null when there is none. */
+export async function readDamageNote(persona: string): Promise<DamageNote | null> {
+  return (await readDamageNotices(persona)).damage;
+}
+
+/** Leave one answer for the brain: yes or no for exactly the files shown, or close for an information entry. */
+export async function answerQuestion(persona: string, answer: "yes" | "no" | "close", files: string[]): Promise<void> {
+  await invoke("write_question_answer", { persona, answer, files });
+}
+
+/** PLACEHOLDER WORDING (#838, I10): the question, the database sentences, an information entry, an answer that was not saved,
+ *  and the buttons Yes, No and Close. */
+export function questionMessage(files: string[]): string {
+  return `[placeholder] ${files.length} file(s) cannot be read. Put the newest backup of each in its place?`;
+}
+
+/** The sentences a question carries when a database is on its list; a yes stops the app for the repair. */
+export function databaseWarnings(files: string[]): string[] {
+  const warnings: string[] = [];
+  if (files.some((file) => file.endsWith(".db"))) {
+    warnings.push("[placeholder] Yes stops the app while a database is repaired.");
+  }
+  if (files.some((file) => file === "memories.db" || file === "hebbian.db")) {
+    warnings.push("[placeholder] memories.db and hebbian.db are put back together.");
+  }
+  return warnings;
+}
+
+export function infoMessage({ file, why }: { file: string; why: string }): string {
+  return `[placeholder] ${file}: ${why}`;
+}
+
+/** What a box says when its answer could not be saved, with the reason the write gave. */
+export function unsavedMessage(reason: string): string {
+  return `[placeholder] The answer could not be saved: ${reason}`;
+}
+
+/** PLACEHOLDER WORDING (#838, I10): the owner writes the text at the end of the build. */
+export function damageNoticeMessage(note: DamageNote): string {
+  const names = note.databases.length > 0 ? `: ${note.databases.join(", ")}` : "";
+  return `[placeholder] A database repair is under way${names}.`;
+}

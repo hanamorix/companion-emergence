@@ -1,8 +1,9 @@
 """One golden fixture set for the watcher files and `status --json` (C48).
 
 tests/fixtures/bridge_watcher_files/ holds the progress record, the hard-exit request, the stop intent (pending and
-committed) and `nell supervisor status --json`. The Python writers' output must equal them; the Rust and TypeScript
-readers parse the same files in CI. A format change is made here and in every reader together.
+committed) and `nell supervisor status --json`; tests/fixtures/damage_note/ holds the damage note, and
+tests/fixtures/question_notice/ the question notice with the answer file the app writes. The Python writers' output must equal
+them; the Rust and TypeScript readers parse the same files in CI. A format change is made here and in every reader together.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import pytest
 from brain import process_identity
 from brain.bridge import daemon, shutdown_progress, state_file
 from brain.emotion import engine_files
+from brain.health import damage_note, question_notice, unreadable
 
 FIX = Path(__file__).resolve().parents[3] / "fixtures" / "bridge_watcher_files"
 TOKEN = "linux:0b9c2f4e-1111-2222-3333-444455556666:4242:123456"
@@ -22,6 +24,43 @@ TOKEN = "linux:0b9c2f4e-1111-2222-3333-444455556666:4242:123456"
 
 def _fixture(name: str) -> dict:
     return json.loads((FIX / name).read_text(encoding="utf-8"))
+
+
+def test_the_damage_note_the_app_reads_matches_the_fixture(tmp_path):
+    """The app's Rust reader reads tests/fixtures/damage_note/ (#838 spec 8.5); the file name and shape are the brain's."""
+    assert damage_note.write_note_once(tmp_path, ["memories.db", "hebbian.db"], "hourly copy")
+    written = damage_note.note_path(tmp_path)
+    rec = json.loads(written.read_text(encoding="utf-8"))
+    fixture = json.loads((FIX.parent / "damage_note" / written.name).read_text(encoding="utf-8"))
+    assert rec | {"found_at": fixture["found_at"]} == fixture
+
+
+def test_the_question_notice_and_answer_the_app_shares_match_the_fixtures(tmp_path, monkeypatch):
+    """The app's Rust code reads questions.json and writes an answer file equal to answer.json (#838 spec 6.5); the notice is
+    the brain's own writing and the answer is one the brain carries out."""
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    persona = tmp_path / "personas" / "bob"
+    persona.mkdir(parents=True)
+    shared = FIX.parent / "question_notice"
+    notice = json.loads((shared / "questions.json").read_text(encoding="utf-8"))
+    for name in notice["files"]:
+        question_notice.note(persona / name)
+    for name in ("interests.json", "memories.db", "persona_config.json"):
+        unreadable._set_question(persona, name, True)
+    unreadable._could_not(persona, "interests.json", "it could not be replaced: the disk is full")
+    written = question_notice.read(persona)
+    written["info"][0]["at"] = notice["info"][0]["at"]
+    assert written == notice
+
+    answer = json.loads((shared / "answer.json").read_text(encoding="utf-8"))
+    request = persona / "question_request_0000000000001.json"
+    for reply in ("no", "close"):
+        files = answer["files"] if reply == "no" else ["interests.json"]
+        request.write_text(json.dumps(answer | {"answer": reply, "files": files}), encoding="utf-8")
+        unreadable.answer_requests(persona)
+        assert not request.exists()
+    after = question_notice.read(persona)
+    assert [after["files"][name]["state"] for name in answer["files"]] == ["no", "no"] and after["info"] == []
 
 
 def test_progress_record_matches_the_fixture(tmp_path):

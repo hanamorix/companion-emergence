@@ -14,11 +14,17 @@ Three families accumulate in the persona folder and nothing reaped them (the fir
   state file quarantined beside the original by the heal of an earlier version (a heal now keeps its damaged copy under
   ``damaged_files/``, below). Only a copy at the persona root, by modified time.
 
-* ``damaged_files/<stamp>/`` — the folder of everything a repair kept aside (#838, spec 5.1 to 5.3). One subfolder per
+* ``damaged_files/<stamp>/`` — what a repair kept aside (#838, spec 5.1 to 5.3). One subfolder per
   repair event, dated by its NAME (the stamp), never by a file's modified time: a hard link, a ``copystat`` copy and a
   rename keep the damaged file's old time, so a modified-time rule would delete a file just set aside. A subfolder is
   deleted whole when its date is more than ``MAX_AGE_DAYS`` before ``now``; a name that is not a stamp, or a stamp dated
   ahead of ``now``, is left alone and logged.
+
+* ``damaged_files/<queue file>.<stamp>`` — a queue file that could not be read (#838 2.3), waiting to be taken in. Dated by
+  the stamp in its name in the same way; a ``.processing`` file and the ``.settled`` of the same stamp are one. Past
+  ``MAX_AGE_DAYS`` they are left while the entries file is there and every file of them reads, so that the next take-in gets
+  them; otherwise the entries are deleted first and the marks after, and a delete that fails stops there (entries without
+  their marks would be worked on a second time). Marks alone are deleted (owner S159).
 
 Both older families are forensic residue with a shelf life. Live ``<file>.lock`` sidecars
 are NOT touched: ``brain.utils.file_lock`` documents that removing them
@@ -36,7 +42,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from brain import dev_constants
-from brain.utils.file_ops import delete_tree, list_dir, stat_path
+from brain.health.unreadable import read_fault
+from brain.utils.damaged_files import queue_file_of
+from brain.utils.file_ops import delete_file, delete_tree, list_dir, stat_path
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import lenient_utc, parse_filename_safe_timestamp
 
@@ -47,14 +55,30 @@ MAX_AGE_DAYS = 14
 _PATTERNS = ("*.lock.stale-*", "*.corrupt-*")
 
 
-def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: float) -> list[Path]:
-    """Delete the stamp folders of ``persona_dir/damaged_files`` dated more than ``max_age_days`` before ``now``. Returns the
-    folders removed. Never raises: one folder's failure is logged and the next is tried.
+def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:
+    """Whether ``stamp``, the date of ``entry``, is more than ``max_age_days`` before ``now``. A date that cannot be read, or
+    one ahead of ``now``, is not: it is logged."""
+    try:
+        age = now - parse_filename_safe_timestamp(stamp)
+    except ValueError:
+        warn_throttled(logger, f"sidecar_sweep:damaged_files:{entry.name}", "sidecar sweep: the date in the name of %s is not a stamp; left alone", entry, exc_info=False)
+        return False
+    if age < timedelta(0):
+        warn_throttled(logger, f"sidecar_sweep:damaged_files:{entry.name}", "sidecar sweep: %s is dated ahead of the clock; left alone", entry, exc_info=False)
+    return age > timedelta(days=max_age_days)
 
-    Accepted edges (#838 5.3, P4): a folder dated ahead of ``now`` (a clock set ahead and later corrected) is not older than
-    14 days, so it stays, logged, until the real clock is more than 14 days past its stamp (no cap: it would be an invented
-    constant, and the cost is disk held for a kept-aside set, no loss). A symlinked stamp folder is refused by ``delete_tree``
-    and left in place, logged. A naive ``now`` is read as UTC (``lenient_utc``)."""
+
+def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: float) -> list[Path]:
+    """Delete what in ``persona_dir/damaged_files`` is dated more than ``max_age_days`` before ``now``: the stamp folders, and
+    the queue files that cannot be read any more (module docstring). Returns what was removed. Never raises: one failure is
+    logged and the next is tried.
+
+    Accepted edges (#838 5.3, P4): a date ahead of ``now`` (a clock set ahead and later corrected) is not older than 14 days,
+    so it stays, logged, until the real clock is more than 14 days past it (no cap: it would be an invented constant, and the
+    cost is disk held for a kept-aside set, no loss). A symlinked stamp folder is refused by ``delete_tree`` and left in place,
+    logged. A queue file whose date cannot be read stays too. So does one that reads but that the take-in can never empty or
+    delete, and what waits on it waits with it: its memories are not made permanent, and the messages taken in from it are not
+    sent and still count toward the 6 that may wait. A naive ``now`` is read as UTC (``lenient_utc``)."""
     now_utc = lenient_utc(now)
     if now_utc is None:
         return []
@@ -65,27 +89,40 @@ def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: floa
         warn_throttled(logger, f"sidecar_sweep:damaged_files:{persona_dir}", "sidecar sweep: could not list %s: %s", folder, exc, exc_info=False)
         return []
     removed: list[Path] = []
+    # The queue files, the marks of a batch with its entries. Told apart by name, before any stat: a file whose stat fails must
+    # not drop out of its pair and leave the marks to look alone.
+    queued: dict[tuple[str, str], list[tuple[bool, Path]]] = {}
     for name in names:
         entry = folder / name
+        if (found := queue_file_of(name)) is not None:
+            live, stamp = found
+            marks = live == dev_constants.PENDING_SETTLED_FILENAME
+            batch = dev_constants.PENDING_PROCESSING_FILENAME if marks else live
+            queued.setdefault((stamp, batch), []).append((marks, entry))
+            continue
         try:
             st = stat_path(entry)
-            if st is None or not st.is_dir:
+            if st is None or not st.is_dir or not _expired(entry, name, now_utc, max_age_days):
                 continue  # only folders are stamp folders
-            try:
-                dated = parse_filename_safe_timestamp(name)
-            except ValueError:
-                warn_throttled(logger, f"sidecar_sweep:damaged_files:{name}", "sidecar sweep: %s is not a stamp folder name; left alone", entry, exc_info=False)
-                continue
-            age = now_utc - dated
-            if age <= timedelta(days=max_age_days):
-                if age < timedelta(0):
-                    warn_throttled(logger, f"sidecar_sweep:damaged_files:{name}", "sidecar sweep: %s is dated ahead of the clock; left alone", entry, exc_info=False)
-                continue
             delete_tree(entry)
             removed.append(entry)
-            logger.info("sidecar sweep: removed kept-aside folder %s (%s old)", entry, age)
+            logger.info("sidecar sweep: removed kept-aside folder %s", entry)
         except (OSError, ValueError) as exc:
             warn_throttled(logger, f"sidecar_sweep:damaged_files:{name}", "sidecar sweep: could not remove %s: %s", entry, exc, exc_info=False)
+    for (stamp, _batch), files in queued.items():
+        files.sort()  # the entries ahead of their marks
+        if not _expired(files[0][1], stamp, now_utc, max_age_days):
+            continue
+        if not files[0][0] and all(read_fault(path) is None for _marks, path in files):
+            continue  # the next take-in gets them
+        for _marks, path in files:
+            try:
+                delete_file(path)
+            except OSError as exc:
+                warn_throttled(logger, f"sidecar_sweep:damaged_files:{path.name}", "sidecar sweep: could not remove %s: %s", path, exc, exc_info=False)
+                break
+            removed.append(path)
+            logger.info("sidecar sweep: removed set-aside queue file %s", path)
     return removed
 
 
@@ -93,7 +130,7 @@ def sweep_stale_sidecars(
     persona_dir: Path, *, now: datetime, max_age_days: float = MAX_AGE_DAYS
 ) -> list[Path]:
     """Delete stale-lock archives and corruption quarantines older than
-    ``max_age_days`` (by mtime), and the stamp folders of ``damaged_files/`` older than
+    ``max_age_days`` (by mtime), and from ``damaged_files/`` the stamp folders and unreadable queue files older than
     ``max_age_days`` (by their name's date). Returns the paths removed. Never raises."""
     if not persona_dir.is_dir():
         return []

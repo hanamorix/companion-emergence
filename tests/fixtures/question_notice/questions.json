@@ -1,0 +1,16 @@
+{
+  "files": {
+    "interests.json": {"question": "replace", "state": "no"},
+    "memories.db": {"question": "replace", "state": "ask"},
+    "persona_config.json": {"question": "replace", "state": "ask"},
+    "soul.json": {"question": "replace", "state": "found_once"}
+  },
+  "info": [
+    {
+      "question": "replace",
+      "file": "interests.json",
+      "why": "it could not be replaced: the disk is full",
+      "at": "2026-12-23T10:00:00+00:00"
+    }
+  ]
+}

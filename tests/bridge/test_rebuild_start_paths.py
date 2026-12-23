@@ -867,7 +867,9 @@ def test_a_command_on_an_unswitched_persona_runs_the_rebuild_child_once_and_goes
 
 @pytest.fixture
 def released(start_calls: _Calls, monkeypatch: pytest.MonkeyPatch) -> _Calls:
-    """`start_calls`, with every `release_lock` of the module written into the same order list as "release"."""
+    """`start_calls`, with every `release_lock` of the module written into the same order list as "release". The start's look
+    (#838 6.5) is stubbed: it holds the lock for itself alone, before the hold these tests count."""
+    monkeypatch.setattr(daemon, "_look_before_start", lambda persona_dir: False, raising=False)
     real = daemon.release_lock
 
     def counting(persona_dir: Path, fd: int) -> None:

@@ -132,7 +132,7 @@ class InitiateCandidate:
     claimed_at: str | None = None
     # Voice-edit-only payload (None for kind="message").
     proposal: dict[str, Any] | None = None
-    # The names of the set-aside queue files this candidate was taken in from, joined with "/" (#838 2.3): the review leaves
+    # The paths of the queue files in damaged_files/ this candidate was taken in from, joined with "|" (#838 2.3): the review leaves
     # it alone while any of them is there, so nothing from them is sent twice.
     leftover: str | None = None
 

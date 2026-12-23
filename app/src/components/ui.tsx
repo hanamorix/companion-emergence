@@ -156,6 +156,30 @@ export function Toggle({ enabled, label, onChange, disabled }: ToggleProps) {
   );
 }
 
+/** One small status box for a notice the window shows (the tunables notice, the rebuild notice, the memory-model download
+ *  notice, the notices about damaged files). It has no state of its own: it goes when its caller stops rendering it, and
+ *  what can be closed or answered carries its own buttons. */
+export function NoticeBox({ testId, children }: { testId: string; children: React.ReactNode }) {
+  return (
+    <div
+      role="status"
+      data-testid={testId}
+      style={{
+        border: "1px solid var(--panel-border, rgba(234,222,218,0.18))",
+        borderRadius: 8,
+        padding: 10,
+        background: "var(--panel-bg)",
+        fontSize: 11,
+        lineHeight: 1.5,
+        color: "var(--text-mute)",
+        wordBreak: "break-word",
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 export function PanelShell({ children }: { children: React.ReactNode }) {
   return (
     <div

@@ -303,7 +303,7 @@ def _reset_cli_throttle() -> Iterator[None]:
 # attributed to the test that was running in the process that wrote it. It is installed once, when this module is
 # imported, and cannot be removed; while no test has a guard registered it returns at once.
 
-_QUEUE_FILE = pending._QUEUE_FILENAME
+_QUEUE_FILE = pending.PendingQueue(".").path.name
 _QUEUE_GUARDS: list[tuple[str, list[str]]] = []  # (directory of the guarded queue, offences of the running test)
 _WRITE_FLAGS = sum(getattr(os, name, 0) for name in ("O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC"))
 

@@ -18,11 +18,10 @@ from pathlib import Path
 
 import pytest
 
-from brain.health import unreadable
+from brain.health import question_notice, unreadable
 from brain.health.damage_note import REBUILDABLE_DATABASES
 from brain.health.json_io import Recovery, read_json, read_jsonl
 from brain.health.unreadable import FileClass, classify, run_unreadable_pass
-from brain.utils import unreadable_marks
 from brain.utils.file_lock import file_lock
 from tests.source_tree import brain_trees
 from tests.unit.brain.bridge.test_supervisor_db_overhead import (
@@ -32,13 +31,6 @@ from tests.unit.brain.bridge.test_supervisor_db_overhead import (
 
 OLD = b'{"v": "old"}\n'
 NEW = b'{"v": "live"}\n'
-
-
-@pytest.fixture(autouse=True)
-def _clean_marks():
-    yield
-    for path in unreadable_marks.noted():
-        unreadable_marks.forget(path)
 
 
 @pytest.fixture
@@ -135,7 +127,7 @@ def test_the_pass_applies_each_files_class(persona, locked, name, copy, expected
     if copy:
         _write(persona / copy, OLD)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     offers = run_unreadable_pass(persona)
 
@@ -145,7 +137,8 @@ def test_the_pass_applies_each_files_class(persona, locked, name, copy, expected
     if expected is None:  # left as it is, and reported
         assert path.read_bytes() == NEW
         assert _kept(persona) == []
-        assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]
+        asked = ["replace_offered"] if copy and classify(name) is FileClass.OFFER else []
+        assert [r["action"] for r in _rows(persona)] == [*asked, "alarmed_unrecoverable"]
         return
     if expected == b"":  # moved aside: the next read finds it missing
         assert not path.exists()
@@ -153,7 +146,7 @@ def test_the_pass_applies_each_files_class(persona, locked, name, copy, expected
         assert path.read_bytes() == expected
     assert [k.read_bytes() for k in _kept(persona)] == [NEW]  # the unreadable bytes are kept
     assert [(r["kind"], r["action"]) for r in _rows(persona)] == [("io_fault", action)]
-    assert unreadable_marks.noted() == []
+    assert question_notice.noted(persona) == []
 
 
 @pytest.mark.parametrize(
@@ -167,7 +160,7 @@ def test_a_file_in_a_linked_folder_is_offered_or_left(persona, locked, tmp_path,
     (persona / "active_conversations").symlink_to(elsewhere, target_is_directory=True)
     path = _write(persona / name, NEW)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     offers = run_unreadable_pass(persona)
 
@@ -183,7 +176,7 @@ def test_an_invalid_backup_is_refused_for_an_older_valid_one(persona, locked, ba
     _write(persona / "source-manifest.json.bak1", bad)
     _write(persona / "source-manifest.json.bak2", OLD)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     run_unreadable_pass(persona)
 
@@ -198,13 +191,13 @@ def test_a_backup_that_cannot_be_read_leaves_the_file(persona, locked, name):
     _write(persona / f"{name}.bak2", OLD)
     locked.lock(path)
     locked.lock(bak)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     run_unreadable_pass(persona)
 
     locked.unlock()
     assert path.read_bytes() == NEW and _kept(persona) == []
-    assert path in unreadable_marks.noted()
+    assert path in question_notice.noted(persona)
 
 
 @pytest.mark.parametrize(
@@ -224,7 +217,7 @@ def test_the_read_itself_changes_nothing(persona, locked, name, recover):
 
     locked.unlock()
     assert path.read_bytes() == NEW and _kept(persona) == []
-    assert path in unreadable_marks.noted()
+    assert path in question_notice.noted(persona)
 
 
 def test_a_file_that_reads_again_before_the_lock_is_not_touched(persona, locked, monkeypatch):
@@ -232,7 +225,7 @@ def test_a_file_that_reads_again_before_the_lock_is_not_touched(persona, locked,
     path = _write(persona / "source-manifest.json", NEW)
     _write(persona / "source-manifest.json.bak1", OLD)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
     real_lock = unreadable.file_lock
 
     def lock_after_a_writer(target, **kwargs):
@@ -246,7 +239,7 @@ def test_a_file_that_reads_again_before_the_lock_is_not_touched(persona, locked,
     run_unreadable_pass(persona)
 
     assert path.read_bytes() == b'{"v": "newest"}\n'
-    assert _kept(persona) == [] and unreadable_marks.noted() == []
+    assert _kept(persona) == [] and question_notice.noted(persona) == []
 
 
 @pytest.mark.parametrize(
@@ -260,7 +253,7 @@ def test_a_file_replaced_while_the_pass_works_is_not_overwritten(persona, locked
     if name == "source-manifest.json":
         _write(persona / f"{name}.bak1", OLD)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
     real = getattr(unreadable, step)
 
     def then_a_writer(*args):
@@ -281,13 +274,13 @@ def test_a_file_whose_writer_holds_its_lock_waits_for_the_next_pass(persona, loc
     path = _write(persona / "source-manifest.json", NEW)
     _write(persona / "source-manifest.json.bak1", OLD)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     with file_lock(path.with_name(path.name + suffix)):
         run_unreadable_pass(persona)
 
     locked.unlock()
-    assert path.read_bytes() == NEW and path in unreadable_marks.noted()
+    assert path.read_bytes() == NEW and path in question_notice.noted(persona)
 
 
 def test_a_put_over_carries_the_backups_mode(persona, locked):
@@ -295,7 +288,7 @@ def test_a_put_over_carries_the_backups_mode(persona, locked):
     backup = _write(persona / "source-manifest.json.bak1", OLD)
     backup.chmod(0o600)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     run_unreadable_pass(persona)
 
@@ -313,7 +306,7 @@ def test_a_put_over_that_fails_leaves_the_file_and_the_others_go_on(persona, loc
     second = _write(persona / "maker_charge.json", NEW)  # sorts after the failing one; no backup: moved aside
     for path in (first, second):
         locked.lock(path)
-        unreadable_marks.note(path)
+        question_notice.note(path)
 
     real = getattr(unreadable, step)
 
@@ -330,7 +323,7 @@ def test_a_put_over_that_fails_leaves_the_file_and_the_others_go_on(persona, loc
     assert first.read_bytes() == NEW
     assert not second.exists()
     assert [k.name for k in _kept(persona)] == [second.name]  # nothing kept for the file that stayed
-    assert first in unreadable_marks.noted()
+    assert first in question_notice.noted(persona)
 
 
 @pytest.mark.parametrize(
@@ -340,7 +333,7 @@ def test_a_put_over_that_fails_leaves_the_file_and_the_others_go_on(persona, loc
 def test_files_of_no_persona(home, persona, locked, name, survives):
     path = _write(home / name, NEW)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     offers = run_unreadable_pass(persona)
 
@@ -355,7 +348,7 @@ def test_a_database_is_probed_through_sqlite_and_never_opened_as_a_file(persona,
     with contextlib.closing(sqlite3.connect(path)) as conn:
         conn.execute("CREATE TABLE t (x)")
     before = path.read_bytes()
-    unreadable_marks.note(path)
+    question_notice.note(path)
     cls = sqlite3.OperationalError if offered else sqlite3.DatabaseError
 
     def fail(_path):
@@ -366,7 +359,7 @@ def test_a_database_is_probed_through_sqlite_and_never_opened_as_a_file(persona,
 
     assert run_unreadable_pass(persona) == ([path] if offered else [])
     assert path.read_bytes() == before
-    assert (path in unreadable_marks.noted()) is offered  # damage reads, and is not this pass's
+    assert (path in question_notice.noted(persona)) is offered  # damage reads, and is not this pass's
 
 
 def _walk_reader(persona):
@@ -424,7 +417,7 @@ def test_each_reader_notes_its_fault(persona, locked, name, read):
     with contextlib.suppress(OSError):
         read(persona)
 
-    assert path in unreadable_marks.noted()
+    assert path in question_notice.noted(persona)
 
 
 # --- the one list -------------------------------------------------------------------------------------------------------------
@@ -474,7 +467,9 @@ def _classes(name: str) -> set[FileClass]:
 
 def test_every_saved_file_name_is_on_a_list():
     """2.4: a new saved-file kind is classed once; a database is offered or on the rebuildable list."""
-    names = {n for n in _spelled_names() if not NOT_SAVED.match(n) and n not in REBUILDABLE_DATABASES}
+    window_only = {"app_config.json"}  # B33: on no list, the named exception
+    assert all(classify(name, home=True) is None for name in window_only)
+    names = {n for n in _spelled_names() if not NOT_SAVED.match(n) and n not in REBUILDABLE_DATABASES | window_only}
     missing = sorted(n for n in names if not (FileClass.OFFER in _classes(n) if n.endswith(".db") else _classes(n)))
 
     assert missing == []
@@ -486,7 +481,7 @@ def test_the_maintenance_job_runs_the_pass(tmp_path, home, locked):
     path = _write(persona / "source-manifest.json", NEW)
     _write(persona / "source-manifest.json.bak1", OLD)
     locked.lock(path)
-    unreadable_marks.note(path)
+    question_notice.note(path)
 
     _drive_one_maintenance_tick(persona, throttle_grants=True)
 

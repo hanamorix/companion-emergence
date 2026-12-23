@@ -37,7 +37,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from brain.utils import unreadable_marks
 from brain.utils.atomic_write import save_bytes_atomic
 from brain.utils.file_ops import read_bytes_stat
 
@@ -172,7 +171,10 @@ def read_toml_result(path: Path | str) -> TomlRead:
     except FileNotFoundError:
         return TomlRead("missing", {}, kind="missing", reason="no such file", path=path)
     except OSError as exc:
-        unreadable_marks.note(path)
+        # imported here: this module loads before the notice's own imports can
+        from brain.health import question_notice
+
+        question_notice.note(path)
         return TomlRead("io", {}, kind="io", reason=_clean_reason(str(exc)), path=path)
     return result_from_bytes(raw, path)
 
