@@ -42,6 +42,6 @@ def test_classify_cause_table(tmp_path, monkeypatch, content, age_s, expected):
     assert json_io._classify_cause(_file(tmp_path, content, age_s, monkeypatch)) == expected
 
 
-@pytest.mark.no_base_failure(reason="behaviour moved unchanged: a missing path reads unknown in the old home too; the removed-names registry holds the move")
+@pytest.mark.no_base_failure(reason="behaviour moved unchanged: a missing path reads unknown in the old home too")
 def test_classify_cause_of_a_missing_path_is_unknown(tmp_path):
     assert json_io._classify_cause(tmp_path / "absent.json") == "unknown"

@@ -238,15 +238,16 @@ def test_report_io_fault_writes_one_throttled_row_per_file_with_the_detail_cut_t
 
 
 @pytest.mark.parametrize(
-    ("error_of", "named"),
+    ("relative", "error_of", "named"),
     [
-        pytest.param(lambda p: OSError(13, "denied", str(p)), False, id="the-rows-own-file"),
-        pytest.param(lambda p: OSError(13, "denied", str(p) + ".bak1"), True, id="another-file"),
-        pytest.param(lambda p: OSError(18, "cross-device", str(p), None, str(p) + ".tmp"), True, id="two-files"),
+        pytest.param("a.json", lambda p: OSError(13, "denied", str(p)), False, id="the-rows-own-file"),
+        pytest.param("a.json", lambda p: OSError(13, "denied", str(p) + ".bak1"), True, id="another-file"),
+        pytest.param("a.json", lambda p: OSError(18, "cross-device", str(p), None, str(p) + ".tmp"), True, id="two-files"),
+        pytest.param("backups/a.json", lambda p: OSError(13, "denied", str(p)), True, id="a-name-that-says-too-little"),
     ],
 )
-def test_an_io_fault_row_leaves_out_the_path_of_the_file_it_names_and_no_other(persona, error_of, named):
-    path = persona / "a.json"
+def test_an_io_fault_row_leaves_out_the_path_of_the_file_it_names_and_no_other(persona, relative, error_of, named):
+    path = persona / relative
     report_mod.report_io_fault(persona, path, error_of(path))
     detail = _rows(persona)[0]["anomalies"][0]["detail"]
     assert ("a.json" in detail) is named and ("denied" in detail or "cross-device" in detail), detail

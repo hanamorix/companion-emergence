@@ -312,7 +312,8 @@ def _io_fault(path: Path, exc: BaseException, root: Path | None) -> JsonFileErro
             action="alarmed_unrecoverable",
             quarantine_path=None,
             likely_cause="unknown",
-            detail=_short_detail(system_error(exc, path)),
+            # The bare name says which file it is only for one that lies in the folder itself.
+            detail=_short_detail(system_error(exc, path) if path.parent == root else exc),
         ),
         failure_of=path,
     )
