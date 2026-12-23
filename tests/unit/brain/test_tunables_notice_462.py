@@ -46,7 +46,9 @@ def test_the_marker_records_kind_line_column_reason_and_the_mtime(tunables, tmp_
     assert m["kind"] == "unreadable" and m["line"] == 2 and isinstance(m["column"], int) and m["reason"]
     assert m["mtime_ns"] == (tmp_path / _FILE).stat().st_mtime_ns
     assert "at" in m
-    assert tunables.current_notice() == {"kind": "unreadable", "line": 2, "column": m["column"], "reason": m["reason"]}
+    assert tunables.current_notice() == {
+        "kind": "unreadable", "line": 2, "column": m["column"], "reason": m["reason"], "settings": [], "from_copy": [],
+    }
 
 
 def test_a_log_warning_names_the_file_and_the_line_once(tunables, tmp_path, caplog):
@@ -211,7 +213,7 @@ def test_a_hand_edit_that_breaks_the_file_mid_run_raises_the_notice_and_the_file
 
     path.write_bytes(b'"a.b" = 180.0\nbroken line here\n')  # the user's hand edit, while the bridge runs
     _touch_later(path, 5)
-    assert tunables.get_tunable("a.b", 60.0) == 60.0  # fail-open: code defaults
+    assert tunables.get_tunable("a.b", 60.0) == 180.0  # the line that still reads stays in use (#838 10.1)
     notice = tunables.current_notice()
     assert notice is not None and notice["kind"] == "unreadable" and notice["line"] == 2
     assert path.read_bytes() == b'"a.b" = 180.0\nbroken line here\n'  # the runtime never heals or rewrites the file
