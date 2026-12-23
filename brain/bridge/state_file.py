@@ -152,7 +152,9 @@ def read(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> BridgeSt
     path = _state_path(persona_dir)
     if not path.exists():
         return None
-    res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL, dry_reads=dry_reads)
+    res = read_json_result(
+        path, default=_default_factory, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir
+    )
     data, anomaly = res.data, res.anomaly
     if anomaly is not None:
         logger.warning(

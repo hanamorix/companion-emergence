@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from brain.chat.voice import load_voice
-from brain.health.json_io import JsonFileError
+from brain.health.json_io import JsonFileError, read_text_result
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
 # The template's wording is held by tests/unit/test_persona_wording_snapshot.py.
@@ -93,7 +93,7 @@ def test_load_voice_damaged_with_no_valid_backup_leaves_the_file_and_uses_the_te
     assert (tmp_path / "voice.md.bak1").read_bytes() == b"\x00 also damaged"
 
 
-def test_load_voice_on_a_damaged_file_under_neither_root_raises_io(tmp_path: Path) -> None:
+def test_the_text_read_of_a_damaged_file_under_neither_root_raises_io(tmp_path: Path) -> None:
     """The root order runs for every heal (B4Q1): production personas sit under the data home, so only a stray folder meets it.
 
     ``KINDLED_HOME`` is moved by a patch of this test's own that is undone before the test returns. The ``monkeypatch`` fixture is
@@ -108,5 +108,5 @@ def test_load_voice_on_a_damaged_file_under_neither_root_raises_io(tmp_path: Pat
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("KINDLED_HOME", str(home))
         with pytest.raises(JsonFileError) as exc:
-            load_voice(stray)
+            read_text_result(stray / "voice.md", default=lambda: "starter", reset=False)  # no folder named: no persona holds it
     assert exc.value.kind == "io" and (stray / "voice.md").read_bytes() == b"\x00"

@@ -15,8 +15,10 @@ def days_since_human(
     now: datetime,
     *,
     persona_dir: Path,
+    read_only: bool = False,
 ) -> float:
-    """Days since the user last spoke. 999.0 if no conversation file holds a user turn.
+    """Days since the user last spoke. 999.0 if no conversation file holds a user turn. ``read_only`` (a dry run) writes no
+    alarm-log row for a file that cannot be read.
 
     The time of the user's last turn is ``brain.ingest.buffer.last_user_turn_ts`` (the later of the active conversation files'
     newest user turn and the newest archived session's). The function reads no memory and no presence file: a recalled
@@ -30,7 +32,7 @@ def days_since_human(
     """
     from brain.ingest.buffer import last_user_turn_ts
 
-    last_turn = last_user_turn_ts(persona_dir)
+    last_turn = last_user_turn_ts(persona_dir, read_only=read_only)
     if last_turn is None:
         return 999.0
     return (now - last_turn).total_seconds() / 86400.0

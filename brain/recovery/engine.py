@@ -37,7 +37,12 @@ class RestorePlan:
     skipped_no_timestamp: int = 0
 
 
-def _build_restore_plan(persona_dir: Path, *, source_dir: Path | None, dry_reads: DryRunReads | None = None) -> RestorePlan:
+def _build_restore_plan(
+    persona_dir: Path, *, source_dir: Path | None, dry_reads: DryRunReads | None = None, read_only: bool = False
+) -> RestorePlan:
+    """``dry_reads`` is a dry run's collector; ``read_only`` (the wizard's preflight) writes no alarm-log row, as a dry run
+    does not either."""
+    read_only = read_only or dry_reads is not None
     store = MemoryStore(persona_dir / "memories.db", dry_reads=dry_reads)
     try:
         rows = store._conn.execute("SELECT id, state FROM memories").fetchall()
@@ -47,13 +52,13 @@ def _build_restore_plan(persona_dir: Path, *, source_dir: Path | None, dry_reads
     faded_ids = {r["id"] for r in rows if r["state"] == "fading"}
     if source_dir is None:
         plan = RestorePlan(mode="graveyard")
-        store = MemoryStore(persona_dir / "memories.db")
+        store = MemoryStore(persona_dir / "memories.db", dry_reads=dry_reads)
         try:
             rows = store._conn.execute("SELECT id FROM memories").fetchall()
         finally:
             store.close()
         current_ids = {r["id"] for r in rows}
-        for entry in graveyard.read_all(persona_dir):
+        for entry in graveyard.read_all(persona_dir, read_only=read_only):
             mid = entry.get("memory_id")
             if not mid or mid in current_ids:
                 continue
@@ -175,10 +180,10 @@ def run_recovery(
             backup_path=None, elapsed_seconds=time.monotonic() - started, dry_run=True,
         )
     # The manifest is read BEFORE anything is changed (#461): it feeds a rewrite below, so a read it could not do must not look
-    # like an empty manifest. HEAL restores a valid backup or resets the file (it keeps a damaged copy aside under damaged_files/ only when
-    # it is given the persona folder, which this read does not pass yet) and an I/O fault raises, here, before the backup and the restores. Absent is a normal first write.
+    # like an empty manifest. HEAL restores a valid backup or resets the file (the damaged copy is kept aside under damaged_files/)
+    # and an I/O fault raises, here, before the backup and the restores. Absent is a normal first write.
     p_manifest = persona_dir / "source-manifest.json"
-    mdata: dict = read_json(p_manifest, default=dict, recover=Recovery.HEAL, expect=dict)
+    mdata: dict = read_json(p_manifest, default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=persona_dir)
     # backup
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     backup_dir = persona_dir / f"{dev_constants.RECOVER_BACKUP_PREFIX}{ts}"
@@ -238,7 +243,7 @@ def run_recovery(
 
 def preflight_recovery(persona_dir: Path, *, source_dir: Path | None) -> dict:
     """Pure read — what recovery WOULD do. Used by the wizard preflight."""
-    plan = _build_restore_plan(persona_dir, source_dir=source_dir)
+    plan = _build_restore_plan(persona_dir, source_dir=source_dir, read_only=True)
     return {
         "mode": plan.mode,
         "missing": len(plan.missing) + len(plan.missing_summaries),

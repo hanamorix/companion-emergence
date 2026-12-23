@@ -81,6 +81,7 @@ from brain.chat.session import (
     prune_empty_sessions,
     remove_session,
 )
+from brain.chat.voice import read_own_voice
 from brain.emotion import engine as emotion_engine
 from brain.engines import interest_sweep, research_recovery
 from brain.felt_time import FeltTime, TickContext
@@ -1755,7 +1756,7 @@ def _run_notes_tick(persona_dir, *, store, provider):
     from brain.notes import run_notes_tick
     from brain.notes.runner import make_note_and_wire
 
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
     silence_hours = compute_user_presence(persona_dir).silence_days * 24
     run_notes_tick(
         persona_dir,
@@ -1801,7 +1802,7 @@ def _run_kindled_link_tick(persona_dir, *, provider, now=None):
     from brain.memory.store import MemoryStore
 
     now = now or datetime.now(UTC)
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
 
     if config.kindled_relay_url is None:
         return  # feature not wired — nothing to poll
@@ -2205,7 +2206,7 @@ def _run_heartbeat_tick(
     from brain.persona_config import PersonaConfig
     from brain.search.factory import get_searcher
 
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
     default_arcs_path = (
         Path(__file__).resolve().parent.parent / "engines" / "default_reflex_arcs.json"
     )
@@ -2875,7 +2876,7 @@ def _run_narrative_memory_pass(
         adapted: list[_AnchorAdapter] = []
         for anchor_type, (filename, _label_key) in anchor_sources.items():
             path = persona_dir / filename
-            for entry_idx, entry in enumerate(iter_jsonl(path, recover=Recovery.RAISE), start=1):
+            for entry_idx, entry in enumerate(iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir), start=1):
                 fa = wanted.get((filename, entry_idx))
                 if fa is None:
                     continue
@@ -3194,7 +3195,7 @@ def _run_calibration_tick(
         # its pause return; never from a recall path. Its own guard: the prune is
         # fail-soft itself, the guard covers the path function.
         try:
-            removed = recall_diagnostics.prune(recall_diagnostics.diagnostics_path(persona_dir))
+            removed = recall_diagnostics.prune(recall_diagnostics.diagnostics_path(persona_dir), persona_dir=persona_dir)
             logger.info(
                 "calibration tick: pruned=%d recall diagnostics records outside retention window",
                 removed,
@@ -3587,10 +3588,9 @@ def _run_initiate_review_tick(
     and ``initiate_review_cap_per_tick`` from PersonaConfig (default 3).
     Publishes an ``initiate_review_tick`` event on success.
     """
-    voice_path = persona_dir / "voice.md"
-    voice_template = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+    voice_template = read_own_voice(persona_dir)
     try:
-        config = PersonaConfig.load(persona_dir / "persona_config.json")
+        config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         cap_per_tick = getattr(config, "initiate_review_cap_per_tick", 3) or 3
     except Exception:
         cap_per_tick = 3

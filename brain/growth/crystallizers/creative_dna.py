@@ -273,7 +273,7 @@ def _gather_growth_log(
     cutoff = now - timedelta(days=_BEHAVIORAL_LOG_LOOK_BACK_DAYS)
     return [
         e
-        for e in read_behavioral_log(log_path, since=cutoff)
+        for e in read_behavioral_log(log_path, since=cutoff, persona_dir=persona_dir)
         if e.get("kind", "").startswith("creative_dna_")
     ]
 

@@ -26,7 +26,7 @@ def maybe_write_pronoun_nudge(persona_dir: Path, *, companion_name: str) -> bool
         return False
     try:
         from brain.persona_config import PersonaConfig
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         if cfg.user_pronouns is not None:
             return False
     except Exception:  # noqa: BLE001 — config trouble: don't nudge, don't crash startup
@@ -45,7 +45,7 @@ def maybe_write_pronoun_nudge(persona_dir: Path, *, companion_name: str) -> bool
 def build_pronoun_nudge_entries(persona_dir: Path) -> list:
     """Feed source: one entry if the marker exists. Fault-isolated."""
     from brain.bridge.feed import TYPE_OPENER, FeedEntry
-    data = read_json(persona_dir / _MARKER, default=dict, expect=dict)
+    data = read_json(persona_dir / _MARKER, default=dict, expect=dict, persona_dir=persona_dir)
     if not data:  # no marker, or one that cannot be read
         return []
     name = data.get("companion_name") or "your companion"

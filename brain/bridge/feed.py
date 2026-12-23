@@ -284,7 +284,7 @@ def build_soul_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
     are the marked moments where a candidate became permanent soul.
     Defer / reject / parse_error rows are operational noise.
     """
-    rows = read_jsonl(persona_dir / "soul_audit.jsonl")
+    rows = read_jsonl(persona_dir / "soul_audit.jsonl", persona_dir=persona_dir)
 
     crystallized = [r for r in rows if r.get("crystallization_id")]
     crystallized.sort(key=lambda r: r.get("ts") or "", reverse=True)
@@ -309,7 +309,7 @@ def build_soul_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
 def _read_initiate_audit(persona_dir: Path) -> list[dict]:
     """Shared helper — load initiate_audit.jsonl, fault-isolated."""
-    return read_jsonl(persona_dir / "initiate_audit.jsonl")
+    return read_jsonl(persona_dir / "initiate_audit.jsonl", persona_dir=persona_dir)
 
 
 def _is_delivered(row: dict) -> bool:
@@ -376,7 +376,7 @@ def build_monologue_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]
     Malformed lines are skipped.
     """
     entries: list[FeedEntry] = []
-    for obj in iter_jsonl(persona_dir / "monologue_digest.jsonl"):
+    for obj in iter_jsonl(persona_dir / "monologue_digest.jsonl", persona_dir=persona_dir):
         try:
             digest = str(obj["digest"])
             ts = str(obj["ts"])

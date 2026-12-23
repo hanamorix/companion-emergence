@@ -28,7 +28,7 @@ from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider, ProviderError
 from brain.emotion import vocabulary_access
 from brain.emotion.vocabulary import canonical_name, pool_by_canonical_name
-from brain.engines.reflex import ArcFire, ReflexArc
+from brain.engines.reflex import ArcFire, ReflexArc, ReflexLog
 from brain.growth.arc_storage import read_removed_arcs
 from brain.growth.log import read_growth_log
 from brain.growth.proposal import (
@@ -36,7 +36,7 @@ from brain.growth.proposal import (
     ReflexCrystallizationResult,
     ReflexPruneProposal,
 )
-from brain.health.json_io import read_json
+from brain.health.json_io import JsonFileError
 from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import MemoryStore
 
@@ -71,15 +71,12 @@ def _build_corpus(
 
     persona_block = {"name": persona_name, "pronouns": persona_pronouns}
 
-    # 1. Fire log — load from reflex_log.json (raw, defensive)
-    fire_log_path = persona_dir / "reflex_log.json"
-    all_fires: list[ArcFire] = []
-    raw = read_json(fire_log_path, default=dict, expect=dict)  # missing/corrupt/unreadable: no fires (module warns)
-    for f in raw.get("fires", []):
-        try:
-            all_fires.append(ArcFire.from_dict(f))
-        except (KeyError, ValueError, TypeError):
-            pass  # skip malformed entries
+    # 1. Fire log — the loader's read of reflex_log.json
+    try:
+        all_fires: tuple[ArcFire, ...] = ReflexLog.load(persona_dir / "reflex_log.json", persona_dir=persona_dir).fires
+    except JsonFileError as exc:  # unreadable: no fires
+        logger.warning("reflex crystallizer: the fire log cannot be read (%s)", exc)
+        all_fires = ()
 
     fires_in_window = [f for f in all_fires if f.fired_at >= cutoff]
     fires_by_arc: dict[str, list[ArcFire]] = {}
@@ -192,7 +189,7 @@ def _build_corpus(
     growth_path = persona_dir / "emotion_growth.log.jsonl"
     growth_in_window = []
     try:
-        window = [ev for ev in read_growth_log(growth_path) if ev.timestamp >= growth_cutoff]
+        window = [ev for ev in read_growth_log(growth_path, persona_dir=persona_dir) if ev.timestamp >= growth_cutoff]
         # An `emotion_added` event names a feeling: it is checked when read (spec section 6), shown in the spelling her vocabulary
         # uses, and left out when her vocabulary no longer holds it. Other event types name arcs, not feelings. Reading the
         # biography adds no name.
@@ -376,7 +373,7 @@ def crystallize_reflex(
     )
     try:
         from brain.persona_config import PersonaConfig
-        _cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        _cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         _user_name = _cfg.user_name or "the user"
     except Exception:
         _user_name = "the user"

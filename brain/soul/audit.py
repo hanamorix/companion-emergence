@@ -70,7 +70,7 @@ def read_audit_log(persona_dir: Path, *, limit: int | None = None) -> list[dict]
     Returns entries oldest-first. If limit is provided, returns the last N
     entries (i.e. the most recent N, in chronological order).
     """
-    entries = read_jsonl(persona_dir / "soul_audit.jsonl", recover=Recovery.RAISE)
+    entries = read_jsonl(persona_dir / "soul_audit.jsonl", recover=Recovery.RAISE, persona_dir=persona_dir)
 
     if limit is not None:
         entries = entries[-limit:]
@@ -98,4 +98,4 @@ def iter_audit_full(persona_dir: Path) -> Iterator[dict]:
             yield record
 
     # 2. Active log.
-    yield from iter_jsonl(persona_dir / "soul_audit.jsonl", recover=Recovery.RAISE)
+    yield from iter_jsonl(persona_dir / "soul_audit.jsonl", recover=Recovery.RAISE, persona_dir=persona_dir)

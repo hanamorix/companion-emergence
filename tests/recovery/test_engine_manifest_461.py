@@ -59,9 +59,9 @@ def _count(p) -> int:
 
 
 def _corrupt_copies(p):
-    """Every damaged copy the heal left: beside the manifest (the old naming) or under damaged_files/. The read passes no persona
-    folder yet, so a heal keeps none (#838 5.1); the step that passes it turns the assertions below back to one kept copy."""
-    return sorted(p.glob("source-manifest.json.corrupt-*")) + sorted((p / "damaged_files").rglob("*"))
+    """The bytes of every damaged copy the heal left: beside the manifest (the old naming) or under damaged_files/."""
+    found = [*p.glob("source-manifest.json.corrupt-*"), *(p / "damaged_files").glob("*/source-manifest.json")]
+    return [c.read_bytes() for c in sorted(found)]
 
 
 def test_an_unreadable_manifest_aborts_recovery_before_anything_changes(tmp_path):
@@ -86,7 +86,7 @@ def test_a_malformed_manifest_is_kept_aside_and_recovery_completes(tmp_path):
     report = run_recovery(p, source_dir=src, dry_run=False)
 
     assert report.memories_restored_full == 1
-    assert _corrupt_copies(p) == []
+    assert _corrupt_copies(p) == [b'{"a": ']
     live = json.loads((p / "source-manifest.json").read_text())
     assert _RECOVERY_KEYS <= set(live)
 
@@ -98,7 +98,7 @@ def test_a_manifest_of_the_wrong_shape_is_kept_aside_too(tmp_path):
 
     run_recovery(p, source_dir=src, dry_run=False)
 
-    assert _corrupt_copies(p) == []
+    assert _corrupt_copies(p) == [b"[1, 2]"]
     assert _RECOVERY_KEYS <= set(json.loads((p / "source-manifest.json").read_text()))
 
 
@@ -112,7 +112,7 @@ def test_a_malformed_manifest_with_a_valid_backup_is_restored_from_it(tmp_path):
 
     live = json.loads((p / "source-manifest.json").read_text())
     assert live["keep"] == "me" and _RECOVERY_KEYS <= set(live)
-    assert _corrupt_copies(p) == []
+    assert _corrupt_copies(p) == [b'{"a": ']
 
 
 def test_a_healthy_manifest_keeps_its_other_keys(tmp_path):

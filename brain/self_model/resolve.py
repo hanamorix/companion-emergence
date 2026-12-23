@@ -68,7 +68,7 @@ def _audit_path(persona_dir: Path) -> Path:
 
 def load_audit(persona_dir: Path) -> dict:
     """Return {gaps_surfaced, reconciles_called}.  Missing file → zeros (fail-open)."""
-    raw = read_json(_audit_path(persona_dir), default=dict, expect=dict)
+    raw = read_json(_audit_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
     try:
         return {
             "gaps_surfaced": int(raw.get("gaps_surfaced", 0)),

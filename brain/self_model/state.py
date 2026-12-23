@@ -134,7 +134,7 @@ def load_or_recover(persona_dir: Path) -> tuple[SelfModelState, bool]:
     """
     path = _state_path(persona_dir)
     # An unreadable, corrupt or non-object file is the module's default ({}) and its evidence is logged there.
-    res = read_json_result(path, default=dict, expect=dict)
+    res = read_json_result(path, default=dict, expect=dict, persona_dir=persona_dir)
     if res.outcome == "missing":
         return SelfModelState(), False
     if res.outcome == "defaulted":
@@ -208,7 +208,7 @@ _CLEARED_KEY = "windowed_peak_cleared"
 
 def _cleared_on_disk(persona_dir: Path) -> bool:
     # The same read as `load_or_recover`, so it adds no new side effect.
-    res = read_json_result(_state_path(persona_dir), default=dict, expect=dict)
+    res = read_json_result(_state_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
     return res.outcome == "ok" and isinstance(res.data, dict) and res.data.get(_CLEARED_KEY) is True
 
 

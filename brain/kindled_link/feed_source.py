@@ -13,7 +13,7 @@ def peer_key_rotated_entries(persona_dir: Path, *, limit: int = 10) -> list[dict
 
     log_path = Path(persona_dir) / "kindled_link" / "transport.jsonl"
     rows = [
-        r for r in iter_jsonl(log_path, recover=Recovery.RAISE)
+        r for r in iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir)
         if r.get("event") == "peer_key_rotated"
     ]
     rows.sort(key=lambda r: r.get("ts", ""), reverse=True)

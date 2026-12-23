@@ -47,7 +47,7 @@ def _parse_ts(raw: object) -> datetime | None:
 def load_cadence(persona_dir: Path, filename: str) -> CadenceState:
     """Load a persisted cadence. Missing/corrupt → due-now (fail toward running:
     a bad state file must never wedge a cadence into silence)."""
-    data = read_json(_state_path(persona_dir, filename), default=dict, expect=dict)
+    data = read_json(_state_path(persona_dir, filename), default=dict, expect=dict, persona_dir=persona_dir)
     return CadenceState(next_at=_parse_ts(data.get("next_at")))
 
 
@@ -66,7 +66,7 @@ def load_or_init_cadence(
 
     Returns ``(state, created)``.
     """
-    data = read_json(_state_path(persona_dir, filename), default=dict, expect=dict)
+    data = read_json(_state_path(persona_dir, filename), default=dict, expect=dict, persona_dir=persona_dir)
     next_at = _parse_ts(data.get("next_at"))
     if next_at is not None:
         return CadenceState(next_at=next_at), False

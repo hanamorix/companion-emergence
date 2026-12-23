@@ -19,7 +19,7 @@ _DEFAULT_INTERVAL_MINUTES = 5.0
 def load_tick_cadence(persona_dir) -> dict:
     """Load the persisted tick cadence state. Returns ``{"last_run": iso|None}``."""
     p = Path(persona_dir) / "kindled_link" / _CADENCE_FILE
-    return read_json(p, default=lambda: {"last_run": None}, expect=dict)  # fail-soft: never-run
+    return read_json(p, default=lambda: {"last_run": None}, expect=dict, persona_dir=persona_dir)  # fail-soft: never-run
 
 
 def tick_is_due(

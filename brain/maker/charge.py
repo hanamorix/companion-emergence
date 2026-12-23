@@ -41,7 +41,7 @@ def _charge_path(persona_dir: Path) -> Path:
 def load_charge(persona_dir: Path) -> MakerCharge:
     """Load persisted charge; cold default on missing/corrupt (fail-safe)."""
     path = _charge_path(persona_dir)
-    raw = read_json(path, default=dict, expect=dict)
+    raw = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)
     try:
         charge = float(raw.get("charge", 0.0))
         if not math.isfinite(charge):

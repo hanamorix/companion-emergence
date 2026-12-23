@@ -50,7 +50,7 @@ def load_gate_thresholds(persona_dir: Path) -> GateThresholds:
     Defaults defined on the dataclass. Persona file overrides any subset
     of fields. Missing file => all defaults.
     """
-    raw = read_json(persona_dir / "gate_thresholds.json", default=dict, expect=dict)  # else: all defaults
+    raw = read_json(persona_dir / "gate_thresholds.json", default=dict, expect=dict, persona_dir=persona_dir)  # else: all defaults
     valid_names = {f.name for f in fields(GateThresholds)}
     overrides: dict[str, Any] = {k: v for k, v in raw.items() if k in valid_names}
     return GateThresholds(**overrides)
