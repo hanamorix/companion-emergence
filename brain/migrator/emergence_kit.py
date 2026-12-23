@@ -66,8 +66,8 @@ from brain.migrator.install_swap import (
     install_build,
     install_over,
     output_build,
-    refuse_if_in_use,
     refuse_input_overlap,
+    refuse_install_over,
     refuse_output,
 )
 from brain.migrator.left_out import LeftOut, dropped_entries, left_out, stops_import
@@ -235,9 +235,7 @@ def migrate_emergence_kit(args: EmergenceKitMigrateArgs) -> MigrationReport:
     lock_fd = _acquire_migrate_lock(lock_path)
     try:
         if args.output_dir is None:
-            if lock_target.exists() and not args.force:
-                raise FileExistsError(f"Persona directory already exists: {lock_target}. Pass --force to back up and overwrite.")
-            refuse_if_in_use(lock_target)  # #754: before any work; install_over checks again at the swap
+            refuse_install_over(lock_target, args.force)  # before any work
         with output_build(args.output_dir) if args.output_dir is not None else install_build(lock_target) as build:
             return _migrate_emergence_kit_locked(args, build)
     finally:
@@ -359,6 +357,7 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, work_dir: Path)
         bytes_copied=0,
         source_kind="emergence-kit",
         left_out=not_read,
+        output_run=args.output_dir is not None,
     )
 
 

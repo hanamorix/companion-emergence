@@ -172,10 +172,46 @@ def test_a_kindleds_own_folder_is_refused(tmp_path, home, capsys, target, spelli
         for source, force in EVERY_WAY:
             ended = _run(tmp_path, source, input_dir, output, force=force)
             assert (ended, _snapshot(tmp_path)) == ("exit 1", before), (source, force)
-            assert "--install-as" in capsys.readouterr().err
+            said = capsys.readouterr().err
+            assert f"--install-as <name>. {install_swap.INSTALL_AS_NEEDS_FORCE}" in said
     finally:
         if fd is not None:
             release_lock(bob, fd)
+
+
+@pytest.mark.parametrize("source", ["nellbrain", "emergence-kit", "companion-emergence"])
+def test_a_kindled_that_exists_is_refused_in_one_sentence(tmp_path, home, capsys, source):
+    bob = _kindled(home / "personas" / "bob")
+    input_dir = _any_source(tmp_path / "input")
+    if source == "companion-emergence":
+        input_dir = _kindled(tmp_path / "other-install")
+    assert get_home() == home and str(input_dir.resolve()).startswith(str(tmp_path.resolve()) + os.sep)
+    before = _snapshot(tmp_path)
+    argv = ["--source", source, "--input", str(input_dir), "--install-as", "bob", "--force-preflight"]
+    args = build_parser().parse_args(argv)
+
+    assert (args.func(args), _snapshot(tmp_path)) == (1, before)
+
+    said = capsys.readouterr().err
+    assert f"already exists at {bob}" in said and "--force" in said
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_an_incomplete_output_run_speaks_of_the_output_folder(tmp_path, capsys, source):
+    input_dir = _source(tmp_path / "input", source, json.dumps([_record("m1"), {**_record("m2"), "content": ""}]))
+    out = tmp_path / "out"
+
+    assert _run(tmp_path, source, input_dir, out) == "exit 0"
+
+    said = capsys.readouterr().out
+    if (out / "migration-report.md").exists():
+        said += (out / "migration-report.md").read_text(encoding="utf-8")
+    report = json.loads(said.splitlines()[0]) if said.startswith("{") else None
+    advice = report["advice"] if report else said.rstrip().splitlines()[-1]
+    assert "--force" in advice and "output folder" in advice and "kindled" not in advice
+    assert "could not be used" in (report["headline"] if report else said)
+    if source == "nellbrain":
+        assert install_swap.INSTALL_AS_NEEDS_FORCE in said
 
 
 @pytest.mark.parametrize("where", ["same", "input_inside", "output_inside"])
@@ -231,7 +267,7 @@ def test_a_folder_that_cannot_be_put_in_place_is_refused(tmp_path, monkeypatch, 
     assert "installed persona" not in said and "Kindled `" not in said
 
 
-def test_a_folder_that_is_no_earlier_output_is_refused(tmp_path):
+def test_a_folder_that_is_no_earlier_output_is_refused(tmp_path, capsys):
     out = tmp_path / "out"
     out.mkdir()
     (out / "notes.txt").write_text("somebody's own", encoding="utf-8")
@@ -239,8 +275,8 @@ def test_a_folder_that_is_no_earlier_output_is_refused(tmp_path):
     before = _snapshot(tmp_path)
     for source, force in EVERY_WAY:
         ended = _run(tmp_path, source, input_dir, out, force=force)
-        assert ended.startswith("traceback FileExistsError"), (source, force, ended)
-        assert _snapshot(tmp_path) == before
+        assert (ended, _snapshot(tmp_path)) == ("exit 1", before), (source, force)
+        assert str(out.resolve()) in capsys.readouterr().err
 
 
 # --- `--install-as` writes into the persona's folder and its `<name>.new`: an input there is refused -------------------------
