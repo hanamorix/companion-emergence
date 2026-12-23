@@ -43,6 +43,9 @@ def test_the_question_notice_and_answer_the_app_shares_match_the_fixtures(tmp_pa
     persona.mkdir(parents=True)
     shared = FIX.parent / "question_notice"
     notice = json.loads((shared / "questions.json").read_text(encoding="utf-8"))
+    offers = {name: entry for name, entry in notice["files"].items() if entry["question"] != "replace"}
+    for name, entry in offers.items():
+        question_notice.offer(persona, entry["question"], name, entry["why"])
     for name in notice["files"]:
         question_notice.note(persona / name)
     for name in ("interests.json", "memories.db", "persona_config.json"):

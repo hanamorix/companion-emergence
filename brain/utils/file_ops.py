@@ -136,6 +136,15 @@ def replace_file(src: str | Path, dst: str | Path) -> None:
     retry_transient(os.replace, src, dst)
 
 
+def make_private(path: str | Path) -> None:
+    """Best effort: ``path`` readable and writable by its owner only (0o600), for a file that holds a secret. It does nothing to
+    who may read the file on Windows, where the folder's access list decides, and it never raises."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def delete_file(path: str | Path) -> None:
     """Delete a file with the transient-failure retry. A missing file is not an error; a failure that persists is raised.
 

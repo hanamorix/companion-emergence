@@ -108,7 +108,7 @@ def test_identity_key_is_published_through_the_shared_temp_shape(tmp_path, monke
 
     seen = _record_replace_sources(monkeypatch)
     KindledIdentity.load_or_create(tmp_path)
-    assert len(seen) == 1 and TEMP_RE.search(seen[0]), seen
+    assert len(seen) == 3 and all(TEMP_RE.search(name) for name in seen), seen  # the key, its second copy, the record
 
 
 def test_identity_failed_create_leaves_the_key_absent_and_no_temp(tmp_path, monkeypatch):

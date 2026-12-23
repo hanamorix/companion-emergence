@@ -23,6 +23,9 @@ write or the gate run that meets the fault moves the file straight into ``damage
 behind it (:func:`move_queue_aside`), and goes on with a fresh one. The queue's own code takes it in from there once it reads;
 one that still cannot be read after 14 days is deleted by the clean-up (owner S159).
 
+Beside the replace offer, the notice holds the offers of ``voice.md``, the add-back and the new link key (6.5): the finder
+makes each one, and the looks and the answers go through ``OFFERS`` here.
+
 A path in no list is left as it is and reported. The lists are 2.4's placements; ``CLASS_C`` is apart from ``RESTORE`` only because
 2.4 places them differently. Patterns are relative to the persona folder (to the home for ``HOME_FILES``), ``*`` within one name.
 
@@ -38,7 +41,9 @@ Accepted edges of the replace offer (#838 6.5, P4):
 * a file of no persona (the home's) is never on the list: the settings file keeps its own notice and question
   (``brain.tunables``), whose answer comes through the same answer files, and where another home file's kept copy would go is
   not settled;
-* the link key has no second copy yet, so it is never asked about;
+* the link key's one valid copy is its second file (``identity.sibling_path``, 9.3), never a ``.bakN``, and not one the
+  fingerprint record names another key than; a yes writes it back in the key's own write order. That second file and the fingerprint record are reported and never moved: with the record or the
+  second copy moved aside while the key is gone, a new key could be made without a yes;
 * a database another program only holds is not one that cannot be read.
 """
 
@@ -67,6 +72,7 @@ from brain.health.integrity_retry import TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
 from brain.health.json_io import BadContentError, Recovery, parse_json_bytes, read_json
 from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
+from brain.kindled_link import identity as link_identity
 from brain.paths import get_home
 from brain.utils import toml_io
 from brain.utils.atomic_write import save_bytes_atomic
@@ -125,6 +131,9 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             # the tuned judge's pointer: moved aside it would read as absent, and the judge clean-ups then delete every
             # stored checkpoint (3.10)
             "models/relevance_judge/current",
+            # the link key's second copy and its fingerprint record (9.3): the key's load writes them
+            "kindled_link/identity_ed25519.copy.key",
+            "kindled_link/identity_fingerprint.json",
             # which conversation follows a rolled one: it has no backup and nothing can rebuild it; moved aside, a client
             # still holding the old id would no longer be sent on
             "active_conversations/*.rolled_to",
@@ -301,6 +310,67 @@ def classify(relative: str, *, home: bool = False) -> FileClass | None:
     return None
 
 
+# ``brain.chat.voice`` and ``brain.recovery.engine`` are imported at the call: they load the chat engine, the tools and the
+# emotion engine, which import the memory queues, which import this module.
+def _look_add_back(persona_dir: Path, name: str, entry: dict) -> str | None:
+    from brain.recovery import engine as recovery
+
+    return recovery.look_add_back(persona_dir, name, entry)
+
+
+def _add_back(persona_dir: Path, name: str) -> str:
+    from brain.recovery import engine as recovery
+
+    return recovery.add_back(persona_dir, name)
+
+
+def _look_voice(persona_dir: Path, name: str, entry: dict) -> str | None:
+    from brain.chat import voice
+
+    return voice.look_offer(persona_dir, name, entry)
+
+
+def _accept_voice(persona_dir: Path, name: str) -> str:
+    from brain.chat import voice
+
+    return voice.accept_offer(persona_dir, name)
+
+
+#: Per offer: (look, accept). ``look(persona_dir, name, entry)`` gives the window's words while the problem lasts, else None;
+#: ``accept(persona_dir, name)`` carries a yes out, gives the words to tell the user ("" for none) and raises when it cannot.
+OFFERS = {
+    question_notice.VOICE: (_look_voice, _accept_voice),
+    question_notice.ADD_BACK: (_look_add_back, _add_back),
+    question_notice.NEW_KEY: (link_identity.look_new_key, link_identity.accept_new_key),
+}
+
+
+def _look_at_offers(persona_dir: Path) -> None:
+    """Drop each offer whose problem is gone and bring the others' words up to date."""
+    try:
+        files = question_notice.read(persona_dir)["files"]
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: an unreadable notice is read again at the next look
+        logger.warning("the question notice of %s cannot be read (%s)", persona_dir, exc)
+        return
+    for name, entry in files.items():
+        if entry.get("question") not in OFFERS:
+            continue
+        try:
+            why = OFFERS[entry["question"]][0](persona_dir, name, entry)
+            if why == entry.get("why"):
+                continue
+
+            def change(data: dict, name: str = name, why: str | None = why) -> None:
+                if why is None:
+                    data["files"].pop(name, None)
+                elif name in data["files"]:
+                    data["files"][name]["why"] = why
+
+            question_notice.update(persona_dir, change)
+        except Exception:  # one offer must not stop the look at the others; it stays for the next
+            logger.exception("the offer about %s could not be looked at", name)
+
+
 def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Path]:
     """One look: carry out the waiting answers, then read each noted file of ``persona_dir`` (and of the home) once more. A file
     that reads again or is gone leaves its notice; the data-loss files that still cannot be read are returned. At a start
@@ -321,6 +391,7 @@ def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Pa
         tunables.look_at_question(at_start=at_start and tunables.FILE_NAME not in failed)
     except Exception:  # the settings file's notice must not stop the look at the others
         logger.exception("the look at the settings file's notice failed")
+    _look_at_offers(persona_dir)
     offers: list[Path] = []
     for path in question_notice.noted(persona_dir):
         try:
@@ -381,34 +452,40 @@ def _ask_again(persona_dir: Path, failed: set[str]) -> None:
 
 def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
     """Carry out the waiting answers (spec 6.5); the files a yes could not settle are returned. Only a file the notice asks about
-    ("ask") is acted on; the settings file by its own notice, first. A yes reads each file once more and leaves one that
-    reads; the others are replaced by the newest valid backup, the databases last, through the damage note (at a start the
-    start itself then finds it; a running bridge stops).
+    ("ask"), with the question the answer names, is acted on; the settings file by its own notice, first. A yes to an offer is
+    carried out by ``OFFERS``. A yes to a replacement reads each file once more and leaves one that reads; the others are
+    replaced by the newest valid backup, the databases last, through the damage note (at a start the start itself then finds
+    it; a running bridge stops).
     An answer file is deleted only after it was carried out, so one an app was killed in the middle of is carried out again.
     """
     persona_dir = Path(persona_dir)
     waiting = question_notice.requests(persona_dir)
     if not waiting:
         return set()
-    answers: dict[str, str] = {}
+    answers: dict[str, tuple[str, str]] = {}  # name -> (question, answer)
     closed: set[str] = set()
     for _path, request in waiting:
         for name in (n for n in request["files"] if isinstance(n, str)):
             if request["answer"] == "close":
                 closed.add(name)
             else:
-                answers[name] = request["answer"]
+                answers[name] = (request["question"], request["answer"])
     failed: set[str] = set()
     settings = answers.pop(tunables.FILE_NAME, None)
     if settings is not None:
-        if not _answer_settings(persona_dir, settings):
+        if not _answer_settings(persona_dir, settings[1]):
             failed.add(tunables.FILE_NAME)
         for path, request in waiting:  # carried out: it must not run again, on a later question, without a new press
             if request["answer"] != "close" and request["files"] == [tunables.FILE_NAME]:
                 delete_file(path)
     listed = question_notice.read(persona_dir)["files"]
-    answers = {name: a for name, a in answers.items() if listed.get(name, {}).get("state") == question_notice.ASK}
-    refused = {name for name, answer in answers.items() if answer == "no"}
+    answers = {
+        name: (question, answer)
+        for name, (question, answer) in answers.items()
+        if listed.get(name, {}).get("state") == question_notice.ASK
+        and listed[name].get("question", question_notice.REPLACE) == question
+    }
+    refused = {name for name, (_question, answer) in answers.items() if answer == "no"}
 
     def settle(data: dict) -> None:
         for name in refused:
@@ -418,10 +495,26 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
 
     question_notice.update(persona_dir, settle)
     for name in sorted(refused):
-        _record_answer(persona_dir, name, "no")
+        _record_answer(persona_dir, answers[name][0], name, "no")
+
+    wanted = {name: question for name, (question, answer) in answers.items() if answer == "yes"}
+    for name in sorted(n for n, question in wanted.items() if question in OFFERS):
+        try:
+            words = OFFERS[wanted[name]][1](persona_dir, name)
+        except Exception as exc:  # one offer must not hold the other answers
+            logger.exception("the yes about %s could not be carried out", name)
+            _could_not(persona_dir, name, f"it could not be done: {exc}")  # wording: owner, end of build
+            failed.add(name)
+        else:
+            question_notice.update(persona_dir, lambda data, name=name: data["files"].pop(name, None))
+            if words:
+                question_notice.add_info(persona_dir, name, words, repaired=True)
+        _record_answer(persona_dir, wanted[name], name, "yes")
 
     databases: list[str] = []
-    for name in sorted(n for n, answer in answers.items() if answer == "yes" and classify(n) is FileClass.OFFER):
+    for name in sorted(
+        n for n, question in wanted.items() if question == question_notice.REPLACE and classify(n) is FileClass.OFFER
+    ):
         path = persona_dir / name
         if name.endswith(".db"):
             databases.append(name)
@@ -434,7 +527,7 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
         if why is not None:
             _could_not(persona_dir, name, why)
             failed.add(name)
-        _record_answer(persona_dir, name, "yes")
+        _record_answer(persona_dir, question_notice.REPLACE, name, "yes")
     stop = _note_databases(persona_dir, databases, failed)
     try:
         for path, _request in waiting:
@@ -494,7 +587,7 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
         else:
             _could_not(persona_dir, name, "it has no valid copy")  # wording: owner, end of build
             failed.add(name)
-        _record_answer(persona_dir, name, "yes")
+        _record_answer(persona_dir, question_notice.REPLACE, name, "yes")
     noted = sorted({database for group in wanted.values() for database in group})
     if not noted:
         return []
@@ -528,23 +621,8 @@ def _could_not(persona_dir: Path, name: str, why: str) -> None:
     question_notice.add_info(persona_dir, name, why)
 
 
-def _record(persona_dir: Path, name: str, action: AnomalyAction, detail: str) -> None:
-    report_anomaly(
-        persona_dir,
-        BrainAnomaly(
-            timestamp=datetime.now(UTC),
-            file=name.rsplit("/", 1)[-1],
-            kind="io_fault",
-            action=action,
-            quarantine_path=None,
-            likely_cause="unknown",
-            detail=detail,
-        ),
-    )
-
-
-def _record_answer(persona_dir: Path, name: str, answer: str) -> None:
-    _record(persona_dir, name, "replace_answered", f"the user answered {answer}")  # wording: owner, end of build
+def _record_answer(persona_dir: Path, question: str, name: str, answer: str) -> None:
+    question_notice.record(persona_dir, question, name, "answered", f"the user answered {answer}")  # wording: owner, end of build
 
 
 def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
@@ -562,7 +640,7 @@ def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
 
     question_notice.update(persona_dir, change)
     if made:
-        _record(persona_dir, name, "replace_offered", "the user is asked to replace it")  # wording: owner, end of build
+        question_notice.record(persona_dir, question_notice.REPLACE, name, "offered", "the user is asked to replace it")  # wording: owner, end of build
 
 
 def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool:
@@ -725,6 +803,8 @@ def _newest_valid_backup(persona_dir: Path, path: Path) -> tuple[bytes, AnomalyA
         relative = None  # a file of no persona (the home's ``tunables.toml``) has no daily copy
     else:
         chain.append((persona_dir / dev_constants.BACKUPS_DIRNAME / relative, "restored_from_copy"))
+    if path.suffix == ".key":  # the link key: its second copy is the only one (9.3)
+        chain = [(link_identity.sibling_path(path), "restored_from_copy")]
     for copy, action in chain:
         found = stat_path(copy)
         if found is None:
@@ -760,6 +840,9 @@ def _valid(path: Path, data: bytes) -> bool:
     if _ZIPS.get(path.parent.name) == dev_constants.UPLOADS_BACKUP_ZIP:  # an upload is named by its content
         return hashlib.sha256(data).hexdigest() == name_sha(path)
     try:
+        if name.endswith(".key"):
+            link_identity.check_key(data)
+            return link_identity.matches_record(path, data)  # 32 bytes of the right length may still be another key
         if name.endswith(".md"):
             return "\x00" not in data.decode("utf-8")
         if name.endswith(".gz"):
@@ -846,7 +929,10 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
         kept = link_aside(path, persona_dir, stamp)  # the unreadable bytes stay, and the live path is never absent
         if _changed(path, before.key):
             return _CHANGED
-        save_bytes_atomic(path, data, mode=mode)
+        if path.suffix == ".key":
+            link_identity.write_key(path, data)  # the key's own write order, under the lock held here (6.5 item 6)
+        else:
+            save_bytes_atomic(path, data, mode=mode)
         replaced = True
     except OSError as exc:
         return None, path, exc

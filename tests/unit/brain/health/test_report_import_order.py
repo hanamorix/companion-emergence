@@ -22,6 +22,8 @@ _ALONE = (
     "brain.health.anomaly",
     "brain.engines.heartbeat",
     "brain.cli",
+    "brain.memory.pending",  # these two met a cycle through the unreadable pass's imports (#838 step 35)
+    "brain.tools",
 )
 
 
@@ -35,7 +37,7 @@ def _run(code: str, home: Path) -> subprocess.CompletedProcess[str]:
 
 
 _LOADS_ON_THE_OLD_CODE = pytest.mark.no_base_failure(
-    reason="the module already imported cleanly on the old code; the case guards that adding the report does not break its import"
+    reason="the module already imported cleanly on the old code; the case guards that a later import does not break it"
 )
 
 

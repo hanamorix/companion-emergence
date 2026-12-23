@@ -108,7 +108,14 @@ from brain.utils.damaged_files import (
     move_aside,
 )
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, open_read, read_bytes_stat, replace_file, stat_path
+from brain.utils.file_ops import (
+    delete_file,
+    make_private,
+    open_read,
+    read_bytes_stat,
+    replace_file,
+    stat_path,
+)
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import _filename_safe_timestamp, iso_utc
 
@@ -363,17 +370,19 @@ class _Kind(NamedTuple):
     text a valid fallback is installed as (``fallback_text(raw, data)``: JSON installs the decoded bytes; plain text installs the
     text its check returned, so the installed file reads back as this read did, B7 TXT).
 
-    Whole-file JSON and plain text are the two kinds so far; the kinds that add a copy source or a guard reader (the key, blobs,
-    archives, databases: steps 16 to 19) add them here. ``install`` takes text: the first bytes kind widens ``check`` and
-    ``install`` to bytes (3.1 says "text or bytes")."""
+    Whole-file JSON, plain text and the private key (:func:`read_key`, #838 9.3) are the three kinds. ``check`` and ``install``
+    take what the kind holds: text, or the key's bytes."""
 
     check: Callable[[bytes], Any]  # the parsed value of a valid copy; raises BadContentError
     encode: Callable[[Any], str]  # a default value as the text a reset writes
-    install: Callable[[Path, str], None]  # put this text over the file atomically, no chain (a reset or an installed fallback)
+    install: Callable[[Path, Any], None]  # put this content over the file atomically, no chain (a reset or an installed fallback)
     reset: bool = True  # False: with no valid copy the file is left as it is and the default is used in memory
-    fallback_text: Callable[[bytes, Any], str] = _raw_text  # the text a valid fallback is installed as: (its bytes, what check returned)
+    fallback_text: Callable[[bytes, Any], Any] = _raw_text  # what a valid fallback is installed as: (its bytes, what check returned)
     # the declared entries (or blocks of text) of a file that is repaired entry by entry (#838 3.13, 3.10)
     shape: entry_repair.Shape | entry_repair.Blocks | None = None
+    # the key (9.3): a fallback is its second copy and stays; no ``.bakN`` is read; a replaced copy is always kept aside, so a
+    # file that could not be kept is not repaired; the rows are the key's own
+    private_key: bool = False
 
 
 def _json_kind(
@@ -425,6 +434,25 @@ def _backups(path: Path) -> tuple[Path, ...]:
     """The backup copies of ``path``, ``.bak1`` (newest) to ``.bak<BACKUP_COPIES>``: the one place their names are built (#838
     spec 3.11; ``_check_fallbacks`` keeps its own wider list of names a fallback may not be)."""
     return tuple(path.with_name(f"{path.name}.bak{i}") for i in range(1, dev_constants.BACKUP_COPIES + 1))
+
+
+def read_key(path: Path, *, check: Callable[[bytes], bytes], fallback: Path, persona_dir: Path) -> bytes:
+    """The bytes of a private-key file, repaired by the one heal (#838 9.3): ``check`` says which bytes may stand (raising
+    ``BadContentError``), and ``fallback`` is the key's other copy. A file that does not pass is kept aside, owner-only, and
+    replaced by the other copy; a missing one is restored from it; the other copy stays. Raises ``JsonFileNotFound`` for a
+    missing file with nothing to restore from, and ``JsonFileError`` for one that cannot be read, cannot be kept aside or has
+    no usable other copy (the file is then left as it is). No key bytes are logged or written to a row."""
+    _check_fallbacks(path, (fallback,))
+
+    def install(target: Path, raw: bytes) -> None:
+        save_bytes_atomic(target, raw, mode=0o600)
+        make_private(target)
+
+    def no_key() -> NoReturn:
+        raise JsonFileNotFound(path, "missing")
+
+    kind = _Kind(check, str, install, reset=False, fallback_text=lambda raw, _data: raw, private_key=True)
+    return _read(path, no_key, Recovery.RESTORE, kind, (fallback,), waited=False, persona_dir=persona_dir).data
 
 
 def read_json(
@@ -551,7 +579,7 @@ def read_text_result(
     healed by the one heal: the newest valid ``.bak1``..``.bak3``, else, with ``reset=True``, ``default()`` written over it (outcome
     ``restored`` / ``reset``). With ``reset=False`` (``voice.md``) and no valid copy the file is left as it is, nothing is written
     over it, the result is ``default()`` in memory with outcome ``defaulted`` and an ``alarmed_unrecoverable`` anomaly (the offer to
-    salvage it is a later step, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
+    salvage it is ``load_voice``'s, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
     write has always been; a missing file with backups is NOT restored) and returned with outcome ``missing``.
 
     ``entries`` declares the blocks of a file that is repaired block by block (``brain.health.entries.Blocks``, #838 3.10): the good
@@ -779,6 +807,8 @@ def _heal(
     decision = keep_aside_decision(path, persona_dir)
     if decision is KeepAside.NOT_REPAIRED:
         _refuse_not_repaired(path, "damaged")
+    if decision is KeepAside.NONE and kind.private_key:  # a key folder that leads out of the persona folder
+        _refuse_not_repaired(path, "damaged", "outside the persona folder, where the replaced copy could not be kept")
     if decision is KeepAside.PERSONA:
         keep_root = persona_dir
     with _heal_guard(path):
@@ -812,7 +842,7 @@ def _pick(path: Path, kind: _Kind, fallbacks: tuple[Path, ...]):
     """Read-only walk: (chosen backup, chosen fallback, corrupt backups walked past with their signatures)."""
     walked: list[tuple[Path, tuple[int, int, int]]] = []
     chosen_bak: tuple[int, Path] | None = None
-    for i, bak in enumerate(_backups(path), 1):
+    for i, bak in enumerate(() if kind.private_key else _backups(path), 1):
         if not bak.exists():
             continue
         readable, ok, bsig = _valid(bak, kind)
@@ -1084,7 +1114,8 @@ def _install(path: Path, chosen_bak, chosen_fallback, kind: _Kind, detail: str):
             data = kind.check(raw)
             kind.install(path, kind.fallback_text(raw, data))
             try:
-                delete_file(chosen_fallback)
+                if not kind.private_key:  # the key's other copy stays
+                    delete_file(chosen_fallback)
             except OSError as exc:
                 # The restore is already in place; the used fallback is only an unused sidecar. Keep the restore.
                 logger.warning(
@@ -1093,7 +1124,7 @@ def _install(path: Path, chosen_bak, chosen_fallback, kind: _Kind, detail: str):
                 )
             return (
                 data,
-                "restored_from_bak1",
+                "key_restored" if kind.private_key else "restored_from_bak1",
                 f"{detail} | restored from fallback {chosen_fallback.name}"[:_DETAIL],
             )
         index, bak = chosen_bak
@@ -1213,7 +1244,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
     now = datetime.now(UTC)
     stamp = _filename_safe_timestamp(now)
     likely_cause = _classify_cause(path)
-    anomaly_kind = anomaly_kind_for(bad.kind)
+    anomaly_kind = "key_invalid" if kind.private_key else anomaly_kind_for(bad.kind)
     detail = _short_detail(bad.cause)
     merged: entry_repair.Repair | None = None
     merged_text = ""
@@ -1268,7 +1299,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
         if recover is Recovery.RESTORE:
             raise JsonFileError(path, bad.kind, _short(bad.cause)) from bad.cause
         # A kind that is never reset (voice.md, spec 3.10): the default is used in memory, the file is left as it is, and the
-        # offer to salvage it is a later step (6.5). The app's log says so even where no row is written (spec 6.2: a site that
+        # offer to salvage it is ``load_voice``'s (6.5). The app's log says so even where no row is written (spec 6.2: a site that
         # passes no persona folder has the log only). This is a producer of outcome "defaulted", with an I/O fault under DEFAULT.
         warn_throttled(
             logger,
@@ -1362,7 +1393,7 @@ def _restore_missing(path, default, recover, kind: _Kind, fallbacks, *, persona_
     no-backup exit and before the heal lock and any install (B5Q1): a file under neither the persona folder nor the data home is
     refused (``JsonFileError`` kind ``io``, the file left missing, the backup untouched, as for a damaged file). ``persona_dir``,
     when it holds the file, makes the restore a row of that persona's alarm log, and is passed on to the re-read."""
-    candidates = [*_backups(path), *fallbacks]
+    candidates = [*(() if kind.private_key else _backups(path)), *fallbacks]
     if not any(c.exists() for c in candidates):
         return None  # nothing to restore from; do not create a sidecar (or directories) for a first run
     decision = keep_aside_decision(path, persona_dir)
@@ -1408,7 +1439,7 @@ def _restore_missing_locked(path, kind: _Kind, fallbacks, keep_root: Path | None
     anomaly = BrainAnomaly(
         timestamp=datetime.now(UTC),
         file=path.name,
-        kind="json_parse_error",
+        kind="key_invalid" if kind.private_key else "json_parse_error",
         action=action,  # type: ignore[arg-type]
         quarantine_path=None,
         likely_cause="unknown",

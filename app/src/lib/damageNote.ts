@@ -21,12 +21,14 @@ export interface DamageNotices {
   damage: DamageNote | null;
   /** The files to ask about, in one question. */
   ask: string[];
+  /** The offers with their own yes or no (voice.md, the memories to add back, the link key), in the brain's words. */
+  offers: { question: string; file: string; why: string }[];
   info: { file: string; why: string }[];
   /** Whether to ask if the settings file may be repaired from its start-up copy. */
   settings: boolean;
 }
 
-export const NO_NOTICES: DamageNotices = { damage: null, ask: [], info: [], settings: false };
+export const NO_NOTICES: DamageNotices = { damage: null, ask: [], offers: [], info: [], settings: false };
 
 /** What an answer to the settings file's question names. */
 export const SETTINGS_FILE = "tunables.toml";
@@ -38,6 +40,7 @@ export async function readDamageNotices(persona: string): Promise<DamageNotices>
     return {
       damage: Array.isArray(read?.damage?.databases) ? read.damage : null,
       ask: Array.isArray(read?.ask) ? read.ask : [],
+      offers: Array.isArray(read?.offers) ? read.offers : [],
       info: Array.isArray(read?.info) ? read.info : [],
       settings: read?.settings === true,
     };
@@ -51,9 +54,15 @@ export async function readDamageNote(persona: string): Promise<DamageNote | null
   return (await readDamageNotices(persona)).damage;
 }
 
-/** Leave one answer for the brain: yes or no for exactly the files shown, or close for an information entry. */
-export async function answerQuestion(persona: string, answer: "yes" | "no" | "close", files: string[]): Promise<void> {
-  await invoke("write_question_answer", { persona, answer, files });
+/** Leave one answer for the brain: yes or no for exactly the files shown, or close for an information entry. `question` is
+ *  an offer's. */
+export async function answerQuestion(
+  persona: string,
+  answer: "yes" | "no" | "close",
+  files: string[],
+  question?: string,
+): Promise<void> {
+  await invoke("write_question_answer", { persona, answer, files, question });
 }
 
 /** PLACEHOLDER WORDING (#838, I10): the two questions, the database sentences, an information entry, an answer that was not
@@ -76,6 +85,10 @@ export function databaseWarnings(files: string[]): string[] {
     warnings.push("[placeholder] memories.db and hebbian.db are put back together.");
   }
   return warnings;
+}
+
+export function offerMessage(why: string): string {
+  return `[placeholder] ${why}`;
 }
 
 export function infoMessage({ file, why }: { file: string; why: string }): string {

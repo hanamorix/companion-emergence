@@ -27,7 +27,7 @@ from pathlib import Path
 from brain import dev_constants
 from brain.files.path_identity import is_within_authorized
 from brain.paths import get_home
-from brain.utils.file_ops import replace_file
+from brain.utils.file_ops import make_private, replace_file
 from brain.utils.time import parse_filename_safe_timestamp
 
 
@@ -159,8 +159,15 @@ def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
 
     ``source`` is the file kept when it is not ``path`` itself (as in :func:`move_aside`): the settings file lies in the home and
     is kept under a persona folder's name for it, and a linked one is kept as the file the link leads to.
+
+    A private key (``.key``) is made owner-only BEFORE it is linked or copied (a hard link shares the file's mode), and the
+    copy fallback creates its copy owner-only, so no kept copy of a key is wider, even for an instant (#838 9.3).
     """
     source = source or path
+    created_mode = 0o666  # what ``open`` uses by default, subject to the umask
+    if path.suffix == ".key":
+        created_mode = 0o600
+        make_private(source)
     for attempt in range(100):
         # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
         target = kept_aside_path(persona_dir, path, stamp, attempt)
@@ -174,7 +181,7 @@ def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
         except OSError:
             pass  # links unsupported or refused: fall back to a copy
         try:
-            with open(source, "rb") as src, open(target, "xb") as dst:
+            with open(source, "rb") as src, open(target, "xb", opener=lambda p, flags: os.open(p, flags, created_mode)) as dst:
                 shutil.copyfileobj(src, dst)
             shutil.copystat(source, target)
             return target
