@@ -103,6 +103,7 @@ def test_missing_gets_no_default_and_healthy_reads_as_before(persona: Path, name
 # ---- the cursors and the archive marker --------------------------------------------------------------------------------------
 
 
+@pytest.mark.large_grid(reason="A-80 (1): each of the three reads of these files, damaged and empty", ids=6)
 @pytest.mark.parametrize("name", ["cursor", "backfill", "marker"])
 @pytest.mark.parametrize("damage", [BAD, b""], ids=["bad-bytes", "empty"])
 def test_a_damaged_cursor_or_marker_starts_over_and_an_empty_one_reads_as_before(persona: Path, name: str, damage: bytes) -> None:
@@ -160,6 +161,7 @@ def _saved_page(persona: Path, *versions: str) -> Path:
     return path
 
 
+@pytest.mark.large_grid(reason="A-80 (1): a damaged or empty page, with a backup and without one", ids=6)
 @pytest.mark.parametrize("damage", [BAD, b"", b" \n"], ids=["bad-bytes", "empty", "blank"])
 @pytest.mark.parametrize("versions", [("only words",), ("old words", "new words")], ids=["no-backup", "backup"])
 def test_a_damaged_page_comes_from_its_backup_or_is_left(persona: Path, damage: bytes, versions: tuple[str, ...]) -> None:
@@ -208,6 +210,7 @@ _POINTERS = [BAD, b"", b"adapter-gone"]
 _POINTER_IDS = ["bad-bytes", "empty", "names-nothing"]
 
 
+@pytest.mark.large_grid(reason="A-80 (2): each way a pointer is damaged, against each stored layout that rebuilds it", ids=6)
 @pytest.mark.parametrize("pointer", _POINTERS, ids=_POINTER_IDS)
 @pytest.mark.parametrize("stored", ["u", "ur"], ids=["one-in-use", "beside-a-rejected-one"])
 def test_a_damaged_pointer_is_rebuilt_before_the_clean_up(
@@ -222,6 +225,7 @@ def test_a_damaged_pointer_is_rebuilt_before_the_clean_up(
     assert pointer in _kept(persona)
 
 
+@pytest.mark.large_grid(reason="A-80 (2): nothing may be deleted, for each way a pointer is damaged and each layout left as it is", ids=6)
 @pytest.mark.parametrize("pointer", _POINTERS, ids=_POINTER_IDS)
 @pytest.mark.parametrize("stored", ["rr", "uu"], ids=["none-in-use", "two-in-use"])
 def test_a_pointer_that_cannot_be_rebuilt_is_left_and_nothing_is_deleted(
@@ -310,6 +314,7 @@ def _note(persona: Path, live: bytes, backup: str | None) -> str:
     return research_notes.read_notes(path, persona)
 
 
+@pytest.mark.large_grid(reason="A-74 and A-80 (3): each damage position, with a backup and without one", ids=20)
 @pytest.mark.parametrize("backup", [True, False], ids=["backup", "no-backup"])
 @pytest.mark.parametrize("case", list(_DAMAGE))
 def test_a_damaged_note_keeps_its_good_blocks_and_takes_the_rest_from_the_backup(persona: Path, case: str, backup: bool) -> None:
