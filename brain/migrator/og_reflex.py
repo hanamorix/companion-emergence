@@ -34,8 +34,10 @@ _OUTPUT_RENAMES = {
 }
 
 
-def extract_arcs_from_og(og_reflex_engine_path: Path) -> list[dict[str, Any]]:
-    """Return a list of new-schema arc dicts extracted from OG source."""
+def extract_arcs_from_og(og_reflex_engine_path: Path, dropped: list[str] | None = None) -> list[dict[str, Any]]:
+    """Return a list of new-schema arc dicts extracted from OG source. An entry that cannot be used is left out, its reason
+    added to ``dropped``."""
+    dropped = [] if dropped is None else dropped
     source = og_reflex_engine_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
 
@@ -56,14 +58,21 @@ def extract_arcs_from_og(og_reflex_engine_path: Path) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for key_node, value_node in zip(arcs_node.keys, arcs_node.values, strict=True):
         if not isinstance(key_node, ast.Constant) or not isinstance(key_node.value, str):
+            dropped.append("an arc without a text name")
             continue
         if not isinstance(value_node, ast.Dict):
+            dropped.append("an arc that is not a dict")
             continue
         name = key_node.value
-        arc_dict = ast.literal_eval(value_node)
-        transformed = _transform_og_arc(name, arc_dict)
-        if transformed is not None:
-            result.append(transformed)
+        try:
+            transformed = _transform_og_arc(name, ast.literal_eval(value_node))
+        except (TypeError, ValueError) as exc:
+            dropped.append(f"arc {name}: {exc}")
+            continue
+        if transformed is None:
+            dropped.append(f"arc {name}: a part is missing")
+            continue
+        result.append(transformed)
     return result
 
 
@@ -104,6 +113,7 @@ def migrate_reflex_arcs(
     *,
     og_reflex_engine_path: Path | None = None,
     force: bool = True,
+    dropped: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Write (or update) reflex_arcs.json in `persona_dir` with provenance stamps.
 
@@ -121,12 +131,13 @@ def migrate_reflex_arcs(
 
     Returns the list of arc dicts written.
     """
+    dropped = [] if dropped is None else dropped
     persona_dir.mkdir(parents=True, exist_ok=True)
     arcs_path = persona_dir / "reflex_arcs.json"
 
     # 1. Build the source arc list (OG extraction or default bundled arcs).
     if og_reflex_engine_path is not None:
-        source_arcs: list[dict[str, Any]] = extract_arcs_from_og(og_reflex_engine_path)
+        source_arcs: list[dict[str, Any]] = extract_arcs_from_og(og_reflex_engine_path, dropped)
     else:
         default_data = read_json(_default_arcs_path(), recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled: absent/corrupt is an install bug)
         source_arcs = list(default_data.get("arcs", []))
@@ -161,6 +172,7 @@ def migrate_reflex_arcs(
             ReflexArc.from_dict(arc_dict)  # an arc the file's own check would refuse is not written
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning("reflex arcs: OG arc %r is not usable and is left out (%s)", arc_dict.get("name"), exc)
+            dropped.append(f"arc {arc_dict.get('name')}: {exc}")
             continue
         arcs_to_write.append(arc_dict)
 

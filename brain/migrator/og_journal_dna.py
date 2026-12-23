@@ -19,24 +19,29 @@ from pathlib import Path
 from typing import Any
 
 from brain.creative.dna import check_tendency, check_text, save_creative_dna
-from brain.health.json_io import read_json
+from brain.health.json_io import JsonFileError, read_json_result
 from brain.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
 
 
-def migrate_creative_dna(*, persona_dir: Path, og_root: Path) -> bool:
+def migrate_creative_dna(*, persona_dir: Path, og_root: Path, dropped: list[str] | None = None) -> bool:
     """Convert OG nell_creative_dna.json to the new schema. Returns True if
-    migration ran, False if the OG file was missing.
+    migration ran, False if the OG file was missing. An unreadable file raises.
+    A part that cannot be used is left out, its reason added to ``dropped``.
 
     Handles both OG schema variants:
       - older: tendencies = list[str] (treated as active)
       - newer: tendencies = {active, emerging, fading}
     """
+    dropped = [] if dropped is None else dropped
     og_path = og_root / "data" / "nell_creative_dna.json"
     if not og_path.exists():
         return False
-    og = read_json(og_path, default=dict, expect=dict)  # unreadable: {}; a damaged source raises and is left as it is
+    read = read_json_result(og_path, default=dict, expect=dict)  # a damaged source raises and is left as it is
+    if read.kind == "io":
+        raise JsonFileError(og_path, "io")
+    og = read.data
     if not og:
         return False
 
@@ -47,16 +52,22 @@ def migrate_creative_dna(*, persona_dir: Path, og_root: Path) -> bool:
     reasoning = "imported from OG NellBrain on migration"
 
     def _texts(key: str) -> list[str]:
-        return _usable(list(style.get(key, [])), check_text)
+        return _usable(list(style.get(key, [])), check_text, dropped)
 
     core_voice = style.get("core_voice", "")
+    if not isinstance(core_voice, str):
+        dropped.append("core_voice is not a text")
+        core_voice = ""
+    tendencies = style.get("tendencies", [])
+    if not isinstance(tendencies, (list, dict)):
+        dropped.append("tendencies is neither a list nor an object")
     new = {
         "version": 1,
-        "core_voice": core_voice if isinstance(core_voice, str) else "",
+        "core_voice": core_voice,
         "strengths": _texts("strengths"),
         "tendencies": {
-            bucket: _usable(items, check_tendency)
-            for bucket, items in _migrate_tendencies(style.get("tendencies", []), file_mtime, reasoning).items()
+            bucket: _usable(items, check_tendency, dropped)
+            for bucket, items in _migrate_tendencies(tendencies, file_mtime, reasoning).items()
         },
         "influences": _texts("influences"),
         "avoid": _texts("avoid"),
@@ -65,7 +76,7 @@ def migrate_creative_dna(*, persona_dir: Path, og_root: Path) -> bool:
     return True
 
 
-def _usable(items: list, check: Callable[[Any], None]) -> list:
+def _usable(items: list, check: Callable[[Any], None], dropped: list[str]) -> list:
     """The items the file's own check takes: a refused one is left out with a warning, never written."""
     out = []
     for item in items:
@@ -73,6 +84,7 @@ def _usable(items: list, check: Callable[[Any], None]) -> list:
             check(item)
         except (KeyError, ValueError) as exc:
             logger.warning("creative_dna migration: an item is not usable and is left out (%s)", exc)
+            dropped.append(str(exc))
             continue
         out.append(item)
     return out

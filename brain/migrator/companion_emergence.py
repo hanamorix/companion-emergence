@@ -28,6 +28,7 @@ from typing import Any
 from brain import app_config, dev_constants
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.migrator.install_swap import install_over, refuse_if_in_use
+from brain.migrator.left_out import ImportStopped, LeftOut, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.paths import get_persona_dir
 
@@ -59,34 +60,38 @@ def _dir_size_bytes(p: Path) -> int:
 
 
 def _count_rows(db: Path, table: str) -> int:
+    """The rows of ``table``: 0 for a database that is not there, sqlite3.DatabaseError when they cannot be counted."""
     if not db.is_file():
         return 0
+    # This connection opens the database (memories.db among them) in normal read-write mode,
+    # and the code below only reads from it. SQLite read-only mode is deliberately not used,
+    # because it can behave differently while another process is writing. So nothing here
+    # enforces read-only.
+    # memdb-single-writer reader exception: only a SELECT COUNT(*) of a SOURCE persona's
+    # tables (memories.db among them) for the migrate preflight. It stays outside
+    # MemoryStore for now (owner ruling); the scanner is tests/unit/test_memories_db_single_writer.py.
+    conn = sqlite3.connect(db)
     try:
-        # This connection opens the database (memories.db among them) in normal read-write mode,
-        # and the code below only reads from it. SQLite read-only mode is deliberately not used,
-        # because it can behave differently while another process is writing. So nothing here
-        # enforces read-only.
-        # memdb-single-writer reader exception: only a SELECT COUNT(*) of a SOURCE persona's
-        # tables (memories.db among them) for the migrate preflight. It stays outside
-        # MemoryStore for now (owner ruling); the scanner is tests/unit/test_memories_db_single_writer.py.
-        conn = sqlite3.connect(db)
-        try:
-            return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        finally:
-            conn.close()
-    except sqlite3.DatabaseError:
-        return 0
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        conn.close()
 
 
 def _read_source_lived_age(input_dir: Path) -> float:
     """Read lived_age_hours from the source's felt_time_state.json without
     mutating it. 0.0 if absent or unreadable (fresh-brain default); a
-    damaged one raises, which stops the import."""
+    damaged one, or a value that is no number, raises."""
     data = read_json(input_dir / "felt_time_state.json", default=dict, expect=dict)
-    try:
-        return float(data.get("lived_age_hours", 0.0))
-    except (TypeError, ValueError):
-        return 0.0
+    return float(data.get("lived_age_hours", 0.0))
+
+
+_COUNTED = (
+    ("memory_count", "memories.db", "memories"),
+    # Hebbian edges table is named `hebbian_edges` (brain/memory/hebbian.py)
+    ("hebbian_edge_count", "hebbian.db", "hebbian_edges"),
+    # Soul crystallizations table is named `crystallizations` (brain/soul/store.py)
+    ("crystallization_count", "crystallizations.db", "crystallizations"),
+)
 
 
 def preflight_companion_emergence(input_dir: Path) -> dict[str, Any]:
@@ -150,11 +155,13 @@ def preflight_companion_emergence(input_dir: Path) -> dict[str, Any]:
     result["persona_name"] = input_dir.name
     result["imported_user_name"] = config.get("user_name")
     result["imported_voice_template"] = config.get("voice_template")
-    result["memory_count"] = _count_rows(memories_db, "memories")
-    # Hebbian edges table is named `hebbian_edges` (brain/memory/hebbian.py)
-    result["hebbian_edge_count"] = _count_rows(input_dir / "hebbian.db", "hebbian_edges")
-    # Soul crystallizations table is named `crystallizations` (brain/soul/store.py)
-    result["crystallization_count"] = _count_rows(input_dir / "crystallizations.db", "crystallizations")
+    for key, name, table in _COUNTED:
+        try:
+            result[key] = _count_rows(input_dir / name, table)
+        except sqlite3.DatabaseError as exc:  # the count stays None and the database is named (#838 3.12)
+            result["warnings"].append(
+                {"code": "uncounted_database", "message": f"{name}: {exc}", "detail": {"database": name}}
+            )
     result["source_size_bytes"] = _dir_size_bytes(input_dir)
     result["ok"] = True
     return result
@@ -182,7 +189,8 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
     preflight = preflight_companion_emergence(args.input_dir)
     if not preflight["ok"]:
         first = preflight["errors"][0]
-        raise ValueError(f"{first['code']}: {first['message']}")
+        # PLACEHOLDER WORDING (#838): the final text is the owner's.
+        raise ImportStopped(f"{args.input_dir}: {first['code']}: {first['message']} Nothing was installed.")
 
     target_dir = get_persona_dir(args.install_as)
     if target_dir.exists():
@@ -197,7 +205,15 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
     work_dir = target_dir.with_name(f"{target_dir.name}.new")
     if work_dir.exists():
         shutil.rmtree(work_dir)
-    shutil.copytree(args.input_dir, work_dir, dirs_exist_ok=False)
+    with stops_import(args.input_dir):  # a file that cannot be copied is named in the error
+        shutil.copytree(args.input_dir, work_dir, dirs_exist_ok=False)
+
+    not_read: list[LeftOut] = []
+    try:
+        lived_age = _read_source_lived_age(args.input_dir)
+    except (OSError, TypeError, ValueError) as exc:  # read only for this record: left out and named (#838 3.12)
+        lived_age = 0.0
+        not_read.append(left_out(args.input_dir / "felt_time_state.json", exc))
 
     manifest = {
         "generated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -208,7 +224,7 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
         "memory_count": preflight["memory_count"],
         "crystallization_count": preflight["crystallization_count"],
         "hebbian_edge_count": preflight["hebbian_edge_count"],
-        "lived_age_hours_at_migration": _read_source_lived_age(args.input_dir),
+        "lived_age_hours_at_migration": lived_age,
     }
     # The import record keeps the chain its fourth writer (migrator/report.py) keeps (#838 spec 7.2); the folder was
     # copied from the input folder, so the chain is empty unless that folder already held a record. [#838 E3] The write
@@ -227,9 +243,9 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
 
     elapsed = time.monotonic() - started
     return MigrationReport(
-        memories_migrated=preflight["memory_count"] or 0,
+        memories_migrated=preflight["memory_count"],
         memories_skipped=[],
-        edges_migrated=preflight["hebbian_edge_count"] or 0,
+        edges_migrated=preflight["hebbian_edge_count"],
         edges_skipped=0,
         elapsed_seconds=elapsed,
         source_manifest=[],
@@ -238,7 +254,7 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
             f"nell memory list --persona {args.install_as} --limit 10",
         ],
         next_steps_install_cmd="(none — copy complete; relaunch Companion Emergence)",
-        crystallizations_migrated=preflight["crystallization_count"] or 0,
+        crystallizations_migrated=preflight["crystallization_count"],
         crystallizations_skipped_reason=None,
         creative_dna_migrated=False,
         creative_dna_skipped_reason="forward-copy preserves whatever existed",
@@ -247,4 +263,10 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
         legacy_skipped_reason=None,
         bytes_copied=preflight["source_size_bytes"],
         source_kind="companion-emergence",
+        left_out=not_read,
+        uncounted=[
+            LeftOut(w["detail"]["database"], w["message"].partition(": ")[2])
+            for w in preflight["warnings"]
+            if w["code"] == "uncounted_database"
+        ],
     )
