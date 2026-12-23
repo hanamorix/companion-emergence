@@ -204,7 +204,10 @@ def look_add_back(persona_dir: Path, name: str, entry: dict[str, Any]) -> str | 
 
 def add_back(persona_dir: Path, name: str) -> str:
     """A yes: add the memories of the kept-aside database that the restored one lacks, and the links between memories that
-    exist. Nothing held is changed or un-faded, and nothing is pruned."""
+    exist. Nothing held is changed or un-faded, and nothing is pruned.
+
+    Accepted edge (#838 6.5, S26, B47 Q4): a memory forgotten since the restore comes back, because the kept file still holds
+    it; the owner chose "Add only" knowing that, and it can fade again."""
     if look_add_back(persona_dir, name, {}) is None:
         return ""
     unread: list[str] = []
