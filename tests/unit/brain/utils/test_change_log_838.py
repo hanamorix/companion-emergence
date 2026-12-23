@@ -12,7 +12,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -536,15 +535,47 @@ def test_a_store_that_cannot_take_its_counter_does_not_open_and_the_health_check
     assert _counter(db) == 0
 
 
+def _count_busy_waits(monkeypatch) -> list[str]:
+    """The statements of the connections made from now on that ran out a busy wait, one item a wait. A lock met with no wait
+    set (a look that only asks) is not one. Counted, not timed: a slow machine stretches a wait."""
+    waits: list[str] = []
+    connect = sqlite3.connect
+
+    def counted(run, conn, sql, *args):
+        try:
+            return run(sql, *args)
+        except sqlite3.OperationalError as exc:
+            if sqlite_open.is_lock_error(exc) and sqlite3.Connection.execute(conn, "PRAGMA busy_timeout").fetchone()[0]:
+                waits.append(sql)
+            raise
+
+    class Counted(sqlite3.Connection):
+        def execute(self, sql, *args):
+            return counted(super().execute, self, sql, *args)
+
+        def executemany(self, sql, *args):
+            return counted(super().executemany, self, sql, *args)
+
+        def executescript(self, sql):
+            return counted(super().executescript, self, sql)
+
+        def commit(self):
+            run = super().commit
+            return counted(lambda _sql: run(), self, "COMMIT")
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, factory=Counted, **k))
+    return waits
+
+
 def test_a_held_memories_database_is_waited_for_once_at_its_first_open(tmp_path, monkeypatch):
-    monkeypatch.setattr(dev_constants, "MEMORIES_DB_BUSY_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(dev_constants, "MEMORIES_DB_BUSY_TIMEOUT_S", 0.05)
     db = _without_counter(tmp_path, "memories.db")
     with closing(sqlite3.connect(db, isolation_level=None)) as holder:
         holder.execute("BEGIN IMMEDIATE")
-        started = time.monotonic()  # time is what is under test: one busy wait of 1 s, not two
+        waits = _count_busy_waits(monkeypatch)
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             MemoryStore(db)
-        assert 1.0 <= time.monotonic() - started < 1.8
+    assert waits == ["BEGIN IMMEDIATE"]
 
 
 def test_triggers_already_in_place_stay_when_the_second_look_meets_a_fault(tmp_path, monkeypatch):
@@ -606,14 +637,14 @@ def test_a_held_database_whose_log_needs_preparing_is_not_reported_as_an_unusabl
     assert _rows(tmp_path) == []
 
 
-def test_a_held_log_that_needs_preparing_is_waited_for_once(tmp_path):
+def test_a_held_log_that_needs_preparing_is_waited_for_once(tmp_path, monkeypatch):
     db = _log_that_needs_preparing(tmp_path)
     _raw(_log_path(db), "PRAGMA journal_mode = WAL", "CREATE TABLE other (x)")
     with closing(sqlite3.connect(_log_path(db), isolation_level=None)) as holder:
         holder.execute("BEGIN IMMEDIATE")
-        started = time.monotonic()  # time is what is under test: one busy wait of 1 s, not two
-        _open(db, profile=OpenProfile(1.0, record_changes=True)).close()
-        assert time.monotonic() - started < 1.8
+        waits = _count_busy_waits(monkeypatch)
+        _open(db, profile=OpenProfile(0.05, record_changes=True)).close()
+    assert waits == ["BEGIN IMMEDIATE"]
     assert _rows(tmp_path) == [DATA_LOG_ROW]
 
 
