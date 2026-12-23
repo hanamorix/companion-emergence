@@ -202,6 +202,8 @@ def test_a_folder_that_cannot_be_put_in_place_is_refused(tmp_path, monkeypatch, 
         if sys.platform.startswith("win") or os.geteuid() == 0:
             pytest.skip("folder modes do not stop this user")
         locked = out.parent if why == "parent_read_only" else out
+    if why != "in_use_at_the_swap":  # refused before any work: an input that would stop the run is never read
+        (input_dir / "memories_v2.json").unlink()
     before = _snapshot(tmp_path)
     if locked is not None:
         locked.chmod(0o500)
