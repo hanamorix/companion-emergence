@@ -237,28 +237,6 @@ def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _extract_old_text_from_diff(diff: str) -> str:
-    """Pull the first removed line out of a simple unified diff.
-
-    Handles the one-line diffs produced by the voice-reflection prompt
-    (a single `- old\n+ new` pair). Skips the `---` file header. Multi-
-    line diff support can come later when reflection learns to propose
-    bigger edits.
-    """
-    for line in diff.splitlines():
-        if line.startswith("- ") and not line.startswith("---"):
-            return line[2:]
-    return ""
-
-
-def _extract_new_text_from_diff(diff: str) -> str:
-    """Pull the first added line out of a simple unified diff. See `_extract_old_text_from_diff`."""
-    for line in diff.splitlines():
-        if line.startswith("+ ") and not line.startswith("+++"):
-            return line[2:]
-    return ""
-
-
 def _word_chunks(text: str) -> list[str]:
     """Split text into word-or-whitespace tokens preserving spacing.
 
@@ -2640,6 +2618,7 @@ def build_app(
             update_audit_state,
         )
         from brain.initiate.memory import update_initiate_memory_for_state
+        from brain.initiate.voice_edit import NAMES_NO_PASSAGE, PASSAGE_NOT_FOUND, proposed_texts
         from brain.persona_config import PersonaConfig
         from brain.pronouns import resolve
         from brain.soul.store import SoulStore, VoiceEvolution
@@ -2666,19 +2645,16 @@ def build_app(
             ),
             None,
         )
-        if matched is None or not matched.diff:
+        if matched is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"no voice-edit audit row for {audit_id}",
             )
 
-        old_text = _extract_old_text_from_diff(matched.diff)
-        proposed_new_text = _extract_new_text_from_diff(matched.diff)
-        if not old_text:
-            raise HTTPException(
-                status_code=409,
-                detail="cannot apply voice edit: diff has no removed line",
-            )
+        old_text, proposed_new_text = proposed_texts(matched)
+        # The two refusals below are the ones `why_not_applicable` tells the app about beforehand: same rule, same words.
+        if not old_text.strip():
+            raise HTTPException(status_code=409, detail=NAMES_NO_PASSAGE)
 
         user_modified = isinstance(with_edits, str) and with_edits != ""
         new_text = with_edits if user_modified else proposed_new_text
@@ -2694,7 +2670,7 @@ def build_app(
         if old_text not in current:
             raise HTTPException(
                 status_code=409,
-                detail=("cannot apply voice edit: old text not present in template"),
+                detail=PASSAGE_NOT_FOUND,
             )
         new_content = current.replace(old_text, new_text, 1)
 
@@ -2731,7 +2707,7 @@ def build_app(
                     VoiceEvolution(
                         id=f"ve_{audit_id}",
                         accepted_at=now_iso,
-                        diff=matched.diff,
+                        diff=matched.diff or "",
                         old_text=old_text,
                         new_text=new_text,
                         rationale=matched.decision_reasoning,

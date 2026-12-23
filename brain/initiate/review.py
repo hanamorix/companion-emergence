@@ -60,6 +60,7 @@ from brain.initiate.reflection import (
 from brain.initiate.resonance import run_resonance_tick
 from brain.initiate.schemas import AuditRow, InitiateCandidate, make_audit_id
 from brain.initiate.user_pattern import UserPresence
+from brain.initiate.voice_edit import why_not_applicable
 from brain.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -258,8 +259,15 @@ def _process_one_candidate(
             final_reasoning = f"blocked_by_gate: {reason}"
 
     diff_payload: str | None = None
-    if candidate.kind == "voice_edit_proposal" and candidate.proposal:
-        diff_payload = candidate.proposal.get("diff", "") or None
+    old_text: str | None = None
+    new_text: str | None = None
+    cannot_apply: str | None = None
+    if candidate.kind == "voice_edit_proposal":
+        diff_payload = proposal.get("diff", "") or None
+        old_text, new_text = proposal.get("old_text"), proposal.get("new_text")
+        if not (isinstance(old_text, str) and isinstance(new_text, str)):
+            old_text = new_text = ""  # the model's answer is malformed: shown as not applicable, never guessed at
+        cannot_apply = why_not_applicable(old_text, current_voice)
 
     row = AuditRow(
         audit_id=audit_id,
@@ -273,6 +281,8 @@ def _process_one_candidate(
         gate_check=gate_check,
         delivery=None,
         diff=diff_payload,
+        old_text=old_text,
+        new_text=new_text,
     )
     append_audit_row(persona_dir, row)
 
@@ -302,6 +312,9 @@ def _process_one_candidate(
                 timestamp=now.isoformat(),
                 kind=candidate.kind,
                 diff=diff_payload,
+                old_text=old_text,
+                new_text=new_text,
+                cannot_apply=cannot_apply,
             )
         except Exception:
             logger.exception(
