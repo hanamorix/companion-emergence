@@ -749,6 +749,145 @@ def test_a_zero_change_on_a_channel_she_lacks_adds_no_placeholder_and_is_acknowl
     assert state.current_gap is not None and state.current_gap.status == "acknowledged"
 
 
+# --- the channel vanishes from her vocabulary between the check and the fold (#875) --------------------------------------
+
+
+def _write_vocabulary(persona_dir: Path, *names: str) -> None:
+    """Rewrite her whole vocabulary file on disk with exactly these entries, as a rebuild or a repair does."""
+    import json
+
+    entries = [
+        {"name": n, "description": "a word of her own", "category": "persona_extension", "decay_half_life_days": 5.0, "intensity_clamp": 10.0}
+        for n in names
+    ]
+    (persona_dir / "emotion_vocabulary.json").write_text(json.dumps({"version": 1, "emotions": entries}), encoding="utf-8")
+
+
+def _after_the_state_change(monkeypatch, then) -> None:
+    """Run `then` once the real state change is saved and its lock released, before the fold: where another writer can land."""
+    from brain.self_model import reconcile
+
+    real = reconcile._change_current_gap
+
+    def change_then(*args, **kwargs):
+        result = real(*args, **kwargs)
+        then()
+        return result
+
+    monkeypatch.setattr(reconcile, "_change_current_gap", change_then)
+
+
+def _live_with_a_word_of_her_own(persona_dir: Path) -> None:
+    """Live, no bridge in this process: her file holds "zorblesque", so the channel check passes; without it the fold drops it."""
+    _write_vocabulary(persona_dir, "zorblesque")
+    _go_live(persona_dir, joy=5.0)
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [
+        {"status": "open", "last_seen_ts": "2026-12-01T10:00:00+00:00", "channel_cooldowns": {"joy": "2026-12-02T10:00:00Z"}},
+        {"status": "acknowledged", "last_seen_ts": None, "channel_cooldowns": {"zorblesque": "2026-12-02T10:00:00Z"}},
+    ],
+    ids=["open", "acknowledged_earlier"],
+)
+def test_a_channel_gone_before_the_fold_is_an_error_and_the_gap_is_put_back(tmp_path: Path, monkeypatch, previous) -> None:
+    """The change was dropped, so the call may not report ok, count a reconcile or leave the gap hidden for its cooldown."""
+    from brain.emotion import engine_files
+    from brain.self_model.reconcile import _NAME_MISSING
+    from brain.self_model.resolve import load_audit
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0}, **previous)
+    before, _ = load_or_recover(tmp_path)
+    queued = len(engine_files.read_queue(tmp_path, from_line=0).events)
+    _after_the_state_change(monkeypatch, lambda: _write_vocabulary(tmp_path))
+
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}
+    assert load_or_recover(tmp_path)[0] == before  # status, cooldowns and last_seen_ts exactly as they were
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+    assert len(engine_files.read_queue(tmp_path, from_line=0).events) == queued
+
+
+@pytest.mark.parametrize("writer", ["a_new_gap", "her_own_dismissal"])
+def test_a_gap_another_writer_changed_before_the_undo_is_left_alone(tmp_path: Path, monkeypatch, writer: str) -> None:
+    """The undo touches only the gap this call acknowledged: a gap saved in between, or a later choice on the same gap, wins.
+    The result then does not claim that nothing was changed."""
+    import threading
+
+    from brain.self_model.resolve import load_audit
+    from brain.self_model.state import locked, push_gap
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    written: list[SelfModelState] = []
+
+    def write() -> None:
+        with locked(tmp_path):
+            state, _ = load_or_recover(tmp_path)
+            assert state.current_gap is not None
+            if writer == "a_new_gap":
+                state = push_gap(state, Gap(per_channel={"grief": 2.0}, magnitude=2.0, unnamed_pressure=0.0))
+            else:
+                state.current_gap.status = "dismissed"
+            save(tmp_path, state)
+            written.append(state)
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        t = threading.Thread(target=write, daemon=True)
+        t.start()
+        t.join(10)
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert len(written) == 1
+    assert load_or_recover(tmp_path)[0] == written[0]
+    assert result == {"error": f"{_CHANGE_STEM}: an unexpected error happened."}
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_an_undo_that_cannot_get_the_lock_says_the_gap_is_still_acknowledged(tmp_path: Path, monkeypatch) -> None:
+    from brain import dev_constants
+    from brain.self_model.resolve import load_audit
+    from brain.utils.file_lock import file_lock
+
+    monkeypatch.setattr(dev_constants, "SELF_MODEL_LOCK_WAIT_S", 0.2)
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    holder = file_lock(tmp_path / "self_model_state.json")
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        holder.__enter__()  # a stalled holder: it keeps the lock past the undo's whole wait
+
+    _after_the_state_change(monkeypatch, both)
+    try:
+        result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel="zorblesque", delta=0.5)
+    finally:
+        holder.__exit__(None, None, None)
+
+    assert result == {"error": _LOCK_MESSAGES[3].replace("5 seconds", "0.2 seconds")}
+    gap = load_or_recover(tmp_path)[0].current_gap
+    assert gap is not None and gap.status == "acknowledged" and "zorblesque" in gap.channel_cooldowns  # as the text says
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_a_channel_gone_before_the_fold_with_no_current_gap_is_an_error_too(tmp_path: Path, monkeypatch) -> None:
+    from brain.self_model.reconcile import _NAME_MISSING
+    from brain.self_model.resolve import load_audit
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _after_the_state_change(monkeypatch, lambda: _write_vocabulary(tmp_path))
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}
+    assert load_or_recover(tmp_path)[0].current_gap is None
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
 # --- the log line for a swallowed engine failure says specifically what went wrong (#803 step 20b) ----------------------
 
 
