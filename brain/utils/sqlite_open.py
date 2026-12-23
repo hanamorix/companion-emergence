@@ -125,6 +125,7 @@ from brain.utils.damaged_files import (
     move_aside,
     relative_to_persona,
 )
+from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, is_writable, make_dirs, stat_path
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import _filename_safe_timestamp
@@ -267,11 +268,8 @@ def look_before_connect(db_path: str | Path, caller: str) -> bool:
     changes and a connect would delete it; a ``-journal`` is left. The ``-wal`` is looked for BEFORE the main file, because a
     database being created writes its main file before it has a ``-wal``. A database that is empty or missing while its copy is
     there is damage (``check_failed``) and raises ``BrainIntegrityError``. A look that fails, or a ``-wal`` that cannot be kept
-    aside, is an I/O fault: one row, and ``sqlite3.OperationalError``.
-
-    Accepted edge (#838 s25, P4): a stale ``-wal`` beside an empty database with no copy, met by two processes at once: one
-    keeps it aside and creates the database, and the other, still acting on its earlier look, then moves the new ``-wal``, with
-    the first commits, into ``damaged_files/`` too. It takes a leftover log and two opens in the same instant."""
+    aside, is an I/O fault: one row, and ``sqlite3.OperationalError``. Two first opens at once do not move the log the other
+    has made: see :func:`_keep_log_aside` (build answer B36)."""
     from brain.health import damage_note
     from brain.health.anomaly import BrainIntegrityError
 
@@ -282,9 +280,7 @@ def look_before_connect(db_path: str | Path, caller: str) -> bool:
         had_wal = stat_path(wal) is not None
         state = database_file_state(db_path)
         if had_wal and state is not DatabaseFile.PRESENT:
-            move_database_aside(db_path, persona_dir, replacement_follows=False, sidecars=("-wal", "-shm"))
-            if stat_path(wal) is not None:
-                raise OSError(errno.EIO, "the write-ahead log beside an empty database could not be kept aside", str(wal))
+            state = _keep_log_aside(db_path, persona_dir, wal)
     except OSError as exc:
         from brain.health.report import report_io_fault
 
@@ -295,6 +291,26 @@ def look_before_connect(db_path: str | Path, caller: str) -> bool:
         check_failed(db_path, exc, finder=caller)
         raise exc
     return state is DatabaseFile.PRESENT
+
+
+def _keep_log_aside(db_path: Path, persona_dir: Path, wal: Path) -> DatabaseFile:
+    """Keep the ``-wal`` (and ``-shm``) beside an empty or missing database aside, and return the state the database is then in.
+
+    Only a process about to do this takes the lock, on the ``-wal``'s own path: some callers already hold the database's lock.
+    Under it both are looked at again, so the log another opener has made meanwhile stays. The ``-shm`` goes first. A move that
+    fails raises ``OSError`` only when a fresh look still finds no database."""
+    with file_lock(wal):
+        had_wal = stat_path(wal) is not None
+        state = database_file_state(db_path)
+        if not had_wal or state is DatabaseFile.PRESENT:
+            return state
+        move_database_aside(db_path, persona_dir, replacement_follows=False, sidecars=("-shm", "-wal"))
+        if stat_path(wal) is None:
+            return state
+        state = database_file_state(db_path)
+        if state is not DatabaseFile.PRESENT:
+            raise OSError(errno.EIO, "the write-ahead log beside an empty database could not be kept aside", str(wal))
+        return state
 
 
 def is_lock_error(exc: BaseException) -> bool:
@@ -861,6 +877,8 @@ def _install_change_recording(conn: sqlite3.Connection, db_path: Path) -> None:
             detached = not conn.in_transaction and _attached_log(conn) is not None
             if detached:
                 _detach_log(conn)
+            # Another program holding memories.db at the first open without a counter: about 31 s of waiting, then this open
+            # and with it the start fail; the next start tries again (#838 build answer B36, P4).
             _create_counter(conn)
             if detached:
                 _attach_log(conn, db_path)

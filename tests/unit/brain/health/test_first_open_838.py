@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -327,13 +328,21 @@ def test_a_new_database_opens_and_a_log_without_it_is_kept_aside(persona, _no_re
     assert [(r["action"], r["file"]) for r in _rows(persona)] == [("kept_aside", "crystallizations.db")]
 
 
-@pytest.mark.parametrize("fault", ["look", "linked-folder"])
+@pytest.mark.parametrize("fault", ["look", "linked-folder", "lock"])
 def test_a_look_that_fails_or_a_log_that_cannot_be_kept_aside_connects_to_nothing(
     persona, tmp_path, _no_real_stop, monkeypatch, fault
 ):
-    """A disk or permission fault is no damage. A -wal that cannot be kept aside (its folder links out of the persona folder)
-    stays where it is, and nothing connects, which would delete it."""
-    if fault == "look":
+    """A disk or permission fault is no damage. A -wal that cannot be kept aside (its folder links out of the persona folder,
+    or its lock file fails) stays where it is, and nothing connects, which would delete it."""
+    if fault == "lock":
+        path = persona / "crystallizations.db"
+        path.with_name("crystallizations.db-wal").write_bytes(b"committed changes")
+
+        def refuse(target):
+            raise PermissionError("no")
+
+        monkeypatch.setattr(sqlite_open, "file_lock", refuse)
+    elif fault == "look":
         path = persona / "memories.db"
 
         def refuse(db_path):
@@ -353,9 +362,110 @@ def test_a_look_that_fails_or_a_log_that_cannot_be_kept_aside_connects_to_nothin
         _open(path)
 
     assert not path.exists() and _note(persona) is None and _no_real_stop == []
-    if fault == "linked-folder":
-        assert path.with_name("kindled_link.db-wal").read_bytes() == b"committed changes"
+    if fault != "look":
+        assert path.with_name(path.name + "-wal").read_bytes() == b"committed changes"
     assert {r["kind"] for r in _rows(persona)} == {"io_fault"}
+    assert fault != "lock" or len(_rows(persona)) == 1
+
+
+def test_a_log_that_cannot_be_moved_is_no_fault_once_the_database_is_there(persona, _no_real_stop, monkeypatch):
+    """The fresh look after a failed move (B36): another program has made the database meanwhile."""
+    path = persona / "crystallizations.db"
+    (persona / "crystallizations.db-wal").write_bytes(b"in use")
+
+    def made_by_another(db_path, *args, **kwargs):
+        _make(Path(db_path))  # its connect deletes a -wal beside an empty database
+        Path(f"{db_path}-wal").write_bytes(b"in use")
+
+    monkeypatch.setattr(sqlite_open, "move_database_aside", made_by_another)
+
+    assert sqlite_open.look_before_connect(path, "test")
+
+    assert (persona / "crystallizations.db-wal").read_bytes() == b"in use"
+    assert _note(persona) is None and _no_real_stop == [] and _rows(persona) == []
+
+
+@pytest.mark.parametrize("held_look", [1, 2], ids=["after-first-look", "after-second-look"])
+def test_a_second_first_open_leaves_the_log_the_first_one_made(persona, _no_real_stop, monkeypatch, held_look):
+    """Two first opens beside an old -wal (B36): the second is held after its first look, or after its second (under the
+    lock). The first opens, writes and stays open while the second goes on, and the second is released without waiting for
+    the first to finish."""
+    path = persona / "works.db"
+    wal = persona / "works.db-wal"
+    wal.write_bytes(b"orphan")
+    held, release, move_on, wrote, finish = (threading.Event() for _ in range(5))
+    real_look, real_lock = sqlite_open.database_file_state, sqlite_open.file_lock
+    looks: list[object] = []
+    errors: list[BaseException] = []
+
+    def look(db_path):
+        state = real_look(db_path)
+        if threading.current_thread().name == "second":
+            looks.append(state)
+            if len(looks) == held_look:
+                held.set()
+                assert release.wait(10)
+        return state
+
+    def lock(target):
+        if held_look == 2 and threading.current_thread().name == "first":
+            move_on.set()  # about to wait for the second
+        return real_lock(target)
+
+    def first():
+        with closing(open_store_connection(path, caller="test", integrity_check=False)) as conn:
+            conn.execute("CREATE TABLE t(a)")
+            conn.execute("INSERT INTO t VALUES (1)")
+            conn.commit()
+            wrote.set()
+            move_on.set()
+            assert finish.wait(10)
+
+    def run(target):
+        try:
+            target()
+        except BaseException as exc:  # handed to the test's thread
+            errors.append(exc)
+
+    monkeypatch.setattr(sqlite_open, "database_file_state", look)
+    monkeypatch.setattr(sqlite_open, "file_lock", lock)
+    second = threading.Thread(
+        target=run, args=(lambda: sqlite_open.look_before_connect(path, "test"),), name="second", daemon=True
+    )
+    opener = threading.Thread(target=run, args=(first,), name="first", daemon=True)
+    try:
+        second.start()
+        assert held.wait(10)
+        opener.start()
+        assert move_on.wait(10), errors
+        release.set()
+        second.join(10)
+        assert wrote.wait(10), errors
+        with closing(sqlite3.connect(path)) as fresh:
+            assert fresh.execute("SELECT a FROM t").fetchall() == [(1,)]
+    finally:
+        release.set()
+        finish.set()
+        for thread in (second, opener):
+            if thread.ident is not None:
+                thread.join(10)
+
+    assert errors == [] and _kept(persona) == ["works.db-wal"]
+
+
+@pytest.mark.parametrize(("filled", "log"), [(True, True), (False, False)], ids=["filled-with-log", "new-without-log"])
+def test_an_open_with_no_log_to_move_takes_no_lock(persona, monkeypatch, filled, log):
+    """Only a log that is to be moved is locked (B36): a normal open gets no lock and no lock file."""
+    if filled:
+        _make(persona / "works.db")
+    if log:
+        (persona / "works.db-wal").write_bytes(b"")
+    locked: list[Path] = []
+    monkeypatch.setattr(sqlite_open, "file_lock", locked.append)
+
+    assert sqlite_open.look_before_connect(persona / "works.db", "test") is filled
+
+    assert locked == []
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
