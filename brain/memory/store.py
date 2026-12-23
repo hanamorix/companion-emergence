@@ -1111,6 +1111,14 @@ class MemoryStore:
     fails on any other writer and names the few read-only exceptions.
     """
 
+    @classmethod
+    def layout_setup(cls, db_path: str | Path) -> Callable[[sqlite3.Connection], None]:
+        """This store's own layout step, as the ``setup`` of an open that is not a store: the repair runs it on a restored copy
+        before the logged changes are applied, so that a column or table a newer version added is there (#838 spec 8.7)."""
+        store = cls.__new__(cls)
+        store._db_path = Path(db_path)
+        return store._finish_open
+
     def __init__(self, db_path: str | Path, *, integrity_check: bool = True, dry_reads: object | None = None) -> None:
         self._db_path = Path(db_path)
         # The open sequence is shared (brain.utils.sqlite_open): connect, integrity
@@ -1124,7 +1132,7 @@ class MemoryStore:
             integrity_check=integrity_check,
             profile=memories_profile(),
             setup=self._finish_open,
-            dry_run=dry_reads is not None,
+            dry_reads=dry_reads,
         )
 
     def _add_peak_column(self, conn: sqlite3.Connection, *, seed: bool) -> None:

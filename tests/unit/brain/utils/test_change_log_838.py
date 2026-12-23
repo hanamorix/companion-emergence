@@ -1,7 +1,8 @@
-"""#838 step 21 (spec 8.4, 8.6; build answers B15Q, B15LOG; acceptance A-40, A-41): the change log of a database, its counter and
-the compare at open.
+"""#838 steps 21 and 24b (spec 8.4, 8.6; build answers B15Q, B15LOG; acceptance A-40, A-41): the change log of a database, its
+counter and the compare at open.
 
-Synthetic databases only. The reader of the log here is the smallest one the tests need; the product's replay is a later step.
+Synthetic databases only. The reader of the log here is the smallest one the tests need; the replay has its own file
+(``tests/unit/brain/bridge/test_replay_838.py``).
 """
 
 from __future__ import annotations
@@ -13,13 +14,18 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from brain import dev_constants
+from brain import cli, dev_constants
+from brain.bridge import persisted_cadence
+from brain.health import damage_note
+from brain.health.anomaly import BrainIntegrityError
+from brain.health.json_io import DryRunReads
 from brain.health.walker import walk_persona
 from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
@@ -296,27 +302,33 @@ LOG_ROW = ("io_fault", "change_log/memories_changes.db")
 DAMAGE_ROW = ("sqlite_integrity_fail", "memories.db")
 
 
+def _copy_due(persona: Path) -> bool:
+    """True when the hourly copy job's cadence says now."""
+    state = persisted_cadence.load_cadence(persona, dev_constants.DB_COPY_CADENCE_FILE)
+    return state.next_at is not None and persisted_cadence.is_due(state, now=datetime.now(UTC))
+
+
 @pytest.mark.parametrize(
     ("counter", "log", "record", "expected"),
     [
-        (3, "whole", None, []),
-        (2, "whole", None, [DAMAGE_ROW, LOG_ROW]),  # the log is ahead; the next open meets the break left past it
-        (4, "whole", None, []),  # ahead by one: a crash between the two commits
-        (5, "whole", None, [LOG_ROW]),
-        (3, "cleared", None, []),  # the high-water outlives the clearing
-        (3, "missing", None, [LOG_ROW]),
-        (3, "whole", ({"counter": 3}, {"counter": 0}), []),
-        (3, "whole", ({"counter": 4}, {"counter": 0}), [DAMAGE_ROW]),  # behind the newest copy
-        (3, "whole", ({"counter": 4}, {"size": 1}), []),  # a record without both counters is no pair
-        (6, "whole", ({"counter": 5}, {"counter": 0}), []),  # a break the newest copy covers is none
-        (7, "whole", ({"counter": 5}, {"counter": 0}), [LOG_ROW]),
+        (3, "whole", None, "nothing"),
+        (2, "whole", None, "damage"),  # the log is ahead
+        (4, "whole", None, "nothing"),  # ahead by one: a crash between the two commits
+        (5, "whole", None, "copy"),
+        (3, "cleared", None, "nothing"),  # the high-water outlives the clearing
+        (3, "missing", None, "copy"),
+        (3, "whole", ({"counter": 3}, {"counter": 0}), "nothing"),
+        (3, "whole", ({"counter": 4}, {"counter": 0}), "damage"),  # behind the newest copy
+        (3, "whole", ({"counter": 4}, {"size": 1}), "nothing"),  # a record without both counters is no pair
+        (6, "whole", ({"counter": 5}, {"counter": 0}), "nothing"),  # a break the newest copy covers is none
+        (7, "whole", ({"counter": 5}, {"counter": 0}), "copy"),
     ],
     ids=[
         "equal", "log-ahead", "ahead-by-1", "ahead-by-2", "cleared", "missing", "copy-equal", "behind-copy", "no-counter",
         "copy-covers", "past-the-copy",
     ],
 )
-def test_the_open_reports_by_direction_and_changes_nothing(tmp_path, counter, log, record, expected):
+def test_the_open_acts_by_direction(tmp_path, counter, log, record, expected):
     db = _three_changes(tmp_path)
     _raw(db, f"UPDATE change_counter SET seq = {counter}")
     if log == "cleared":
@@ -326,10 +338,85 @@ def test_the_open_reports_by_direction_and_changes_nothing(tmp_path, counter, lo
             path.unlink()
     if record is not None:
         _write_record(tmp_path, *record)
-    _open(db).close()
-    _open(db).close()  # one row per finding, however often the database is opened
-    assert _rows(tmp_path) == expected
-    assert _counter(db) == (5 if counter == 2 else counter)  # only a log that is ahead moves the counter, past itself
+    for _ in range(2):  # one row per finding, however often the database is opened
+        if expected == "damage":
+            with pytest.raises(BrainIntegrityError):
+                _open(db)
+        else:
+            _open(db).close()
+    rows = {"nothing": set(), "copy": {LOG_ROW}, "damage": {DAMAGE_ROW, ("sqlite_integrity_fail", "hebbian.db")}}[expected]
+    assert set(_rows(tmp_path)) == rows and (expected == "damage" or len(_rows(tmp_path)) == len(rows))
+    assert _counter(db) == counter, "nothing is written to the database"
+    assert damage_note.noted_databases(tmp_path) == (["memories.db", "hebbian.db"] if expected == "damage" else [])
+    assert _copy_due(tmp_path) == (expected == "copy")
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["free", "held-by-a-writer"])
+def test_a_database_behind_its_log_is_handed_over_with_nothing_written_to_it(tmp_path, held):
+    """A-40: no raise and no counting triggers, also while another writer holds it; the log rows are still there."""
+    db = _three_changes(tmp_path)
+    _raw(db, "UPDATE change_counter SET seq = 1")  # as a database put back by hand
+    logged, held_bytes = _log(db), db.read_bytes()
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        if held:
+            holder.execute("BEGIN IMMEDIATE")
+        with pytest.raises(BrainIntegrityError, match="behind its change log"):
+            _open(db, profile=OpenProfile(0.05, record_changes=True))
+    assert (_log(db), db.read_bytes()) == (logged, held_bytes)
+    assert damage_note.noted_databases(tmp_path) == ["memories.db", "hebbian.db"]
+
+
+def test_a_dry_run_records_a_database_behind_its_log_and_writes_nothing(tmp_path, _no_real_stop):
+    db = tmp_path / "memories.db"
+    with closing(MemoryStore(db)) as store:
+        store.create(Memory.create_new("a note", "fact", "self"))
+    _raw(db, "UPDATE change_counter SET seq = 0")
+    held = db.read_bytes()
+    reads = DryRunReads(tmp_path)
+    with pytest.raises(BrainIntegrityError):
+        MemoryStore(db, dry_reads=reads)
+    assert db.read_bytes() == held and damage_note.noted_databases(tmp_path) == [] and _rows(tmp_path) == []
+    assert [(found.path, found.state) for found in reads.damaged] == [(db, "lost_changes")]
+    reads.repair()  # the offer's yes
+    assert damage_note.noted_databases(tmp_path) == ["memories.db", "hebbian.db"]
+
+
+def test_a_dry_run_whose_first_look_failed_still_writes_nothing(tmp_path, monkeypatch, _no_real_stop):
+    """The second look, where the triggers are installed, hands a dry run's database over the same way."""
+    db = tmp_path / "memories.db"
+    with closing(MemoryStore(db)) as store:
+        store.create(Memory.create_new("a note", "fact", "self"))
+    _raw(db, "UPDATE change_counter SET seq = 0")
+    held = db.read_bytes()
+    monkeypatch.setattr(sqlite_open, "_compare_change_counter", lambda *args, **kwargs: None)
+    reads = DryRunReads(tmp_path)
+    with pytest.raises(BrainIntegrityError):
+        MemoryStore(db, dry_reads=reads)
+    assert db.read_bytes() == held and damage_note.noted_databases(tmp_path) == []
+    assert [found.state for found in reads.damaged] == ["lost_changes"] and not _no_real_stop
+
+
+@pytest.mark.parametrize(("name", "answer"), [("memories.db", "y"), ("hebbian.db", "n")])
+def test_a_dry_run_command_reports_a_database_behind_its_log_and_offers_the_repair(
+    tmp_path, monkeypatch, capsys, name, answer
+):
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    persona = tmp_path / "personas" / "bob"
+    persona.mkdir(parents=True)
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new("a note", "fact", "self"))
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.strengthen("a", "b")
+    _raw(persona / name, "UPDATE change_counter SET seq = 0")
+    held = (persona / name).read_bytes()
+    monkeypatch.setattr("builtins.input", lambda prompt="": answer)
+    monkeypatch.setattr(cli, "_engine_ready_or_refuse", lambda persona_dir, dry_run: None)  # the links open after it
+
+    assert cli.main(["dream", "--persona", "bob", "--dry-run"]) == 1
+
+    assert f"{name}: has lost saved changes" in capsys.readouterr().err
+    assert (persona / name).read_bytes() == held
+    assert bool(damage_note.noted_databases(persona)) == (answer == "y")
 
 
 def test_a_new_pair_record_is_read_at_the_next_open(tmp_path):
@@ -338,8 +425,30 @@ def test_a_new_pair_record_is_read_at_the_next_open(tmp_path):
     _open(db).close()
     assert _rows(tmp_path) == []
     _write_record(tmp_path, {"counter": 40}, {"counter": 0})
-    _open(db).close()
-    assert _rows(tmp_path) == [DAMAGE_ROW]
+    with pytest.raises(BrainIntegrityError):
+        _open(db)
+    assert DAMAGE_ROW in _rows(tmp_path)
+
+
+def _damaged_page(log: Path) -> None:
+    """The log's last page zeroed: its header and schema read, its rows do not."""
+    data = bytearray(log.read_bytes())
+    size = int.from_bytes(data[16:18], "big")
+    root = _raw(log, "SELECT rootpage FROM sqlite_master WHERE name = 'memories_changes'")[0][0]
+    data[(root - 1) * size : root * size] = b"\xa5" * size
+    log.write_bytes(data)
+
+
+@pytest.mark.parametrize("break_log", ["garbage", _damaged_page], ids=["not-a-database", "damaged-page"])
+def test_a_damaged_log_is_moved_aside_and_a_new_one_records(tmp_path, break_log):
+    db = _three_changes(tmp_path)
+    (_garbage if break_log == "garbage" else break_log)(_log_path(db))
+    held = _log_path(db).read_bytes()
+    _run(db, "INSERT INTO t VALUES (4)")
+    assert (_counter(db), [e["seq"] for e in _log(db)]) == (4, [4])
+    kept = list((tmp_path / dev_constants.DAMAGED_FILES_DIRNAME).glob("*/change_log/memories_changes.db"))
+    assert [path.read_bytes() for path in kept] == [held]
+    assert _copy_due(tmp_path), "the new log holds fewer changes than the database"
 
 
 def _garbage(log: Path) -> None:
@@ -362,7 +471,7 @@ def _read_only(log: Path) -> None:
     os.chmod(log, 0o444)
 
 
-@pytest.mark.parametrize("break_log", [_garbage, _folder_at_the_log, _file_at_the_folder, _read_only])
+@pytest.mark.parametrize("break_log", [_folder_at_the_log, _file_at_the_folder, _read_only])
 def test_a_log_that_cannot_be_used_leaves_the_database_open_and_counting_by_two(tmp_path, break_log):
     db = _three_changes(tmp_path)
     break_log(_log_path(db))
@@ -684,15 +793,6 @@ def _insert(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO t VALUES (1)")
 
 
-def test_a_log_ahead_met_while_a_writer_holds_the_database_is_reported_once_at_that_open(tmp_path):
-    db = _three_changes(tmp_path)
-    _raw(db, "UPDATE change_counter SET seq = 1")
-    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
-        holder.execute("BEGIN IMMEDIATE")  # the compare gives up and the raise cannot be made
-        _open(db, profile=OpenProfile(0.05, record_changes=True)).close()
-    assert _rows(tmp_path).count(DAMAGE_ROW) == 1
-
-
 @pytest.mark.parametrize("recording", [True, False], ids=["recording", "counting"])
 def test_the_clustering_is_neither_logged_nor_counted_and_a_later_column_is(tmp_path, monkeypatch, recording):
     db = tmp_path / "memories.db"
@@ -712,13 +812,6 @@ def test_the_clustering_is_neither_logged_nor_counted_and_a_later_column_is(tmp_
         assert row["later"] == ("real", 0.5)
         assert not {"cluster_id", "cluster_model_id"} & row.keys()
     assert "cluster_centroids" not in {entry["table"] for entry in _log(db)}
-
-
-def test_a_log_holding_numbers_above_the_counter_is_passed_with_a_break_and_no_write_fails(tmp_path):
-    db = _three_changes(tmp_path)
-    _raw(db, "UPDATE change_counter SET seq = 1")  # as a database put back by hand
-    _run(db, "INSERT INTO t VALUES (4)")
-    assert (_counter(db), [e["seq"] for e in _log(db)]) == (6, [1, 2, 3, 6])
 
 
 # The second process: its change log cannot be used (no folder can be made for it), so it counts and does not record.

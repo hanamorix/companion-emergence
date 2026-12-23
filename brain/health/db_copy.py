@@ -17,7 +17,7 @@ Once the pair and its record are published, each of the two change logs is clear
 new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported there and the copy stands.
 
 The job writes copies and clears those logs, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
-restores from the copies and reads no log yet. A failure (a backup, a check, a
+restores from the copies and replays the logs onto them. A failure (a backup, a check, a
 publish, a file that cannot be looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its
 persona-relative path, so it counts toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer
 B5 Q4). A failed backup or check, and a discarded pair, keep the old copy and record; a publish or record write that fails part way

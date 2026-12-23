@@ -875,14 +875,15 @@ def _walk(path: Path, kind: _Kind) -> JsonWalk:
 class DamagedRead:
     """One file a dry run's read found with a present main it could not use (#838 S99, B11 Q2).
 
-    ``state`` is ``"damaged"`` (the main's bytes were read and its kind's check rejected them) or ``"unreadable"`` (an I/O fault).
+    ``state`` is ``"damaged"`` (the main's bytes were read and its kind's check rejected them), ``"unreadable"`` (an I/O fault)
+    or ``"lost_changes"`` (a database behind its change log or its copy, #838 spec 8.6; its repair runs the stop).
     ``copy`` is the copy the walk read instead (``"bak1"``..), or None when none was valid and the caller's default stood in.
     ``repair`` is what a yes does: the repairing read of that file, as its own reader makes it, or None when nothing a yes can do
     (an unreadable main). ``heals`` says the repair is the file's own heal read (a reader's CONTENT or DEFAULT read is recorded too,
     but a later heal read of the same file replaces it, so a yes resets to the loader's own default, never a raw-keys default)."""
 
     path: Path
-    state: Literal["damaged", "unreadable"]
+    state: Literal["damaged", "unreadable", "lost_changes"]
     copy: str | None
     repair: Callable[[], Any] | None
     heals: bool = True
@@ -928,7 +929,7 @@ class DryRunReads:
     def record(
         self,
         path: Path,
-        state: Literal["damaged", "unreadable"],
+        state: Literal["damaged", "unreadable", "lost_changes"],
         copy: str | None,
         repair: Callable[[], Any] | None,
         *,

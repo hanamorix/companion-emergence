@@ -1685,7 +1685,9 @@ def _build_gated_jobs(
             return JobOutcome.SKIPPED
 
         jobs.append(
-            GatedJob("db_copy", run=_db_copy_run, cadence_file="db_copy_cadence.json", interval_s=db_copy_interval_s)
+            GatedJob(
+                "db_copy", run=_db_copy_run, cadence_file=dev_constants.DB_COPY_CADENCE_FILE, interval_s=db_copy_interval_s
+            )
         )
 
     return central_cadence.order_jobs(jobs)

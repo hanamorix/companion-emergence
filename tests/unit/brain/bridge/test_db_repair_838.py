@@ -125,13 +125,14 @@ def _no_sleep(seconds: float) -> None:
 
 
 def _assert_restored(persona: Path) -> None:
-    """The pair is the copy's, nothing is left over, and the next process's opens find nothing wrong and can write."""
+    """The pair is the copy's with the changes logged after it, nothing is left over, and the next process's opens find nothing
+    wrong and can write."""
     assert _note(persona) is None
     assert not list(persona.glob("*.restore.tmp"))
     _new_process()
     before = _rows(persona)
     _remember(persona, "after")
-    assert _contents(persona) == ["after", "old"]
+    assert _contents(persona) == ["after", "newer", "old"]
     assert _rows(persona) == before and _note(persona) is None, "the log and the counter agree"
 
 
@@ -160,9 +161,9 @@ def test_a_damaged_pair_is_restored_from_its_copies_and_started(persona, starts,
     if bytes_before is not None:
         assert [kept.read_bytes() for kept in _kept(persona, damaged)] == [bytes_before]
     for name in ("memories", "hebbian"):
-        assert _kept(persona, f"change_log/{name}_changes.db"), "the old log is kept aside"
+        assert not _kept(persona, f"change_log/{name}_changes.db"), "the log was replayed and stays"
     record = json.loads((persona / RECORD).read_text(encoding="utf-8"))
-    restored = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "restored_without_replay"}
+    restored = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "database_restored"}
     assert set(restored) == set(PAIR) and all(record[name]["copied_at"] in restored[name] for name in PAIR)
     _assert_restored(persona)
 
@@ -265,7 +266,6 @@ STAGES = [
     pytest.param(db_repair, "move_database_aside", 2, id="keeping-the-damaged-set"),
     pytest.param(db_repair, "replace_file", 3, id="before-the-first-rename"),  # after the two temps are put in place
     pytest.param(db_repair, "replace_file", 4, id="between-the-renames"),
-    pytest.param(db_repair, "set_change_log_aside", 1, id="before-the-logs"),
     pytest.param(damage_note, "remove_note", 1, id="removing-the-note"),
 ]
 
@@ -541,14 +541,18 @@ def test_a_database_behind_a_linked_folder_is_left_until_the_folder_is_back(
 
 
 @pytest.mark.parametrize(
-    ("copy", "state"), [(True, "cannot_be_read_or_fixed"), (False, "no_verified_copy")], ids=["copy", "no-copy"]
+    ("spoil", "state"),
+    [
+        pytest.param(lambda p: _damage(p / "change_log" / "hebbian_changes.db"), "cannot_be_read_or_fixed", id="no-replay"),
+        pytest.param(lambda p: (p / "hebbian.db.bak1").unlink(), "no_verified_copy", id="no-copy"),
+        pytest.param(lambda p: None, None, id="replayed"),
+    ],
 )
 def test_a_linked_change_log_folder_stops_only_a_repair_that_would_move_a_log(
-    persona, starts, _no_real_stop, tmp_path, requires_symlinks, copy, state
+    persona, starts, _no_real_stop, tmp_path, requires_symlinks, spoil, state
 ):
     _copied_persona(persona)
-    if not copy:
-        (persona / "hebbian.db.bak1").unlink()
+    spoil(persona)
     _damage(persona / "memories.db")
     _move_behind_a_link(persona, dev_constants.CHANGE_LOG_DIRNAME, tmp_path / "outside")
     before = (_files(tmp_path / "outside"), {name: (persona / name).read_bytes() for name in PAIR})
@@ -556,8 +560,12 @@ def test_a_linked_change_log_folder_stops_only_a_repair_that_would_move_a_log(
 
     db_repair.run_repair(persona, sleep=_no_sleep)
 
+    assert not list(persona.glob("*.restore.tmp"))
+    if state is None:  # the log is only read, through the link
+        assert _note(persona) is None and len(starts) == 1 and _contents(persona) == ["newer", "old"]
+        return
     assert (_files(tmp_path / "outside"), {name: (persona / name).read_bytes() for name in PAIR}) == before
-    assert not list(persona.glob("*.restore.tmp")) and not _kept(persona, "memories.db")
+    assert not _kept(persona, "memories.db")
     assert (_note(persona)["state"], starts) == (state, [])
 
 

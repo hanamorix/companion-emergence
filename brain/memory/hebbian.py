@@ -18,13 +18,17 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from brain.utils.log_throttle import count_throttled
 from brain.utils.sqlite_open import default_profile, open_store_connection
+
+if TYPE_CHECKING:
+    from brain.health.json_io import DryRunReads
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +67,12 @@ class HebbianMatrix:
     CREATE INDEX IF NOT EXISTS idx_hebbian_b ON hebbian_edges(memory_b);
     """
 
-    def __init__(self, db_path: str | Path, *, integrity_check: bool = True) -> None:
+    @classmethod
+    def layout_setup(cls, db_path: str | Path) -> Callable[[sqlite3.Connection], None]:
+        """This store's own layout step, as the ``setup`` of an open that is not a store (the repair's replay, #838 spec 8.7)."""
+        return cls.__new__(cls)._finish_open
+
+    def __init__(self, db_path: str | Path, *, integrity_check: bool = True, dry_reads: DryRunReads | None = None) -> None:
         # Hot per-turn openers (the recall-path single open in
         # _build_recall_block) pass integrity_check=False to skip the full-DB
         # PRAGMA integrity_check and take a lightweight WAL open (the same
@@ -75,6 +84,7 @@ class HebbianMatrix:
             integrity_check=integrity_check,
             profile=replace(default_profile(), record_changes=True),  # every row change is logged (#838 spec 8.4)
             setup=self._finish_open,
+            dry_reads=dry_reads,  # a `--dry-run` command's collector
         )
 
     def _finish_open(self, conn: sqlite3.Connection) -> None:

@@ -1,0 +1,556 @@
+"""#838 step 24b (spec 8.7 step 3, A-12; build answers B15LOG, B17, B18): the repair replays the pair's change logs onto the
+verified copies.
+
+Synthetic persona "bob" only, built with the real stores and the real hourly copy. The start of the bridge is recorded, never
+run.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from brain import dev_constants
+from brain.bridge import db_repair
+from brain.health import db_copy
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.store import Memory, MemoryStore
+from brain.utils import sqlite_open
+from tests.unit.brain.bridge.test_db_repair_838 import (
+    PAIR,
+    Killed,
+    _damage,
+    _kept,
+    _new_process,
+    _no_sleep,
+    _note,
+    _remember,
+    _rows,
+    _stage,
+    _write_note,
+    persona,
+    starts,
+)
+
+__all__ = ["persona", "starts"]  # the fixtures
+
+LOGS = {"memories.db": "memories_changes", "hebbian.db": "hebbian_changes"}
+NOT_COMPARED = {"cluster_id", "cluster_model_id"}  # the clustering is the copy's after a restore (8.4)
+
+
+def _log_path(persona: Path, name: str) -> Path:
+    return persona / dev_constants.CHANGE_LOG_DIRNAME / f"{LOGS[name]}.db"
+
+
+def _sql(path: Path, *statements: str) -> list[tuple]:
+    """Statements through a plain connection (nothing is recorded); the last one's rows."""
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        rows: list[tuple] = []
+        for statement in statements:
+            rows = conn.execute(statement).fetchall()
+        return rows
+
+
+def _state(persona: Path) -> dict:
+    """Every recorded row of the pair as (storage class, bytes or number) pairs, the rowid included."""
+    state = {}
+    for name in PAIR:
+        with closing(sqlite3.connect(persona / name)) as conn:
+            tables = [
+                row[1]
+                for row in conn.execute("PRAGMA main.table_list").fetchall()
+                if row[2] == "table" and not row[1].startswith("sqlite_") and row[1] != "cluster_centroids"
+            ]
+            columns = {
+                table: [c[1] for c in conn.execute(f'PRAGMA table_info("{table}")') if c[1] not in NOT_COMPARED]
+                for table in tables
+            }
+            conn.text_factory = bytes
+            for table in tables:
+                picked = ", ".join(f'typeof("{c}"), "{c}"' for c in columns[table])
+                # INSERT OR REPLACE replays as a delete and an insert, which can take another rowid; nothing reads this one
+                rowid = "0" if table == "cost_series_verdicts" else "rowid"
+                found = conn.execute(f'SELECT {rowid}, {picked} FROM "{table}"').fetchall()
+                state[(name, table)] = sorted(found, key=repr)
+    return state
+
+
+def _copy(persona: Path) -> dict:
+    """Publish the hourly copy of the pair and return what it holds."""
+    assert db_copy.copy_databases(persona)
+    return _state(persona)
+
+
+def _repair(persona: Path) -> None:
+    _new_process()
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+
+def _actions(persona: Path) -> set[str]:
+    return {r["action"] for r in _rows(persona) if r["file"] in PAIR}
+
+
+def _assert_replayed(persona: Path, expected: dict, starts: list) -> None:
+    assert _note(persona) is None and len(starts) == 1
+    assert _state(persona) == expected
+    assert "database_restored" in _actions(persona) and "restored_without_replay" not in _actions(persona)
+    for name in PAIR:
+        assert _log_path(persona, name).exists() and not _kept(persona, f"change_log/{LOGS[name]}.db"), "the logs stay"
+    _assert_usable(persona)
+
+
+def _assert_usable(persona: Path, stops: list | None = None) -> None:
+    """The next process's opens find nothing lost and can write."""
+    _new_process()
+    before = len(_rows(persona))
+    _remember(persona, "after the repair")
+    assert _note(persona) is None, "the log and the counter agree"
+    assert [r for r in _rows(persona)[before:] if r["action"] != "kept_aside"] == []
+
+
+def _walk(persona: Path, seed: int, steps: int) -> None:
+    """Every kind of write the two stores make, in random order (A-12)."""
+    rng = random.Random(seed)
+    with closing(MemoryStore(persona / "memories.db")) as store, closing(HebbianMatrix(persona / "hebbian.db")) as links:
+
+        def ids(state: str | None = None) -> list[str]:
+            where = f" WHERE state = '{state}'" if state else ""
+            return [row[0] for row in store._conn.execute(f"SELECT id FROM memories{where} ORDER BY rowid")]
+
+        def create() -> None:
+            memory = Memory.create_new(
+                content=f"m{rng.random()}", memory_type="event", domain="d", emotions={"joy": rng.random() * 9}
+            )
+            store.create(memory)
+
+        def update() -> None:
+            store.update(rng.choice(ids()), content=f"u{rng.random()}", importance=rng.random())
+
+        def fade() -> None:
+            if active := ids("active"):
+                store.fade(rng.choice(active), summary="faded")
+
+        def unfade() -> None:
+            if fading := ids("fading"):
+                store.unfade(rng.choice(fading))
+
+        def hard_delete() -> None:
+            gone = rng.choice(ids())
+            store.hard_delete(gone)
+            links.remove_memory(gone)
+
+        def link() -> None:
+            a, b = rng.sample(ids(), 2)
+            links.strengthen(a, b, delta=rng.random())
+
+        def cost() -> None:
+            now = 1000.0 + rng.random()
+            samples = [(rng.randrange(1, 9), rng.random(), now)]
+            store.record_cost_samples("s", "h", "k", samples, now=now, window_seconds=0.5)
+
+        def verdict() -> None:
+            store.save_cost_verdict("s", "h", f"k{rng.randrange(2)}", 5.0 + rng.random(), 1, now=6.0, window_seconds=100.0)
+
+        def calibration() -> None:
+            store.log_calibration_sample("q", ["a"], [rng.random()], "model")
+
+        acts = [
+            update,
+            fade,
+            unfade,
+            hard_delete,
+            link,
+            cost,
+            verdict,
+            calibration,
+            lambda: store.bump_recall(rng.choice(ids()), 0.5),
+            lambda: store.get(rng.choice(ids()), bump=True),
+            lambda: links.decay_all(0.05),
+            lambda: links.garbage_collect(0.1),
+        ]
+        for _ in range(steps):
+            if len(ids()) < 3 or rng.random() < 0.2:
+                create()
+            else:
+                rng.choice(acts)()
+
+
+def _zero_a_table_page(path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    root = _sql(path, "SELECT rootpage FROM sqlite_master WHERE name = 'memories'")[0][0]
+    size = _sql(path, "PRAGMA page_size")[0][0]
+    data = bytearray(path.read_bytes())
+    data[(root - 1) * size : root * size] = b"\xa5" * size
+    path.write_bytes(data)
+
+
+@pytest.mark.parametrize("how", [_damage, _zero_a_table_page], ids=["no-database", "table-page"])
+def test_a_restore_with_replay_equals_the_database_that_was_never_damaged(persona, starts, monkeypatch, how):
+    _walk(persona, 1, 40)
+    _copy(persona)
+    _walk(persona, 2, 150)
+    expected = _state(persona)
+    assert expected != _state_of_copies(persona)
+    how(persona / "memories.db")
+    _write_note(persona)
+    for owner, methods in ((MemoryStore, "create update fade unfade hard_delete bump_recall get"), (HebbianMatrix, "strengthen")):
+        for method in methods.split():
+            monkeypatch.setattr(owner, method, _no_store_method)
+
+    _repair(persona)
+
+    monkeypatch.undo()
+    monkeypatch.setenv("KINDLED_HOME", str(persona.parent.parent))
+    _assert_replayed(persona, expected, starts)
+
+
+def _no_store_method(*args, **kwargs):
+    raise AssertionError("the replay is plain SQL")
+
+
+def _state_of_copies(persona: Path) -> dict:
+    scratch = persona / "scratch"
+    scratch.mkdir(exist_ok=True)
+    for name in PAIR:
+        shutil.copyfile(persona / f"{name}.bak1", scratch / name)
+    state = _state(scratch)
+    shutil.rmtree(scratch)
+    return state
+
+
+# Every value the log can hold, and keys of every kind (B15LOG).
+_ODD = [
+    "0.1 + 0.2",
+    "1e-300",
+    "1.7976931348623157e308",
+    "3.0",
+    "9e999",
+    "4611686018427387905",
+    "'a' || char(0) || 'b'",
+    "CAST(x'ff00fe' AS TEXT)",
+    "x''",
+    "NULL",
+    "x'00ff'",
+    "'12'",
+]
+
+
+def test_the_replay_keeps_every_storage_class_and_value_whatever_the_key(persona, starts):
+    _remember(persona, "old")
+    db = persona / "memories.db"
+    tables = (
+        "CREATE TABLE odd (id INTEGER PRIMARY KEY, t TEXT, n INTEGER, x)",
+        "CREATE TABLE pairs (a BLOB, b TEXT, w REAL, PRIMARY KEY (a, b))",
+        "CREATE TABLE bare (x)",
+    )
+    _sql(db, *tables)
+    _new_process()
+    _copy(persona)
+    profile = sqlite_open.OpenProfile(5.0, record_changes=True)
+    with closing(sqlite_open.open_store_connection(db, caller="test", integrity_check=False, profile=profile)) as conn:
+        for value in _ODD:
+            conn.execute(f"INSERT INTO odd (t, n, x) VALUES ({value}, {value}, {value})")
+            conn.execute(f"INSERT INTO bare VALUES ({value})")
+        conn.execute("INSERT INTO pairs VALUES (x'01', NULL, 0.5), (x'02', 'q', 1.5)")
+        conn.execute("UPDATE pairs SET w = 2.5 WHERE b IS NULL")
+        conn.execute("UPDATE pairs SET a = x'03' WHERE b = 'q'")  # a changed key
+        conn.execute("UPDATE bare SET x = 'two' WHERE x IS NULL")
+        conn.execute("DELETE FROM bare WHERE rowid = 1")
+        conn.execute("INSERT OR REPLACE INTO odd (id, t) VALUES (2, 'replaced')")
+        conn.commit()
+    expected = _state(persona)
+    _damage(db)
+    _write_note(persona)
+
+    _repair(persona)
+
+    _assert_replayed(persona, expected, starts)
+
+
+def test_a_column_a_newer_version_added_is_there_for_the_replay(persona, starts):
+    _remember(persona, "old")
+    _copy(persona)
+    _remember(persona, "newer")
+    expected = _state(persona)
+    # the copy as an older version would have made it, without the column; the record follows its size
+    _sql(persona / "memories.db.bak1", "ALTER TABLE memories DROP COLUMN content_snapshot", "VACUUM")
+    record = json.loads((persona / dev_constants.DB_PAIR_RECORD_FILENAME).read_text(encoding="utf-8"))
+    record["memories.db"]["size"] = (persona / "memories.db.bak1").stat().st_size
+    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text(json.dumps(record), encoding="utf-8")
+    _damage(persona / "memories.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert "restored_without_replay" not in _actions(persona)
+    assert _state(persona)[("memories.db", "memories")][-1][:3] == expected[("memories.db", "memories")][-1][:3]
+    assert len(_state(persona)[("memories.db", "memories")]) == 2
+
+
+def _log_rows(persona: Path, name: str) -> list[tuple]:
+    return _sql(_log_path(persona, name), f"SELECT seq, op FROM {LOGS[name]} ORDER BY seq")
+
+
+def _drop_log_rows(persona: Path, name: str, *seqs: int) -> None:
+    _sql(_log_path(persona, name), f"DELETE FROM {LOGS[name]} WHERE seq IN ({', '.join(map(str, seqs))})")
+
+
+@pytest.mark.parametrize("lost", ["the-insert-of-a-memory-updated-later", "an-update-in-the-middle", "the-last"])
+def test_one_lost_change_is_gone_over(persona, starts, lost):
+    _remember(persona, "old")
+    _copy(persona)
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new(content="first", memory_type="event", domain="d"))
+    profile = sqlite_open.OpenProfile(5.0, record_changes=True)
+    db = persona / "memories.db"
+    with closing(sqlite_open.open_store_connection(db, caller="test", integrity_check=False, profile=profile)) as conn:
+        for change in ("importance = 0.25", "content = 'second'"):
+            conn.execute(f"UPDATE memories SET {change} WHERE content = 'first'")
+        conn.commit()
+    seqs = [seq for seq, _ in _log_rows(persona, "memories.db")]
+    expected = _state(persona)
+    at = ["the-insert-of-a-memory-updated-later", "an-update-in-the-middle", "the-last"].index(lost)
+    _drop_log_rows(persona, "memories.db", seqs[-3:][at])
+    _damage(db)
+    _write_note(persona)
+
+    _repair(persona)
+
+    found = _sql(db, "SELECT content, importance FROM memories ORDER BY rowid")
+    assert found[-1][0] == ("first" if lost == "the-last" else "second") and found[-1][1] == 0.25
+    assert "restored_without_replay" not in _actions(persona)
+    if lost != "the-last":
+        assert _state(persona) == expected
+    _assert_usable(persona)
+
+
+def _two_in_a_row(persona: Path) -> None:
+    seqs = [seq for seq, _ in _log_rows(persona, "hebbian.db")]
+    _drop_log_rows(persona, "hebbian.db", *seqs[-3:-1])
+
+
+def _the_last_two(persona: Path) -> None:
+    seqs = [seq for seq, _ in _log_rows(persona, "hebbian.db")]
+    _drop_log_rows(persona, "hebbian.db", *seqs[-2:])
+
+
+def _the_damaged_file_is_ahead(persona: Path) -> None:
+    _sql(persona / "memories.db", "UPDATE change_counter SET seq = seq + 2")
+
+
+def _no_log(persona: Path) -> None:
+    _log_path(persona, "hebbian.db").unlink()
+
+
+def _log_that_is_no_database(persona: Path) -> None:
+    _damage(_log_path(persona, "hebbian.db"))
+
+
+def _empty_log(persona: Path) -> None:
+    _log_path(persona, "hebbian.db").write_bytes(b"")
+
+
+def _a_file_where_the_log_folder_belongs(persona: Path) -> None:
+    shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+    (persona / dev_constants.CHANGE_LOG_DIRNAME).write_bytes(b"")
+
+
+def _row_that_cannot_be_applied(persona: Path) -> None:
+    """The last row of the second file, so that the first has applied in full and the second in part: the replay fails halfway."""
+    _sql(_log_path(persona, "hebbian.db"), "UPDATE hebbian_changes SET op = 'bogus' WHERE seq = (SELECT max(seq) FROM hebbian_changes)")
+
+
+def _column_the_copy_does_not_have(persona: Path) -> None:
+    _sql(_log_path(persona, "hebbian.db"), "UPDATE hebbian_layouts SET cols = json_insert(cols, '$[#]', 'unknown')")
+
+
+def _a_row_twice(persona: Path) -> None:
+    """A second insert of a row that is there under another layout key cannot break anything; a NULL where none is allowed can."""
+    _sql(_log_path(persona, "memories.db"), "UPDATE memories_changes SET v1 = NULL WHERE op = 'insert'")
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        _two_in_a_row,
+        _the_last_two,
+        _the_damaged_file_is_ahead,
+        _no_log,
+        _log_that_is_no_database,
+        _empty_log,
+        _a_file_where_the_log_folder_belongs,
+        _row_that_cannot_be_applied,
+        _column_the_copy_does_not_have,
+        _a_row_twice,
+    ],
+    ids=lambda spoil: spoil.__name__.strip("_"),
+)
+def test_a_replay_that_cannot_run_in_full_restores_the_copy_alone(persona, starts, spoil):
+    _remember(persona, "old")
+    _copy(persona)
+    for text in ("newer", "newest", "latest"):  # three log rows after the copy in each file
+        _remember(persona, text)
+    copies = _state_of_copies(persona)
+    spoil(persona)
+    _damage(persona / "hebbian.db")  # memories.db stays readable, so its counter is
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert _note(persona) is None and len(starts) == 1
+    assert _state(persona) == copies, "nothing of either log is in"
+    assert "restored_without_replay" in _actions(persona)
+    detail = [r["detail"] for r in _rows(persona) if r["action"] == "restored_without_replay"]
+    assert all("could not be replayed" in text for text in detail)
+    if spoil is not _a_file_where_the_log_folder_belongs:  # no log there: the app runs without recording until it is gone
+        assert _kept(persona, f"change_log/{LOGS['memories.db']}.db"), "the log is made anew"
+        _assert_usable(persona)
+
+
+@pytest.mark.parametrize("wal_damage", ["middle", "zeroed-header"])
+def test_damage_to_the_write_ahead_log_is_found_by_the_open_and_repaired_in_full(persona, starts, wal_damage):
+    """A-12: the lost commits make the database read behind its log, the open hands it over and the replay brings them back."""
+    _remember(persona, "old")
+    _copy(persona)
+    db, wal = persona / "memories.db", persona / "memories.db-wal"
+    with closing(sqlite3.connect(db)) as holder:  # keeps the write-ahead log from being written back into the database
+        holder.execute("SELECT count(*) FROM memories").fetchone()
+        for text in ("newer", "newest", "latest"):
+            _remember(persona, text)
+        expected, main, frames = _state(persona), db.read_bytes(), bytearray(wal.read_bytes())
+    at = len(frames) // 2 if wal_damage == "middle" else 0
+    frames[at : at + 32] = bytes(32)
+    db.write_bytes(main)
+    wal.write_bytes(frames)
+    (persona / "memories.db-shm").unlink(missing_ok=True)
+    _new_process()
+    with pytest.raises(db_repair.BrainIntegrityError):
+        MemoryStore(db)
+    assert _note(persona) is not None
+
+    _repair(persona)
+
+    _assert_replayed(persona, expected, starts)
+
+
+def test_a_replayed_copy_that_fails_its_check_is_restored_without_the_replay(persona, starts, monkeypatch):
+    _remember(persona, "old")
+    _copy(persona)
+    _remember(persona, "newer")
+    copies = _state_of_copies(persona)
+    real = db_repair.check_database_file
+
+    def failing(path, *, caller, **kwargs):
+        if caller == "replay":
+            raise db_repair.BrainIntegrityError(str(path), "row 1 missing from index x")
+        real(path, caller=caller, **kwargs)
+
+    monkeypatch.setattr(db_repair, "check_database_file", failing)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert _state(persona) == copies and _note(persona) is None
+    assert "restored_without_replay" in _actions(persona)
+
+
+def test_a_full_disk_during_the_replay_swaps_nothing_and_is_tried_again(persona, starts, monkeypatch):
+    _remember(persona, "old")
+    _copy(persona)
+    _remember(persona, "newer")
+    expected = _state(persona)
+    _damage(persona / "memories.db")
+    damaged = (persona / "memories.db").read_bytes()
+    _write_note(persona)
+    real = db_repair.replay_change_log
+    calls = []
+
+    def full(conn, db, counter):
+        calls.append(db.name)
+        if len(calls) == 2:  # the second of the pair, the first applied and not committed
+            error = sqlite3.OperationalError("database or disk is full")
+            error.sqlite_errorcode = sqlite3.SQLITE_FULL
+            raise error
+        real(conn, db, counter)
+
+    monkeypatch.setattr(db_repair, "replay_change_log", full)
+    waits = []
+
+    def sleep(seconds):
+        waits.append((persona / "memories.db").read_bytes() == damaged)
+
+    _new_process()
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert waits == [True], "nothing was swapped by the failed attempt"
+    _assert_replayed(persona, expected, starts)
+
+
+def _replayable(persona: Path) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    ("spoil", "module", "name", "nth"),
+    [
+        pytest.param(_replayable, db_repair, "replace_file", 3, id="replayed-before-the-first-rename"),
+        pytest.param(_replayable, db_repair, "replace_file", 4, id="replayed-between-the-renames"),
+        pytest.param(_replayable, db_repair.damage_note, "remove_note", 1, id="replayed-before-the-note-goes"),
+        pytest.param(_two_in_a_row, db_repair, "replace_file", 6, id="copy-only-between-the-renames"),
+        pytest.param(_two_in_a_row, db_repair, "set_change_log_aside", 1, id="copy-only-before-the-logs"),
+        pytest.param(_two_in_a_row, db_repair, "set_change_log_aside", 2, id="copy-only-between-the-logs"),
+        pytest.param(_two_in_a_row, db_repair.damage_note, "remove_note", 1, id="copy-only-before-the-note-goes"),
+        pytest.param(_the_damaged_file_is_ahead, db_repair, "set_change_log_aside", 1, id="evidence-gone-with-the-swap"),
+    ],
+)
+def test_a_repair_killed_at_any_step_is_finished_by_the_next_and_leaves_no_loop(
+    persona, starts, _no_real_stop, monkeypatch, spoil, module, name, nth
+):
+    _remember(persona, "old")
+    _copy(persona)
+    for text in ("newer", "newest", "latest"):
+        _remember(persona, text)
+    before, copies = _state(persona), _state_of_copies(persona)
+    spoil(persona)
+    _damage(persona / "hebbian.db")
+    _write_note(persona)
+    _stage(monkeypatch, module, name, nth, Killed())
+    with pytest.raises(Killed):
+        _repair(persona)
+    assert _note(persona) is not None
+
+    _repair(persona)
+
+    assert _note(persona) is None
+    # the damaged file's counter is gone with the swap: the next run replays what the log holds (an accepted edge)
+    expected = before if spoil in (_replayable, _the_damaged_file_is_ahead) else copies
+    found = _state(persona)
+    assert found[("memories.db", "memories")] == expected[("memories.db", "memories")]
+    _assert_usable(persona)
+    assert not [call for call in _no_real_stop if call[0] == "spawn_repair"], "no damage is found again"
+
+
+def test_a_linked_member_of_the_pair_is_restored_and_its_outside_file_left(persona, starts, tmp_path, requires_symlinks):
+    _remember(persona, "old")
+    outside = tmp_path / "outside.db"
+    (persona / "hebbian.db").rename(outside)
+    (persona / "hebbian.db").symlink_to(outside)
+    _copy(persona)
+    _remember(persona, "newer")
+    expected = _state(persona)
+    held = outside.read_bytes()
+    _damage(persona / "memories.db")
+    _write_note(persona)  # what a yes for memories.db writes: both of the pair
+
+    _repair(persona)
+
+    assert not (persona / "hebbian.db").is_symlink() and outside.read_bytes() == held
+    assert _state(persona) == expected
