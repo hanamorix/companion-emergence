@@ -15,7 +15,7 @@ A path in no list is left as it is and reported. The lists are 2.4's placements;
 2.4 places them differently. Patterns are relative to the persona folder (to the home for ``HOME_FILES``), ``*`` within one name.
 
 Accepted edge (#838 2.3, P4): a backup is checked by its file kind (JSON parses, every JSON line is an object, a gzip stream
-decompresses), not by the loader's own validator; a backup of the wrong shape is judged by the next read's heal.
+decompresses, TOML parses), not by the loader's own validator; a backup of the wrong shape is judged by the next read's heal.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from brain.health.json_io import BadContentError, parse_json_bytes
 from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault
 from brain.paths import get_home
-from brain.utils import unreadable_marks
+from brain.utils import toml_io, unreadable_marks
 from brain.utils.atomic_write import save_bytes_atomic
 from brain.utils.damaged_files import link_aside, move_aside, relative_to_persona
 from brain.utils.file_lock import file_lock
@@ -345,7 +345,12 @@ def _newest_valid_backup(persona_dir: Path, path: Path) -> tuple[bytes, AnomalyA
         (path.with_name(f"{path.name}.bak{i}"), f"restored_from_bak{i}")  # type: ignore[misc]
         for i in range(1, dev_constants.BACKUP_COPIES + 1)
     ]
-    chain.append((persona_dir / dev_constants.BACKUPS_DIRNAME / relative_to_persona(persona_dir, path), "restored_from_copy"))
+    try:
+        daily = persona_dir / dev_constants.BACKUPS_DIRNAME / relative_to_persona(persona_dir, path)
+    except ValueError:
+        pass  # a file of no persona (the home's ``tunables.toml``) has no daily copy
+    else:
+        chain.append((daily, "restored_from_copy"))
     for copy, action in chain:
         found = stat_path(copy)
         if found is None:
@@ -369,6 +374,8 @@ def _valid(name: str, data: bytes) -> bool:
         if name.endswith(".json"):
             parse_json_bytes(data)
             return True
+        if name.endswith(".toml"):
+            return toml_io.result_from_bytes(data, Path(name)).outcome == "ok"
     except (BadContentError, OSError, EOFError, zlib.error):
         return False
     return False

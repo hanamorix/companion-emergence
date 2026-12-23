@@ -151,7 +151,8 @@ def _decode(raw: bytes, path: Path | None) -> str:
         raise TomlFileError(path, "damaged", "not valid UTF-8", line, col) from exc
 
 
-def _result_from_raw(raw: bytes, path: Path) -> TomlRead:
+def result_from_bytes(raw: bytes, path: Path) -> TomlRead:
+    """:func:`read_toml_result` of bytes already read from ``path`` (which only names the file in the result)."""
     body = raw[len(_BOM) :] if raw.startswith(_BOM) else raw
     if body == b"":
         return TomlRead("empty", {}, raw, path=path)
@@ -173,7 +174,7 @@ def read_toml_result(path: Path | str) -> TomlRead:
     except OSError as exc:
         unreadable_marks.note(path)
         return TomlRead("io", {}, kind="io", reason=_clean_reason(str(exc)), path=path)
-    return _result_from_raw(raw, path)
+    return result_from_bytes(raw, path)
 
 
 def read_toml(path: Path | str) -> dict[str, Any]:

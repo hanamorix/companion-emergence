@@ -190,6 +190,21 @@ def copy_synced(src: Path, dst: Path) -> bool:
     return _copy_for_backup(src, dst)
 
 
+def copy_checked(src: Path, dst: Path, valid: Callable[[Path], bool]) -> None:
+    """Put a copy of ``src`` at ``dst`` (the one backup copy of a file another program or a person writes, #838 7.6).
+
+    The copy is made by the chain's own copy step into this save's temp, and replaces ``dst`` only when ``valid(temp)``, so the
+    last good copy is never replaced by a poorer one. A vanished source or a refused copy leaves ``dst`` as it was.
+    """
+    with _temp_scope(dst) as (new_path, _bak1_new):
+        try:
+            if _copy_for_backup(src, new_path) and valid(new_path):
+                replace_file(new_path, dst)
+                fsync_dir(dst.parent)
+        finally:
+            new_path.unlink(missing_ok=True)
+
+
 def fsync_file(path: Path) -> None:
     """fsync a finished file written by a writer that does not fsync itself (a zip), before it is published by rename."""
     with open(path, "rb+") as fh:

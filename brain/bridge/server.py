@@ -1443,7 +1443,7 @@ def build_app(
             # register call, so a module missing here fails it). Each import is isolated, so one that fails is logged and
             # the pass still runs; the old-file fold below then treats the registry as incomplete.
             _registry_complete = not _import_setting_modules()
-            sync_file()
+            sync_file(startup_copy=True)
         except Exception as _exc:  # noqa: BLE001
             _registry_complete = False
             logger.warning("tunables boot pass skipped: %s", _exc)

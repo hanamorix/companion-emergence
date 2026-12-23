@@ -16,7 +16,8 @@ comment, a blank line, an entry it does not know or the file's line endings. All
 
 At every bridge boot ``sync_file`` adds the entries a new version registered and moves a value that still equals the
 RECORDED default (the comment above it) onto the new default, because the user never changed it. A value the user changed
-is left alone. Because a setting equal to the shipped default follows later default changes, nobody can pin the current
+is left alone. Each bridge start also keeps one copy, ``tunables.toml.bak1``, of a file that parses (#838 7.6). Because a
+setting equal to the shipped default follows later default changes, nobody can pin the current
 default by typing it (owner-decided, E7). Entries this process does not register are never removed (a module that registers
 lazily, or only in another entry point, would lose its user's value); only an explicit retired-key rule deletes.
 
@@ -44,6 +45,7 @@ from typing import Any
 from brain import dev_constants, paths
 from brain.health.json_io import read_json, write_json
 from brain.utils import toml_io
+from brain.utils.atomic_write import copy_checked
 from brain.utils.file_lock import LockTimeoutError, file_lock, locked_within
 from brain.utils.log_throttle import warn_throttled
 
@@ -523,7 +525,29 @@ def _apply_sync(doc: toml_io.TomlDocument, registry: dict[str, Any], description
     return intended
 
 
-def sync_file() -> None:
+def _copy_at_startup(path: Path, raw: bytes) -> None:
+    """Keep the file's one start-up copy, ``tunables.toml.bak1`` (#838 7.6), up to date with ``raw``, the file as just read ``ok``.
+
+    Only a copy that reads back ``ok`` replaces the last one, and an unchanged file makes no new one. The caller holds the
+    settings lock. A failure is logged and keeps the old copy.
+    """
+    # Known and accepted: putting this copy back gives the file as it was at the last start; hand edits made after that start
+    # are lost.
+    copy = path.with_name(f"{path.name}.bak1")
+    if toml_io.read_toml_result(copy).raw == raw:
+        return
+    try:
+        copy_checked(path, copy, _reads_ok)
+    except OSError:
+        logger.warning("tunables: could not copy %s to %s; the earlier start-up copy stays", path, copy, exc_info=True)
+
+
+def _reads_ok(path: Path) -> bool:
+    """A hand edit saved while the copy was made can leave it unparseable."""
+    return toml_io.read_toml_result(path).outcome == "ok"
+
+
+def sync_file(*, startup_copy: bool = False) -> None:
     """The boot pass: create ``tunables.toml`` with every registered key, add new keys, move untouched values onto new defaults.
 
     Called once at bridge boot. Fail-open: any error is logged and swallowed, boot must not break. The whole
@@ -537,12 +561,17 @@ def sync_file() -> None:
 
     A file that does not parse is NEVER repaired, reset or set aside (owner ruling E9): the pass records the ``unreadable``
     notice (with the failing line and column, AFTER the lock is released) and returns.
+
+    ``startup_copy`` is the bridge's start: a file that reads ``ok`` is first copied to ``tunables.toml.bak1``, as it was found
+    (:func:`_copy_at_startup`). The legacy-JSON fold, which also runs this pass, does not pass it.
     """
     path = _file_path()
     unreadable: toml_io.TomlRead | None = None
     try:
         with locked_within(path, dev_constants.SETTINGS_FILE_LOCK_WAIT_S):
             res = toml_io.read_toml_result(path)
+            if startup_copy and res.outcome == "ok":
+                _copy_at_startup(path, res.raw)
             if res.outcome in ("damaged", "io"):
                 unreadable = res
             else:
