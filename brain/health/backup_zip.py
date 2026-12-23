@@ -254,6 +254,9 @@ def rebuild_zip(
             raise exc
 
     old: zipfile.ZipFile | None = None
+    # Accepted edge (#838 B59, 7.9): members with whole data behind a damaged list are not searched for; what only they held is
+    # lost from the backup, and the old zip is kept 14 days. An upload on the disk goes into the new zip here; a conversation
+    # whose file is on the disk comes back with a later daily copy and weekly run.
     list_damaged = False
     try:
         with _as_os_error(zip_path):

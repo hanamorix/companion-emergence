@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from brain import prompt_strings
-from brain.health.json_io import JsonFileError, Recovery, append_jsonl, iter_jsonl, read_json
+from brain.health.json_io import (
+    JsonFileError,
+    JsonRead,
+    Recovery,
+    append_jsonl,
+    iter_jsonl,
+    read_json_result,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,18 +35,24 @@ DMode = Literal["stateless", "adaptive"]
 _VALID_MODES: frozenset[str] = frozenset({"stateless", "adaptive"})
 
 
+def read_d_mode(persona_dir: Path) -> JsonRead:
+    """The one read of ``<persona_dir>/d_mode.json``, for :func:`load_d_mode` and the health walk. The file is written by hand, by
+    no code of the app: a damaged one is restored from a backup, else left as it is, never reset. ``JsonFileError`` when it
+    cannot be used."""
+    path = persona_dir / "d_mode.json"
+    return read_json_result(path, default=dict, expect=dict, recover=Recovery.RESTORE, persona_dir=persona_dir)  # json-io: ok -- 3.10
+
+
 def load_d_mode(persona_dir: Path) -> DMode:
     """Read `<persona_dir>/d_mode.json` and return the mode.
 
     Missing file, invalid JSON, non-dict JSON, or unknown mode values
     all fall back to `"stateless"` with a logged warning.
     """
-    path = persona_dir / "d_mode.json"
-    if not path.exists():
+    if not (persona_dir / "d_mode.json").exists():
         return "stateless"
     try:
-        # Written by hand, by no code of the app: a damaged one is restored from a backup, else left as it is, never reset.
-        raw = read_json(path, default=dict, expect=dict, recover=Recovery.RESTORE, persona_dir=persona_dir)  # json-io: ok -- 3.10
+        raw = read_d_mode(persona_dir).data
     except JsonFileError as exc:  # json-io: ok -- the read has its own row; the mode is the default until the file is put right
         logger.warning("d_mode.json cannot be used (%s); falling back to stateless", exc)
         return "stateless"
