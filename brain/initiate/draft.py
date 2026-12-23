@@ -160,8 +160,10 @@ def read_drafts_since(persona_dir: Path, last_seen_iso: str) -> list[DraftFragme
     - Missing file → ``[]``.
     - Malformed cutoff → treat as ``datetime.min`` (surface all).
     - Tz-aware cutoff is coerced to naive so the comparison never raises.
-    - Multi-line bodies are captured in full (lines between two headers, stripped
-      of leading/trailing blank lines).
+    - Multi-line bodies are captured in full (the rest of the header's block, stripped
+      of leading/trailing blank lines). Blocks start where ``_BLOCKS`` says, so a
+      demoted candidate's block, which has no header, is no part of the fragment
+      before it.
     """
     # Parse the cutoff datetime.
     try:
@@ -171,34 +173,18 @@ def read_drafts_since(persona_dir: Path, last_seen_iso: str) -> list[DraftFragme
     if cutoff.tzinfo is not None:
         cutoff = cutoff.replace(tzinfo=None)
 
-    # Walk the file collecting header-delimited blocks.
     fragments: list[DraftFragment] = []
-    current_ts: str | None = None
-    current_source: str | None = None
-    current_body_lines: list[str] = []
-
-    def _flush() -> None:
-        if current_ts is None:
-            return
-        body = "\n".join(current_body_lines).strip()
+    for block in entries.split_blocks(read_draft_space(persona_dir), _BLOCKS):
+        header, _, body = block.partition("\n")
+        m = _HEADER_PATTERN.match(header)
+        if m is None:
+            continue
         try:
-            hdr_dt = datetime.strptime(current_ts, "%Y-%m-%d %H:%M")
+            hdr_dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M")
         except ValueError:
-            return
+            continue
         if hdr_dt > cutoff:
-            fragments.append(DraftFragment(ts=current_ts, source=current_source or "", body=body))
-
-    for line in read_draft_space(persona_dir).splitlines():
-        m = _HEADER_PATTERN.match(line)
-        if m:
-            _flush()
-            current_ts = m.group(1)
-            current_source = m.group(2)
-            current_body_lines = []
-        elif current_ts is not None:
-            current_body_lines.append(line)
-
-    _flush()
+            fragments.append(DraftFragment(ts=m.group(1), source=m.group(2), body=body.strip()))
     return fragments
 
 
