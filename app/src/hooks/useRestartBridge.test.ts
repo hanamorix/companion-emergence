@@ -451,7 +451,7 @@ describe("useRestartBridge: a new bridge (#456)", () => {
     expect(result.current.state).toBe("reconnecting");
   });
 
-  it("(#838) a forced restart whose start finds a damaged database goes on to the normal start, which waits", async () => {
+  it("(#838) a forced restart whose start finds a damaged database goes on to the normal start", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(T0);
     w.health = false;

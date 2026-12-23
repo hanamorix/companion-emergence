@@ -3177,10 +3177,6 @@ mod kindled_home_tests {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// #456 — the stop watched from the app: golden fixtures (C48), the record checks (C43 a), the forced path (C35)
-// ────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod damage_note_tests {
     use super::*;
@@ -3226,6 +3222,10 @@ mod damage_note_tests {
         assert_eq!(read_damage_note_at(dir.path()), nameless());
     }
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// #456 — the stop watched from the app: golden fixtures (C48), the record checks (C43 a), the forced path (C35)
+// ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod bridge_stop_tests {

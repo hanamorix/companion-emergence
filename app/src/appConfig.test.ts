@@ -212,6 +212,9 @@ describe("ensureBridgeRunning: a database repair (#838 spec 8.5)", () => {
     noted = true;
     await vi.advanceTimersByTimeAsync(HEALTH_WAIT_MS * 4);
     expect(settled).not.toHaveBeenCalled();
+    const probes = vi.mocked(fetch).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(HEALTH_WAIT_MS);
+    expect(vi.mocked(fetch).mock.calls.length).toBe(probes); // while the note is there only the note is read
     noted = false; // the repair removed the note; its bridge is not answering yet
     await vi.advanceTimersByTimeAsync(10_000);
     expect(settled).not.toHaveBeenCalled();

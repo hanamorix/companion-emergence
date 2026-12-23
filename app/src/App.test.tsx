@@ -507,12 +507,13 @@ describe("App database repair notice (#838)", () => {
   });
 
   it.each([
-    ["the launch screen", () => new Promise<undefined>(() => undefined)],
-    ["the main screen", async () => undefined],
-  ])("shows on %s while the note exists, and goes with it", async (_name, start) => {
+    ["the launch screen", () => new Promise<undefined>(() => undefined), "damage-notice"],
+    ["the main screen", async () => undefined, "chat-panel"],
+  ])("shows on %s while the note exists, and goes with it", async (_name, start, screenMark) => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     ensureBridgeRunning.mockReset().mockImplementation(start);
     render(<App />);
+    await screen.findByTestId(screenMark); // the launch screen has a notice of its own: be on the screen under test
     expect(await screen.findByTestId("damage-notice")).toHaveTextContent("memories.db");
 
     noted = false;

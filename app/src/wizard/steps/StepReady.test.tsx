@@ -19,6 +19,11 @@ vi.mock("../../appConfig", () => ({
 vi.mock("../../bridge", () => ({
   fetchPersonaState: (...args: unknown[]) => fetchPersonaState(...args),
 }));
+const readDamageNote = vi.fn(async (): Promise<{ databases: string[] } | null> => null);
+vi.mock("../../lib/damageNote", () => ({
+  readDamageNote: () => readDamageNote(),
+  damageNoticeMessage: () => "repairing",
+}));
 // WizardShell pulls in nothing else dangerous — no mock needed.
 
 import { StepReady } from "./StepReady";
@@ -87,6 +92,23 @@ describe("StepReady (P2-11 + P4-2)", () => {
         screen.getByText(/heartbeat will warm this up shortly/i),
       ).toBeInTheDocument(),
     );
+  });
+
+  it("(#838) shows the repair notice while the start waits, and a long repair is not a state timeout", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    readDamageNote.mockResolvedValueOnce({ databases: ["memories.db"] });
+    let repaired: () => void = () => undefined;
+    ensureBridgeRunning.mockReturnValue(new Promise<void>((r) => (repaired = r)));
+    fetchPersonaState.mockResolvedValue(freshState({}));
+    const onDone = vi.fn();
+    render(<StepReady step={1} totalSteps={1} persona="test" onDone={onDone} avatar={<div />} />);
+    expect(await screen.findByTestId("damage-notice")).toHaveTextContent("repairing");
+
+    await vi.advanceTimersByTimeAsync(60_000); // past the state timeout
+    repaired();
+    await vi.advanceTimersByTimeAsync(2000);
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(screen.queryByText(/Open the app anyway/i)).toBeNull();
   });
 
   it("surfaces an error fallthrough when ensureBridgeRunning rejects", async () => {
