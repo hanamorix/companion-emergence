@@ -30,7 +30,7 @@ from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
-from brain.recovery.source_reader import read_source_edges
+from brain.recovery.source_reader import read_source_edges, read_source_memories
 from brain.utils import log_throttle, sqlite_open
 from brain.utils.time import parse_filename_safe_timestamp
 from brain.works.store import WorksStore
@@ -379,6 +379,234 @@ def test_the_reader_goes_on_past_two_bad_pages(tmp_path, bad):
     out = sqlite_open.salvage_database(source, tmp_path / "work")
 
     assert _query(out, "SELECT * FROM m ORDER BY id") == [row for row in original if row[1].encode() not in lost]
+
+
+# ---- a damaged number or key (#881 step 34e) --------------------------------------------------------------------------------
+
+
+def _tree(data: bytes, root: int) -> tuple[list[int], list[int]]:
+    """(interior pages, leaf pages in key order) of the table b-tree whose root page is ``root``."""
+    if data[4096 * (root - 1)] != 5:
+        return [], [root]
+    inner, leaves = [root], []
+    right = int.from_bytes(data[4096 * (root - 1) + 8 : 4096 * (root - 1) + 12], "big")
+    for child in [*(int.from_bytes(data[at : at + 4], "big") for at in _cells(data, root)), right]:
+        below, ends = _tree(data, child)
+        inner += below
+        leaves += ends
+    return inner, leaves
+
+
+def _cells(data: bytes, page: int) -> list[int]:
+    base = 4096 * (page - 1)
+    start = base + (12 if data[base] == 5 else 8)
+    count = int.from_bytes(data[base + 3 : base + 5], "big")
+    return [base + int.from_bytes(data[start + 2 * i : start + 2 * i + 2], "big") for i in range(count)]
+
+
+def _number_at(data: bytes, page: int, cell: int) -> tuple[int, int, int]:
+    """(where, how many bytes, the value) of the row number or separator key in a cell of ``page``."""
+    at = _cells(data, page)[cell]
+    if data[4096 * (page - 1)] == 5:
+        at += 4  # the child pointer
+    else:
+        while data[at] & 0x80:  # the length of the row
+            at += 1
+        at += 1
+    value, length = 0, 0
+    while True:
+        value = value << 7 | data[at + length] & 0x7F
+        length += 1
+        if not data[at + length - 1] & 0x80:
+            return at, length, value
+
+
+def _set_number(data: bytearray, page: int, cell: int, value: int) -> None:
+    at, length, _ = _number_at(data, page, cell)
+    assert value < 128**length
+    for i in range(length):
+        data[at + i] = value >> 7 * (length - 1 - i) & 0x7F | (0x80 if i < length - 1 else 0)
+
+
+def _keyed(path: Path, count: int = 3000, size: int = 1900, indexed: bool = True) -> list[str]:
+    """A table whose key is not its row number, as ``memories`` is; two rows to a page, so the tree is three levels deep."""
+    _run(path, "CREATE TABLE m(k TEXT PRIMARY KEY, txt TEXT)" if indexed else "CREATE TABLE m(k TEXT, txt TEXT)")
+    texts = [f"row {i:05d} " + "x" * size for i in range(1, count + 1)]
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executemany("INSERT INTO m VALUES (?, ?)", [(text[:9], text) for text in texts])
+    return texts
+
+
+def _damage(path: Path, spoil: Callable[[bytearray, list[int], list[int]], set[str]]) -> set[str]:
+    """Let ``spoil`` change the table's pages; the texts it says are lost with their pages."""
+    [(root,)] = _query(path, "SELECT rootpage FROM sqlite_master WHERE name = 'm'")
+    data = bytearray(path.read_bytes())
+    lost = spoil(data, *_tree(bytes(data), root))
+    path.write_bytes(data)
+    return lost
+
+
+def _ruin(data: bytearray, page: int) -> set[str]:
+    lost = {
+        f"row {number:05d} "
+        for number in range(1, 3001)
+        if f"row {number:05d} x".encode() in data[4096 * (page - 1) : 4096 * page]
+    }
+    data[4096 * (page - 1) : 4096 * page] = b"\xff" * 4096
+    return lost
+
+
+def _read(path: Path, most: int = 100) -> tuple[list[str], int]:
+    """(the first ten characters of each text the reader gives, the faults it told); a walk that does not end fails here."""
+    faults: list[Exception] = []
+
+    def fault(exc: Exception) -> None:
+        faults.append(exc)
+        assert len(faults) <= most, f"the walk does not end: {exc}"
+
+    with closing(sqlite3.connect(path)) as conn:
+        return [row[1][:10] for row in sqlite_open.readable_rows(conn, "m", fault)], len(faults)
+
+
+def _names(texts: list[str]) -> list[str]:
+    return [text[:10] for text in texts]
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["indexed", "no-index-and-a-high-number-earlier"])
+def test_the_reader_ends_after_a_row_number_that_reads_small(tmp_path, indexed):
+    """The number before a page that cannot be read says 5: the reading goes on behind that page, never back."""
+    path = tmp_path / "m.db"
+    texts = _keyed(path, size=150, indexed=indexed)
+
+    def spoil(data, inner, leaves):
+        if not indexed:
+            _set_number(data, leaves[10], 4, 16000)
+        _set_number(data, leaves[-10], -1, 5)
+        return _ruin(data, leaves[-9])
+
+    lost = _damage(path, spoil)
+
+    rows, faults = _read(path)  # a few per row of the ruined page at most: a walk that goes back tells far more
+
+    assert sorted(rows) == [name for name in _names(texts) if name not in lost]
+    assert lost and faults
+
+
+def _root_key(data, inner, leaves):
+    _set_number(data, inner[0], 0, _number_at(data, inner[0], 0)[2] - 40)
+    return set()
+
+
+def _several_keys(data, inner, leaves):
+    assert len(inner) > 3, "three levels"
+    for page in inner[1:4]:
+        _set_number(data, page, 5, _number_at(data, page, 5)[2] - 1)
+    return set()
+
+
+def _keys_and_a_leaf(data, inner, leaves):
+    """The scan stops at the ruined leaf, early on, and the fetch is sent wrong by the keys: neither gives it all."""
+    lost = _ruin(data, leaves[20])
+    _set_number(data, inner[1], 5, _number_at(data, inner[1], 5)[2] - 1)
+    _set_number(data, inner[3], 5, _number_at(data, inner[3], 5)[2] - 1)
+    return lost
+
+
+@pytest.mark.parametrize("spoil", [_root_key, _several_keys, _keys_and_a_leaf], ids=["root", "several-pages", "and-a-leaf"])
+def test_every_row_a_scan_or_a_fetch_can_read_is_given_once(tmp_path, spoil):
+    path = tmp_path / "m.db"
+    texts = _keyed(path)
+    lost = _damage(path, spoil)
+
+    rows, faults = _read(path)
+
+    assert sorted(rows) == [name for name in _names(texts) if name not in lost]
+    assert bool(faults) == bool(lost), "a row that the scan read is not told as not read"
+
+
+def test_row_numbers_at_the_top_of_the_range_do_not_overflow(tmp_path):
+    path = tmp_path / "m.db"
+    texts = _keyed(path, size=150)
+    _run(path, f"UPDATE m SET rowid = rowid + {2**62}")
+
+    def spoil(data, inner, leaves):
+        at, length, _ = _number_at(data, leaves[30], -1)
+        assert length == 9
+        data[at : at + 9] = b"\xbf" + b"\xff" * 8  # 2**63 - 1
+        return _ruin(data, leaves[31])
+
+    lost = _damage(path, spoil)
+
+    rows, _ = _read(path)
+
+    assert sorted(rows) == [name for name in _names(texts) if name not in lost]
+
+
+@pytest.mark.parametrize("damage", ["cell-lost", "index-only"])
+def test_a_row_that_is_listed_and_not_found_is_said(tmp_path, damage):
+    """A lost cell hides a page from the scan without any error; a damaged index alone costs no row."""
+    path = tmp_path / "works.db"
+    texts = _keyed(path, size=150)
+    if damage == "cell-lost":
+
+        def spoil(data, inner, leaves):
+            base = 4096 * (inner[0] - 1)
+            data[base + 3 : base + 5] = (len(_cells(data, inner[0])) - 1).to_bytes(2, "big")
+            return set()
+
+        _damage(path, spoil)
+    else:
+        _bad_index(path, "sqlite_autoindex_m_1")
+    (tmp_path / "work").mkdir()
+    in_part: list[str] = []
+
+    out = sqlite_open.salvage_database(path, tmp_path / "work", in_part=in_part)
+
+    kept = _query(out, "SELECT COUNT(*) FROM m")[0][0]
+    if damage == "cell-lost":
+        assert kept < len(texts) and in_part == ["works.db"]
+    else:
+        assert kept == len(texts) and in_part == []
+
+
+@pytest.mark.parametrize("value", [5, 900], ids=["reads-low", "reads-high"])
+def test_two_rows_under_one_number_are_both_salvaged(tmp_path, value):
+    path = tmp_path / "works.db"
+    texts = _keyed(path, size=150)
+    before = {text[:10]: number for number, text in _query(path, "SELECT rowid, txt FROM m")}
+
+    def spoil(data, inner, leaves):
+        page = next(leaf for leaf in leaves if _number_at(data, leaf, 0)[2] > 300)
+        _set_number(data, page, 1, value)
+        return set()
+
+    _damage(path, spoil)
+    (tmp_path / "work").mkdir()
+
+    out = sqlite_open.salvage_database(path, tmp_path / "work")
+
+    after = {text[:10]: number for number, text in _query(out, "SELECT rowid, txt FROM m")}
+    assert sorted(after) == _names(texts)
+    moved = [name for name in before if after[name] != before[name]]
+    assert len(moved) <= 2, "no other row is pushed off its number"
+
+
+def test_the_add_back_reads_all_past_a_damaged_key(tmp_path):
+    with closing(MemoryStore(tmp_path / "memories.db")) as store:
+        for i in range(200):
+            store.create(Memory.create_new(content=f"memory {i} " + "x" * 300, memory_type="event", domain="d"))
+    _run(tmp_path / "memories.db", "PRAGMA journal_mode=DELETE")
+    [(root,)] = _query(tmp_path / "memories.db", "SELECT rootpage FROM sqlite_master WHERE name = 'memories'")
+    data = bytearray((tmp_path / "memories.db").read_bytes())
+    inner, _ = _tree(bytes(data), root)
+    _set_number(data, inner[0], 2, _number_at(data, inner[0], 2)[2] - 3)
+    (tmp_path / "memories.db").write_bytes(data)
+    _new_process()
+    unread: list[str] = []
+
+    memories = read_source_memories(tmp_path, unread=unread)
+
+    assert len(memories) == 200 and unread == []
 
 
 def test_the_add_back_reads_the_links_behind_a_bad_page(tmp_path):

@@ -114,7 +114,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -2048,15 +2048,32 @@ def database_holds_no_table(source: Path, workdir: Path) -> bool:
 
 def _reads_to_the_end(copy: Path) -> bool:
     """True when every row of every table of ``copy`` can be read; the search indexes, which are built anew, are left out."""
+    faults: list[Exception] = []
+
+    def index_fault(exc: Exception) -> None:  # an index that does not list costs no row
+        if not _about_the_data(exc):
+            raise exc
+
+    def fault(exc: Exception) -> None:
+        index_fault(exc)
+        faults.append(exc)
+
     try:
         with closing(sqlite3.connect(copy)) as conn:
             conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
             schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
             virtual = {name: sql for name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
-            for name, _ in schema:
+            for name, sql in schema:
                 if name not in virtual and (not _shadows(name, virtual) or name.endswith("_content")):
-                    for _row in conn.execute(f"SELECT * FROM {_quoted(name)} NOT INDEXED"):  # noqa: S608
-                        pass
+                    if "WITHOUT ROWID" in sql.upper():
+                        rows = conn.execute(f"SELECT * FROM {_quoted(name)}")  # noqa: S608
+                    else:  # the reader that the salvage reads by: it also finds the row that is listed and not there
+                        rows = readable_rows(conn, name, fault, on_listing_fault=index_fault)
+                    for _row in rows:
+                        if faults:
+                            break
+                    if faults:
+                        return False
     except integrity_retry.DATABASE_FAULTS as exc:
         if not _about_the_data(exc):
             raise
@@ -2271,79 +2288,146 @@ def _create(dst: sqlite3.Connection, sql: str) -> None:
 
 
 def readable_rows(
-    conn: sqlite3.Connection, table: str, on_fault: Callable[[Exception], None], columns: str = "*"
+    conn: sqlite3.Connection,
+    table: str,
+    on_fault: Callable[[Exception], None],
+    columns: str = "*",
+    *,
+    on_listing_fault: Callable[[Exception], None] | None = None,
 ) -> Iterator:
-    """Each row of a table (one with rowids) that can be read, in rowid order: a damaged page or value loses only its own rows.
-    The one reading past damage, for the salvage (8.11) and the add-back (6.5). ``on_fault`` is given the faults met, and
-    raises the ones that must end the reading.
+    """Each row of a table (one with rowids) that can be read, once: a damaged page or value loses only its own rows. The one
+    reading past damage, for the salvage (8.11) and the add-back (6.5). ``on_fault`` is given the faults met, and raises the
+    ones that must end the reading; ``on_listing_fault``, else ``on_fault``, those of listing the row numbers, which by
+    itself costs no row.
 
-    Accepted edge (P4): behind a stretch of row numbers wider than a page's bytes that cannot be read (several bad pages in a
-    row), a readable run shorter than that stretch can be passed over, in a table with no index that reads."""
+    The rows the table's own scan reads are given as it reads them (`_table_rows`): a damaged key above them can send a fetch
+    by number to the wrong page, which finds nothing and raises nothing. Then every number an index lists is fetched as well,
+    for a row the scan does not get to; a number under which no row was read or is found is told. Rows with the same number
+    and values are one row.
+    Only numbers and hashes are held, never rows.
+
+    Accepted edges (P4): behind a stretch of row numbers wider than a page's bytes that cannot be read (several bad pages or
+    long values in a row), a readable run shorter than that stretch can be passed over, and so can the rows behind a bad page
+    whose last number before it is damaged and reads very high, both in a table with no index that reads; a changed number in
+    an index names a row that is not there, which is told although no row is lost."""
     name = _quoted(table)
-    keys: set[int] = set()
-    try:  # a schema that does not read, or no such table: one fault, and nothing to seek in
-        conn.execute(f"SELECT rowid FROM {name} LIMIT 0")  # noqa: S608
+    make = conn.row_factory
+    cursor = conn.cursor()
+    # each row as (its values with the row number first, the row as ``columns`` or the connection's own row type)
+    cursor.row_factory = lambda cur, values: (values, values[1:] if make is None else make(cur, values))
+    select = f"SELECT rowid, {columns} FROM {name}"  # noqa: S608
+    try:  # a schema that does not read, or no such table or column: one fault, and nothing to seek in
+        cursor.execute(f"{select} LIMIT 0")
     except integrity_retry.DATABASE_FAULTS as exc:
         on_fault(exc)
         return
-    try:  # whatever index SQLite picks: it can hold the keys of rows whose own page is read only by a seek
+    numbers: set[int] = set()
+    try:  # whatever index SQLite picks: it can name rows whose own page is read only by a seek
         for row in conn.execute(f"SELECT rowid FROM {name}"):  # noqa: S608
-            keys.add(row[0])
+            numbers.add(row[0])
     except integrity_retry.DATABASE_FAULTS as exc:
-        on_fault(exc)
-    keys.update(_table_rowids(conn, name, on_fault))
-    for key in sorted(keys):
+        (on_listing_fault or on_fault)(exc)
+    given: set[int] = set()
+    had: set[int] = set()  # the numbers of the rows that were given
+
+    def once(found: Iterable[tuple]) -> Iterator:
+        for values, row in found:
+            if (mark := hash(values)) not in given:
+                given.add(mark)
+                had.add(values[0])
+                yield row
+
+    yield from once(_table_rows(cursor, select, on_fault, given, numbers))
+    for number in sorted(numbers):
         try:
-            found = conn.execute(f"SELECT {columns} FROM {name} WHERE rowid = ?", (key,)).fetchall()  # noqa: S608
+            found = cursor.execute(f"{select} WHERE rowid = ?", (number,)).fetchall()
         except integrity_retry.DATABASE_FAULTS as exc:
             on_fault(exc)
             continue
-        yield from found
+        if not found and number not in had:  # else the row was read: only this way to it is damaged
+            on_fault(sqlite3.DatabaseError(f"no row is found under row number {number}"))
+        yield from once(found)
 
 
-_FIRST_ROWID, _LAST_ROWID = -(2**63), 2**63 - 1  # SQLite's range of row numbers
+_LAST_ROWID = 2**63 - 1  # the top of SQLite's range of row numbers
 _PAGE_ROWS = 4096  # more than the rows one page can hold: a page's bytes, at SQLite's default page size
 
 
-def _table_rowids(conn: sqlite3.Connection, name: str, on_fault: Callable[[Exception], None]) -> Iterator[int]:
-    """The row numbers of the table itself. After a page that cannot be read it goes on at the next number that can."""
-    scan = f"SELECT rowid FROM {name} NOT INDEXED WHERE rowid >= ? ORDER BY rowid"  # noqa: S608
-    start = _FIRST_ROWID
-    while start <= _LAST_ROWID:
+def _table_rows(
+    cursor: sqlite3.Cursor,
+    select: str,
+    on_fault: Callable[[Exception], None],
+    given: set[int],
+    numbers: set[int],
+) -> Iterator[tuple]:
+    """The rows the table itself gives, as `readable_rows`' cursor makes them: a plain scan, and after a page that cannot be
+    read a scan from the next row that can. ``given`` holds the hashes of the rows handed out, which the caller keeps.
+
+    It ends for every file: every seek takes a row numbered above the one before (one that reads below what was sought counts
+    as not found), every new scan comes after a row that was not given before, and a file holds only so many rows and
+    numbers."""
+    plain = f"{select} NOT INDEXED"
+    onward = f"{plain} WHERE rowid >= ? ORDER BY rowid"
+    statement, args = plain, ()
+    floor = 0  # no store numbers a row below that, and steps from the bottom of the range would pass over the whole table
+    while True:
+        count, last = 0, floor - 1
         try:
-            for row in conn.execute(scan, (start,)):
-                yield row[0]
-                start = row[0] + 1
+            for item in cursor.execute(statement, args):
+                yield item
+                count, last = count + 1, item[0][0]
             return
         except integrity_retry.DATABASE_FAULTS as exc:
             on_fault(exc)
-        # A seek for one row, which does not step on to the next page: the scan can fail before it has handed over the last
-        # row ahead of the bad page. It starts at 0 or later: no store numbers a row below that, and steps from the bottom of
-        # the range would pass over the whole table.
-        found = _next_rowid(conn, f"{scan} LIMIT 1", max(start, 0), on_fault)
-        if found is None:
-            return
+        # Python steps to the next row before it hands one out, so the fault swallows the row ahead of it: read that one
+        # alone. Its number never lowers where the reading goes on: damage can make it read small.
+        try:
+            item = cursor.execute(f"{statement} LIMIT 1 OFFSET ?", (*args, count)).fetchone()
+        except integrity_retry.DATABASE_FAULTS:
+            item = None  # that row itself does not read
+        if item is not None:
+            yield item
+            last = max(last, item[0][0])
+        low = max(floor, last + 1)
+        while True:  # seeks, not scans, as long as they hand back rows that were given
+            if low > _LAST_ROWID:
+                return
+            found = _next_row(cursor, f"{onward} LIMIT 1", low, on_fault, numbers)
+            if found is None:
+                return
+            low = found[0][0] + 1
+            if hash(found[0]) not in given:
+                break
         yield found
-        start = found + 1
+        if low > _LAST_ROWID:
+            return
+        floor = low
+        statement, args = onward, (floor,)
 
 
-def _next_rowid(
-    conn: sqlite3.Connection, seek: str, low: int, on_fault: Callable[[Exception], None]
-) -> int | None:
-    """The first row number from ``low`` on that a seek reads; None when there is none. One number after the other over more
-    numbers than a page can hold rows, so that no readable row behind one bad page is stepped over; then by doubling steps
-    and bisection."""
+def _next_row(
+    cursor: sqlite3.Cursor, seek: str, low: int, on_fault: Callable[[Exception], None], numbers: set[int]
+) -> tuple | None:
+    """The first row numbered ``low`` or above that a seek reads; None when there is none. One number after the other over
+    more numbers than a page can hold rows, so that no readable row behind one bad page is stepped over; then by doubling
+    steps and bisection."""
     seen: set[str] = set()  # ``on_fault`` once for each kind of fault: a bad page fails a seek for each of its rows
 
     def read(key: int) -> tuple | bool:
-        """The row found (), when there is none from ``key`` on; False when the seek fails."""
+        """The row found, () when there is none from ``key`` on; False when the seek fails or does not get past ``key``."""
         try:
-            return conn.execute(seek, (key,)).fetchone() or ()
+            item = cursor.execute(seek, (key,)).fetchone()
         except integrity_retry.DATABASE_FAULTS as exc:
             if str(exc) not in seen:
                 seen.add(str(exc))
                 on_fault(exc)
             return False
+        if item is None:
+            return ()
+        if item[0][0] < key:  # damage: SQLite does not check what it hands out against ``rowid >= ?``
+            numbers.add(item[0][0])  # fetched by its number with the listed ones
+            return False
+        return item
 
     failed, key, step = low, low, 1
     while (row := read(key)) is False:
@@ -2358,7 +2442,7 @@ def _next_rowid(
             failed = middle
         else:
             key, row = middle, at_middle
-    return row[0] if row else None
+    return row or None
 
 
 def _copy_rows(
@@ -2372,8 +2456,13 @@ def _copy_rows(
     by_rowid: bool = True,
 ) -> None:
     """Put every row that can be read of ``read`` into ``table`` of ``dst`` (`readable_rows`; a table without rowids, which no
-    store has, only up to its first unreadable page). ``names`` are the columns the values go to, else the query's own."""
+    store has, only up to its first unreadable page). ``names`` are the columns the values go to, else the query's own.
+
+    Damage can give two rows one number: the second gets a new one, after all the others, so that no later row is pushed off
+    its own. Accepted edge (P4): where the number is also a column of the table (INTEGER PRIMARY KEY), or the key is taken
+    too, the second row is left out; the log says it, the salvage's question does not."""
     faults: list[Exception] = []
+    doubled: list = []  # rows whose number was taken: only damage makes one
 
     def fault(exc: Exception) -> None:
         if not _about_the_data(exc):
@@ -2390,9 +2479,13 @@ def _copy_rows(
         insert = f"INSERT OR IGNORE INTO {_quoted(table)} ({', '.join(map(_quoted, names))}) VALUES ({marks})"  # noqa: S608
         for row in readable_rows(src, read, fault, columns) if by_rowid else src.execute(query):
             try:
-                dst.execute(insert, row)
+                if not dst.execute(insert, row).rowcount and names[0] == "rowid":
+                    doubled.append(row)
             except integrity_retry.DATABASE_FAULTS as exc:  # a row that damage made no row of this table
                 fault(exc)
+        for row in doubled:
+            if not dst.execute(insert, (None, *row[1:])).rowcount:
+                fault(sqlite3.IntegrityError("a row with a number or key that another row has is left out"))
     except integrity_retry.DATABASE_FAULTS as exc:
         fault(exc)
     if faults:
