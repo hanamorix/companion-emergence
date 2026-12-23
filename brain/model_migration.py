@@ -27,7 +27,8 @@ before ``touch_last_opened``, and (b) at the start of the CLI write commands. It
    decision did not consider (its config appeared after the decision, or it was skipped by the scan) has its valid
    Claude values applied the same way: written with ``only_if_default=True``, so an install whose value for the job still
    equals the shipped default takes the persona's value, and an install that has changed it keeps it and the persona's value is discarded
-   with a log line. If that write cannot be made nothing is cleared (the next start retries). Then the persona's own
+   with a log line. A CHAT model changed this way is also told in that persona's folder (the window's notice); the
+   first decision tells nothing. If that write cannot be made nothing is cleared (the next start retries). Then the persona's own
    legacy keys are removed from its own file, and every saved model text removed without being applied is logged (an
    unusable text at WARNING, a valid one at INFO), so no saved value ever disappears without a trace. The cost per
    start is one read of the launching persona's own file and a key-presence test. Other personas' files are never
@@ -47,15 +48,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from brain import dev_constants, paths
+from brain import dev_constants, paths, tunables
 from brain.bridge.model_tier import (
     CLAUDE_TIERS,
     is_valid_model,
+    model_for_tier,
     resolve_choice,
     set_job_models,
     shipped_default,
     unsupported_display,
 )
+from brain.health import question_notice
 from brain.health.json_io import JsonFileError, Recovery, read_json_result, write_json
 from brain.persona_config import (
     DEFAULT_PROVIDER,
@@ -176,6 +179,9 @@ def _decide(home: Path) -> tuple[bool, frozenset[str]]:
     marker = _marker_path(home)
     if marker.exists():
         return True, _marker_considered(marker)
+    # Accepted edge (#838 B38): a decision tells the window nothing. In rare cases (an earlier decision's marker was lost,
+    # or a persona comes from another install that had already made the move) it can bring back a model the user had given
+    # up, when a repair or a restore put the old keys back, and only the log tells of it.
     skipped: list[str] = []
     candidates = _scan_candidates(skipped)  # BEFORE the lock: the hold below stays short by construction
     if not candidates:
@@ -218,9 +224,22 @@ def _decide(home: Path) -> tuple[bool, frozenset[str]]:
     return False, frozenset()
 
 
-def _apply_late(name: str, chat: str | None, tiers: dict[str, str]) -> bool:
+def _tell_chat_model(persona_dir: Path) -> None:
+    """Tell the window of ``persona_dir`` which chat model is now in use. Never raises: a notice that cannot be written
+    is logged and must not hold up the clearing of the keys. The setting is the whole install's although the notice lies
+    in one persona's folder."""
+    try:
+        words = f"the chat model in use is now {model_for_tier(_CHAT)}. You can change it in the model picker."  # wording: owner, end of build
+        question_notice.add_info(persona_dir, tunables.FILE_NAME, words, repaired=True)
+    except Exception:  # noqa: BLE001 - the model is applied; the clearing goes on
+        logger.warning("model migration: could not tell the user about the applied chat model", exc_info=True)
+
+
+def _apply_late(persona_dir: Path, chat: str | None, tiers: dict[str, str]) -> bool:
     """Apply a persona's valid saved values that the decision did not consider: written only where the install's value still equals the
-    shipped default, otherwise discarded with a log. False when the write could not be made (nothing may be cleared)."""
+    shipped default, otherwise discarded with a log. A changed chat model is told in the persona's folder. False when the
+    write could not be made (nothing may be cleared)."""
+    name = persona_dir.name
     cand = _Candidate(name, chat, tiers, datetime.fromtimestamp(0, UTC), "late")
     updates = _winner_updates([cand])
     try:
@@ -230,6 +249,10 @@ def _apply_late(name: str, chat: str | None, tiers: dict[str, str]) -> bool:
         return False
     if written:
         logger.info("model migration: persona %s's saved model applied to %s (the install had no setting)", name, sorted(written))
+    if _CHAT in written:
+        # Accepted edge (#838 B38): stopped between the write above and this notice, the notice is lost and only the log
+        # tells of it (the next start finds the setting changed and writes nothing).
+        _tell_chat_model(persona_dir)
     for job in sorted(set(updates) - set(written)):
         logger.info(
             "model migration: persona %s's saved model %s for %s was not applied (the install's value was already changed) and is discarded",
@@ -259,7 +282,7 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
         return  # the decision failed: nothing is lost, the next start retries
     applied = False
     if applicable and persona_dir.name not in considered:
-        if not _apply_late(persona_dir.name, chat, tiers):
+        if not _apply_late(persona_dir, chat, tiers):
             return
         applied = True
     if not applied and ("model" in legacy or "tier_models" in legacy):

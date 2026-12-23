@@ -9,8 +9,8 @@ files of no persona::
 
 A read that could not get a file's bytes calls :func:`note`, which adds it as ``found_once``. The bridge's looks
 (``brain.health.unreadable``) make it ``ask``, the only state the window asks about. A "no" makes it ``no`` until the next
-start. ``info`` entries tell the user what a yes could not do, and which settings of theirs a repair changed; they stay until
-closed. ``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
+start. ``info`` entries tell the user what a yes could not do, which settings of theirs a repair changed, and which chat model
+a start applied (``brain.model_migration``); they stay until closed. ``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
 
 Accepted edge (#838 6.5, P4): a Close names the file, so it drops every entry of that file, also one that arrived between
 the press and the carry-out.
@@ -107,8 +107,9 @@ def update(folder: Path, change: Callable[[dict[str, Any]], object]) -> None:
 
 
 def add_info(folder: Path, name: str, why: str, *, repaired: bool = False) -> None:
-    """Tell the user ``why`` about the file ``name``, until they close it. What a repair changed (``repaired``) is kept beside
-    the entries already there; anything else takes the place of the file's earlier entry of its own kind."""
+    """Tell the user ``why`` about the file ``name``, until they close it. A change already made (``repaired``: what a repair
+    changed, or a chat model applied) is kept beside the entries already there; anything else takes the place of the file's
+    earlier entry of its own kind."""
     entry: dict[str, Any] = {"question": REPLACE, "file": name, "why": why, "at": iso_utc(datetime.now(UTC))}
     if repaired:
         entry["repaired"] = True
@@ -138,7 +139,10 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None)
     """After a repair of ``path``: when it is a file of the user's settings, say which now have another value and where the
     damaged file is kept. ``merged`` is the entry repair's ``Repair``, None when nothing in the file read (restored whole or
     reset): then, as when the lost settings' names cannot be read, only the file and the kept copy are named. A repair that
-    changed nothing of the user's says nothing. Never raises: the repair stands."""
+    changed nothing of the user's says nothing. Never raises: the repair stands.
+
+    Accepted edge (#838 B38): stopped between a repair and its notice, the notice is lost; the log row and the kept copy
+    tell of it."""
     if path.name not in USER_SETTINGS_FILES:
         return
     try:

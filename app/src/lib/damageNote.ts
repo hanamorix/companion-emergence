@@ -1,7 +1,7 @@
 /**
  * What the window shows of damaged files (#838 spec 6.5, 8.5): the damage note while a database is repaired, the question
- * whether backups may be put over files that cannot be read, the settings file's own question, and what a yes could not do
- * or a repair changed. The bridge may be off (it is
+ * whether backups may be put over files that cannot be read, the settings file's own question, and what a yes could not do,
+ * a repair changed or a start applied to the chat model. The bridge may be off (it is
  * during a repair, and it cannot start on some unreadable files), so the app reads the persona folder through Rust
  * (`read_damage_note`), and an answer is a file it leaves there for the brain.
  *
