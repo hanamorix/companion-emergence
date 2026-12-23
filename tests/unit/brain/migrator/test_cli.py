@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from brain.migrator.cli import MigrateArgs, run_migrate
+from brain.migrator.install_swap import OutputRefused
 
 
 @pytest.fixture
@@ -64,7 +65,7 @@ def test_run_migrate_refuses_nonempty_output_without_force(og_dir: Path, tmp_pat
     (out / "pre-existing.txt").write_text("x")
 
     args = MigrateArgs(input_dir=og_dir, output_dir=out, install_as=None, force=False)
-    with pytest.raises(FileExistsError, match="non-empty"):
+    with pytest.raises(OutputRefused, match="non-empty"):
         run_migrate(args)
 
 
@@ -167,7 +168,7 @@ def test_run_migrate_install_as_refuses_without_force(
     get_persona_dir("nell").mkdir(parents=True)
 
     args = MigrateArgs(input_dir=og_dir, output_dir=None, install_as="nell", force=False)
-    with pytest.raises(FileExistsError, match="persona"):
+    with pytest.raises(OutputRefused, match="already exists"):
         run_migrate(args)
 
 
@@ -661,7 +662,7 @@ def test_run_migrate_refuses_force_clobber_of_non_migrator_directory(
 ) -> None:
     """nell migrate --output X --force must refuse to clobber a directory
     that doesn't look like a prior migration target. Pre-fix: silently
-    deleted unrelated user files. Post-fix: raises FileExistsError naming
+    deleted unrelated user files. Post-fix: raises OutputRefused naming
     the missing migrator marker files."""
     innocent = tmp_path / "innocent_dir"
     innocent.mkdir()
@@ -673,7 +674,7 @@ def test_run_migrate_refuses_force_clobber_of_non_migrator_directory(
 
     args = MigrateArgs(input_dir=og_dir, output_dir=innocent, install_as=None, force=True)
 
-    with pytest.raises(FileExistsError) as excinfo:
+    with pytest.raises(OutputRefused) as excinfo:
         run_migrate(args)
     msg = str(excinfo.value)
     assert "refusing to clobber" in msg

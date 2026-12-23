@@ -1591,14 +1591,15 @@ def _build_gated_jobs(
 
             # #838 B37, B40: while the judge pointer cannot be read, or the checkpoint it names cannot be looked into, the step does
             # nothing and is tried again at the next quiet moment, until the fault counts as lasting and the step rebuilds (B45). A
-            # damaged checkpoint is rebuilt by the step at once, and skipped the same way when it cannot be set aside (B50).
-            # Looked at before memories.db is opened, since a skipped step comes again about once a minute while the app is idle.
-            # This read is handed to the step.
-            pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
-            if pointer[0] == "unreadable" and not judge_lora.fault_is_lasting(persona_dir):
-                return JobOutcome.SKIPPED
+            # damaged checkpoint is rebuilt by the step at once (B50). A judge that cannot be rebuilt ends the step as run (B51).
+            # Under a lasting fault this look reads the checkpoint's files through, so the slot is asked for first; it is the
+            # step's one look, handed on. Looked at before memories.db is opened, since a skipped step comes again about once
+            # a minute while the app is idle.
             with ExitStack() as stack, cli_throttle.background_slot() as slot:
                 if not slot:
+                    return JobOutcome.SKIPPED
+                pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
+                if pointer.state == "unreadable" and not judge_lora.fault_is_lasting(persona_dir):
                     return JobOutcome.SKIPPED
                 selftune_store = MemoryStore(persona_dir / "memories.db")
                 stack.callback(selftune_store.close)
@@ -3208,7 +3209,8 @@ def _run_calibration_tick(
         stack.callback(store.close)
 
         # #838 3.10: a damaged judge pointer is rebuilt where the database is at hand, before this step serves the judge
-        repair_judge_pointer(store, persona_dir)
+        # Its look is the step's one look: the labelling below uses it (#838 B51); None: a judge that could not be rebuilt
+        pointer = repair_judge_pointer(store, persona_dir)
 
         pruned = store.prune_calibration_log()
         logger.info("calibration tick: pruned=%d calibration_log rows outside retention window", pruned)
@@ -3245,12 +3247,10 @@ def _run_calibration_tick(
             # label_calibration_sample, and only when there are rows to label.
             # Absent / unresolvable → base judge (I9).
             full_model_dir: str | None = None
-            if judge is None:
+            if judge is None and pointer is not None:
                 from brain.memory import judge_lora
 
-                # the one read, kept: a failed load is reported for the checkpoint this step loaded
-                read = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
-                current = judge_lora.resolve_current_checkpoint(persona_dir, read=read)
+                current = judge_lora.resolve_current_checkpoint(persona_dir, read=pointer)
                 if current is not None:
                     full_model_dir = str(current)
             label_progress: dict[str, bool] = {}
@@ -3263,8 +3263,8 @@ def _run_calibration_tick(
                 progress_out=label_progress,
             )
             logger.info("calibration tick: labeled=%d calibration_log rows this pass", labeled)
-            if judge is None and label_progress.get("load_failed"):
-                judge_lora.report_load_fault(persona_dir, read)  # #838 B49: the files decide whether it is the judge's fault
+            if judge is None and pointer is not None and label_progress.get("load_failed"):
+                judge_lora.report_load_fault(persona_dir, pointer)  # #838 B49: the files decide whether it is the judge's fault
         except cli_throttle.ThrottleDeferred:
             raise  # #456/#473: "not now": the job is skipped (no cadence advance); unlabeled rows stay
         except Exception:  # noqa: BLE001 — judge/torch/Haiku failure must not crash the tick

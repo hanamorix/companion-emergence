@@ -125,6 +125,7 @@ def _rows(persona: Path) -> list[dict]:
         # the engine's own files, the live process records and the judge's pointer
         ("state/emotion_state.json", "state/emotion_state.json.bak1", None, None),
         ("models/relevance_judge/current", "models/relevance_judge/current.bak1", None, None),
+        ("models/relevance_judge/adapter-0/config.json", "models/relevance_judge/adapter-0/config.json.bak1", None, None),
         ("bridge.json", "bridge.json.bak1", None, None),
         ("active_conversations/s1.rolled_to", None, None, None),  # which conversation follows: nothing can rebuild it
         # in no list

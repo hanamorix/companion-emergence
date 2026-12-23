@@ -3,7 +3,7 @@
 `nell migrate --install-as X --force` replaces the live persona folder. A running bridge holds the start lock
 (`bridge.json.lock`) for its whole life, and every rebuild runs under it, so a migrate that swaps the folders while
 the lock is held lets that bridge or rebuild keep writing by path, into the newly installed persona. The migrators
-call `refuse_if_in_use` before any migration work and swap the folders with `install_over`, which takes the lock.
+call `refuse_install_over` before any migration work and swap the folders with `install_over`, which takes the lock.
 
 `--output` goes the same way (#838 3.12): `refuse_output` before any work, then `output_build`, which builds in a new folder
 beside the output folder and puts it in place with `install_over`. Nothing that is in the output folder is deleted.
@@ -34,6 +34,12 @@ class OutputRefused(RuntimeError):  # noqa: N818 - named for what it is, as `Imp
     """A run refused for where it would write. Nothing was changed."""
 
 
+# Said by every text that points to `--install-as`. PLACEHOLDER WORDING (#838): the final text is the owner's.
+INSTALL_AS_NEEDS_FORCE = (
+    "If a kindled of that name exists, --install-as needs --force, and the old one is then kept as a backup beside it."
+)
+
+
 def _holds_nothing(folder: Path) -> bool:
     """True when ``folder`` has nothing in it but the start lock, which a swap that did not happen leaves behind."""
     return set(file_ops.list_dir(folder)) <= {LOCKFILE}
@@ -45,9 +51,9 @@ def ensure_clobber_safe(path: Path, force: bool) -> None:
     if _holds_nothing(path):
         return
     if not force:
-        raise FileExistsError(f"Output directory is non-empty: {path}. Pass --force to overwrite.")
+        raise OutputRefused(f"Output directory is non-empty: {path}. Pass --force to overwrite.")
     if not any(file_ops.stat_path(path / m) for m in _MIGRATOR_MARKER_FILES):
-        raise FileExistsError(
+        raise OutputRefused(
             f"Output directory {path} is not empty and does not contain any of "
             f"{sorted(_MIGRATOR_MARKER_FILES)} — refusing to clobber an "
             f"unrelated directory even with --force. Choose a different "
@@ -80,7 +86,7 @@ def refuse_input_overlap(input_dir: Path, final_dir: Path) -> None:
 def _output_in_use(out: Path) -> str:
     return (  # PLACEHOLDER WORDING (#838): the final text is the owner's.
         f"The output folder {out} is in use: another process holds {out / LOCKFILE} or a file in it. Stop it first, or use "
-        "--install-as <name>. Nothing was changed."
+        f"--install-as <name>. {INSTALL_AS_NEEDS_FORCE} Nothing was changed."
     )
 
 
@@ -101,7 +107,7 @@ def refuse_output(out: Path, input_dir: Path, force: bool) -> None:
     if any(_overlaps(out, folder.resolve()) for folder in kindled):
         raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
             f"{out} is a kindled's own folder, lies in one or holds one (the kindleds are in {personas}). --output does not "
-            "write there. Use --install-as <name>, which keeps a backup of the kindled it replaces. Nothing was changed."
+            f"write there. Use --install-as <name>. {INSTALL_AS_NEEDS_FORCE} Nothing was changed."
         )
     if _overlaps(out, input_dir.resolve()):
         raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
@@ -237,6 +243,15 @@ def refuse_if_in_use(final_dir: Path) -> None:
     if fd is None:
         raise PersonaInUseError(final_dir)
     release_lock(final_dir, fd)
+
+
+def refuse_install_over(final_dir: Path, force: bool) -> None:
+    """An install's refusals before any work: a persona that is there without --force, or one that is in use."""
+    if file_ops.stat_path(final_dir) is not None and not force:
+        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            f"A Kindled named `{final_dir.name}` already exists at {final_dir}. Re-run with --force to back up and overwrite."
+        )
+    refuse_if_in_use(final_dir)  # #754: install_over checks again at the swap
 
 
 def _where_it_is(final_dir: Path, work_dir: Path, backup: Path) -> str:
