@@ -184,20 +184,23 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
     """The load check of 9.3 (the caller holds ``file_lock(key_path)``): the bytes of the right key, with the second copy
     and the record made to match. Raises when no copy can be used, or the key itself could not be repaired.
 
-    Accepted edges (#838 9.3, P4): with no second copy, the key is taken as it is and copied, record included (the row says
-    so when the record named another one), so damage that keeps the length is then not caught; with every file of the three
-    gone a new key is made, as on a first start."""
+    Accepted edges (#838 9.3, P4): with no second copy, the key is taken as it is and copied, record included (the row
+    names both fingerprints when the record named another one), so damage that keeps the length is then not caught; with
+    every file of the three gone a new key is made, as on a first start; a copy that can never be read again, with the other
+    one no key, keeps the link off (B44: the row says which file to put right)."""
     sibling = sibling_path(key_path)
     try:
         raw = read_key(key_path, check=check_key, fallback=sibling, persona_dir=persona_dir)
     except OSError as failed:
+        unread = False
         try:  # a second copy that cannot be read is said so (2.3), not taken for one that is not there
             read_bytes_stat(sibling)
         except FileNotFoundError:
             pass
         except OSError as exc:
+            unread = True
             report_io_fault(persona_dir, sibling, exc)
-        if isinstance(failed, JsonFileNotFound):
+        if isinstance(failed, JsonFileNotFound) and not unread:
             _report(
                 persona_dir,
                 key_path,
@@ -211,11 +214,15 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
     except FileNotFoundError:
         named = _read_record(persona_dir, key_path)
         detail = "the second copy of the key was missing; written from the key"
-        if named and named != _key_id(raw):
-            detail += "; the record named another key and is rewritten"
-        if _write_sibling(persona_dir, key_path, raw):
+        another = bool(named) and named != _key_id(raw)
+        if another:
+            detail += f"; the record named {named} and is rewritten for {_key_id(raw)}"
+        written = _write_sibling(persona_dir, key_path, raw)
+        if written:
             _report(persona_dir, sibling, "key_restored", detail)
-        _write_record(persona_dir, key_path, raw)
+        # A record that names another key is the one witness against this one: it stays until the second copy is there (B44).
+        if written or not another:
+            _write_record(persona_dir, key_path, raw)
         return raw
     except OSError as exc:
         report_io_fault(persona_dir, sibling, exc)

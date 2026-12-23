@@ -225,6 +225,26 @@ def test_an_unreadable_sibling_is_neither_rewritten_nor_moved(persona, locked, k
     assert (persona / SIB).exists() and not (persona / "damaged_files").exists()
     assert _bytes(persona / KEY) == key
     assert (SIB_NAME, "io_fault", STUCK) in _rows(persona)
+    assert (KEY_NAME, "key_invalid", STUCK) not in _rows(persona)  # no row says there is no copy to use (B44)
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["second-copy-written", "second-copy-not-written"])
+def test_a_record_that_names_another_key_is_rewritten_after_the_second_copy(persona, monkeypatch, fails):
+    _plant(persona, A, None, B)
+    real = os.replace
+
+    def replace(src, dst):
+        if fails and Path(dst).name == SIB_NAME:
+            raise OSError(28, "disk full")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+
+    assert _record(persona) == _id(B if fails else A)
+    said = (persona / "heartbeats.log.jsonl").read_text(encoding="utf-8")
+    assert (_id(B) in said and _id(A) in said) is not fails
 
 
 def test_an_unreadable_record_leaves_two_differing_copies(persona, locked):
