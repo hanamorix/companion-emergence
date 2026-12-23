@@ -614,7 +614,7 @@ def open_store_connection(
 
     def open_once(first: bool) -> tuple[sqlite3.Connection, bool]:
         conn, checked = _connect_checked(connect, db_path, caller, integrity_check, first)
-        _set_up(conn, db_path, profile, recording, setup, caller=caller, dry_reads=dry_reads)
+        _set_up(conn, db_path, profile, recording, setup, caller, dry_reads)
         return conn, checked
 
     path = Path(db_path)
@@ -659,7 +659,6 @@ def _set_up(
     profile: OpenProfile,
     recording: bool,
     setup: Callable[[sqlite3.Connection], None] | None,
-    *,
     caller: str,
     dry_reads: DryRunReads | None,
 ) -> None:
@@ -1390,8 +1389,8 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
 
     ``ReplayImpossibleError`` when the replay would not be in full: the log is missing, damaged or cannot be read; two or more
     numbers are missing in a row (one is the crash between the two commits, S43); ``damaged``, the damaged file's counter, is
-    more than one above the last number the log gave out; or a row cannot be applied. A held file, a full disk or a disk error
-    of the copy propagates, as the ``sqlite3.Error`` it is.
+    more than one above the last number the log gave out; or a layout is not what the copy or the triggers have. A statement
+    that fails raises its ``sqlite3.Error``, which `is_replay_retryable` tells apart.
 
     Accepted edges (#838 step 24b, P4):
     - an ``INSERT OR REPLACE`` replays as a delete and an insert, and the new row can get another ``rowid`` than it had (only
@@ -1431,12 +1430,6 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
         if max(last, high) > copy:
             _create_counter(conn)
             conn.execute(f"UPDATE main.{_COUNTER_TABLE} SET seq = ?", (max(last, high),))
-    except ReplayImpossibleError:
-        raise
-    except sqlite3.Error as exc:
-        if is_replay_retryable(exc):
-            raise
-        raise ReplayImpossibleError(f"the change log cannot be applied: {exc}") from exc
     except (KeyError, TypeError, ValueError) as exc:  # a layout or a row that is not what the triggers write
         raise ReplayImpossibleError(f"the change log cannot be applied: {exc!r}") from exc
 

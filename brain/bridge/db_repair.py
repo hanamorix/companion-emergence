@@ -398,9 +398,9 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
             replay_change_log(opened[-1], db, counter)
         for conn in opened:
             conn.commit()
-    except ReplayImpossibleError as exc:
+    except ReplayImpossibleError as exc:  # json-io: ok -- #838 spec 8.7: the restore reports the reason
         return str(exc)
-    except sqlite3.Error as exc:  # the layout step or a commit
+    except sqlite3.Error as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; reported as above
         if is_replay_retryable(exc):
             raise
         return f"the change log cannot be applied: {exc}"

@@ -47,6 +47,7 @@
   "DATABASE_REPAIR_RETRY_3_S": "300.0",
   "DATABASE_REPAIR_RETRY_4_S": "600.0",
   "DATABASE_SIDECAR_SUFFIXES": "('-journal', '-wal', '-shm')",
+  "DB_COPY_CADENCE_FILE": "'db_copy_cadence.json'",
   "DB_PAIR_RECORD_FILENAME": "'db_pair_copy.json'",
   "DEFAULT_SCAN_CAP": "500",
   "EMOTION_CHANGES_DIRNAME": "'emotion_changes'",

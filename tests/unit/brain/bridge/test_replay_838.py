@@ -422,10 +422,12 @@ def test_damage_to_the_write_ahead_log_is_found_by_the_open_and_repaired_in_full
     db, wal = persona / "memories.db", persona / "memories.db-wal"
     with closing(sqlite3.connect(db)) as holder:  # keeps the write-ahead log from being written back into the database
         holder.execute("SELECT count(*) FROM memories").fetchone()
-        for text in ("newer", "newest", "latest"):
+        _remember(persona, "newer")
+        first = wal.stat().st_size  # the frames of the later commits start here
+        for text in ("newest", "latest"):
             _remember(persona, text)
         expected, main, frames = _state(persona), db.read_bytes(), bytearray(wal.read_bytes())
-    at = len(frames) // 2 if wal_damage == "middle" else 0
+    at = (first + len(frames)) // 2 if wal_damage == "middle" else 0
     frames[at : at + 32] = bytes(32)
     db.write_bytes(main)
     wal.write_bytes(frames)
