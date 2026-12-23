@@ -15,7 +15,9 @@ from brain.migrator.emergence_kit import (
     _read_emergence_kit_soul,
     migrate_emergence_kit,
 )
-from brain.migrator.install_swap import OutputRefused
+from brain.migrator.install_swap import INSTALL_AS_NEEDS_FORCE, OutputRefused
+from brain.migrator.report import format_report
+from brain.paths import get_persona_dir
 
 # ---------------------------------------------------------------------------
 # Read helpers
@@ -235,6 +237,36 @@ def test_migrate_emergence_kit_to_output_dir(tmp_path: Path) -> None:
     rows = conn.execute("SELECT id, content FROM memories ORDER BY id").fetchall()
     conn.close()
     assert [r[0] for r in rows] == ["mem-1", "mem-2"]
+
+
+@pytest.mark.parametrize("installs", [True, False], ids=["install-as", "output"])
+def test_the_next_steps_say_how_to_go_on_from_where_the_run_ended(tmp_path: Path, monkeypatch, installs: bool) -> None:
+    """After an install the persona is there: start it (never `nell init --fresh`, refused without `--force` and replacing it with).
+    After `--output`: the old app's words, with the kit's source named."""
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("NELLBRAIN_HOME", raising=False)
+    assert get_persona_dir("bob").is_relative_to(tmp_path)
+    input_dir = tmp_path / "kit-data"
+    _seed_kit(input_dir)
+    report = migrate_emergence_kit(
+        EmergenceKitMigrateArgs(
+            input_dir=input_dir,
+            output_dir=None if installs else tmp_path / "output",
+            install_as="bob" if installs else None,
+            force=False,
+        )
+    )
+
+    text = format_report(report)
+
+    assert "nell init" not in text
+    if installs:
+        assert "Start it:\n       uv run nell chat --persona bob\n" in text
+        assert "install as a persona" not in text and "--install-as" not in text
+    else:
+        command = f"uv run nell migrate --source emergence-kit --input {input_dir} --install-as <persona-name>"
+        assert f"When satisfied, install as a persona:\n       {command}\n       {INSTALL_AS_NEEDS_FORCE}\n" in text
+        assert f'sqlite3 "{tmp_path / "output" / "memories.db"}"' in text and "<persona>" not in text
 
 
 def test_migrate_emergence_kit_without_soul_completes(tmp_path: Path) -> None:

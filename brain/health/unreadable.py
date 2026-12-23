@@ -360,14 +360,28 @@ OFFERS = {
 }
 
 
+def _look_at_voicecraft(persona_dir: Path) -> None:
+    """Bring the information notice about ``voicecraft.md`` up to date: it goes by itself once the file is sound."""
+    from brain.health import walker  # the walker loads every file's loader
+
+    try:
+        walker.read_voicecraft(persona_dir)
+    except Exception:  # one notice must not stop the look; it stays for the next
+        logger.exception("voicecraft.md could not be looked at")
+
+
 def _look_at_offers(persona_dir: Path) -> None:
-    """Drop each offer whose problem is gone and bring the others' words up to date."""
+    """Drop each offer whose problem is gone and bring the others' words up to date, the notice about a hand-written file
+    included."""
     try:
         files = question_notice.read(persona_dir)["files"]
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: an unreadable notice is read again at the next look
         logger.warning("the question notice of %s cannot be read (%s)", persona_dir, exc)
         return
     for name, entry in files.items():
+        if entry.get("question") == question_notice.HAND_WRITTEN:
+            _look_at_voicecraft(persona_dir)
+            continue
         if entry.get("question") not in OFFERS:
             continue
         try:
@@ -507,6 +521,9 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             if name in data["files"]:
                 data["files"][name]["state"] = question_notice.NO
         data["info"] = [entry for entry in data["info"] if entry.get("file") not in closed]
+        for name in closed:  # its notice stays away until the next start, as a "no" does
+            if data["files"].get(name, {}).get("question") == question_notice.HAND_WRITTEN:
+                data["files"][name]["state"] = question_notice.NO
 
     question_notice.update(persona_dir, settle)
     for name in sorted(refused):

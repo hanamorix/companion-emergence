@@ -11,11 +11,12 @@ window's question (6.5).
 One exception to the record: when it names the second copy but the key file is dated later than the record, the key file
 wins. An older version of the app rotates by writing the key file alone, and so does a person who puts a key back by
 hand, while a byte that changed on the disk leaves the date as it is. A load that ends with the same key in both files
-and finds the key file dated later writes the record again."""
+and finds the key file dated later than the record, or one of those two dated later than now, writes all three anew."""
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -189,10 +190,11 @@ def _key_is_newer(key_path: Path) -> bool:
     return key is not None and record is not None and key.mtime_ns > record.mtime_ns
 
 
-def write_key(key_path: Path, raw: bytes) -> None:
+def write_key(key_path: Path, raw: bytes) -> bool:
     """Every write of the key, in 9.3's order: its second copy, the key file, the fingerprint record. The caller holds
     ``file_lock(key_path)``. A failure of the key write raises; one of the other two is reported and does not stop it, and
-    the next load makes it good. A write killed after the second copy leaves the old key in use, which the peers know."""
+    the next load makes it good. A write killed after the second copy leaves the old key in use, which the peers know.
+    Returns whether the record was written."""
     persona_dir = key_path.parent.parent
     copied = _write_sibling(persona_dir, key_path, raw)
     _write_secret(key_path, raw)
@@ -205,7 +207,30 @@ def write_key(key_path: Path, raw: bytes) -> None:
         with contextlib.suppress(OSError):  # the fault is reported by the write
             if read_bytes_stat(sibling)[0] != raw:
                 delete_file(sibling)
-    _write_record(persona_dir, key_path, raw)
+    return _write_record(persona_dir, key_path, raw)
+
+
+def _renewal_due(key_path: Path) -> bool:
+    """Whether the dates of the key file and the record cannot be right: the key file is the later of the two, or one of them
+    is dated later than now."""
+    if _key_is_newer(key_path):
+        return True
+    now = time.time_ns()
+    found = (stat_path(p) for p in (key_path, key_path.with_name(_RECORD_FILENAME)))
+    return any(entry is not None and entry.mtime_ns > now for entry in found)
+
+
+def _renew(persona_dir: Path, key_path: Path, raw: bytes) -> bool:
+    """All three written anew with the key just read, so that each is dated now; whether the record was written. It never
+    stops the load: a write that fails is reported, and the next load finds the dates as they are and tries again.
+
+    Accepted edge (#838 9.3, B58K, P4; a failing disk): a second copy that cannot be written here does not stop the other
+    two, as at every write of the key, so no later load tries it again for its date alone; it already holds this key."""
+    try:
+        return write_key(key_path, raw)
+    except OSError as exc:  # the key file's write; the other two report their own
+        report_io_fault(persona_dir, key_path, exc)
+        return False
 
 
 def _damaged_copies(key_path: Path) -> list[Path] | None:
@@ -320,12 +345,15 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
     every file of the three gone a new key is made, as on a first start; a copy that can never be read again, with the other
     one no key, keeps the link off (B44: the row says which file to put right).
 
-    Accepted edges of the date rule (#838 9.3, B55, P4): a key file put back with its old date (most copying keeps it), or
-    rotated while the clock was set back, loses against the second copy; a kindled's folder copied without its files' dates,
-    with a byte flipped in the key file before the first load, takes the damaged key; a rotate killed after both files and
-    before anybody is told leaves the others with the old key, as before. A key file dated ahead of the present clock (written
-    while the clock ran ahead) rightly wins, but the record stays dated before it: it is written again at every load, and
-    until that date has passed a flipped byte in the key file wins over the second copy, which is then kept aside."""
+    Accepted edges of the date rule (#838 9.3, B55, B58K, P4): a key file put back with its old date (most copying keeps it)
+    loses against the second copy; a kindled's folder copied without its files' dates, with a byte flipped in the key file
+    before the first load, takes the damaged key; a rotate killed after both files and before anybody is told leaves the
+    others with the old key, as before. When an older version of the app rotates the key, or a person puts one back by hand,
+    while the clock runs behind, or before the first load after a clock that ran ahead was put right, the second copy beats
+    the new key, and those who heard it have to pair again, unless the kept key is put into both files (the key file and the
+    second copy) within 14 days. It needs a wrong clock and such a change together. In a folder whose own clock runs ahead,
+    on a network disk for example, the three small files are written at every load. A date that cannot be looked at stops the
+    load (a failing disk)."""
     sibling = sibling_path(key_path)
     try:
         raw = read_key(key_path, check=check_key, fallback=sibling, persona_dir=persona_dir)
@@ -360,7 +388,9 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
         if written:
             _report(persona_dir, sibling, "key_restored", detail)
         # A record that names another key is the one witness against this one: it stays until the second copy is there (B44).
-        if written or not another:
+        if written and _renewal_due(key_path):
+            _renew(persona_dir, key_path, raw)
+        elif written or not another:
             _write_record(persona_dir, key_path, raw)
         return raw
     except OSError as exc:
@@ -388,10 +418,15 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
             )
             return raw
 
-    # Both files hold the key now. A key file dated later than the record (a heal just wrote it, or someone else did) gets the
-    # record written again: it would otherwise win over the second copy after a later flipped byte, which keeps the date.
-    if recorded is not None and (recorded != _key_id(raw) or _key_is_newer(key_path)):
-        if _write_record(persona_dir, key_path, raw) and recorded not in ("", _key_id(raw), other_id):
+    # Both files hold the key now. A key file dated later than the record (a heal just wrote it, or someone else did) would
+    # win over the second copy after a later flipped byte, which keeps the date, and so would a date from a clock that ran
+    # ahead: then all three are written anew. A record that cannot be read is left until it can be.
+    if recorded is not None:
+        if _renewal_due(key_path):
+            written = _renew(persona_dir, key_path, raw)
+        else:
+            written = recorded != _key_id(raw) and _write_record(persona_dir, key_path, raw)
+        if written and recorded not in ("", _key_id(raw), other_id):
             _report(persona_dir, key_path.with_name(_RECORD_FILENAME), "key_restored", "the record named neither copy; rewritten")
     return raw
 

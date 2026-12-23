@@ -1133,6 +1133,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/recovery/engine.py",  # #838 step 35 (8.7): a damage note that cannot be read is taken for new damage
         "brain/health/damage_note.py",  # #838 step 23 (8.5): an unreadable damage note counts as a note
         "brain/health/question_notice.py",  # #838 step 30 (6.5): a note that cannot be written and an answer that cannot be read
+        "brain/initiate/adaptive.py",  # #838 step 40 (3.10): a hand-written file that is damaged is left, the mode is the default
         "brain/health/unreadable.py",  # #838 step 30 (6.5): a database copy or pair record that cannot be used
         "brain/health/log_rotation.py",
         "brain/ingest/buffer.py",
