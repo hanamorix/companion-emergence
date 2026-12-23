@@ -102,8 +102,8 @@ def _archive_dir(persona_dir: Path) -> Path:
     return persona_dir / "archived_conversations"
 
 
-def _read_rows(path: Path) -> list[dict]:
-    return read_jsonl(path) if path.is_file() else []
+def _read_rows(path: Path, *, persona_dir: Path | None = None) -> list[dict]:
+    return read_jsonl(path, persona_dir=persona_dir) if path.is_file() else []
 
 
 def _archive_files(persona_dir: Path, sid: str) -> list[Path]:
@@ -134,7 +134,7 @@ def _rolled_to(persona_dir: Path, sid: str, dry_reads: DryRunReads | None = None
     path = _active_dir(persona_dir) / f"{sid}.rolled_to"
     if not path.is_file():
         return None
-    data = read_json(path, default=dict, expect=dict, dry_reads=dry_reads)
+    data = read_json(path, default=dict, expect=dict, dry_reads=dry_reads, persona_dir=persona_dir)
     succ = data.get("successor")
     return succ if isinstance(succ, str) and succ else None
 
@@ -152,15 +152,16 @@ def _row_key(row: dict) -> tuple:
     return (row.get("ts"), row.get("speaker"), row.get("text"))
 
 
-def _rows_of(persona_dir: Path, sid: str, cutoff: datetime) -> list[dict]:
+def _rows_of(persona_dir: Path, sid: str, cutoff: datetime, *, dry_reads: DryRunReads | None = None) -> list[dict]:
     """``sid``'s extractable rows held under its own id: archived rows, then active rows at or behind its cursor; no summary
     rows, nothing at or after ``cutoff`` (a session's marker cutoff IS the first row the chunked code extracted), nothing without a parseable ts; a row present twice (same ts, speaker and text) once."""
     cursor = _read_cursor(persona_dir, sid)
     rows = []
+    reported_to = None if dry_reads is not None else persona_dir  # a dry run writes no alarm-log row
     for path in _archive_files(persona_dir, sid):
-        rows.extend(_read_rows(path))
+        rows.extend(_read_rows(path, persona_dir=reported_to))
     if cursor is not None:
-        for row in _read_rows(_active_dir(persona_dir) / f"{sid}.jsonl"):
+        for row in _read_rows(_active_dir(persona_dir) / f"{sid}.jsonl", persona_dir=reported_to):
             ts = lenient_utc(row.get("ts"))
             if ts is not None and ts <= cursor:
                 rows.append(row)
@@ -185,7 +186,7 @@ def _user_name(persona_dir: Path, dry_reads: DryRunReads | None = None) -> str |
     # Accepted edge (#838 B11, P4): a dry run's yes on a damaged persona_config.json with no valid backup resets it to `{}` here (the
     # config loader's own default is richer); every other command's read of this file repairs through the loader, and step 10 moves
     # this read onto it.
-    name = read_json(path, default=dict, expect=dict, dry_reads=dry_reads).get("user_name")
+    name = read_json(path, default=dict, expect=dict, dry_reads=dry_reads, persona_dir=persona_dir).get("user_name")
     return name if isinstance(name, str) and name else None
 
 
@@ -274,7 +275,7 @@ def plan_heads(
     targets = []
     for sid in _session_ids(persona_dir):
         cutoff = _session_cutoff(cutoff_ts, session_cutoffs, sid)
-        for span in _historical_spans(_rows_of(persona_dir, sid, lenient_utc(cutoff))):
+        for span in _historical_spans(_rows_of(persona_dir, sid, lenient_utc(cutoff), dry_reads=dry_reads)):
             cut = _cut_rows(span, user_label, assistant_label)
             if cut:
                 targets.append(_target(sid, cut, cutoff))
@@ -282,13 +283,15 @@ def plan_heads(
     return targets
 
 
-def plan_all(persona_dir: Path, cutoff_ts: str, session_cutoffs: dict[str, str] | None = None) -> list[dict]:
+def plan_all(
+    persona_dir: Path, cutoff_ts: str, session_cutoffs: dict[str, str] | None = None, dry_reads: DryRunReads | None = None
+) -> list[dict]:
     """Mode ``all``: one target per session holding every extractable row (archived, and active at or behind its cursor), up to
     the session's own cutoff (``session_cutoffs``, else ``cutoff_ts``)."""
     targets = []
     for sid in _session_ids(persona_dir):
         cutoff = _session_cutoff(cutoff_ts, session_cutoffs, sid)
-        rows = _rows_of(persona_dir, sid, lenient_utc(cutoff))
+        rows = _rows_of(persona_dir, sid, lenient_utc(cutoff), dry_reads=dry_reads)
         if rows:
             targets.append(_target(sid, rows, cutoff))
     targets.sort(key=lambda t: lenient_utc(t["from_ts"]))
@@ -302,7 +305,7 @@ def _plan(
         raise ValueError(f"unknown backfill mode {mode!r}")
     if mode == "heads":  # only the heads planner reads a file of its own (the labels); `plan_all` reads none
         return plan_heads(persona_dir, cutoff_ts, session_cutoffs, dry_reads)
-    return plan_all(persona_dir, cutoff_ts, session_cutoffs)
+    return plan_all(persona_dir, cutoff_ts, session_cutoffs, dry_reads)
 
 
 def _target_rows(persona_dir: Path, target: dict, cutoff_ts: str, dry_reads: DryRunReads | None = None) -> list[dict]:
@@ -317,7 +320,7 @@ def _target_rows(persona_dir: Path, target: dict, cutoff_ts: str, dry_reads: Dry
     visited: set[str] = set()
     while sid is not None and sid not in visited:
         visited.add(sid)
-        for row in _rows_of(persona_dir, sid, cutoff):
+        for row in _rows_of(persona_dir, sid, cutoff, dry_reads=dry_reads):
             ts = lenient_utc(row.get("ts"))
             key = _row_key(row)
             if lo <= ts <= hi and (done is None or ts > done) and key not in seen:
@@ -342,7 +345,7 @@ def load_state(persona_dir: Path) -> dict | None:
     path = state_path(persona_dir)
     if not path.is_file():
         return None
-    data = read_json(path, default=dict, expect=dict)
+    data = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)
     return data if data.get("schema_version") == _SCHEMA_VERSION and data.get("plan_id") else None
 
 
@@ -414,8 +417,8 @@ class Step:
 
 def _all_rows(persona_dir: Path, sid: str) -> Iterator[dict]:
     for path in _archive_files(persona_dir, sid):
-        yield from _read_rows(path)
-    yield from _read_rows(_active_dir(persona_dir) / f"{sid}.jsonl")
+        yield from _read_rows(path, persona_dir=persona_dir)
+    yield from _read_rows(_active_dir(persona_dir) / f"{sid}.jsonl", persona_dir=persona_dir)
 
 
 def _newest_user_ts(persona_dir: Path) -> datetime | None:

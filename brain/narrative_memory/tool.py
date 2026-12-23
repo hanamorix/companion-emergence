@@ -95,7 +95,7 @@ def recall_arc(*, query: str, persona_dir: Path) -> dict[str, Any]:
     log_path = persona_dir / LOG_FILENAME
     if not log_path.exists():
         return {"match_type": "none", "arc": None}
-    log_arcs = _reconstruct_arcs_from_log(log_path)
+    log_arcs = _reconstruct_arcs_from_log(log_path, persona_dir=persona_dir)
     log_matches = [arc for arc in log_arcs if q in arc.title.lower() or arc.id == query]
     if not log_matches:
         return {"match_type": "none", "arc": None}
@@ -143,13 +143,13 @@ def _hours_ago(iso: str) -> float:
     return max(0.0, (datetime.now(UTC) - ts).total_seconds() / 3600.0)
 
 
-def _reconstruct_arcs_from_log(log_path: Path) -> list[Arc]:
+def _reconstruct_arcs_from_log(log_path: Path, *, persona_dir: Path | None = None) -> list[Arc]:
     """Replay arcs.log.jsonl to surface closed arcs older than state.recently_closed cap.
 
     Idempotent member-add; tolerates missing close events (open in state).
     """
     arcs_by_id: dict[str, dict[str, Any]] = {}
-    for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+    for event in iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         kind = event.get("event")
         arc_id = event.get("arc_id")
         if not isinstance(arc_id, str):

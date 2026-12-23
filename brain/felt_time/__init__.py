@@ -96,7 +96,7 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
     row_t = _parse_ts(row.ts)
     try:
         raw = read_json_result(
-            persona_dir / "daemon_state.json", default=dict, recover=Recovery.DEFAULT, expect=dict
+            persona_dir / "daemon_state.json", default=dict, recover=Recovery.DEFAULT, expect=dict, persona_dir=persona_dir
         ).data
         last = raw.get("last_dream") if isinstance(raw, dict) else None
         if isinstance(last, dict) and isinstance(last.get("summary"), str):

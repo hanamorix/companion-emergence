@@ -233,7 +233,7 @@ def load_user_name(persona_dir: Path) -> str | None:
     try:
         from brain.persona_config import PersonaConfig
 
-        return PersonaConfig.load(persona_dir / "persona_config.json").user_name
+        return PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_name
     except Exception:  # noqa: BLE001
         return None
 
@@ -243,7 +243,7 @@ def load_user_pronouns(persona_dir: Path) -> dict | None:
     try:
         from brain.persona_config import PersonaConfig
 
-        return PersonaConfig.load(persona_dir / "persona_config.json").user_pronouns
+        return PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_pronouns
     except Exception:  # noqa: BLE001
         return None
 
@@ -274,10 +274,14 @@ def load_emotion_vocab() -> str:
 CHUNKED_SINCE_FILE = "extraction_chunked_since.json"
 
 
-def _chunked_since_entries(path: Path, dry_reads: DryRunReads | None = None) -> dict[str, str] | None:
+def _chunked_since_entries(
+    path: Path, dry_reads: DryRunReads | None = None, *, persona_dir: Path | None = None
+) -> dict[str, str] | None:
     """The raw ``{"sessions": {sid: iso}}`` map, or None when the file is missing or damaged. ``dry_reads`` (a dry run's collector)
     makes the read the read-only walk and records a damaged file; a yes then resets it to ``{}``, which reads as no entries."""
-    data = read_json(path, default=dict, expect=dict, dry_reads=dry_reads) if path.is_file() else None
+    data = (
+        read_json(path, default=dict, expect=dict, dry_reads=dry_reads, persona_dir=persona_dir) if path.is_file() else None
+    )
     sessions = data.get("sessions") if isinstance(data, dict) else None
     return sessions if isinstance(sessions, dict) else None
 
@@ -289,13 +293,13 @@ def mark_chunked_extraction(persona_dir: Path, session_id: str, first_row: datet
     The read-modify-write holds ``file_lock(<marker>)`` (passes of different sessions can run at once) and the write is atomic.
     Best-effort: a failed write is logged and the next pass tries again."""
     path = persona_dir / CHUNKED_SINCE_FILE
-    entries = _chunked_since_entries(path)
+    entries = _chunked_since_entries(path, persona_dir=persona_dir)
     if entries is not None and lenient_utc(entries.get(session_id)) is not None:
         return
     since = (first_row or datetime.now(UTC)).isoformat()
     try:
         with file_lock(path):
-            entries = _chunked_since_entries(path) or {}
+            entries = _chunked_since_entries(path, persona_dir=persona_dir) or {}
             if lenient_utc(entries.get(session_id)) is not None:
                 return
             entries[session_id] = since
@@ -310,5 +314,5 @@ def mark_chunked_extraction(persona_dir: Path, session_id: str, first_row: datet
 def chunked_extraction_since(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> dict[str, datetime]:
     """Each session's marker time (sessions with an unreadable entry, or all of them when the file is missing or damaged, are
     absent). Read-only: writes nothing, takes no lock. ``dry_reads``: see ``_chunked_since_entries``."""
-    entries = _chunked_since_entries(persona_dir / CHUNKED_SINCE_FILE, dry_reads) or {}
+    entries = _chunked_since_entries(persona_dir / CHUNKED_SINCE_FILE, dry_reads, persona_dir=persona_dir) or {}
     return {sid: ts for sid, raw in entries.items() if isinstance(sid, str) and (ts := lenient_utc(raw)) is not None}

@@ -590,8 +590,8 @@ def test_c5a_a_line_appended_after_the_first_scan_and_before_the_locked_read_is_
     p = _write(persona, "x.jsonl", GOOD1, BAD_JSON, GOOD2)
     real = jsonl_nul_repair._has_bad_line
 
-    def scan_then_append(path):
-        found = real(path)
+    def scan_then_append(path, **kw):
+        found = real(path, **kw)
         append_jsonl(path, {"id": "late"})
         return found
 
@@ -822,7 +822,7 @@ def test_c7b_every_cycle_scans_every_file_and_same_length_damage_with_the_old_si
     p = _write(persona, "x.jsonl", GOOD1, b'{"id": "b"}', GOOD3)
     scans: list[Path] = []
     real = jsonl_nul_repair._has_bad_line
-    monkeypatch.setattr(jsonl_nul_repair, "_has_bad_line", lambda path: scans.append(path) or real(path))
+    monkeypatch.setattr(jsonl_nul_repair, "_has_bad_line", lambda path, **kw: scans.append(path) or real(path, **kw))
     run_jsonl_nul_repair(persona)
     run_jsonl_nul_repair(persona)
     assert scans == [p, p]  # an unchanged clean file is scanned again

@@ -103,7 +103,7 @@ def _scan_candidates(skipped: list[str]) -> list[_Candidate]:
     for name in paths.list_persona_names():
         path = paths.get_persona_dir(name) / "persona_config.json"
         try:
-            res = read_json_result(path, default=dict, recover=Recovery.CONTENT, expect=dict)
+            res = read_json_result(path, default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=path.parent)
         except JsonFileError as exc:  # an I/O fault that persisted
             logger.warning("model migration: could not read persona %s's config (%s); skipped", name, exc)
             skipped.append(name)
@@ -246,7 +246,7 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
     path = persona_dir / "persona_config.json"
     if not path.exists():
         return
-    data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict)
+    data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir)
     legacy = {k: data[k] for k in LEGACY_MODEL_KEYS if k in data}
     if not legacy:
         return

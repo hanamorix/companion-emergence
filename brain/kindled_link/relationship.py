@@ -386,7 +386,7 @@ _CADENCE_FILE = "relationship_cadence.json"
 def load_reflection_cadence(persona_dir) -> dict:
     """Load the persisted reflection cadence state. Returns {"last_run": iso|None}."""
     p = Path(persona_dir) / "kindled_link" / _CADENCE_FILE
-    return read_json(p, default=lambda: {"last_run": None}, expect=dict)  # fail-soft: never-run
+    return read_json(p, default=lambda: {"last_run": None}, expect=dict, persona_dir=persona_dir)  # fail-soft: never-run
 
 
 def reflection_is_due(persona_dir, now: datetime, *, interval_hours: float = 24.0) -> bool:

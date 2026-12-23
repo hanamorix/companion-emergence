@@ -273,7 +273,7 @@ def _rotate_yearly_locked(
     # RAISE: the active log is rewritten below from what was read, so a failed read must stop the
     # rotation (and leave the log alone), never rewrite it with only the prefix. The line text is kept
     # exactly as read.
-    lines = iter_jsonl_raw(log_path, recover=Recovery.RAISE, bad_lines=True)
+    lines = iter_jsonl_raw(log_path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
     # The pass's own line handling (#838 4.2, S75): the readable records of a NUL-damaged line take its place, and a line the
     # parser cannot load stays in a fail-closed file.
     plan = decide_lines([(line, entry is not None) for line, entry in lines], is_fail_closed_jsonl((log_path.name,)))
@@ -377,7 +377,7 @@ def year_archives(persona_dir: Path, stem: str) -> list[Path]:
     return [path for _year, path in sorted(found)]
 
 
-def _read_stream(path: Path, *, gz: bool | None = None) -> _Stream:
+def _read_stream(path: Path, *, gz: bool | None = None, persona_dir: Path | None = None) -> _Stream:
     """The one read of a gzip JSONL file (spec 9.1): every line that reads, every bad line, and the stream's damage if it has any.
 
     A file of zero bytes is damaged [#838 s16 E1]: 2.2 says a stream that does not decompress, and Python's reader reads zero bytes as
@@ -390,7 +390,7 @@ def _read_stream(path: Path, *, gz: bool | None = None) -> _Stream:
     bad: list[tuple[int, str]] = []
     try:
         for position, (text, record) in enumerate(
-            iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, gzip_stream=gz), start=1
+            iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, gzip_stream=gz, persona_dir=persona_dir), start=1
         ):
             if record is None:
                 bad.append((position, text))
@@ -423,7 +423,7 @@ def match_held[T](held: Sequence[T], offered: Sequence[T], keys: Sequence[Callab
     return found
 
 
-def _load_archive(archive: Path) -> _Archive:
+def _load_archive(archive: Path, *, persona_dir: Path | None = None) -> _Archive:
     """Read ``archive`` once. A damaged stream is merged in memory with the newest valid backup's rows (spec 9.1 (1)): the lines that
     still decompress first, then the backup's rows they lack, count-aware as the merge's rule is. The backup is the first of
     ``.bak1``..``.bakN`` that is not zero bytes and whose stream decompresses to the end; a backup whose stream is damaged is skipped
@@ -431,7 +431,7 @@ def _load_archive(archive: Path) -> _Archive:
 
     [#838 s16 E6] The whole archive (and the one backup) is held in memory, as the merge already did; the audit readers that streamed
     an archive now get its rows as a list, one archive at a time. Accepted: an archive is one year of a low-volume log (P4)."""
-    stream = _read_stream(archive)
+    stream = _read_stream(archive, persona_dir=persona_dir)
     if stream.error is None:
         return _Archive(stream.good, stream.bad, None, None, 0)
     rows = list(stream.good)
@@ -441,7 +441,7 @@ def _load_archive(archive: Path) -> _Archive:
         st = stat_path(backup)  # an I/O fault on a backup is not damage (2.3): it raises, and nothing is repaired from an older copy
         if st is None or st.size == 0:
             continue
-        copy = _read_stream(backup, gz=True)
+        copy = _read_stream(backup, gz=True, persona_dir=persona_dir)
         if copy.error is not None:
             continue
         used = backup
@@ -531,7 +531,7 @@ def read_year_archive(archive: Path, persona_dir: Path | None, *, repair: bool =
     as an I/O fault, its rows are still returned, and the reader does not try again until the file changes [#838 s16 E5]."""
     if stat_path(archive) is None:
         return ArchiveRead([], False)
-    a = _load_archive(archive)
+    a = _load_archive(archive, persona_dir=persona_dir if repair else None)  # repair=False (a dry run) writes no row
     if not a.damaged:
         return ArchiveRead(a.rows, False)
     if not repair:
@@ -549,7 +549,7 @@ def read_year_archive(archive: Path, persona_dir: Path | None, *, repair: bool =
     assert persona_dir is not None  # _may_repair said so
     try:
         with _heal_guard(archive):
-            a = _load_archive(archive)  # again under the lock: another reader or the pass may have repaired it
+            a = _load_archive(archive, persona_dir=persona_dir)  # again under the lock: another reader or the pass may have repaired it
             if a.damaged:
                 _repair(archive, persona_dir, a)
         _REPAIR_FAILED.pop(str(archive), None)
@@ -563,10 +563,10 @@ def read_year_archive(archive: Path, persona_dir: Path | None, *, repair: bool =
 def repair_year_archive(archive: Path, persona_dir: Path) -> ArchiveRepair | None:
     """The JSONL pass's step for one yearly archive: None when it is healthy (or gone), else repaired as 9.1 orders. Raises when
     the repair fails or when ``persona_dir`` does not hold the archive; the pass reports a failure."""
-    if stat_path(archive) is None or not _load_archive(archive).damaged:
+    if stat_path(archive) is None or not _load_archive(archive, persona_dir=persona_dir).damaged:
         return None  # a healthy archive takes no lock (and leaves no lock sidecar)
     with _heal_guard(archive):
-        a = _load_archive(archive)  # again under the lock
+        a = _load_archive(archive, persona_dir=persona_dir)  # again under the lock
         if not a.damaged:
             return None
         if not _may_repair(archive, persona_dir):
@@ -593,7 +593,7 @@ def _merge_into_year_archive(archive_path: Path, new_lines: list[str], persona_d
     it was before this merge; spec 7.3, count None = dev_constants.BACKUP_COPIES); an archive that went bad after the read above
     is set aside by that write instead of becoming ``.bak1`` (7.1)."""
     with _heal_guard(archive_path):
-        a = _load_archive(archive_path) if stat_path(archive_path) is not None else None
+        a = _load_archive(archive_path, persona_dir=persona_dir) if stat_path(archive_path) is not None else None
         rows = [] if a is None else [text for text, _record in a.rows]
         found = match_held(rows, new_lines, [str])
         to_add = [raw for raw, i in zip(new_lines, found, strict=True) if i is None]

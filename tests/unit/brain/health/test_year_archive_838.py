@@ -475,7 +475,7 @@ def test_c12_an_unchanged_archive_is_not_read_again_in_this_process_and_a_change
     archive.write_bytes(_gz([0, 1]))
     loads: list[str] = []
     real = log_rotation._load_archive
-    monkeypatch.setattr(log_rotation, "_load_archive", lambda path: (loads.append(Path(path).name), real(path))[1])
+    monkeypatch.setattr(log_rotation, "_load_archive", lambda path, **kw: (loads.append(Path(path).name), real(path, **kw))[1])
     run_jsonl_nul_repair(persona)
     run_jsonl_nul_repair(persona)
     assert loads == [NAME]
@@ -520,8 +520,8 @@ def _merge_over_an_archive_that_goes_bad(persona: Path, monkeypatch, damaged: by
     older, current = (persona / (BAK + "1")).read_bytes(), archive.read_bytes()
     real = log_rotation._load_archive
 
-    def load_then_damage(path):
-        loaded = real(path)
+    def load_then_damage(path, **kw):
+        loaded = real(path, **kw)
         if damaged is not None:
             path.write_bytes(damaged)
         return loaded
