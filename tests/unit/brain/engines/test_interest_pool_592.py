@@ -144,6 +144,7 @@ def test_spawn_interest_with_no_keywords_derives_them_from_the_topic() -> None:
         ("Maine's lighthouse keepers", ("maine", "lighthouse", "keepers")),
         ("why cats don\u2019t swim", ("cats", "swim")),  # a contraction is a function word
         ("3D maps of world war 2 in 1944", ("3d", "maps", "world", "war", "1944")),  # digits count; a lone "2" says nothing
+        ("हिन्दी कविता", ("हिन्दी", "कविता")),  # "Hindi poetry": its vowel signs are part of the word
     ],
 )
 def test_derived_keywords_leave_out_words_that_match_any_conversation(topic: str, expected: tuple[str, ...]) -> None:
@@ -243,6 +244,36 @@ def test_the_bump_matches_whole_words_not_substrings(tmp_path: Path, content: st
 
         assert result.interests_bumped == int(bumped)
         assert _pull(tmp_path, "star charts") == pytest.approx(5.5 if bumped else 5.0)
+    finally:
+        store.close()
+        hm.close()
+
+
+@pytest.mark.no_base_failure(
+    reason="main's substring match already finds these; pins that matching by word still does in scripts without spaces"
+)
+@pytest.mark.parametrize(
+    ("keyword", "content"),
+    [
+        ("東京", "東京に行った"),  # Japanese: "Tokyo" in "went to Tokyo"
+        ("灯台", "灯台が好きです"),  # Japanese: "lighthouse" in "I like lighthouses"
+        ("灯塔", "我们聊了灯塔的历史"),  # Chinese: "lighthouse" in "we talked about the history of lighthouses"
+        ("บ้าน", "ที่บ้านของฉัน"),  # Thai: "house" in "at my house"
+        ("서울", "서울에서 만났다"),  # Korean: "Seoul" with its particle, "met in Seoul"
+        ("NASA", "NASAのロケット"),  # a Latin word with Japanese right after it: "NASA's rocket"
+        ("AI研究", "昨日はAI研究の話をした"),  # one keyword in both scripts: "AI research"
+    ],
+)
+def test_the_bump_finds_a_keyword_in_a_script_written_without_spaces(tmp_path: Path, keyword: str, content: str) -> None:
+    """ToT's second review of #887: an unbroken run of characters was one word, so these interests could never gain pull."""
+    _setup(tmp_path, [_interest("i1", "travel plans", 5.0, [keyword])])
+    store = MemoryStore(tmp_path / "memories.db")
+    hm = HebbianMatrix(":memory:")
+    try:
+        _set_last_tick(tmp_path, datetime.now(UTC) - timedelta(hours=1))
+        store.create(_chat_memory(content), fold=False)
+
+        assert _engine(tmp_path, store, hm, FakeProvider()).run_tick(trigger="manual", dry_run=False).interests_bumped == 1
     finally:
         store.close()
         hm.close()

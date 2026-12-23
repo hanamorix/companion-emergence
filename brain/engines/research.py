@@ -18,7 +18,14 @@ from pathlib import Path
 from brain import dev_constants, prompt_strings
 from brain.bridge.model_tier import TIER_BACKGROUND_CLASSIFIER, build_tier_provider
 from brain.bridge.provider import LLMProvider
-from brain.engines._interests import Interest, InterestSet, interests_lock, spawn_interest
+from brain.engines._interests import (
+    Interest,
+    InterestSet,
+    interests_lock,
+    keyword_in_words,
+    spawn_interest,
+    text_words,
+)
 from brain.engines.heartbeat import HeartbeatConfig
 from brain.engines.research_notes import append_session_notes, read_notes_tail
 from brain.engines.research_session import extract_felt_lines, parse_session_output
@@ -33,6 +40,9 @@ from brain.utils.spline import monotone_spline
 from brain.utils.time import iso_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
+
+# Rows read per keyword, newest first, before the whole-word filter in `_memory_context` keeps three.
+_KEYWORD_SEARCH_LIMIT = 200
 
 # Stamped onto every research memory's metadata as "schema_version".
 # 1 (implicit — the key is ABSENT) = the pre-redesign engine, whose "memory" was
@@ -636,8 +646,11 @@ class ResearchEngine:
         else:
             seed_ids: set[str] = set()
             for kw in interest.related_keywords[:5]:
-                for m in self.store.search_text(kw, active_only=True, limit=3, bump=False):
-                    seed_ids.add(m.id)
+                # The store's search is a substring one: "art" also finds "party". Keep the newest three that mention the
+                # keyword by the heartbeat bump's rule (#887 review), out of enough rows that others don't crowd them out.
+                hits = self.store.search_text(kw, active_only=True, limit=_KEYWORD_SEARCH_LIMIT, bump=False)
+                mentions = [m.id for m in hits if keyword_in_words(kw, text_words(m.content))]
+                seed_ids.update(mentions[:3])
             mems = []
             for sid in list(seed_ids)[:20]:
                 mem = self.store.get(sid, bump=False)
