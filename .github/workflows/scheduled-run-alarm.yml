@@ -1,0 +1,53 @@
+name: scheduled-run-alarm
+
+# #906: a red scheduled run told nobody but the Actions tab and one person's mail (`mutation` was red for eight weeks).
+# When a scheduled run of a watched workflow does not succeed, this comments on the open issue for that workflow, or
+# opens one, naming the jobs that did not pass (scripts/ci_scheduled_run_alarm.py). A green `mutation` run that left
+# tests out of its pass (`excluded-tests.txt`) is raised the same way, in its own issue, once per list. The issue is
+# found by a hidden marker in its body, so it can be retitled. Nothing is closed automatically: a person closes the
+# issue when the cause is dealt with, and a green run with nothing to report does nothing.
+#
+# Every workflow with a `schedule:` trigger must be named under `workflows:` below (a unit test checks it). Runs started
+# by hand are not reported.
+#
+# Safety: `workflow_run` runs with the base repository's token. This job acts only on scheduled runs of the default
+# branch, checks out only the default branch's copy of the scripts (no `ref:`), runs nothing from a report it downloads,
+# and its token can read runs and write issues, nothing more.
+
+on:
+  workflow_run:
+    workflows: [mutation, timing]
+    types: [completed]
+
+permissions:
+  actions: read    # the run's jobs and report artifacts
+  checks: read     # a cancelled job's annotation, which says whether no runner was available
+  contents: read
+  issues: write
+
+jobs:
+  alarm:
+    if: >-
+      github.event.workflow_run.event == 'schedule'
+      && github.event.workflow_run.head_branch == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: scheduled-run-alarm-${{ github.event.workflow_run.name }}   # never two new issues for one workflow
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts/ci_scheduled_run_alarm.py
+            scripts/ci_rerun_runner_loss.py
+          sparse-checkout-cone-mode: false
+
+      - name: Raise what the scheduled run found
+        env:
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_scheduled_run_alarm.py
