@@ -797,6 +797,8 @@ pub struct DamageNote {
     pub databases: Vec<String>,
     /// The note's file and the system's error when it cannot be told whether there is a note (spec 8.5).
     pub unseen: Option<String>,
+    /// The repair's state as the note holds it (spec 8.7); None when the note cannot be read or has none.
+    pub state: Option<String>,
 }
 
 /// The damage note of a persona folder, or None when there is none. A note that is there but cannot be read or parsed still
@@ -810,6 +812,7 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
             return Some(DamageNote {
                 databases: Vec::new(),
                 unseen: Some(format!("{}: {}", path.display(), e)),
+                state: None,
             })
         }
     }
@@ -824,9 +827,11 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
         .and_then(|v| v.as_array())
         .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    let state = note.get("state").and_then(|v| v.as_str()).map(str::to_string);
     Some(DamageNote {
         databases,
         unseen: None,
+        state,
     })
 }
 
@@ -3394,6 +3399,7 @@ mod damage_note_tests {
             Some(DamageNote {
                 databases: vec!["memories.db".into(), "hebbian.db".into()],
                 unseen: None,
+                state: Some("waiting".into()),
             })
         );
     }
@@ -3405,6 +3411,7 @@ mod damage_note_tests {
             Some(DamageNote {
                 databases: Vec::new(),
                 unseen: None,
+                state: None,
             })
         };
         let cases: [(Option<&str>, Option<DamageNote>); 5] = [
@@ -3417,6 +3424,7 @@ mod damage_note_tests {
                 Some(DamageNote {
                     databases: vec!["works.db".into()],
                     unseen: None,
+                    state: None,
                 }),
             ),
         ];

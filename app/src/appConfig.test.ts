@@ -164,14 +164,16 @@ describe("ensureBridgeRunning: a database repair (#838 spec 8.5)", () => {
   const EXIT_1 = "supervisor start failed (exit 1): refused: damaged, repair pending";
   const EXIT_2 = "supervisor start failed (exit 2): bridge already starting (lockfile held)";
   let noted = false;
+  let noteState: string | undefined;
   let healthy = false;
 
-  /** The start fails with `failure`; the damage note and /health follow `noted` and `healthy`. */
+  /** The start fails with `failure`; the damage note and /health follow `noted`, `noteState` and `healthy`. */
   function world(failure: string) {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_bridge_credentials") return { port: 41001, auth_token: "tok" };
       if (cmd === "ensure_bridge_running") throw failure;
-      if (cmd === "read_damage_note") return { damage: noted ? { databases: ["memories.db"] } : null, ask: [], info: [] };
+      if (cmd === "read_damage_note")
+        return { damage: noted ? { databases: ["memories.db"], state: noteState } : null, ask: [], info: [] };
       return undefined;
     });
     vi.stubGlobal(
@@ -195,6 +197,19 @@ describe("ensureBridgeRunning: a database repair (#838 spec 8.5)", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+  });
+
+  it("ends the waiting with the start's error once the note says it cannot be read or fixed", async () => {
+    const { ensureBridgeRunning } = await import("./appConfig");
+    world(EXIT_1);
+    noted = true;
+    noteState = "restoring";
+    const caught = ensureBridgeRunning("alice").catch((e) => e);
+    await vi.advanceTimersByTimeAsync(60_000);
+    noteState = "cannot_be_read_or_fixed";
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(caught).resolves.toBe(EXIT_1);
+    noteState = undefined;
   });
 
   it.each([
