@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
 
+
+@pytest.mark.no_base_failure(reason="the shared line parser's cut of a long line, held here since its own reader went")
 def test_the_warning_names_the_path_and_cuts_a_long_line(tmp_path, caplog):
     import logging
 

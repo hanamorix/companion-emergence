@@ -209,7 +209,11 @@ _CASES: dict[str, tuple] = {
 _NO_PRESSURE_LEFT = {"does not parse, no anchors at all, a bad counter", "cut just after the lived age"}
 
 
-@pytest.mark.parametrize("case", list(_CASES))
+_HELD = pytest.mark.no_base_failure(reason="behaviour the old reader had too, which the repairing read must keep")
+_PINNED_CASES = {"a key twice", "a number that is not finite, no backup", "a healthy file of the first version's five keys"}
+
+
+@pytest.mark.parametrize("case", [pytest.param(c, marks=_HELD) if c in _PINNED_CASES else c for c in _CASES])
 def test_damage_keeps_how_long_she_has_lived(tmp_path: Path, case: str):
     main, backups, lived, anchors, heartbeats = _CASES[case]
     _write(tmp_path, main, backups)
@@ -253,6 +257,7 @@ def test_the_next_tick_counts_each_hour_once(tmp_path: Path, main, backups, coun
     assert json.loads((tmp_path / "felt_time_state.json").read_bytes())["later"] == 1  # an unknown name survives a tick
 
 
+@_HELD
 @pytest.mark.parametrize("logs", [True, False], ids=["replay", "cold start"])
 def test_only_a_file_of_which_nothing_reads_goes_to_the_replay_or_the_cold_start(tmp_path: Path, logs: bool):
     path = _write(tmp_path, b"\0" * 40, (b"not json",))
@@ -285,6 +290,7 @@ def test_the_energy_level_and_the_recovery_flag_read_through_the_repair(tmp_path
     assert "dream" not in json.loads(path.read_bytes())["anchors"]
 
 
+@_HELD
 def test_a_day_of_ticks_saves_what_one_long_lived_state_would_and_repairs_nothing(tmp_path: Path):
     reloaded, held = tmp_path / "reloaded", tmp_path / "held"
     reloaded.mkdir()
