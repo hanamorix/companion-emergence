@@ -385,14 +385,22 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
 
       // Branch: voice_edit_proposal → inline VoiceEditPanel; all others → InitiateBanner.
       if (event.kind === "voice_edit_proposal") {
-        const diff = typeof event.diff === "string" ? event.diff : "";
-        const oldText = (diff.match(/^- (.*)$/m)?.[1] ?? "").trim();
-        const newText = (diff.match(/^\+ (.*)$/m)?.[1] ?? "").trim();
-        setActiveVoiceEdits((prev) =>
-          prev.some((v) => v.auditId === auditId)
-            ? prev
-            : [...prev, { auditId, oldText, newText, rationale: body, evidence: [], voiceTemplate: "" }],
-        );
+        // #907: the brain says what Accept would change and whether it can; the app never reads that out of the diff.
+        // A brain older than these fields can't say it, so its proposal is shown but not offered.
+        const known = typeof event.old_text === "string" && typeof event.new_text === "string";
+        const proposal: VoiceEditProposal = {
+          auditId,
+          oldText: known ? String(event.old_text) : "",
+          newText: known ? String(event.new_text) : "",
+          rationale: body,
+          evidence: [],
+          voiceTemplate: "",
+          diff: typeof event.diff === "string" ? event.diff : "",
+          cannotApply: !known
+            ? "The brain didn't say exactly what it would change."
+            : typeof event.cannot_apply === "string" ? event.cannot_apply : null,
+        };
+        setActiveVoiceEdits((prev) => (prev.some((v) => v.auditId === auditId) ? prev : [...prev, proposal]));
         return;
       }
 
@@ -1003,7 +1011,13 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               persona={persona}
               onAccept={(id, withEdits) => {
                 void acceptVoiceEdit(persona, id, withEdits)
-                  .then(() => setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== id)))
+                  .then((res) =>
+                    setActiveVoiceEdits((prev) =>
+                      res.ok
+                        ? prev.filter((v) => v.auditId !== id)
+                        : prev.map((v) => (v.auditId === id ? { ...v, cannotApply: res.cannotApply } : v)),
+                    ),
+                  )
                   .catch((e) => console.error("voice-edit accept failed", e));
               }}
               onReject={(id) => {

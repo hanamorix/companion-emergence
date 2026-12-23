@@ -1021,13 +1021,14 @@ export async function fetchAttunement(persona: string): Promise<AttunementPayloa
 /**
  * Accept a voice-edit proposal. Pass ``editedText`` to accept with
  * user-supplied modifications; omit (or pass null) to accept as-is.
- * Throws on non-2xx.
+ * A 409 means the edit can't be applied (the voice file changed since it was
+ * proposed, say): the brain's reason comes back. Throws on any other non-2xx.
  */
 export async function acceptVoiceEdit(
   persona: string,
   auditId: string,
   editedText?: string | null,
-): Promise<unknown> {
+): Promise<{ ok: true } | { ok: false; cannotApply: string }> {
   const r = await bridgeFetch(persona, (creds) =>
     fetch(`${creds.url}/initiate/voice-edit/accept`, {
       method: "POST",
@@ -1038,8 +1039,12 @@ export async function acceptVoiceEdit(
       }),
     }),
   );
+  if (r.status === 409) {
+    const { detail } = (await r.json()) as { detail: string };
+    return { ok: false, cannotApply: detail };
+  }
   if (!r.ok) throw new Error(`/initiate/voice-edit/accept ${r.status}`);
-  return await r.json();
+  return { ok: true };
 }
 
 /**

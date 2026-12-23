@@ -442,6 +442,7 @@ html[data-reduced-motion="true"] *::after {
   gap: 6px;
 }
 .voice-edit-panel__rationale,
+.voice-edit-panel__blocked,
 .voice-edit-panel__evidence {
   margin: 0;
   font-size: 13px;

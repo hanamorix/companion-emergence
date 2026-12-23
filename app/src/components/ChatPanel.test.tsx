@@ -930,6 +930,9 @@ describe("ChatPanel — VoiceEditPanel inline rendering (Task 9)", () => {
         kind: "voice_edit_proposal",
         body: "Proposing a voice change",
         diff: "- old line\n+ new line",
+        old_text: "old line",
+        new_text: "new line",
+        cannot_apply: null,
         urgency: "quiet",
         state: "delivered",
         timestamp: new Date().toISOString(),
@@ -984,6 +987,9 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
         kind: "voice_edit_proposal",
         body: "Proposing a voice change",
         diff: "- old line\n+ new line",
+        old_text: "old line",
+        new_text: "new line",
+        cannot_apply: null,
         urgency: "quiet",
         state: "delivered",
         timestamp: new Date().toISOString(),
@@ -1041,6 +1047,39 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
     expect(screen.getByRole("dialog", { name: /voice edit proposal/i })).toBeInTheDocument();
 
     consoleSpy.mockRestore();
+  });
+
+  // #907: the events the brain sends for the issue's three diffs, and one from a brain older than the new fields.
+  it.each([
+    ["several lines", { diff: "- one\n- two\n+ ONE\n+ TWO", old_text: "one\ntwo", new_text: "ONE\nTWO", cannot_apply: null },
+      "- one- two+ ONE+ TWO", null],
+    ["a standard diff", { diff: "-one\n+ONE", old_text: "one", new_text: "ONE", cannot_apply: null }, "- one+ ONE", null],
+    ["only an added line", { diff: "+ only added", old_text: "", new_text: "only added", cannot_apply: "It names no passage." },
+      "+ only added", "It names no passage."],
+    ["no old and new text", { diff: "-one\n+ONE" }, "-one\n+ONE", "The brain didn't say exactly what it would change."],
+  ])("shows the whole edit for %s, and Accept only when it can be applied", async (_name, fields, shown, reason) => {
+    const stream = makeStream();
+    const { container } = render(<ChatPanel persona="nell" eventStream={stream} />);
+    await act(async () => {
+      stream.emit({ type: "initiate_delivered", audit_id: "ve_907", kind: "voice_edit_proposal", body: "why", ...fields });
+    });
+    expect(container.querySelector(".voice-edit-panel__diff")?.textContent).toBe(shown);
+    expect(container.querySelector(".voice-edit-panel__blocked")?.textContent ?? null).toBe(
+      reason && `This edit can't be applied. ${reason}`,
+    );
+    expect(screen.queryAllByRole("button", { name: /accept/i })).toHaveLength(reason ? 0 : 2);
+  });
+
+  it("an accept the brain refuses says why and stops offering Accept (#907)", async () => {
+    mockedAcceptVoiceEdit.mockResolvedValue({ ok: false, cannotApply: "The text is gone." });
+    const stream = makeStream();
+    await renderWithProposal("ve_refused", stream);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^accept$/i }));
+    });
+    expect(screen.getByText("This edit can't be applied. The text is gone.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /accept/i })).toBeNull();
+    expect(screen.getByRole("button", { name: /^reject$/i })).toBeInTheDocument();
   });
 
   it("reject happy path removes the panel and calls rejectVoiceEdit with correct args", async () => {

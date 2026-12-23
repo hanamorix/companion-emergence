@@ -571,6 +571,13 @@ describe("acceptVoiceEdit / rejectVoiceEdit", () => {
     await expect(acceptVoiceEdit("alice", "ia_bad")).rejects.toThrow("/initiate/voice-edit/accept 400");
   });
 
+  it("acceptVoiceEdit returns the brain's reason when it refuses the edit (#907)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: "The text is gone." }), { status: 409 }),
+    ));
+    await expect(acceptVoiceEdit("alice", "ia_409")).resolves.toEqual({ ok: false, cannotApply: "The text is gone." });
+  });
+
   it("rejectVoiceEdit POSTs to /initiate/voice-edit/reject with audit_id", async () => {
     const spy = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), { status: 200 }),
