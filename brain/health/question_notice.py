@@ -72,7 +72,7 @@ VOICE = "voice"
 ADD_BACK = "add_back"
 NEW_KEY = "new_key"
 #: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
-_ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "sqlite_integrity_fail", NEW_KEY: "key_invalid"}
+_ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "io_fault", NEW_KEY: "key_invalid"}
 QUESTIONS = tuple(_ROW_KINDS)
 
 _muted: ContextVar[bool] = ContextVar("question_notice_muted", default=False)
@@ -122,7 +122,8 @@ def update(folder: Path, change: Callable[[dict[str, Any]], object]) -> None:
 
 
 def record(persona_dir: Path, question: str, name: str, verb: str, detail: str) -> None:
-    """The alarm-log row of a question (#838 6.5): ``verb`` is ``offered`` or ``answered``."""
+    """The alarm-log row of a question (#838 6.5): ``verb`` is ``offered`` or ``answered``. An add-back is listed under the
+    kept-aside folder of a restore, so its row names the database whose memories are offered."""
     from brain.health.anomaly import BrainAnomaly
     from brain.health.report import report_anomaly
 
@@ -130,7 +131,7 @@ def record(persona_dir: Path, question: str, name: str, verb: str, detail: str) 
         persona_dir,
         BrainAnomaly(
             timestamp=datetime.now(UTC),
-            file=name.rsplit("/", 1)[-1],
+            file="memories.db" if question == ADD_BACK else name.rsplit("/", 1)[-1],
             kind=_ROW_KINDS[question],  # type: ignore[arg-type]
             action=f"{question}_{verb}",  # type: ignore[arg-type]
             quarantine_path=None,
