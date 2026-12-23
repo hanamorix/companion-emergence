@@ -61,17 +61,27 @@ MAX_AGE_DAYS = 14
 _PATTERNS = ("*.lock.stale-*", "*.corrupt-*")
 
 
+def kept_until(stamp: str, max_age_days: float = MAX_AGE_DAYS) -> datetime:
+    """The moment after which a set-aside entry dated ``stamp`` is deleted. ``ValueError`` when ``stamp`` is not a stamp, or
+    one so late that there is no such moment."""
+    made = parse_filename_safe_timestamp(stamp)
+    try:
+        return made + timedelta(days=max_age_days)
+    except OverflowError as exc:
+        raise ValueError(f"no date {max_age_days} days after {stamp!r}") from exc
+
+
 def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:
     """Whether ``stamp``, the date of ``entry``, is more than ``max_age_days`` before ``now``. A date that cannot be read, or
     one ahead of ``now``, is not: it is logged."""
     try:
-        age = now - parse_filename_safe_timestamp(stamp)
+        left = kept_until(stamp, max_age_days) - now
     except ValueError:
         warn_throttled(logger, f"sidecar_sweep:damaged_files:{entry.name}", "sidecar sweep: the date in the name of %s is not a stamp; left alone", entry, exc_info=False)
         return False
-    if age < timedelta(0):
+    if left > timedelta(days=max_age_days):
         warn_throttled(logger, f"sidecar_sweep:damaged_files:{entry.name}", "sidecar sweep: %s is dated ahead of the clock; left alone", entry, exc_info=False)
-    return age > timedelta(days=max_age_days)
+    return left < timedelta(0)
 
 
 def _delete_if_expired(persona_dir: Path, entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:
