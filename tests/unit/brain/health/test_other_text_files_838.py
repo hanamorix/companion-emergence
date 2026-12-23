@@ -183,7 +183,10 @@ def test_a_damaged_page_comes_from_its_backup_or_is_left(persona: Path, damage: 
 
 
 @pytest.fixture
-def store(persona: Path):
+def store(persona: Path, monkeypatch: pytest.MonkeyPatch):
+    # these tests are about files; every judge step ends by freeing a model's memory, and in a CI process that has trained one
+    # that garbage collection alone costs most of a test's CPU budget
+    monkeypatch.setattr(relevance_judge, "release_judge", lambda: None)
     s = MemoryStore(persona / "memories.db", integrity_check=False)
     yield s
     s.close()
