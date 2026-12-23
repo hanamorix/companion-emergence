@@ -85,20 +85,14 @@ def test_load_voice_damaged_with_no_valid_backup_leaves_the_file_and_uses_the_te
     assert (tmp_path / "voice.md.bak1").read_bytes() == b"\x00 also damaged"
 
 
-def test_the_text_read_of_a_damaged_file_under_neither_root_raises_io(tmp_path: Path) -> None:
-    """The root order runs for every heal (B4Q1): production personas sit under the data home, so only a stray folder meets it.
-
-    ``KINDLED_HOME`` is moved by a patch of this test's own that is undone before the test returns. The ``monkeypatch`` fixture is
-    not used for it: it is set up before ``home_is_tmp_path`` (an autouse fixture asks for it), so it is torn down AFTER it and put
-    back the value ``home_is_tmp_path`` had set, which left this test's folder as the data home for every later test on the worker.
-    """
+def test_the_text_read_of_a_damaged_file_under_neither_root_raises_io(tmp_path: Path, monkeypatch) -> None:
+    """The root order runs for every heal (B4Q1): production personas sit under the data home, so only a stray folder meets it."""
     home = tmp_path / "home"
     home.mkdir()
+    monkeypatch.setenv("KINDLED_HOME", str(home))
     stray = tmp_path / "stray"
     stray.mkdir()
     (stray / "voice.md").write_bytes(b"\x00")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("KINDLED_HOME", str(home))
-        with pytest.raises(JsonFileError) as exc:
-            read_text_result(stray / "voice.md", default=lambda: "starter", reset=False)  # no folder named: no persona holds it
+    with pytest.raises(JsonFileError) as exc:
+        read_text_result(stray / "voice.md", default=lambda: "starter", reset=False)  # no folder named: no persona holds it
     assert exc.value.kind == "io" and (stray / "voice.md").read_bytes() == b"\x00"

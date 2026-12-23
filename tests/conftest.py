@@ -44,6 +44,23 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         raise pytest.UsageError("\n".join(problems))
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> Iterator[None]:
+    """No test leaves the data home it set for the tests after it: the two variables are put back once all its fixtures are torn down.
+
+    A fixture with a ``MonkeyPatch`` of its own (``tests/home_support.py``) is set up after ``monkeypatch`` and torn down before
+    it, so a test that sets ``KINDLED_HOME`` through ``monkeypatch`` puts back the fixture's folder, not what was there before.
+    A hook, because no fixture order can get behind it.
+    """
+    before = {name: os.environ.get(name) for name in ("KINDLED_HOME", "NELLBRAIN_HOME")}
+    yield
+    for name, value in before.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     """Where the slow-test budget is on, import the heavy libraries up front (setup time is not budgeted).
 
