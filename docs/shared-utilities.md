@@ -151,6 +151,12 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 | `copy_database` | brain/utils/sqlite_open.py:230 | Copy the database a connection has open into a NEW file with `sqlite3.Connection.backup` (every page, WAL content included); the copy and nothing else: no integrity check, no publishing; a failed backup removes the file and re-raises (#838 spec 8.1, 8.3, 8.10). |
 | `move_database_aside` | brain/utils/sqlite_open.py:257 | The one mover of a damaged database SET (file, `-journal`, `-wal`, `-shm`, the names in `dev_constants.DATABASE_SIDECAR_SUFFIXES`) into one stamp folder of `damaged_files/`: root decision first, rename or (when a replacement follows) hard link of the main file, one `kept_aside` row naming the live file by its persona-relative path; None when nothing was moved; `sidecars=` moves only those and leaves the main file (#838 spec 8.1, B3 Q3, B5 Q4). |
 
+### `brain/utils/sqlite_program.py`
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `bundled_sqlite3` | brain/utils/sqlite_program.py:13 | Path of the `sqlite3` command-line program the app ships beside its Python, or None when there is none. Never runs it. |
+
 ## File access: log files on disk
 
 ### `brain/health/log_rotation.py`

@@ -180,7 +180,7 @@ export interface InitArgs {
   persona: string;
   user_name: string | null;
   user_pronouns: string | null;
-  voice_template: "default" | "nell-example" | "skip";
+  voice_template: "default" | "example" | "skip";
   migrate_from: string | null;
   force: boolean;
   /** The model the user typed in the wizard, or null to keep the install's current setting. The model is one
