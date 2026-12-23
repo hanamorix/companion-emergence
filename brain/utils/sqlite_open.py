@@ -2160,8 +2160,11 @@ def readable_rows(
     conn: sqlite3.Connection, table: str, on_fault: Callable[[Exception], None], columns: str = "*"
 ) -> Iterator:
     """Each row of a table (one with rowids) that can be read, in rowid order: a damaged page or value loses only its own rows.
-    The one reading past damage, for the salvage (8.11) and the add-back (6.5). ``on_fault`` is given every fault met, and
-    raises the ones that must end the reading."""
+    The one reading past damage, for the salvage (8.11) and the add-back (6.5). ``on_fault`` is given the faults met, and
+    raises the ones that must end the reading.
+
+    Accepted edge (P4): behind a stretch of row numbers wider than a page's bytes that cannot be read (several bad pages in a
+    row), a readable run shorter than that stretch can be passed over, in a table with no index that reads."""
     name = _quoted(table)
     keys: set[int] = set()
     try:  # a schema that does not read, or no such table: one fault, and nothing to seek in
@@ -2185,6 +2188,7 @@ def readable_rows(
 
 
 _FIRST_ROWID, _LAST_ROWID = -(2**63), 2**63 - 1  # SQLite's range of row numbers
+_PAGE_ROWS = 4096  # more than the rows one page can hold: a page's bytes, at SQLite's default page size
 
 
 def _table_rowids(conn: sqlite3.Connection, name: str, on_fault: Callable[[Exception], None]) -> Iterator[int]:
@@ -2200,8 +2204,9 @@ def _table_rowids(conn: sqlite3.Connection, name: str, on_fault: Callable[[Excep
         except integrity_retry.DATABASE_FAULTS as exc:
             on_fault(exc)
         # A seek for one row, which does not step on to the next page: the scan can fail before it has handed over the last
-        # row ahead of the bad page.
-        found = _next_rowid(conn, f"{scan} LIMIT 1", start, on_fault)
+        # row ahead of the bad page. It starts at 0 or later: no store numbers a row below that, and steps from the bottom of
+        # the range would pass over the whole table.
+        found = _next_rowid(conn, f"{scan} LIMIT 1", max(start, 0), on_fault)
         if found is None:
             return
         yield found
@@ -2211,22 +2216,28 @@ def _table_rowids(conn: sqlite3.Connection, name: str, on_fault: Callable[[Excep
 def _next_rowid(
     conn: sqlite3.Connection, seek: str, low: int, on_fault: Callable[[Exception], None]
 ) -> int | None:
-    """The first row number from ``low`` on that a seek reads, found by doubling steps and then bisection; None when there is
-    none."""
+    """The first row number from ``low`` on that a seek reads; None when there is none. One number after the other over more
+    numbers than a page can hold rows, so that no readable row behind one bad page is stepped over; then by doubling steps
+    and bisection."""
+    seen: set[str] = set()  # ``on_fault`` once for each kind of fault: a bad page fails a seek for each of its rows
 
     def read(key: int) -> tuple | bool:
         """The row found (), when there is none from ``key`` on; False when the seek fails."""
         try:
             return conn.execute(seek, (key,)).fetchone() or ()
         except integrity_retry.DATABASE_FAULTS as exc:
-            on_fault(exc)
+            if str(exc) not in seen:
+                seen.add(str(exc))
+                on_fault(exc)
             return False
 
     failed, key, step = low, low, 1
     while (row := read(key)) is False:
         if key == _LAST_ROWID:
             return None
-        failed, key, step = key, min(low + step, _LAST_ROWID), step * 2
+        failed, key = key, min(key + step, _LAST_ROWID)
+        if key - low > _PAGE_ROWS:
+            step *= 2
     while key - failed > 1:
         middle = (failed + key) // 2
         if (at_middle := read(middle)) is False:

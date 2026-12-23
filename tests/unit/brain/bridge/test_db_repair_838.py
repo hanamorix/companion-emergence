@@ -252,7 +252,7 @@ def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts
     assert path.read_bytes() == GARBAGE and starts == []
     note = _note(persona)
     assert note["state"] == "salvage_question", "what reads of the copy is asked about, never swapped by itself"
-    assert "works.db comes from the hourly copy" in note["words"] and "Not all of works.db" in note["words"]
+    assert "works.db comes from the hourly copy" in note["words"] and "works.db could not be read to the end" in note["words"]
 
 
 # ---- failures and kills ------------------------------------------------------------------------------------------------------

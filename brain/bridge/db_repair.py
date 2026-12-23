@@ -343,7 +343,10 @@ def _salvage(
             delete_file(path)
         return unreadable, [name for group, _, _ in ready for name in group]
     finally:
-        delete_tree(work)
+        try:
+            delete_tree(work)
+        except OSError as exc:  # left for the next salvage, which begins by removing it: it undoes nothing that was done
+            logger.warning("salvage: could not remove %s (%s)", work, exc)
 
 
 def _check_room(persona_dir: Path, databases: list[Path]) -> None:
@@ -395,7 +398,7 @@ def _read_member(persona_dir: Path, name: str, workdir: Path) -> tuple[Path | No
                 f"{dev_constants.DAMAGED_FILES_DIRNAME}/ for {MAX_AGE_DAYS} days."
             )
     if temp is not None and in_part:
-        words.append(f"Not all of {name} could be read, so some of it is missing.")  # wording: owner, end of build
+        words.append(f"{name} could not be read to the end, so some of it may be missing.")  # wording: owner, end of build
     return temp, words
 
 

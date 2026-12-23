@@ -281,6 +281,33 @@ def test_a_bad_page_costs_only_its_own_rows(tmp_path, monkeypatch, reading, inde
     assert _query(out, "SELECT * FROM m ORDER BY id") == kept, "the same rows with and without the program"
 
 
+def _leaves(db: Path, rows: int) -> list[list[int]]:
+    """The row numbers on each table leaf page of ``m``, in order: read page by page from the file itself."""
+    data, leaves = db.read_bytes(), []
+    for start in range(4096, len(data), 4096):  # not the first page, which holds the schema
+        page = data[start : start + 4096]
+        if page[0] == 13:
+            leaves.append([row for row in range(rows) if f"row {row:05d} ".encode() in page])
+    return sorted(leaf for leaf in leaves if leaf)
+
+
+@pytest.mark.parametrize("bad", ["first-and-last", "first-and-the-one-with-row-2047"])
+def test_the_reader_goes_on_when_the_first_page_is_bad(tmp_path, bad):
+    """Without the program and with no index: a bad first page and one more cost only their own rows."""
+    source = tmp_path / "works.db"
+    original = _numbered(source)
+    _run(source, "DROP INDEX mi")
+    _run(source, "VACUUM")
+    leaves = _leaves(source, 3000)
+    other = leaves[-1] if bad == "first-and-last" else next(leaf for leaf in leaves if 2047 in leaf)
+    lost = _spoil_pages(source, [f"row {leaf[0]:05d} ".encode() for leaf in (leaves[0], other)])
+    (tmp_path / "work").mkdir()
+
+    out = sqlite_open.salvage_database(source, tmp_path / "work")
+
+    assert _query(out, "SELECT * FROM m ORDER BY id") == [row for row in original if row[1].encode() not in lost]
+
+
 def test_the_add_back_reads_the_links_behind_a_bad_page(tmp_path):
     HebbianMatrix(tmp_path / "hebbian.db").close()
     with closing(sqlite3.connect(tmp_path / "hebbian.db")) as conn, conn:
@@ -731,8 +758,8 @@ def test_a_file_read_in_part_is_offered_and_its_copy_named_and_kept(persona, sta
 
     words = _ask(persona)
 
-    assert f"memories.db ({len(kept)} memories)" in words and "Not all of memories.db could be read" in words
-    assert "Not all of hebbian.db" not in words and "comes from the hourly copy" not in words
+    assert f"memories.db ({len(kept)} memories)" in words and "memories.db could not be read to the end" in words
+    assert "hebbian.db could not be read" not in words and "comes from the hourly copy" not in words
     assert "305 memories can be read of it" in words and "4 links can be read of it" in words and "14 days" in words
     _agree(persona)
     assert _content_of_memories(persona) == kept and 250 < len(kept) < 305
