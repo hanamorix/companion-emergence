@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from brain.health.json_io import JsonFileError
-from brain.utils.atomic_write import BadContentError
 
 
 @dataclass(frozen=True)
@@ -26,10 +25,6 @@ class ImportStopped(ValueError):  # noqa: N818 - named for what it is
 
 def _reason(exc: BaseException) -> str:
     if isinstance(exc, JsonFileError):  # its str() starts with the path, which the messages already carry
-        # A damaged source outside the data home is refused a repair; what is wrong with the file is on the error it came from.
-        bad = exc.__context__
-        if isinstance(bad, BadContentError):
-            return f"{bad.kind}: {bad.cause}"
         return f"{exc.kind}: {exc.detail}"
     return str(exc) or type(exc).__name__
 

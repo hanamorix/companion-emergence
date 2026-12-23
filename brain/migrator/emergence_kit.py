@@ -58,7 +58,6 @@ from brain.health.json_io import (
     JsonFileError,
     Recovery,
     read_json,
-    read_json_result,
     write_json,
 )
 from brain.memory.hebbian import HebbianMatrix
@@ -124,10 +123,7 @@ def _read_emergence_kit_memories(input_dir: Path) -> list[dict[str, Any]]:
 def _read_emergence_kit_soul(input_dir: Path) -> dict[str, Any] | None:
     """Read ``soul_template.json`` if present. None when it is not there; an unreadable or damaged source raises."""
     path = input_dir / "soul_template.json"
-    read = read_json_result(path, default=dict, expect=dict)
-    if read.kind == "io":
-        raise JsonFileError(path, "io", "could not be read")  # PLACEHOLDER WORDING (#838)
-    return read.data or None
+    return read_json(path, default=dict, recover=Recovery.RAISE, expect=dict) or None  # json-io: ok -- 3.12 (migration source)
 
 
 def _import_kit_crystallizations(
