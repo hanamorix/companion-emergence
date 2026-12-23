@@ -52,6 +52,23 @@ def test_bridge_boot_writes_the_settings_file(tmp_path, monkeypatch):
     tunables._reset_for_tests()
 
 
+def test_bridge_boot_keeps_the_start_up_copy_of_the_settings_file(tmp_path, monkeypatch):
+    """#838 7.6: the file as it was at this start."""
+    from brain import tunables
+
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    tunables._reset_for_tests()
+    before = b'# my note\n"boot.test_key" = 9\n'
+    (tmp_path / "tunables.toml").write_bytes(before)
+
+    client, _persona_dir = _make_client(tmp_path)
+    with client:
+        assert client.get("/health").status_code == 200
+
+    assert (tmp_path / "tunables.toml.bak1").read_bytes() == before
+    tunables._reset_for_tests()
+
+
 def test_one_setting_module_that_cannot_be_imported_does_not_skip_the_boot_pass(tmp_path, monkeypatch, caplog):
     """Rev-4 review S1: each ``_SETTING_MODULES`` import is isolated, so one ImportError is logged and the file is still
     written (it used to share a ``try`` with ``sync_file()`` and skip the whole pass)."""

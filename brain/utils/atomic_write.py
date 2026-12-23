@@ -5,7 +5,8 @@ A write is a unique per-save temp in the target's directory, flushed and fsynced
 temp is removed if the save fails. This module holds the text writer with its optional ``.bak`` chain
 (:func:`save_with_backup_text`, which ``brain.health.json_io`` writes through), the bytes variant
 (:func:`save_bytes_atomic`), the one directory fsync (:func:`fsync_dir`) and the content-addressed blob writer shared by
-images and file_store (:func:`save_blob_once`). The healing readers are in ``brain.health.json_io``.
+images and file_store (:func:`save_blob_once`), and the checked backup copy of a file the app does not write whole
+(:func:`copy_checked`). The healing readers are in ``brain.health.json_io``.
 
 A save with a backup chain checks the current file before it rotates it (#838 7.1): a damaged one is set aside under the
 persona folder's ``damaged_files/`` and does not become ``.bak1``. The text writer judges by the file's kind; a bytes caller
@@ -188,6 +189,25 @@ def copy_synced(src: Path, dst: Path) -> bool:
     """Copy ``src`` to ``dst`` (the caller's own temp name), fsynced, for a caller that goes on to change the copy and publish it:
     the backup chain's copy (:func:`_copy_for_backup`), which says what it keeps and returns."""
     return _copy_for_backup(src, dst)
+
+
+def copy_checked(src: Path, dst: Path, valid: Callable[[Path], bool]) -> bool:
+    """Put a copy of ``src`` at ``dst`` (the one backup copy of a file another program or a person writes, #838 7.6).
+
+    The copy is made by the chain's own copy step into this save's temp, and replaces ``dst`` only when ``valid(temp)``, so the
+    last good copy is never replaced by a poorer one. False, with ``dst`` as it was, when the copy is not valid or the source
+    vanished; a copy or replace that fails raises.
+    """
+    with _temp_scope(dst) as (new_path, _bak1_new):
+        try:
+            if not (_copy_for_backup(src, new_path) and valid(new_path)):
+                return False
+            replace_file(new_path, dst)
+            fsync_dir(dst.parent)
+            return True
+        finally:
+            with contextlib.suppress(OSError):
+                new_path.unlink(missing_ok=True)
 
 
 def fsync_file(path: Path) -> None:
