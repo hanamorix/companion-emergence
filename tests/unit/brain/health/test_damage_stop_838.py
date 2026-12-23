@@ -135,18 +135,56 @@ def test_a_refused_open_spawns_unless_a_repair_holds_the_start_lock(persona, mon
 
 
 def test_the_repair_subcommand(persona, monkeypatch, _no_real_stop):
-    """It ends the commands it was handed, asks the bridge to exit and repairs; with no copy to restore the note stays."""
+    """It asks the bridge to exit, ends every command and repairs; with no copy to restore the note stays."""
     monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
+    monkeypatch.setattr(stop_everything.state_file, "bridge_liveness", lambda state, persona_dir: "alive")
     monkeypatch.setattr(
-        stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}, {"pid": 8, "pid_token": "b"}]
+        stop_everything,
+        "_records",
+        lambda persona_dir, told=None: [  # an ended command's record is gone at the next look
+            {"pid": pid, "pid_token": token} for pid, token in ((7, "a"), (8, "b")) if ("kill", pid, token) not in _no_real_stop
+        ],
     )
     _write_note(persona)
 
-    assert cli.main(["supervisor", "repair", "--persona", "bob", "--end-command", "8"]) == 0
+    assert cli.main(["supervisor", "repair", "--persona", "bob"]) == 0
 
     assert _note(persona)["state"] == "no_verified_copy" and _note(persona)["repair"], "the finder waits for this mark"
-    assert _no_real_stop == [("kill", 8, "b")], "no spawn, no other command ended"
+    assert _no_real_stop == [("kill", 7, "a"), ("kill", 8, "b")], "no spawn"
     assert shutdown_progress.read_record(persona, shutdown_progress.REQUEST_FILENAME)["pid"] == 111
+
+
+@pytest.mark.parametrize("found_in", ["stop-for-rebuild", "rebuild"])
+def test_damage_found_on_the_way_to_a_rebuild_ends_the_start_for_the_repair(persona, monkeypatch, _no_real_stop, found_in):
+    running = found_in == "stop-for-rebuild"
+    looks: list = []
+    monkeypatch.setattr(daemon.state_file, "is_running", lambda persona_dir: running)
+    monkeypatch.setattr(daemon, "_look_before_start", lambda persona_dir: looks.append(persona_dir) or False)
+    monkeypatch.setattr(daemon, "_rebuild_needed", lambda persona_dir, bridge_running: True)
+    monkeypatch.setattr(daemon, "_stop_for_rebuild", lambda persona_dir, args: _write_note(persona) or 0)
+    monkeypatch.setattr(daemon, "_rebuild_under_lock", lambda persona_dir: _write_note(persona))
+
+    def never(*args, **kwargs):
+        raise AssertionError("the start goes no further")
+
+    monkeypatch.setattr(daemon, "spawn_detached", never)
+    if running:
+        monkeypatch.setattr(daemon, "acquire_lock", never)
+
+    assert cli.main(["supervisor", "start", "--persona", "bob"]) == 2
+    assert [call[0] for call in _no_real_stop] == ["spawn"]
+    assert len(looks) == (0 if running else 1), "nothing of the kindled's is read under the note"
+
+
+def test_the_stop_goes_on_when_the_commands_cannot_be_listed(persona, monkeypatch, _no_real_stop):
+    def unlistable(persona_dir):
+        raise OSError("fault")
+
+    monkeypatch.setattr(engine_files, "live_command_runs", unlistable)
+
+    stop_everything.stop_for_damage(persona, PAIR, "test")
+
+    assert [call[0] for call in _no_real_stop] == ["spawn"]
 
 
 # ---- the stop ----------------------------------------------------------------------------------------------------------------
@@ -162,7 +200,11 @@ def stop(persona, monkeypatch, _no_real_stop):
     monkeypatch.setattr(
         stop_everything,
         "_records",
-        lambda persona_dir: [{"pid": state.bridge, "pid_token": "b"}, {"pid": 7, "pid_token": "a"}, {"pid": 9, "pid_token": "c"}],
+        lambda persona_dir, told=None: [
+            {"pid": state.bridge, "pid_token": "b"},
+            {"pid": 7, "pid_token": "a"},
+            {"pid": 9, "pid_token": "c"},
+        ],
     )
     monkeypatch.setattr(
         stop_everything, "_end_bridge", lambda persona_dir, bridge, *, under_bridge: calls.append(("ask_bridge", bridge.pid))
@@ -189,7 +231,7 @@ def test_the_stop_ends_everything_and_spawns_the_repair(stop, finder, order):
     note = _note(stop.persona)
     assert (note["databases"], note["finder"], note["state"]) == (PAIR, "test", "waiting")
     assert stop.names() == order
-    assert ("kill", 7, "a") in stop.calls and ("spawn", stop.persona, [9]) in stop.calls
+    assert ("kill", 7, "a") in stop.calls and ("spawn", stop.persona, []) in stop.calls
     assert [(r["action"], r["file"]) for r in _rows(stop.persona)] == [("app_stopped", name) for name in PAIR]
 
 
@@ -228,7 +270,7 @@ def test_on_a_full_disk_the_stop_still_ends_everything(persona, monkeypatch, _no
     monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
     monkeypatch.setattr(stop_everything, "_own_chain", lambda: {os.getpid(), 9, *([111] if under else [])})
     monkeypatch.setattr(
-        stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}, {"pid": 9, "pid_token": "c"}]
+        stop_everything, "_records", lambda persona_dir, told=None: [{"pid": 7, "pid_token": "a"}, {"pid": 9, "pid_token": "c"}]
     )
     monkeypatch.setattr(stop_everything, "_kill_process", lambda pid, token: _no_real_stop.append(("kill_process", pid, token)))
 
@@ -242,11 +284,11 @@ def test_on_a_full_disk_the_stop_still_ends_everything(persona, monkeypatch, _no
 def test_the_finder_ends_its_parents_when_no_repair_starts(persona, monkeypatch, _no_real_stop, outcome):
     """A spawn that fails, and one that reports success while no repair process ever marks the note: each parent is ended alone,
     after everything else and before the bridge it runs under."""
-    monkeypatch.setattr(stop_everything, "spawn_repair", lambda persona_dir, end=(): outcome == "never-ran")
+    monkeypatch.setattr(stop_everything, "spawn_repair", lambda persona_dir: outcome == "never-ran")
     monkeypatch.setattr(stop_everything.kill, "MANAGER_CAP_S", 0.05)
     monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
     monkeypatch.setattr(stop_everything, "_own_chain", lambda: {os.getpid(), 9, 111})
-    monkeypatch.setattr(stop_everything, "_records", lambda persona_dir: [{"pid": 9, "pid_token": "c"}])
+    monkeypatch.setattr(stop_everything, "_records", lambda persona_dir, told=None: [{"pid": 9, "pid_token": "c"}])
     monkeypatch.setattr(stop_everything, "_kill_process", lambda pid, token: _no_real_stop.append(("kill_process", pid, token)))
     monkeypatch.setattr(
         shutdown_progress, "write_record", lambda *args: _no_real_stop.append(("ask_bridge",))
@@ -373,11 +415,11 @@ def test_how_the_repair_is_spawned(persona, tmp_path, monkeypatch, folder, unit,
     monkeypatch.setattr(stop_everything, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setenv("INVOCATION_ID", "1")
 
-    real_spawn_repair(tmp_path / folder, [9])
+    real_spawn_repair(tmp_path / folder)
 
     assert ["systemd-run" if argv[0] == "systemd-run" else "launcher" for argv in ran] == expected
     for argv in ran:
-        assert argv[-5:] == ["repair", "--persona", "bob", "--end-command", "9"]
+        assert argv[-3:] == ["repair", "--persona", "bob"]
     units = [argv for argv in ran if argv[0] == "systemd-run"]
     if units:
         # the bridge the repair starts must outlive the unit, with the finder's environment and no value on the command line
@@ -418,7 +460,7 @@ def test_the_test_sessions_switch_stops_nothing_and_says_so(persona, monkeypatch
     """A real child process of the suite inherits the switch: its stop must end nothing, or it ends the test runner."""
     monkeypatch.setattr(stop_everything, "_stop_is_off", real_stop_is_off)
     monkeypatch.setattr(stop_everything, "spawn_repair", real_spawn_repair)
-    monkeypatch.setattr(stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}])
+    monkeypatch.setattr(stop_everything, "_records", lambda persona_dir, told=None: [{"pid": 7, "pid_token": "a"}])
     spawned: list = []
     monkeypatch.setattr(stop_everything.subprocess, "run", lambda argv, **kw: spawned.append(argv) or SimpleNamespace(returncode=0))
     if value is None:
@@ -427,7 +469,7 @@ def test_the_test_sessions_switch_stops_nothing_and_says_so(persona, monkeypatch
         monkeypatch.setenv("KINDLED_TEST_STOP_OFF", value)
 
     stop_everything.stop_for_damage(persona, PAIR, "test")
-    stop_everything.end_for_repair(persona, [7])
+    stop_everything.end_for_repair(persona, set())
 
     assert _note(persona)["databases"] == PAIR, "the note is written either way: every open is refused"
     assert (not _no_real_stop and not spawned) is off
