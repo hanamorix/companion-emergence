@@ -127,8 +127,9 @@ def ingest_turn(persona_dir: Path, turn: dict) -> str:
 def session_append_lock(persona_dir: Path, session_id: str) -> Iterator[None]:
     """Hold the buffer's append lock: the lock ``ingest_turn`` takes (through ``append_jsonl``) for this session.
 
-    A caller that reads the buffer and then removes it (the session rollover) holds this across the read,
-    the archive write and the removal, so a row appended in between waits and cannot be removed unseen.
+    A caller that reads the buffer and then removes it (the session rollover) or rewrites it (compaction, the
+    folds, the sections migration) holds this across the read, the archive write and the removal or replace, so
+    a row appended in between waits and cannot be lost unseen.
     Not re-entrant: an ``ingest_turn`` of the same session inside the block, on any thread of this process,
     waits for the block to end. Lock order: take the chat registry lock (``brain.chat.session.registry_lock``)
     first when a caller needs both, and never take the registry lock while holding this one.

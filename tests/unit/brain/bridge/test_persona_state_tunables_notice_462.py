@@ -57,7 +57,7 @@ def test_one_unreadable_file_is_reported_for_both_personas_with_the_line(home):
     for p in (p1, p2):
         n = _notice(p)
         assert n["kind"] == "unreadable" and n["line"] == 3 and isinstance(n["column"], int) and n["reason"]
-        assert set(n) == {"kind", "line", "column", "reason"}  # no kept_as: nothing is ever set aside now
+        assert set(n) == {"kind", "line", "column", "reason", "settings", "from_copy"}  # no kept_as: nothing is set aside
 
 
 def test_a_second_boot_does_not_clear_it_and_polling_never_writes(home):

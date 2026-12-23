@@ -16,14 +16,17 @@ comment, a blank line, an entry it does not know or the file's line endings. All
 
 At every bridge boot ``sync_file`` adds the entries a new version registered and moves a value that still equals the
 RECORDED default (the comment above it) onto the new default, because the user never changed it. A value the user changed
-is left alone. Each bridge start also keeps one copy, ``tunables.toml.bak1``, of a file that parses (#838 7.6). Because a
+is left alone. Each bridge start also keeps one copy, ``tunables.toml.bak1``, of a file that parses (#838 7.6); a value of the
+wrong type is not copied over a good one. Because a
 setting equal to the shipped default follows later default changes, nobody can pin the current
 default by typing it (owner-decided, E7). Entries this process does not register are never removed (a module that registers
 lazily, or only in another entry point, would lose its user's value); only an explicit retired-key rule deletes.
 
-An unreadable file (syntax error, duplicate key, not UTF-8) is LEFT ALONE: no writer, no pass and no migration changes it. The
-reader fails open to code defaults, and a notice (``tunables.notice.json``) names the failing line and column so the user can
-fix that line. Ops tier ONLY. Physiology (forgetting, emotion, salience, cadences) is
+An unreadable file (syntax error, duplicate key, not UTF-8) is LEFT ALONE: no writer, no pass and no migration changes it; only
+``repair_from_copy``, which the user's yes runs, does. The reader uses every setting it can still read, takes a damaged one from
+the startup copy, else from its default, and a notice (``tunables.notice.json``) names the failing line and column so the user
+can fix that line. A value of the wrong type is taken from the copy or the default in the same way, in a file that parses too,
+and has its own notice (#838 10.1). Ops tier ONLY. Physiology (forgetting, emotion, salience, cadences) is
 fenced by the user-surface principle and must not gain keys here, with
 ONE named exception: ``chat.idle_lull_seconds`` (below, ``CHAT_IDLE_LULL_SECONDS``),
 the single ops-timing key that gates every background/cadence caller via
@@ -46,8 +49,11 @@ from brain import dev_constants, paths
 from brain.health.json_io import read_json, write_json
 from brain.utils import toml_io
 from brain.utils.atomic_write import copy_checked
+from brain.utils.damaged_files import link_aside
 from brain.utils.file_lock import LockTimeoutError, file_lock, locked_within
+from brain.utils.file_ops import delete_file, is_link, stat_path
 from brain.utils.log_throttle import warn_throttled
+from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -57,10 +63,12 @@ _NOTICE_FILE_NAME = "tunables.notice.json"
 _lock = threading.Lock()
 _registry: dict[str, Any] = {}
 _descriptions: dict[str, str] = {}
-_values_cache: dict[str, Any] = {}
-# What the cached values were parsed from: (st_mtime_ns, st_size, st_ino). Writes replace the file by rename, so the
+#: (the file's readable settings, the startup copy's, whether the file does not parse)
+_values_cache: tuple[dict[str, Any], dict[str, Any], bool] = ({}, {}, False)
+# What the cached values were read from: (st_mtime_ns, st_size, st_ino) of the file and of its startup copy, and how many
+# settings are registered (which lines of a damaged file count depends on the names). Writes replace a file by rename, so the
 # inode changes on every write and two writes inside one coarse timestamp tick are still told apart.
-_cache_sig: tuple[int, int, int] | None = None
+_cache_sig: tuple[Any, ...] | None = None
 _io_noted_sig: tuple[int, int, int] | None = None
 _logged_sig: tuple[int, int, int] | None = None
 _warned_keys: set[str] = set()
@@ -117,16 +125,28 @@ CHAT_IDLE_LULL_SECONDS: float = register(
 )
 
 
+def _resolve(values: dict[str, Any], copy: dict[str, Any], damaged: bool, key: str, default: Any) -> tuple[Any, str]:
+    """The one rule for what a setting reads as: ``(value, "file" | "copy" | "default")`` (#838 10.1).
+
+    The file's value when it is of the right type. A damaged setting (one with a wrong value, or one a file that does not
+    parse no longer gives) takes the startup copy's, else the default; one that a parsing file does not have is its default.
+    """
+    if key in values and _type_ok(default, values[key]):
+        return values[key], "file"
+    if (key in values or damaged) and key in copy and _type_ok(default, copy[key]):
+        return copy[key], "copy"
+    return default, "default"
+
+
 def get_tunable(key: str, default: Any) -> Any:
-    """Return the file's value for *key* if present and type-compatible, else *default*."""
+    """Return the setting in use for *key*: the file's value, or what :func:`_resolve` gives in its place."""
     with _lock:
         _registry.setdefault(key, default)
-        values = _load_values_locked()
-    if key not in values:
-        return default
-    value = values[key]
-    if not _type_ok(default, value):
-        _warn_key(key, default, value)
+        values, copy, damaged = _load_values_locked()
+    value, source = _resolve(values, copy, damaged, key, default)
+    if key in values and source != "file":
+        _warn_key(key, default, values[key], source)
+    if source == "default":
         return default
     if isinstance(default, float) and isinstance(value, int):
         return float(value)
@@ -175,11 +195,19 @@ def get_raw(key: str) -> Any:
     """The raw value for *key* exactly as the file holds it (any type), or None when the file has none.
 
     No type guard and no default: for a caller that must tell the user what text is in the file (a model setting that
-    fails its grammar).
+    fails its grammar). From a file that does not parse, a setting that no longer reads is the startup copy's.
     """
     with _lock:
-        values = _load_values_locked()
-    return values.get(key)
+        values, copy, damaged = _load_values_locked()
+    return values[key] if key in values else copy.get(key) if damaged else None
+
+
+def reading() -> dict[str, tuple[Any, str]]:
+    """Every registered setting as ``(value in use, "file" | "copy" | "default")``."""
+    with _lock:
+        values, copy, damaged = _load_values_locked()
+        registry = dict(_registry)
+    return {key: _resolve(values, copy, damaged, key, default) for key, default in registry.items()}
 
 
 def registered_keys() -> frozenset[str]:
@@ -200,18 +228,60 @@ def _type_ok(default: Any, value: Any) -> bool:
         return isinstance(value, int)
     if isinstance(default, str):
         return isinstance(value, str)
+    if isinstance(default, (list, tuple)):
+        return isinstance(value, (list, tuple))
     return True
 
 
-def _warn_key(key: str, default: Any, value: Any) -> None:
+def _warn_key(key: str, default: Any, value: Any, source: str) -> None:
     with _lock:
         if key in _warned_keys:
             return
         _warned_keys.add(key)
     logger.warning(
-        "tunables: value %r=%r has wrong type (expected %s); ignored",
-        key, value, type(default).__name__,
+        "tunables: value %r=%r has wrong type (expected %s); ignored, the %s is used",
+        key, value, type(default).__name__, "start-up copy's value" if source == "copy" else "default",
     )
+
+
+def _is_table(data: dict[str, Any], name: str) -> bool:
+    """Is the setting ``name`` a table in the parsed file (``"a.b" = {}``, ``{z=1}``, a ``[a.b]`` header)?"""
+    if isinstance(data.get(name), dict):
+        return True
+    node: Any = data
+    for part in name.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False
+        node = node[part]
+    return isinstance(node, dict)
+
+
+def _file_values(data: dict[str, Any], registry: dict[str, Any]) -> dict[str, Any]:
+    """A parsed file's values as dotted keys, a registered name that is a table among them as ``{}`` (a wrong value)."""
+    values = toml_io.flatten_toml(data)
+    values.update({name: {} for name in registry if name not in values and _is_table(data, name)})
+    return values
+
+
+def _wrong(values: dict[str, Any], registry: dict[str, Any]) -> list[str]:
+    return sorted(name for name, default in registry.items() if name in values and not _type_ok(default, values[name]))
+
+
+def _copy_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.bak1")
+
+
+def _copy_values(path: Path) -> dict[str, Any]:
+    """The startup copy's values, none when there is no copy that reads."""
+    return toml_io.flatten_toml(toml_io.read_toml_result(_copy_path(path)).data)
+
+
+def _settings_of(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """``(the settings the file gives, the startup copy's, whether the file does not parse)``."""
+    copy = _copy_values(path)
+    if res.outcome == "damaged":
+        return toml_io.read_lines(res.raw, registry, set(copy)), copy, True
+    return _file_values(res.data, registry), copy, False
 
 
 def _unreadable_text(path: Path, res: toml_io.TomlRead) -> str:
@@ -222,38 +292,41 @@ def _unreadable_text(path: Path, res: toml_io.TomlRead) -> str:
     return f"{path} could not be read ({res.reason}); it was left as it is"
 
 
-def _load_values_locked() -> dict[str, Any]:
-    """Return the file's values as dotted keys, re-parsing only when the file changes (mtime_ns, size or inode)."""
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        found = stat_path(path)
+    except OSError:
+        return None
+    return None if found is None else found.key
+
+
+def _load_values_locked() -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """``_settings_of`` the file, read again only when it or its startup copy changes (mtime_ns, size or inode)."""
     global _values_cache, _cache_sig, _io_noted_sig, _logged_sig
     path = _file_path()
-    try:
-        st = path.stat()
-    except OSError:
-        _values_cache, _cache_sig = {}, None
+    file_sig = _stat_sig(path)
+    if file_sig is None:
+        _values_cache, _cache_sig = ({}, {}, False), None
         return _values_cache
-    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    sig = (file_sig, _stat_sig(_copy_path(path)), len(_registry))
     if sig == _cache_sig:
         return _values_cache
-    # An unreadable or malformed file reads as no values: the module logs it, fail-open by design. It is also persisted as the
-    # "unreadable" notice (once per file change), so a hand edit that breaks the file while the bridge runs is not silently
-    # ignored until the next restart (#462). The runtime never repairs or rewrites the file.
+    # A malformed file gives the settings that still read: the module logs it, fail-open by design. It, and a wrong value, are
+    # also persisted as a notice (once per file change), so a hand edit that breaks the file while the bridge runs is not
+    # silently ignored until the next restart (#462). The runtime never repairs or rewrites the file.
     res = toml_io.read_toml_result(path)
     if res.outcome == "io":
         # A read that failed on the filesystem (for example a Windows replace in flight) says nothing about the content:
         # keep the previous values in force and do NOT cache the failure, so the next call reads the file again.
-        if _io_noted_sig != sig:
-            _io_noted_sig = sig
-            _note_unreadable_at_runtime(path, res)
+        if _io_noted_sig != file_sig:
+            _io_noted_sig = file_sig
+            _note_problem(path, res, dict(_registry))
         return _values_cache
-    if res.outcome == "damaged":
-        if _logged_sig != sig:
-            _logged_sig = sig
-            _log_unreadable(path, res)
-        _note_unreadable_at_runtime(path, res)
-        values: dict[str, Any] = {}
-    else:
-        values = toml_io.flatten_toml(res.data)
-    _values_cache, _cache_sig = values, sig  # cache a CONTENT failure too, until the file changes
+    if res.outcome == "damaged" and _logged_sig != file_sig:
+        _logged_sig = file_sig
+        _log_unreadable(path, res)
+    _note_problem(path, res, dict(_registry))
+    _values_cache, _cache_sig = _settings_of(path, res, _registry), sig  # cache a CONTENT failure too, until a file changes
     return _values_cache
 
 
@@ -269,7 +342,7 @@ def _reset_values_cache() -> None:
     """Forget the cached values and the per-file-change log flags but keep the registry and ``_warned_keys`` (only ``_reset_for_tests`` clears those)."""
     global _values_cache, _cache_sig, _io_noted_sig, _logged_sig
     with _lock:
-        _values_cache, _cache_sig, _io_noted_sig, _logged_sig = {}, None, None, None
+        _values_cache, _cache_sig, _io_noted_sig, _logged_sig = ({}, {}, False), None, None, None
 
 
 def _reset_for_tests() -> None:
@@ -301,39 +374,45 @@ def _log_unreadable(path: Path, res: toml_io.TomlRead) -> None:
     where = ""
     if res.line is not None:
         where = f" at line {res.line}" + (f", column {res.column}" if res.column is not None else "")
-    logger.warning(
-        "tunables: %s could not be read%s (%s), so your settings are not in effect and the defaults are being used; "
-        "the file was left as it is",
-        path, where, res.reason,
+    used = (
+        "; the settings that can still be read are in use, the others come from the start-up copy or are the defaults"
+        if res.outcome == "damaged"
+        else ""
     )
+    logger.warning("tunables: %s could not be read%s (%s)%s; the file was left as it is", path, where, res.reason, used)
 
 
-def _record_unreadable(path: Path, res: toml_io.TomlRead) -> None:
-    """The file could not be read: remember where for every bridge, and say so in the log."""
+def _problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> dict[str, Any] | None:
+    """What the notice says about the file as read: it cannot be read, or it holds values of the wrong type; else None."""
+    values, copy, damaged = _settings_of(path, res, registry)
+    if res.outcome == "ok":
+        wrong = _wrong(values, registry)
+        if not wrong:
+            return None
+        record: dict[str, Any] = {"kind": "wrong_type", "settings": wrong}
+    elif res.outcome in ("damaged", "io"):
+        record = {"kind": "unreadable", "line": res.line, "column": res.column, "reason": res.reason}
+    else:
+        return None
+    record["from_copy"] = sorted(
+        name for name, default in registry.items() if _resolve(values, copy, damaged, name, default)[1] == "copy"
+    )
+    return record
+
+
+def _note_problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> None:
+    """Persist the file's notice for every bridge, once per file change (best effort)."""
     try:
-        mtime_ns: int | None = path.stat().st_mtime_ns
-    except OSError:
-        mtime_ns = None
-    _write_marker({
-        "kind": "unreadable",
-        "at": datetime.now(UTC).isoformat(),
-        "mtime_ns": mtime_ns,
-        "line": res.line,
-        "column": res.column,
-        "reason": res.reason,
-    })
-
-
-def _note_unreadable_at_runtime(path: Path, res: toml_io.TomlRead) -> None:
-    """The runtime reload found tunables.toml unusable: persist the "unreadable" notice once per file change (best effort)."""
-    try:
-        mtime_ns = path.stat().st_mtime_ns
+        record = _problem(path, res, registry)
+        if record is None:
+            return
+        record["mtime_ns"] = path.stat().st_mtime_ns
         marker = _read_marker()
-        if marker is not None and marker["kind"] == "unreadable" and marker.get("mtime_ns") == mtime_ns:
+        if marker is not None and all(marker.get(key) == value for key, value in record.items()):
             return  # already recorded for this very file state
-        _record_unreadable(path, res)
-    except OSError:
-        logger.warning("tunables: could not record that %s is unreadable", path, exc_info=True)
+        _write_marker({**record, "at": datetime.now(UTC).isoformat()})
+    except (OSError, RecursionError):  # RecursionError: tables nested too deep to walk
+        logger.warning("tunables: could not record the notice about %s", path, exc_info=True)
 
 
 def _read_marker() -> dict[str, Any] | None:
@@ -343,15 +422,31 @@ def _read_marker() -> dict[str, Any] | None:
     return marker
 
 
+def _still_wrong(marker: dict[str, Any]) -> list[str]:
+    """The settings of a ``wrong_type`` marker that the file still holds a wrong value for."""
+    res = toml_io.read_toml_result(_file_path())
+    if res.outcome != "ok":
+        return []
+    # A copy taken without _lock: a caller may hold the notice file's lock, and _lock's holder waits for that one.
+    registry = dict(_registry)
+    values = _file_values(res.data, registry)
+    wrong = _wrong(values, registry)
+    # A name this process has not registered (a command line process knows few) cannot be judged, so it is not dropped.
+    return [name for name in marker.get("settings", []) if name in wrong or (name not in registry and name in values)]
+
+
 def _marker_is_active(marker: dict[str, Any]) -> bool:
     """Is the user still unaware of / not done with what the marker says?
 
-    Only the ``unreadable`` kind is ever acted on. The notice ends as soon as the file reads and parses: a content failure
+    The ``unreadable`` and ``wrong_type`` kinds are acted on. A ``wrong_type`` notice lasts while the file holds one of its
+    values. An ``unreadable`` one ends as soon as the file reads and parses: a content failure
     ends when the file is fixed, and a transient I/O failure (a Windows replace in flight, a momentary permission problem)
     ends at the next successful read even though the file's mtime never changed, because it said nothing about the content.
     A marker written by an older version (kinds ``reset`` and ``restored``, which described a JSON file the app no longer
     reads) is inactive and is removed at boot.
     """
+    if marker["kind"] == "wrong_type":
+        return bool(_still_wrong(marker))
     if marker["kind"] != "unreadable":
         return False
     path = _file_path()
@@ -367,16 +462,21 @@ def current_notice() -> dict[str, Any] | None:
 
     Called on every `/persona/state` poll by every bridge, so a fact recorded by whichever process found the file
     unreadable reaches the user whichever persona they are looking at. ``line`` and ``column`` are None when the parser gave none.
+    ``settings`` are those that hold a wrong value (kind ``wrong_type``); ``from_copy`` those taken from the startup copy.
     """
     try:
         marker = _read_marker()
         if marker is None or not _marker_is_active(marker):
             return None
+        settings = _still_wrong(marker) if marker["kind"] == "wrong_type" else []
+        from_copy = marker.get("from_copy", [])
         return {
             "kind": marker["kind"],
             "line": marker.get("line"),
             "column": marker.get("column"),
             "reason": marker.get("reason"),
+            "settings": settings,
+            "from_copy": [name for name in from_copy if name in settings] if settings else from_copy,
         }
     except Exception:  # noqa: BLE001 — the state endpoint must never fail on this
         warn_throttled(logger, "tunables:notice", "tunables: could not read the notice file; reporting none", exc_info=True)
@@ -496,6 +596,9 @@ def _apply_sync(doc: toml_io.TomlDocument, registry: dict[str, Any], description
             continue
         state = doc.state(key)
         if state == "absent":
+            if _is_table(toml_io.parse_toml(doc.text()), key):  # a wrong value: a second entry would repeat the key
+                logger.warning("tunables: %s is a table in tunables.toml, so the boot pass leaves it as it is", key)
+                continue
             doc.insert(key, default, [*_description_lines(key, descriptions), comment])
             intended[key] = default
             continue
@@ -525,21 +628,34 @@ def _apply_sync(doc: toml_io.TomlDocument, registry: dict[str, Any], description
     return intended
 
 
-def _copy_at_startup(path: Path, raw: bytes) -> None:
-    """Keep the file's one start-up copy, ``tunables.toml.bak1`` (#838 7.6), up to date with ``raw``, the file as just read ``ok``.
+def _copy_at_startup(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> None:
+    """Keep the file's one start-up copy, ``tunables.toml.bak1`` (#838 7.6), up to date with ``res``, the file as just read ``ok``.
 
-    Only a copy that reads back ``ok`` replaces the last one, and an unchanged file makes no new one. The caller holds the
-    settings lock. A failure is logged and keeps the old copy.
+    A value of the wrong type is not copied: the copy keeps the one it had, else the default, and is not renewed at all when
+    that entry cannot be changed in place. Only a copy that reads back ``ok`` replaces the last one, and an unchanged file
+    makes no new one. The caller holds the settings lock. A failure is logged and keeps the old copy.
     """
-    # Known and accepted: putting this copy back gives the file as it was at the last start; hand edits made after that start
-    # are lost.
-    copy = path.with_name(f"{path.name}.bak1")
-    if toml_io.read_toml_result(copy).raw == raw:
-        return
+    # Known and accepted: a repair from this copy gives a damaged setting as it was at the last start; hand edits made to it
+    # after that start are lost from the file, though not from the kept damaged file.
+    copy = _copy_path(path)
     try:
-        if not copy_checked(path, copy, _reads_ok):
+        data = None
+        wrong = _wrong(_file_values(res.data, registry), registry)
+        if wrong:
+            doc = toml_io.TomlDocument.from_bytes(res.raw, path)
+            stuck = [name for name in wrong if doc.state(name) != "single"]
+            if stuck:
+                logger.warning("tunables: the start-up copy of %s is not renewed while %s is wrong", path, ", ".join(stuck))
+                return
+            before = _copy_values(path)
+            for name in wrong:
+                doc.set_value(name, _resolve({}, before, True, name, registry[name])[0])
+            data = doc.to_bytes()
+        if toml_io.read_toml_result(copy).raw == (res.raw if data is None else data):
+            return
+        if not copy_checked(path, copy, _reads_ok, data=data):
             logger.warning("tunables: the copy of %s did not read back; the earlier start-up copy stays", path)
-    except OSError:
+    except OSError:  # json-io: ok -- #838 7.6: a copy that cannot be made keeps the earlier one, logged
         logger.warning("tunables: could not copy %s to %s; the earlier start-up copy stays", path, copy, exc_info=True)
 
 
@@ -567,16 +683,13 @@ def sync_file(*, startup_copy: bool = False) -> None:
     (:func:`_copy_at_startup`). The legacy-JSON fold, which also runs this pass, does not pass it.
     """
     path = _file_path()
-    unreadable: toml_io.TomlRead | None = None
+    registry, descriptions = _registry_snapshot()
     try:
         with locked_within(path, dev_constants.SETTINGS_FILE_LOCK_WAIT_S):
             res = toml_io.read_toml_result(path)
             if startup_copy and res.outcome == "ok":
-                _copy_at_startup(path, res.raw)
-            if res.outcome in ("damaged", "io"):
-                unreadable = res
-            else:
-                registry, descriptions = _registry_snapshot()
+                _copy_at_startup(path, res, registry)
+            if res.outcome not in ("damaged", "io"):
                 fresh = res.outcome != "ok"
                 if fresh and not registry:
                     return
@@ -605,10 +718,97 @@ def sync_file(*, startup_copy: bool = False) -> None:
     except Exception:  # noqa: BLE001 — never break bridge startup  # json-io: ok -- 10.1 (settings reader: left as it is)
         logger.exception("tunables: sync_file failed (ignored)")
         return
-    if unreadable is not None:
-        _log_unreadable(path, unreadable)
-        _record_unreadable(path, unreadable)
+    if res.outcome in ("damaged", "io"):
+        _log_unreadable(path, res)
+    _note_problem(path, res, registry)
     _drop_inactive_marker()
+
+
+def _default_lines_from_copy(data: bytes, copy: bytes, names: list[str]) -> bytes:
+    """Put the copy's own ``# default:`` line over each value taken from it: that line is the app's, and without it a setting the
+    user never changed would no longer follow a new default."""
+    doc, cdoc = toml_io.TomlDocument.from_bytes(data), toml_io.TomlDocument.from_bytes(copy)
+    doc.use_common_line_end()  # an added line takes the ending most lines have, as repair_toml's inserts do
+    for name in names:
+        theirs = cdoc.comment_above(name)
+        found = _recorded_default(theirs)[0]
+        if found is None or doc.state(name) != "single":
+            continue
+        run = doc.comment_above(name)
+        index = _recorded_default(run)[0]
+        if index is None:
+            run.append(theirs[found])
+        else:
+            run[index] = theirs[found]
+        doc.set_comment_above(name, run)
+    return doc.to_bytes()
+
+
+def repair_from_copy(persona_dir: Path) -> dict[str, Any]:
+    """The repair of ``tunables.toml`` that the user's yes runs, never anything else (#838 10.1, 6.5).
+
+    From the file as it is at that moment, under its lock. A file that does not parse: only its damaged settings are changed,
+    by name, from the startup copy (``toml_io.repair_toml``). A file that cannot be read at all: the whole copy. The damaged
+    file is kept first, whole, under ``persona_dir``'s ``damaged_files/``. A file that parses, or one with no copy to take
+    from, is not touched. The report is ``repair_toml``'s with ``changed``, ``line``, ``column`` (of the damage) and ``kept``.
+    """
+    path = _file_path()
+    registry, descriptions = _registry_snapshot()
+    report: dict[str, Any] = {"changed": False, "refused": None, "line": None, "column": None, "kept": None}
+
+    def comments(name: str, _cdoc: toml_io.TomlDocument | None) -> list[str]:
+        if name not in registry:
+            return []
+        return [*_description_lines(name, descriptions), _default_comment(registry[name])]
+
+    try:
+        with locked_within(path, dev_constants.SETTINGS_FILE_LOCK_WAIT_S):
+            res = toml_io.read_toml_result(path)
+            if res.outcome not in ("damaged", "io"):
+                return report
+            report.update(line=res.line, column=res.column)
+            copy = toml_io.read_toml_result(_copy_path(path))
+            if copy.outcome != "ok":
+                report["refused"] = "there is no start-up copy to take from"
+            elif res.outcome == "io" and is_link(path):
+                report["refused"] = "the file is a link; nothing older is put over what it leads to"
+            elif res.outcome == "io":
+                data = copy.raw
+                report.update(whole=True, from_copy=toml_io.flatten_toml(copy.data))
+            else:
+                data, found = toml_io.repair_toml(
+                    res.raw, copy.raw, registry, comments,
+                    lambda name, value: name not in registry or _type_ok(registry[name], value),
+                )
+                report.update(found)
+                if data is not None and not found["whole"]:
+                    data = _default_lines_from_copy(data, copy.raw, list(found["from_copy"]))
+            if report["refused"] is None:
+                taken = datetime.fromtimestamp(stat_path(_copy_path(path)).mtime_ns / 1e9, UTC).isoformat()
+                kept = link_aside(
+                    persona_dir / _FILE_NAME, persona_dir, _filename_safe_timestamp(datetime.now(UTC)),
+                    source=toml_io.write_target(path),
+                )
+                try:
+                    toml_io.write_toml_text(path, data)
+                except OSError:
+                    delete_file(kept)  # the file was not changed, so there is nothing to keep
+                    raise
+                report.update(changed=True, kept=str(kept))
+    except (OSError, LockTimeoutError) as exc:  # json-io: ok -- #838 10.1: the file is not changed and the report says why
+        report["refused"] = str(exc)
+    if report["changed"]:
+        logger.warning(
+            "tunables: %s was repaired from the start-up copy of %s: from the copy %r, now the default %r, left out %r, "
+            "lines made comments %r; the damaged file is kept at %s",
+            path, taken, report["from_copy"], report.get("default", {}), report.get("left_out", []),
+            report.get("commented", []), report["kept"],
+        )
+        _reset_values_cache()
+        _drop_inactive_marker()
+    else:
+        logger.warning("tunables: %s was not repaired: %s", path, report["refused"])
+    return report
 
 
 def set_values(updates: dict[str, Any], *, only_if_default: bool = False) -> dict[str, Any]:

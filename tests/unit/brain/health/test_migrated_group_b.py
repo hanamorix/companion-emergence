@@ -309,15 +309,15 @@ def test_group_b_tunables_load_values_fail_open_and_cache_by_stat_signature(tmp_
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
     tunables._reset_for_tests()
     p = tunables._file_path()
-    assert tunables._load_values_locked() == {}  # missing
+    assert tunables._load_values_locked()[0] == {}  # missing
     p.write_text('"x" = 1\n')
-    assert tunables._load_values_locked() == {"x": 1}
-    p.write_text("x = = 1\n")  # not TOML: ignored, code defaults
+    assert tunables._load_values_locked()[0] == {"x": 1}
+    p.write_text("x = = 1\n")  # not TOML, and no other line: nothing is read
     os.utime(p, (p.stat().st_atime, p.stat().st_mtime + 5))
-    assert tunables._load_values_locked() == {}
+    assert tunables._load_values_locked()[0] == {}
     p.write_bytes(b"\xff\xfe")
     os.utime(p, (p.stat().st_atime, p.stat().st_mtime + 10))
-    assert tunables._load_values_locked() == {}
+    assert tunables._load_values_locked()[0] == {}
 
 
 def test_group_b_tunables_legacy_json_fold_renames_and_never_rewrites_the_json(tmp_path: Path, monkeypatch) -> None:

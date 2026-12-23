@@ -149,19 +149,23 @@ def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
 
 
-def link_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
+def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None) -> Path:
     """Keep ``path``'s bytes at ``kept_aside_path(persona_dir, path, stamp)`` WITHOUT moving the live file; a taken name gets ``-<n>``.
 
     A hard link (a copy, with its times and mode, where links are unsupported): the live path is never absent, so a reader that
     arrives mid-repair sees either the damaged file or its replacement, never "missing", and a failed install leaves the live file
     where the next read will repair it again. The caller has run :func:`keep_aside_decision` and got ``PERSONA``. Raises
     ``FileNotFoundError`` when ``path`` is gone and ``OSError`` for any other failure; a half-written copy is removed.
+
+    ``source`` is the file kept when it is not ``path`` itself (as in :func:`move_aside`): the settings file lies in the home and
+    is kept under a persona folder's name for it, and a linked one is kept as the file the link leads to.
     """
+    source = source or path
     for attempt in range(100):
         # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
         target = kept_aside_path(persona_dir, path, stamp, attempt)
         try:
-            os.link(path, target)
+            os.link(source, target)
             return target
         except FileExistsError:
             continue
@@ -170,9 +174,9 @@ def link_aside(path: Path, persona_dir: Path, stamp: str) -> Path:
         except OSError:
             pass  # links unsupported or refused: fall back to a copy
         try:
-            with open(path, "rb") as src, open(target, "xb") as dst:
+            with open(source, "rb") as src, open(target, "xb") as dst:
                 shutil.copyfileobj(src, dst)
-            shutil.copystat(path, target)
+            shutil.copystat(source, target)
             return target
         except FileExistsError:
             continue

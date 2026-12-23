@@ -206,16 +206,22 @@ def copy_synced(src: Path, dst: Path, *, should_stop: Callable[[], bool] | None 
     return _copy_for_backup(src, dst, should_stop)
 
 
-def copy_checked(src: Path, dst: Path, valid: Callable[[Path], bool]) -> bool:
+def copy_checked(src: Path, dst: Path, valid: Callable[[Path], bool], *, data: bytes | None = None) -> bool:
     """Put a copy of ``src`` at ``dst`` (the one backup copy of a file another program or a person writes, #838 7.6).
 
     The copy is made by the chain's own copy step into this save's temp, and replaces ``dst`` only when ``valid(temp)``, so the
     last good copy is never replaced by a poorer one. False, with ``dst`` as it was, when the copy is not valid or the source
     vanished; a copy or replace that fails raises.
+
+    ``data``, when given, is what the copy holds in place of ``src``'s bytes (a copy that leaves a wrong value out).
     """
     with _temp_scope(dst) as (new_path, _bak1_new):
         try:
-            if not (_copy_for_backup(src, new_path) and valid(new_path)):
+            if data is not None:
+                _write_temp_file(new_path, data, mode=None, fsync=True)
+            elif not _copy_for_backup(src, new_path):
+                return False
+            if not valid(new_path):
                 return False
             replace_file(new_path, dst)
             fsync_dir(dst.parent)

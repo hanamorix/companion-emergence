@@ -26,9 +26,9 @@ on by a caller that rewrites, deletes or takes a safety set from what it reads. 
 Locks. The verdict is on a read under the file's append lock (so a line still being appended is never judged damaged), the
 keep-aside runs with NO persona-file lock held (its report row goes to ``heartbeats.log.jsonl``, which this pass also walks, and a
 file lock is not re-entrant), and the rewrite is a second locked re-read that must find only lines the keep-aside already holds.
-A session buffer (``active_conversations/<sid>.jsonl``) also needs the compaction marker, which compaction takes instead of the
-append lock, and the registry lock, in the order ``chat/rollover.py`` takes them: marker, registry lock, file lock. The marker is
-held across the three steps. A file whose marker another process holds, or that changed between the steps, is left for the next cycle.
+A session buffer (``active_conversations/<sid>.jsonl``) also needs the compaction marker, which compaction holds for its whole run
+(it takes the append lock only after its model call), and the registry lock, in the order ``chat/rollover.py`` takes them: marker,
+registry lock, file lock. The marker is held across the three steps. A file whose marker another process holds, or that changed between the steps, is left for the next cycle.
 
 The resume position [#838 B7 S14M]. The pass keeps a saved position through ``brain.bridge.job_progress`` (job ``jsonl_pass``, the
 file ``cadence/jsonl_pass_progress.json``, as forgetting keeps its own): after each file it has scanned it saves the file's path
@@ -232,8 +232,8 @@ def _is_session_buffer(parts: tuple[str, ...]) -> bool:
 
 @contextmanager
 def compaction_marker(persona_dir: Path, parts: tuple[str, ...]) -> Iterator[bool]:
-    """The compaction marker of a session buffer, held for the file's whole step (compaction's rewrite takes this marker and not the
-    append lock). Yields False when another process holds it (the file is left for the next cycle). A name that is not a session id
+    """The compaction marker of a session buffer, held for the file's whole step (compaction holds it over its model call, when it
+    holds no append lock). Yields False when another process holds it (the file is left for the next cycle). A name that is not a session id
     has no compaction and takes no marker. Only a marker this call acquired is released: ``release_compaction_lock`` unlinks."""
     if not _is_session_buffer(parts):
         yield True
