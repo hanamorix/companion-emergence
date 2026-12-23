@@ -131,7 +131,7 @@ from brain.memory.embedding_backfill import (
 )
 from brain.memory.embedding_matrix import build_embedding_matrix
 from brain.memory.hebbian import HebbianMatrix
-from brain.memory.judge_selftune import _run_judge_selftune_tick
+from brain.memory.judge_selftune import _run_judge_selftune_tick, repair_judge_pointer
 from brain.memory.store import MemoryStore
 from brain.narrative_memory import run_pass as narrative_memory_run_pass
 from brain.persona_config import PersonaConfig
@@ -3179,6 +3179,9 @@ def _run_calibration_tick(
         # every construction is unwarranted for a background cadence tick.
         store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
         stack.callback(store.close)
+
+        # #838 3.10: a damaged judge pointer is rebuilt where the database is at hand, before this step serves the judge
+        repair_judge_pointer(store, persona_dir)
 
         pruned = store.prune_calibration_log()
         logger.info("calibration tick: pruned=%d calibration_log rows outside retention window", pruned)
