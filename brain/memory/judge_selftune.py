@@ -395,13 +395,16 @@ def _keep_after_accept(new_name: str) -> list[str]:
     return [new_name]
 
 
-def repair_judge_pointer(store, persona_dir: Path, read: PointerRead | None = None) -> PointerRead | None:
+def repair_judge_pointer(
+    store, persona_dir: Path, read: PointerRead | None = None, *, second: bool = False
+) -> PointerRead | None:
     """Rebuild a damaged `current` pointer from what is there (#838 3.10): run by the weekly and the daily judge steps, before
     they clean up. Never raises.
 
     `read`: the step's look, when the caller has made it, used instead of looking again: under a lasting fault the look reads
     the checkpoint's files through, once in a run (B51). Returns the look the step goes on with, or None when the judge was to
-    be rebuilt and could not be.
+    be rebuilt and could not be. `second`: passed to the looks made here (`read_pointer`), for the daily step that leaves a
+    "lasting" checkpoint unread (B56).
 
     A damaged pointer (empty, unreadable bytes, or a name that is no stored checkpoint): with exactly one stored checkpoint that
     has its knob row (every checkpoint that was in use has one; a rejected or half-written one has none) the pointer gets its
@@ -419,7 +422,7 @@ def repair_judge_pointer(store, persona_dir: Path, read: PointerRead | None = No
     from brain.memory.relevance_judge import judge_knob_key
 
     root = judge_lora.champion_dir(persona_dir)
-    read = read or judge_lora.read_pointer(root, persona_dir=persona_dir)
+    read = read or judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
     due = read.state == "bad_checkpoint" or (read.state == "unreadable" and judge_lora.fault_is_lasting(persona_dir))
     if not due and read.state != "damaged":
         return read
@@ -427,7 +430,7 @@ def repair_judge_pointer(store, persona_dir: Path, read: PointerRead | None = No
         if due:
             if not _rebuild_unreadable_judge(store, persona_dir, read):
                 return None
-            return judge_lora.read_pointer(root, persona_dir=persona_dir)
+            return judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
         pointer = judge_lora.pointer_file(root)
         decision = keep_aside_decision(pointer, persona_dir)
         if decision is KeepAside.NOT_REPAIRED:
@@ -467,7 +470,7 @@ def repair_judge_pointer(store, persona_dir: Path, read: PointerRead | None = No
             # a pointer left as it is meets this at every step: one row per interval (the read of damaged bytes shares it)
             failure_of=pointer if action == "alarmed_unrecoverable" else None,
         )
-        return judge_lora.read_pointer(root, persona_dir=persona_dir)
+        return judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
     except Exception as exc:  # noqa: BLE001 - best-effort; the cleanups skip a damaged pointer, the step goes on
         logger.warning("judge self-tune: repairing the judge pointer faulted", exc_info=True)
         if not due:
