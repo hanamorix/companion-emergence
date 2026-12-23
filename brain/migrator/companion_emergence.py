@@ -30,6 +30,7 @@ from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.migrator.install_swap import install_over, refuse_if_in_use
 from brain.migrator.report import MigrationReport
 from brain.paths import get_persona_dir
+from brain.utils.sqlite_open import DatabaseFile, database_file_state
 
 
 @dataclass(frozen=True)
@@ -59,9 +60,10 @@ def _dir_size_bytes(p: Path) -> int:
 
 
 def _count_rows(db: Path, table: str) -> int:
-    if not db.is_file():
-        return 0
     try:
+        # another persona's folder: an empty or missing database is not connected to, and nothing there is moved (#838 8.5)
+        if database_file_state(db) is not DatabaseFile.PRESENT:
+            return 0
         # This only reads: a mode=ro open, outside the shared open (#838 spec 8.5).
         # memdb-single-writer reader exception: only a SELECT COUNT(*) of a SOURCE persona's
         # tables (memories.db among them) for the migrate preflight. It stays outside
@@ -71,7 +73,7 @@ def _count_rows(db: Path, table: str) -> int:
             return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         finally:
             conn.close()
-    except sqlite3.DatabaseError:
+    except (sqlite3.DatabaseError, OSError):  # OSError: the look could not be made
         return 0
 
 

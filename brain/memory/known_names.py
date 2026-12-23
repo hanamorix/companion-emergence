@@ -33,10 +33,10 @@ Concurrency:
   one short ``BEGIN IMMEDIATE`` transaction. The file uses the rollback journal
   (``journal_mode=DELETE``), never WAL, so a committed write changes the file's
   modification time AND the SQLite header's file change counter (S49, S66). A
-  writer moves the file (and its journal) aside into ``damaged_files/`` under the
-  persona folder (never deletes it; the shared mover, #838 spec 8.1) only when SQLite reports a
-  non-busy ``DatabaseError`` and ``PRAGMA quick_check`` confirms the file is not a
-  healthy database; a busy or locked file is never moved.
+  write that fails is logged and skipped; nothing here moves or recreates the file.
+* Damage takes the path of every database (#838 spec 8.5, 8.9): the shared open
+  finds it, the app stops, and the repair puts the hourly copy back. Accepted edge
+  (P4, R2): names added after the last hourly copy are lost.
 * The reader (:func:`load_known_names`) is on the recall hot path: it reads the
   rows once per process and re-reads only when the file's signature changes.
   The signature is ``(st_mtime_ns, st_size, st_ino, change_counter)`` and is
@@ -538,7 +538,7 @@ def _read_rows(path: Path) -> KnownNames:
         if "no such table" in str(exc).lower():
             return EMPTY
         raise _TransientError(str(exc), busy=sqlite_open.is_lock_error(exc)) from exc
-    except (sqlite3.DatabaseError, BrainIntegrityError) as exc:  # the second: refused while a damage note is there
+    except (sqlite3.DatabaseError, BrainIntegrityError) as exc:  # the second: the shared open refused it as damaged
         logger.warning(
             "known names: %s is not a readable database (%s); reading as empty", path, exc
         )
@@ -764,58 +764,6 @@ def _insert_in_txn(conn: sqlite3.Connection, rows: list[tuple[str, str, str, str
     return refused
 
 
-def _insert_rows(path: Path, rows: list[tuple[str, str, str, str]]) -> set[str] | None:
-    """Insert under the caller's file lock, in one transaction. Returns the lower
-    forms refused as rejected (None when none was)."""
-    refused = _transact(path, lambda conn: _insert_in_txn(conn, rows))
-    return refused or None
-
-
-def _with_recovery(path: Path, attempt):  # noqa: ANN001, ANN202
-    """Run ``attempt()`` (a write under the caller's lock); ``(True, value)`` on
-    success, ``(False, None)`` when the write was skipped.
-
-    A busy or locked file (``OperationalError``) skips the write and never moves
-    anything. Only a non-Operational ``DatabaseError`` that ``PRAGMA quick_check``
-    confirms sends the file aside, after which the write is retried once against a
-    fresh file. "Aside" is the shared database mover (#838 spec 8.1,
-    ``sqlite_open.move_database_aside``): the file and its journal go into one
-    folder of ``damaged_files/`` under the persona folder, kept 14 days, with one
-    ``kept_aside`` row in the alarm log. The set is renamed, not linked, because
-    SQLite makes the fresh file at the now absent path. A mover that moved nothing
-    skips the write. Accepted edges [#838 s19 E2, E5, P4]: the alarm now fires for a
-    corrupt ``known_names.db`` (the rename used to be a log line only), and an
-    acknowledgement of that file silences a later corruption for the rest of the
-    alarm's 7-day window; the live path is absent between the move and the write that
-    recreates it. Step 25 (spec 8.9) replaces this whole policy with the shared
-    damage path (the stop and the restore from the hourly copy).
-    """
-    for try_no in range(2):
-        try:
-            return True, attempt()
-        except sqlite3.OperationalError as exc:
-            logger.warning("known names: %s busy or unavailable (%s); write skipped", path, exc)
-            return False, None
-        except sqlite3.DatabaseError as exc:
-            if try_no == 0 and _confirmed_corrupt(path):
-                if sqlite_open.move_database_aside(path, path.parent, replacement_follows=False) is None:
-                    logger.warning("known names: could not keep corrupt %s aside; write skipped", path)
-                    return False, None
-                continue
-            logger.warning("known names: %s rejected the write (%s); write skipped", path, exc)
-            return False, None
-    return False, None
-
-
-def _write_rows(path: Path, rows: list[tuple[str, str, str, str]]) -> set[str] | None:
-    """Insert under the caller's file lock with the corrupt-file recovery; the
-    lower forms refused as rejected, or None when the write was skipped."""
-    ok, refused = _with_recovery(path, lambda: _insert_rows(path, rows))
-    if not ok:
-        return None
-    return set(refused or ())
-
-
 def admit_names(
     persona_dir: Path | str,
     names: Iterable[str],
@@ -851,11 +799,9 @@ def admit_names(
     rows = [(lower, display, source, stamp) for lower, display in admitted.items()]
     try:
         with file_lock(path):
-            refused = _write_rows(path, rows)
+            refused = _transact(path, lambda conn: _insert_in_txn(conn, rows))
     except (OSError, sqlite3.Error, ValueError, BrainIntegrityError) as exc:
         logger.warning("known names: could not write %s (%s); write skipped", path, exc)
-        return []
-    if refused is None:
         return []
     return [lower for lower in admitted if lower not in refused]
 
@@ -910,11 +856,10 @@ def remove_names(
         with file_lock(path):
             if not path.exists():
                 return []
-            ok, removed = _with_recovery(path, lambda: _transact(path, _op))
+            return _transact(path, _op)
     except (OSError, sqlite3.Error, ValueError, BrainIntegrityError) as exc:
         logger.warning("known names: could not remove from %s (%s); nothing removed", path, exc)
         return []
-    return list(removed) if ok and removed else []
 
 
 ReaddOutcome = Literal["added", "asked", "refused", "too_long"]
@@ -969,11 +914,10 @@ def confirm_readd(
 
     try:
         with file_lock(path):
-            ok, outcome = _with_recovery(path, lambda: _transact(path, _op))
+            return _transact(path, _op)
     except Exception as exc:  # noqa: BLE001 - a tool call never raises on a names write
         logger.warning("known names: add_name write failed for %s (%s)", path, exc)
         return "refused"
-    return outcome if ok and outcome else "refused"
 
 
 def _read_pending(path: Path) -> str | None:
@@ -1036,22 +980,3 @@ def note_tool_call(
         logger.debug("known names: the add_name question for %r lapsed (%s called)", pending, name)
     except Exception as exc:  # noqa: BLE001 - a tool call is never lost to the hook
         logger.warning("known names: tool-call hook failed (%s); question not lapsed", exc)
-
-
-def _confirmed_corrupt(path: Path) -> bool:
-    """True only when SQLite says the file is not a healthy database.
-
-    A locked or busy file is not corrupt (``OperationalError`` -> False).
-    """
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(str(path))
-        row = conn.execute("PRAGMA quick_check").fetchone()
-    except sqlite3.OperationalError:
-        return False
-    except sqlite3.DatabaseError:
-        return True
-    finally:
-        if conn is not None:
-            conn.close()
-    return row is None or str(row[0]).lower() != "ok"

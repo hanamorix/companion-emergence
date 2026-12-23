@@ -613,7 +613,8 @@ def read_fault(path: Path) -> OSError | None:
         if found is None or not found.is_file:
             return None
         if path.name.endswith(".db"):
-            return _database_fault(path)
+            # an empty one has nothing to read, and a connect would delete a -wal beside it (#838 build answer B14)
+            return _database_fault(path) if found.size else None
         with open_read(path) as stream:
             while stream.read(1 << 20):
                 pass

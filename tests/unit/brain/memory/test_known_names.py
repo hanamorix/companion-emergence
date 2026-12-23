@@ -2,9 +2,8 @@
 
 Criteria: C5 (matcher half), C6 (missing/corrupt file, admission, change
 signature), CONC-2/2b (reader cache), CONC-4 (two writer processes), CONC-5
-(reader and writer against a locked file), INV-I13a (rename-aside failure,
-hot journal, short header, writers use ``file_lock``), and the stopword-set
-move (P-30).
+(reader and writer against a locked file), INV-I13a (hot journal, short
+header, writers use ``file_lock``), and the stopword-set move (P-30).
 
 Every test is deterministic: the CONC-2 windows are opened by seams on
 ``_read_rows``, the CONC-2b same-mtime case restores the modification time with
@@ -31,7 +30,7 @@ import pytest
 from brain import dev_constants
 from brain.memory import known_names as kn
 from brain.memory.recall_stopwords import RECALL_STOPWORDS
-from brain.utils import damaged_files, sqlite_open
+from brain.utils import sqlite_open
 
 T0 = datetime(2026, 9, 29, 12, 0, 0, tzinfo=UTC)
 
@@ -69,14 +68,6 @@ def _aside(persona: Path) -> list[Path]:
     return sorted(p for p in (persona / dev_constants.DAMAGED_FILES_DIRNAME).rglob("*") if p.is_file())
 
 
-def _rows_of_kind(persona: Path, action: str) -> list[dict]:
-    log = persona / dev_constants.HEARTBEAT_LOG_NAME
-    if not log.exists():
-        return []
-    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return [a for row in rows for a in row["anomalies"] if a["action"] == action]
-
-
 @pytest.fixture
 def persona(tmp_path: Path) -> Path:
     d = tmp_path / "persona"
@@ -86,9 +77,8 @@ def persona(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def opened_before(persona: Path) -> None:
-    """The process has opened the file once. A process's first open of it checks it whatever the caller passes and stops the
-    app for damage (#838 spec 8.5); what a test with this fixture pins is known_names' own recovery, reached by a later open
-    until build row 25 removes it."""
+    """The process has opened the file once, so this open runs no first-open check: damage is then met by the statement that
+    reaches it, not by the open (#838 spec 8.5)."""
     sqlite_open._checked.add(str(_db(persona).absolute()))
 
 
@@ -419,7 +409,7 @@ def test_lists_of_two_personas_do_not_mix(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# C6: a corrupt file reads as empty, the first write renames it aside
+# C6: a corrupt file reads as empty and is never moved by this module
 # ---------------------------------------------------------------------------
 
 _GARBAGE = b"this is not a sqlite database, only text\n" * 200
@@ -433,9 +423,9 @@ def test_a_corrupt_file_reads_as_empty_and_is_left_alone_by_the_reader(persona: 
     assert _aside(persona) == []
 
 
-@pytest.mark.no_base_failure(reason="pins what the move must keep: a reader never moves or reports a corrupt file; the old code passes it (its rename was the writer's too)")
+@pytest.mark.no_base_failure(reason="pins what the move must keep: a reader never moves or reports a corrupt file; the old code passes it")
 def test_no_reader_moves_a_corrupt_file_or_writes_a_row(persona: Path, opened_before: None) -> None:
-    """Spec 8.9 and the old behaviour: only a WRITER keeps a corrupt file aside; the three readers log and read as empty."""
+    """Spec 8.9: the three readers log a corrupt file and read it as empty."""
     _db(persona).write_bytes(_GARBAGE)
     assert kn.load_known_names(persona).names == frozenset()
     assert kn.listed_display_forms(persona, "pretzel and wren") == []
@@ -444,31 +434,23 @@ def test_no_reader_moves_a_corrupt_file_or_writes_a_row(persona: Path, opened_be
     assert _aside(persona) == [] and not (persona / dev_constants.HEARTBEAT_LOG_NAME).exists()
 
 
-def test_the_first_write_renames_a_corrupt_file_aside_and_recreates_it(persona: Path, opened_before: None) -> None:
+@pytest.mark.parametrize("checked_before", [False, True], ids=["first-open", "later-open"])
+def test_a_damaged_file_is_left_where_it_is_and_the_write_is_skipped(
+    persona: Path, _no_real_stop: list, checked_before: bool
+) -> None:
+    """#838 spec 8.9: known_names keeps no policy of its own. A process's first open finds the damage and stops the app; a later
+    open only fails the write. Neither moves the file or makes a fresh one in its place."""
+    if checked_before:
+        sqlite_open._checked.add(str(_db(persona).absolute()))
     _db(persona).write_bytes(_GARBAGE)
-    assert _names(persona) == set()
-    assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
-    aside = _aside(persona)
-    # #838 spec 5.1 and 8.1: under damaged_files/<stamp>/ with its own name, not beside the original as `<name>.corrupt-<ts>`
-    assert len(aside) == 1 and aside[0].name == _db(persona).name
-    assert aside[0].parent.parent == persona / dev_constants.DAMAGED_FILES_DIRNAME
-    assert aside[0].read_bytes() == _GARBAGE  # never deleted, never altered
-    assert [p for p in persona.iterdir() if ".corrupt-" in p.name] == []
-    assert _names(persona) == {"pretzel"}  # the writer's rename changed the signature
-    (row,) = _rows_of_kind(persona, "kept_aside")  # one row (spec 6.1), naming the live file (B5 Q4)
-    assert row["kind"] == "sqlite_integrity_fail" and row["file"] == _db(persona).name
-    assert row["quarantine_path"] == aside[0].relative_to(persona).as_posix()
-
-
-def test_repeated_corruption_keeps_every_renamed_file(persona: Path, opened_before: None) -> None:
-    _db(persona).write_bytes(_GARBAGE)
-    kn.admit_names(persona, ["pretzel"], "tool")
-    _db(persona).write_bytes(_GARBAGE + b"second")
-    kn.admit_names(persona, ["wren"], "tool")
-    # counted by the kept files, not by stamp folders: a coarse clock may give two events one stamp (the second then takes `-1`)
-    assert sorted(p.read_bytes() for p in _aside(persona)) == sorted([_GARBAGE, _GARBAGE + b"second"])
-    assert len(_rows_of_kind(persona, "kept_aside")) == 2
-    assert _names(persona) == {"wren"}
+    assert kn.admit_names(persona, ["pretzel"], "tool") == []
+    assert _db(persona).read_bytes() == _GARBAGE and _aside(persona) == []
+    note = persona / dev_constants.DAMAGE_NOTE_FILENAME
+    if checked_before:
+        assert not note.exists() and _no_real_stop == []
+    else:
+        assert json.loads(note.read_text(encoding="utf-8"))["databases"] == [_db(persona).name]
+        assert [call[0] for call in _no_real_stop] == ["spawn"]
 
 
 def test_a_zero_byte_file_is_an_empty_database_not_a_corrupt_one(persona: Path) -> None:
@@ -488,29 +470,6 @@ def test_a_healthy_file_with_the_wrong_schema_is_never_renamed(persona: Path) ->
     kn.admit_names(persona, ["pretzel"], "tool")
     assert _aside(persona) == []
     assert _names(persona) == {"pretzel"}
-
-
-def test_a_rename_aside_that_cannot_happen_skips_the_write_and_keeps_the_file(
-    persona: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, opened_before: None
-) -> None:
-    # INV-I13a: Windows open-file semantics (or permissions) raise PermissionError.
-    _db(persona).write_bytes(_GARBAGE)
-
-    def refuse(src: object, dst: object) -> None:
-        raise PermissionError("in use")
-
-    monkeypatch.setattr(damaged_files, "replace_file", refuse)  # the shared mover's one rename
-    with caplog.at_level(logging.WARNING):
-        assert kn.admit_names(persona, ["pretzel"], "tool") == []
-    assert _db(persona).read_bytes() == _GARBAGE
-    assert _aside(persona) == []
-    assert any("could not keep corrupt" in r.message and "write skipped" in r.message for r in caplog.records)
-    assert not any("rejected the write" in r.message for r in caplog.records)  # the write was not even tried on the corrupt file again
-    assert any("could not keep database" in r.message for r in caplog.records)
-    (row,) = _rows_of_kind(persona, "alarmed_unrecoverable")  # the failed move is reported once (6.1), by relative path
-    assert row["kind"] == "io_fault" and row["file"] == _db(persona).name
-    assert _rows_of_kind(persona, "kept_aside") == []
-    assert _names(persona) == set()  # still reads as empty, no crash
 
 
 # ---------------------------------------------------------------------------
@@ -733,21 +692,11 @@ def test_writers_use_sqlites_default_busy_timeout_not_the_memories_db_constant(
         return real(database, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(kn.sqlite3, "connect", spy)
-    _db(persona).write_bytes(_GARBAGE)  # exercises _insert_rows and _confirmed_corrupt
     assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
-    assert len(seen) >= 3  # failed insert, quick_check, insert into the fresh file
+    assert seen
     for call in seen:
         assert "timeout" not in call and call["args"] == ()
     assert real(str(_db(persona))).execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-
-
-def test_a_locked_file_is_not_confirmed_corrupt(persona: Path, quick_busy: None) -> None:
-    kn.admit_names(persona, ["alpha"], "gate")
-    with _exclusive_lock(persona):
-        assert kn._confirmed_corrupt(_db(persona)) is False
-    assert kn._confirmed_corrupt(_db(persona)) is False
-    _db(persona).write_bytes(_GARBAGE)
-    assert kn._confirmed_corrupt(_db(persona)) is True
 
 
 def _make_hot_journal(src: Path, dst_dir: Path) -> None:
@@ -813,14 +762,14 @@ def test_the_write_happens_inside_the_os_file_lock(
         finally:
             events.append("unlock")
 
-    real_insert = kn._insert_rows
+    real_insert = kn._insert_in_txn
 
-    def recording_insert(path: Path, rows: list[tuple[str, str, str, str]]) -> None:
+    def recording_insert(conn: sqlite3.Connection, rows: list[tuple[str, str, str, str]]) -> set[str]:
         events.append("insert")
-        real_insert(path, rows)
+        return real_insert(conn, rows)
 
     monkeypatch.setattr(kn, "file_lock", recording_lock)
-    monkeypatch.setattr(kn, "_insert_rows", recording_insert)
+    monkeypatch.setattr(kn, "_insert_in_txn", recording_insert)
     assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
     assert events == [f"lock {_db(persona).name}", "insert", "unlock"]
     events.clear()
@@ -863,10 +812,10 @@ def test_a_write_that_fails_for_any_database_or_value_reason_is_logged_not_raise
     caplog: pytest.LogCaptureFixture,
     exc: Exception,
 ) -> None:
-    def boom(path: Path, rows: list[tuple[str, str, str, str]]) -> None:
+    def boom(conn: sqlite3.Connection, rows: list[tuple[str, str, str, str]]) -> set[str]:
         raise exc
 
-    monkeypatch.setattr(kn, "_insert_rows", boom)
+    monkeypatch.setattr(kn, "_insert_in_txn", boom)
     with caplog.at_level(logging.WARNING, logger=kn.logger.name):
         assert kn.admit_names(persona, ["pretzel"], "gate") == []
     assert any("could not write" in r.message for r in caplog.records)
@@ -912,8 +861,7 @@ def test_a_file_the_reader_cannot_get_past_warns_once_but_plain_busy_does_not(
 
 
 def test_moving_a_corrupt_file_aside_takes_its_journal_sidecar_with_it(persona: Path) -> None:
-    # Called through the shared mover directly: on a real write SQLite itself disposes of an unusable
-    # journal before the move is reached, so the sidecar branch is exercised here.
+    # The shared mover, on known_names.db with a journal beside it.
     journal = Path(str(_db(persona)) + "-journal")
     _db(persona).write_bytes(_GARBAGE)
     journal.write_bytes(b"stale journal bytes")

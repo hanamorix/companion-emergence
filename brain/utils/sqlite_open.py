@@ -28,7 +28,9 @@ connect raises, the connection is closed and the same exception propagates.
 
 Damage (spec 8.5): every open first looks for the persona folder's damage note and refuses while there is one; a failed
 integrity check at an open is what writes it, by way of the stop (`brain.bridge.stop_everything`); and the open writes this
-process's run record so that the stop can end it.
+process's run record so that the stop can end it. Before every connect to a database of the persona's set
+`look_before_connect` tests for an empty or missing file, without a connection: one whose copy is there is damage in the same
+way, and a `-wal` beside an empty or missing database is kept aside first (spec 8.1).
 
 The other operations on a database that every store shares are written here once too (#838 spec 8.1): `check_integrity`,
 `reindex`, `copy_database` (the copy of a live database, with `sqlite3.Connection.backup`) and `move_database_aside` (the mover that
@@ -81,8 +83,8 @@ Accepted edges of `move_database_aside` (#838 s19 E1, P4): in rename mode (`repl
 file, so a stale journal never meets a fresh database; if the main file's move then fails the sidecars are already in the stamp folder
 and the main file is still live. Nothing is deleted and the caller's next try keeps the main file aside in another stamp folder. A
 rollback would be a second rename path with its own failure (a failed rollback leaves the same state), so it would narrow the edge and
-not remove it. This is safe for the caller that exists (`known_names`, whose set is already judged damaged and replaced by a fresh file);
-a caller whose main file must stay readable with no replacement must not rely on it. In link mode the main file is linked first, so a
+not remove it. This is safe for the caller that moves a main file this way (`set_change_log_aside`, which raises while any of the set
+remains); a caller whose main file must stay readable with no replacement must not rely on it. In link mode the main file is linked first, so a
 failed link moves nothing; a sidecar move that fails AFTER the link leaves the extra link and the sidecars already moved in the stamp
 folder, the live set as it was, and the function still returns None with the `io_fault` row (the caller starts over; nothing is lost). A
 stamp collision (two events in one microsecond) can give the main file and a sidecar different `-<n>` suffixes. The row the mover writes
@@ -92,8 +94,8 @@ rule, `alarm.py`).
 
 [#838 s19 E4] A move that fails leaves the empty `damaged_files/<stamp>/` folders the path function made; the 14-day reaper deletes them
 with the stamp folder. [#838 s19 E6] `file_ops.replace_file` retries a `PermissionError` (8 attempts, about 1.4 s in all, on every
-platform) before the mover gives up, so a caller that holds a lock (`known_names` holds its file lock) waits that long on a main file
-another process keeps open (Windows).
+platform) before the mover gives up, so a caller that holds a lock waits that long on a file another process keeps open
+(Windows).
 """
 
 from __future__ import annotations
@@ -255,6 +257,44 @@ def database_file_state(db_path: str | Path) -> DatabaseFile:
     if main is not None and main.size > 0:
         return DatabaseFile.PRESENT
     return DatabaseFile.NEW if stat_path(database_copy_path(db_path)) is None else DatabaseFile.EMPTIED
+
+
+def look_before_connect(db_path: str | Path, caller: str) -> bool:
+    """Run before every connect to a database of the persona's own set (spec 8.1, 8.5; build answers B14, B27); True when there
+    is a file with bytes in it, False for a database not filled yet.
+
+    A ``-wal`` beside an empty or missing main file is kept aside (with its ``-shm``) first, by the mover: it can hold committed
+    changes and a connect would delete it; a ``-journal`` is left. The ``-wal`` is looked for BEFORE the main file, because a
+    database being created writes its main file before it has a ``-wal``. A database that is empty or missing while its copy is
+    there is damage (``check_failed``) and raises ``BrainIntegrityError``. A look that fails, or a ``-wal`` that cannot be kept
+    aside, is an I/O fault: one row, and ``sqlite3.OperationalError``.
+
+    Accepted edge (#838 s25, P4): a stale ``-wal`` beside an empty database with no copy, met by two processes at once: one
+    keeps it aside and creates the database, and the other, still acting on its earlier look, then moves the new ``-wal``, with
+    the first commits, into ``damaged_files/`` too. It takes a leftover log and two opens in the same instant."""
+    from brain.health import damage_note
+    from brain.health.anomaly import BrainIntegrityError
+
+    db_path = Path(db_path)
+    persona_dir = damage_note.persona_dir_of(db_path)
+    wal = db_path.with_name(db_path.name + "-wal")
+    try:
+        had_wal = stat_path(wal) is not None
+        state = database_file_state(db_path)
+        if had_wal and state is not DatabaseFile.PRESENT:
+            move_database_aside(db_path, persona_dir, replacement_follows=False, sidecars=("-wal", "-shm"))
+            if stat_path(wal) is not None:
+                raise OSError(errno.EIO, "the write-ahead log beside an empty database could not be kept aside", str(wal))
+    except OSError as exc:
+        from brain.health.report import report_io_fault
+
+        report_io_fault(persona_dir, db_path, exc, file=damage_note.relative_name(persona_dir, db_path))
+        raise sqlite3.OperationalError(f"unable to open database file: {exc}") from exc
+    if state is DatabaseFile.EMPTIED:
+        exc = BrainIntegrityError(str(db_path), "the database file is missing or empty while a copy of it exists")
+        check_failed(db_path, exc, finder=caller)
+        raise exc
+    return state is DatabaseFile.PRESENT
 
 
 def is_lock_error(exc: BaseException) -> bool:
@@ -518,7 +558,8 @@ def open_store_connection(
     the damage (spec 6.4).
 
     While the persona folder holds a damage note every open is refused with `BrainIntegrityError`; a failed integrity check here
-    is a detector of damage (`check_failed`). This process's first open of a database of the persona's set runs the integrity
+    is a detector of damage (`check_failed`), and so is `look_before_connect`, run for a database of the persona's set before
+    every connect (a database not filled yet is opened with no first-open check, so that the next open checks). This process's first open of a database of the persona's set runs the integrity
     check whatever `integrity_check` says (spec 8.5, 8.7). On POSIX an open whose file was replaced while it opened (a repair's
     rename) is done once more.
 
@@ -556,8 +597,9 @@ def open_store_connection(
         if on_disk:
             _refuse_or_record(path, report=not dry_run)
         try:
+            present = covered and look_before_connect(path, caller)
             before = _file_id(path) if covered and os.name != "nt" else None
-            if not covered or key in _checked:
+            if not present or key in _checked:
                 conn, _checked_now = open_once(False)
             else:
                 with _first_open_lock:
@@ -1280,7 +1322,12 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
 
 
 def move_database_aside(
-    db_path: str | Path, persona_dir: str | Path, *, replacement_follows: bool, stamp: str | None = None
+    db_path: str | Path,
+    persona_dir: str | Path,
+    *,
+    replacement_follows: bool,
+    stamp: str | None = None,
+    sidecars: tuple[str, ...] | None = None,
 ) -> Path | None:
     """Keep a damaged database SET (the file and its ``-journal``, ``-wal`` and ``-shm``) under ``persona_dir/damaged_files/<stamp>/``,
     each file under its own relative path, and return where the main file is kept; None when the set was not completely kept aside,
@@ -1294,7 +1341,8 @@ def move_database_aside(
     never absent, then moves the sidecars; ``False`` (the caller lets SQLite make a fresh file at the absent path) moves the sidecars
     first and the main file last, so a stale hot journal never meets the fresh database. ``stamp`` is a ``_filename_safe_timestamp``
     stamp: a caller that keeps a pair (``memories.db`` and ``hebbian.db``, spec 8.7) passes one for both calls so they share one
-    folder; none makes a new one.
+    folder; none makes a new one. ``sidecars`` moves only those files and leaves the main file where it is (the ``-wal`` and
+    ``-shm`` beside an empty or missing database, ``look_before_connect``); the result is then None.
 
     One row on success (kind ``sqlite_integrity_fail``, action ``kept_aside``): ``file`` is the live main file's path relative to the
     persona folder (``known_names.db``, ``kindled_link/kindled_link.db``), never a sidecar's name (B5 Q4). An ``OSError`` writes one
@@ -1321,10 +1369,10 @@ def move_database_aside(
     kept: Path | None = None
     last: Path | None = None
     try:
-        present = stat_path(db_path) is not None
+        present = sidecars is None and stat_path(db_path) is not None
         if present and replacement_follows:
             kept = link_aside(db_path, persona_dir, stamp)
-        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:
+        for suffix in sidecars or dev_constants.DATABASE_SIDECAR_SUFFIXES:
             sidecar = db_path.with_name(db_path.name + suffix)
             if stat_path(sidecar) is None:
                 continue

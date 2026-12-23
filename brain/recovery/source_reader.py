@@ -10,6 +10,7 @@ import sqlite3
 from pathlib import Path
 
 from brain.memory.store import Memory, _coerce_utc
+from brain.utils.sqlite_open import DatabaseFile, database_file_state
 
 
 def _ro_connect(db: Path) -> sqlite3.Connection:
@@ -21,6 +22,15 @@ def _ro_connect(db: Path) -> sqlite3.Connection:
     return conn
 
 
+def _has_data(db: Path) -> bool:
+    """True when the source database has bytes to read; False when it was never filled. One that is empty or missing while its
+    copy is there is damaged: it raises, is not connected to and nothing in the source is moved (#838 spec 8.5)."""
+    state = database_file_state(db)
+    if state is DatabaseFile.EMPTIED:
+        raise sqlite3.DatabaseError(f"{db} is missing or empty while a copy of it exists")
+    return state is DatabaseFile.PRESENT
+
+
 def read_source_memories(source_dir: Path) -> dict[str, Memory]:
     """Map id -> Memory for every row in the source memories.db.
 
@@ -28,7 +38,7 @@ def read_source_memories(source_dir: Path) -> dict[str, Memory]:
     defaulting those fields. Skips rows missing id/content/created_at.
     """
     db = source_dir / "memories.db"
-    if not db.is_file():
+    if not _has_data(db):
         return {}
     conn = _ro_connect(db)
     try:
@@ -78,7 +88,7 @@ def read_source_memories(source_dir: Path) -> dict[str, Memory]:
 def read_source_edges(source_dir: Path) -> list[tuple[str, str, float]]:
     """Return (a, b, weight) for every edge in the source hebbian.db."""
     db = source_dir / "hebbian.db"
-    if not db.is_file():
+    if not _has_data(db):
         return []
     conn = _ro_connect(db)
     try:
