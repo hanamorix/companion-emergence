@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants
+from brain.emotion import vocab_heal_marker
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
+from brain.emotion.vocabulary_file import vocabulary_path
 from brain.forgetting import graveyard
 from brain.health import damage_note, question_notice
 from brain.health.integrity_retry import DATABASE_FAULTS
@@ -216,6 +218,7 @@ def add_back(persona_dir: Path, name: str) -> str:
     store = MemoryStore(persona_dir / "memories.db")
     try:
         added = sum(_create_missing(store, plan, unread).values())
+        vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked
         valid = {r["id"] for r in store._conn.execute("SELECT id FROM memories")}
     finally:
         store.close()
@@ -235,6 +238,8 @@ def _apply_memory_restores(persona_dir: Path, plan: RestorePlan) -> dict[str, in
     store = MemoryStore(persona_dir / "memories.db")
     try:
         counts = {**_create_missing(store, plan), "unfaded": 0}
+        # they were made with their names unchecked: the next store-carrying load adds back what her vocabulary lacks
+        vocab_heal_marker.clear(vocabulary_path(persona_dir))
         for mid, original in plan.unfade.items():
             store.update(mid, content=original)
             store.set_active_clear_snapshot(mid)
