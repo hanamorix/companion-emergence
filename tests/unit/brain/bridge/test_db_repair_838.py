@@ -768,6 +768,7 @@ def _held_on_windows(persona: Path, monkeypatch) -> Callable[[], None]:
 
 @pytest.mark.parametrize("hold", [_held_by_a_writer, _held_on_windows], ids=["busy", "cannot-open-on-windows"])
 def test_a_held_database_is_a_failed_attempt_and_is_not_replaced(persona, starts, _no_real_stop, monkeypatch, hold):
+    monkeypatch.setattr(dev_constants, "SQLITE_STORE_BUSY_TIMEOUT_S", 0.0)  # the look does not sit out a writer here
     _make_db(persona / "works.db")
     assert db_copy.copy_databases(persona)
     with closing(sqlite3.connect(persona / "works.db")) as conn, conn:

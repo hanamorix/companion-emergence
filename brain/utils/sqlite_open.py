@@ -1487,12 +1487,12 @@ def _compare_change_counter(
         return None
 
 
-def lost_changes(db_path: str | Path) -> str | None:
+def lost_changes(db_path: str | Path, held: Callable[[Path, BaseException], bool]) -> str | None:
     """What the open's comparison says ``db_path`` has lost (`_finding`: "behind_copy" or "log_ahead"), None when nothing, told
     with none of the open's effects, for the repair's look before it changes anything (spec 8.5): nothing is stopped, reported,
     moved or made. A missing database counts as 0 and is not made; a log that is not there is not made; a log that cannot be
-    read counts as none, as at the open, which detaches it. A held log raises its ``sqlite3.Error``; a pair record that cannot
-    be read raises its ``OSError``."""
+    read counts as none, as at the open, which detaches it. A log that another program holds (``held``) raises. A pair record
+    that cannot be read raises its ``OSError``: the database could then not be compared with its copy, which is not a pass."""
     db_path = Path(db_path)
     if db_path.name not in PAIR_DATABASES:
         return None
@@ -1502,13 +1502,19 @@ def lost_changes(db_path: str | Path) -> str | None:
     source = open_copy_source(db_path, untouched_uri_options(db_path)) if there else sqlite3.connect(":memory:", uri=True)
     with closing(source) as conn:
         log = None
-        if stat_path(log_path) is not None:
+        try:
+            log_there = stat_path(log_path) is not None
+        except OSError as exc:  # a file where the folder belongs, say: a log that cannot be read
+            if held(log_path, exc):
+                raise
+            log_there = False
+        if log_there:
             try:  # not a byte of the log's side files changes either: it can lie behind a linked folder
                 uri = _file_uri(log_path, "ro") + untouched_uri_options(log_path)
                 conn.execute(f"ATTACH DATABASE ? AS {_LOG_SCHEMA}", (uri,))
                 log = _log_high_water(conn, log_path.stem)
             except integrity_retry.DATABASE_FAULTS as exc:
-                if is_lock_error(exc):
+                if held(log_path, exc):
                     raise
         finding = _finding(_database_counter(conn) if there else 0, log, copy)
     return finding if finding in _LOST_CHANGES else None
@@ -2115,10 +2121,13 @@ def _why_unfinished(codes: list[int], errors: Path) -> str | None:
     """Why the two runs of SQLite's program, which ended with ``codes``, did not finish; None for an ordinary error. Its own
     cap on what it may write ends it like one, so it is told by what SQLite wrote to ``errors``.
 
-    Accepted edge (#838 B58, P4): on Windows a program that another one ended looks like an ordinary error."""
+    SQLite says the same of a disk that was full for the moment, so the words hold for both.
+
+    Accepted edges (#838 B58, P4): on Windows a program that another one ended looks like an ordinary error; ``errors`` gets a
+    line for each further refused statement, which the room looked at before the salvage does not count."""
     with errors.open("rb") as said:  # one line per refused statement: read line by line, it can be long
         if any(b"database or disk is full" in line for line in said):
-            return "it reached the limit on how much it may write"  # wording: owner, end of build
+            return "it ran out of room to write"  # wording: owner, end of build
     for code in codes:
         # SIGPIPE: the other side had ended, and its own code says why
         if code < 0 and -code != getattr(signal, "SIGPIPE", None):

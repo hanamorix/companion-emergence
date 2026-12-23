@@ -157,7 +157,16 @@ def set_begun(persona_dir: Path, names: list[str]) -> None:
         note = read_note(persona_dir)
         if not note:
             raise OSError(errno.ENOENT, "the damage note is gone", str(note_path(persona_dir)))
-        write_json(note_path(persona_dir), {**note, "begun": sorted({*note.get("begun", []), *names})})
+        write_json(note_path(persona_dir), {**note, "begun": sorted(begun_of(note) | set(names))})
+
+
+def begun_of(note: dict) -> set[str]:
+    """The databases of which the note says that a repair has begun to move their files; a field that is not a list of names
+    counts as begun for every database."""
+    begun = note.get("begun", [])
+    if isinstance(begun, list) and all(isinstance(name, str) for name in begun):
+        return set(begun)
+    return set(STOPPING_DATABASES)
 
 
 def set_older(persona_dir: Path, older: str | None) -> None:

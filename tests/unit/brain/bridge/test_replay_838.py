@@ -7,6 +7,7 @@ run.
 
 from __future__ import annotations
 
+import errno
 import json
 import random
 import shutil
@@ -306,6 +307,94 @@ def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so
     request.write_text(json.dumps({"question": "replace", "answer": "close", "files": [name]}), encoding="utf-8")
     unreadable.answer_requests(persona)
     assert _info(persona, name) == []
+
+
+def _record_unreadable(monkeypatch) -> None:
+    def refused(db_path, dry_reads=None):
+        raise PermissionError("no right to read the pair record")
+
+    monkeypatch.setattr(sqlite_open, "_newest_copy_counter", refused)
+
+
+def _log_held_on_windows(monkeypatch) -> None:
+    held = sqlite3.OperationalError("unable to open database file")
+    held.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+    real, calls = sqlite_open._log_high_water, []
+
+    def refused(conn, log):
+        calls.append(log)
+        if len(calls) == 1:
+            raise held
+        return real(conn, log)
+
+    monkeypatch.setattr(sqlite_open, "_log_high_water", refused)
+    monkeypatch.setattr(db_repair, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
+
+
+@pytest.mark.parametrize(
+    ("spoil", "behind"),
+    [
+        pytest.param(_record_unreadable, True, id="record-unreadable-log-ahead"),
+        pytest.param(_record_unreadable, False, id="record-unreadable-sound"),
+        pytest.param(_log_held_on_windows, True, id="log-held"),
+    ],
+)
+def test_a_comparison_that_cannot_be_made_never_passes(persona, starts, _no_real_stop, monkeypatch, spoil, behind):
+    """An unreadable pair record, or a held change log, is a failed attempt, whatever the database then turns out to be."""
+    _remember(persona, "old")
+    _new_process()
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    _copy(persona)
+    if behind:
+        for suffix in ("-wal", "-shm"):
+            (persona / f"memories.db{suffix}").unlink(missing_ok=True)
+        (persona / "memories.db").write_bytes(older)
+    _write_note(persona)
+    waited: list = []
+
+    with monkeypatch.context() as patch:
+
+        def sleep(seconds: float) -> None:
+            waited.append(_note(persona)["state"])
+            assert len(waited) < 3, "still failing"
+            patch.undo()  # the fault passes
+
+        spoil(patch)
+        _new_process()
+        db_repair.run_repair(persona, sleep=sleep)
+
+    assert waited == ["failed"] and _note(persona) is None
+    assert ("damage_not_found" in [r["action"] for r in _rows(persona)]) == (not behind)
+    with closing(sqlite3.connect(persona / "memories.db")) as conn:
+        assert sorted(row[0] for row in conn.execute("SELECT content FROM memories")) == ["newer", "old"]
+
+
+@pytest.mark.parametrize(
+    ("noted", "damaged", "said"),
+    [
+        pytest.param(None, False, "memories.db", id="found-by-the-look"),
+        pytest.param("hebbian.db", True, None, id="not-found-again"),
+    ],
+)
+def test_the_note_s_older_is_what_the_look_finds(persona, starts, _no_real_stop, noted, damaged, said):
+    _remember(persona, "old")
+    _new_process()
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    _copy(persona)
+    if damaged:
+        _damage(persona / "memories.db")
+    else:
+        for suffix in ("-wal", "-shm"):
+            (persona / f"memories.db{suffix}").unlink(missing_ok=True)
+        (persona / "memories.db").write_bytes(older)
+    damage_note.write_note(persona, list(PAIR), "test", older=noted)
+
+    _repair(persona)
+
+    told = [r["file"] for r in _rows(persona) if r["detail"].startswith("the database was older")]
+    assert told == ([said] if said else [])
 
 
 def test_a_notice_without_the_kept_place_names_the_folder_and_no_day(persona, starts, _no_real_stop, monkeypatch):

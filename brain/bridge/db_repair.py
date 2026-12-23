@@ -142,6 +142,7 @@ from brain.utils.sqlite_open import (
     set_change_log_aside,
     stored_counter,
     strict_wal_profile,
+    untouched_uri_options,
 )
 from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display
 
@@ -353,7 +354,7 @@ def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str
     groups += [[name] for name in names if name not in PAIR_DATABASES]
     if groups:
         damage_note.set_state(persona_dir, "restoring")
-    begun = _begun(persona_dir) if groups else set()
+    begun = damage_note.begun_of(damage_note.read_note(persona_dir)) if groups else set()
     sound = [
         group
         for group in groups
@@ -393,7 +394,7 @@ def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str
     unreadable: list[str] = []
     said: list[str] = []
     if without_copy:
-        salvage = _salvage(persona_dir, without_copy, in_the_way, offer.sleep)
+        salvage = _salvage(persona_dir, without_copy, in_the_way, restored, offer.sleep)
         if salvage is None:
             return False
         unreadable, said = salvage
@@ -406,13 +407,6 @@ def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str
     return True
 
 
-def _begun(persona_dir: Path) -> set[str]:
-    """The databases of which a repair has begun to move files. A note that cannot be read raises: a failed attempt. A field
-    that is not a list counts as begun for every database."""
-    begun = damage_note.read_note(persona_dir).get("begun", [])
-    return set(begun) if isinstance(begun, list) else set(damage_note.STOPPING_DATABASES)
-
-
 def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
     """Whether what the note names is still damaged, by the finders' own tests and with nothing changed but the mend of an
     index that they make (spec 8.5, build answer B55): missing or empty with a copy there, the integrity check, and the
@@ -423,7 +417,8 @@ def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
     for name in group:  # both members of a pair are looked at
         db = persona_dir / name
         try:
-            if _fails_check(db):
+            # behind a folder that links outside the persona folder not even an index is mended
+            if _fails_check(db, leave=keep_aside_decision(db, persona_dir) is not KeepAside.PERSONA):
                 damaged = True
                 continue
         except (OSError, BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
@@ -432,14 +427,9 @@ def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
             damaged = True
             continue
         try:
-            finding = lost_changes(db)
-        except OSError as exc:  # the pair record cannot be read: no comparison, as at an open
-            if _is_held(db, exc):
-                raise
-            report_io_fault(persona_dir, persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME, exc)
-            continue
+            finding = lost_changes(db, _is_held)  # an ``OSError`` (the pair record) is a failed attempt
         except integrity_retry.DATABASE_FAULTS as exc:
-            if _is_held(db, exc) or _is_held(_change_log_path(db), exc):
+            if _is_held(db, exc):
                 raise
             damaged = True
             continue
@@ -510,6 +500,7 @@ def _salvage(
     persona_dir: Path,
     groups: list[list[str]],
     in_the_way: set[str],
+    restored: set[str],
     sleep: Callable[[float], None],
 ) -> tuple[list[str], list[str]] | None:
     """Rebuild what can be read of ``groups`` in temp files, ask the user, and on a yes swap them in. Returns the databases
@@ -580,6 +571,7 @@ def _salvage(
         for group, found, _ in ready:
             damage_note.set_begun(persona_dir, group)
             _swap_salvaged(persona_dir, group, found, stamp)
+            restored.update(group)  # done: a retry of a later step does not salvage it again
             _leave_the_note(persona_dir, group)
         for path, _ in _salvage_answers(persona_dir):
             delete_file(path)
@@ -809,14 +801,18 @@ def _is_broken(db: Path) -> bool:
     return stat_path(_temp(db)) is not None or _fails_check(db)
 
 
-def _fails_check(db: Path) -> bool:
-    """True when ``db`` is emptied or damaged; a check that could not be made raises."""
+def _fails_check(db: Path, *, leave: bool = False) -> bool:
+    """True when ``db`` is emptied or damaged; a check that could not be made raises. ``leave``: nothing beside or in the file
+    is written, an index mend included."""
     state = database_file_state(db)
     if state is not DatabaseFile.PRESENT:
         return state is DatabaseFile.EMPTIED
     try:
         try:
-            check_database_file(db, caller="repair", read_only=True, mends=db)
+            if leave:
+                check_database_file(db, caller="repair", read_only=True, uri_options=untouched_uri_options(db))
+            else:
+                check_database_file(db, caller="repair", read_only=True, mends=db)
         except (BrainIntegrityError, sqlite3.OperationalError) as exc:
             cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
             if getattr(cause, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:

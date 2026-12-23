@@ -234,6 +234,7 @@ def test_the_repair_subcommand(persona, monkeypatch, _no_real_stop):
             {"pid": pid, "pid_token": token} for pid, token in ((7, "a"), (8, "b")) if ("kill", pid, token) not in _no_real_stop
         ],
     )
+    (persona / "memories.db").write_bytes(b"not a database " * 400)  # still damaged when the repair looks
     _write_note(persona)
 
     assert cli.main(["supervisor", "repair", "--persona", "bob"]) == 0

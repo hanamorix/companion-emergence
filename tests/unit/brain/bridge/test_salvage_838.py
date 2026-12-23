@@ -182,7 +182,7 @@ def _stand_in(folder: Path, does: str) -> Path:
         pytest.param("not-a-program", None, id="will-not-start"),
         pytest.param(sys.executable, None, id="exits-with-an-error"),
         pytest.param("timeout", "it passed its time limit", id="time-limit", marks=_HAS_PROGRAM),
-        pytest.param("page-cap", "it reached the limit on how much it may write", id="page-cap", marks=_HAS_PROGRAM),
+        pytest.param("page-cap", "it ran out of room to write", id="page-cap", marks=_HAS_PROGRAM),
         pytest.param("kill -9 $$", "it was ended by signal 9", id="killed", marks=_STAND_IN),
         pytest.param("kill -11 $$", "it was ended by signal 11", id="crashed", marks=_STAND_IN),
     ],
@@ -219,6 +219,9 @@ def test_a_program_that_did_not_finish_is_said_in_the_question_or_the_notice(
     persona, starts, _no_real_stop, monkeypatch, tmp_path, spoil
 ):
     _pair(persona)
+    if not spoil:  # an hourly copy that is damaged too: it is read by the same program
+        _copies(persona)
+        _bad_index(persona / "memories.db.bak1", "idx_memories_domain")
     _bad_index(persona / "memories.db", "idx_memories_domain")
     if spoil:
         _garbage(spoil)(persona)
@@ -231,8 +234,28 @@ def test_a_program_that_did_not_finish_is_said_in_the_question_or_the_notice(
 
     words = _note(persona)["words"]
     assert _note(persona)["state"] == ("cannot_be_read_or_fixed" if spoil else "salvage_question")
-    said = "SQLite's recovery program did not finish reading memories.db (it was ended by signal 9)"
-    assert f"{said}, so the damaged file may hold more than was read." in words
+    for read in ("memories.db", *([] if spoil else ["the hourly copy of memories.db"])):
+        said = f"SQLite's recovery program did not finish reading {read} (it was ended by signal 9)"
+        assert f"{said}, so the damaged file may hold more than was read." in words
+
+
+def test_a_salvage_whose_last_step_fails_is_not_asked_again(persona, starts, _no_real_stop, monkeypatch):
+    _pair(persona)
+    _bad_index(persona / "hebbian.db", "idx_hebbian_a")
+    _write_note(persona)
+    real, failures = damage_note.remove_note, [PermissionError("held")]
+
+    def remove(folder):
+        if failures:
+            raise failures.pop()
+        real(folder)
+
+    monkeypatch.setattr(damage_note, "remove_note", remove)
+
+    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1), lambda: None))
+
+    assert _note(persona) is None and starts == ["bob"]
+    assert _actions(persona, "salvage_offered") == sorted(PAIR) and len(_kept(persona, "memories.db")) == 1
 
 
 @pytest.mark.parametrize("reading", READINGS)
