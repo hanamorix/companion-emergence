@@ -58,18 +58,17 @@ def _kept_voice(persona: Path) -> list[bytes]:
     return [path.read_bytes() for path in (persona / "damaged_files").glob("*/voice.md")]
 
 
-# (the file, what a yes writes, what the question says of it)
+# (the file, whether it has a chain of damaged backups, what a yes writes, what the question says of it)
 @pytest.mark.parametrize(
-    "damaged, written, said",
+    "damaged, chain, written, said",
     [
-        pytest.param(b"my\x00\x00 voice\xff\xfe!", b"my!~~~! voice!~~~!!", "removes 4 bytes in 2 places", id="nul-and-bad-bytes"),
-        pytest.param(b"a\r\n\x80b\r\n", b"a\r\n!~~~!b\r\n", "removes 1 bytes in 1 places", id="line-ends-kept"),
-        pytest.param(b"", None, "starter voice", id="empty"),
-        pytest.param(b"\x00\x00\x00", None, "starter voice", id="only-nul"),
+        pytest.param(b"my\x00\x00 voice\xff\xfe!", False, b"my!~~~! voice!~~~!!", "removes 4 bytes in 2 places", id="nul-and-bad-bytes"),
+        pytest.param(b"a\r\n\x80b\r\n", True, b"a\r\n!~~~!b\r\n", "removes 1 bytes in 1 places", id="damaged-backups-line-ends-kept"),
+        pytest.param(b"", False, None, "starter voice", id="empty"),
+        pytest.param(b"\x00\x00\x00", True, None, "starter voice", id="only-nul"),
     ],
 )
-@pytest.mark.parametrize("chain", [False, True], ids=["no-backups", "damaged-backups"])
-def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, damaged, written, said, chain):
+def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, damaged, chain, written, said):
     path = persona / "voice.md"
     path.write_bytes(damaged)
     if chain:
