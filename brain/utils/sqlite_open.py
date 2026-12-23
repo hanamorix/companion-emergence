@@ -1953,11 +1953,10 @@ def _read_into(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for sql in [*tables.values(), *virtual.values()]:
         _create(dst, sql)
     for name, sql in tables.items():
-        # NOT INDEXED: an index that holds every column must not be read in the table's place, it may be what is damaged.
         if "WITHOUT ROWID" in sql.upper():
-            _copy_rows(src, dst, f"SELECT * FROM {_quoted(name)} NOT INDEXED", name)  # noqa: S608
+            _copy_rows(src, dst, f"SELECT * FROM {_quoted(name)}", name)  # noqa: S608
         else:  # the rowid goes along: the search index and the emotion state go by it
-            _copy_rows(src, dst, f"SELECT rowid, * FROM {_quoted(name)} NOT INDEXED", name, first="rowid")  # noqa: S608
+            _copy_rows(src, dst, f"SELECT rowid, * FROM {_quoted(name)}", name, first="rowid")  # noqa: S608
     for name, sql in virtual.items():
         lowered = sql.lower()
         if "fts5vocab" in lowered:  # a view of another index, with no rows of its own

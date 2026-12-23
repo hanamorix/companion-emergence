@@ -131,6 +131,7 @@ def _half(db: Path) -> None:
     os.truncate(db, db.stat().st_size // 2)
 
 
+@pytest.mark.large_grid(reason="A-51: each of the four damage patterns with each of the two readings", ids=8)
 @pytest.mark.parametrize("reading", READINGS)
 @pytest.mark.parametrize(
     "damage", [_index_garbage, _table_page, _header17, _half], ids=["index", "table-page", "header", "half"]
@@ -165,12 +166,17 @@ def test_the_rows_that_come_back_are_the_original_s(tmp_path, monkeypatch, damag
         pytest.param("not-a-program", id="will-not-start"),
         pytest.param(sys.executable, id="exits-with-an-error"),
         pytest.param("timeout", id="time-limit", marks=_HAS_PROGRAM),
+        pytest.param("page-cap", id="page-cap", marks=_HAS_PROGRAM),
     ],
 )
 def test_a_program_that_cannot_be_used_leaves_python_s_reading(tmp_path, monkeypatch, program):
     if program == "timeout":
         program = SQLITE3
         monkeypatch.setattr(dev_constants, "SALVAGE_PROGRAM_TIMEOUT_S", 0.0)
+    elif program == "page-cap":  # it stops part way, with some rows already written
+        program = SQLITE3
+        monkeypatch.setattr(dev_constants, "SALVAGE_PROGRAM_CAP_MULTIPLE", 0)
+        monkeypatch.setattr(dev_constants, "SALVAGE_PROGRAM_CAP_FLOOR_BYTES", 16 * 4096)
     elif program == "not-a-program":
         program = tmp_path / "sqlite3"
         program.write_text("no program", encoding="utf-8")
@@ -304,7 +310,8 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
     original = _content(persona)
     _run(  # rows that damage altered: a link to no memory, and weights outside the range
         persona / "hebbian.db",
-        "INSERT INTO hebbian_edges (memory_a, memory_b, weight) VALUES ('gone', 'zz', 1.0)",
+        "INSERT INTO hebbian_edges (memory_a, memory_b, weight) SELECT 'gone', memory_b, 1.0 FROM hebbian_edges LIMIT 1",
+        "INSERT INTO hebbian_edges (memory_a, memory_b, weight) SELECT memory_a, 'zz', 1.0 FROM hebbian_edges LIMIT 1",
         "UPDATE hebbian_edges SET weight = 99 WHERE rowid = 1",
         "UPDATE hebbian_edges SET weight = -3 WHERE rowid = 2",
         "UPDATE hebbian_edges SET weight = 'junk' WHERE rowid = 3",
@@ -336,6 +343,8 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
     assert [p.name for p in persona.glob("question_request*")] == [other.name]
     assert _content(persona) == (original[0], wanted)
     assert [_kept(persona, name)[0].read_bytes() for name in PAIR] == [before[name] for name in PAIR]
+    # no log is replayed: both are kept aside, to be made anew
+    assert all(_kept(persona, f"change_log/{name}_changes.db") for name in ("memories", "hebbian"))
     assert not (persona / dev_constants.SALVAGE_DIRNAME).exists()
     assert _actions(persona, "salvage_offered") == _actions(persona, "salvage_agreed") == sorted(PAIR)
     record = json.loads((persona / dev_constants.DB_PAIR_RECORD_FILENAME).read_text(encoding="utf-8"))
