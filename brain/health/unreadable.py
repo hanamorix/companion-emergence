@@ -34,7 +34,9 @@ Accepted edges of the replace offer (#838 6.5, P4):
 * a file of no persona (the home's) is never on the list: the settings file keeps its own notice and question
   (``brain.tunables``), whose answer comes through the same answer files, and where another home file's kept copy would go is
   not settled;
-* the link key has no second copy yet, so it is never asked about;
+* the link key's one valid copy is its second file (``identity.sibling_path``, 9.3), never a ``.bakN``, and not one the
+  fingerprint record names another key than; a yes writes it back in the key's own write order. That second file and the fingerprint record are reported and never moved: with the record or the
+  second copy moved aside while the key is gone, a new key could be made without a yes;
 * a database another program only holds is not one that cannot be read.
 """
 
@@ -63,6 +65,7 @@ from brain.health.integrity_retry import TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
 from brain.health.json_io import BadContentError, Recovery, parse_json_bytes, read_json
 from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
+from brain.kindled_link import identity as link_identity
 from brain.paths import get_home
 from brain.utils import toml_io
 from brain.utils.atomic_write import save_bytes_atomic
@@ -121,6 +124,9 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             # the tuned judge's pointer: moved aside it would read as absent, and the judge clean-ups then delete every
             # stored checkpoint (3.10)
             "models/relevance_judge/current",
+            # the link key's second copy and its fingerprint record (9.3): the key's load writes them
+            "kindled_link/identity_ed25519.copy.key",
+            "kindled_link/identity_fingerprint.json",
             # which conversation follows a rolled one: it has no backup and nothing can rebuild it; moved aside, a client
             # still holding the old id would no longer be sent on
             "active_conversations/*.rolled_to",
@@ -708,6 +714,8 @@ def _newest_valid_backup(persona_dir: Path, path: Path) -> tuple[bytes, AnomalyA
         relative = None  # a file of no persona (the home's ``tunables.toml``) has no daily copy
     else:
         chain.append((persona_dir / dev_constants.BACKUPS_DIRNAME / relative, "restored_from_copy"))
+    if path.suffix == ".key":  # the link key: its second copy is the only one (9.3)
+        chain = [(link_identity.sibling_path(path), "restored_from_copy")]
     for copy, action in chain:
         found = stat_path(copy)
         if found is None:
@@ -743,6 +751,9 @@ def _valid(path: Path, data: bytes) -> bool:
     if _ZIPS.get(path.parent.name) == dev_constants.UPLOADS_BACKUP_ZIP:  # an upload is named by its content
         return hashlib.sha256(data).hexdigest() == name_sha(path)
     try:
+        if name.endswith(".key"):
+            link_identity.check_key(data)
+            return link_identity.matches_record(path, data)  # 32 bytes of the right length may still be another key
         if name.endswith(".md"):
             return "\x00" not in data.decode("utf-8")
         if name.endswith(".gz"):
@@ -829,7 +840,10 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
         kept = link_aside(path, persona_dir, stamp)  # the unreadable bytes stay, and the live path is never absent
         if _changed(path, before.key):
             return _CHANGED
-        save_bytes_atomic(path, data, mode=mode)
+        if path.suffix == ".key":
+            link_identity.write_key(path, data)  # the key's own write order, under the lock held here (6.5 item 6)
+        else:
+            save_bytes_atomic(path, data, mode=mode)
         replaced = True
     except OSError as exc:
         return None, path, exc

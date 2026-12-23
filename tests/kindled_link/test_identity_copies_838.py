@@ -1,0 +1,302 @@
+"""The link key's second copy, fingerprint record and load check (#838 spec 9.3, A-30). Every key here is made by the test."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import stat
+import threading
+from pathlib import Path
+
+import pytest
+
+from brain.health import question_notice, unreadable
+from brain.kindled_link.identity import KindledIdentity
+from brain.utils.file_lock import file_lock
+from tests.unit.brain.health.test_unreadable_838 import Locked
+
+# three private keys, each of one printable byte, so that a leak into a row or a log is easy to see
+A, B, C = b"A" * 32, b"Q" * 32, b"Z" * 32
+BAD = b"A" * 31
+KEY = "kindled_link/identity_ed25519.key"
+SIB = "kindled_link/identity_ed25519.copy.key"
+REC = "kindled_link/identity_fingerprint.json"
+posix = os.name != "nt"
+
+
+def _id(raw: bytes) -> str:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    return KindledIdentity(Ed25519PrivateKey.from_private_bytes(raw)).key_id
+
+
+@pytest.fixture
+def persona(tmp_path, monkeypatch) -> Path:
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    folder = tmp_path / "personas" / "bob"
+    folder.mkdir(parents=True)
+    return folder
+
+
+@pytest.fixture
+def locked(monkeypatch) -> Locked:
+    return Locked(monkeypatch)
+
+
+def _plant(persona: Path, key: bytes | None, sib: bytes | None, rec: str | None) -> None:
+    (persona / "kindled_link").mkdir(exist_ok=True)
+    for rel, data in ((KEY, key), (SIB, sib)):
+        if data is not None:
+            (persona / rel).write_bytes(data)
+            os.chmod(persona / rel, 0o644)  # a hand-restored copy: what is kept aside must still be owner-only
+    if rec is not None:
+        record = {"fingerprint": _id(rec) if isinstance(rec, bytes) else rec}
+        (persona / REC).write_text(json.dumps(record), encoding="utf-8")
+
+
+def _bytes(path: Path) -> bytes | None:
+    return path.read_bytes() if path.exists() else None
+
+
+def _record(persona: Path) -> str | None:
+    path = persona / REC
+    return json.loads(path.read_text(encoding="utf-8"))["fingerprint"] if path.exists() else None
+
+
+def _rows(persona: Path) -> list[tuple[str, str, str]]:
+    log = persona / "heartbeats.log.jsonl"
+    if not log.exists():
+        return []
+    return [
+        (a["file"], a["kind"], a["action"])
+        for line in log.read_text(encoding="utf-8").splitlines()
+        for a in json.loads(line)["anomalies"]
+    ]
+
+
+def _kept(persona: Path) -> dict[str, bytes]:
+    found = sorted((persona / "damaged_files").glob("*/kindled_link/*"))
+    if posix:
+        assert [stat.S_IMODE(p.stat().st_mode) for p in found] == [0o600] * len(found)
+    return {p.name.split(".key")[0] + ".key": p.read_bytes() for p in found}
+
+
+def _assert_no_key_bytes(persona: Path, caplog) -> None:
+    log = persona / "heartbeats.log.jsonl"
+    said = caplog.text + (log.read_text(encoding="utf-8") if log.exists() else "")
+    for raw in (A, B, C):
+        assert raw[:8].decode() not in said
+        assert raw[:8].hex() not in said
+
+
+KEY_NAME, SIB_NAME, REC_NAME = (Path(p).name for p in (KEY, SIB, REC))
+RESTORED = "key_restored"
+STUCK = "alarmed_unrecoverable"
+
+
+# start: key, sibling, record (the key whose fingerprint it names, or other text). End: the key used, what was kept aside, rows.
+@pytest.mark.parametrize(
+    "key, sib, rec, used, kept, rows",
+    [
+        pytest.param(A, A, A, A, {}, [], id="all-agree"),
+        pytest.param(A, A, None, A, {}, [], id="record-missing"),
+        pytest.param(A, A, "kid_other", A, {}, [(REC_NAME, RESTORED)], id="record-names-neither-of-equal"),
+        pytest.param(A, None, None, A, {}, [(SIB_NAME, RESTORED)], id="existing-install"),
+        pytest.param(BAD, A, A, A, {KEY_NAME: BAD}, [(KEY_NAME, RESTORED)], id="key-damaged"),
+        pytest.param(BAD, A, None, A, {KEY_NAME: BAD}, [(KEY_NAME, RESTORED)], id="key-damaged-no-record"),
+        pytest.param(None, A, A, A, {}, [(KEY_NAME, RESTORED)], id="key-missing"),
+        pytest.param(A, BAD, A, A, {SIB_NAME: BAD}, [(SIB_NAME, RESTORED)], id="sibling-damaged"),
+        pytest.param(B, A, A, A, {KEY_NAME: B}, [(KEY_NAME, RESTORED)], id="stopped-between-key-and-sibling-or-flipped-key"),
+        pytest.param(A, B, A, A, {SIB_NAME: B}, [(SIB_NAME, RESTORED)], id="flipped-sibling"),
+        pytest.param(B, B, A, B, {}, [(REC_NAME, RESTORED)], id="stopped-between-sibling-and-record"),
+        pytest.param(A, B, None, A, {}, [(KEY_NAME, STUCK)], id="differ-record-missing"),
+        pytest.param(A, B, "kid_other", A, {}, [(KEY_NAME, STUCK)], id="differ-record-names-neither"),
+    ],
+)
+def test_load_check(persona, caplog, key, sib, rec, used, kept, rows):
+    caplog.set_level(logging.DEBUG)
+    _plant(persona, key, sib, rec)
+    (persona / f"{KEY}.bak1").write_bytes(C)  # the key keeps no chain: a hand-made backup, newer than the rest, is not used
+
+    for _ in range(2):  # the second load finds nothing more to do, and a state that stays is not written again
+        assert KindledIdentity.load_or_create(persona).key_id == _id(used)
+
+    assert _kept(persona) == kept
+    assert _rows(persona) == [(name, "key_invalid", action) for name, action in rows]
+    decided = not (rows and rows[0][1] == STUCK)
+    assert _bytes(persona / KEY) == (used if decided else key)
+    assert _bytes(persona / SIB) == (used if decided else sib)
+    assert _record(persona) == (_id(used) if decided else (None if rec is None else "kid_other"))
+    _assert_no_key_bytes(persona, caplog)
+
+
+@pytest.mark.parametrize(
+    "key, sib, rec",
+    [
+        pytest.param(BAD, BAD, None, id="both-damaged"),
+        pytest.param(BAD, None, None, id="key-damaged-no-sibling"),
+        pytest.param(None, BAD, None, id="key-missing-sibling-damaged"),
+        pytest.param(None, None, A, id="only-the-record-is-left"),
+    ],
+)
+def test_no_usable_copy_raises_and_makes_no_key(persona, caplog, key, sib, rec):
+    _plant(persona, key, sib, rec)
+
+    with pytest.raises((ValueError, OSError)):
+        KindledIdentity.load_or_create(persona)
+
+    assert (_bytes(persona / KEY), _bytes(persona / SIB)) == (key, sib)
+    assert _record(persona) == (None if rec is None else _id(rec))
+    assert _rows(persona) == [(KEY_NAME, "key_invalid", STUCK)]
+    _assert_no_key_bytes(persona, caplog)
+
+
+@pytest.mark.parametrize("write", ["create", "rotate"])
+def test_every_key_write_writes_the_copy_and_the_record(persona, write):
+    used = KindledIdentity.load_or_create(persona)
+    if write == "rotate":
+        used, _old = KindledIdentity.rotate(persona)
+
+    assert (persona / SIB).read_bytes() == (persona / KEY).read_bytes()
+    assert _record(persona) == used.key_id
+    if posix:
+        assert [stat.S_IMODE((persona / p).stat().st_mode) for p in (KEY, SIB)] == [0o600, 0o600]
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [pytest.param([SIB], id="sibling"), pytest.param([REC], id="record"), pytest.param([SIB, REC], id="both")],
+)
+def test_a_failed_copy_or_record_write_does_not_undo_a_rotation(persona, monkeypatch, failing):
+    KindledIdentity.load_or_create(persona)
+    real, names = os.replace, [Path(p).name for p in failing]
+
+    def replace(src, dst):
+        if Path(dst).name in names:
+            raise OSError(28, "disk full")
+        return real(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace)
+        new, _old = KindledIdentity.rotate(persona)
+
+    assert {(name, "io_fault", STUCK) for name in names} <= set(_rows(persona))
+    assert KindledIdentity.load_or_create(persona).key_id == new.key_id
+    assert (persona / SIB).read_bytes() == (persona / KEY).read_bytes()
+    assert _record(persona) == new.key_id
+
+
+@pytest.mark.parametrize(
+    "key, sib, rec, loads",
+    [
+        pytest.param(BAD, A, A, False, id="the-key-cannot-be-replaced"),
+        pytest.param(B, A, A, False, id="the-wrong-key-cannot-be-replaced"),
+        pytest.param(A, BAD, A, True, id="the-sibling-cannot-be-replaced"),
+    ],
+)
+def test_a_copy_that_cannot_be_kept_aside_is_not_replaced(persona, key, sib, rec, loads):
+    _plant(persona, key, sib, rec)
+    (persona / "damaged_files").write_bytes(b"in the way")
+
+    if loads:
+        assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+    else:
+        with pytest.raises(OSError):
+            KindledIdentity.load_or_create(persona)
+
+    assert ((persona / KEY).read_bytes(), (persona / SIB).read_bytes()) == (key, sib)
+
+
+@pytest.mark.parametrize(
+    "key, loads",
+    [pytest.param(A, True, id="key-there"), pytest.param(None, False, id="key-missing")],
+)
+def test_an_unreadable_sibling_is_neither_rewritten_nor_moved(persona, locked, key, loads):
+    _plant(persona, key, B, A)
+    locked.lock(persona / SIB)
+
+    if loads:
+        assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+    else:
+        with pytest.raises(OSError):
+            KindledIdentity.load_or_create(persona)
+    unreadable.run_unreadable_pass(persona)
+
+    assert (persona / SIB).exists() and not (persona / "damaged_files").exists()
+    assert _bytes(persona / KEY) == key
+    assert (SIB_NAME, "io_fault", STUCK) in _rows(persona)
+
+
+def test_an_unreadable_record_leaves_two_differing_copies(persona, locked):
+    _plant(persona, A, B, B)
+    locked.lock(persona / REC)
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+    unreadable.run_unreadable_pass(persona)  # moved aside, the record would no longer stand in the way of a new key
+
+    assert ((persona / KEY).read_bytes(), (persona / SIB).read_bytes()) == (A, B)
+    assert (persona / REC).exists() and not (persona / "damaged_files").exists()
+    assert (KEY_NAME, "key_invalid", STUCK) in _rows(persona)
+
+
+def test_a_key_folder_linked_out_of_the_persona_folder_is_not_repaired(persona, requires_symlinks):
+    outside = persona.parent.parent / "elsewhere"
+    outside.mkdir()
+    (persona / "kindled_link").symlink_to(outside, target_is_directory=True)
+    _plant(persona, BAD, A, A)  # no copy of what would be replaced could be kept
+
+    with pytest.raises(OSError):
+        KindledIdentity.load_or_create(persona)
+
+    assert ((persona / KEY).read_bytes(), (persona / SIB).read_bytes()) == (BAD, A)
+
+
+def test_a_load_waits_for_the_keys_lock(persona):
+    _plant(persona, A, None, None)
+    done = threading.Event()
+
+    def load() -> None:
+        KindledIdentity.load_or_create(persona)
+        done.set()
+
+    with file_lock(persona / KEY):
+        thread = threading.Thread(target=load)
+        thread.start()
+        assert not done.wait(0.3)
+        assert not (persona / SIB).exists()
+    thread.join(10)
+
+    assert done.is_set() and (persona / SIB).exists()
+
+
+def test_a_second_copy_the_record_does_not_name_is_not_offered(persona, locked):
+    _plant(persona, A, B, A)
+    locked.lock(persona / KEY)
+    with pytest.raises(OSError):
+        KindledIdentity.load_or_create(persona)
+
+    unreadable.run_unreadable_pass(persona)
+
+    assert question_notice.read(persona)["files"][KEY]["state"] == question_notice.FOUND_ONCE
+    assert (persona / SIB).read_bytes() == B and _record(persona) == _id(A)
+
+
+def test_an_unreadable_key_is_offered_its_second_copy_and_a_yes_puts_it_back(persona, locked):
+    _plant(persona, A, A, A)
+    (persona / f"{KEY}.bak1").write_bytes(C)  # the key keeps no chain: a hand-made one is not used
+    locked.lock(persona / KEY)
+    with pytest.raises(OSError):
+        KindledIdentity.load_or_create(persona)
+
+    unreadable.run_unreadable_pass(persona)
+    assert question_notice.read(persona)["files"][KEY]["state"] == question_notice.ASK
+    answer = persona / "question_request_0000000000001.json"
+    answer.write_text(json.dumps({"question": "replace", "answer": "yes", "files": [KEY]}), encoding="utf-8")
+    unreadable.answer_requests(persona)
+
+    locked.unlock()  # the kept copy is a second name of the file that could not be read
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+    assert question_notice.read(persona)["files"] == {}
+    assert _kept(persona) == {KEY_NAME: A}
+    if posix:
+        assert stat.S_IMODE((persona / KEY).stat().st_mode) == 0o600
