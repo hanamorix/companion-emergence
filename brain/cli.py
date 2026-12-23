@@ -30,6 +30,7 @@ from brain.engines.dream import DreamEngine
 from brain.engines.heartbeat import HeartbeatConfig, HeartbeatEngine
 from brain.engines.reflex import ReflexEngine
 from brain.engines.research import ResearchEngine
+from brain.health import question_notice
 from brain.health.alarm import compute_pending_alarms
 from brain.health.json_io import (
     DamagedRead,
@@ -145,7 +146,8 @@ def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[ar
             return handler(args)
         persona_dir = get_persona_dir(args.persona)
         args.dry_reads = DryRunReads(persona_dir)
-        code = handler(args)
+        with question_notice.muted():  # a dry run writes nothing, so it notes no unreadable file either
+            code = handler(args)
         offer_dry_run_repairs(args.dry_reads, persona_dir)
         return code
 

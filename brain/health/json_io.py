@@ -87,13 +87,13 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, NoReturn
 
 from brain import dev_constants
+from brain.health import question_notice
 from brain.health.anomaly import BrainAnomaly
 from brain.health.jsonl_reader import (
     JsonlLineError,
     _parse_lines,
     classify_line,
 )
-from brain.utils import unreadable_marks
 from brain.utils.atomic_write import (
     BadContentError,
     FileContent,
@@ -296,7 +296,7 @@ def _write_row(root: Path | None, anomaly: BrainAnomaly, *, failure_of: Path | N
 def _io_fault(path: Path, exc: BaseException, root: Path | None) -> JsonFileError:
     """Report ``path`` as a file that could not be read (a throttled alarm-log row when ``root`` holds it) and return the
     ``JsonFileError`` the caller raises (or ignores, under ``Recovery.DEFAULT``)."""
-    unreadable_marks.note(path)
+    question_notice.note(path, root)
     _write_row(
         root,
         BrainAnomaly(
@@ -855,7 +855,7 @@ def _walk(path: Path, kind: _Kind) -> JsonWalk:
             found = True
             if source == "main":
                 main = "unreadable"
-                unreadable_marks.note(candidate)  # read once more by the maintenance pass (spec 2.3)
+                question_notice.note(candidate)  # read once more by a later look (spec 2.3)
             _report(candidate, "io", exc, "read-only walk: trying the next copy")
             continue
         found = True
@@ -973,7 +973,8 @@ def _read_dry(
 ) -> JsonRead:
     """A read that writes nothing: the walk's answer (#838 S5Q5, B11 Q2). A present main that was not usable is recorded in
     ``reads`` (never a missing one: a missing file is not damage). Nothing is kept aside, rotated or reported to the alarm log."""
-    walk = _walk(path, kind)
+    with question_notice.muted():
+        walk = _walk(path, kind)
     if walk.main in ("damaged", "unreadable"):
         reads.record(path, walk.main, walk.source, repair if walk.main == "damaged" else None, heals=heals)
     if walk.source is not None:
@@ -1471,7 +1472,7 @@ def iter_jsonl(
 
 
 def _io_stop(path: Path, exc: BaseException, recover: Recovery) -> Iterator[dict]:
-    unreadable_marks.note(path)  # the maintenance pass reads it once more (spec 2.3); a damaged gzip stream reads and is dropped
+    question_notice.note(path)  # a later look reads it once more (spec 2.3); a damaged gzip stream reads and is dropped
     if recover is Recovery.RAISE:
         raise JsonFileError(path, "io", _short(exc)) from exc
     _report(path, "io", exc, "stopped reading; returning what was read")
@@ -1784,7 +1785,7 @@ def read_jsonl_tail(
     except FileNotFoundError:
         return []
     except _JSONL_IO_ERRORS as exc:
-        unreadable_marks.note(path)
+        question_notice.note(path)
         if recover is Recovery.RAISE:
             raise JsonFileError(path, "io", _short(exc)) from exc
         _report(path, "io", exc, "returning no records")

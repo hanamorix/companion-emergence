@@ -26,14 +26,7 @@ from brain.health.unreadable import queue_leftovers, run_unreadable_pass
 from brain.memory import pending as pending_module
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
-from brain.utils import damaged_files, file_ops, unreadable_marks
-
-
-@pytest.fixture(autouse=True)
-def _clean_marks():
-    yield
-    for path in unreadable_marks.noted():
-        unreadable_marks.forget(path)
+from brain.utils import damaged_files, file_ops
 
 
 class Faults:

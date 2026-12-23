@@ -870,7 +870,8 @@ def test_cmd_start_rotates_the_bridge_log_before_handing_the_lock_on(
     monkeypatch.setattr("subprocess.Popen", stop_at_spawn)
     with pytest.raises(_StopAtSpawnError):
         daemon.cmd_start(_args("nell"))
-    assert order == ["rotate", "release"]
+    # the first release is the look at the question notice, before the start's own hold of the lock
+    assert order == ["release", "rotate", "release"]
 
 
 def test_a_failed_rotation_never_blocks_a_start(

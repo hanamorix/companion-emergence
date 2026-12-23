@@ -18,7 +18,7 @@ from brain.initiate import emit
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import SemanticContext
-from brain.utils import damaged_files, unreadable_marks
+from brain.utils import damaged_files
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run
 
 OLD_TIME = datetime(2020, 1, 1, tzinfo=UTC)
@@ -28,8 +28,6 @@ OLD_TIME = datetime(2020, 1, 1, tzinfo=UTC)
 def _setup(monkeypatch):
     monkeypatch.setattr("brain.initiate.review.reflection_run", _promote_all_reflection_run)
     yield
-    for path in unreadable_marks.noted():
-        unreadable_marks.forget(path)
 
 
 @pytest.fixture

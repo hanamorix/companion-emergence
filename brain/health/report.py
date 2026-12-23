@@ -27,9 +27,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from brain import dev_constants
+from brain.health import question_notice
 from brain.health.anomaly import LEGAL_PAIRS, BrainAnomaly
 from brain.health.json_io import Nonfinite, _short_detail, append_jsonl
-from brain.utils import unreadable_marks
 from brain.utils.log_throttle import due_throttled, warn_throttled
 from brain.utils.time import iso_utc
 
@@ -121,9 +121,9 @@ def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: 
     ``note`` says what follows from the fault. It stands ahead of the error in the detail, so the cut never takes it, and its row
     is throttled on its own, so another reporter's earlier row of the same file does not swallow it.
 
-    The path is also noted for the maintenance pass's second read (``brain.health.unreadable``, spec 2.3).
+    The path is also noted in the question notice for a later look's second read (``brain.health.unreadable``, spec 2.3).
     """
-    unreadable_marks.note(path)
+    question_notice.note(path, persona_dir)
     return report_anomaly(
         persona_dir,
         BrainAnomaly(

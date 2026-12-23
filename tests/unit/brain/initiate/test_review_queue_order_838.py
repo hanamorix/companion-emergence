@@ -18,7 +18,7 @@ from brain.initiate.compose import DecisionResult
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.reflection import DDecision, DReflectionResult
 from brain.initiate.schemas import SemanticContext
-from brain.utils import damaged_files, log_throttle, unreadable_marks
+from brain.utils import damaged_files, log_throttle
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run
 
 
@@ -30,8 +30,6 @@ def _setup(monkeypatch):
     monkeypatch.setattr(review, "compose_subject", lambda *_a, **_k: "subject")
     monkeypatch.setattr(review, "compose_tone", lambda *_a, **_k: "body")
     yield
-    for path in unreadable_marks.noted():
-        unreadable_marks.forget(path)
 
 
 @pytest.fixture
