@@ -20,6 +20,7 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.health.anomaly import BrainIntegrityError
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.utils.file_lock import file_lock
 from brain.utils.sqlite_open import (
     OpenProfile,
@@ -81,7 +82,7 @@ def _merge_legacy(live: Path, legacy: Path) -> None:
             look_before_connect(legacy, "works merge")  # _copy_rows connects to it by ATTACH
             _copy_rows(live, legacy)
             _retire(legacy)
-    except (sqlite3.Error, OSError, WorksMergeCheckError, BrainIntegrityError) as exc:
+    except (*DATABASE_FAULTS, OSError, WorksMergeCheckError, BrainIntegrityError) as exc:
         _FAILED.add(str(legacy))
         warnings.warn(
             f"works_db_path: could not merge {legacy} into {live}; the old file is left in place ({exc})",

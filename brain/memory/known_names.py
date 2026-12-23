@@ -86,6 +86,7 @@ from typing import Literal
 
 from brain import dev_constants
 from brain.health.anomaly import BrainIntegrityError
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory.name_rules import (
     WORD_RE,
     followed_by_apostrophe_t,
@@ -538,7 +539,7 @@ def _read_rows(path: Path) -> KnownNames:
         if "no such table" in str(exc).lower():
             return EMPTY
         raise _TransientError(str(exc), busy=sqlite_open.is_lock_error(exc)) from exc
-    except (sqlite3.DatabaseError, BrainIntegrityError) as exc:  # the second: the shared open refused it as damaged
+    except (*DATABASE_FAULTS, BrainIntegrityError) as exc:  # the last: the shared open refused it as damaged
         logger.warning(
             "known names: %s is not a readable database (%s); reading as empty", path, exc
         )

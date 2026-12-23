@@ -431,8 +431,7 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
             conn.commit()
     except ReplayImpossibleError as exc:  # json-io: ok -- #838 spec 8.7: the restore reports the reason
         return str(exc)
-    # the layout step, a row or a commit (the second: SQLite's error text quotes a damaged file's bytes, so it is damage)
-    except (sqlite3.Error, UnicodeDecodeError) as exc:  # json-io: ok -- #838 spec 8.7: reported as above
+    except integrity_retry.DATABASE_FAULTS as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; as above
         if is_not_the_files_fault(exc):
             raise
         return f"the change log cannot be applied: {exc}"
@@ -497,7 +496,7 @@ def put_back_rebuildable(persona_dir: Path) -> None:
             if _is_broken(db):
                 _put_back(persona_dir, name)
             end_put_back_refusal(db)
-        except (OSError, sqlite3.Error, BrainIntegrityError) as exc:
+        except (OSError, *integrity_retry.DATABASE_FAULTS, BrainIntegrityError) as exc:
             logger.warning("could not put back %s of %s (%s)", name, persona_dir.name, exc)
             report_io_fault(persona_dir, db, exc, file=name)
 

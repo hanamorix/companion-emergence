@@ -577,7 +577,7 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
                     return False
                 logger.warning("rebuilding the indexes of %s: %s", db_path, found.detail)
                 reindex(conn)
-    except (sqlite3.Error, UnicodeDecodeError) as exc:  # the second: SQLite's error text quotes a damaged file's bytes
+    except integrity_retry.DATABASE_FAULTS as exc:
         if not is_not_the_files_fault(exc):
             logger.warning("could not rebuild the indexes of %s (%s)", db_path, exc)
             return False
@@ -719,7 +719,7 @@ def _dry_run_refusal(
             if not integrity_retry.is_damage(exc):  # held, or a disk fault: nothing was started
                 raise OSError(errno.EIO, exc.detail) from exc
             return False
-        except sqlite3.Error as exc:
+        except integrity_retry.DATABASE_FAULTS as exc:
             raise OSError(errno.EIO, str(exc)) from exc
         return True
 
@@ -891,7 +891,7 @@ def _schema_version(conn: sqlite3.Connection) -> int | None:
     """The database's schema version, None when it cannot be read (the second look then reads the layout itself)."""
     try:
         return conn.execute("PRAGMA main.schema_version").fetchone()[0]
-    except sqlite3.DatabaseError:
+    except integrity_retry.DATABASE_FAULTS:
         return None
 
 
@@ -958,7 +958,7 @@ def _report_unrecorded(db_path: Path, faulty: Path, exc: BaseException) -> None:
     report_io_fault(db_path.parent, faulty, exc, file=_reported_name(db_path.parent, faulty))
 
 
-def _report_database(db_path: Path, exc: sqlite3.Error, effect: str) -> None:
+def _report_database(db_path: Path, exc: Exception, effect: str) -> None:
     """The DATABASE could not be used at the open: one throttled warning, and an alarm-log row unless it was only held (build
     answer B28)."""
     from brain.health.report import report_io_fault
@@ -982,7 +982,7 @@ def _detach_log(conn: sqlite3.Connection) -> None:
     if _attached_log(conn) is not None and not conn.in_transaction:
         try:
             conn.execute(f"DETACH DATABASE {_LOG_SCHEMA}")
-        except sqlite3.Error:
+        except integrity_retry.DATABASE_FAULTS:
             logger.debug("could not detach the unusable change log", exc_info=True)
 
 
@@ -1014,9 +1014,9 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
             except sqlite3.OperationalError:
                 pass  # another connection holds it; the mode is a property of the file and a later open sets it
             return
-        except (sqlite3.Error, OSError) as exc:
+        except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
             _detach_log(conn)
-            if may_move and isinstance(exc, sqlite3.Error) and integrity_retry.is_damage(exc):
+            if may_move and isinstance(exc, integrity_retry.DATABASE_FAULTS) and integrity_retry.is_damage(exc):
                 # Accepted edge (spec 8.4, build answer B41): another process that still holds the old log goes on writing into
                 # the moved file and cannot notice. It takes damage to the log at a place that that other process's writes do
                 # not touch, and then damage to the database before a good copy that holds those writes is made; the gap comes
@@ -1035,7 +1035,7 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
             return
 
 
-def _log_lock_fault(conn: sqlite3.Connection) -> sqlite3.Error | None:
+def _log_lock_fault(conn: sqlite3.Connection) -> Exception | None:
     """Take the attached log's write lock ALONE, with the usual wait, and give it back; the error when it cannot be had. A
     ``BEGIN IMMEDIATE`` would lock the database too, so its error would not say which of the two is held."""
     try:
@@ -1044,7 +1044,7 @@ def _log_lock_fault(conn: sqlite3.Connection) -> sqlite3.Error | None:
             conn.execute(f"PRAGMA {_LOG_SCHEMA}.user_version = 0")
         finally:
             conn.rollback()
-    except sqlite3.Error as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         return exc
     return None
 
@@ -1064,7 +1064,7 @@ def _start_change_recording(
     try:
         # reads the schema, so a file that is no database, or one held against readers, fails here
         conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_RECORDING_MARK} (x)")
-    except sqlite3.DatabaseError as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         _report_database(db_path, exc, "the open fails")
         raise
     _attach_log(conn, db_path, move_unusable=dry_reads is None)
@@ -1171,7 +1171,7 @@ def _install_change_recording(conn: sqlite3.Connection, db_path: Path, *, dry_re
             _create_counter(conn)
             if detached:
                 _attach_log(conn, db_path)
-    except sqlite3.Error as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         if _has_recording_triggers(conn):
             _report_database(db_path, exc, "the triggers already there stay")
             return
@@ -1187,7 +1187,7 @@ def _install_change_recording(conn: sqlite3.Connection, db_path: Path, *, dry_re
             layout_ids = _prepare_log(conn, log_path.stem, f"{db_path.stem}_layouts", tables)
             # Read the log first: a write that lands between the two reads can then only raise the counter.
             ahead = _log_high_water(conn, log_path.stem) > _database_counter(conn)
-        except (sqlite3.Error, OSError) as exc:
+        except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
             layout_ids = None
             # preparing the log locks the database too: a lock with the log free is the database's. The usual wait has just
             # been spent, so this only asks whether the log is held now
@@ -1435,7 +1435,7 @@ def _compare_change_counter(
         if _attached_log(conn) is not None:
             try:
                 log = _log_high_water(conn, log_path.stem)  # before the counter: a write in between cannot look like "ahead"
-            except sqlite3.Error as exc:
+            except integrity_retry.DATABASE_FAULTS as exc:
                 _report_unrecorded(db_path, log_path, exc)
                 _detach_log(conn)
         return _finding(_database_counter(conn), log, copy)
@@ -1456,7 +1456,7 @@ def _compare_change_counter(
         finally:
             if conn.in_transaction:
                 conn.rollback()
-    except sqlite3.Error:
+    except integrity_retry.DATABASE_FAULTS:
         logger.debug("could not compare %s with its change log", db_path, exc_info=True)
         return None
     except OSError as exc:  # the pair record cannot be looked at or read: no compare, and the open goes on
@@ -1562,7 +1562,7 @@ def clear_change_log(db_path: str | Path, up_to: int) -> None:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
                 return
             _clear_in_slices(conn, log, up_to)
-    except (sqlite3.Error, OSError) as exc:
+    except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
         from brain.health.report import report_io_fault
 
         folder = db_path.parent
@@ -1584,7 +1584,7 @@ def readable_counter(db_path: str | Path) -> int | None:
         if database_file_state(db_path) is not DatabaseFile.PRESENT:
             return None
         counter = stored_counter(db_path)
-    except (OSError, sqlite3.Error, UnicodeDecodeError):  # the last: SQLite's error text quotes a damaged file's bytes
+    except (OSError, *integrity_retry.DATABASE_FAULTS):
         return None
     return counter if type(counter) is int else None
 
@@ -1665,7 +1665,7 @@ def _check_log(log_path: Path, db_path: Path) -> None:
         if isinstance(exc.__cause__, sqlite3.Error) and is_lock_error(exc.__cause__):
             raise exc.__cause__ from None
         raise ReplayImpossibleError(f"the change log cannot be read: {exc.detail}") from exc
-    except sqlite3.Error as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         cannot_open = isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_CANTOPEN
         if is_lock_error(exc) or (is_not_the_files_fault(exc) and not cannot_open):

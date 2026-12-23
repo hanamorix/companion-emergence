@@ -136,6 +136,7 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 | `PAIR_DATABASES` | brain/utils/sqlite_open.py | `memories.db` and `hebbian.db`: recorded, compared, copied and restored together. |
 | `unrecorded_transaction` | brain/utils/sqlite_open.py | One write transaction with no recording trigger and no change log, for a layout change whose filling is worked out from the rows themselves (#838 spec 8.4, the peak column). |
 | `is_lock_error` | brain/utils/sqlite_open.py | True when a SQLite error says someone else held a database (busy or locked). |
+| `DATABASE_FAULTS` | brain/health/integrity_retry.py | What a statement on a damaged or unusable database raises: `sqlite3.Error`, and `UnicodeDecodeError` when SQLite's error text is not UTF-8. Catch this, not `sqlite3.Error` alone, wherever an `except` decides about damage, reporting or repair (#838 step 23g). |
 | `stored_counter` | brain/utils/sqlite_open.py | The change counter held in a database file, read with no write. |
 | `clear_change_log` | brain/utils/sqlite_open.py | Delete a database's change-log rows up to the counter stored in its published copy (#838 spec 8.3); a failure is reported, never raised. |
 | `close_on_error` | brain/utils/sqlite_open.py:102 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |

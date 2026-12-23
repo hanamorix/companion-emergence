@@ -68,7 +68,7 @@ from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
 from brain.health.backup_zip import read_member
 from brain.health.blob_repair import name_sha
-from brain.health.integrity_retry import TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
+from brain.health.integrity_retry import DATABASE_FAULTS, TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
 from brain.health.json_io import BadContentError, Recovery, parse_json_bytes, read_json
 from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
@@ -678,7 +678,7 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
                 entry = record.get(name)
                 if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy)):
                     return False
-    except (sqlite3.Error, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 spec 6.5: no usable copy, so no question
+    except (*DATABASE_FAULTS, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 spec 6.5: no usable copy, so no question
         logger.warning("a copy of %s cannot be used (%s)", names, exc)
         return False
     return True
@@ -755,7 +755,7 @@ def _database_fault(path: Path) -> OSError | None:
     except sqlite3.OperationalError as exc:
         if not is_lock_error(exc) and any(marker in str(exc).lower() for marker in TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS):
             return OSError(str(exc))
-    except sqlite3.DatabaseError:
+    except DATABASE_FAULTS:
         return None
     return None
 

@@ -27,6 +27,7 @@ from typing import Any
 
 from brain import app_config, dev_constants
 from brain.bridge.daemon import lock_holder
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.migrator.install_swap import PersonaInUseError, install_over, refuse_if_in_use
 from brain.migrator.left_out import ImportStopped, LeftOut, left_out, stops_import
@@ -163,7 +164,7 @@ def preflight_companion_emergence(input_dir: Path) -> dict[str, Any]:
     for key, name, table in _COUNTED:
         try:
             result[key] = _count_rows(input_dir / name, table)
-        except (sqlite3.DatabaseError, OSError) as exc:  # json-io: ok -- 3.12: the count stays None and the database is named
+        except (*DATABASE_FAULTS, OSError) as exc:  # json-io: ok -- 3.12: the count stays None and the database is named
             result["warnings"].append(
                 {"code": "uncounted_database", "message": f"{name}: {exc}", "detail": {"database": name}}
             )

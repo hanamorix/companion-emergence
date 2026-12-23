@@ -38,6 +38,7 @@ from brain.utils.sqlite_open import (
     open_store_connection,
     stored_counter,
 )
+from tests.dry_run_support import bad_error_text
 
 RECORDED = OpenProfile(5.0, record_changes=True)
 
@@ -441,7 +442,9 @@ def _damaged_page(log: Path) -> None:
     log.write_bytes(data)
 
 
-@pytest.mark.parametrize("break_log", ["garbage", _damaged_page], ids=["not-a-database", "damaged-page"])
+@pytest.mark.parametrize(
+    "break_log", ["garbage", _damaged_page, bad_error_text], ids=["not-a-database", "damaged-page", "error-text-not-utf8"]
+)
 def test_a_damaged_log_is_moved_aside_and_a_new_one_records(tmp_path, break_log):
     db = _three_changes(tmp_path)
     (_garbage if break_log == "garbage" else break_log)(_log_path(db))

@@ -72,6 +72,12 @@ TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS = (
 )
 
 
+# What a statement on a database raises when the database, or its change log, is damaged or cannot be used. The second: SQLite's
+# error text quotes bytes of a damaged file, and when they are not UTF-8 Python raises this INSTEAD of a `sqlite3.Error`. So every
+# `except` that decides about damage, reporting or repair of a database catches this tuple. (A bad byte in a stored TEXT column is
+# not it: that is a `sqlite3.OperationalError`, "Could not decode to UTF-8".)
+DATABASE_FAULTS: tuple[type[Exception], ...] = (sqlite3.Error, UnicodeDecodeError)
+
 # SQLite's primary result codes that say the file itself is damaged.
 _DAMAGE_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 # What a check's result rows say when a page or an index could not be READ, not that it is wrong.
@@ -83,7 +89,9 @@ def is_damage(exc: BaseException) -> bool:
     damaged, and False when it does not (#838 spec 2.2, 2.3, 8.4, 8.5). Damage stops the whole app, so only what says so is damage:
     a raised error whose code is CORRUPT or NOTADB (a lock, a disk read or write fault, a full disk or a file that cannot be
     opened are not), or result rows that report a wrong content. SQLite puts a failed page read into the rows, with its error code
-    or without one."""
+    or without one. A ``UnicodeDecodeError`` as raised (:data:`DATABASE_FAULTS`) is damage."""
+    if isinstance(exc, UnicodeDecodeError):
+        return True
     cause = exc if isinstance(exc, sqlite3.Error) else exc.__cause__
     if cause is not None:
         code = getattr(cause, "sqlite_errorcode", None)
