@@ -18,9 +18,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from brain.health.json_io import append_jsonl, read_json
+from brain.health.entries import Parts, Value
+from brain.health.json_io import DryRunReads, append_jsonl, read_json
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.schemas import CandidateSource, SemanticContext
+from brain.tunables import _type_ok
 
 logger = logging.getLogger(__name__)
 
@@ -44,13 +46,29 @@ class GateThresholds:
     recall_resonance_anti_flood_hours: float = 24.0
 
 
-def load_gate_thresholds(persona_dir: Path) -> GateThresholds:
+def _setting(name: str, default: Any) -> Value:
+    def check(value: object) -> None:
+        if not _type_ok(default, value):
+            raise TypeError(f"{name} has the wrong type: {value!r}")
+
+    return Value(check, written=(int, float) if isinstance(default, float) else (type(default),), always=False)
+
+
+# One entry per setting (#838 3.13, 3.16); the file is hand-set and has no backup, so a wrong value is left out and its default
+# applies. A field annotated float takes a whole number too, also where its default is written as one.
+_ENTRIES = Parts(
+    {f.name: _setting(f.name, float(f.default) if f.type == "float" else f.default) for f in fields(GateThresholds)}
+)
+
+
+def load_gate_thresholds(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> GateThresholds:
     """Load thresholds from <persona_dir>/gate_thresholds.json with defaults.
 
     Defaults defined on the dataclass. Persona file overrides any subset
-    of fields. Missing file => all defaults.
+    of fields. Missing file => all defaults. ``dry_reads``: a read that writes nothing.
     """
-    raw = read_json(persona_dir / "gate_thresholds.json", default=dict, expect=dict, persona_dir=persona_dir)  # else: all defaults
+    path = persona_dir / "gate_thresholds.json"
+    raw = read_json(path, default=dict, entries=_ENTRIES, persona_dir=persona_dir, dry_reads=dry_reads)  # else: all defaults
     valid_names = {f.name for f in fields(GateThresholds)}
     overrides: dict[str, Any] = {k: v for k, v in raw.items() if k in valid_names}
     return GateThresholds(**overrides)

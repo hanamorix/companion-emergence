@@ -178,6 +178,7 @@ A file whose bytes cannot be read is noted in the question notice by whoever mee
 | function | where (path:line) | what it is for |
 |---|---|---|
 | `note`, `noted`, `forget`, `read`, `update` | brain/health/question_notice.py | The notice file of the window's questions: a reader notes, the looks settle. `json_io`'s readers and `report_io_fault` note already. A new question uses this file and the same request files. |
+| `add_info`, `tell_repaired` | brain/health/question_notice.py | Tell the user something about one file until they close it; after an entry repair, say which of the user's settings changed (`USER_SETTINGS_FILES`). |
 | `run_unreadable_pass`, `answer_requests`, `start_look` | brain/health/unreadable.py | One look at the noted files, the window's answers, and the look of a bridge start. |
 | `classify`, `FileClass` (class) | brain/health/unreadable.py | The one list of what each saved file is (data that would be lost, restorable, rebuildable, left alone): class a new saved-file kind here. |
 | `read_fault` | brain/health/unreadable.py | One read of a whole file (a database through SQLite): None when it reads or is gone, else the error. |

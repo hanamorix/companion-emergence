@@ -30,6 +30,7 @@ from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import log_throttle, sqlite_open
+from tests.dry_run_support import bad_error_text
 
 PAIR = ["memories.db", "hebbian.db"]
 NOTE = dev_constants.DAMAGE_NOTE_FILENAME
@@ -143,6 +144,7 @@ def _assert_restored(persona: Path) -> None:
         pytest.param("hebbian.db", _damage, id="hebbian"),
         pytest.param("memories.db", Path.unlink, id="memories-missing"),
         pytest.param("hebbian.db", lambda path: path.write_bytes(b""), id="hebbian-emptied"),
+        pytest.param("hebbian.db", bad_error_text, id="hebbian-error-text-not-utf8"),
     ],
 )
 def test_a_damaged_pair_is_restored_from_its_copies_and_started(persona, starts, _no_real_stop, damaged, how):
@@ -205,6 +207,7 @@ def _edit_record(persona: Path, field: str) -> None:
         pytest.param(
             lambda p: (p / "hebbian.db.bak1").write_bytes(b"x" * (p / "hebbian.db.bak1").stat().st_size), id="copy-damaged"
         ),
+        pytest.param(lambda p: bad_error_text(p / "hebbian.db.bak1"), id="copy-error-text-not-utf8"),
     ],
 )
 def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_stop, spoil):

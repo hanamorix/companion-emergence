@@ -90,10 +90,13 @@ from brain.emotion.engine_utils import (
     larger_rowid,
     memory_feelings,
     resolve_emotions,
+    rewind_due,
+    rewind_future_day,
     shift_for,
     source_modifier,
 )
 from brain.health.anomaly import BrainIntegrityError
+from brain.health.json_io import MAYBE_NEWER
 from brain.utils import file_ops
 from brain.utils.file_lock import LockTimeoutError
 from brain.utils.log_throttle import count_throttled, warn_throttled
@@ -608,7 +611,10 @@ class EmotionEngine:
         Planning B31 SW4), the first rebuild at the next start deciding from the database's x10 record. A direct apply passes `events` (its own, with
         `drain=False`) and writes no queue and reads none except the catch-up's one read. `now` is held to the loaded
         `saved_at` for the whole step, so a clock read before a wait for the lock cannot rewind the state, and `saved_at`
-        never moves backwards (a clock set back does not drag it back, by design).
+        never moves backwards (a clock set back does not drag it back, by design), with one exception: a clock set forward
+        and then corrected (#660). The step first runs `rewind_future_day` with a clock read under the lock; when it changes the
+        state, the step runs at that clock (so `saved_at` comes back), the rewind counts as no day close (it prunes nothing),
+        and the state is saved.
         """
         persona = self.persona_dir
         when = lenient_utc(now)
@@ -622,6 +628,8 @@ class EmotionEngine:
         skip_ids: frozenset[str] = frozenset()
         queue_read: engine_files.QueueRead | None = None
         caught_up = False
+        copy_saved_at = state.saved_at if state is not None else None  # as loaded, for the report of a catch-up
+        rewound = False
         pre_day = state.active_day if state is not None else None  # the active day as it stood BEFORE this step's own closes
         if state is None:
             if self._switched(loaded):
@@ -638,7 +646,15 @@ class EmotionEngine:
                 return
             state = EngineState()
         else:
-            if state.saved_at is not None:
+            # A clock set forward and then corrected left the open day and `saved_at` in the future: bring them back, from a
+            # clock read here, under the lock (#660). Otherwise `now` is held to `saved_at` as before.
+            clock = lenient_utc(self._now()) or now
+            clock = max(now, clock)
+            rewound = rewind_future_day(state, clock)
+            if rewound:
+                now = clock
+                pre_day = state.active_day  # a rewind is not a day close: it prunes no change-log file
+            elif state.saved_at is not None:
                 now = max(now, state.saved_at)
             if loaded.source == "main":
                 self._catch_up_failed = False  # a readable main state ends a failure (a state repaired outside the engine)
@@ -706,7 +722,7 @@ class EmotionEngine:
         # A stored position over an empty queue is stale (the queue was emptied and the save of position 0 did not follow):
         # save it as 0 so the next reply's lines are not skipped (the maintainer's narrowing of S22, see `_empty_and_remember`).
         stale_position = drain and queue_read.end_line == 0 and state.queue_line > 0  # type: ignore[union-attr]
-        if not (lines_read or day_closed or caught_up or stale_position or (not drain and applied)):
+        if not (lines_read or day_closed or caught_up or rewound or stale_position or (not drain and applied)):
             if drain and queue_read is not None and queue_read.end_line > 0:
                 self._empty_and_remember(state)  # a retry of an emptying that failed before
             elif drain:
@@ -719,7 +735,12 @@ class EmotionEngine:
             state.reset_at = now
         if drain:
             state.queue_line = queue_read.end_line  # type: ignore[union-attr]
-        engine_files.save_state(persona, state)
+        repaired = (
+            f"{loaded.source} saved {copy_saved_at.isoformat()} and the memories since; {MAYBE_NEWER}"  # type: ignore[union-attr]
+            if caught_up
+            else None
+        )
+        engine_files.save_state(persona, state, repaired=repaired)
         self._catch_up_failed = False
         if drain:
             if queue_read.end_line > 0:  # type: ignore[union-attr]
@@ -793,7 +814,8 @@ class EmotionEngine:
         state = loaded.state
         if state is None or loaded.source != "main" or state.active_day is None:
             return False
-        return day_of(now) <= state.active_day
+        # A due rewind of a corrected clock (#660) is decided under the lock, so it is never skipped here.
+        return day_of(now) <= state.active_day and not rewind_due(state, now)
 
     # --- reads: change nothing, take no lock ---------------------------------------------------------
 
@@ -883,8 +905,8 @@ class EmotionEngine:
             return True
         if loaded is None:
             loaded = self._state_cache.get()
-        if engine_files.switch_over_state(loaded) is True and loaded.state is not None:
-            self._switch_over_at = loaded.state.switch_over_at
+        if engine_files.switch_over_state(loaded) is True:
+            self._switch_over_at = loaded.switched_at if loaded.state is None else loaded.state.switch_over_at
             return True
         return False
 
@@ -1043,7 +1065,7 @@ class EmotionEngine:
         1. The state is read (through `_switched`, cached when seen): it holds `switch_over_at`, the persona is switched. It
         gets the start check for a roll-forward (`_roll_forward`: one stat and, when `memories.db` exists, one open and one
         rowid-range read; no transaction and no lock unless rows newer than the last save are found, and then the recovery-mode
-        rebuild runs under the lock with the first rebuild's lock wait and progress record), and returns. A missing state file means not switched: go on. A state that exists but cannot be read cannot say whether the
+        rebuild runs under the lock with the first rebuild's lock wait and progress record), and returns. A missing state file means not switched: go on. A state that exists but cannot be read, with no time position in any copy that says it was switched (#838 3.8), cannot say whether the
         persona was switched; the decision comes from the database's own record of the x10 fix (Planning B31 SW4, owner S79):
         it goes on exactly like a missing one, nothing is written for it yet, nothing is cached.
         2. The x10 fix of small feelings (`nudge_scale_fix`), outside the lock: the rows of `memories.db`, then the `making`

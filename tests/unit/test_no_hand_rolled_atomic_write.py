@@ -59,7 +59,8 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # step 26d, spec 2.3; the moves themselves are `damaged_files.move_aside`'s).
 # Plus two for the repair of a damaged database (brain/bridge/db_repair.py, #838 step 24, 8.7): a temp copy put in place over
 # a temp that is there, and a checked copy published over the damaged database.
-EXPECTED_MARKERS = 22
+# Minus one for #838 step 10: protected_memory's own move of a corrupt file aside is gone (the shared heal does it).
+EXPECTED_MARKERS = 21
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

@@ -288,10 +288,22 @@ def test_a_dry_run_mends_nothing(persona, _no_real_stop):
     path = _lost_after_a_new_work(persona, "idx_works_type")
     before = path.read_bytes()
 
-    with contextlib.suppress(BrainIntegrityError):  # what a dry run does with the finding is not this step's
+    with pytest.raises(BrainIntegrityError):
         open_store_connection(path, caller="test", integrity_check=True, dry_reads=DryRunReads(persona)).close()
 
-    assert path.read_bytes() == before and _mends(persona) == []
+    assert path.read_bytes() == before and _mends(persona) == [] and _no_real_stop == []
+
+
+def test_an_error_text_that_is_not_utf8_during_the_mend_is_damage(persona, _no_real_stop, monkeypatch):
+    path = _lost_after_a_new_work(persona, "idx_works_type")
+
+    def undecodable(conn) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(sqlite_open, "reindex", undecodable)
+
+    assert _ordinary_open(persona) == ["sqlite_integrity_fail"]
+    assert _note(persona)["databases"] == ["works.db"] and not _whole(path)
 
 
 # ---- the repair's checks of its copies and its logs ----------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 /**
  * What the window shows of damaged files (#838 spec 6.5, 8.5): the damage note while a database is repaired, the question
- * whether backups may be put over files that cannot be read, and what a yes could not do. The bridge may be off (it is
+ * whether backups may be put over files that cannot be read, the settings file's own question, and what a yes could not do,
+ * a repair changed or a start applied to the chat model. The bridge may be off (it is
  * during a repair, and it cannot start on some unreadable files), so the app reads the persona folder through Rust
  * (`read_damage_note`), and an answer is a file it leaves there for the brain.
  *
@@ -19,9 +20,14 @@ export interface DamageNotices {
   /** The files to ask about, in one question. */
   ask: string[];
   info: { file: string; why: string }[];
+  /** Whether to ask if the settings file may be repaired from its start-up copy. */
+  settings: boolean;
 }
 
-export const NO_NOTICES: DamageNotices = { damage: null, ask: [], info: [] };
+export const NO_NOTICES: DamageNotices = { damage: null, ask: [], info: [], settings: false };
+
+/** What an answer to the settings file's question names. */
+export const SETTINGS_FILE = "tunables.toml";
 
 /** The notices. A call that fails or answers something else (browser dev) is none: nothing is shown or asked. */
 export async function readDamageNotices(persona: string): Promise<DamageNotices> {
@@ -31,6 +37,7 @@ export async function readDamageNotices(persona: string): Promise<DamageNotices>
       damage: Array.isArray(read?.damage?.databases) ? read.damage : null,
       ask: Array.isArray(read?.ask) ? read.ask : [],
       info: Array.isArray(read?.info) ? read.info : [],
+      settings: read?.settings === true,
     };
   } catch {
     return NO_NOTICES;
@@ -47,10 +54,14 @@ export async function answerQuestion(persona: string, answer: "yes" | "no" | "cl
   await invoke("write_question_answer", { persona, answer, files });
 }
 
-/** PLACEHOLDER WORDING (#838, I10): the question, the database sentences, an information entry, an answer that was not saved,
- *  and the buttons Yes, No and Close. */
+/** PLACEHOLDER WORDING (#838, I10): the two questions, the database sentences, an information entry, an answer that was not
+ *  saved, and the buttons Yes, No and Close. */
 export function questionMessage(files: string[]): string {
   return `[placeholder] ${files.length} file(s) cannot be read. Put the newest backup of each in its place?`;
+}
+
+export function settingsQuestionMessage(): string {
+  return `[placeholder] ${SETTINGS_FILE} is damaged or cannot be read. Repair it from the copy made at the last start? Changes made since then to what is damaged, or to the whole file if none of it reads, are lost from the file.`;
 }
 
 /** The sentences a question carries when a database is on its list; a yes stops the app for the repair. */

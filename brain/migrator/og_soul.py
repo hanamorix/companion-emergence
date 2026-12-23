@@ -46,7 +46,7 @@ def extract_crystallizations_from_og(
     Missing nell_soul.json file → ([], []) silently. Caller decides whether
     that's an anomaly.
     """
-    # CONTENT: a missing, corrupt or non-object file is ([], []) (the module warns); an unreadable one raises.
+    # CONTENT: a missing file is ([], []); a damaged, non-object or unreadable one raises.
     data = read_json(
         og_data_dir / "nell_soul.json", default=dict, recover=Recovery.CONTENT, expect=dict
     )

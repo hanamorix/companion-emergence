@@ -90,7 +90,8 @@ def is_damage(exc: BaseException) -> bool:
         if isinstance(code, int):
             return code & 0xFF in _DAMAGE_CODES
         message = str(cause).lower()
-        return "malformed" in message or "not a database" in message
+        # the last: a result row of the check that quotes a damaged file's bytes, which Python cannot decode (no SQLite code)
+        return "malformed" in message or "not a database" in message or "could not decode to utf-8" in message
     detail = str(getattr(exc, "detail", "")).lower()
     if any(mark in detail for mark in _UNREAD_ROW_MARKS):
         return False
@@ -142,6 +143,13 @@ def run_integrity_check_with_retry(
                 raise BrainIntegrityError(str(db_path), str(exc)) from exc
             time.sleep(dev_constants.SQLITE_INTEGRITY_CHECK_RETRY_DELAY_S)
             continue
+        except UnicodeDecodeError as exc:
+            # SQLite's own error text quotes bytes of a damaged file, which need not be UTF-8: damage (spec 8.5). `from None`, so
+            # that `is_damage` reads this detail and not a cause that carries no SQLite code.
+            conn.close()
+            from brain.health.anomaly import BrainIntegrityError
+
+            raise BrainIntegrityError(str(db_path), f"SQLite's error text is not valid UTF-8: {exc}") from None
         if attempt > 1:
             logger.warning(
                 "%s integrity check for %s succeeded after retry (attempt "

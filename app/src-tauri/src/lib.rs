@@ -808,12 +808,16 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
 // ── #838: the window's questions about damaged files (spec 6.5) ──
 //
 // The brain writes the question notice (brain/health/question_notice.py) and carries out the answer files the window
-// writes; tests/fixtures/question_notice/ ties the two.
+// writes; tests/fixtures/question_notice/ ties the two. The settings file has its own question, in its notice in the app's
+// home (brain/tunables.py).
 
 const QUESTION_NOTICE_FILE: &str = "questions.json";
 const QUESTION_REQUEST_PREFIX: &str = "question_request";
+const SETTINGS_FILE: &str = "tunables.toml";
+const SETTINGS_NOTICE_FILE: &str = "tunables.notice.json";
 
-/// What a yes could not do to one file, shown until the user closes it.
+/// What a yes could not do to one file, what a repair changed in one, or the chat model a start applied, shown until the
+/// user closes it.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct QuestionInfo {
     pub file: String,
@@ -827,6 +831,8 @@ pub struct DamageNotices {
     /// The files to ask about, in one question: may their newest backups be put in their place?
     pub ask: Vec<String>,
     pub info: Vec<QuestionInfo>,
+    /// Whether to ask the settings file's own question: may it be repaired from the start-up copy?
+    pub settings: bool,
 }
 
 /// The shared listing of a folder the app only reads: the names in it, none when it cannot be listed.
@@ -860,10 +866,10 @@ fn waiting_answers(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
     (answered, closed)
 }
 
-/// The notices of a persona folder. A notice that is missing, cannot be read or has another shape asks and tells nothing;
-/// so does an entry with an unknown question or state. A file with an answer waiting is not shown again for it, and while a
+/// The notices of a persona folder, and the settings file's question from the app's `home`. A notice that is missing, cannot
+/// be read or has another shape asks and tells nothing; so does an entry with an unknown question or state. A file with an answer waiting is not shown again for it, and while a
 /// damage note names a database that database is not asked about (a note that names none covers every database).
-fn read_damage_notices_at(dir: &std::path::Path) -> DamageNotices {
+fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> DamageNotices {
     let damage = read_damage_note_at(dir);
     // Before the notice: the brain writes the notice before it deletes an answer, so an answer not listed here has
     // already changed what is read below.
@@ -895,12 +901,17 @@ fn read_damage_notices_at(dir: &std::path::Path) -> DamageNotices {
             (!closed.contains(&file)).then_some(QuestionInfo { file, why })
         })
         .collect();
-    DamageNotices { damage, ask, info }
+    let raw = read_if_present(&home.join(SETTINGS_NOTICE_FILE)).ok().flatten().unwrap_or_default();
+    let marker: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let settings = marker["kind"] == "unreadable"
+        && marker["state"] == "ask"
+        && !answered.iter().any(|file| file == SETTINGS_FILE);
+    DamageNotices { damage, ask, info, settings }
 }
 
 #[tauri::command]
 fn read_damage_note(persona: String) -> Result<DamageNotices, String> {
-    Ok(read_damage_notices_at(&persona_dir(&persona)?))
+    Ok(read_damage_notices_at(&persona_dir(&persona)?, &nellbrain_home()?))
 }
 
 /// One answer file per button press, named for the time of the press in milliseconds: the only thing the window writes.
@@ -3369,13 +3380,36 @@ mod question_notice_tests {
     #[test]
     fn the_notice_the_brain_writes_is_read_by_name_and_shape() {
         assert_eq!(
-            read_damage_notices_at(&fixtures()),
+            read_damage_notices_at(&fixtures(), &fixtures()),
             DamageNotices {
                 damage: None,
                 ask: strings(&["memories.db", "persona_config.json"]),
                 info: vec![info("interests.json", "it could not be replaced: the disk is full")],
+                settings: false,
             }
         );
+    }
+
+    #[test]
+    fn the_settings_question_is_asked_from_the_notice_in_the_home() {
+        let yes = r#"{"question": "replace", "answer": "yes", "files": ["tunables.toml"]}"#;
+        // (the notice in the home, a waiting answer in the persona folder, is it asked)
+        let cases: [(&str, Option<&str>, bool); 6] = [
+            (r#"{"kind": "unreadable", "state": "ask"}"#, None, true),
+            (r#"{"kind": "unreadable", "state": "found_once"}"#, None, false),
+            (r#"{"kind": "unreadable", "state": "no"}"#, None, false),
+            (r#"{"kind": "wrong_type", "state": "ask"}"#, None, false),
+            ("not json", None, false),
+            (r#"{"kind": "unreadable", "state": "ask"}"#, Some(yes), false),
+        ];
+        for (index, (marker, waiting, asked)) in cases.into_iter().enumerate() {
+            let (dir, home) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+            std::fs::write(home.path().join(SETTINGS_NOTICE_FILE), marker).unwrap();
+            if let Some(body) = waiting {
+                std::fs::write(dir.path().join("question_request_0000000000001.json"), body).unwrap();
+            }
+            assert_eq!(read_damage_notices_at(dir.path(), home.path()).settings, asked, "case {index}");
+        }
     }
 
     #[test]
@@ -3424,15 +3458,16 @@ mod question_notice_tests {
             if let Some((name, body)) = waiting {
                 std::fs::write(dir.path().join(name), body).unwrap();
             }
-            let read = read_damage_notices_at(dir.path());
+            let read = read_damage_notices_at(dir.path(), dir.path());
             assert_eq!(read.ask, strings(ask), "case {index}");
             assert_eq!(read.info, told, "case {index}");
         }
         // No notice, and something at its path that cannot be read as a file.
         let dir = tempfile::TempDir::new().unwrap();
-        assert_eq!(read_damage_notices_at(dir.path()), DamageNotices { damage: None, ask: vec![], info: vec![] });
+        let nothing = || DamageNotices { damage: None, ask: vec![], info: vec![], settings: false };
+        assert_eq!(read_damage_notices_at(dir.path(), dir.path()), nothing());
         std::fs::create_dir(dir.path().join(QUESTION_NOTICE_FILE)).unwrap();
-        assert_eq!(read_damage_notices_at(dir.path()), DamageNotices { damage: None, ask: vec![], info: vec![] });
+        assert_eq!(read_damage_notices_at(dir.path(), dir.path()), nothing());
     }
 
     #[test]

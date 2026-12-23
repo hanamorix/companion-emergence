@@ -430,20 +430,20 @@ def test_remove_removes_an_entry_with_a_numeric_name(tmp_path: Path) -> None:
 _HUGE = 10**400  # an integer no float can hold: `float(_HUGE)` raises OverflowError
 
 
-def test_add_with_a_number_too_big_for_a_float_writes_the_entry_and_does_not_raise(tmp_path: Path) -> None:
+def test_add_with_a_number_too_big_for_a_float_is_refused_and_does_not_raise(tmp_path: Path) -> None:
     path = tmp_path / "emotion_vocabulary.json"
     [res] = vocabulary_file.add(path, [("huge added", {"decay_half_life_days": _HUGE})])
-    assert res == NameResult("huge added", "huge_added", "used", True)
-    assert [e["name"] for e in _read(path)] == ["huge_added"]  # the file is the record
-    assert vocabulary.get("huge_added") is None  # the registry cannot hold it
+    assert res == NameResult("huge added", None, "refused")  # the read would take it out again (#838 3.14)
+    assert not path.exists() or _read(path) == []
+    assert vocabulary.get("huge_added") is None
 
 
-def test_replace_fields_with_a_number_too_big_for_a_float_writes_it_and_does_not_raise(tmp_path: Path) -> None:
+def test_replace_fields_with_a_number_too_big_for_a_float_is_refused_and_does_not_raise(tmp_path: Path) -> None:
     path = _write(tmp_path, [_entry("plain word")])
     vocabulary_file.reload(path)
+    before = path.read_bytes()
     [res] = vocabulary_file.replace_fields(path, {"plain word": {"decay_half_life_days": _HUGE}})
-    assert res.outcome == "used" and res.changed
-    assert _read(path)[0]["decay_half_life_days"] == _HUGE
+    assert res.outcome == "refused" and path.read_bytes() == before
 
 
 def test_merge_refuses_a_core_name_and_leaves_its_twins_where_they_are() -> None:

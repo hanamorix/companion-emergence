@@ -373,6 +373,8 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
             if record and stored_counter(temp) != record[db.name].get("counter"):
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
             check_database_file(temp, caller="repair", mends=db)
+        except UnicodeDecodeError as exc:  # from reading the counter: SQLite's error text quotes a damaged file's bytes
+            raise _NoVerifiedCopyError(f"the copy of {db.name} is damaged") from exc
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):
                 raise

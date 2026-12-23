@@ -78,6 +78,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from brain.health.entries import Items
 from brain.health.json_io import read_json, write_json
 from brain.utils.file_lock import file_lock
 
@@ -114,10 +115,21 @@ def _queue_path(persona_dir: Path) -> Path:
     return Path(persona_dir) / "pass2_queue.json"
 
 
+def _check_record(record: dict) -> None:
+    """What the drain uses of a record: a text ``id`` and ``kind``."""
+    for name in ("id", "kind"):
+        if not isinstance(record[name], str):
+            raise TypeError(f"{name} is a text")
+
+
+# One entry per record, named by its id (#838 3.13, 3.16). No backup chain, so a damaged record is left out.
+_ENTRIES = Items(_check_record, name=lambda record: record["id"])
+
+
 def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
-    """Read the queue file. Missing/corrupt -> empty list (fail toward no
-    backlog rather than wedging a drainer on a bad file)."""
-    return read_json(_queue_path(persona_dir), default=list, expect=list, persona_dir=persona_dir)
+    """Read the queue file. Missing or unreadable -> empty list (fail toward no
+    backlog rather than wedging a drainer on a bad file); a damaged one is repaired."""
+    return read_json(_queue_path(persona_dir), default=list, entries=_ENTRIES, persona_dir=persona_dir)
 
 
 def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:

@@ -375,6 +375,74 @@ def test_a_late_persona_is_not_cleared_when_its_values_could_not_be_written(monk
     assert _overrides()[_CHAT] == "claude-opus-5" and "model" not in _cfg("late")
 
 
+def _told(persona_dir: Path) -> list[dict]:
+    """The information entries of the persona's window notice."""
+    from brain.health import question_notice
+
+    return question_notice.read(persona_dir)["info"]
+
+
+@pytest.mark.parametrize(
+    ("saved", "install_chat", "decided_before", "told"),
+    [
+        ({"model": "opus"}, None, True, 1),
+        ({"model": "opus", "tiers": {"background-generative": "opus"}}, None, True, 1),
+        ({"tiers": {"background-generative": "opus"}}, None, True, 0),  # a background job alone
+        ({"model": "opus"}, "haiku", True, 0),  # the setting is no longer the default: nothing changes
+        ({"model": "opus"}, None, False, 0),  # the first decision
+    ],
+    ids=["chat", "chat-and-background", "background-only", "setting-changed", "first-decision"],
+)
+def test_the_window_is_told_only_of_a_chat_model_the_late_application_changed(saved, install_chat, decided_before, told) -> None:
+    """#838 B38 (A-75): one notice, naming the model now in use; a second start adds none."""
+    if decided_before:
+        _persona("first", model="sonnet", opened="2026-02-01T00:00:00Z")
+        migrate_persona_models(_home(), None)
+    if install_chat:
+        set_job_models({_CHAT_JOB: install_chat})
+    persona = _persona("late", opened="2026-09-01T00:00:00Z", **saved)
+    migrate_persona_models(_home(), persona)
+    migrate_persona_models(_home(), persona)
+    entries = _told(persona)
+    assert len(entries) == told
+    if "tiers" in saved:  # the background job really was applied
+        assert _overrides()["model.background_generative"] == "claude-opus-5"
+    if told:
+        assert "claude-opus-5" in entries[0]["why"] and "picker" in entries[0]["why"]
+    assert "model" not in _cfg("late") and "tier_models" not in _cfg("late")
+
+
+def test_the_applied_model_notice_stands_beside_earlier_notices_about_the_same_file() -> None:
+    from brain.health import question_notice
+
+    _persona("first", model="sonnet", opened="2026-02-01T00:00:00Z")
+    migrate_persona_models(_home(), None)
+    late = _persona("late", model="opus", opened="2026-09-01T00:00:00Z")
+    question_notice.add_info(late, tunables.FILE_NAME, "it could not be repaired")
+    question_notice.add_info(late, tunables.FILE_NAME, "it was repaired", repaired=True)
+    migrate_persona_models(_home(), late)
+    whys = [entry["why"] for entry in _told(late)]
+    assert whys[:2] == ["it could not be repaired", "it was repaired"]
+    assert len(whys) == 3 and "claude-opus-5" in whys[2]
+
+
+def test_a_notice_that_cannot_be_written_is_logged_and_the_keys_are_still_cleared(monkeypatch, caplog) -> None:
+    from brain.health import question_notice
+
+    _persona("first", model="sonnet", opened="2026-02-01T00:00:00Z")
+    migrate_persona_models(_home(), None)
+    late = _persona("late", model="opus", opened="2026-09-01T00:00:00Z")
+
+    def refuse(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(question_notice, "add_info", refuse)
+    with caplog.at_level(logging.WARNING):
+        migrate_persona_models(_home(), late)
+    assert "model" not in _cfg("late") and _overrides()[_CHAT] == "claude-opus-5"
+    assert "could not tell the user" in caplog.text
+
+
 def test_legacy_keys_that_reappear_after_a_backup_restore_are_cleared_and_never_applied() -> None:
     a = _persona("only", model="opus", opened="2026-01-01T00:00:00Z")
     migrate_persona_models(_home(), a)

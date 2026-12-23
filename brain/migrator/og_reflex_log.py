@@ -42,7 +42,7 @@ def migrate_reflex_log(
     Returns 0 silently if the OG file is missing or has no fires.
     """
     src = og_data_dir / "nell_reflex_log.json"
-    # CONTENT: a missing or malformed source is 0 fires (the module warns); an unreadable one still raises.
+    # CONTENT: a missing source is 0 fires; a damaged or unreadable one raises.
     og = read_json(src, default=dict, recover=Recovery.CONTENT, expect=dict)
     if not og:
         return 0

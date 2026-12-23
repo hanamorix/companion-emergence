@@ -56,10 +56,10 @@ def _count_saves(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     saves: list[tuple[int, int]] = []
     real = engine_files.save_state
 
-    def spy(persona_dir: Path, state) -> None:  # noqa: ANN001
+    def spy(persona_dir: Path, state, **kw) -> None:  # noqa: ANN001, ANN003
         path = engine_files.queue_path(persona_dir)
         saves.append((state.queue_line, path.stat().st_size if path.exists() else 0))
-        real(persona_dir, state)
+        real(persona_dir, state, **kw)
 
     monkeypatch.setattr(engine_files, "save_state", spy)
     return saves
@@ -437,11 +437,11 @@ def test_a_failing_second_save_leaves_the_position_at_the_end_the_file_emptied_a
     real = engine_files.save_state
     calls: list[int] = []
 
-    def second_fails(persona_dir: Path, state) -> None:  # noqa: ANN001
+    def second_fails(persona_dir: Path, state, **kw) -> None:  # noqa: ANN001, ANN003
         calls.append(state.queue_line)
         if state.queue_line == 0:
             raise OSError("the second save failed")
-        real(persona_dir, state)
+        real(persona_dir, state, **kw)
 
     monkeypatch.setattr(engine_files, "save_state", second_fails)
     engine.note_active(D[3])

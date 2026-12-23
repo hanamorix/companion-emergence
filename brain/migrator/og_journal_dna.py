@@ -36,7 +36,7 @@ def migrate_creative_dna(*, persona_dir: Path, og_root: Path) -> bool:
     og_path = og_root / "data" / "nell_creative_dna.json"
     if not og_path.exists():
         return False
-    og = read_json(og_path, default=dict, expect=dict)  # unreadable or corrupt: {} (the module warns)
+    og = read_json(og_path, default=dict, expect=dict)  # unreadable: {}; a damaged source raises and is left as it is
     if not og:
         return False
 

@@ -6,7 +6,9 @@
  * - One question for all the files whose backups may be put in their place, with one yes or no for the list. A press leaves
  *   an answer file for the brain and closes the question; a "no" stays closed until the brain asks again. After a yes the
  *   bridge is started if there is none.
- * - What a yes could not do, each until the user closes it.
+ * - The settings file's own question, with its own yes or no.
+ * - What a yes could not do, what a repair changed in the user's settings, and the chat model a start applied, each until
+ *   the user closes it.
  *
  * Accepted edges (P4): when the repair process is killed with the window open, the damage note stays and so does its notice,
  * until the next start, command or opening of the window starts the repair again (spec 8.5, 8.7). A yes pressed while a
@@ -25,6 +27,8 @@ import {
   NO_NOTICES,
   questionMessage,
   readDamageNotices,
+  SETTINGS_FILE,
+  settingsQuestionMessage,
   unsavedMessage,
   type DamageNotices,
 } from "../lib/damageNote";
@@ -116,8 +120,8 @@ export function DamageNotice({ persona, onYes }: Props) {
     return null;
   }
 
-  const { damage, ask, info } = notices;
-  if (!damage && ask.length === 0 && info.length === 0) return null;
+  const { damage, ask, info, settings } = notices;
+  if (!damage && ask.length === 0 && info.length === 0 && !settings) return null;
   return (
     // Keyed by persona, so that another kindled gets new boxes.
     <div key={persona} style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "40vh", overflowY: "auto" }}>
@@ -142,9 +146,22 @@ export function DamageNotice({ persona, onYes }: Props) {
           ))}
         </AnswerBox>
       )}
+      {settings && (
+        <AnswerBox
+          testId="settings-question"
+          answers={[
+            ["Yes", "yes"],
+            ["No", "no"],
+          ]}
+          send={(answer) => press(answer, [SETTINGS_FILE])}
+        >
+          <div>{settingsQuestionMessage()}</div>
+        </AnswerBox>
+      )}
       {info.map((entry) => (
         <AnswerBox
-          key={entry.file}
+          // one file can have several entries
+          key={`${entry.file}\n${entry.why}`}
           testId="damage-info"
           answers={[["Close", "close"]]}
           send={(answer) => press(answer, [entry.file])}
