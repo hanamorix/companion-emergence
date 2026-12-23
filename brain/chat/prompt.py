@@ -52,12 +52,20 @@ from brain.memory.semantic_recall import (
 from brain.memory.store import MemoryStore, split_by_raw_query_floor
 from brain.soul.store import SoulStore
 from brain.tools.naming import fill_tool_prefix, prefix_tool_names
+from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import format_local, to_local
 
 if TYPE_CHECKING:
     from brain.emotion.engine import Reading
 
 log = logging.getLogger(__name__)
+
+
+def _note_failure(block: str) -> None:
+    """#428: a block that fails is left out of the turn; say so in the log, with the traceback.
+    Prompt assembly runs every turn, so the warning is throttled per block."""
+    warn_throttled(log, f"prompt_block:{block}", "prompt assembly: %s failed; left out of this turn", block)
+
 
 # Direct-address framing — keeps the LLM speaking *to* the user rather than
 # narrating about them. OG source: nell_bridge.py:88-91.
@@ -189,8 +197,8 @@ def build_system_message(
     except Exception:  # noqa: BLE001
         # Per the fail-soft contract for prompt assembly (mirrors body /
         # journal / growth blocks): a failure here must never break chat
-        # composition. Audit-layer issues should surface elsewhere.
-        pass
+        # composition.
+        _note_failure("outbound recall")
 
     # Epistemic instruction — injected when recall infrastructure is active so
     # the model knows how to handle "not recognised" entities honestly.
@@ -289,7 +297,7 @@ def build_system_message(
         if maker_block:
             parts.append(maker_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("maker awareness")
 
     # 7c. Interior research-awareness — recent research she ran on her own, so it
     # is present in context (she was previously unaware research had run at all;
@@ -299,7 +307,7 @@ def build_system_message(
         if research_block:
             parts.append(research_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("research awareness")
 
     # 8. Inner monologue framing — names the record_monologue tool, articulates
     # situational trigger criteria. Per spec 2026-05-30 §2.
@@ -470,7 +478,7 @@ def build_volatile_context(
         if outbound_block:
             parts.append(outbound_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("outbound recall")
 
     # 4b. Recall block — memories matching the current user input.
     if user_input is not None:
@@ -534,7 +542,7 @@ def build_volatile_context(
         if maker_block:
             parts.append(maker_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("maker awareness")
 
     # 7c. Interior research-awareness — fail-soft (mirrors maker block above).
     try:
@@ -542,7 +550,7 @@ def build_volatile_context(
         if research_block:
             parts.append(research_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("research awareness")
 
     # 8. Inner-monologue framing moved to build_static_system_message (the frozen
     # prefix): its "record_monologue FIRST, then reply" directive must be read
@@ -620,6 +628,7 @@ def _build_creative_dna_block(persona_dir: Path) -> str:
     try:
         dna = load_creative_dna(persona_dir)
     except Exception:  # noqa: BLE001
+        _note_failure("creative dna")
         return ""
 
     lines = ["── creative dna (your evolved writing voice) ──"]
@@ -706,6 +715,7 @@ def _build_body_block(persona_dir: Path) -> str:
             now=now,
         )
     except Exception:  # noqa: BLE001
+        _note_failure("body")
         return ""
 
     lines = ["── body ──"]
@@ -759,6 +769,7 @@ def _build_emotion_summary(persona_dir: Path) -> str:
         write = _EMOTION_SUMMARY_FORMATS[dev_constants.EMOTION_SUMMARY_MODE]
         return ", ".join(write(name, reading) for name, reading in ranked)
     except Exception:  # noqa: BLE001
+        _note_failure("emotion summary")
         return ""
 
 
@@ -785,6 +796,7 @@ def _build_soul_highlights(soul_store: SoulStore) -> str:
             lines.append(f'  [{c.love_type}] "{snippet}"')
         return "\n".join(lines)
     except Exception:  # noqa: BLE001
+        _note_failure("soul highlights")
         return ""
 
 
@@ -1305,6 +1317,7 @@ def _build_recall_block(
             heb = HebbianMatrix(persona_dir / "hebbian.db", integrity_check=False)
         except Exception:  # noqa: BLE001 — hebbian is a tie-breaker; degrade to None
             heb = None
+            _note_failure("recall: association weights")
         try:
             # Tier 1 (spec §5, S79): TODAY's search, the old capped selection
             # joined into one raw-string query, so nothing it finds is lost. The
@@ -1337,6 +1350,7 @@ def _build_recall_block(
                 else None,
             )
         except Exception:  # noqa: BLE001
+            _note_failure("recall: keyword search")
             result = None
         # Name query (R5, spec §5, S27, S35): ONE extra keyword query for the
         # message's name words, phrases through the same ranker, active and
@@ -1348,6 +1362,7 @@ def _build_recall_block(
             try:
                 ranked_names = rank_name_hits(store, heb, names, limit=limit * 2, started=started)
             except Exception:  # noqa: BLE001
+                _note_failure("recall: name search")
                 ranked_names = []
             name_active = _sort_keyword_tier([p for p in ranked_names if p[0].state == "active"])
             name_fading = _sort_keyword_tier([p for p in ranked_names if p[0].state == "fading"])
@@ -1371,7 +1386,7 @@ def _build_recall_block(
                     tier1,
                 )
             except Exception:  # noqa: BLE001
-                log.debug("_build_recall_block: tier-2 keyword step failed", exc_info=True)
+                _note_failure("recall: extra words")
                 ranked2 = []
             tier2_active = _sort_keyword_tier([p for p in ranked2 if p[0].state == "active"])
             tier2_fading = _sort_keyword_tier([p for p in ranked2 if p[0].state == "fading"])
@@ -1666,6 +1681,7 @@ def _build_reply_to_outbound_block(
             None,
         )
     except Exception:  # noqa: BLE001
+        _note_failure("reply to outbound")
         return ""
     if matched is None:
         return ""
@@ -1927,6 +1943,7 @@ def _build_felt_time_block(persona_dir: Path) -> str:
         ft = FeltTime(persona_dir=persona_dir)
         return render_prompt_context(ft.get_state())
     except Exception:  # noqa: BLE001
+        _note_failure("felt time")
         return ""
 
 
@@ -1942,6 +1959,7 @@ def _build_current_arc_block(persona_dir: Path) -> str:
 
         return render_current_arc_block(persona_dir)
     except Exception:  # noqa: BLE001
+        _note_failure("current arc")
         return ""
 
 
@@ -2012,6 +2030,7 @@ def _build_attunement_block(persona_dir: Path) -> str:
 
         return build_attunement_block(persona_dir)
     except Exception:  # noqa: BLE001
+        _note_failure("attunement")
         return ""
 
 
@@ -2033,6 +2052,7 @@ def _build_self_model_block(persona_dir: Path, *, tool_prefix: str = "") -> str 
         state, _recovered = load_or_recover(persona_dir)
         return render_block(state, tool_prefix=tool_prefix)
     except Exception:  # noqa: BLE001
+        _note_failure("self-model gap")
         return None
 
 
@@ -2059,6 +2079,7 @@ def _build_recent_growth_block(persona_dir: Path, *, window_days: int = 7) -> st
     try:
         entries = read_behavioral_log(log_path, since=cutoff)
     except Exception:  # noqa: BLE001
+        _note_failure("recent growth")
         return ""
 
     if not entries:
