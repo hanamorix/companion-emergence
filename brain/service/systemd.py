@@ -135,6 +135,29 @@ def resolve_nell_path(explicit: str | None = None) -> Path:
     )
 
 
+def unstable_nell_path_reason(nell_path: str | Path) -> str | None:
+    """Return why a unit's ``ExecStart`` path is not stable enough (#411).
+
+    An AppImage runs from a mount (``.mount_*``) or, without FUSE, an extracted folder
+    (``appimage_extracted_*``); both disappear when the app closes. ``APPDIR`` covers a mount with any
+    other name. The path is resolved first, as the unit holds the resolved one.
+    """
+    resolved = Path(nell_path).expanduser().resolve()
+    temporary = any(part.startswith((".mount_", "appimage_extracted_")) for part in resolved.parts)
+    appdir = os.environ.get("APPDIR", "")
+    # The AppImage runtime sets both; APPDIR alone is some other tool's variable.
+    if not temporary and os.environ.get("APPIMAGE") and Path(appdir).is_absolute():
+        root = Path(appdir).resolve()
+        temporary = root != Path(root.anchor) and resolved.is_relative_to(root)
+    if not temporary:
+        return None
+    return (
+        f"{resolved} is in an AppImage's temporary folder, which disappears when the app closes, "
+        "so the systemd service was not installed. Install the .deb package to run the brain as a "
+        "background service; with the AppImage, the app starts the brain itself when you open it"
+    )
+
+
 def build_systemd_unit_text(
     *,
     persona: str,
@@ -293,6 +316,10 @@ def install_service(
     """
     from brain.service import lifecycle
 
+    # #411: refuse before anything is stopped, cleared or written, so an installed unit stays as it was.
+    reason = unstable_nell_path_reason(nell_path)
+    if reason is not None:
+        raise SystemdConfigError(reason)
     lifecycle.before_install(persona)
     unit_path = write_systemd_unit(
         persona=persona,
@@ -406,6 +433,8 @@ def doctor_checks(
     try:
         resolved_nell = resolve_nell_path(nell_path)
         checks.append(DoctorCheck("nell_path", True, str(resolved_nell)))
+        reason = unstable_nell_path_reason(resolved_nell)
+        checks.append(DoctorCheck("nell_path_stable", reason is None, reason or "systemd executable path is stable"))
     except SystemdConfigError as exc:
         checks.append(DoctorCheck("nell_path", False, str(exc)))
 

@@ -27,6 +27,20 @@ If you're running the AppImage and update still hangs:
   another package manager)
 - Run from a writable location (typically `~/Downloads/` or `~/Applications/`)
 
+## The background service will not install from an AppImage
+
+An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. **install systemd supervisor** in the Connection panel, and `nell service install`, refuse and leave any installed service as it was.
+
+Install the `.deb` package to run the brain as a background service. With the AppImage you do not need the service: the app starts the brain itself when you open it.
+
+A service installed from an AppImage by an earlier version points at a folder that no longer exists. To remove it (replace `<persona>` with your companion's name):
+
+```sh
+systemctl --user disable --now companion-emergence-<persona>.service
+rm ~/.config/systemd/user/companion-emergence-<persona>.service
+systemctl --user daemon-reload
+```
+
 ## Where are the logs?
 
 On macOS: `~/Library/Logs/companion-emergence/`
