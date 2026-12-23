@@ -2831,3 +2831,92 @@ def test_the_reflex_daemon_state_entry_takes_its_peak_from_the_faded_values(tmp_
     finally:
         heartbeat.store.close()
         heartbeat.hebbian.close()
+
+
+@pytest.mark.parametrize("fault", ["denied", "folder"])
+def test_the_tick_goes_on_when_user_preferences_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deny, fault: str
+) -> None:
+    """#838 B60: the tick runs as if the file were not there; heartbeat_config.json and persona_config.json still stop."""
+    from brain.bridge.model_tier import TIER_BACKGROUND_CLASSIFIER
+    from brain.memory.pending import PendingQueue
+    from brain.persona_config import PersonaConfig
+
+    persona = tmp_path / "bob"
+    persona.mkdir()
+    prefs = persona / "user_preferences.json"
+    if fault == "folder":
+        prefs.mkdir()
+    else:
+        prefs.write_text('{"dream_every_hours": 1000}')
+        deny(prefs.name)
+    # No classifier provider: the real gate takes every queued memory in.
+    monkeypatch.setattr(
+        "brain.engines.heartbeat.build_tier_provider",
+        lambda persona_dir, tier: None if tier == TIER_BACKGROUND_CLASSIFIER else FakeProvider(),
+    )
+    config = persona / "heartbeat_config.json"
+    state_path = persona / "heartbeat_state.json"
+
+    def a_day_later(dream_every_hours: float) -> datetime:
+        HeartbeatConfig(dream_every_hours=dream_every_hours, reflex_enabled=False, research_enabled=False).save(config)
+        state = HeartbeatState.fresh("manual")
+        state.last_tick_at = state.last_dream_at = datetime.now(UTC) - timedelta(hours=30)
+        state.save(state_path)
+        return state.last_tick_at
+
+    queued = Memory.create_new(content="Bob planted a pear tree", memory_type="conversation", domain="us", emotions={})
+    PendingQueue(persona).enqueue(queued, source="test")
+    store = MemoryStore(persona / "memories.db")
+    hebbian = HebbianMatrix(":memory:")
+    try:
+        hebbian.strengthen("a", "b", 0.5)
+        engine = HeartbeatEngine(
+            store=store,
+            hebbian=hebbian,
+            provider=FakeProvider(),
+            state_path=state_path,
+            config_path=config,
+            dream_log_path=persona / "dreams.log.jsonl",
+            heartbeat_log_path=persona / "heartbeats.log.jsonl",
+            persona_name="Bob",
+            persona_system_prompt="You are Bob.",
+        )
+        before = a_day_later(24.0)
+
+        result = engine.run_tick(trigger="manual")
+
+        assert store.get(queued.id) is not None
+        assert hebbian.weight("a", "b") < 0.5
+        saved = HeartbeatState.load(state_path)
+        assert saved.tick_count == 1 and saved.last_tick_at > before
+        assert result.dream_gated_reason != "not_due"  # 24 hours, the config's value: the user's 1000 is not in use
+        assert prefs.is_dir() if fault == "folder" else prefs.read_bytes() == b'{"dream_every_hours": 1000}'
+
+        a_day_later(1000.0)
+        assert engine.run_tick(trigger="manual").dream_gated_reason == "not_due"  # the config's value again
+        rows = [
+            row
+            for line in (persona / "heartbeats.log.jsonl").read_text().splitlines()
+            for row in json.loads(line).get("anomalies", [])
+            if row["file"] == prefs.name
+        ]
+        assert [row["kind"] for row in rows] == ["io_fault"]  # one row for two faulted reads
+
+        deny.clear()
+        if fault == "folder":
+            prefs.rmdir()
+            prefs.write_text('{"dream_every_hours": 1000}')
+        a_day_later(24.0)
+        assert engine.run_tick(trigger="manual").dream_gated_reason == "not_due"  # the user's value counts again
+
+        deny(config.name)
+        with pytest.raises(OSError):
+            engine.run_tick(trigger="manual")
+        (persona / "persona_config.json").write_text("{}")
+        deny("persona_config.json")
+        with pytest.raises(OSError):
+            PersonaConfig.load(persona / "persona_config.json", persona_dir=persona)
+    finally:
+        store.close()
+        hebbian.close()
