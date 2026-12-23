@@ -121,6 +121,7 @@ from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 from brain import dev_constants
 from brain.health import integrity_retry
+from brain.utils.atomic_write import copy_synced
 from brain.utils.damaged_files import (
     KeepAside,
     keep_aside_decision,
@@ -1785,10 +1786,11 @@ def move_database_aside(
 
 # --- The salvage of a damaged database with no verified copy (#838 spec 8.11, 8.12) ------------------------------------
 #
-# Everything here works on copies in a folder of the caller's and writes only new files there. No name of them ends in ``.db``,
-# so the walk of the databases skips the folder.
+# Everything here works on copies in a folder of the caller's and writes only new files there. No name of a file there ends in
+# ``.db``, so the walk of the databases finds none.
 #
 # Accepted edges (P4):
+# - SQLite's program ends a text at its first NUL byte (seen with 3.46.1); Python's reading keeps it whole;
 # - a lost page of ``sqlite_master`` can leave a table's rows in ``lost_and_found`` only; they stay in the new database (where
 #   the change recording takes it for a table like any other) and are counted for the user with the rest;
 # - SQLite's program reads freed pages too, so rows that were deleted can come back, into their table or ``lost_and_found``:
@@ -1801,9 +1803,10 @@ _LOST_AND_FOUND = "lost_and_found"  # the table ``.recover`` makes for rows it c
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window flashes on Windows
 
 
-def salvage_database(source: Path, workdir: Path) -> Path | None:
+def salvage_database(source: Path, workdir: Path, *, needs: str | None = None) -> Path | None:
     """A new database in ``workdir`` with what can be read of ``source``, which passes the integrity check; None when nothing
-    can be read of it (no table at all, or every reading fails).
+    can be read of it (no table at all, or every reading fails). ``needs`` names a table without which it is not the database
+    at all: a file without it is no salvage (``memories`` of ``memories.db``, or a yes would start the kindled empty).
 
     A source that passes its check is copied as it is. Otherwise SQLite's own program reads it (``.recover``), and Python's
     reading does when the program is not there, fails, or gives no table or a file that fails the check. Each reading gets a
@@ -1812,7 +1815,7 @@ def salvage_database(source: Path, workdir: Path) -> Path | None:
     for reading in (_copy_if_sound, _recover_with_program, _read_with_python):
         copy = _fresh_copy(source, workdir)
         remove_database_files(out)
-        if reading(copy, out) and _is_salvage(out):
+        if reading(copy, out) and _is_salvage(out, needs):
             return out
         if shutil.disk_usage(workdir).free < stat_path(source).size:  # the program and SQLite do not say "disk full" apart
             raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(workdir))
@@ -1825,7 +1828,7 @@ def _fresh_copy(source: Path, workdir: Path) -> Path:
     for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
         part = source.with_name(source.name + suffix)
         if stat_path(part) is not None:
-            shutil.copyfile(part, copy.with_name(copy.name + suffix))
+            copy_synced(part, copy.with_name(copy.name + suffix))
     return copy
 
 
@@ -1838,8 +1841,8 @@ def _about_the_data(exc: BaseException) -> bool:
     return not (isinstance(exc, sqlite3.Error) and is_replay_retryable(exc))
 
 
-def _is_salvage(out: Path) -> bool:
-    """True when ``out`` passes the integrity check and holds a table: a schema was read."""
+def _is_salvage(out: Path, needs: str | None) -> bool:
+    """True when ``out`` passes the integrity check and holds a table (a schema was read), the one ``needs`` names among them."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
@@ -1850,6 +1853,8 @@ def _is_salvage(out: Path) -> bool:
         if not _about_the_data(exc):
             raise
         return False
+    if needs is not None:
+        return needs in names
     return any(name != _LOST_AND_FOUND and not name.startswith("sqlite_") for name in names)
 
 
@@ -2023,15 +2028,17 @@ def keep_existing_links(memories: Path, hebbian: Path) -> None:
     to the range ``HebbianMatrix`` keeps: damage can alter a row."""
     from brain.memory.hebbian import MAX_WEIGHT
 
-    ids: set[object] = set()
+    # Ids are compared as their bytes: a damaged one that is not UTF-8 must not stop the salvage.
     with closing(sqlite3.connect(memories)) as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'memories'").fetchone() is not None:
-            ids = {row[0] for row in conn.execute("SELECT id FROM memories")}
+        ids = {row[0] for row in conn.execute("SELECT CAST(id AS BLOB) FROM memories")}
     with closing(sqlite3.connect(hebbian)) as conn, conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'hebbian_edges'").fetchone() is None:
             return
         conn.create_function("is_memory", 1, ids.__contains__, deterministic=True)
-        conn.execute("DELETE FROM hebbian_edges WHERE NOT is_memory(memory_a) OR NOT is_memory(memory_b)")
+        conn.execute(
+            "DELETE FROM hebbian_edges "
+            "WHERE NOT is_memory(CAST(memory_a AS BLOB)) OR NOT is_memory(CAST(memory_b AS BLOB))"
+        )
         conn.execute(
             "UPDATE hebbian_edges SET weight = CASE WHEN typeof(weight) IN ('integer', 'real') "
             "THEN max(0, min(weight, :top)) ELSE 0 END "

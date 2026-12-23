@@ -36,6 +36,8 @@ Accepted edges (#838 step 24, P4):
 - a salvage killed between the swap and the removal of the note is done once more, from what it put there, and asks again;
 - each start or first open of a database that stays unreadable is a full repair attempt (S81);
 - ``hebbian.db`` gone with its copy beside a readable ``memories.db`` is made new at the next open, its links lost;
+- nothing looks at the damaged files again between their reading and the yes, however long that takes: every open is refused
+  by the note, and what another program put there meanwhile is kept aside with them;
 - a salvaged database with text that was not UTF-8 holds replacement characters there;
 - a repair that replayed nothing, killed after both renames and before the logs are kept aside, together with a note that no
   longer parses, leaves the old logs, and the next open finds the database behind its log and repairs it once more;
@@ -87,7 +89,14 @@ from brain.recovery import engine as recovery
 from brain.utils.atomic_write import fsync_dir
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, move_aside
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, is_writable, make_dirs, replace_file, stat_path
+from brain.utils.file_ops import (
+    delete_file,
+    delete_tree,
+    is_writable,
+    make_dirs,
+    replace_file,
+    stat_path,
+)
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     DatabaseFile,
@@ -232,7 +241,7 @@ def _attempt(persona_dir: Path, stamp: str, sleep: Callable[[float], None]) -> b
             _left_for_a_folder(persona_dir, group, folder, in_the_way)
     unreadable: list[str] = []
     if without_copy:
-        salvage = _salvage(persona_dir, without_copy, stamp, in_the_way, sleep)
+        salvage = _salvage(persona_dir, without_copy, in_the_way, sleep)
         if salvage is None:
             return False
         unreadable, salvaged = salvage
@@ -262,7 +271,6 @@ def _left_for_a_folder(persona_dir: Path, group: list[str], folder: str, in_the_
 def _salvage(
     persona_dir: Path,
     groups: list[list[str]],
-    stamp: str,
     in_the_way: set[str],
     sleep: Callable[[float], None],
 ) -> tuple[list[str], list[str]] | None:
@@ -273,7 +281,7 @@ def _salvage(
     A group is one unit: with one member nothing can be read of, none of it is swapped. A member with no file and no copy is
     left to be made new at the next open, except ``memories.db``, without which no link could be kept."""
     work = persona_dir / dev_constants.SALVAGE_DIRNAME
-    shutil.rmtree(work, ignore_errors=True)
+    delete_tree(work)
     try:
         ready: list[tuple[list[str], dict[str, Path], dict[str, Path]]] = []  # (group, temp by name, source by name)
         unreadable: list[str] = []
@@ -293,13 +301,20 @@ def _salvage(
                 lost.append(group[0])
             found: dict[str, Path] = {}
             if sources:
-                needed = dev_constants.SALVAGE_FILES_AT_ONCE * sum(stat_path(source).size for source in sources.values())
+                sizes = sum(  # with the side files, which are copied with their database
+                    found_file.size
+                    for source in sources.values()
+                    for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES)
+                    if (found_file := stat_path(source.with_name(source.name + suffix))) is not None
+                )
+                needed = dev_constants.SALVAGE_FILES_AT_ONCE * sizes
                 if shutil.disk_usage(persona_dir).free < needed:
                     raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
             for name, source in sources.items():
                 workdir = work / name  # a folder per database: two can share a file name
                 make_dirs(workdir)
-                temp = salvage_database(source, workdir)
+                needs = "memories" if name == PAIR_DATABASES[0] else None
+                temp = salvage_database(source, workdir, needs=needs)
                 if temp is None:
                     lost.append(name)
                 else:
@@ -320,13 +335,16 @@ def _salvage(
         asked = [name for _, found, _ in ready for name in found]
         if not _ask_to_salvage(persona_dir, asked, _findings(persona_dir, ready, unreadable, in_the_way), sleep):
             return None
+        # The kept files are dated from the swap, not from the start of a repair that may have waited for days: the 14 days
+        # they are kept (spec 5.3) go by the folder's name.
+        stamp = _filename_safe_timestamp(datetime.now(UTC))
         for group, found, sources in ready:
             _swap_salvaged(persona_dir, group, found, sources, stamp)
         for path, _ in _salvage_answers(persona_dir):
             delete_file(path)
         return unreadable, [name for group, _, _ in ready for name in group]
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        delete_tree(work)
 
 
 def _salvage_sources(persona_dir: Path, group: list[str]) -> dict[str, Path]:
@@ -413,6 +431,8 @@ def _swap_salvaged(
     _swap(persona_dir, list(found), list(found.values()), stamp)
     for copy in copies:  # before the record, which must not match a copy that stays
         delete_file(copy)
+    for name in group:  # the temps of a restore that was tried first: left, they would read as a half-made swap
+        remove_database_files(_temp(persona_dir / name))
     if group != list(PAIR_DATABASES):
         return
     databases = [persona_dir / name for name in group]

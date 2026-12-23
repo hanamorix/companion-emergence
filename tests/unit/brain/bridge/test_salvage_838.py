@@ -14,6 +14,7 @@ import sqlite3
 import sys
 from collections.abc import Callable
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from brain.memory import db_health
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import log_throttle, sqlite_open
+from brain.utils.time import parse_filename_safe_timestamp
 from brain.works.store import WorksStore
 
 PAIR = ["memories.db", "hebbian.db"]
@@ -376,9 +378,28 @@ def _garbage(name: str) -> Callable[[Path], None]:
     return spoil
 
 
+def _no_memories_table(persona: Path) -> None:
+    """A database that reads, but of which the memories are not part: a yes would start the kindled with none."""
+    (persona / "memories.db").unlink()
+    _run(persona / "memories.db", "CREATE TABLE lost_and_found(x)", "CREATE TABLE calibration_log(x)")
+
+
+def test_a_link_id_that_is_not_utf8_is_dropped_and_stops_nothing(persona):
+    _pair(persona)
+    _run(
+        persona / "hebbian.db",
+        "INSERT INTO hebbian_edges (memory_a, memory_b, weight) VALUES (CAST(x'ff' AS TEXT), 'zz', 1.0)",
+    )
+
+    sqlite_open.keep_existing_links(persona / "memories.db", persona / "hebbian.db")
+
+    assert _query(persona / "hebbian.db", "SELECT COUNT(*) FROM hebbian_edges") == [(4,)]
+
+
 @pytest.mark.parametrize(
     ("spoil", "lost"),
     [
+        pytest.param(_no_memories_table, "memories.db", id="no-memories-table"),
         pytest.param(_garbage("memories.db"), "memories.db", id="memories"),
         pytest.param(_garbage("hebbian.db"), "hebbian.db", id="hebbian"),
         pytest.param(lambda p: (p / "memories.db").unlink(), "memories.db", id="memories-gone"),
@@ -428,10 +449,17 @@ def test_a_pair_with_no_links_is_salvaged_and_offered(persona, starts, _no_real_
     _pair(persona, links=False)
     _bad_index(persona / "hebbian.db", "idx_hebbian_a")
     _write_note(persona)
+    pressed: list[datetime] = []
 
-    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1)))
+    def yes() -> None:
+        pressed.append(datetime.now(UTC))
+        _press(persona, "yes", 1)
+
+    db_repair.run_repair(persona, sleep=_user(yes))
 
     assert _note(persona) is None and _content(persona)[1] == [] and len(_content(persona)[0]) == 5
+    [kept] = _kept(persona, "memories.db")  # dated from the swap: its 14 days start then, however long the question stood
+    assert parse_filename_safe_timestamp(kept.parent.name) >= pressed[0]
 
 
 @pytest.mark.parametrize("killed", [False, True], ids=["straight-through", "killed-after-the-swap"])
@@ -459,7 +487,7 @@ def test_an_emptied_database_is_salvaged_from_its_copy_which_is_kept(persona, st
 
     db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 2)))
 
-    assert _note(persona) is None and _content(persona) == original
+    assert _note(persona) is None and _content(persona) == original and not list(persona.glob("*.restore.tmp"))
     assert copy in [kept.read_bytes() for kept in _kept(persona, "memories.db.bak1")]
     # A repair killed after the swap reads the new file next, and the copy it kept is overwritten by the next hourly one.
     assert (persona / "memories.db.bak1").exists() == killed
