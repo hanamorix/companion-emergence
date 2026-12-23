@@ -21,6 +21,8 @@ import numpy as np
 import pytest
 
 from brain import dev_constants
+from brain.health.walker import walk_persona
+from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import sqlite_open
@@ -395,20 +397,6 @@ def test_a_full_disk_at_the_log_does_not_fail_the_open(tmp_path, monkeypatch):
     assert _rows(tmp_path) == [LOG_ROW]
 
 
-def test_a_database_that_cannot_be_written_opens_though_no_counter_can_be_made(tmp_path):
-    db = tmp_path / "memories.db"
-    _raw(db, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    os.chmod(db, 0o444)
-    with closing(_open(db)) as conn:
-        assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
-        for write in (_insert, _insert_many, _insert_in_a_transaction):
-            with pytest.raises(sqlite3.OperationalError, match="readonly"):
-                write(conn)
-            conn.rollback()
-        with pytest.raises(sqlite3.OperationalError, match="readonly"):
-            conn.executescript("CREATE TABLE added (x)")
-
-
 DATABASE_ROW = ("io_fault", "data.db")
 DATA_LOG_ROW = ("io_fault", "change_log/data_changes.db")
 # The held-lock tests run out a real, short busy wait: SQLite's own wait takes no injected clock.
@@ -430,13 +418,34 @@ def _no_counter_for(message: str):
     """A fault: the making of the counter fails with `message` (a full disk, a disk error)."""
 
     def arrange(db: Path, monkeypatch):
-        def fail(conn, *, wait):
+        def fail(conn):
             raise sqlite3.OperationalError(message)
 
         monkeypatch.setattr(sqlite_open, "_create_counter", fail)
         return monkeypatch.undo
 
     return arrange
+
+
+def _unreadable_layout(db: Path, monkeypatch):
+    def fail(conn):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(sqlite_open, "_recorded_tables", fail)
+    return monkeypatch.undo
+
+
+def _read_only_file(db: Path, monkeypatch):
+    if os.name != "nt" and os.geteuid() == 0:
+        pytest.skip("needs a file the process cannot write")
+    os.chmod(db, 0o444)
+
+    def writable():
+        for path in (db, Path(f"{db}-wal"), Path(f"{db}-shm")):  # a WAL file made meanwhile took the database's mode
+            if path.exists():
+                os.chmod(path, 0o644)
+
+    return writable
 
 
 def _unwritable_folder(db: Path, monkeypatch):
@@ -447,64 +456,121 @@ def _unwritable_folder(db: Path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("journal", "arrange", "reads", "failure", "at_open", "after_the_write"),
+    ("journal", "arrange", "failure", "rows"),
     [
-        ("WAL", _hold("BEGIN IMMEDIATE"), True, "locked", [], [DATABASE_ROW]),
-        ("DELETE", _hold("BEGIN IMMEDIATE"), True, "locked", [], [DATABASE_ROW]),
-        ("DELETE", _hold("BEGIN EXCLUSIVE"), False, "locked", [], [DATABASE_ROW]),
-        ("DELETE", _unwritable_folder, True, "readonly|unable to open", [], []),  # the alarm log is in that folder
-        ("WAL", _no_counter_for("database or disk is full"), True, "disk is full", [DATABASE_ROW], [DATABASE_ROW]),
-        ("WAL", _no_counter_for("disk I/O error"), True, "I/O error", [DATABASE_ROW], [DATABASE_ROW]),
+        ("WAL", _hold("BEGIN IMMEDIATE"), "locked", []),
+        ("DELETE", _hold("BEGIN IMMEDIATE"), "locked", []),
+        ("DELETE", _hold("BEGIN EXCLUSIVE"), "locked", []),
+        ("DELETE", _unwritable_folder, "readonly|unable to open", []),  # the alarm log is in that folder
+        ("WAL", _read_only_file, "readonly", [DATABASE_ROW]),
+        ("WAL", _no_counter_for("database or disk is full"), "disk is full", [DATABASE_ROW]),
+        ("WAL", _no_counter_for("disk I/O error"), "I/O error", [DATABASE_ROW]),
+        ("WAL", _unreadable_layout, "I/O error", [DATABASE_ROW]),
     ],
-    ids=["held", "held-rollback-journal", "unreadable", "unwritable-folder", "full-disk", "disk-error"],
+    ids=["held", "held-rollback-journal", "unreadable-hold", "unwritable-folder", "read-only", "full-disk", "disk-error",
+         "layout"],
 )
-def test_a_counter_that_cannot_be_made_refuses_every_row_change_until_it_can(
-    tmp_path, monkeypatch, journal, arrange, reads, failure, at_open, after_the_write
+def test_an_open_that_cannot_make_the_counter_fails_and_the_next_one_succeeds(
+    tmp_path, monkeypatch, journal, arrange, failure, rows
 ):
     db = tmp_path / "data.db"
     _raw(db, f"PRAGMA journal_mode = {journal}", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
     _log_path(db).parent.mkdir()
     release = arrange(db, monkeypatch)
     try:
-        conn = _open(db, profile=NO_WAIT_PROFILE)
-        assert _rows(tmp_path) == at_open  # a held database is no alarm while no write has failed
-        if reads:
-            assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
-        else:
-            with pytest.raises(sqlite3.OperationalError, match="locked"):
-                conn.execute("SELECT count(*) FROM t")
-            assert _rows(tmp_path) == at_open
         with pytest.raises(sqlite3.DatabaseError, match=failure):
-            _insert(conn)
-        conn.rollback()
-        assert _rows(tmp_path) == after_the_write  # the database, never the log
+            _open(db, profile=NO_WAIT_PROFILE)
+        assert _rows(tmp_path) == rows  # the database, never the log
     finally:
         release()
-    with closing(conn):
-        _insert(conn)
-        conn.commit()
+    _run(db, "INSERT INTO t VALUES (1)")
     assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
 
 
+_STORES = {"memories.db": MemoryStore, "hebbian.db": HebbianMatrix}
+
+
+def _without_counter(persona: Path, name: str) -> Path:
+    """A store's database as an earlier version left it, at this process's first open of it."""
+    db = persona / name
+    _STORES[name](db).close()
+    _raw(db, "DROP TABLE change_counter")
+    for path in _log_path(db).parent.iterdir():
+        path.unlink()
+    sqlite_open._checked.clear()
+    db_health._reset_for_tests()
+    return db
+
+
+@pytest.mark.parametrize(
+    ("arrange", "failure", "rows", "finding"),
+    [
+        (_hold("BEGIN IMMEDIATE"), "locked", 0, []),
+        (_read_only_file, "readonly", 1, ["io_fault"]),
+        (_no_counter_for("database or disk is full"), "disk is full", 1, ["io_fault"]),
+        (_no_counter_for("disk I/O error"), "I/O error", 1, ["io_fault"]),
+    ],
+    ids=["held", "read-only", "full-disk", "disk-error"],
+)
+@pytest.mark.parametrize("name", list(_STORES), ids=["memories", "links"])
+def test_a_store_that_cannot_take_its_counter_does_not_open_and_the_health_check_says_why(
+    requires_symlinks, tmp_path, monkeypatch, name, arrange, failure, rows, finding
+):
+    for constant in ("MEMORIES_DB_BUSY_TIMEOUT_S", "SQLITE_STORE_BUSY_TIMEOUT_S"):
+        monkeypatch.setattr(dev_constants, constant, 0.05)
+    (tmp_path / "bob").mkdir()
+    persona = tmp_path / "linked"
+    os.symlink(tmp_path / "bob", persona, target_is_directory=True)
+    db = _without_counter(persona, name)
+    release = arrange(db, monkeypatch)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match=failure):
+            _STORES[name](db)
+        assert [row for row in _rows(persona) if row[1] == name] == [("io_fault", name)] * rows
+        assert [a.kind for a in walk_persona(persona) if a.file == name] == finding
+        assert [row for row in _rows(persona) if row[1] == name] == [("io_fault", name)] * rows  # once
+    finally:
+        release()
+    _STORES[name](db).close()
+    assert _counter(db) == 0
+
+
+def test_a_held_memories_database_is_waited_for_once_at_its_first_open(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_constants, "MEMORIES_DB_BUSY_TIMEOUT_S", 1.0)
+    db = _without_counter(tmp_path, "memories.db")
+    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()  # time is what is under test: one busy wait of 1 s, not two
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            MemoryStore(db)
+        assert 1.0 <= time.monotonic() - started < 1.8
+
+
+def test_triggers_already_in_place_stay_when_the_second_look_meets_a_fault(tmp_path, monkeypatch):
+    db = tmp_path / "data.db"
+    _raw(db, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+
+    def change_the_layout_and_break_the_look(conn):
+        conn.execute("CREATE TABLE added (x)")
+        _unreadable_layout(db, monkeypatch)
+
+    with closing(_open(db, setup=change_the_layout_and_break_the_look)) as conn:
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
+    assert [e["seq"] for e in _log(db)] == [1]
+    assert _rows(tmp_path) == [DATABASE_ROW]
+
+
 @pytest.mark.parametrize("journal", ["WAL", "DELETE"])
-@pytest.mark.parametrize("database_held_at_the_open", [False, True], ids=["at-the-open", "at-the-first-write"])
-def test_a_held_log_stops_neither_the_counter_nor_the_write_that_makes_it(tmp_path, journal, database_held_at_the_open):
+def test_a_held_log_does_not_stop_the_making_of_the_counter(tmp_path, journal):
     db = tmp_path / "data.db"
     _raw(db, "PRAGMA journal_mode = WAL", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
     _run(db)  # the log gets its tables, so that nothing but the look at its lock meets the holder
     _raw(db, "DROP TABLE change_counter")
     _raw(_log_path(db), f"PRAGMA journal_mode = {journal}")
-    database_holder = sqlite3.connect(db, isolation_level=None)
-    log_holder = sqlite3.connect(_log_path(db), isolation_level=None)
-    with closing(database_holder), closing(log_holder):
-        if database_held_at_the_open:
-            database_holder.execute("BEGIN IMMEDIATE")
-        else:
-            log_holder.execute("BEGIN EXCLUSIVE")
+    with closing(sqlite3.connect(_log_path(db), isolation_level=None)) as log_holder:
+        log_holder.execute("BEGIN EXCLUSIVE")
         with closing(_open(db, profile=NO_WAIT_PROFILE)) as conn:
-            if database_held_at_the_open:
-                database_holder.execute("ROLLBACK")
-                log_holder.execute("BEGIN EXCLUSIVE")
             _insert(conn)
             conn.commit()
     assert _counter(db) == 2  # counted, not recorded
@@ -535,12 +601,8 @@ def test_a_held_database_whose_log_needs_preparing_is_not_reported_as_an_unusabl
     db = _log_that_needs_preparing(tmp_path)
     with closing(sqlite3.connect(db, isolation_level=None)) as holder:
         holder.execute("BEGIN IMMEDIATE")
-        conn = _open(db, profile=NO_WAIT_PROFILE)
-        assert DATA_LOG_ROW not in _rows(tmp_path) and DATABASE_ROW not in _rows(tmp_path)
-        with closing(conn):
-            with pytest.raises(sqlite3.OperationalError, match="locked"):
-                conn.execute("INSERT INTO t VALUES (2)")
-    assert DATABASE_ROW in _rows(tmp_path) and DATA_LOG_ROW not in _rows(tmp_path)
+        _open(db, profile=NO_WAIT_PROFILE).close()
+    assert _rows(tmp_path) == []
 
 
 def test_a_held_log_that_needs_preparing_is_waited_for_once(tmp_path):
@@ -552,37 +614,6 @@ def test_a_held_log_that_needs_preparing_is_waited_for_once(tmp_path):
         _open(db, profile=OpenProfile(1.0, record_changes=True)).close()
         assert time.monotonic() - started < 1.8
     assert _rows(tmp_path) == [DATA_LOG_ROW]
-
-
-@pytest.mark.parametrize(
-    ("name", "store", "write"),
-    [
-        ("memories.db", MemoryStore, lambda s: s.create(Memory.create_new("another note", "fact", "self"))),
-        ("hebbian.db", HebbianMatrix, lambda s: s.strengthen("c", "d")),
-    ],
-    ids=["memories", "links"],
-)
-def test_a_store_opens_without_waiting_for_the_counter_and_records_once_the_holder_lets_go(
-    tmp_path, monkeypatch, name, store, write
-):
-    for constant in ("MEMORIES_DB_BUSY_TIMEOUT_S", "SQLITE_STORE_BUSY_TIMEOUT_S"):
-        monkeypatch.setattr(dev_constants, constant, 10.0)
-    db = tmp_path / name
-    store(db).close()
-    _raw(db, "DROP TABLE change_counter")  # as a database of an earlier version
-    for path in _log_path(db).parent.iterdir():
-        path.unlink()
-    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
-        holder.execute("BEGIN IMMEDIATE")
-        started = time.monotonic()  # time is what is under test: the open must not sit out the 10 s busy wait
-        opened = store(db)
-        assert time.monotonic() - started < 5.0
-        opened._conn.execute("PRAGMA busy_timeout = 50")  # the refused write below need not sit out the wait
-        with pytest.raises(sqlite3.OperationalError, match="locked"):
-            write(opened)
-    with closing(opened):
-        write(opened)
-    assert _counter(db) == len(_log(db)) > 0
 
 
 @pytest.mark.parametrize(
@@ -619,104 +650,6 @@ def test_a_clearing_sizes_its_slices_by_the_time_held_and_lets_writers_in_betwee
 
 def _insert(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO t VALUES (1)")
-
-
-def _insert_many(conn: sqlite3.Connection) -> None:
-    conn.executemany("INSERT INTO t VALUES (?)", ((i,) for i in (1,)))
-
-
-def _insert_in_a_transaction(conn: sqlite3.Connection) -> None:
-    conn.execute("BEGIN IMMEDIATE")
-    conn.execute("INSERT INTO t VALUES (1)")
-
-
-@pytest.mark.parametrize(
-    ("journal", "hold", "write"),
-    [
-        ("WAL", "BEGIN IMMEDIATE", _insert),
-        ("WAL", "BEGIN IMMEDIATE", _insert_many),
-        ("DELETE", "BEGIN IMMEDIATE", _insert_in_a_transaction),
-        ("DELETE", "BEGIN EXCLUSIVE", _insert_many),  # stops reads too: no triggers can be made at all
-        ("DELETE", "BEGIN EXCLUSIVE", _insert_in_a_transaction),
-    ],
-    ids=["wal-execute", "wal-many", "delete-begin", "unreadable-many", "unreadable-begin"],
-)
-def test_a_first_open_held_through_never_writes_uncounted(tmp_path, journal, hold, write):
-    db = tmp_path / "data.db"
-    _raw(db, f"PRAGMA journal_mode = {journal}", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    profile = OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True)
-    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
-        holder.execute(hold)
-        conn = _open(db, profile=profile)
-        with pytest.raises(sqlite3.OperationalError, match="locked"):
-            write(conn)
-        conn.rollback()
-        holder.execute("ROLLBACK")
-    with closing(conn):
-        with pytest.raises(sqlite3.DatabaseError):
-            conn.cursor().execute("INSERT INTO t VALUES (9)")  # no second try, and nothing uncounted
-        conn.rollback()
-        write(conn)
-        conn.commit()
-        assert conn.execute("SELECT id FROM t").fetchall() == [(1,)]
-    assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
-
-
-@pytest.mark.parametrize(
-    ("journal", "hold", "begin"),
-    [
-        ("WAL", "BEGIN IMMEDIATE", "BEGIN IMMEDIATE"),
-        ("WAL", "BEGIN IMMEDIATE", "BEGIN"),
-        ("DELETE", "BEGIN EXCLUSIVE", "BEGIN"),
-        ("DELETE", "BEGIN EXCLUSIVE", None),  # the transaction Python begins itself
-    ],
-    ids=["immediate", "deferred", "unreadable", "unreadable-implicit"],
-)
-def test_a_rolled_back_first_write_of_a_held_open_leaves_no_uncounted_or_refused_write(tmp_path, journal, hold, begin):
-    db = tmp_path / "data.db"
-    _raw(db, f"PRAGMA journal_mode = {journal}", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    profile = OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True)
-    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
-        holder.execute(hold)
-        conn = _open(db, profile=profile)
-        holder.execute("ROLLBACK")
-    with closing(conn):
-        if begin is not None:
-            conn.execute(begin)
-        conn.execute("INSERT INTO t VALUES (1)")
-        conn.rollback()
-        conn.execute("INSERT INTO t VALUES (2)")
-        conn.commit()
-    assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
-
-
-def test_a_held_open_records_although_another_connection_made_the_counter_first(tmp_path):
-    db = tmp_path / "data.db"
-    _raw(db, "PRAGMA journal_mode = WAL", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
-        holder.execute("BEGIN IMMEDIATE")
-        first = _open(db, profile=OpenProfile(0.05, record_changes=True))
-        holder.execute("ROLLBACK")
-    with closing(first):
-        _run(db, "INSERT INTO t VALUES (1)")
-        first.execute("SELECT count(*) FROM t").fetchone()  # the new table is seen before the write
-        first.execute("INSERT INTO t VALUES (2)")
-        first.commit()
-    assert (_counter(db), [e["seq"] for e in _log(db)]) == (2, [1, 2])
-
-
-def test_a_script_run_once_the_schema_can_be_read_again_is_not_refused(tmp_path):
-    db = tmp_path / "data.db"
-    _raw(db, "PRAGMA journal_mode = DELETE", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
-        holder.execute("BEGIN EXCLUSIVE")
-        conn = _open(db, profile=OpenProfile(0.05, wal_fallback=False, journal_mode=None, record_changes=True))
-        holder.execute("ROLLBACK")
-    with closing(conn):
-        conn.executescript("CREATE TABLE IF NOT EXISTS added (x)")  # a schema script that has something to make
-        conn.execute("INSERT INTO t VALUES (1)")
-        conn.commit()
-    assert (_counter(db), [e["seq"] for e in _log(db)]) == (1, [1])
 
 
 def test_a_log_ahead_met_while_a_writer_holds_the_database_is_reported_once_at_that_open(tmp_path):
@@ -789,17 +722,6 @@ def test_a_recording_and_an_unrecorded_process_leave_a_break_that_stays_through_
     assert [e["seq"] for e in _log(db)] == [1, 2, 3, 4, 7, 8]  # the break of the unrecorded change stays; later rows are past the copy
 
 
-def test_a_counter_that_could_not_be_made_at_first_is_made_after_the_setup(tmp_path):
-    db = tmp_path / "data.db"
-    _raw(db, "PRAGMA journal_mode = WAL", "CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    with closing(sqlite3.connect(db, isolation_level=None)) as holder:
-        holder.execute("BEGIN IMMEDIATE")
-        with closing(_open(db, setup=lambda conn: holder.execute("ROLLBACK"), profile=OpenProfile(0.05, record_changes=True))) as conn:
-            conn.execute("INSERT INTO t VALUES (1)")
-            conn.commit()
-    assert [e["seq"] for e in _log(db)] == [1]
-
-
 def _link_to_nothing(outside: Path) -> None:
     outside.rename(outside.with_name("gone"))  # an unmounted disk, say
 
@@ -838,10 +760,10 @@ def test_a_difference_met_while_another_process_writes_waits_for_a_later_open(tm
     assert _rows(tmp_path) == [LOG_ROW]
 
 
-def test_the_fts_health_connection_opens_a_file_that_is_not_a_database(tmp_path):
+def test_a_file_that_is_not_a_database_does_not_open_for_the_fts_health_check(tmp_path):
     db = tmp_path / "memories.db"
     db.write_bytes(b"not a database " * 100)
     sqlite_open._checked.add(str(db.absolute()))  # the health check runs inside the first open, after this claim
-    with closing(MemoryStore.connect_for_fts_health(db)) as conn:
-        with pytest.raises(sqlite3.DatabaseError, match="not a database"):
-            MemoryStore.fts_integrity_check(conn)
+    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+        MemoryStore.connect_for_fts_health(db)
+    assert _rows(tmp_path) == [("io_fault", "memories.db")]

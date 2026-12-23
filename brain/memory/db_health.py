@@ -208,7 +208,8 @@ def run_fts_health_check_once(db_path: str | Path) -> None:
             return
         _checked_paths.add(resolved)
 
-    conn = MemoryStore.connect_for_fts_health(resolved)
+    # the path as given, so that this open and the store's report under one key through a linked folder
+    conn = MemoryStore.connect_for_fts_health(db_path)
     try:
         result, error = _classify_and_run(conn)
         if result in ("healthy", "no_schema"):

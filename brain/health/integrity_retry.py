@@ -79,11 +79,12 @@ _UNREAD_ROW_MARKS = ("failed to get page", "unable to validate")
 
 
 def is_damage(exc: BaseException) -> bool:
-    """True when the ``BrainIntegrityError`` of an integrity check says the database is damaged, and False when the check could
-    not be made (#838 spec 2.2, 2.3, 8.5). Damage stops the whole app, so only what says so is damage: a raised error whose code
-    is CORRUPT or NOTADB (a lock, a disk read or write fault, a full disk or a file that cannot be opened are not), or result rows
-    that report a wrong content. SQLite puts a failed page read into the rows, with its error code or without one."""
-    cause = exc.__cause__
+    """True when ``exc``, the ``BrainIntegrityError`` of an integrity check or a plain database error, says the database is
+    damaged, and False when it does not (#838 spec 2.2, 2.3, 8.4, 8.5). Damage stops the whole app, so only what says so is damage:
+    a raised error whose code is CORRUPT or NOTADB (a lock, a disk read or write fault, a full disk or a file that cannot be
+    opened are not), or result rows that report a wrong content. SQLite puts a failed page read into the rows, with its error code
+    or without one."""
+    cause = exc if isinstance(exc, sqlite3.Error) else exc.__cause__
     if cause is not None:
         code = getattr(cause, "sqlite_errorcode", None)
         if isinstance(code, int):

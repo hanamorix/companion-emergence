@@ -10,6 +10,7 @@ from pathlib import Path
 
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
+from brain.health.integrity_retry import is_damage
 from brain.health.json_io import (
     JsonFileError,
     _classify_cause,
@@ -17,7 +18,7 @@ from brain.health.json_io import (
     anomaly_kind_for,
     read_text_result,
 )
-from brain.utils.sqlite_open import check_database_file, check_failed
+from brain.utils.sqlite_open import check_database_file, check_failed, is_lock_error
 
 logger = logging.getLogger(__name__)
 
@@ -174,11 +175,17 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                     WorksStore(db_path).schema_version()
         except (BrainIntegrityError, sqlite3.DatabaseError) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
             detail = exc.detail if isinstance(exc, BrainIntegrityError) else str(exc)
+            fault = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
+            damaged = is_damage(exc)
+            if not damaged and fault is not None and is_lock_error(fault):
+                # Accepted (#838 build answer B28, P4): a database another process held for the whole wait is no finding,
+                # so the check passes over it, and `nell health check` prints it as OK.
+                continue
             anomalies.append(
                 BrainAnomaly(
                     timestamp=datetime.now(UTC),
                     file=db_name,
-                    kind="sqlite_integrity_fail",
+                    kind="sqlite_integrity_fail" if damaged else "io_fault",
                     action="alarmed_unrecoverable",
                     quarantine_path=None,
                     likely_cause="disk",

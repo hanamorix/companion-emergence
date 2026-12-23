@@ -297,26 +297,39 @@ def test_c37d_missing_fts_structure_record_is_damaged_never_could_not_check(tmp_
     assert "could_not_check" not in results
 
 
-def test_c37d_malformed_disk_image_logs_and_reports_rebuild_failure(tmp_home):
-    """A truncated file is unrecoverable — `rebuild` cannot fix a malformed
-    disk image, so this checks the OTHER documented branch: a rebuild
-    attempt that itself fails logs `rebuild_failed` (db_health.py), in
-    addition to the original `malformed` classification."""
+def test_c37d_malformed_disk_image_logs_and_reports_rebuild_failure(tmp_home, monkeypatch):
+    """A rebuild attempt that itself fails logs `rebuild_failed` (db_health.py), in
+    addition to the classification that asked for it."""
     persona = tmp_home.name
     db = _seeded_db(tmp_home, n=10)
+    conn = sqlite3.connect(str(db))
+    conn.execute("DELETE FROM memories_fts_docsize WHERE rowid = (SELECT MIN(rowid) FROM memories_fts_docsize)")
+    conn.commit()
+    conn.close()
 
+    def fail(conn):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(MemoryStore, "fts_rebuild", staticmethod(fail))
+
+    _run_check(db)
+
+    results = [line["result"] for line in _health_log_lines(tmp_home, persona)]
+    assert results == ["count_mismatch", "rebuild_failed"]
+
+
+def test_c37d_a_truncated_database_does_not_open_for_the_check(tmp_home):
+    """Its layout cannot be read for the recording triggers (#838 build answer B28): the check's open fails and is reported,
+    and the store's own integrity check follows."""
+    db = _seeded_db(tmp_home, n=10)
     size = db.stat().st_size
     with db.open("r+b") as fh:
         fh.truncate(size // 2)
 
-    _run_check(db)
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        _run_check(db)
 
-    lines = _health_log_lines(tmp_home, persona)
-    results = [line["result"] for line in lines]
-    assert "malformed" in results
-    malformed_line = next(line for line in lines if line["result"] == "malformed")
-    assert "malformed" in malformed_line["error"].lower()
-    assert "rebuild_failed" in results
+    assert _rows(db.parent) == [("io_fault", "alarmed_unrecoverable", "memories.db")]
 
 
 # ---------------------------------------------------------------------------

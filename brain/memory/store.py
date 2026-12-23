@@ -1138,7 +1138,7 @@ class MemoryStore:
         ``seed`` is False for an old layout with no ``emotions_json`` (v0.0.12 has ``emotions``): its rows keep 0.0.
         Intensities already erased by the pre-v0.0.32 stub decay are unrecoverable and keep 0.0 too (spec D4). A row whose
         own data cannot be read keeps 0.0: it must not fail every open."""
-        with unrecorded_transaction(conn):
+        with unrecorded_transaction(conn, self._db_path):
             # looked at again under the write lock: another process may have added it meanwhile
             if "peak_emotion_intensity" in {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}:
                 return
@@ -1268,8 +1268,8 @@ class MemoryStore:
     def connect_for_fts_health(db_path: str | Path) -> sqlite3.Connection:
         """Open `db_path` for the FTS health check: the long memories busy timeout at
         connect and as a pragma, and change recording; no integrity check, no schema, no WAL
-        change. A damaged database is still opened (without triggers), so the check can
-        classify it."""
+        change. A database whose layout cannot be read for the triggers does not open: the
+        store's own open and its integrity check follow."""
         return open_store_connection(
             db_path,
             caller="MemoryStore",

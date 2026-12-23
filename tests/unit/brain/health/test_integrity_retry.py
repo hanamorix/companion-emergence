@@ -149,3 +149,22 @@ def test_unrecognized_message_raises_immediately_no_retry(
     with pytest.raises(BrainIntegrityError):
         integrity_retry.run_integrity_check_with_retry(conn, "db.sqlite", caller="Test")
     assert conn.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "damage"),
+    [
+        (sqlite3.SQLITE_CORRUPT, "database disk image is malformed", True),
+        (sqlite3.SQLITE_CORRUPT_VTAB, "database disk image is malformed", True),
+        (sqlite3.SQLITE_NOTADB, "file is not a database", True),
+        (sqlite3.SQLITE_BUSY, "database is locked", False),
+        (sqlite3.SQLITE_FULL, "database or disk is full", False),
+        (None, "disk I/O error", False),
+    ],
+    ids=["corrupt", "corrupt-vtab", "not-a-database", "busy", "full", "no-code"],
+)
+def test_a_plain_database_error_is_damage_by_its_own_code(code, message, damage):
+    error = sqlite3.DatabaseError(message)
+    if code is not None:
+        error.sqlite_errorcode = code
+    assert integrity_retry.is_damage(error) is damage
