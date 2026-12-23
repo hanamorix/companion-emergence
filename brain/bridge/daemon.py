@@ -808,7 +808,7 @@ def cmd_start(args, *, out: dict | None = None) -> int:
     if looked is None:
         print(_LOCK_HELD_MSG, file=sys.stderr)
         return 2
-    if looked and _stopped_for_repair(persona_dir):  # a yes the look carried out wrote a note (#838 6.5, 8.5)
+    if _stopped_for_repair(persona_dir):  # a yes the look carried out wrote a note (#838 6.5, 8.5)
         return 2
     needed = _rebuild_needed(persona_dir, running)
     if needed and running:
@@ -816,7 +816,7 @@ def cmd_start(args, *, out: dict | None = None) -> int:
         if stop_rc != 0:
             return stop_rc
         looked = _look_before_start(persona_dir)
-        if looked and _stopped_for_repair(persona_dir):
+        if _stopped_for_repair(persona_dir):
             return 2
     elif running:
         return _refuse_already_running(persona_dir, out)
