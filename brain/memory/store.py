@@ -30,9 +30,15 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import numpy as np
 
 from brain import dev_constants, tunables
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
-from brain.utils.sqlite_open import OpenProfile, open_store_connection, unrecorded_transaction
+from brain.utils.sqlite_open import (
+    OpenProfile,
+    open_store_connection,
+    rebuild_search_index,
+    unrecorded_transaction,
+)
 from brain.utils.time import lenient_utc
 
 if TYPE_CHECKING:
@@ -1293,7 +1299,7 @@ class MemoryStore:
     @staticmethod
     def fts_rebuild(conn: sqlite3.Connection) -> None:
         """Rebuild the FTS5 index from the `memories` table. The caller ends the transaction."""
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+        rebuild_search_index(conn, "memories_fts")
 
     @staticmethod
     def fts_create_schema_and_rebuild(conn: sqlite3.Connection) -> None:
@@ -1301,7 +1307,7 @@ class MemoryStore:
         FTS index from the existing rows, for a legacy persona that has `memories` rows but no
         `memories_fts` yet. The caller ends the transaction."""
         conn.executescript(_SCHEMA)
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+        MemoryStore.fts_rebuild(conn)
 
     @property
     def db_path(self) -> Path:
@@ -3675,7 +3681,7 @@ class MemoryStore:
                 lowered,
             ).fetchall()
             df_by_term = {row["term"]: int(row["doc"]) for row in rows}
-        except sqlite3.Error:
+        except DATABASE_FAULTS:
             return {}
         stats: dict[str, tuple[int, float]] = {}
         for term in lowered:

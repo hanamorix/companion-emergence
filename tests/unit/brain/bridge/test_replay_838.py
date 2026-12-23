@@ -535,6 +535,11 @@ def _a_file_where_the_log_folder_belongs(persona: Path) -> None:
     (persona / dev_constants.CHANGE_LOG_DIRNAME).write_bytes(b"")
 
 
+def _a_folder_where_a_log_belongs(persona: Path) -> None:
+    _log_path(persona, "hebbian.db").unlink()
+    _log_path(persona, "hebbian.db").mkdir()
+
+
 def _row_that_cannot_be_applied(persona: Path) -> None:
     """The last row of the second file, so that the first has applied in full and the second in part: the replay fails halfway."""
     _sql(_log_path(persona, "hebbian.db"), "UPDATE hebbian_changes SET op = 'bogus' WHERE seq = (SELECT max(seq) FROM hebbian_changes)")
@@ -559,6 +564,7 @@ def _a_row_twice(persona: Path) -> None:
         _log_that_is_no_database,
         _empty_log,
         _a_file_where_the_log_folder_belongs,
+        _a_folder_where_a_log_belongs,
         _row_that_cannot_be_applied,
         _column_the_copy_does_not_have,
         _a_row_twice,
@@ -615,11 +621,7 @@ def test_damage_to_the_write_ahead_log_is_found_by_the_open_and_repaired_in_full
     _assert_replayed(persona, expected, starts)
 
 
-def test_a_replayed_copy_that_fails_its_check_is_restored_without_the_replay(persona, starts, monkeypatch):
-    _remember(persona, "old")
-    _copy(persona)
-    _remember(persona, "newer")
-    copies = _state_of_copies(persona)
+def _fails_its_check(monkeypatch) -> None:
     real = db_repair.check_database_file
 
     def failing(path, *, caller, **kwargs):
@@ -628,6 +630,24 @@ def test_a_replayed_copy_that_fails_its_check_is_restored_without_the_replay(per
         real(path, caller=caller, **kwargs)
 
     monkeypatch.setattr(db_repair, "check_database_file", failing)
+
+
+def _meets_error_text_that_is_not_utf8(monkeypatch) -> None:
+    """At the layout step: the replay's own statements report theirs as a log that cannot be applied."""
+
+    def step(conn) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(db_repair.MemoryStore, "layout_setup", lambda path: step)
+
+
+@pytest.mark.parametrize("spoil", [_fails_its_check, _meets_error_text_that_is_not_utf8], ids=["check", "not-utf8"])
+def test_a_replayed_copy_that_fails_is_restored_without_the_replay(persona, starts, monkeypatch, spoil):
+    _remember(persona, "old")
+    _copy(persona)
+    _remember(persona, "newer")
+    copies = _state_of_copies(persona)
+    spoil(monkeypatch)
     _damage(persona / "memories.db")
     _write_note(persona)
 

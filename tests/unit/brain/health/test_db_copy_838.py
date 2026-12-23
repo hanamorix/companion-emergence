@@ -29,6 +29,7 @@ from brain.health.anomaly import BrainIntegrityError
 from brain.utils import log_throttle, sqlite_open
 from brain.works.location import works_db_path
 from brain.works.store import WorksStore
+from tests.dry_run_support import bad_error_text
 
 EVERY_DATABASE = (
     "memories.db",
@@ -621,7 +622,7 @@ def test_nothing_is_cleared_unless_the_whole_pair_is_published(persona, monkeypa
         assert _logged(persona, "hebbian") == [1, 2, 3, 4, 5]
 
 
-@pytest.mark.parametrize("fault", ["held by a writer", "read only", "not a database"])
+@pytest.mark.parametrize("fault", ["held by a writer", "read only", "not a database", "error text not utf-8"])
 def test_a_log_that_cannot_be_cleared_is_reported_once_and_the_copy_stands(persona, monkeypatch, writers, fault):
     _recorded_pair(persona)
     log = _log_file(persona, "memories")
@@ -632,6 +633,8 @@ def test_a_log_that_cannot_be_cleared_is_reported_once_and_the_copy_stands(perso
         holder.execute("BEGIN IMMEDIATE")
     elif fault == "read only":
         log.chmod(0o444)
+    elif fault == "error text not utf-8":
+        bad_error_text(log)
     else:
         log.write_bytes(b"not a database " * 400)
 

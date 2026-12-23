@@ -48,6 +48,7 @@ from brain import dev_constants
 from brain.bridge import stop_everything
 from brain.health import damage_note
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import write_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.memory.embedding_backfill import LEGACY_EMBEDDINGS_DB_FILENAME
@@ -73,7 +74,7 @@ logger = logging.getLogger(__name__)
 
 # Content-addressed uploads: no database lives there, and the walk would be long on a large persona (spec 8.2).
 _BLOB_DIRS = frozenset({"images", "files"})
-_FAILURES = (sqlite3.Error, OSError, BrainIntegrityError)
+_FAILURES = (*DATABASE_FAULTS, OSError, BrainIntegrityError)
 
 
 def database_files(persona_dir: Path) -> list[Path]:

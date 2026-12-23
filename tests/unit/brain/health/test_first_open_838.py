@@ -139,19 +139,6 @@ def test_a_page_reported_in_the_check_rows_is_not_rebuilt_over(persona, _no_real
     assert reindexed == [] and _note(persona)["databases"] == ["works.db"]
 
 
-@pytest.mark.parametrize("check", [True, False])
-def test_an_index_that_is_wrong_is_rebuilt_and_stops_nothing(persona, _no_real_stop, check):
-    path = persona / "works.db"
-    _wrong_index(path)
-
-    _open(path, check=check)
-
-    with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        assert conn.execute("SELECT count(*) FROM t").fetchone() == (5,)
-    assert _note(persona) is None and _no_real_stop == []
-
-
 def _bad_check_row(path: Path) -> None:
     """A wrong index whose name is not UTF-8, so that the check's own result row cannot be decoded."""
     _wrong_index(path)

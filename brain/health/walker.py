@@ -4,13 +4,12 @@ and triggered automatically when a heartbeat tick produces >=2 anomalies."""
 from __future__ import annotations
 
 import logging
-import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
-from brain.health.integrity_retry import is_damage
+from brain.health.integrity_retry import DATABASE_FAULTS, is_damage
 from brain.health.json_io import (
     JsonFileError,
     _classify_cause,
@@ -176,17 +175,18 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
 
                     SoulStore(db_path=db_path).close()
                 else:  # works.db
-                    # This check only reads (mode=ro), outside the shared open: it is how damage is found (#838 spec 8.5).
+                    # The check reads (mode=ro), outside the shared open: it is how damage is found (#838 spec 8.5). Like an
+                    # open's, it first mends an index that is only wrong (8.7).
                     if look_before_connect(db_path, "health walker"):
                         try:
-                            check_database_file(db_path, caller="health walker", read_only=True)
+                            check_database_file(db_path, caller="health walker", read_only=True, mends=db_path)
                         except BrainIntegrityError as exc:
                             check_failed(db_path, exc, finder="health walker")
                             raise
                     from brain.works.store import WorksStore
 
                     WorksStore(db_path).schema_version()
-        except (BrainIntegrityError, sqlite3.DatabaseError) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
+        except (BrainIntegrityError, *DATABASE_FAULTS) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
             detail = exc.detail if isinstance(exc, BrainIntegrityError) else str(exc)
             fault = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
             damaged = is_damage(exc)

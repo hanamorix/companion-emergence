@@ -10,6 +10,7 @@ import math
 import sqlite3
 from pathlib import Path
 
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory.hebbian import MAX_WEIGHT
 from brain.memory.store import Memory, _coerce_utc
 from brain.utils.sqlite_open import DatabaseFile, database_file_state
@@ -84,13 +85,13 @@ def _readable_rows(conn: sqlite3.Connection, unread: list[str]) -> list[sqlite3.
         try:
             for row in conn.execute(query):
                 keys[row[0]] = None
-        except sqlite3.Error as exc:
+        except DATABASE_FAULTS as exc:
             unread.append(str(exc))
     rows: list[sqlite3.Row] = []
     for key in keys:
         try:
             rows.extend(conn.execute("SELECT * FROM memories WHERE rowid = ?", (key,)).fetchall())
-        except sqlite3.Error as exc:
+        except DATABASE_FAULTS as exc:
             unread.append(str(exc))
     if len(unread) > before and not rows:  # ``unread`` can already hold the link reader's faults
         raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
@@ -168,7 +169,7 @@ def read_source_edges(source_dir: Path, *, unread: list[str] | None = None) -> l
                     unread.append("a link weight that is no number")
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except DATABASE_FAULTS as exc:
         unread.append(str(exc))
     return edges
 
