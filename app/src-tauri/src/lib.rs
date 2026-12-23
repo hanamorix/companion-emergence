@@ -186,9 +186,12 @@ fn parse_app_config_at(path: &std::path::Path) -> Result<AppConfig, String> {
     Ok(cfg)
 }
 
+/// A file that cannot be read or parsed gets one line in the app's log, with the file and the error: it is on none of the
+/// brain's lists, only the window reads it (#838 B33). Accepted edge (P4): the window then goes on without it, so its two
+/// switches are back at their defaults.
 #[tauri::command]
-fn read_app_config() -> Result<AppConfig, String> {
-    parse_app_config_at(&app_config_path()?)
+fn read_app_config(app: tauri::AppHandle) -> Result<AppConfig, String> {
+    parse_app_config_at(&app_config_path()?).inspect_err(|e| brain_update::log_event(&app, "read app_config.json", e))
 }
 
 #[tauri::command]

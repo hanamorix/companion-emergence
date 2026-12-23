@@ -27,7 +27,9 @@ the loader's own validator; a backup of the wrong shape is judged by the next re
 
 Accepted edges of the replace offer (#838 6.5, P4):
 
-* a file behind a link, or in a linked folder, is never asked about: nothing is changed through a link;
+* a single linked file, or a file in a linked folder, is never asked about, and where it would be restored, rebuilt or
+  moved aside without asking it is only reported too: nothing is changed through a link (B33; the app makes no such link
+  itself). A persona folder or app home that is itself reached through a link is no linked file;
 * a file of no persona (the home's) is never asked about: the settings file keeps its own notice and question (not built), and
   where another home file's kept copy would go is not settled;
 * the link key has no second copy yet, so it is never asked about;
@@ -254,9 +256,11 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
     ),
 )
 
+#: ``app_config.json`` is on no list, a named exception (B33): only the app window reads it, so this pass never sees it. The
+#: window logs a failed read and goes on with its defaults.
 HOME_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
     (FileClass.LEAVE, (dev_constants.QUESTION_NOTICE_FILENAME,)),
-    (FileClass.OFFER,("tunables.toml", "tunables.json", "app_config.json")),
+    (FileClass.OFFER, ("tunables.toml", "tunables.json")),
     (
         FileClass.RESET,
         (
@@ -818,6 +822,10 @@ def move_queue_aside(persona_dir: Path, files: Sequence[Path]) -> bool:
     faults = {path: fault for path in files if (fault := read_fault(path)) is not None}
     if not faults:
         return True
+    if any(path.is_symlink() for path in files):  # B33: a move would turn the user's link into a plain file
+        for path, fault in faults.items():
+            report_io_fault(persona_dir, path, fault)
+        return False
     stamp = _filename_safe_timestamp(datetime.now(UTC))
     moved: list[tuple[Path, Path]] = []
     for path in files:

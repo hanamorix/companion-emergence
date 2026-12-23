@@ -330,13 +330,49 @@ def test_two_writers_at_once_lose_nothing_and_a_dry_run_notes_nothing(persona):
 
 
 def test_a_home_file_is_listed_in_the_homes_notice_and_never_asked_about(persona, home, locked):
-    path = _write(home / "app_config.json", LIVE)
-    _write(home / "app_config.json.bak1", GOOD)
+    path = _write(home / "tunables.json", LIVE)
+    _write(home / "tunables.json.bak1", GOOD)
     locked.lock(path)
     question_notice.note(path)
 
     assert run_unreadable_pass(persona) == [path]
-    assert question_notice.read(home)["files"]["app_config.json"]["state"] == "found_once"
+    assert question_notice.read(home)["files"]["tunables.json"]["state"] == "found_once"
+
+
+@pytest.mark.parametrize("name", ["persona_config.json", "source-manifest.json", "arcs_state.json"])
+def test_a_single_linked_file_is_only_reported(persona, locked, tmp_path, name):
+    """B33: asked about, restored or rebuilt without asking, a link is left as the user made it."""
+    target = _write(tmp_path.parent / f"{tmp_path.name}-{name}", LIVE)
+    (persona / name).symlink_to(target)
+    _write(persona / f"{name}.bak1", GOOD)
+    locked.lock(target)
+    question_notice.note(persona / name)
+
+    for at_start in (False, True):
+        run_unreadable_pass(persona, at_start=at_start)
+
+    assert (persona / name).is_symlink() and target.stat().st_ino in locked.inodes and _state(persona, name) == "found_once"
+    assert (persona / "heartbeats.log.jsonl").exists()
+
+
+def test_a_single_linked_queue_file_is_not_moved_aside(persona, locked, tmp_path):
+    target = _write(tmp_path.parent / f"{tmp_path.name}-queue", LIVE)
+    queue = persona / "pending_candidates.jsonl"
+    queue.symlink_to(target)
+    locked.lock(target)
+
+    assert unreadable.move_queue_aside(persona, [queue]) is False
+    assert queue.is_symlink() and not (persona / dev_constants.DAMAGED_FILES_DIRNAME).exists()
+
+
+def test_a_persona_folder_reached_through_a_link_is_no_linked_file(home, locked, tmp_path):
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-bob"
+    elsewhere.mkdir()
+    (home / "personas").mkdir()
+    persona = home / "personas" / "bob"
+    persona.symlink_to(elsewhere, target_is_directory=True)
+
+    _asked(persona, locked)
 
 
 # -- databases ---------------------------------------------------------------------------------------------------------------

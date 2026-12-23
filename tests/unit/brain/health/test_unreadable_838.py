@@ -467,7 +467,9 @@ def _classes(name: str) -> set[FileClass]:
 
 def test_every_saved_file_name_is_on_a_list():
     """2.4: a new saved-file kind is classed once; a database is offered or on the rebuildable list."""
-    names = {n for n in _spelled_names() if not NOT_SAVED.match(n) and n not in REBUILDABLE_DATABASES}
+    window_only = {"app_config.json"}  # B33: on no list, the named exception
+    assert all(classify(name, home=True) is None for name in window_only)
+    names = {n for n in _spelled_names() if not NOT_SAVED.match(n) and n not in REBUILDABLE_DATABASES | window_only}
     missing = sorted(n for n in names if not (FileClass.OFFER in _classes(n) if n.endswith(".db") else _classes(n)))
 
     assert missing == []
