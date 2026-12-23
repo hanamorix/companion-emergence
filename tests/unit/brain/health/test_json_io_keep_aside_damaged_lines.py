@@ -201,18 +201,13 @@ def test_c3_a_file_the_persona_folder_does_not_hold_is_refused_fail_closed(tmp_p
 
     monkeypatch.setattr(json_io, "_refuse_not_repaired", refuse)
     before = stray.read_bytes()
-    # The data home is moved with its own MonkeyPatch, undone before the test returns (the fixture-order leak of a3a5e8f7).
-    home = pytest.MonkeyPatch()
-    try:
-        if where == "none":  # under the data home, in no persona folder: 5.1's NONE
-            home.setenv("KINDLED_HOME", str(tmp_path))
-        with caplog.at_level("WARNING"), pytest.raises(JsonFileError) as raised:
-            if entry == "read":
-                read_keeping_damaged(stray, persona)
-            else:
-                keep_lines_aside(stray, persona, [(2, BAD_JSON.decode())])
-    finally:
-        home.undo()
+    if where == "none":  # under the data home, in no persona folder: 5.1's NONE
+        monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    with caplog.at_level("WARNING"), pytest.raises(JsonFileError) as raised:
+        if entry == "read":
+            read_keeping_damaged(stray, persona)
+        else:
+            keep_lines_aside(stray, persona, [(2, BAD_JSON.decode())])
 
     assert raised.value.kind == "io" and isinstance(raised.value, OSError)
     assert refused == ["a file with damaged lines"]  # the heal's own refusal, once, for both outcomes
