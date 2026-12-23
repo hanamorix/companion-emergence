@@ -255,8 +255,8 @@ def install_over(final_dir: Path, work_dir: Path) -> Path | None:
     An error or Ctrl+C between the two renames puts the old folder back, and where it is gets printed.
 
     Returns the backup folder, or None when there was no live folder or it held nothing (no backup is kept then). Raises
-    `PersonaInUseError`, with nothing moved, while the lock is held. The lock is taken before the first rename and let go after the second, so no start,
-    rebuild or bridge can run in between; the locked file moves with the old folder into the backup, and
+    `PersonaInUseError`, with nothing moved, while the lock is held. The lock is taken before the first rename and let go
+    after the second, so no start, rebuild or bridge can run in between; the locked file moves with the old folder into the backup, and
     `release_lock` only closes the fd, so no second lock file is ever created at the path.
     """
     if not final_dir.exists():
