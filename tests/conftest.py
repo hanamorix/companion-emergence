@@ -18,9 +18,9 @@ from typing import Any
 
 import pytest
 
-from brain import dev_constants
 from brain.bridge import cli_throttle, model_error, provider_auth
 from brain.chat import pass2_queue
+from brain.memory import pending
 from tests.claude_spawn_guard import (
     no_real_claude_in_ci,  # noqa: F401  (autouse, J11: no real `claude` in CI)
 )
@@ -298,7 +298,7 @@ def _reset_cli_throttle() -> Iterator[None]:
 # attributed to the test that was running in the process that wrote it. It is installed once, when this module is
 # imported, and cannot be removed; while no test has a guard registered it returns at once.
 
-_QUEUE_FILE = dev_constants.PENDING_QUEUE_FILENAME
+_QUEUE_FILE = pending.PendingQueue(".").path.name
 _QUEUE_GUARDS: list[tuple[str, list[str]]] = []  # (directory of the guarded queue, offences of the running test)
 _WRITE_FLAGS = sum(getattr(os, name, 0) for name in ("O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC"))
 
@@ -1163,6 +1163,8 @@ def _ram_figure_not_required_by_default(monkeypatch: pytest.MonkeyPatch) -> Iter
     # S255: the memory fit's safety factor is 1.0 in the suite so the many tests that pin exact
     # arithmetic (a headroom equal to a prediction) keep their meaning; the tests of the factor itself
     # (test_ram_fit.py, test_ram_ladder.py, test_not_loaded_batch_check.py) set the shipped value explicitly.
+    from brain import dev_constants
+
     monkeypatch.setattr(dev_constants, "RAM_FIT_SAFETY_FACTOR", 1.0)
     # S220: the per-call peak reader is process-wide (on Linux it resets the kernel's peak
     # counter; elsewhere, S248, it samples the RSS in a thread): off by default so the suite's
