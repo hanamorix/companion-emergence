@@ -362,7 +362,7 @@ def champion_dir(persona_dir: str | Path) -> Path:
 def resolve_current_checkpoint(persona_dir: str | Path, *, read: PointerRead | None = None) -> Path | None:
     """The persona's CURRENT tuned judge (F2c inc7): the plain checkpoint dir
     its `current` pointer names, or `None` = the shared base judge (never
-    weight-tuned, or the pointer is absent/unreadable/dangling — absent-safe,
+    weight-tuned, the pointer is absent/unreadable/dangling, or the checkpoint is damaged — absent-safe,
     I9). The single source of truth for BOTH the weekly tick (what this week
     trains from and what the champion is) and the daily calibration tick's
     serve path. `read`: a `read_pointer` result the caller already has, used
@@ -590,7 +590,7 @@ def reap_unreferenced(champion_root: str | Path, *, persona_dir: str | Path | No
     Windows, I13) is retried on the next tick, and a staged dir orphaned by a
     crash is cleaned up. SAFETY (#838 3.10): nothing is reaped while the pointer
     is damaged (empty, unreadable bytes, or a name that is no stored checkpoint)
-    or cannot be read. A stored dir the pointer names is kept even if it holds
+    or cannot be read, or while the checkpoint it names is damaged. A stored dir the pointer names is kept even if it holds
     an adapter. An absent pointer means no tuned model, so every `adapter-*`
     dir is a leftover."""
     root = Path(champion_root)
@@ -641,7 +641,7 @@ def pointer_file(champion_root: str | Path) -> Path:
 
 def resolve_champion_adapter(champion_root: str | Path, *, read: PointerRead | None = None) -> Path | None:
     """Read `current` (or take `read`) and return the stored subdir it names,
-    or `None` (absent or damaged pointer, or any read error). Fail-soft — a
+    or `None` (absent or damaged pointer, damaged checkpoint, or any read error). Fail-soft — a
     resolve failure must degrade to the base judge (I9), never crash the
     serve/tick path."""
     state, name, _ = read or read_pointer(champion_root)

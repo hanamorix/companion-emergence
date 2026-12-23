@@ -474,7 +474,7 @@ def _rebuild_unreadable_judge(store, persona_dir: Path) -> None:
 
     Accepted edges (#838 B45, P4): the knob row of a judge set aside is not kept (the weekly reap deletes it), so one put back by
     hand serves without its calibration; the two looks can by chance lie close together; while the folder can neither be read nor
-    set aside, or the new pointer cannot be written, every step tries again, reads the checkpoint through again, and can leave an
+    set aside, a damaged one cannot be set aside, or the new pointer cannot be written, every step tries again, reads the checkpoint through again, and can leave an
     empty stamp folder in ``damaged_files/`` (as any failed move does), which the 14-day clean-up takes; a kill between the
     rename and the row loses the row."""
     from brain.memory import judge_lora
@@ -555,7 +555,7 @@ def _reap_orphan_knob_rows(store, persona_dir: Path) -> int:
 
     Never deletes the plain base-id row (the base judge's own knob) or a row
     of any other model id. SAFETY, mirroring `reap_unreferenced`: while the
-    pointer is damaged or cannot be read, nothing is reaped (the rows are what
+    pointer is damaged or cannot be read, or its checkpoint is damaged, nothing is reaped (the rows are what
     rebuilds it). An absent pointer means no tuned checkpoint serves, so
     every `<base id>@...` row is an orphan. Returns the rows deleted."""
     from brain.memory import judge_lora
