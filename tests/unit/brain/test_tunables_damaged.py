@@ -173,7 +173,7 @@ _CASES = {
 }
 
 
-@pytest.mark.large_grid(reason="A-72 asks each damage with and without a startup copy", ids=50)
+@pytest.mark.large_grid(reason="A-72 asks each damage with and without a startup copy", ids=48)
 @pytest.mark.parametrize("with_copy", [True, False], ids=["copy", "no-copy"])
 @pytest.mark.parametrize("case", _CASES)
 def test_a_damaged_file_is_read_in_part_left_alone_and_repaired_only_on_a_yes(home, persona, case, with_copy):
@@ -405,7 +405,7 @@ def test_a_setting_a_parsing_file_does_not_have_is_its_default_not_the_copys(hom
     (home / _COPY).write_bytes(_GOOD)
     (home / _FILE).write_bytes(b"")
 
-    assert tunables.get_tunable("a.n", 1) == 1
+    assert tunables.reading() == {"a.n": (1, "default")}
 
 
 def test_a_wrong_value_typed_while_the_bridge_runs_gets_its_notice(home):
