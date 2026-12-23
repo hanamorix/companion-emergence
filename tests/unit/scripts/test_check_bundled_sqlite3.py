@@ -1,0 +1,42 @@
+"""`scripts/check_bundled_sqlite3.py`, the check of the shipped `sqlite3` program (#897)."""
+
+from __future__ import annotations
+
+import importlib.util
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "check_bundled_sqlite3.py"
+_spec = importlib.util.spec_from_file_location("check_bundled_sqlite3_under_test", _SCRIPT)
+check = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(check)
+
+
+def test_every_damage_is_one_python_cannot_read_past(tmp_path):
+    original = tmp_path / "original.db"
+    check.make_database(original)
+    with closing(sqlite3.connect(original)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+    for name, damage in check.DAMAGE.items():
+        damaged = tmp_path / f"{name}.db"
+        damaged.write_bytes(damage(original.read_bytes()))
+        with closing(sqlite3.connect(damaged)) as conn:
+            try:
+                verdict = conn.execute("PRAGMA integrity_check").fetchall()
+            except sqlite3.DatabaseError:
+                continue
+        assert verdict != [("ok",)], name
+
+
+def test_a_missing_program_and_one_that_fails_both_stop_the_check(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit, match="-version exited"):
+        check.check(Path(sys.executable))  # Python refuses `-version`
+
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    with pytest.raises(SystemExit, match="no sqlite3 program beside"):
+        check.main()
