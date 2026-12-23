@@ -121,37 +121,189 @@ def test_a_zip_that_cannot_take_a_copy_is_left_and_the_copy_stays(persona: Path,
         assert _members(persona, "conversations.zip")[SEGMENT_NAME] == b"something else\n"
 
 
-@pytest.mark.parametrize("ends", ["a-failed-read", "a-stop"])
-def test_an_uploads_run_that_ends_early_leaves_the_old_zip_and_nothing_unfinished(persona: Path, ends: str) -> None:
+def _left(folder: Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if p.is_file())
+
+
+def _stop_from(call: int | None, on_stop=lambda: None):
+    """A stop that is asked for from the ``call``-th question on (never for None); ``on_stop`` runs at that question."""
+    asked: list[int] = []
+
+    def stop() -> bool:
+        asked.append(1)
+        if len(asked) == call:
+            on_stop()
+        return call is not None and len(asked) >= call
+
+    return stop
+
+
+def _flip(path: Path, offset: int) -> None:
+    with open(path, "rb+") as fh:
+        fh.seek(offset)
+        byte = fh.read(1)[0]
+        fh.seek(offset)
+        fh.write(bytes([byte ^ 0xFF]))
+
+
+def _data_offset(info: zipfile.ZipInfo) -> int:
+    return info.header_offset + 30 + len(info.filename) + 10  # the local header, the name, then into the packed bytes
+
+
+def test_a_failed_run_leaves_the_old_zip_and_nothing_unfinished(persona: Path) -> None:
     target = _zip(persona, "uploads.zip")
     add_to_zip(target, [("files/old", lambda: b"old")])
     before = target.read_bytes()
-    asked: list[str] = []
 
     def second() -> bytes:
         raise OSError("the disk failed")
 
-    def stop() -> bool:
-        asked.append("asked")
-        return len(asked) > 1  # between the first file and the second
-
-    sources = [("files/one", lambda: b"one"), ("files/two", second)]
-    if ends == "a-stop":
-        assert add_to_zip(target, sources, should_stop=stop) == {}
-    else:
-        with pytest.raises(OSError, match="the disk failed"):
-            add_to_zip(target, sources)
+    with pytest.raises(OSError, match="the disk failed"):
+        add_to_zip(target, [("files/one", lambda: b"one"), ("files/two", second)])
 
     assert target.read_bytes() == before
-    assert sorted(p.name for p in target.parent.iterdir()) == ["uploads.zip"]
+    assert _left(target.parent) == ["uploads.zip"]
 
 
-def test_the_weekly_run_passes_the_stop_to_the_uploads(persona: Path) -> None:
-    save_image_bytes(persona, PNG, "image/png")
+@pytest.mark.parametrize("half", ["uploads", "conversations"])
+def test_a_stopped_run_publishes_what_it_has_and_the_next_run_adds_the_rest(persona: Path, half: str) -> None:
+    if half == "uploads":
+        names = [f"images/{save_image_bytes(persona, PNG + extra, 'image/png').sha}.png" for extra in (b"1", b"2")]
+    else:
+        _ended_conversation(persona)
+        names = [BUFFER_NAME, SEGMENT_NAME]
+    zip_path = _zip(persona, f"{half}.zip")
+    begun: list[int] = []
 
-    run_weekly_backups(persona, lambda: True)
+    def stop() -> bool:
+        if zip_path.with_name(f"{zip_path.name}.next").exists():
+            begun.append(1)
+        return bool(begun)  # from the second file on
 
-    assert not _zip(persona, "uploads.zip").exists()
+    def loose() -> set[str]:
+        return {name for name in names if _copy(persona, name).exists()}
+
+    run_weekly_backups(persona, stop)
+
+    first = set(_members(persona, zip_path.name))
+    assert len(first) == 1 and first < set(names)
+    assert not zip_path.with_name(f"{zip_path.name}.next").exists()
+    if half == "conversations":
+        assert loose() == set(names) - first  # a copy goes only when the published zip holds it
+
+    run_weekly_backups(persona)
+
+    assert set(_members(persona, zip_path.name)) == set(names)
+    if half == "conversations":
+        assert loose() == set()
+
+
+def test_a_stopped_run_whose_check_fails_keeps_the_loose_copies(persona: Path) -> None:
+    _ended_conversation(persona)
+    target = _zip(persona, "conversations.zip")
+    add_to_zip(target, [("active_conversations/other.jsonl", lambda: b"an earlier conversation\n")])
+    before = target.read_bytes()
+    staged = target.with_name("conversations.zip.next")
+
+    run_weekly_backups(persona, _stop_from(3, lambda: _flip(staged, 10)))
+
+    assert target.read_bytes() == before and not staged.exists()
+    assert _copy(persona, SEGMENT_NAME).exists() and _copy(persona, BUFFER_NAME).exists()
+
+
+def test_a_stop_that_adds_nothing_still_drops_a_copy_the_zip_holds(persona: Path) -> None:
+    _ended_conversation(persona)
+    run_daily_copies(persona)  # the segment's copy is up to date, so the sweep leaves it as it is
+    held = _copy(persona, SEGMENT_NAME).read_bytes()
+    add_to_zip(_zip(persona, "conversations.zip"), [(SEGMENT_NAME, lambda: held)])
+
+    run_weekly_backups(persona, _stop_from(2))
+
+    assert not _copy(persona, SEGMENT_NAME).exists() and _copy(persona, BUFFER_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("fault", "stops"),
+    [("old-bytes", True), ("old-bytes", False), ("list-missing", True), ("list-missing", False), ("list-size", True), ("new-member", True)],
+)
+def test_a_run_whose_check_fails_keeps_the_old_zip(persona: Path, monkeypatch, fault: str, stops: bool) -> None:
+    target = _zip(persona, "uploads.zip")
+    staged = target.with_name("uploads.zip.next")
+    add_to_zip(target, [("files/old", lambda: b"old")])
+    before = target.read_bytes()
+    real_close, real_writestr = zipfile.ZipFile.close, zipfile.ZipFile.writestr
+
+    def close(zf) -> None:
+        if zf.mode == "a" and zf.fp is not None and str(zf.filename) == str(staged):
+            if fault == "list-missing":
+                del zf.filelist[0]
+            else:
+                zf.filelist[0].file_size += 1
+        real_close(zf)
+
+    def writestr(zf, name, data) -> None:
+        real_writestr(zf, name, data)
+        zf.fp.flush()
+        _flip(staged, _data_offset(zf.getinfo(name)))
+
+    if fault.startswith("list"):
+        monkeypatch.setattr(zipfile.ZipFile, "close", close)
+    if fault == "new-member":
+        monkeypatch.setattr(zipfile.ZipFile, "writestr", writestr)
+    # The third question comes after the first new member is written. Byte 10 is in the old member's local header, which
+    # no member test reads.
+    on_third = (lambda: _flip(staged, 10)) if fault == "old-bytes" else (lambda: None)
+    stop = _stop_from(3, on_third)
+    asked: list[int] = []
+
+    def not_stopped() -> bool:
+        asked.append(1)
+        if len(asked) == 3:
+            on_third()
+        return False
+
+    with pytest.raises(OSError):
+        add_to_zip(target, [("files/one", lambda: b"one"), ("files/two", lambda: b"two")], should_stop=stop if stops else not_stopped)
+
+    assert target.read_bytes() == before
+    assert _left(target.parent) == ["uploads.zip"]
+
+
+@pytest.mark.parametrize(
+    ("damaged", "stop_from", "published"),
+    [(0, None, False), (0, 3, True), (1, 4, True), (0, 4, False)],
+    ids=["no-stop", "stop-before-the-old-members", "stop-between-two", "damage-before-the-stop"],
+)
+def test_the_old_members_are_tested_only_until_a_stop(persona: Path, damaged: int, stop_from, published: bool) -> None:
+    target = _zip(persona, "uploads.zip")
+    add_to_zip(target, [("files/a", lambda: b"a" * 400), ("files/b", lambda: b"b" * 400)])
+    with zipfile.ZipFile(target) as zf:
+        offset = _data_offset(zf.infolist()[damaged])
+    _flip(target, offset)
+    before = target.read_bytes()
+
+    # Questions: before the new file, after the copy of the old zip, then before each old member.
+    if published:
+        assert add_to_zip(target, [("files/new", lambda: b"new")], should_stop=_stop_from(stop_from)) == {"files/new": True}
+        with zipfile.ZipFile(target) as zf:
+            assert zf.namelist() == ["files/a", "files/b", "files/new"]
+    else:
+        with pytest.raises(OSError):
+            add_to_zip(target, [("files/new", lambda: b"new")], should_stop=_stop_from(stop_from))
+        assert target.read_bytes() == before
+
+    assert _left(target.parent) == ["uploads.zip"]
+
+
+def test_a_stop_during_the_copy_of_the_old_zip_publishes_nothing(persona: Path) -> None:
+    target = _zip(persona, "uploads.zip")
+    add_to_zip(target, [("files/old", lambda: b"old")])
+    before = target.read_bytes()
+
+    assert add_to_zip(target, [("files/new", lambda: b"new")], should_stop=_stop_from(2)) == {}
+
+    assert target.read_bytes() == before
+    assert _left(target.parent) == ["uploads.zip"]
 
 
 def test_a_conversation_whose_copy_cannot_be_written_keeps_its_loose_copies(persona: Path) -> None:

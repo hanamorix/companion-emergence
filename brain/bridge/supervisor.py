@@ -1633,7 +1633,7 @@ def _build_gated_jobs(
 
         def _weekly_backup_run() -> JobOutcome:
             weekly_backup.run_weekly_backups(persona_dir, should_stop)
-            # A run the stop may have ended early is not done: its cadence stays, and the next run starts it again.
+            # A run a stop was asked during is not done: its cadence stays, and the next quiet moment adds the rest.
             return JobOutcome.PAUSED if should_stop is not None and should_stop() else JobOutcome.COMPLETED
 
         jobs.append(

@@ -27,18 +27,19 @@ logger = logging.getLogger(__name__)
 
 
 def run_weekly_backups(persona_dir: Path, should_stop: Callable[[], bool] | None = None) -> None:
-    """Both halves; one that fails is reported or logged and does not stop the other. ``should_stop`` ends the uploads half
-    between two files, leaving its zip as it was.
+    """Both halves; one that fails is reported or logged and does not stop the other. ``should_stop`` ends either half between
+    two files: its zip keeps what was added, and the next run adds the rest, seen from the members' names.
 
-    Accepted edge (P4): a stopped run starts again from nothing, so a first uploads run longer than the app ever stays open
-    does not finish."""
+    Accepted edge (P4): a computer switched off, or an app killed, in the middle of a run loses that run's work, because
+    nothing is published before the end or a stop. If every run ended that way, there would never be a backup of the uploads.
+    The uploads themselves are not touched."""
     backups = persona_dir / dev_constants.BACKUPS_DIRNAME
     for step, zip_name in (
         (_sweep_conversations, dev_constants.CONVERSATIONS_BACKUP_ZIP),
-        (partial(_back_up_uploads, should_stop=should_stop), dev_constants.UPLOADS_BACKUP_ZIP),
+        (_back_up_uploads, dev_constants.UPLOADS_BACKUP_ZIP),
     ):
         try:
-            step(persona_dir, backups / zip_name)
+            step(persona_dir, backups / zip_name, should_stop=should_stop)
         except OSError as exc:
             logger.warning("weekly backup: %s left as it was: %s", zip_name, exc, exc_info=True)
             report_io_fault(persona_dir, backups / zip_name, exc)
@@ -58,7 +59,7 @@ def _ended_copies(persona_dir: Path) -> dict[str, list[str]]:
     return found
 
 
-def _sweep_conversations(persona_dir: Path, zip_path: Path) -> None:
+def _sweep_conversations(persona_dir: Path, zip_path: Path, *, should_stop: Callable[[], bool] | None) -> None:
     ended = set(_ended_copies(persona_dir))
     if not ended:
         return
@@ -67,8 +68,8 @@ def _sweep_conversations(persona_dir: Path, zip_path: Path) -> None:
     # Listed again: the refresh may have made a copy, and a put-back may have brought a buffer back.
     names = [name for sid, names in _ended_copies(persona_dir).items() if sid in ended - unsettled for name in names]
     copies = persona_dir / dev_constants.BACKUPS_DIRNAME
-    held = add_to_zip(zip_path, ((name, partial(_bytes_of, persona_dir, copies / name)) for name in names))
-    for name, same in held.items():
+    held = add_to_zip(zip_path, ((name, partial(_bytes_of, persona_dir, copies / name)) for name in names), should_stop=should_stop)
+    for name, same in held.items():  # the zip that holds them is published
         if same:
             delete_file(copies / name)
         else:

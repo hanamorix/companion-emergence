@@ -16,6 +16,7 @@ outcomes) is the code under test, not a proxy.
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -439,6 +440,21 @@ def test_a_weekly_backup_run_the_app_stops_is_not_counted_as_done(tmp_path, monk
     job = next(j for j in _real_jobs(_persona(tmp_path), should_stop=lambda: stopping) if j.name == "weekly_backup")
 
     assert job.run() is outcome
+
+
+@pytest.mark.parametrize("upload", ["wrong-content", "cannot-be-read"])
+def test_an_upload_left_out_does_not_keep_the_weekly_backup_due(tmp_path, upload):
+    persona_dir = _persona(tmp_path)
+    target = persona_dir / "files" / hashlib.sha256(b"what was stored").hexdigest()
+    target.parent.mkdir()
+    if upload == "wrong-content":
+        target.write_bytes(b"not what was stored")
+    else:
+        target.mkdir()  # a folder in the file's place cannot be read
+    job = next(j for j in _real_jobs(persona_dir, should_stop=lambda: False) if j.name == "weekly_backup")
+
+    assert job.run() is JobOutcome.COMPLETED
+    assert target.name in (persona_dir / dev_constants.HEARTBEAT_LOG_NAME).read_text()  # it was tried, and reported
 
 
 def test_c15a_idle_flip_real_table_stops_before_calibration(tmp_path, stubs):
