@@ -246,9 +246,14 @@ def test_a_failed_write_of_the_renewal_is_reported_and_the_key_still_loads(perso
     assert (failing, "io_fault", STUCK) in _rows(persona)
     _assert_no_key_bytes(persona, caplog)
 
+    def renewed() -> bool:
+        return all((persona / rel).stat().st_mtime_ns < (PAST + AHEAD) * 10**9 for rel in (KEY, REC))
+
+    # a second copy that fails stops nothing: this very load renews the other two
+    assert renewed() is (failing == SIB_NAME)
+
     assert KindledIdentity.load_or_create(persona).key_id == _id(A)
-    # the next load writes the key file and the record anew; a second copy that failed already holds this key
-    assert all((persona / rel).stat().st_mtime_ns < (PAST + AHEAD) * 10**9 for rel in (KEY, REC))
+    assert renewed()  # the next load tries again; a second copy that failed already holds this key
     assert _bytes(persona / SIB) == A
 
     _flip_key_keeping_its_date(persona)
@@ -272,7 +277,7 @@ def _killing_replace(monkeypatch, writes: int) -> list[str]:
 
 
 @pytest.mark.parametrize("writes", [1, 2, 3], ids=["after-the-second-copy", "after-the-key-file", "after-the-record"])
-def test_a_renewal_killed_after_each_of_its_writes_leaves_the_key(persona, monkeypatch, writes):
+def test_a_renewal_killed_after_each_of_its_writes_leaves_the_key(persona, monkeypatch, caplog, writes):
     _dated_ahead(persona)
     with monkeypatch.context() as patch:
         done = _killing_replace(patch, writes)
@@ -282,19 +287,23 @@ def test_a_renewal_killed_after_each_of_its_writes_leaves_the_key(persona, monke
 
     assert KindledIdentity.load_or_create(persona).key_id == _id(A)
     assert (_bytes(persona / KEY), _bytes(persona / SIB), _record(persona)) == (A, A, _id(A))
+    _assert_no_key_bytes(persona, caplog)
 
 
 @pytest.mark.parametrize(
     "ahead, writes",
     [pytest.param(False, [], id="healthy"), pytest.param(True, [SIB_NAME, KEY_NAME, REC_NAME], id="dates-ahead")],
 )
-def test_two_loads_at_once_write_no_more_than_once(persona, monkeypatch, ahead, writes):
+def test_two_loads_at_once_write_no_more_than_once(persona, monkeypatch, caplog, ahead, writes):
     if ahead:
         _dated_ahead(persona)
     else:
         KindledIdentity.load_or_create(persona)
     done = _killing_replace(monkeypatch, 0)  # 0: only counts
-    threads = [threading.Thread(target=KindledIdentity.load_or_create, args=(persona,)) for _ in range(2)]
+    used: list[str] = []
+    threads = [
+        threading.Thread(target=lambda: used.append(KindledIdentity.load_or_create(persona).key_id)) for _ in range(2)
+    ]
 
     with file_lock(persona / KEY):
         for thread in threads:
@@ -303,7 +312,9 @@ def test_two_loads_at_once_write_no_more_than_once(persona, monkeypatch, ahead, 
         thread.join(10)
 
     assert not any(thread.is_alive() for thread in threads)
+    assert len(used) == 2 and used[0] == used[1]
     assert done == writes
+    _assert_no_key_bytes(persona, caplog)
 
 
 @pytest.mark.parametrize(
