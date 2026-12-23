@@ -13,9 +13,7 @@ from collections.abc import Iterator
 from tests.source_tree import brain_trees
 
 #: (file, enclosing function) of the chained saves that pass no folder, each with why.
-ALLOWED = {
-    ("brain/health/attempt_heal.py", "save_with_backup"): "felt-time's save: until step 31 puts it on write_json",
-}
+ALLOWED: dict[tuple[str, str], str] = {}
 
 #: Functions whose ``persona_dir`` only reaches a chained save through them, so every caller must give it.
 PASSES_ON = {

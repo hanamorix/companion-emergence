@@ -651,7 +651,8 @@ export interface BridgeStatus {
   client_origin?: string | null;
   service_installed?: boolean;
   recovery_needed?: boolean;
-  /** A damaged database stopped the app and its repair has not finished (#838). */
+  /** A damaged database stopped the app and its repair has not finished, or it cannot be told whether there is a damage
+   *  note (#838). */
   repair_pending?: boolean;
   supervisor?: SupervisorInfo | null;
   kill_bound_s?: number;

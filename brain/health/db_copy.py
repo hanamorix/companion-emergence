@@ -133,7 +133,10 @@ def copy_databases(persona_dir: Path, should_stop: Callable[[], bool] | None = N
 
 def _look(persona_dir: Path, db: Path) -> DatabaseFile | None:
     """``database_file_state`` with its findings reported: an emptied database as damage, a file that cannot be looked at as an
-    I/O fault (None)."""
+    I/O fault (None).
+
+    Accepted edge (#838 B42 case 7, S197): the copy of an old ``data/works.db`` that an older version of the app retired
+    without its copy reads as emptied here and brings one stop, with nothing lost."""
     try:
         state = database_file_state(db)
     except OSError as exc:

@@ -490,7 +490,7 @@ def save_with_backup_text(
 
     The text variant — for callers whose payload is already a string and
     should not be JSON-encoded (markdown bodies, voice.md, work files).
-    For JSON dicts, use save_with_backup which delegates here after encoding.
+    For JSON dicts, use ``brain.health.json_io.write_json``, which comes here after encoding.
 
     Keyword-only additions for brain.health.json_io (every default reproduces
     the behaviour above byte for byte): ``keep_backups=False`` makes no backup

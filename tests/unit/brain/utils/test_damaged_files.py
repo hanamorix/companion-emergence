@@ -184,7 +184,6 @@ def test_a_symlink_to_a_file_is_kept_aside_under_its_own_name(tmp_path, requires
 
 
 _CYCLE_MODULES = (
-    "brain.health.attempt_heal",
     "brain.health.json_io",
     "brain.health.walker",
     "brain.files.protected_memory",
@@ -206,7 +205,7 @@ _CYCLE_MODULES = (
 
 @pytest.mark.no_base_failure(reason="a standing guard: the modules import cleanly in a fresh interpreter, which also holds on the old code")
 def test_the_moved_modules_import_cleanly_each_first_in_a_fresh_interpreter():
-    """json_io does not import attempt_heal and attempt_heal imports nothing of the health package (step 8): no cycle, whichever loads first.
+    """No import cycle among these modules, whichever loads first (#838 step 8).
 
     The child runs from the repo root with the repo root first on PYTHONPATH (as tests/unit/brain/test_s6_import_order.py does)
     and checks ``brain`` came from this checkout, so an editable install of another checkout cannot stand in for it.

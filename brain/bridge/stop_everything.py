@@ -71,11 +71,12 @@ def _stop_is_off(persona_dir: Path) -> bool:
     return True
 
 
-def stop_for_damage(persona_dir: Path, databases: list[str], finder: str) -> None:
-    """Turn the whole app off for damage in ``databases`` (persona-relative names). Does not return when this is the bridge."""
+def stop_for_damage(persona_dir: Path, databases: list[str], finder: str, *, older: str | None = None) -> None:
+    """Turn the whole app off for damage in ``databases`` (persona-relative names). Does not return when this is the bridge.
+    ``older`` names the one that was older than the app's own records of it (spec 8.6), for the note."""
     writer: bool | None
     try:
-        writer = damage_note.write_note_once(persona_dir, databases, finder)
+        writer = damage_note.write_note_once(persona_dir, databases, finder, older=older)
     except (OSError, ValueError) as exc:
         logger.error("could not write the damage note in %s (%s); stopping without it", persona_dir, exc)
         report_io_fault(persona_dir, damage_note.note_path(persona_dir), exc)

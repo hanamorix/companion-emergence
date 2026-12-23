@@ -97,7 +97,6 @@ LEGACY = {
 # The module itself and the legacy helpers' own files are not call sites of what they define.
 SKIP_FILES = {"brain/health/json_io.py"}
 SKIP_LEGACY_IN = {
-    "brain/health/attempt_heal.py",
     "brain/health/jsonl_reader.py",
     "brain/health/json_io.py",
 }
@@ -828,7 +827,7 @@ def test_cs2_b_each_pattern_family_is_classified(source: str, expected: dict[str
 
 def test_cs2_b_the_legacy_helper_files_do_not_count_their_own_definitions() -> None:
     src = "def attempt_heal(p, f):\n    return attempt_heal(p, f)\n"
-    assert scan_source(src, "brain/health/attempt_heal.py") == Counter()
+    assert scan_source(src, "brain/health/jsonl_reader.py") == Counter()
 
 
 def _allow(text: str) -> dict:
@@ -1018,13 +1017,6 @@ _DELETED_LEGACY_NAMES = {
     "read_last_n_jsonl_lines",
 }
 
-# Frozen copies of what the held felt-time files still call, byte for byte (main's rulings, 2026-10-18).
-_KEPT_SAVE_WITH_BACKUP = (
-    "def save_with_backup(path: Path, data: Any, backup_count: int = 3) -> None:\n"
-    '    """Atomic JSON save with .bak rotation. Delegates to save_with_backup_text."""\n'
-    '    save_with_backup_text(path, json.dumps(data, indent=2) + "\\n", backup_count=backup_count)'
-)
-
 
 def _def_names(source: str) -> set[str]:
     """The names of the top-level defs and classes of a source text."""
@@ -1037,10 +1029,6 @@ def _top_defs(tree: ast.Module) -> dict[str, ast.AST]:
     }
 
 
-def _defs(path: Path) -> dict[str, ast.AST]:
-    return _top_defs(ast.parse(path.read_text(encoding="utf-8")))
-
-
 # The one place a JSONL line is judged, below json_io (#643); a new function here changes `test_pc2` (#838 spec 11.1 (2)).
 _JSONL_READER_DEFS = {
     "JsonlLineError",
@@ -1048,7 +1036,6 @@ _JSONL_READER_DEFS = {
     "LineVerdict",
     "classify_line",
     "_parse_lines",
-    "iter_jsonl_skipping_corrupt",
     "first_damaged_line",  # the shared save's check before a rotation (#838 7.1)
 }
 # The functions of json_io.py that judge or parse a JSONL line; a new hand-written skip loop there changes this set
@@ -1067,29 +1054,14 @@ def _line_judges(source: str) -> set[str]:
     }
 
 
-def test_pc2_legacy_names_are_undefined_and_kept_helpers_are_exact() -> None:
+def test_pc2_legacy_names_are_undefined_and_the_line_reader_holds_only_its_parts() -> None:
     from tests.source_tree import brain_sources, brain_trees
 
     for rel, tree in brain_trees().items():
         defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         assert not (defined & _DELETED_LEGACY_NAMES), (rel, defined & _DELETED_LEGACY_NAMES)
-    heal = REPO / "brain" / "health" / "attempt_heal.py"
-    swb = _defs(heal)["save_with_backup"]
-    assert ast.dump(swb) == ast.dump(ast.parse(_KEPT_SAVE_WITH_BACKUP).body[0]), "save_with_backup must stay byte-identical"
     # classify_line and LineVerdict are here on purpose (#643): the one place a JSONL line is judged, below json_io
     assert _def_names(brain_sources()["brain/health/jsonl_reader.py"]) == _JSONL_READER_DEFS
-    # The only brain modules that still call the kept helpers are the held felt-time files.
-    importers = set()
-    for rel, text in brain_sources().items():
-        if rel in ("brain/health/attempt_heal.py", "brain/health/jsonl_reader.py", "brain/health/json_io.py"):
-            continue
-        if re.search(r"import[^\n]*\b(save_with_backup|iter_jsonl_skipping_corrupt)\b", text):
-            importers.add(rel)
-    assert importers == {
-        "brain/felt_time/state.py",
-        "brain/felt_time/chat_log.py",
-        "brain/felt_time/anchors.py",
-    }, importers
 
 
 def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -> None:
@@ -1109,7 +1081,6 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/body/energy_inputs.py",
         "brain/bridge/call_counter.py",
         "brain/bridge/cli_throttle.py",
-        "brain/bridge/persona_state.py",
         "brain/bridge/provider.py",
         "brain/bridge/server.py",
         "brain/bridge/shutdown_progress.py",
@@ -1117,11 +1088,8 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/chat/engine.py",
         "brain/emotion/engine_files.py",
         "brain/emotion/vocabulary_file.py",
-        "brain/felt_time/anchors.py",
         "brain/felt_time/chat_log.py",
-        "brain/felt_time/state.py",
         "brain/files/protected_memory.py",
-        "brain/health/attempt_heal.py",
         "brain/health/soul_candidate_repair.py",
         "brain/ingest/pipeline.py",
         "brain/memory/recall_diagnostics.py",
@@ -1134,6 +1102,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
 
     marked = {rel for rel, text in brain_sources().items() if "# json-io: ok --" in text}
     assert marked == {
+        "brain/recovery/cli.py",  # #838 3.6: the dry run's JSON line on stdout for a refused database, no file
         # #838 step 24 (6.4): store-open sites; the shared open reports a refused open
         "brain/bridge/feed.py",
         "brain/bridge/persona_state.py",
@@ -1158,6 +1127,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/emotion/vocabulary_file.py",
         "brain/engines/_interests.py",
         "brain/engines/reflex.py",
+        "brain/felt_time/state.py",  # #838 step 31 (10.2): felt time's repairing read; both readers catch its raise
         "brain/health/daily_copy.py",  # #838 step 29 (2.3): a `rolled_to` pointer that cannot be read stops that buffer's step
         "brain/health/damage_note.py",  # #838 step 23 (8.5): an unreadable damage note counts as a note
         "brain/health/question_notice.py",  # #838 step 30 (6.5): a note that cannot be written and an answer that cannot be read
