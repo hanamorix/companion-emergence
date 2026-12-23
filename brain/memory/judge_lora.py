@@ -493,9 +493,10 @@ def _mark_lasting(persona_dir: str | Path) -> None:
 
 
 def second_look(persona_dir: str | Path) -> None:
-    """The maintenance pass's look at the judge (#838 2.3, 3.10): the files are read through; a fault or damage still there is
-    marked as lasting, sound files take the entry away. Nothing else is changed here; the next judge step rebuilds, because it
-    needs the settings rows."""
+    """The maintenance pass's look at the judge (#838 2.3, 3.10). While the entry is "found once" the files are read through; a
+    fault or damage still there is marked as lasting, sound files take the entry away. A "lasting" entry is left to the judge
+    steps: the look reads no checkpoint and does not take it away (B56). Nothing else is changed here; the next judge step
+    rebuilds, because it needs the settings rows."""
     persona_dir = Path(persona_dir)
     if read_pointer(champion_dir(persona_dir), persona_dir=persona_dir, second=True).state == "unreadable":
         _mark_lasting(persona_dir)  # a damaged checkpoint is marked by the read itself
@@ -537,9 +538,10 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
     read its files through found a damaged one. `judge_selftune.repair_judge_pointer` rebuilds the judge for it at once.
 
     While the judge's entry stands (B45), its state says who reads the named checkpoint's files through (about 2.2 GB) and
-    checks their contents (`checkpoint_damage`) (B51). "found once": the maintenance pass alone (``second``); any other look
-    answers `unreadable` without reading them and leaves the entry. "lasting": every look. Only a look that has read them and
-    found no damage takes the entry away; damage makes it lasting at once.
+    checks their contents (`checkpoint_damage`) (B51). "found once": a ``second`` look alone (the maintenance pass); any other
+    look answers `unreadable` without reading them and leaves the entry. "lasting": every look but a ``second`` one, which
+    neither reads them nor takes the entry away (B56). On a sound pointer only a look that has read them and found no damage
+    takes the entry away; damage makes it lasting at once.
 
     Accepted (#838 B51, P4): a read fault that clears by itself can hold the weekly training back until the next maintenance
     pass, up to about six hours."""
@@ -565,6 +567,8 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
                 if (missing := checkpoint_damage(looked, contents=False)) is not None:
                     answer = PointerRead("bad_checkpoint", name, damaged_file=missing)
         if persona_dir is not None and (entry := _fault_state(persona_dir)) is not None:
+            if second and entry == question_notice.LASTING:
+                return answer
             if answer.state == "ok":
                 if not (second or entry == question_notice.LASTING):
                     return PointerRead("unreadable", None)  # B51: found once, the pass has not looked yet

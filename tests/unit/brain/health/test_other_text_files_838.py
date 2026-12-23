@@ -18,14 +18,14 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
-from brain.bridge import central_cadence, supervisor
+from brain.bridge import central_cadence, provider_auth, supervisor
 from brain.bridge.central_cadence import JobOutcome
 from brain.bridge.model_tier import MODEL_RELEVANCE_JUDGE
 from brain.engines import research_notes, research_recovery
 from brain.health import json_io, question_notice, sidecar_sweep, unreadable
 from brain.health.json_io import DryRunReads
 from brain.ingest import buffer, extraction_backfill
-from brain.memory import judge_lora, judge_selftune, relevance_judge
+from brain.memory import floor_calibration, judge_lora, judge_selftune, relevance_judge
 from brain.memory.store import MemoryStore
 from brain.tools.impls.read_work import read_work
 from brain.utils import damaged_files, file_ops
@@ -1016,6 +1016,93 @@ def test_the_pass_reads_the_checkpoint_once_and_a_start_look_not_at_all(
     read = sorted(name for kind, name in seen if kind == "read")
     assert read == ([] if at_start else sorted(p.name for p in (root / "adapter-0").iterdir()))
     assert _entry(persona) == ("found_once" if at_start else None)
+
+
+# ---- an expired login, and the pass over a "lasting" entry (#838 build answer B56) --------------------------------------------
+
+
+@pytest.fixture
+def _login():
+    provider_auth.reset()
+    yield
+    provider_auth.reset()
+
+
+def _old_log_rows(store: MemoryStore) -> int:
+    return store._conn.execute("SELECT COUNT(*) FROM calibration_log WHERE day_bucket = '2000-01-01'").fetchone()[0]
+
+
+_HELD = {  # entry, provider, pointer bytes (None: sound), whether the run is held
+    "lasting": ("lasting", "claude-cli", None, True),
+    "lasting-pointer-bytes-damaged": ("lasting", "claude-cli", BAD, True),
+    "lasting-pointer-names-nothing": ("lasting", "claude-cli", b"adapter-gone", True),
+    "lasting-a-needed-file-missing": ("lasting", "claude-cli", None, True),  # its rebuild waits
+    "lasting-provider-without-a-login": ("lasting", "ollama", None, False),
+    "found-once": ("found_once", "claude-cli", None, False),
+    "no-entry": (None, "claude-cli", None, False),
+}
+
+
+@pytest.mark.parametrize("case", list(_HELD))
+def test_with_an_expired_login_a_lasting_judge_is_left_unread(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, _login, case: str
+) -> None:
+    entry, provider, pointer, held = _HELD[case]
+    # one checkpoint in use, so that a damaged pointer can be written anew
+    root, _trained = _judge(store, persona, "ur")
+    files = sorted(p.name for p in (root / "adapter-0").iterdir())
+    (persona / "persona_config.json").write_text(json.dumps({"provider": provider}), encoding="utf-8")
+    if entry is not None:
+        question_notice.note(judge_lora.pointer_file(root), persona)
+    if entry == "lasting":
+        judge_lora._mark_lasting(persona)
+    if pointer is not None:
+        (root / "current").write_bytes(pointer)
+    missing = case == "lasting-a-needed-file-missing"
+    if missing:
+        _damage(root / "adapter-0", "config.json", "missing")
+    store.log_calibration_sample("q", ["m"], [0.5], "model")
+    store._conn.execute("UPDATE calibration_log SET day_bucket = '2000-01-01'")
+    store._conn.commit()
+    loaded: list[str | None] = []
+    fitted: list[str] = []
+    monkeypatch.setattr(relevance_judge, "label_calibration_sample", lambda *a, **k: loaded.append(k["full_model_dir"]) or 0)
+    for name in ("derive_and_persist_floor", "derive_and_persist_cosine_floor"):
+        monkeypatch.setattr(floor_calibration, name, lambda *a, _name=name, **k: fitted.append(_name))
+    provider_auth.note_cli_failure("OAuth session expired")
+    seen = _count_opens(monkeypatch)
+
+    ran = _idle_passes(persona, "daily_calibration", passes=3)
+
+    read = sorted(name for kind, name in seen if kind == "read")
+    assert _old_log_rows(store) == 0
+    if held:
+        assert ran == 3  # never done, so it stays due
+        assert [o for o in seen if o[0] != "slot"] == [] and loaded == [] and fitted == []
+        assert _entry(persona) == "lasting"
+        assert (root / "current").read_bytes() == b"adapter-0"
+        provider_auth.reset()  # the login is back: the files are read, or the judge rebuilt, and the entry goes
+        _idle_passes(persona, "daily_calibration")
+        assert _entry(persona) is None and loaded == [None if missing else str(root / "adapter-0")]
+    else:
+        assert ran == 1 and len(loaded) == 1 and fitted
+        assert read == (files if entry == "lasting" else [])
+        assert _entry(persona) == ("found_once" if entry == "found_once" else None)
+
+
+@pytest.mark.parametrize("pointer", [None, BAD], ids=["sound", "pointer-damaged"])
+def test_the_pass_leaves_a_lasting_entry_to_the_judge_steps(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, pointer: bytes | None
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    question_notice.note(judge_lora.pointer_file(root), persona)
+    judge_lora._mark_lasting(persona)
+    if pointer is not None:
+        (root / "current").write_bytes(pointer)
+    seen = _count_opens(monkeypatch)
+    unreadable.run_unreadable_pass(persona)
+    assert seen == []
+    assert _entry(persona) == "lasting"
 
 
 @pytest.mark.parametrize("found_by", ["a-look-missing-a-file", "a-failed-load", "the-pass"])
