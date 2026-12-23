@@ -174,23 +174,136 @@ def test_two_good_keys_and_their_dates(persona, caplog, dates, grain, used):
     _assert_no_key_bytes(persona, caplog)
 
 
+AHEAD = 2_000_000_000 - PAST  # for ``_date``: a time long after any run of this test
+NEITHER = [(REC_NAME, "key_invalid", RESTORED)]
+
+
+# the same key in both files (or the second copy gone). Dates of key file and record, in seconds after PAST.
 @pytest.mark.parametrize(
-    "key, key_date",
-    [pytest.param(BAD, 0, id="after-a-repair-of-the-key-file"), pytest.param(A, 60, id="same-key-dated-later")],
+    "key, sib, rec, key_date, rec_date, rows",
+    [
+        pytest.param(BAD, A, A, 0, 0, [(KEY_NAME, "key_invalid", RESTORED)], id="after-a-repair-of-the-key-file"),
+        pytest.param(A, A, A, 60, 0, [], id="key-dated-later-than-the-record"),
+        pytest.param(A, A, A, AHEAD, 0, [], id="key-ahead"),
+        pytest.param(A, A, A, 0, AHEAD, [], id="record-ahead"),
+        pytest.param(A, A, A, AHEAD, AHEAD, [], id="both-ahead"),
+        pytest.param(A, A, None, AHEAD, 0, [], id="record-missing-key-ahead"),
+        pytest.param(A, A, "kid_other", AHEAD, AHEAD, NEITHER, id="record-names-neither"),
+        pytest.param(A, None, A, AHEAD, AHEAD, [(SIB_NAME, "key_invalid", RESTORED)], id="second-copy-missing"),
+    ],
 )
-def test_a_key_file_dated_after_the_record_gets_the_record_written_again(persona, key, key_date):
-    _plant(persona, key, A, A)
-    for rel, seconds in ((KEY, key_date), (SIB, 0), (REC, 0)):
-        _date(persona, rel, seconds)
-
-    KindledIdentity.load_or_create(persona)
-    assert (persona / REC).stat().st_mtime > PAST + 60
-
-    date = (persona / KEY).stat().st_mtime_ns
-    (persona / KEY).write_bytes(B)  # one byte flipped on the disk: the date stays
-    os.utime(persona / KEY, ns=(date, date))
+def test_dates_that_cannot_be_right_get_all_three_written_anew(persona, caplog, key, sib, rec, key_date, rec_date, rows):
+    _plant(persona, key, sib, rec)
+    for rel, seconds in ((KEY, key_date), (SIB, 0), (REC, rec_date)):
+        if (persona / rel).exists():
+            _date(persona, rel, seconds)
+    marker = persona / "marker"
+    marker.write_bytes(b"")  # dated by the same clock as the files the load writes
 
     assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+
+    for rel in (KEY, SIB, REC):
+        assert marker.stat().st_mtime_ns <= (persona / rel).stat().st_mtime_ns < (PAST + AHEAD) * 10**9
+    assert _rows(persona) == rows
+    assert _record(persona) == _id(A)
+    if posix:
+        assert [stat.S_IMODE((persona / p).stat().st_mode) for p in (KEY, SIB)] == [0o600, 0o600]
+    _assert_no_key_bytes(persona, caplog)
+
+    _flip_key_keeping_its_date(persona)
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+
+
+def _flip_key_keeping_its_date(persona: Path) -> None:
+    """One byte of the key file changed on the disk: the date stays."""
+    date = (persona / KEY).stat().st_mtime_ns
+    (persona / KEY).write_bytes(B)
+    os.utime(persona / KEY, ns=(date, date))
+
+
+def _dated_ahead(persona: Path) -> None:
+    """A loadable key whose three files are all dated ahead of the clock."""
+    _plant(persona, A, A, A)
+    for rel in (KEY, SIB, REC):
+        _date(persona, rel, AHEAD)
+
+
+@pytest.mark.parametrize("failing", [SIB_NAME, KEY_NAME, REC_NAME], ids=["second-copy", "key-file", "record"])
+def test_a_failed_write_of_the_renewal_is_reported_and_the_key_still_loads(persona, monkeypatch, caplog, failing):
+    _dated_ahead(persona)
+    real = os.replace
+
+    def replace(src, dst):
+        if Path(dst).name == failing:
+            raise OSError(28, "disk full")
+        return real(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace)
+        assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+
+    assert (failing, "io_fault", STUCK) in _rows(persona)
+    _assert_no_key_bytes(persona, caplog)
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+    # the next load writes the key file and the record anew; a second copy that failed already holds this key
+    assert all((persona / rel).stat().st_mtime_ns < (PAST + AHEAD) * 10**9 for rel in (KEY, REC))
+    assert _bytes(persona / SIB) == A
+
+    _flip_key_keeping_its_date(persona)
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+
+
+def _killing_replace(monkeypatch, writes: int) -> list[str]:
+    """Patch ``os.replace`` to end the process, as it were, after the ``writes``-th write of the key's files; their names."""
+    real, done = os.replace, []
+
+    def replace(src, dst):
+        real(src, dst)
+        if Path(dst).name in (KEY_NAME, SIB_NAME, REC_NAME):
+            done.append(Path(dst).name)
+            if len(done) == writes:
+                raise _Killed
+
+    monkeypatch.setattr(os, "replace", replace)
+    return done
+
+
+@pytest.mark.parametrize("writes", [1, 2, 3], ids=["after-the-second-copy", "after-the-key-file", "after-the-record"])
+def test_a_renewal_killed_after_each_of_its_writes_leaves_the_key(persona, monkeypatch, writes):
+    _dated_ahead(persona)
+    with monkeypatch.context() as patch:
+        done = _killing_replace(patch, writes)
+        with pytest.raises(_Killed):
+            KindledIdentity.load_or_create(persona)
+    assert done == [SIB_NAME, KEY_NAME, REC_NAME][:writes]
+
+    assert KindledIdentity.load_or_create(persona).key_id == _id(A)
+    assert (_bytes(persona / KEY), _bytes(persona / SIB), _record(persona)) == (A, A, _id(A))
+
+
+@pytest.mark.parametrize(
+    "ahead, writes",
+    [pytest.param(False, [], id="healthy"), pytest.param(True, [SIB_NAME, KEY_NAME, REC_NAME], id="dates-ahead")],
+)
+def test_two_loads_at_once_write_no_more_than_once(persona, monkeypatch, ahead, writes):
+    if ahead:
+        _dated_ahead(persona)
+    else:
+        KindledIdentity.load_or_create(persona)
+    done = _killing_replace(monkeypatch, 0)  # 0: only counts
+    threads = [threading.Thread(target=KindledIdentity.load_or_create, args=(persona,)) for _ in range(2)]
+
+    with file_lock(persona / KEY):
+        for thread in threads:
+            thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert done == writes
 
 
 @pytest.mark.parametrize(
@@ -230,17 +343,9 @@ class _Killed(BaseException):
 )
 def test_a_rotate_killed_after_each_of_its_writes(persona, monkeypatch, writes, new_is_used):
     old = KindledIdentity.load_or_create(persona)
-    real, done = os.replace, []
-
-    def replace(src, dst):
-        real(src, dst)
-        if Path(dst).name in (KEY_NAME, SIB_NAME, REC_NAME):
-            done.append(Path(dst).name)
-            if len(done) == writes:
-                raise _Killed
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "replace", replace)
+        done = _killing_replace(patch, writes)
         with pytest.raises(_Killed):
             KindledIdentity.rotate(persona)
     assert done == [SIB_NAME, KEY_NAME, REC_NAME][:writes]
