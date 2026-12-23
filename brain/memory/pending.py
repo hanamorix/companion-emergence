@@ -158,7 +158,7 @@ def _scaled_candidate(entry: dict, factor: float, threshold: float) -> dict | No
     """The queue entry `entry` with its feelings (negatives held to 0.0 first) and its score multiplied (`scale_up_small_making_candidates`), or None to leave it.
 
     None, without a log line, for an entry that is not selected: not a `making`, or a feeling at or above the threshold (the
-    largest value is not below it). An entry with no feelings is selected (peak 0) and its score multiplied, like a database row
+    largest value is not below it; both callers, the start-up step and `claim`, give `_queue_limit`, not the rows' "below 1"). An entry with no feelings is selected (peak 0) and its score multiplied, like a database row
     with no feelings (Planning B27 Q15); the multiply is the shared one (`store.scaled_small_emotions`), not a branch here. None
     WITH a warning naming the entry's id (never content) for an entry that cannot be multiplied safely (P4: left unchanged,
     nothing is lost): feelings that cannot be multiplied (not a mapping of numbers, NaN, a product that is not finite), a `score`

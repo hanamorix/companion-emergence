@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from brain import dev_constants
 from brain.emotion import nudge_scale_fix
 from brain.engines.consolidation import Decision, UnusableClassifierReply, run_consolidation
 from brain.health import unreadable
@@ -415,6 +416,7 @@ def _making(feelings: dict[str, float]) -> Memory:
         ({"tenderness": 0.8}, "fix claim", {"tenderness": 0.8}),
         ({"pride": 0.12}, "claim", {"pride": 0.12}),
         ({}, "fix claim claim", {}),
+        ({"pride": 0.12}, "rows claim", {"pride": 0.12}),
     ],
     ids=[
         "set-aside file that reads again",
@@ -424,6 +426,7 @@ def _making(feelings: dict[str, float]) -> Memory:
         "at the limit",
         "claim before the fix has run",
         "no feelings",
+        "claim with only the rows done",
     ],
 )
 def test_a_waiting_making_is_scaled_exactly_once(persona, store, faults, feelings, steps, expected):
@@ -439,6 +442,8 @@ def test_a_waiting_making_is_scaled_exactly_once(persona, store, faults, feeling
             faults.clear()
         elif step == "fix":
             nudge_scale_fix.scale_up_small_feelings(persona)
+        elif step == "rows":
+            store.set_x10_progress(dev_constants.NUDGE_SCALE_FIX_PROGRESS_ROWS_DONE)
         else:
             (entry,) = queue.claim(store).entries  # never settled: the next claim takes it again
 
