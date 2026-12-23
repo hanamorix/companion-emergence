@@ -43,11 +43,14 @@ import shutil
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from brain import tunables
+from brain.health.json_io import read_text_result
+from brain.health.report import report_io_fault
 from brain.memory.relevance_judge import label_for_score
 from brain.utils.atomic_write import save_with_backup_text
+from brain.utils.file_ops import list_dir, stat_path
 
 logger = logging.getLogger(__name__)
 
@@ -339,7 +342,7 @@ def resolve_current_checkpoint(persona_dir: str | Path) -> Path | None:
     adapter layout) is NOT a plain checkpoint and is treated as unresolvable
     (→ base), so it is never handed to the plain-checkpoint loader. Fail-soft:
     never raises."""
-    target = resolve_champion_adapter(champion_dir(persona_dir))
+    target = resolve_champion_adapter(champion_dir(persona_dir), persona_dir=persona_dir)
     if target is None:
         return None
     try:
@@ -355,20 +358,46 @@ def resolve_current_checkpoint(persona_dir: str | Path) -> Path | None:
     return target
 
 
-def read_pointer_name(champion_root: str | Path) -> str | None:
-    """The raw name the `current` pointer holds (no existence or form check),
-    or `None` if there is no pointer / it is empty / it cannot be read. Used
-    by the weekly tick to name the previous checkpoint whose knob row it
-    deletes after an accepted swap (F2c inc9). Never raises."""
-    pointer = Path(champion_root) / _CHAMPION_POINTER
+def stored_checkpoints(champion_root: str | Path) -> list[str]:
+    """The names of the stored `adapter-*` checkpoint dirs under `champion_root`. Raises `OSError` when it cannot be listed."""
+    root = Path(champion_root)
+    names = (name for name in list_dir(root) if name.startswith(_ADAPTER_PREFIX))
+    return [name for name in names if (found := stat_path(root / name)) is not None and found.is_dir]
+
+
+def read_pointer(
+    champion_root: str | Path, *, persona_dir: str | Path | None = None
+) -> tuple[Literal["absent", "ok", "damaged", "unreadable"], str | None]:
+    """What the `current` pointer says, and the name it holds (#838 3.10): the one read of it. Never raises.
+
+    `damaged`: not UTF-8, a NUL byte, empty (name None), or a name that is no stored checkpoint. `unreadable`: an I/O fault.
+    Either way the pointer is left as it is; `judge_selftune.repair_judge_pointer` rebuilds a damaged one where it can. A
+    missing pointer is `absent`, and nothing is written."""
+    pointer = pointer_file(champion_root)
     try:
-        if not pointer.is_file():
-            return None
-        name = pointer.read_text(encoding="utf-8").strip()
-        return name or None
-    except OSError:
-        logger.warning("read_pointer_name: failed to read %s", pointer, exc_info=True)
-        return None
+        # stat_path, not exists(): a pointer that cannot be looked at is never taken for an absent one (the clean-ups delete then)
+        if stat_path(pointer) is None:
+            return "absent", None
+        # the default is not blank so that an empty pointer counts as damaged; reset=False leaves a damaged one in place
+        res = read_text_result(pointer, default=lambda: "?", reset=False, persona_dir=persona_dir)
+        if res.outcome == "defaulted":
+            return "damaged", None
+        name = res.data.strip()
+        return ("ok" if name in stored_checkpoints(champion_root) else "damaged"), name
+    except OSError as exc:  # json-io: ok -- 2.3: reported here; nothing is moved, written or deleted for it
+        logger.warning("read_pointer: cannot read %s", pointer, exc_info=True)
+        if persona_dir is not None:
+            # a look or a listing that failed has no row yet; one the read wrote stands for this one (throttled per file)
+            report_io_fault(Path(persona_dir), pointer, exc)
+        return "unreadable", None
+
+
+def read_pointer_name(champion_root: str | Path, *, persona_dir: str | Path | None = None) -> str | None:
+    """The name the `current` pointer holds (stored or not), or `None` if there is
+    no pointer / its bytes are damaged / it cannot be read. Used by the weekly
+    tick to name the previous checkpoint whose knob row it deletes after an
+    accepted swap (F2c inc9). Never raises."""
+    return read_pointer(champion_root, persona_dir=persona_dir)[1]
 
 
 def discard_stored_dir(path: str | Path) -> None:
@@ -384,36 +413,31 @@ def discard_stored_dir(path: str | Path) -> None:
         logger.warning("discard_stored_dir: failed to remove %s", p, exc_info=True)
 
 
-def reap_unreferenced(champion_root: str | Path) -> None:
+def reap_unreferenced(champion_root: str | Path, *, persona_dir: str | Path | None = None) -> None:
     """Delete every stored `adapter-*` checkpoint dir except the one the
     `current` pointer names (F2c inc7, ruling Q1 retry path). Never raises.
 
     Runs at the start of every weekly tick, so a previous checkpoint whose
     post-swap delete the OS refused (e.g. files still open or memory-mapped on
     Windows, I13) is retried on the next tick, and a staged dir orphaned by a
-    crash is cleaned up. SAFETY: the pointer file is read raw; if it cannot be
-    read (`OSError`) nothing is reaped this tick. The name the pointer holds is
-    always kept, even if that dir is missing or holds an adapter; an empty
-    pointer also skips reaping. An absent pointer means no tuned model, so
-    every `adapter-*` dir is a leftover."""
+    crash is cleaned up. SAFETY (#838 3.10): nothing is reaped while the pointer
+    is damaged (empty, unreadable bytes, or a name that is no stored checkpoint)
+    or cannot be read. A stored dir the pointer names is kept even if it holds
+    an adapter. An absent pointer means no tuned model, so every `adapter-*`
+    dir is a leftover."""
     root = Path(champion_root)
-    pointer = root / _CHAMPION_POINTER
     try:
-        if not root.is_dir():
-            return
-        keep: list[str] = []
-        if pointer.exists():
-            name = pointer.read_text(encoding="utf-8").strip()
-            if not name:
-                # An empty pointer names nothing we could safely keep; do not
-                # guess, leave everything for a later tick.
-                logger.warning("reap_unreferenced: %s is empty; skipping this tick", pointer)
-                return
-            keep.append(name)
+        found = stat_path(root)
     except OSError:
-        logger.warning("reap_unreferenced: cannot read %s; skipping this tick", pointer, exc_info=True)
+        logger.warning("reap_unreferenced: cannot look at %s; skipping this tick", root, exc_info=True)
         return
-    cleanup_stale_adapters(root, keep_names=keep)
+    if found is None or not found.is_dir:
+        return
+    state, name = read_pointer(root, persona_dir=persona_dir)
+    if state not in ("ok", "absent"):
+        logger.warning("reap_unreferenced: %s is %s; skipping this tick", pointer_file(root), state)
+        return
+    cleanup_stale_adapters(root, keep_names=[name] if name else [])
 
 
 def staged_adapter_path(champion_root: str | Path) -> Path:
@@ -443,29 +467,17 @@ def swap_champion_pointer(champion_root: str | Path, staged_subdir: str | Path) 
 
 def pointer_file(champion_root: str | Path) -> Path:
     """The persona's `current` pointer file under `champion_root` (it may not
-    exist). Used by `judge_selftune._reap_orphan_knob_rows` (F2c inc9) to read
-    the pointer raw with `reap_unreferenced`'s safety."""
+    exist)."""
     return Path(champion_root) / _CHAMPION_POINTER
 
 
-def resolve_champion_adapter(champion_root: str | Path) -> Path | None:
+def resolve_champion_adapter(champion_root: str | Path, *, persona_dir: str | Path | None = None) -> Path | None:
     """Read `current` and return the stored subdir it names, or `None`
-    (absent pointer, dangling target, or any read error). Fail-soft — a
-    resolve failure must degrade to the base judge (I9), never crash the
-    serve/tick path."""
-    root = Path(champion_root)
-    pointer = root / _CHAMPION_POINTER
-    try:
-        if not pointer.is_file():
-            return None
-        name = pointer.read_text(encoding="utf-8").strip()
-        if not name:
-            return None
-        target = root / name
-        return target if target.is_dir() else None
-    except OSError:
-        logger.warning("resolve_champion_adapter: failed to read %s", pointer, exc_info=True)
-        return None
+    (absent or damaged pointer, or any read error). Fail-soft — a resolve
+    failure must degrade to the base judge (I9), never crash the serve/tick
+    path."""
+    state, name = read_pointer(champion_root, persona_dir=persona_dir)
+    return Path(champion_root) / name if state == "ok" and name else None
 
 
 def cleanup_stale_adapters(champion_root: str | Path, keep_names: Sequence[str]) -> None:

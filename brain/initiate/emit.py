@@ -171,6 +171,8 @@ def take_in_leftover_candidates(persona_dir: Path) -> set[QueueKey]:
             keep_lines_aside(queue, persona_dir, rejected)  # kept with the queue's own damaged lines
             delete_file(path)
         except OSError as exc:  # json-io: ok -- 2.3: reported; the file stays and its queued entries are held back
+            # Accepted (#838 6.1): a read that failed inside has its own row (what is wrong with the file) beside this one (what
+            # follows), and a file named two ways can show as two alarms. An alarm that comes sooner for a lasting fault does no harm.
             report_io_fault(persona_dir, path, exc)
             held |= keys
     return held

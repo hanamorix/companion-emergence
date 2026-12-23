@@ -1,5 +1,7 @@
 """Reading and merging a damaged file entry by entry (#838 spec 3.13 to 3.15), for `json_io`'s one heal.
 
+A text file of blocks that is only added to is repaired block by block instead (:class:`Blocks`, 3.10).
+
 An **entry** is one item of a list or one named member of an object. A file kind declares its entries as data (the classes below,
 kept beside the file's loader); a file that declares nothing is repaired whole. Everything here is pure: bytes in, a result out. The
 locks, the reads and writes, the kept copy and the report row are `json_io`'s.
@@ -20,6 +22,7 @@ newer version's value in a field it knows treats it as wrong; the kept copy has 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -1047,14 +1050,119 @@ class _Merge:
         return document
 
 
-def damaged(raw: bytes, shape: Shape) -> bool:
+# --------------------------------------------------------------------------------------------------
+# Text files of blocks (#838 3.10, design S123 N32, N34)
+# --------------------------------------------------------------------------------------------------
+
+#: Stands for a zero byte or a byte that is not UTF-8. A lone surrogate, so no text of a healthy file holds it.
+DAMAGE = "\udc00"
+#: Any digit of a start line, damaged or not.
+LOOSE_DIGIT = rf"[\d{DAMAGE}]"
+_UNREADABLE = re.compile("[\0\udc80-\udcff]")
+
+
+def loose(text: str) -> str:
+    """A pattern for ``text`` in which any character may be a damaged one."""
+    return "".join(f"(?:{re.escape(c)}|{DAMAGE})" for c in text)
+
+
+@dataclass(frozen=True)
+class Start:
+    """One kind of line a block starts at. A damaged start line still ends the block before it when it is certain: one damaged
+    character in it, or its opening ``sign`` still showing with ``witness`` (a digit of its date, a letter of its word), or ``whole``
+    (that date or word) standing."""
+
+    line: re.Pattern[str]  # the start line, any character of it possibly damaged
+    sign: str
+    witness: str
+    whole: str
+
+    def certain(self, found: str) -> bool:
+        return (
+            found.count(DAMAGE) < 2
+            or (self.sign in found and re.search(self.witness, found) is not None)
+            or re.search(self.whole, found) is not None
+        )
+
+
+@dataclass(frozen=True)
+class Blocks:
+    """A text file of blocks that is only ever added to: each block starts at one of ``starts`` (text before the first is a block
+    of its own), and its name is its whole text. A damaged block is taken from the backups and left out when none has it.
+
+    Accepted edges (#838 N32, N34, P4): without a backup that has them, both blocks at a start too damaged to be certain are left
+    out, and so is a block whose very next byte is damaged."""
+
+    starts: tuple[Start, ...]
+
+
+def _blocks(raw: bytes, shape: Blocks) -> tuple[list[str], int]:
+    """(the good blocks of ``raw`` without the empty lines around them, the number of damaged blocks). One damaged byte in the empty
+    lines after a block costs nothing."""
+    text = _UNREADABLE.sub(DAMAGE, raw.decode("utf-8", "surrogateescape")).replace("\r\n", "\n").replace("\r", "\n")
+    cuts = {0}
+    # a start is looked for after every line break, and after a damaged byte, since the line break itself can be what was damaged
+    for i in [0, *(m.end() for m in re.finditer(f"[\n{DAMAGE}]", text))]:
+        for start in shape.starts:
+            found = start.line.match(text, i)
+            if found and start.certain(found.group()):
+                cuts.add(i)
+    places = sorted(cuts) + [len(text)]
+    out = [re.sub(rf"\n\n*{DAMAGE}?\n*$", "", text[a:b]).strip("\n") for a, b in zip(places, places[1:], strict=False)]
+    return [b for b in out if b and DAMAGE not in b], sum(DAMAGE in b for b in out)
+
+
+def _repair_blocks(live: bytes | None, backups: Mapping[int, bytes], shape: Blocks) -> Repair | None:
+    """:func:`repair` of a file of blocks: the live file's good blocks, and each block it lacks from the backups, newest first back
+    to the first undamaged one, placed after the nearest earlier block that is there."""
+    good, bad = ([], 0) if live is None else _blocks(live, shape)
+    sources: list[tuple[int, list[str]]] = []
+    consulted: set[int] = set()
+    newest_healthy = False
+    for n in sorted(backups) if bad or not good else []:
+        consulted.add(n)
+        found, damaged_blocks = _blocks(backups[n], shape)
+        if found:
+            newest_healthy = newest_healthy or (not sources and not damaged_blocks)
+            sources.append((n, found))
+        if not damaged_blocks:
+            break
+    if not good and (not sources or newest_healthy):
+        return None
+    merged = list(good)
+    put_back: list[tuple[str, int]] = []
+    for n, theirs in sources:
+        at = 0
+        for block in theirs:
+            if block in merged:
+                at = merged.index(block) + 1
+                continue
+            merged.insert(at, block)
+            at += 1
+            put_back.append((block.split("\n", 1)[0][:60], n))
+    left = bad - len(put_back)
+    return Repair(
+        "".join(f"{block}\n\n" for block in merged),
+        put_back,
+        [f"{left} damaged block(s)"] if left > 0 else [],
+        bad > 0,
+        sources[0][0] if sources else None,
+        consulted,
+    )
+
+
+def damaged(raw: bytes, shape: Shape | Blocks) -> bool:
     """Whether a backup copy has a damaged place of its own (a part only newer versions wrote is not one)."""
+    if isinstance(shape, Blocks):
+        return _blocks(raw, shape)[1] > 0
     return _read(raw, shape, set(), set()).damaged
 
 
-def repair(live: bytes | None, backups: Mapping[int, bytes], shape: Shape) -> Repair | None:
+def repair(live: bytes | None, backups: Mapping[int, bytes], shape: Shape | Blocks) -> Repair | None:
     """The merge of the live file's bytes and its backups' (``{number: bytes}``). None when the whole-file path serves: nothing of
     the live file reads and the newest backup in which anything reads is healthy (restored whole), or no copy reads (reset)."""
+    if isinstance(shape, Blocks):
+        return _repair_blocks(live, backups, shape)
     merger = _Merge(shape, backups)
     number = 0
     raw = live

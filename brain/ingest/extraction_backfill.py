@@ -54,7 +54,14 @@ from pathlib import Path
 from brain.bridge import central_cadence, cli_throttle
 from brain.bridge.central_cadence import GatedJob, JobOutcome
 from brain.bridge.provider import LLMProvider
-from brain.health.json_io import DryRunReads, JsonFileError, read_json, read_jsonl, write_json
+from brain.health.json_io import (
+    DryRunReads,
+    JsonFileError,
+    read_json,
+    read_jsonl,
+    read_text_result,
+    write_json,
+)
 from brain.ingest.extract import format_turn_line
 from brain.ingest.ingest_utils import (
     chunk_turns,
@@ -121,14 +128,16 @@ def _archive_files(persona_dir: Path, sid: str) -> list[Path]:
     return files + [p for _, p in sorted(segments)]
 
 
-def _read_cursor(persona_dir: Path, sid: str) -> datetime | None:
+def _read_cursor(persona_dir: Path, sid: str, dry_reads: DryRunReads | None = None) -> datetime | None:
     path = _active_dir(persona_dir) / f"{sid}.cursor"
     if not path.is_file():
         return None
     try:
-        return lenient_utc(path.read_text(encoding="utf-8").strip())
-    except OSError:
+        # a damaged cursor is kept aside and an empty one written (#838 3.10); a dry run writes nothing and records it
+        text = read_text_result(path, default=str, persona_dir=persona_dir, dry_reads=dry_reads).data
+    except OSError:  # json-io: ok -- 2.3: the read reported it; the session's active rows count as not yet extracted here
         return None
+    return lenient_utc(text.strip())
 
 
 def _rolled_to(persona_dir: Path, sid: str, dry_reads: DryRunReads | None = None) -> str | None:
@@ -156,7 +165,7 @@ def _row_key(row: dict) -> tuple:
 def _rows_of(persona_dir: Path, sid: str, cutoff: datetime, *, dry_reads: DryRunReads | None = None) -> list[dict]:
     """``sid``'s extractable rows held under its own id: archived rows, then active rows at or behind its cursor; no summary
     rows, nothing at or after ``cutoff`` (a session's marker cutoff IS the first row the chunked code extracted), nothing without a parseable ts; a row present twice (same ts, speaker and text) once."""
-    cursor = _read_cursor(persona_dir, sid)
+    cursor = _read_cursor(persona_dir, sid, dry_reads)
     rows = []
     reported_to = None if dry_reads is not None else persona_dir  # a dry run writes no alarm-log row
     for path in _archive_files(persona_dir, sid):
@@ -874,8 +883,8 @@ def planned_calls(persona_dir: Path, mode: str, *, restart: bool = False) -> int
 def dry_run_text(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> str:
     """Both modes' plans, built in memory: per session the targets, characters, chunks (= model calls) and date range.
     No model call, no file or directory created, no lock taken. ``dry_reads`` is the command's collector: its whole-file reads
-    (``persona_config.json``, the chunked-since marker file, the ``.rolled_to`` files) are the read-only walk and a damaged one
-    is recorded in it. The ``.cursor`` files are plain text read as they are (no repair, nothing written)."""
+    (``persona_config.json``, the chunked-since marker file, the ``.rolled_to`` and ``.cursor`` files) are the read-only walk and
+    a damaged one is recorded in it."""
     now = datetime.now(UTC)
     cutoff = now.isoformat()
     session_cutoffs = _session_cutoffs(persona_dir, now, dry_reads)

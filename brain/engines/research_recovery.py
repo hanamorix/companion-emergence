@@ -23,7 +23,7 @@ This module makes the memory the fire would have made, for every such fire, once
   linked, never written again, whatever the gate did with its candidate. The link (``output_memory_id``) is the natural
   marker: a linked fire is never a candidate. A crash anywhere resumes without duplicates; the one window left is a crash
   between an enqueue and its journal line, with the gate then folding that single candidate before the next pass.
-* Never rewrites or deletes: the notes are only read, ``interests.json`` is read through its own loader (which repairs a
+* Never rewrites or deletes: the notes and ``interests.json`` are only read, each through its own read (which repairs a
   damaged file, as every read of it does), and the research log gains only the links (its first form is copied to
   ``research_log.pre_recovery.json`` before the first change).
 """
@@ -41,10 +41,9 @@ from pathlib import Path
 
 from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
 from brain.engines.research import ResearchFire, ResearchLog, build_research_memory
-from brain.engines.research_notes import notes_path
+from brain.engines.research_notes import notes_path, read_notes
 from brain.engines.research_session import parse_session_output
 from brain.health.json_io import JsonFileError, append_jsonl, read_json, read_jsonl, write_json
-from brain.health.report import reporting_io_fault
 from brain.memory.pending import PendingQueue, route_write
 from brain.memory.store import MemoryStore
 from brain.utils.atomic_write import save_with_backup_text
@@ -58,7 +57,7 @@ JOURNAL_FILE = "research_recovery_written.jsonl"
 PRE_RECOVERY_LOG = "research_log.pre_recovery.json"
 
 _HEADER = re.compile(r"^## Session (\d{4}-\d{2}-\d{2})[ \t]*$", re.MULTILINE)
-_COUNTERS = ("recovered", "resumed", "ambiguous", "no_block", "interest_missing", "unreadable_notes", "errors")
+_COUNTERS = ("recovered", "resumed", "ambiguous", "no_block", "interest_missing", "errors")
 
 # An item that failed (a notes file that cannot be read, a write that raised) is left aside for the rest of this process
 # and retried at the next start, so a persistent fault cannot make the job loop at every idle pass; the other interests
@@ -123,8 +122,7 @@ def _recoverable_blocks(persona_dir: Path, interest_id: str) -> dict[str, list[s
     path = notes_path(persona_dir, interest_id)
     if not path.exists():
         return {}
-    with reporting_io_fault(persona_dir, path):
-        text = path.read_text(encoding="utf-8")
+    text = read_notes(path, persona_dir)
     headers = list(_HEADER.finditer(text))
     found: dict[str, list[str]] = {}
     for n, header in enumerate(headers):
@@ -215,7 +213,7 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     )
     logger.info(
         "research recovery pass: recovered=%d resumed=%d ambiguous=%d no_block=%d interest_missing=%d "
-        "unreadable_notes=%d errors=%d%s",
+        "errors=%d%s",
         *(counts[k] for k in _COUNTERS), " (finished)" if done else "",
     )
     if remaining and all(_fire_key(f) in deferred for f in remaining):
@@ -235,10 +233,6 @@ def _pair(
     """Pair this interest's memory-less fires with recoverable blocks by UTC date; skip (and count) what is unsure."""
     try:
         blocks = _recoverable_blocks(persona_dir, interest_id)
-    except UnicodeDecodeError:
-        counts["unreadable_notes"] += len(fires)
-        skipped.update(_fire_key(f) for f in fires)
-        return []
     except OSError as exc:
         logger.warning("research recovery: notes of %s could not be read (%s)", interest_id, exc)
         counts["errors"] += 1

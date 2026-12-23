@@ -11,7 +11,7 @@ reads it once more. Only if it still cannot be read does the file's class decide
 * ``REBUILD``: the newest valid backup, else it is moved aside, so that the next read finds it missing and takes its default or
   rebuilds it.
 * ``RESET`` (files of no persona, in the app's home): removed, no copy kept, app log only.
-* ``LEAVE``: the engine's own files (its owner repairs them) and the live process records.
+* ``LEAVE``: the engine's own files (its owner repairs them), the live process records and the tuned judge's pointer.
 
 The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
 write or the gate run that meets the fault moves the file straight into ``damaged_files/``, under its own name with the date
@@ -116,6 +116,9 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             dev_constants.DAMAGE_NOTE_FILENAME,  # it counts as present while unreadable; only the repair changes it (8.5)
             dev_constants.QUESTION_NOTICE_FILENAME,
             f"{dev_constants.QUESTION_REQUEST_PREFIX}*.json",  # the window's answers, not yet carried out
+            # the tuned judge's pointer: moved aside it would read as absent, and the judge clean-ups then delete every
+            # stored checkpoint (3.10)
+            "models/relevance_judge/current",
         ),
     ),
     (
@@ -223,6 +226,8 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "*_progress.json",
             "extraction_backfill_state.json",
             "extraction_chunked_since.json",
+            "active_conversations/*.cursor",  # only marks of how far the work has come (3.10): it starts anew
+            "archived_conversations/*.archived",
             "embedding_backfill_cursor.json",
             "draft_space_review_cursor.json",
             "soul_review_state.json",

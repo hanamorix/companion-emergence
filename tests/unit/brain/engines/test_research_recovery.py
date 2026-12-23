@@ -112,7 +112,7 @@ def store(tmp_path: Path):
 
 
 def _snapshot(persona_dir: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(persona_dir)): p.read_bytes() for p in sorted(persona_dir.rglob("*")) if p.is_file() and p.suffix != ".db"
+    return {p.relative_to(persona_dir).as_posix(): p.read_bytes() for p in sorted(persona_dir.rglob("*")) if p.is_file() and p.suffix != ".db"
             and not p.name.startswith("memories.db")}
 
 
@@ -415,7 +415,7 @@ def test_an_empty_log_and_a_missing_interests_file_finish_at_once(tmp_path, stor
     assert research_recovery.has_recovery_work(tmp_path) is False
 
 
-def test_a_notes_file_with_invalid_utf8_is_skipped_and_the_others_are_recovered(tmp_path, store):
+def test_a_notes_file_with_nothing_that_reads_has_no_block_and_the_others_are_recovered(tmp_path, store):
     fires = _build(tmp_path, {"bad": [(_fire("bad", 0), _INLINE)], "good": [(_fire("good", 0), _INLINE)]})
     notes_path(tmp_path, "bad").write_bytes(b"## Session 2026-09-11\n\n\xff\xfe broken \x80\n")
     _run_to_the_end(store)
@@ -423,7 +423,7 @@ def test_a_notes_file_with_invalid_utf8_is_skipped_and_the_others_are_recovered(
     assert links[("bad", fires[0].fired_at)] is None
     assert links[("good", fires[1].fired_at)] is not None
     state = json.loads((tmp_path / research_recovery.STATE_FILE).read_text(encoding="utf-8"))
-    assert state["done"] is True and state["counts"]["unreadable_notes"] == 1
+    assert state["done"] is True and state["counts"]["no_block"] == 1
 
 
 def test_a_fire_whose_interest_is_no_longer_listed_is_still_recovered(tmp_path, store):
