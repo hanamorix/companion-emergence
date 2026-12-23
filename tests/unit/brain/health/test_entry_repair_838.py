@@ -78,6 +78,7 @@ def _spans(raw: bytes) -> dict[str, tuple[int, int]]:
     return out
 
 
+@pytest.mark.large_grid(reason="A-66 asks each kind of damage in both layouts; a cell per test stays under the CPU budget", ids=20)
 @pytest.mark.parametrize("indent", [2, None], ids=["indented", "one-line"])
 @pytest.mark.parametrize("kind", list(_DAMAGE))
 def test_every_damaged_place_keeps_the_entries_it_did_not_touch(kind: str, indent: int | None):
