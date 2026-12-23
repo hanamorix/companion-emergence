@@ -48,7 +48,12 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LAUNCHER = (
     "import os,subprocess,sys;n=subprocess.DEVNULL;"
     "os.environ.update({'__PYVENV_LAUNCHER__':sys.argv[2]} if sys.argv[2] else {});"  # CPython drops it at its own start
-    "subprocess.Popen(sys.argv[3:],stdin=n,stdout=n,stderr=n,start_new_session=True,creationflags=int(sys.argv[1]))"
+    "s=lambda f:subprocess.Popen(sys.argv[3:],stdin=n,stdout=n,stderr=n,start_new_session=True,creationflags=f)\n"
+    "f=int(sys.argv[1])\n"
+    # Windows: out of the job object of the process that started this, or its end takes the repair. A job that allows no
+    # breakaway refuses the flag, and the repair then starts inside it.
+    "try:s(f|getattr(subprocess,'CREATE_BREAKAWAY_FROM_JOB',0))\n"
+    "except PermissionError:s(f)\n"
 )
 # The persona folders this process has already spawned a repair for.
 _spawned: set[str] = set()
@@ -187,6 +192,9 @@ def spawn_repair(persona_dir: Path) -> bool:
     ``systemd-run`` takes each value from its own environment). A failed spawn is logged and False; the next start or open that
     finds the note spawns again.
     The repair names the persona, so a folder that is not that persona's (a migration's work folder) spawns nothing.
+
+    Accepted edge (P4): on Windows, inside a job object that allows no breakaway the repair ends with the job; the next start or
+    open that finds the note spawns again.
     """
     from brain.paths import get_persona_dir
 

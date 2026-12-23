@@ -3,13 +3,120 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+import time
+from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
-from brain.utils import log_throttle
+from brain.utils import log_throttle, sqlite_open
 
 HEBB_LOG = "brain.memory.hebbian"
+
+
+def _many_links(path) -> HebbianMatrix:
+    """40 links with unlike weights, every third key gone. Long ids, so that a change-log row soon needs a new page."""
+    matrix = HebbianMatrix(path, integrity_check=False)
+    ids = [f"a{i:02}" + "x" * 1500 for i in range(60)]
+    for i, memory_id in enumerate(ids):
+        matrix.set_edge_weight(memory_id, "b", 0.0005 + i / 7)
+    for memory_id in ids[1::3]:  # the first link stays: its weight is under the rate, so the floor is met too
+        matrix.remove_memory(memory_id)
+    return matrix
+
+
+def _weights(matrix: HebbianMatrix) -> dict[str, float]:
+    return dict(matrix._conn.execute("SELECT memory_a, weight FROM hebbian_edges ORDER BY rowid").fetchall())
+
+
+def _autocheckpoint(matrix: HebbianMatrix) -> int:
+    return matrix._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+
+
+def _decay_with(monkeypatch, matrix: HebbianMatrix, rate: float, in_pause) -> None:
+    """Decay, calling ``in_pause`` at each pause between two pieces."""
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite_open, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _s: in_pause()))
+        matrix.decay_all(rate)
+
+
+def test_a_decay_in_pieces_lets_a_writer_in_and_lowers_each_link_as_one_statement_would(tmp_path, monkeypatch) -> None:
+    with closing(_many_links(tmp_path / "hebbian.db")) as matrix:
+        before = _weights(matrix)
+        with closing(sqlite3.connect(":memory:")) as twin:
+            twin.execute("CREATE TABLE t (k TEXT, weight REAL)")
+            twin.executemany("INSERT INTO t VALUES (?, ?)", before.items())
+            twin.execute("UPDATE t SET weight = MAX(weight - ?, 0.0)", (0.001,))
+            expected = dict(twin.execute("SELECT k, weight FROM t").fetchall())
+        setting = _autocheckpoint(matrix)
+        pauses = []
+
+        def reply() -> None:
+            with closing(sqlite3.connect(tmp_path / "hebbian.db", timeout=0, isolation_level=None)) as writer:
+                writer.execute("BEGIN IMMEDIATE")  # raises "database is locked" if the decay still held the lock
+                writer.execute("ROLLBACK")
+            if not pauses:  # a link made after the decay began is past its end
+                matrix.strengthen("new", "z", delta=1.0)
+            pauses.append(True)
+
+        _decay_with(monkeypatch, matrix, 0.001, reply)
+        assert pauses
+        assert _weights(matrix) == expected | {"new": 1.0}
+        assert _autocheckpoint(matrix) == setting
+
+
+@pytest.mark.parametrize("failure", ["lock-held", "disk-full"])
+def test_a_piece_that_cannot_be_written_ends_the_decay_with_one_warning(tmp_path, monkeypatch, caplog, failure) -> None:
+    with closing(_many_links(tmp_path / "hebbian.db")) as matrix:
+        matrix._conn.execute("PRAGMA busy_timeout = 0")
+        before, setting = _weights(matrix), _autocheckpoint(matrix)
+        with closing(sqlite3.connect(tmp_path / "hebbian.db", isolation_level=None)) as holder:
+
+            def fail_from_here() -> None:
+                if holder.in_transaction:
+                    return
+                if failure == "lock-held":
+                    holder.execute("BEGIN IMMEDIATE")
+                else:  # the change log may take no further page
+                    pages = matrix._conn.execute("PRAGMA chg_log.page_count").fetchone()[0]
+                    matrix._conn.execute(f"PRAGMA chg_log.max_page_count = {pages}")
+
+            with caplog.at_level(logging.WARNING, logger=HEBB_LOG):
+                _decay_with(monkeypatch, matrix, 0.001, fail_from_here)
+        (record,) = [r for r in caplog.records if r.name == HEBB_LOG]
+        assert ("locked" if failure == "lock-held" else "full") in record.getMessage()
+        lowered = [k for k, weight in _weights(matrix).items() if weight != before[k]]
+        assert lowered == list(before)[: len(lowered)] and 0 < len(lowered) < len(before)
+        assert not matrix._conn.in_transaction
+        assert _autocheckpoint(matrix) == setting
+
+
+def _disk_error() -> sqlite3.OperationalError:
+    error = sqlite3.OperationalError("disk I/O error")
+    error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+    return error
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), _disk_error()], ids=["killed", "disk-error"])
+def test_any_other_end_of_a_decay_is_raised_and_the_next_one_lowers_the_finished_pieces_again(
+    tmp_path, monkeypatch, error
+) -> None:
+    with closing(_many_links(tmp_path / "hebbian.db")) as matrix:
+        before, setting = _weights(matrix), _autocheckpoint(matrix)
+
+        def end() -> None:
+            raise error
+
+        with pytest.raises(type(error)):
+            _decay_with(monkeypatch, matrix, 0.001, end)
+        first = next(iter(before))
+        assert _weights(matrix) == before | {first: max(before[first] - 0.001, 0.0)}  # the first piece is one link
+        assert _autocheckpoint(matrix) == setting
+        _decay_with(monkeypatch, matrix, 0.001, lambda: None)
+        twice =max(max(before[first] - 0.001, 0.0) - 0.001, 0.0)
+        assert _weights(matrix) == {k: max(w - 0.001, 0.0) for k, w in before.items()} | {first: twice}
 
 
 @pytest.fixture

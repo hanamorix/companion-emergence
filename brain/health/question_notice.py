@@ -18,7 +18,8 @@ closed.
 
 Besides ``replace`` there are three offers, each put at ``ask`` by the code that finds the problem (:func:`offer`), with the
 window's words in ``why``: ``voice`` (``voice.md``), ``add_back`` (under the kept-aside folder of a restore) and ``new_key``
-(the link key). The looks drop an offer whose problem is gone.
+(the link key). The looks drop an offer whose problem is gone. An entry of the question ``voicecraft`` asks nothing either:
+it stands for the information notice about that damaged file and remembers its Close (:func:`tell_while_damaged`).
 
 A fourth question, ``salvage``, is not listed here: its words are in the damage note, the window writes its answer as a request
 like any other, and the repair process reads it (``brain.bridge.db_repair``).
@@ -76,6 +77,9 @@ ADD_BACK = "add_back"
 NEW_KEY = "new_key"
 #: The salvage of a damaged database (8.11) is asked in the damage note, not here, and the repair process reads its answers.
 SALVAGE = "salvage"
+#: A file written by hand that is damaged: nothing is asked. Its entry under ``files`` only remembers a Close, as a "no" is
+#: remembered; what the window shows is an ``info`` entry (:func:`tell_while_damaged`).
+HAND_WRITTEN = "voicecraft"
 #: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
 _ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "io_fault", NEW_KEY: "key_invalid"}
 QUESTIONS = (*_ROW_KINDS, SALVAGE)
@@ -182,6 +186,32 @@ def add_info(folder: Path, name: str, why: str, *, repaired: bool = False, found
         data["info"].append(entry)
 
     update(folder, change)
+
+
+def tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
+    """Keep the information notice about the hand-written file ``name`` as long as its damage lasts, ``why`` being the words
+    (#838 3.10, 6.5): shown until the user closes it, then not again before the next start (the entry's "no" becomes "ask"
+    there). ``why`` None: the file is sound or gone, and both entries go. The same words are not written again; a dry run writes
+    nothing."""
+    if _muted.get() or (why is None and name not in read(persona_dir)["files"]):
+        return  # nothing to take back: no lock, nothing written
+
+    def change(data: dict[str, Any]) -> None:
+        entry = data["files"].get(name)
+        if entry is not None and entry.get("question") != HAND_WRITTEN:
+            return  # the file is in the notice for another problem
+        others = [other for other in data["info"] if other.get("file") != name]
+        if why is None:
+            if entry is not None:
+                del data["files"][name]
+                data["info"] = others
+            return
+        if entry is None:
+            entry = data["files"][name] = {"question": HAND_WRITTEN, "state": ASK}
+        if entry.get("state") == ASK and not any(e.get("file") == name and e.get("why") == why for e in data["info"]):
+            data["info"] = [*others, {"question": REPLACE, "file": name, "why": why, "at": iso_utc(datetime.now(UTC))}]
+
+    update(persona_dir, change)
 
 
 def _settings_in_use(persona_dir: Path, path: Path) -> dict[str, Any]:

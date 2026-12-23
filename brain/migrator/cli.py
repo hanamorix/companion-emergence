@@ -545,8 +545,9 @@ def _inspect_cmds(work_dir: Path) -> list[str]:
     ]
 
 
-def _install_cmd(input_dir: Path) -> str:
-    return f"uv run nell migrate --input {input_dir} --install-as <persona-name>"
+def _install_cmd(input_dir: Path, source: str | None = None) -> str:
+    named = "" if source is None else f"--source {source} "  # none: the default source, the old app
+    return f"uv run nell migrate {named}--input {input_dir} --install-as <persona-name>"
 
 
 def build_parser(subparsers: argparse._SubParsersAction | None = None) -> argparse.ArgumentParser:
