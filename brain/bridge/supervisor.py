@@ -1590,7 +1590,8 @@ def _build_gated_jobs(
             from brain.memory import judge_lora
 
             # #838 B37, B40: while the judge pointer cannot be read, or the checkpoint it names cannot be looked into, the step does
-            # nothing and is tried again at the next quiet moment, until the fault counts as lasting and the step rebuilds (B45).
+            # nothing and is tried again at the next quiet moment, until the fault counts as lasting and the step rebuilds (B45). A
+            # damaged checkpoint is rebuilt by the step at once, and skipped the same way when it cannot be set aside (B50).
             # Looked at before memories.db is opened, since a skipped step comes again about once a minute while the app is idle.
             # This read is handed to the step.
             pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
