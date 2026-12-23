@@ -1,7 +1,7 @@
 """MCP tool callables for felt_time_now + pressure_since.
 
 These are pure functions that the dispatcher (brain/tools/dispatch.py)
-calls. Read-only; no LLM cost; no side effects.
+calls. No LLM cost; no side effects beyond the repair of a damaged state file.
 
 Spec §4 MCP tools.
 """
