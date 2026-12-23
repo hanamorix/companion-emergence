@@ -327,6 +327,11 @@ def refuse_until_put_back(db_path: str | Path) -> None:
     _put_back_pending.add(str(db_path))
 
 
+def end_put_back_refusal(db_path: str | Path) -> None:
+    """Let this process open ``db_path`` again: the maintenance pass has put it back, or found nothing wrong with it."""
+    _put_back_pending.discard(str(db_path))
+
+
 def _refuse_or_record(db_path: Path, *, report: bool = True) -> None:
     """Before anything connects: refuse every open while the persona folder holds a damage note, spawning the repair if none is
     running, and write this process's run record for the databases whose damage stops the app, so that the stop can end it

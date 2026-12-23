@@ -1,4 +1,5 @@
-"""The repair process of a damaged database (#838 spec 8.5, 8.7): what ``nell supervisor repair`` runs.
+"""The repair process of a damaged database (#838 spec 8.5, 8.7): what ``nell supervisor repair`` runs. A rebuildable
+database has no repair process: the bridge's maintenance pass calls :func:`put_back_rebuildable`, which uses the same swap.
 
 In order: wait until nothing uses the databases (no other command's run record, a free start lock); take the start lock without
 waiting and hold it to the end; let this process open past the damage note; restore each database the note names from its
@@ -48,6 +49,7 @@ from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityErro
 from brain.health.json_io import JsonFileError, Recovery, read_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.utils.atomic_write import fsync_dir
+from brain.utils.damaged_files import move_aside
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, replace_file, stat_path
 from brain.utils.sqlite_open import (
@@ -57,12 +59,15 @@ from brain.utils.sqlite_open import (
     copy_database,
     database_copy_path,
     database_file_state,
+    end_put_back_refusal,
     mark_repair_process,
     move_database_aside,
     open_copy_source,
+    open_store_connection,
     remove_database_files,
     set_change_log_aside,
     stored_counter,
+    strict_wal_profile,
 )
 from brain.utils.time import _filename_safe_timestamp, iso_utc
 
@@ -214,11 +219,12 @@ def _temp(db: Path) -> Path:
     return db.with_name(db.name + _TEMP_SUFFIX)
 
 
-def _restore(persona_dir: Path, names: list[str], stamp: str) -> None:
-    """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap.
+def _restore(persona_dir: Path, names: list[str], stamp: str, action: AnomalyAction | None = None) -> None:
+    """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap. ``action``
+    replaces the action of the rows.
 
     Accepted edge (P4): a database whose folder is a link that leads out of the persona folder cannot be kept aside (spec 5.1),
-    so its repair fails and is tried again, the app stopped."""
+    so its repair fails and is tried again, the app stopped (a rebuildable one: at the next maintenance pass, the app on)."""
     databases = [persona_dir / name for name in names]
     temps, record = _verified_temps(persona_dir, databases)
     replayed = _replay(persona_dir, temps)
@@ -240,8 +246,8 @@ def _restore(persona_dir: Path, names: list[str], stamp: str) -> None:
         copied = record.get(name, {}).get("copied_at") or iso_utc(
             datetime.fromtimestamp(stat_path(database_copy_path(db)).mtime_ns / 1e9, UTC)
         )
-        action: AnomalyAction = "restored_without_replay" if names == list(PAIR_DATABASES) else "database_restored"
-        _report(persona_dir, name, action, f"restored from the copy of {copied}")  # wording: owner, end of build
+        usual: AnomalyAction = "restored_without_replay" if names == list(PAIR_DATABASES) else "database_restored"
+        _report(persona_dir, name, action or usual, f"restored from the copy of {copied}")  # wording: owner, end of build
 
 
 def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path], dict]:
@@ -310,6 +316,61 @@ def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *,
         ),
         failure_of=persona_dir / name if failed else None,
     )
+
+
+def put_back_rebuildable(persona_dir: Path) -> None:
+    """The maintenance pass's part for a rebuildable database (spec 8.5, the baseline; S79): no note, stop or repair process.
+
+    The ordinary open is the finding (a process's first open runs the integrity check, and every connect the test for an empty
+    or missing file), so a restart between a finding and the pass loses nothing. A database whose open is refused gets one more
+    look, and only if it is still broken is its set kept aside and the verified copy put in its place. With no verified copy
+    the path is left empty for the next open to fill, and a copy that failed its check is kept aside with the set. A failure
+    is one ``io_fault`` row, the refusal stays and the next pass tries again.
+
+    Accepted edges (#838 step 37, P4):
+    - a process that still has the old file open keeps writing to the moved one (S79);
+    - damage that appears after the bridge's first open of the file is found at its next start;
+    - a copy cut to zero bytes by the disk passes its check and is put back as an empty database.
+    """
+    for name in sorted(damage_note.REBUILDABLE_DATABASES):
+        db = persona_dir / name
+        try:
+            if database_file_state(db) is DatabaseFile.NEW:
+                end_put_back_refusal(db)  # a rebuild that failed after the move leaves nothing to refuse
+                continue
+            try:
+                open_store_connection(
+                    db, caller="put-back", integrity_check=False, profile=strict_wal_profile()
+                ).close()
+                continue
+            except BrainIntegrityError:  # json-io: ok -- #838 spec 8.5: the refused open is the finding; looked at again below
+                pass
+            delete_file(_temp(db))  # a left temp would make `_is_broken` read a half-swapped pair
+            if _is_broken(db):
+                _put_back(persona_dir, name)
+            end_put_back_refusal(db)
+        except (OSError, sqlite3.Error, BrainIntegrityError) as exc:
+            logger.warning("could not put back %s of %s (%s)", name, persona_dir.name, exc)
+            report_io_fault(persona_dir, db, exc, file=name)
+
+
+def _put_back(persona_dir: Path, name: str) -> None:
+    """Put the verified copy of a rebuildable database in its place, or clear the way for an empty one."""
+    db = persona_dir / name
+    stamp = _filename_safe_timestamp(datetime.now(UTC))
+    try:
+        _restore(persona_dir, [name], stamp, action="rebuildable_put_back")
+    except _NoVerifiedCopyError as exc:
+        move_database_aside(db, persona_dir, replacement_follows=False, stamp=stamp)
+        for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
+            if stat_path(db.with_name(db.name + suffix)) is not None:
+                raise OSError(f"{db.name}{suffix} could not be moved aside") from exc
+        copy = database_copy_path(db)
+        if stat_path(copy) is not None:  # beside the database, so the mover's decision above holds for it too
+            move_aside(copy, persona_dir, stamp)  # left in place, it would make the empty path read as damage
+        remove_database_files(_temp(db))
+        detail = f"there is no verified copy ({exc}); an empty database is made at the next open"  # wording: owner, end of build
+        _report(persona_dir, name, "rebuildable_rebuilt", detail)
 
 
 def _start_the_app(persona_dir: Path, sleep: Callable[[float], None]) -> None:
