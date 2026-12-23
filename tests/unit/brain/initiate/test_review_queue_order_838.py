@@ -5,6 +5,7 @@ audit row, then the send), driven through the real review tick. The persona is s
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -13,7 +14,7 @@ import pytest
 
 from brain.bridge import events
 from brain.health import unreadable
-from brain.initiate import audit, emit, review
+from brain.initiate import audit, emit, gates, review
 from brain.initiate.compose import DecisionResult
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.reflection import DDecision, DReflectionResult
@@ -163,7 +164,7 @@ def test_an_entry_that_cannot_be_taken_out_is_not_sent_and_the_next_run_sends_it
     _emit(tmp_path, "a", kind)
     _emit(tmp_path, "b", kind)
     with monkeypatch.context() as full:
-        full.setattr(emit, "write_jsonl", _full_disk)
+        full.setattr(emit, "rewrite_jsonl_lines", _full_disk)
         _tick(tmp_path)
 
     assert sent == [] and _lines(tmp_path / "initiate_audit.jsonl") == []
@@ -177,22 +178,25 @@ def test_an_entry_that_cannot_be_taken_out_is_not_sent_and_the_next_run_sends_it
     assert sent == [kind, kind] and read_candidates(tmp_path) == []
 
 
-def test_a_line_that_cannot_be_loaded_does_not_end_the_review_and_nothing_is_sent(
-    tmp_path, decision, composed, sent
+def test_a_line_that_cannot_be_loaded_stays_and_the_entries_around_it_are_each_sent_once(
+    tmp_path, monkeypatch, decision, sent
 ) -> None:
-    _emit(tmp_path, "good")
-    _queue(tmp_path).write_text("[" * 100_000 + "\n" + _queue(tmp_path).read_text())
-    before = _queue(tmp_path).read_bytes()
+    monkeypatch.setattr(review, "check_send_allowed", gates.check_send_allowed)  # the real pause between two sends
+    bad = b"[" * 100_000 + b"\n"
+    _emit(tmp_path, "a")
+    with _queue(tmp_path).open("ab") as fh:
+        fh.write(bad)
+    _emit(tmp_path, "b")  # the line does not stop the next emit
 
-    _tick(tmp_path)
+    start = datetime.now(UTC)
+    for hours in (0, 6, 12):
+        review.run_initiate_review_tick(
+            tmp_path, provider=MagicMock(), voice_template="x", cap_per_tick=1, now=start + timedelta(hours=hours)
+        )
 
-    assert len(composed) == 1  # the entry behind the line was reviewed
-    assert sent == [] and _lines(tmp_path / "initiate_audit.jsonl") == []  # it cannot be taken out, so nothing goes
-    assert _queue(tmp_path).read_bytes() == before
-    name = _queue(tmp_path).name
-    assert {(name, "schema_mismatch"), (name, "io_fault")} <= _reported(tmp_path)
-    _emit(tmp_path, "later")  # the line does not stop the next emit either
-    assert [c.source_id for c in read_candidates(tmp_path)] == ["good", "later"]
+    assert sent == ["message", "message"]
+    assert _queue(tmp_path).read_bytes() == bad and read_candidates(tmp_path) == []
+    assert (_queue(tmp_path).name, "schema_mismatch") in _reported(tmp_path)
 
 
 @pytest.mark.parametrize("gone", ["entry", "file"])
@@ -249,7 +253,7 @@ def test_a_draft_is_written_only_once_its_entry_is_out(tmp_path, monkeypatch, se
     _emit(tmp_path)
     draft = tmp_path / "draft_space.md"
     with monkeypatch.context() as full:
-        full.setattr(emit, "write_jsonl", _full_disk)
+        full.setattr(emit, "rewrite_jsonl_lines", _full_disk)
         _tick(tmp_path)
 
     assert not draft.exists() and len(read_candidates(tmp_path)) == 1

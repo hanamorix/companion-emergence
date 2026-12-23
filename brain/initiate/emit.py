@@ -20,10 +20,10 @@ from brain.health.json_io import (
     append_jsonl,
     iter_jsonl_raw,
     keep_lines_aside,
-    write_jsonl,
+    rewrite_jsonl_lines,
 )
 from brain.health.jsonl_nul_repair import decide_lines
-from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
+from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import move_queue_aside, queue_leftovers
 from brain.initiate.schemas import (
@@ -212,8 +212,7 @@ def read_candidates(persona_dir: Path) -> list[InitiateCandidate]:
     """Return all queued candidates the review can use, in queue order.
 
     A row it cannot use, and a line the parser cannot load, are reported, skipped and left in the queue (#838 2.3, 6.1).
-    Accepted edges (P4): while an unusable row is there, the same reach-out emitted again is refused as queued already;
-    while an unloadable line is there, no entry can be taken out (:func:`remove_candidate`), so nothing is sent.
+    Accepted edge (P4): while an unusable row is there, the same reach-out emitted again is refused as queued already.
     """
     queue = persona_dir / "initiate_candidates.jsonl"
     out: list[InitiateCandidate] = []
@@ -257,10 +256,11 @@ def _report_skipped(persona_dir: Path, queue: Path, detail: str) -> None:
 def remove_candidate(persona_dir: Path, candidate_id: str) -> bool:
     """Take one candidate out of the queue by ID; True when it is out.
 
-    Rewrites the queue file without the target row, every other row as it was read. False, with the fault reported, when the
+    Rewrites the queue file without the target row, every other line as it was read. False, with the fault reported, when the
     queue cannot be read, locked or rewritten, or the entry or the file is no longer there: the caller then sends nothing
     (#838 B24). Damaged lines the rewrite would drop or replace are kept aside first (#838 4.1), as the JSONL pass handles
-    them (``decide_lines``); if that fails nothing is rewritten.
+    them (``decide_lines``); if that fails nothing is rewritten. A line the parser cannot load is not one of them: the queue
+    is fail-closed, so it stays in its place, byte for byte (#838 4.4), and does not stop the entry from being taken out.
     """
     queue = persona_dir / "initiate_candidates.jsonl"
     try:
@@ -269,18 +269,14 @@ def remove_candidate(persona_dir: Path, candidate_id: str) -> bool:
         with file_lock(queue):
             lines = iter_jsonl_raw(queue, recover=Recovery.RAISE, bad_lines=True)
             plan = decide_lines([(text, row is not None) for text, row in lines], is_fail_closed_jsonl((queue.name,)))
-            rows = []
-            for text in plan.out:
-                verdict = classify_line(text)
-                if verdict.data is None:  # #646: a line left in place stops the rewrite, which would drop it
-                    raise UnloadableJsonlLineError(None, verdict.reason or "", queue)
-                rows.append(verdict.data)
-            surviving = [row for row in rows if row.get("candidate_id") != candidate_id]
-            if len(surviving) == len(rows):
+            surviving = [text for text in plan.out if (classify_line(text).data or {}).get("candidate_id") != candidate_id]
+            if len(surviving) == len(plan.out):
                 raise OSError(f"the entry is no longer in {queue.name}")
             keep_lines_aside(queue, persona_dir, plan.kept)
-            write_jsonl(queue, surviving, nonfinite="null")  # synced: a power cut must not bring a sent entry back
-    except (OSError, UnloadableJsonlLineError) as exc:  # json-io: ok -- B24: reported; the caller sends nothing
+            # Synced, so a power cut does not bring a sent entry back.
+            if not rewrite_jsonl_lines(queue, surviving):
+                raise OSError(f"{queue.name} is no longer there")
+    except OSError as exc:  # json-io: ok -- B24: reported; the caller sends nothing
         logger.warning("initiate queue: entry %s was not taken out: %s", candidate_id, exc)
         report_io_fault(
             persona_dir, queue, exc, note="an entry could not be taken out of the queue; nothing is sent from it now"

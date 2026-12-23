@@ -55,7 +55,6 @@ Accepted edges, each also in the commit message:
   the lines ``iter_jsonl_raw`` yields); no app writer writes them. The file keeps its permission bits.
 - [#838 s14 E6] a file whose filesystem refuses the lock or whose compaction marker is held is left for the next cycle: a persona
   whose marker is always held, or whose filesystem refuses locks, is never repaired.
-- [#838 s14 E7] the change-log folder of spec 8.4 has no skip entry yet: its name constant arrives with the step that creates it.
 - [#838 s14 E9] a damaged file's lines are held in memory while it is rewritten (the #618 repair streamed in chunks), and the
   unlocked scan of every candidate file runs on the maintenance thread with the pause hook asked between files only. [#838 B7 S14M]
   The memory of one damaged file: a 7.5 MB file took 3.2 s and about 24 MB more at peak, measured on an SSD only; the hard-disk
