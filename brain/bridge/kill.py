@@ -195,7 +195,9 @@ def manager_stop(persona: str, platform: str | None = None) -> None:
 
 def _children(proc) -> list:
     try:
-        return proc.children(recursive=True)
+        # Never this process: a tree it ends must not freeze it. Windows lists children by parent pid alone, so a reused pid
+        # of a process that started this one can make it look like a member.
+        return [child for child in proc.children(recursive=True) if child.pid != os.getpid()]
     except Exception:  # noqa: BLE001 - the bridge is gone: no new members
         return []
 

@@ -285,16 +285,15 @@ def _supervisor_status_handler(args: argparse.Namespace) -> int:
 def _supervisor_repair_handler(args: argparse.Namespace) -> int:
     """`nell supervisor repair`: the repair process of a damaged database (#838 spec 8.5, 8.7). Internal: the stop spawns it.
 
-    It marks the note as running (the finder waits for that), ends the commands the stop could not end from inside
-    (``--end-command``) and then runs the repair (``brain.bridge.db_repair``).
+    It marks the note as running (the finder waits for that) and then runs the repair (``brain.bridge.db_repair``), which
+    ends every other command and the bridge before it touches a database.
     """
-    from brain.bridge import daemon, db_repair, stop_everything
+    from brain.bridge import daemon, db_repair
     from brain.health import damage_note
 
     persona_dir = get_persona_dir(args.persona)
     with daemon._runtime_log(persona_dir):  # noqa: SLF001 - the one transient attach of the runtime log
         damage_note.mark_repair_started(persona_dir)
-        stop_everything.end_for_repair(persona_dir, args.end_command)
         db_repair.run_repair(persona_dir)
     return 0
 
@@ -3638,7 +3637,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Internal: the repair of a damaged database (the stop that damage causes starts it).",
     )
     _add_persona_arg(s_repair)
-    s_repair.add_argument("--end-command", type=int, action="append", default=[], help=argparse.SUPPRESS)
     s_repair.set_defaults(func=_supervisor_repair_handler)
 
     s_restart = s_actions.add_parser(

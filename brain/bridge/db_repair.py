@@ -1,15 +1,19 @@
 """The repair process of a damaged database (#838 spec 8.5, 8.7): what ``nell supervisor repair`` runs.
 
-In order: wait until nothing uses the databases (no other command's run record, a free start lock); take the start lock without
-waiting and hold it to the end; let this process open past the damage note; restore each database the note names from its
-verified hourly copy, through temp files, keeping the damaged set in ``damaged_files/``; remove the note LAST; release the lock
-and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged. While the note
+In order: wait until nothing uses the databases (no command's run record, a free start lock), asking the bridge for its hard
+exit and ending every command with a run record, the finder and its parents included, for as long as it waits; take the start
+lock without waiting and hold it to the end; let this process open past the damage note; restore each database the note names
+from its verified hourly copy, through temp files, keeping the damaged set in ``damaged_files/``; remove the note LAST; release
+the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
 next open that finds no repair running spawns a new one, which starts over from the copies. A copy is only ever read.
 
 Nothing is swapped before every temp file of a group has passed its checks. A failed attempt keeps the app stopped, sets the
 note's state to "failed" and is tried again at ``dev_constants.DATABASE_REPAIR_RETRY_*_S``, with no cap. A database with no
-verified copy is left as it is with the note (the salvage is a later step).
+verified copy is left as it is with the note (the salvage is a later step). Before anything of a database is changed, the repair
+asks whether all that it will move aside can be moved; behind a folder that is a link leading outside the persona folder it
+cannot, and then nothing of that database changes, the note says "cannot be read or fixed" with the folder, and the repair ends
+(the next start or first open tries again).
 
 This step restores the copy alone: :func:`_replay` is where the changes logged after the copy go in. Until then a restored
 pair's change logs are kept aside with the damaged files, so that the next open makes new ones that agree with the restored
@@ -21,11 +25,31 @@ that is left says that its group's swap is not known to be complete, which is ho
 Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
 - a second repair process spawned while the first was still waiting keeps waiting until the note is gone;
-- a note that names several groups (only one rebuilt after it could not be read) restores the good ones again at each attempt
-  made for one that has no copy;
+- a note that names several groups restores the good ones again at each attempt made while another one stays (no verified
+  copy, or a folder in the way), and keeps another set of files each time;
 - a repair killed after both renames and before the logs are kept aside, together with a note that no longer parses, leaves the
   old logs, and the next open reports the database as behind its log once;
-- a process whose run record could not be written is not waited for (S39).
+- a process whose run record could not be written is neither ended nor waited for (S39).
+
+Accepted edges of ending the commands (build answer B35, P4):
+- a chat in the terminal loses the reply under way, the message it answers and the figures it keeps only in memory (the turns
+  before are saved), and a command can end before it has said why;
+- a command or a bridge that cannot be ended, or that cannot be told for certain (no token, an unreadable record, a command this
+  repair runs under), is waited for, the app off, and logged once;
+- a bridge that a recorded command started and still runs under it (a terminal chat's) ends with that command's process tree,
+  which can be before it takes its hard exit.
+
+Accepted edges of a link (build answer B35, P4; the app makes none):
+- a database in a folder that links outside the persona folder gets no hourly copy and no repair until the folder is back;
+- when ``damaged_files/`` itself is a link to another disk, a repair that has side files or a change log to move fails and is
+  tried again;
+- a single database FILE that is a link is repaired: the damaged content is kept aside, the link becomes a plain file and the
+  outside file is left as it was (the exception to S177: the app cannot run without the database);
+- with a linked ``change_log/`` and a copy of the pair that then fails its check, the folder is named first; the missing
+  verified copy shows once the folder is back.
+
+Accepted edge of the restart (build answer B35, P4): a stop the user gives while no bridge runs is not seen by the retries, so
+the app can still come up by itself.
 """
 
 from __future__ import annotations
@@ -41,18 +65,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from brain import dev_constants
-from brain.bridge import daemon, shutdown, state_file
-from brain.emotion import engine_files
+from brain.bridge import daemon, shutdown, state_file, stop_everything
 from brain.health import damage_note, integrity_retry
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
 from brain.health.json_io import JsonFileError, Recovery, read_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.utils.atomic_write import fsync_dir
+from brain.utils.damaged_files import KeepAside, keep_aside_decision
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, replace_file, stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     DatabaseFile,
+    _change_log_path,
     check_database_file,
     copy_database,
     database_copy_path,
@@ -90,25 +115,23 @@ def run_repair(persona_dir: Path, *, sleep: Callable[[float], None] = time.sleep
 
 
 def _wait_for_the_databases(persona_dir: Path, sleep: Callable[[float], None]) -> int | None:
-    """Wait until no other command's run record is left and the start lock is free, then take it; None when the note is gone or
-    the lock was taken by another meanwhile."""
+    """End what uses the databases until no command's run record is left and the start lock is free, then take it; None when the
+    note is gone or the lock was taken by another meanwhile."""
+    told: set[object] = set()  # what has been logged, so that a long wait says each thing once
     while damage_note.note_exists(persona_dir):
-        if not _commands_running(persona_dir) and daemon.lock_holder(persona_dir) is None:
-            try:
-                return daemon.acquire_lock(persona_dir)  # taken without waiting: a repair that cannot take it ends (8.7 (a))
-            except OSError as exc:  # the lock file cannot be opened: as held, and looked at again
-                logger.warning("repair: could not take the start lock of %s (%s); waiting", persona_dir.name, exc)
+        if not stop_everything.end_for_repair(persona_dir, told):
+            holder = daemon.lock_holder(persona_dir)
+            if holder is None:
+                try:
+                    return daemon.acquire_lock(persona_dir)  # taken without waiting: a repair that cannot take it ends (8.7 (a))
+                except OSError as exc:  # the lock file cannot be opened: as held, and looked at again
+                    logger.warning("repair: could not take the start lock of %s (%s); waiting", persona_dir.name, exc)
+            elif ("lock", holder) not in told:
+                told.add(("lock", holder))
+                logger.warning("repair: process %s holds the start lock of %s; waiting", holder, persona_dir.name)
         sleep(shutdown.POLL_S)
     logger.info("repair: %s has no damage note; nothing to do", persona_dir.name)
     return None
-
-
-def _commands_running(persona_dir: Path) -> bool:
-    try:
-        return bool(engine_files.live_command_runs(persona_dir))
-    except OSError as exc:
-        logger.warning("repair: could not list the running commands of %s (%s); waiting", persona_dir.name, exc)
-        return True
 
 
 def _delays() -> tuple[float, ...]:
@@ -144,15 +167,23 @@ def _repair(persona_dir: Path, sleep: Callable[[float], None]) -> bool:
 
 
 def _attempt(persona_dir: Path, stamp: str) -> bool:
-    """One repair from the copies. False leaves the note for a later step (no verified copy)."""
+    """One repair from the copies. False leaves the note: no verified copy (a later step), or a folder in the way."""
     names = _noted(persona_dir)
     groups = []
     if any(name in PAIR_DATABASES for name in names):
         groups.append(list(PAIR_DATABASES))
     groups += [[name] for name in names if name not in PAIR_DATABASES]
-    damage_note.set_state(persona_dir, "restoring")
-    without_copy = []
+    without_copy, in_the_way = [], set()
     for group in groups:
+        folder = _folder_in_the_way(persona_dir, group)  # before anything of the group is changed
+        if folder is not None:
+            in_the_way.add(folder)
+            logger.error("repair: %s of %s is left as it is: %s is a link", ", ".join(group), persona_dir.name, folder)
+            for name in group:
+                detail = f"the folder {folder} is a link to a place outside the kindled's folder"  # wording: owner, end of build
+                _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
+            continue
+        damage_note.set_state(persona_dir, "restoring")
         try:
             _restore(persona_dir, group, stamp)
         except _NoVerifiedCopyError as exc:
@@ -161,6 +192,9 @@ def _attempt(persona_dir: Path, stamp: str) -> bool:
             for name in group:
                 detail = f"there is no verified copy to restore it from: {exc}"  # wording: owner, end of build
                 _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
+    if in_the_way:  # the user has to act: this state says so, over a missing copy of another database
+        damage_note.set_folders_in_the_way(persona_dir, sorted(in_the_way))
+        return False
     if without_copy:
         damage_note.set_state(persona_dir, "no_verified_copy")
         return False
@@ -214,11 +248,26 @@ def _temp(db: Path) -> Path:
     return db.with_name(db.name + _TEMP_SUFFIX)
 
 
-def _restore(persona_dir: Path, names: list[str], stamp: str) -> None:
-    """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap.
+def _folder_in_the_way(persona_dir: Path, names: list[str]) -> str | None:
+    """The folder (persona-relative) that keeps something this repair will move aside from being kept aside, or None (spec 8.7,
+    5.1). Asked of each database (its side files share its folder) and, when a copy of both of the pair is there to restore, of
+    each change log there is: with no copy no log is moved."""
+    databases = [persona_dir / name for name in names]
+    paths = list(databases)
+    if names == list(PAIR_DATABASES) and all(stat_path(database_copy_path(db)) is not None for db in databases):
+        paths += [
+            log
+            for log in map(_change_log_path, databases)
+            if any(stat_path(log.with_name(log.name + s)) is not None for s in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES))
+        ]
+    for path in paths:
+        if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
+            return path.parent.relative_to(persona_dir).as_posix()
+    return None
 
-    Accepted edge (P4): a database whose folder is a link that leads out of the persona folder cannot be kept aside (spec 5.1),
-    so its repair fails and is tried again, the app stopped."""
+
+def _restore(persona_dir: Path, names: list[str], stamp: str) -> None:
+    """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap."""
     databases = [persona_dir / name for name in names]
     temps, record = _verified_temps(persona_dir, databases)
     replayed = _replay(persona_dir, temps)
@@ -317,15 +366,24 @@ def _start_the_app(persona_dir: Path, sleep: Callable[[float], None]) -> None:
     args = Namespace(persona=persona_dir.name, idle_shutdown=30, client_origin="cli", attach=False)
     failures = 0
     while True:
-        if failures and daemon._ended_on_a_plain_stop(state_file.read(persona_dir)):  # noqa: SLF001
-            return  # a person started it meanwhile and stopped it again: they asked for no bridge
+        code, running = None, False
         try:
-            if daemon.cmd_start(args) == 0:
+            if failures and daemon._ended_on_a_plain_stop(state_file.read(persona_dir)):  # noqa: SLF001
+                return  # the user's plain stop is the last on record (a start of their own, or one from before the damage)
+            code = daemon.cmd_start(args)
+            if code == 0:
                 return
         except Exception as exc:  # noqa: BLE001 - a start that raises is retried like one that fails
             report_io_fault(persona_dir, persona_dir / daemon.LOCKFILE, exc)
             logger.error("repair: the start of %s raised %s", persona_dir.name, exc, exc_info=True)
-        if state_file.is_running(persona_dir) or damage_note.note_exists(persona_dir):
+        try:
+            running = state_file.is_running(persona_dir)
+        except Exception as exc:  # noqa: BLE001 - a record that cannot be read ends no retry: taken as no bridge
+            logger.warning("repair: could not tell whether a bridge of %s is running (%s)", persona_dir.name, exc)
+        if running or damage_note.note_exists(persona_dir):
             return  # someone else started it, or damage was found again and another repair has it
+        if code is not None:  # a row of the start, not of a database
+            failed = RuntimeError(f"the start of the app after the repair ended with {code}")
+            report_io_fault(persona_dir, persona_dir / daemon.LOCKFILE, failed)
         sleep(_delay(failures))
         failures += 1

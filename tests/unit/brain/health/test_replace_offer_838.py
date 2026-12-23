@@ -508,6 +508,15 @@ def test_a_yes_for_a_database_stops_the_same_start_and_starts_the_repair(
     assert _requests(persona) == []
 
 
+def test_the_bridge_runner_that_finds_a_note_looks_at_nothing(persona, monkeypatch, _no_real_stop):
+    from brain.health import damage_note
+
+    damage_note.write_note(persona, ["works.db"], "test")
+    monkeypatch.setattr(unreadable, "start_look", lambda *a, **kw: pytest.fail("looked"))
+
+    assert runner.main(["--persona-dir", str(persona)]) == 0
+
+
 def test_a_held_start_lock_leaves_the_look_to_its_holder(persona, monkeypatch):
     monkeypatch.setattr(unreadable, "run_unreadable_pass", lambda *a, **kw: pytest.fail("looked"))
     fd = daemon.acquire_lock(persona)
