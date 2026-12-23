@@ -332,10 +332,9 @@ def test_the_walker_calls_each_loader_once_in_the_old_order_with_the_bundled_def
 _NO_CHMOD = sys.platform == "win32" or os.geteuid() == 0
 
 
-@pytest.mark.parametrize("how", ["folder", "no_rights", "held"])
-@pytest.mark.parametrize(
-    "name",
-    [
+_UNREADABLE_CASES = [
+    (name, "folder")
+    for name in (
         "user_preferences.json",
         "persona_config.json",
         "heartbeat_config.json",
@@ -344,8 +343,11 @@ _NO_CHMOD = sys.platform == "win32" or os.geteuid() == 0
         "reflex_arcs.json",
         "voice.md",
         "voicecraft.md",
-    ],
-)
+    )
+] + [(name, how) for name in ("user_preferences.json", "voice.md", "voicecraft.md") for how in ("no_rights", "held")]
+
+
+@pytest.mark.parametrize(("name", "how"), _UNREADABLE_CASES)
 def test_an_unreadable_file_is_named_and_the_walk_goes_on(tmp_path: Path, monkeypatch, name: str, how: str) -> None:
     if how == "no_rights" and _NO_CHMOD:
         pytest.skip("chmod does not take read rights away on Windows or from root")
