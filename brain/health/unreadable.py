@@ -279,15 +279,19 @@ def run_unreadable_pass(persona_dir: Path) -> list[Path]:
 
 def _handle(persona_dir: Path, path: Path) -> bool:
     """Apply the rule to one noted path; True when it is a data-loss file that still cannot be read."""
+    home = linked = False
     try:
         relative = relative_to_persona(persona_dir, path).as_posix()
-        home = False
     except ValueError:
-        try:
-            relative = relative_to_persona(get_home(), path).as_posix()
-        except ValueError:
-            return False  # another persona folder's, or outside every known root
-        home = True
+        # Through a folder linked elsewhere: classed as spelled, never changed (so a rebuildable file there is left too).
+        if path.is_relative_to(persona_dir):
+            relative, linked = path.relative_to(persona_dir).as_posix(), True
+        else:
+            try:
+                relative = relative_to_persona(get_home(), path).as_posix()
+            except ValueError:
+                return False  # another persona folder's, or outside every known root
+            home = True
     file_class = classify(relative, home=home)
     if home and file_class is None:
         return False  # another persona's file, or one this pass does not know: left noted for its own pass
@@ -301,7 +305,7 @@ def _handle(persona_dir: Path, path: Path) -> bool:
         if path.exists() and read_fault(path) is None:
             unreadable_marks.forget(path)
             return False
-    if file_class in (None, FileClass.LEAVE, FileClass.OFFER) or path.is_symlink():
+    if file_class in (None, FileClass.LEAVE, FileClass.OFFER) or path.is_symlink() or linked:
         _report(persona_dir, path, fault)
         return file_class is FileClass.OFFER
     if file_class is FileClass.RESET:
@@ -347,7 +351,8 @@ def read_fault(path: Path) -> OSError | None:
 def _report(persona_dir: Path, path: Path, exc: BaseException) -> None:
     """One throttled alarm-log row for a persona's file (6.1); the app log for a file of no persona. The path stays noted."""
     try:
-        relative_to_persona(persona_dir, path)
+        if not path.is_relative_to(persona_dir):
+            relative_to_persona(persona_dir, path)
     except ValueError:
         warn_throttled(logger, f"unreadable:{path}", "%s cannot be read (%s)", path, exc, exc_info=False)
         return

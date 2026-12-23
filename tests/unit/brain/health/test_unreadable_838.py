@@ -155,6 +155,27 @@ def test_the_pass_applies_each_files_class(persona, locked, name, copy, expected
     assert unreadable_marks.noted() == []
 
 
+@pytest.mark.parametrize(
+    "name, offered",
+    [("active_conversations/s1.jsonl", True), ("active_conversations/poison/s1.span.jsonl", False)],
+    ids=["conversation", "rebuildable"],
+)
+def test_a_file_in_a_linked_folder_is_offered_or_left(persona, locked, tmp_path, name, offered):
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    (persona / "active_conversations").symlink_to(elsewhere, target_is_directory=True)
+    path = _write(persona / name, NEW)
+    locked.lock(path)
+    unreadable_marks.note(path)
+
+    offers = run_unreadable_pass(persona)
+
+    locked.unlock()
+    assert offers == ([path] if offered else [])
+    assert path.read_bytes() == NEW and _kept(persona) == []
+    assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]
+
+
 @pytest.mark.parametrize("bad", [b"{", b""], ids=["unparsable", "empty"])
 def test_an_invalid_backup_is_refused_for_an_older_valid_one(persona, locked, bad):
     path = _write(persona / "source-manifest.json", NEW)
