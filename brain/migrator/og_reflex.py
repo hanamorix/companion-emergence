@@ -16,6 +16,7 @@ from typing import Any
 from brain import dev_constants
 from brain.engines.reflex import ReflexArc, read_reflex_arcs
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
+from brain.utils import file_ops
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +134,7 @@ def migrate_reflex_arcs(
     # 2. Load existing arcs (for idempotency — preserve created_at/created_by).
     # An absent or unreadable existing file is treated as empty and everything is re-stamped; a damaged one is repaired first.
     existing_data: dict[str, Any] = {}
-    if arcs_path.exists():
+    if file_ops.stat_path(arcs_path) is not None:
         try:
             existing_data = read_reflex_arcs(arcs_path, default_path=_default_arcs_path(), persona_dir=persona_dir).data
         except JsonFileError as exc:

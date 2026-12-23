@@ -327,12 +327,13 @@ def _names(document: dict, shape) -> set:
     return {(e.path, e.name) for e in read.good}
 
 
-@pytest.mark.large_grid(reason="A-66 to A-68: each declared file, each kind of damage, positions through the whole file", ids=45)
+@pytest.mark.large_grid(reason="A-66 to A-68: each declared file, each kind of damage, positions through the whole file", ids=50)
 @pytest.mark.parametrize("kind", list(_DAMAGE))
-@pytest.mark.parametrize("name", list(_FILES))
+@pytest.mark.parametrize("name", [*_FILES, "background_calls.json"])
 def test_damage_anywhere_costs_nothing_a_backup_has_and_invents_nothing(name: str, kind: str):
-    healthy, *_ = _FILES[name]
-    shape = _SHAPES[name]
+    day = {"counts": {"bob": {"job": {"m": 2}}}, "hours": [0] * 24}
+    healthy = _FILES[name][0] if name in _FILES else {"days": {f"2026-12-0{n}": day for n in (1, 2, 3)}}
+    shape = _SHAPES.get(name, call_counter._ENTRIES)
     raw = text(healthy)
     original = _names(healthy, shape)
     wrong = []

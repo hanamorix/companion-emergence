@@ -104,7 +104,7 @@ def _provider_kind(data: dict[str, Any]) -> str:
 
 
 def _scan_candidates(skipped: list[str]) -> list[_Candidate]:
-    """Read every persona's config read-only; the personas worth considering, newest first."""
+    """Read every persona's config (a damaged one is repaired); the personas worth considering, newest first."""
     found: list[_Candidate] = []
     for name in paths.list_persona_names():
         path = paths.get_persona_dir(name) / "persona_config.json"
@@ -300,8 +300,8 @@ def migrate_persona_models(home: Path, persona_dir: Path | None) -> None:
 
 
 def pending_legacy() -> bool:
-    """Read-only: True while some Claude persona's config still holds a valid saved model (applied or discarded when
-    that persona next starts, or by the first decision)."""
+    """True while some Claude persona's config still holds a valid saved model (applied or discarded when that persona next
+    starts, or by the first decision). It writes nothing but the repair of a damaged config."""
     try:
         return bool(_scan_candidates([]))
     except Exception:  # noqa: BLE001

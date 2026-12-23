@@ -1289,9 +1289,10 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
         likely_cause=likely_cause,  # type: ignore[arg-type]
         detail=detail_out,
     )
-    # The row's own detail: for a file of no persona this line is the report (6.2), so it says what 6.1 asks of a row.
+    # With no persona folder this line is the whole report (6.2), so it says what 6.1 asks of a row.
+    said = detail_out if keep_root is None else detail
     logger.warning(
-        "%s: %s (%s); %s%s", path, bad.kind, detail_out, action, "" if kept_as is None else f", kept aside as {kept_as}"
+        "%s: %s (%s); %s%s", path, bad.kind, said, action, "" if kept_as is None else f", kept aside as {kept_as}"
     )
     # One alarm-log row per repair, after the repair is done (spec 6.1); not throttled. Appended inside the heal lock: the append takes
     # only the log's own lock, and nothing that holds that lock takes a heal lock, so the order is one way.

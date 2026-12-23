@@ -140,7 +140,6 @@ _ENTRIES = _entries()
 def read_persona_config(
     path: Path,
     *,
-    recover: Recovery = Recovery.HEAL,
     dry_reads: DryRunReads | None = None,
     persona_dir: Path | None = None,
 ) -> JsonRead:
@@ -148,7 +147,7 @@ def read_persona_config(
     return read_json_result(
         path,
         default=_default_persona_config_dict,
-        recover=recover,
+        recover=Recovery.HEAL,
         entries=_ENTRIES,
         dry_reads=dry_reads,
         persona_dir=persona_dir,
