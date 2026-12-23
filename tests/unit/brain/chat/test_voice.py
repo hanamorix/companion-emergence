@@ -57,19 +57,11 @@ def test_load_voice_translates_a_crlf_or_cr_file_and_leaves_it_untouched(tmp_pat
     assert (tmp_path / "voice.md").read_bytes() == raw  # the read rewrites nothing
 
 
-@_KEPT
-@pytest.mark.parametrize("damage", [b"", b"  \n"], ids=["empty", "blank"])
-def test_load_voice_empty_restores_the_freshest_valid_backup(tmp_path: Path, damage: bytes) -> None:
-    good_content = "# Persona\n\nGood backup content."
-    (tmp_path / "voice.md").write_bytes(damage)
-    (tmp_path / "voice.md.bak1").write_bytes(good_content.encode("utf-8"))
-    content, anomaly = load_voice(tmp_path)
-    assert content == good_content
-    assert anomaly is not None and anomaly.action == "restored_from_bak1"
-    assert (tmp_path / "voice.md").read_bytes() == good_content.encode("utf-8")  # the copy itself, byte for byte
-
-
-@pytest.mark.parametrize("damage", [b"my \x00 voice", b"caf\xe9"], ids=["nul", "bad_utf8"])
+@pytest.mark.parametrize(
+    "damage",
+    [pytest.param(b"", marks=_KEPT), pytest.param(b"  \n", marks=_KEPT), b"my \x00 voice", b"caf\xe9"],
+    ids=["empty", "blank", "nul", "bad_utf8"],
+)
 def test_load_voice_damaged_restores_the_freshest_valid_backup(tmp_path: Path, damage: bytes) -> None:
     good_content = "# Persona\n\nGood backup content."
     (tmp_path / "voice.md").write_bytes(damage)

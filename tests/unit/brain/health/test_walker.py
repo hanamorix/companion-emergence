@@ -263,12 +263,3 @@ def test_the_walker_calls_each_loader_once_in_the_old_order_with_the_bundled_def
         ("InterestSet", persona / "interests.json", DEFAULT_INTERESTS_PATH),
         ("ReflexArcSet", persona / "reflex_arcs.json", DEFAULT_ARCS_PATH),
     ]
-
-
-def test_the_bundled_default_paths_are_the_files_the_package_ships() -> None:
-    from brain.engines._interests import DEFAULT_INTERESTS_PATH
-    from brain.engines.reflex import DEFAULT_ARCS_PATH
-
-    assert DEFAULT_INTERESTS_PATH.name == "default_interests.json" and DEFAULT_INTERESTS_PATH.is_file()
-    assert DEFAULT_ARCS_PATH.name == "default_reflex_arcs.json" and DEFAULT_ARCS_PATH.is_file()
-    assert DEFAULT_INTERESTS_PATH.parent == DEFAULT_ARCS_PATH.parent

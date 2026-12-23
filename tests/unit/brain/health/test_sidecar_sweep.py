@@ -105,20 +105,28 @@ def _assert_left_alone_and_logged(tmp_path: Path, caplog, names: list[str]) -> N
         assert any(n in rec.getMessage() and "not a stamp" in rec.getMessage() for rec in caplog.records), n
 
 
-def test_a_name_that_is_not_a_stamp_is_left_alone_and_logged(tmp_path: Path, caplog) -> None:
-    # Names every OS can create: Windows refuses a colon and drops a trailing space (the two cases below keep those forms on POSIX).
-    names = ["junk_a838", "unfixed", "2026-04-25T18-30", _stamp(timedelta(days=30)) + "-1", _stamp(timedelta(days=30)) + "_x"]
-    _assert_left_alone_and_logged(tmp_path, caplog, names)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot create a folder named with colons")
-def test_the_colon_form_of_a_stamp_is_not_a_stamp_and_is_left_alone(tmp_path: Path, caplog) -> None:
-    _assert_left_alone_and_logged(tmp_path, caplog, ["2026-04-25T18:30:00Z"])
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows drops a trailing space from a folder name")
-def test_a_stamp_with_a_trailing_space_is_not_a_stamp_and_is_left_alone(tmp_path: Path, caplog) -> None:
-    _assert_left_alone_and_logged(tmp_path, caplog, [_stamp(timedelta(days=30)) + " "])
+@pytest.mark.parametrize(
+    "names",
+    [
+        # Names every OS can create: Windows refuses a colon and drops a trailing space (the two rows below keep those forms on POSIX).
+        pytest.param(
+            lambda: ["junk_a838", "unfixed", "2026-04-25T18-30", _stamp(timedelta(days=30)) + "-1", _stamp(timedelta(days=30)) + "_x"],
+            id="not-stamps",
+        ),
+        pytest.param(
+            lambda: ["2026-04-25T18:30:00Z"],
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot create a folder named with colons"),
+            id="colon-form",
+        ),
+        pytest.param(
+            lambda: [_stamp(timedelta(days=30)) + " "],
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows drops a trailing space from a folder name"),
+            id="trailing-space",
+        ),
+    ],
+)
+def test_a_name_that_is_not_a_stamp_is_left_alone_and_logged(tmp_path: Path, caplog, names) -> None:
+    _assert_left_alone_and_logged(tmp_path, caplog, names())
 
 
 def test_a_stamp_dated_ahead_of_now_is_left_alone_logged_and_reaped_once_the_clock_passes_it(tmp_path: Path, caplog) -> None:

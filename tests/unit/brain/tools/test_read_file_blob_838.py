@@ -128,13 +128,29 @@ def test_c4_the_text_branch_opens_the_blob_once_and_reads_it_no_further_than_the
     assert opens == [blob.resolve()] and total[0] == len(TEXT)
 
 
-def test_c4_a_damaged_utf8_stored_file_is_refused_with_none_of_its_content_and_moved_aside(persona):
-    blob = _file(persona, TEXT)
-    damaged = TEXT.replace(b"line 7\n", b"line X\n")
+_DAMAGED_BLOBS = [
+    pytest.param(_file, lambda: TEXT, lambda data: data.replace(b"line 7\n", b"line X\n"), "files", id="utf8-text"),
+    pytest.param(_file, lambda: ZIPLIKE, lambda data: _flip(data, 200), "files", id="non-utf8-before-the-binary-note"),
+    # the magic bytes are damaged, so the sniff no longer sees a PNG: the text branch still judges it
+    pytest.param(_image, lambda: PNG, lambda data: _flip(data, 1), "images", id="image-damaged-header"),
+    pytest.param(_image, lambda: PNG, lambda data: _flip(data, 500), "images", id="image"),
+    pytest.param(
+        _file, lambda: _make_pdf(["Hello PDF world"]), lambda data: data.replace(b"Hello PDF world", b"Hello PDF WORLD"), "files",
+        id="pdf",
+    ),
+]
+
+
+@pytest.mark.parametrize(("store", "content", "damage", "folder"), _DAMAGED_BLOBS)
+def test_c4_a_damaged_stored_blob_is_refused_with_none_of_its_content_and_moved_aside(persona, store, content, damage, folder):
+    good = content()
+    blob = store(persona, good)
+    damaged = damage(good)
+    assert damaged != good and len(damaged) == len(good)
     blob.write_bytes(damaged)
     out = _read(persona, blob)
     assert out == {"error": MOVED}  # the whole answer: none of the file's own text came back
-    assert not blob.exists() and _kept(persona) == {f"files/{blob.name}": damaged}
+    assert not blob.exists() and _kept(persona) == {f"{folder}/{blob.name}": damaged}
     rows = _rows(persona)
     assert len(rows) == 1 and rows[0]["anomalies"][0]["action"] == "blob_moved_aside"
     again = _read(persona, blob)  # a second call finds a missing file: the ordinary error, no second row
@@ -153,22 +169,6 @@ def test_c4_a_good_non_utf8_stored_file_still_gets_the_binary_note(persona):
     out = _read(persona, blob)
     assert "binary file" in out["note"] and "error" not in out
     assert blob.read_bytes() == ZIPLIKE and _rows(persona) == []
-
-
-def test_c4_a_damaged_non_utf8_stored_file_is_decided_before_the_binary_note(persona):
-    blob = _file(persona, ZIPLIKE)
-    damaged = _flip(ZIPLIKE, 200)
-    blob.write_bytes(damaged)
-    assert _read(persona, blob) == {"error": MOVED}
-    assert _kept(persona) == {f"files/{blob.name}": damaged}
-
-
-def test_c4_a_stored_image_with_a_damaged_header_lands_in_the_text_branch_and_is_still_judged(persona):
-    blob = _image(persona)
-    damaged = _flip(PNG, 1)  # the magic bytes: the sniff no longer sees a PNG
-    blob.write_bytes(damaged)
-    assert _read(persona, blob) == {"error": MOVED}
-    assert _kept(persona) == {f"images/{blob.name}": damaged}
 
 
 def test_c4_a_stored_image_the_setting_does_not_open_is_judged_in_the_text_branch(persona, monkeypatch):
@@ -233,15 +233,6 @@ def test_c4_a_stored_image_stored_under_files_is_still_copied_into_the_image_sto
     assert (persona / "images" / f"{sha}.png").read_bytes() == PNG and _rows(persona) == []
 
 
-def test_c4_a_damaged_stored_image_is_refused_and_moved_aside(persona):
-    blob = _image(persona)
-    damaged = _flip(PNG, 500)  # the magic bytes survive: this is the image branch
-    blob.write_bytes(damaged)
-    out = _read(persona, blob)
-    assert out == {"error": MOVED}
-    assert _kept(persona) == {f"images/{blob.name}": damaged} and not blob.exists()
-
-
 def test_c4_a_good_stored_pdf_reads_once_through_the_checked_bytes(persona, monkeypatch):
     import pypdf
 
@@ -258,16 +249,6 @@ def test_c4_a_good_stored_pdf_reads_once_through_the_checked_bytes(persona, monk
     plain.write_bytes(pdf)
     assert "Hello PDF world" in _read(persona, plain)["content"]
     assert given == [str]  # a PDF outside the store is read from its path as before
-
-
-def test_c4_a_damaged_stored_pdf_is_refused_and_moved_aside(persona):
-    pdf = _make_pdf(["Hello PDF world"])
-    blob = _file(persona, pdf)
-    damaged = pdf.replace(b"Hello PDF world", b"Hello PDF WORLD")
-    assert len(damaged) == len(pdf)
-    blob.write_bytes(damaged)
-    assert _read(persona, blob) == {"error": MOVED}
-    assert _kept(persona) == {f"files/{blob.name}": damaged}
 
 
 def test_c4_a_pdf_outside_the_store_is_read_from_its_path_and_never_hashed(persona, tmp_path, monkeypatch):

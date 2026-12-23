@@ -83,21 +83,18 @@ def test_a_pass_started_over_the_record_reads_it_as_no_cursor_and_walks_every_me
 
 @pytest.mark.parametrize(
     "content",
-    [{"completed": True, "last_id": "m1"}, {"completed": 1}, {"completed": False}, {"last_id": "m1"}, {}, {"completed": True, "x": 1}],
-    ids=["with-last-id", "truthy-int", "false", "cursor", "empty", "extra-key"],
+    [
+        '{"completed": true, "last_id": "m1"}', '{"completed": 1}', '{"completed": false}', '{"last_id": "m1"}', "{}",
+        '{"completed": true, "x": 1}', "{not json", None,
+    ],
+    ids=["with-last-id", "truthy-int", "false", "cursor", "empty", "extra-key", "corrupt", "missing"],
 )
 @pytest.mark.no_base_failure(reason="the unchanged half: a cursor or an empty file was never a record; `completion_recorded` is new, so the base fails on the import")
 def test_only_exactly_the_record_is_a_record(tmp_path, content):
-    job_progress.save_progress(tmp_path, "forgetting", content)
-
-    assert not forgetting.completion_recorded(tmp_path)
-
-
-def test_a_corrupt_or_missing_progress_file_is_not_a_record(tmp_path):
-    assert not forgetting.completion_recorded(tmp_path)
-    path = tmp_path / "cadence" / "forgetting_progress.json"
-    path.parent.mkdir(parents=True)
-    path.write_text("{not json", encoding="utf-8")
+    if content is not None:
+        path = tmp_path / "cadence" / "forgetting_progress.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(content, encoding="utf-8")
 
     assert not forgetting.completion_recorded(tmp_path)
 

@@ -84,7 +84,7 @@ def add_draft_block(persona_dir: Path, block: str, *, unless: str | None = None)
     # Read, add one block, replace: under the file's lock, so two appenders cannot drop a block (#838 7.5). The file's lock is
     # taken first (it makes the folder); a read that finds damage takes the heal's lock inside it. [#838 7.5, P4] On a
     # filesystem that refuses locks a fragment that comes from no queue is not written unlocked: on Linux and macOS it is
-    # dropped with a line in the log, on Windows the write waits for the lock for ever (a defect with its own issue). A demoted
+    # dropped with a line in the log, on Windows the write waits for the lock for ever (issue 902). A demoted
     # candidate does not get here on such a filesystem: the review stops at its first queue lock, before it takes one out.
     # Accepted edge (P4): a demoted draft that cannot be written after its candidate is out of the queue (a full disk, a
     # missing right) is lost with a line in the log. The order stays, out of the queue first (B24).

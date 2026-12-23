@@ -24,7 +24,9 @@ _ALONE = (
     "brain.cli",
     "brain.memory.pending",  # these two met a cycle through the unreadable pass's imports (#838 step 35)
     "brain.tools",
+    "brain.forgetting.tool",  # brain.tools.dispatch imports it, so it imports brain.tools inside its function
 )
+_NEW_ON_THIS_BRANCH = ("brain.health.report", "brain.forgetting.tool")  # these two did not import on the old code
 
 
 def _run(code: str, home: Path) -> subprocess.CompletedProcess[str]:
@@ -43,7 +45,7 @@ _LOADS_ON_THE_OLD_CODE = pytest.mark.no_base_failure(
 
 @pytest.mark.parametrize(
     "module",
-    [m if m == "brain.health.report" else pytest.param(m, marks=_LOADS_ON_THE_OLD_CODE) for m in _ALONE],
+    [m if m in _NEW_ON_THIS_BRANCH else pytest.param(m, marks=_LOADS_ON_THE_OLD_CODE) for m in _ALONE],
     ids=lambda m: m.rsplit(".", 1)[1],
 )
 def test_each_module_imports_alone_in_a_fresh_interpreter(tmp_path, module):

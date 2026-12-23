@@ -8,16 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-# Imported so the identity test below sees every importer.
-from brain.files import protected_memory  # noqa: F401
-from brain.health import json_io, walker
+from brain.health import json_io
 
 NOW = 1_800_000_000.0
-
-
-def test_classify_cause_is_json_ios_and_every_importer_holds_that_object():
-    assert json_io._classify_cause.__module__ == "brain.health.json_io"
-    assert walker._classify_cause is json_io._classify_cause
 
 
 def _file(tmp_path, content: bytes, age_s: float, monkeypatch) -> Path:
@@ -49,6 +42,6 @@ def test_classify_cause_table(tmp_path, monkeypatch, content, age_s, expected):
     assert json_io._classify_cause(_file(tmp_path, content, age_s, monkeypatch)) == expected
 
 
-@pytest.mark.no_base_failure(reason="behaviour moved unchanged: a missing path reads unknown in the old home too; the module and identity tests above bite")
+@pytest.mark.no_base_failure(reason="behaviour moved unchanged: a missing path reads unknown in the old home too; the removed-names registry holds the move")
 def test_classify_cause_of_a_missing_path_is_unknown(tmp_path):
     assert json_io._classify_cause(tmp_path / "absent.json") == "unknown"

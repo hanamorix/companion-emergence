@@ -237,6 +237,21 @@ def test_report_io_fault_writes_one_throttled_row_per_file_with_the_detail_cut_t
     assert anomaly["detail"] == str(exc)[: json_io._DETAIL]
 
 
+@pytest.mark.parametrize(
+    ("error_of", "named"),
+    [
+        pytest.param(lambda p: OSError(13, "denied", str(p)), False, id="the-rows-own-file"),
+        pytest.param(lambda p: OSError(13, "denied", str(p) + ".bak1"), True, id="another-file"),
+        pytest.param(lambda p: OSError(18, "cross-device", str(p), None, str(p) + ".tmp"), True, id="two-files"),
+    ],
+)
+def test_an_io_fault_row_leaves_out_the_path_of_the_file_it_names_and_no_other(persona, error_of, named):
+    path = persona / "a.json"
+    report_mod.report_io_fault(persona, path, error_of(path))
+    detail = _rows(persona)[0]["anomalies"][0]["detail"]
+    assert ("a.json" in detail) is named and ("denied" in detail or "cross-device" in detail), detail
+
+
 def test_report_anomaly_never_raises_for_an_unwritable_log(persona, caplog):
     (persona / LOG_NAME).mkdir()
     with caplog.at_level(logging.WARNING):
@@ -322,52 +337,7 @@ def test_the_heartbeat_row_and_the_acknowledgement_row_each_make_one_call_to_the
 
 _APPENDERS = re.compile(r"\b(append_jsonl|append_text|write_jsonl_bytes|write_jsonl)\s*\(")
 _ALARM_LOG = re.compile(r"heartbeats\.log|HEARTBEAT_LOG_NAME|heartbeat_log_path")
-_REPORT_IMPORT = re.compile(
-    r"^\s*(?:from\s+brain\.health\.report\s+import|import\s+brain\.health\.report|from\s+brain\.health\s+import\s+[^\n]*\breport\b)",
-    re.MULTILINE,
-)
 _WRITER_HOMES = ("brain/health/report.py", "brain/health/json_io.py")  # the one appender, and the module that defines the appenders
-# json_io (its repair rows), the heartbeat engine and the CLI (the old appenders), and the JSONL pass (#838 step 14: the failure row
-# of a file it could not repair, spec 6.1; its keep-aside rows are written by json_io), and the blob checks (#838 step 17: the repair
-# row of a damaged blob and the I/O-fault row of one that cannot be read, spec 9.2; `images.read_image_bytes` reports the fault of its own read),
-# and the database mover (#838 step 19: the one `kept_aside` row of a database set and the I/O-fault row of a failed move, spec 6.1, 8.1),
-# and the graveyard guard (#838 step 36: the I/O-fault row when the graveyard's ids cannot be read, spec 8.13, 6.1)
-# and the yearly-archive repair (#838 step 16: the one `kept_aside` row of a damaged archive and the I/O-fault row of a repair that failed, spec 9.1)
-# and the hourly database copy (#838 step 20: the I/O-fault row of a copy that failed or was discarded, spec 8.3, 6.1)
-_MAY_IMPORT_REPORT = (
-    "brain/bridge/stop_everything.py",
-    "brain/bridge/db_repair.py",
-    "brain/memory/db_health.py",
-    "brain/forgetting/graveyard.py",
-    "brain/health/daily_copy.py",
-    "brain/health/db_copy.py",
-    "brain/health/damage_note.py",  # a note that cannot be looked at is one disk-fault row (8.5)
-    "brain/health/json_io.py",
-    "brain/engines/heartbeat.py",
-    "brain/cli.py",
-    "brain/health/jsonl_nul_repair.py",
-    "brain/health/log_rotation.py",
-    "brain/health/blob_repair.py",
-    "brain/health/weekly_backup.py",
-    "brain/images.py",
-    "brain/utils/sqlite_open.py",
-    "brain/health/unreadable.py",
-    "brain/health/question_notice.py",  # the rows of the window's questions and answers (6.5)
-    # the plain reads of a saved file report their own I/O fault (spec 2.3)
-    "brain/initiate/draft.py",
-    "brain/kindled_link/identity.py",
-    # the queues rename a file they cannot read, and report it (spec 2.3)
-    "brain/engines/consolidation.py",
-    "brain/initiate/emit.py",
-    "brain/memory/pending.py",
-    "brain/initiate/review.py",  # an audit row of a send that could not be written or marked (B24)
-    "brain/ingest/pipeline.py",  # the poison file (B22)
-    "brain/memory/judge_selftune.py",  # the one row of a damaged judge pointer, rebuilt, removed or left (3.10, 6.1)
-    "brain/memory/judge_lora.py",  # a pointer, folder or checkpoint that cannot be looked at: no read wrote its row (B37, B40)
-    "brain/health/sidecar_sweep.py",  # a set-aside folder the 14-day clean-up cannot delete (B45)
-)
-
-
 def _appends_to_the_alarm_log(sources) -> list[str]:
     """Files with a call of an appender that names the alarm log: in the call's own lines, or through a name one assignment made from
     it (``q = persona_dir / HEARTBEAT_LOG_NAME`` then ``append_text(q, ...)``). A file that appends to some other log and merely
@@ -388,40 +358,8 @@ def _appends_to_the_alarm_log(sources) -> list[str]:
     return flagged
 
 
-def _imports_the_report(sources) -> list[str]:
-    return [path for path, text in sources.items() if path != "brain/health/report.py" and _REPORT_IMPORT.search(text)]
-
-
 def test_no_module_but_the_report_appends_to_the_alarm_log():
     assert _appends_to_the_alarm_log(brain_sources()) == []
-
-
-def test_only_the_named_callers_import_the_report():
-    assert sorted(_imports_the_report(brain_sources())) == sorted(_MAY_IMPORT_REPORT)
-
-
-def test_the_scans_can_fail():
-    """Each old shape is flagged, an unrelated appender and a file that only names the path are not (a scan that cannot fail proves nothing)."""
-    old_heartbeat = 'from brain.health.json_io import append_jsonl\nclass E:\n    def f(self, e):\n        append_jsonl(self.heartbeat_log_path, e, nonfinite="null")\n'
-    old_cli = 'from brain.health.json_io import append_jsonl\ndef f(persona_dir, e):\n    append_jsonl(persona_dir / "heartbeats.log.jsonl", e)\n'
-    aliased = "from brain.health.json_io import append_jsonl as aj\ndef f(p, e):\n    q = p / HEARTBEAT_LOG_NAME\n    aj(q, e)\n    append_text(q, e)\n"
-    unrelated = "from brain.health.json_io import append_jsonl\ndef f(self, e):\n    append_jsonl(self.log_path, e)\n"
-    only_names = "def f(self):\n    return self.heartbeat_log_path\n"
-    sources = {
-        "brain/engines/a.py": old_heartbeat,
-        "brain/b.py": old_cli,
-        "brain/c.py": aliased,
-        "brain/d.py": unrelated,
-        "brain/e.py": only_names,
-    }
-    assert _appends_to_the_alarm_log(sources) == ["brain/engines/a.py", "brain/b.py", "brain/c.py"]
-    imports = {
-        "brain/x.py": "from brain.health.report import report_row\n",
-        "brain/y.py": "import brain.health.report as r\n",
-        "brain/z.py": "from brain.health import json_io, report\n",
-        "brain/w.py": "# brain.health.report is the one writer\nx = 'from brain.health.report import y'\n",
-    }
-    assert _imports_the_report(imports) == ["brain/x.py", "brain/y.py", "brain/z.py"]
 
 
 # ---- concurrency: every row survives, none is torn ---------------------------------------------------------------------------

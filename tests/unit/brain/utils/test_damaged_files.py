@@ -60,32 +60,24 @@ def test_the_recovery_engine_makes_its_safety_folder_from_the_prefix(tmp_path):
     assert (folder / "memories.db").is_file()
 
 
-def test_a_file_in_the_persona_folder_is_kept_aside_under_the_stamp(tmp_path):
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "persona_config.json",
+        "kindled_link/identity_ed25519.key",
+        "damaged_files/2026-01-01T00-00-00Z/x.json",  # a path already under damaged_files nests
+    ],
+    ids=["at-the-root", "nested", "already-kept"],
+)
+def test_a_file_is_kept_aside_under_the_stamp_at_its_relative_path(tmp_path, relative):
     persona = tmp_path / "Nell"
-    persona.mkdir()
-    (persona / "persona_config.json").write_text("{}")
-    dest = kept_aside_path(persona, persona / "persona_config.json", STAMP)
-    assert dest == persona / "damaged_files" / STAMP / "persona_config.json"
+    source = persona / relative
+    source.parent.mkdir(parents=True)
+    source.write_text("{}")
+    dest = kept_aside_path(persona, source, STAMP)
+    assert dest == persona / "damaged_files" / STAMP / relative
     assert dest.parent.is_dir() and not dest.exists()
-    assert not (persona / "damaged_files" / STAMP / "persona_config.json").exists()
-
-
-def test_a_nested_file_keeps_its_relative_path(tmp_path):
-    persona = tmp_path / "Nell"
-    (persona / "kindled_link").mkdir(parents=True)
-    dest = kept_aside_path(persona, persona / "kindled_link" / "identity_ed25519.key", STAMP)
-    assert dest == persona / "damaged_files" / STAMP / "kindled_link" / "identity_ed25519.key"
-    assert dest.parent.is_dir() and not dest.exists()
-    again = kept_aside_path(persona, persona / "kindled_link" / "identity_ed25519.key", STAMP)  # twice is fine
-    assert again == dest
-
-
-def test_a_path_already_under_damaged_files_nests(tmp_path):
-    persona = tmp_path / "Nell"
-    old = persona / "damaged_files" / "2026-01-01T00-00-00Z"
-    old.mkdir(parents=True)
-    dest = kept_aside_path(persona, old / "x.json", STAMP)
-    assert dest == persona / "damaged_files" / STAMP / "damaged_files" / "2026-01-01T00-00-00Z" / "x.json"
+    assert kept_aside_path(persona, source, STAMP) == dest  # twice is fine
 
 
 def test_a_clash_takes_a_numbered_name_and_attempt_zero_takes_none(tmp_path):
@@ -234,44 +226,30 @@ def roots(tmp_path, monkeypatch):
     return {"home": home, "persona": persona, "outside": outside, "tmp": tmp_path}
 
 
-def test_a_file_in_the_persona_folder_is_kept_under_the_persona(roots):
+# (the path asked about and the persona folder given, both under the fixture's folders; None: no persona folder), the decision.
+# The persona folder is under the data home too: the order puts the persona first.
+_PLAIN_DECISIONS = [
+    pytest.param("home/personas/Nell/s.json", True, KeepAside.PERSONA, id="in-the-persona"),
+    pytest.param("home/personas/Nell/kindled_link/k.key", True, KeepAside.PERSONA, id="in-a-sub-folder"),
+    pytest.param("home/personas/Nell/not_yet_there.json", True, KeepAside.PERSONA, id="need-not-exist"),
+    pytest.param("home/personas/Nell/s.json", False, KeepAside.NONE, id="no-persona-given"),
+    pytest.param("home/files/protected_identities.json", True, KeepAside.NONE, id="under-home-not-persona"),
+    pytest.param("home/files/protected_identities.json", False, KeepAside.NONE, id="under-home-no-persona"),
+    pytest.param("home/personas/Other/s.json", True, KeepAside.NONE, id="another-persona"),
+    pytest.param("elsewhere/s.json", True, KeepAside.NOT_REPAIRED, id="under-neither"),
+    pytest.param("elsewhere/s.json", False, KeepAside.NOT_REPAIRED, id="under-neither-no-persona"),
+    pytest.param("home/personas/Nell/../../../elsewhere/s.json", True, KeepAside.NOT_REPAIRED, id="dots-out"),
+    pytest.param("elsewhere/../home/x.json", True, KeepAside.NONE, id="dots-into-home"),
+    pytest.param("home/personas/Nell", True, KeepAside.NONE, id="the-persona-folder-itself"),
+]
+
+
+@pytest.mark.parametrize(("path", "given", "decision"), _PLAIN_DECISIONS)
+def test_the_decision_for_a_path(roots, path, given, decision):
     p = roots["persona"]
     (p / "kindled_link").mkdir()
-    assert keep_aside_decision(p / "s.json", p) is KeepAside.PERSONA
-    assert keep_aside_decision(p / "kindled_link" / "k.key", p) is KeepAside.PERSONA
-    assert keep_aside_decision(p / "not_yet_there.json", p) is KeepAside.PERSONA  # the file need not exist
-
-
-def test_the_persona_folder_wins_over_the_home_it_sits_in(roots):
-    """The persona folder is under the data home too: the order puts the persona first."""
-    p = roots["persona"]
-    assert keep_aside_decision(p / "s.json", p) is KeepAside.PERSONA
-    assert keep_aside_decision(p / "s.json", None) is KeepAside.NONE  # the same file, no persona given
-
-
-def test_a_file_under_the_home_but_not_in_the_persona_folder_is_kept_nowhere(roots):
-    home, p = roots["home"], roots["persona"]
-    (home / "files").mkdir()
-    assert keep_aside_decision(home / "files" / "protected_identities.json", p) is KeepAside.NONE  # a persona that does not hold it
-    assert keep_aside_decision(home / "files" / "protected_identities.json", None) is KeepAside.NONE
-    assert keep_aside_decision(home / "personas" / "Other" / "s.json", p) is KeepAside.NONE
-
-
-def test_a_file_under_neither_root_is_not_repaired(roots):
-    p, out = roots["persona"], roots["outside"]
-    assert keep_aside_decision(out / "s.json", p) is KeepAside.NOT_REPAIRED
-    assert keep_aside_decision(out / "s.json", None) is KeepAside.NOT_REPAIRED
-
-
-def test_the_decision_resolves_dots_before_it_decides(roots):
-    p, out = roots["persona"], roots["outside"]
-    assert keep_aside_decision(p / ".." / ".." / ".." / "elsewhere" / "s.json", p) is KeepAside.NOT_REPAIRED
-    assert keep_aside_decision(out / ".." / "home" / "x.json", p) is KeepAside.NONE
-
-
-def test_the_persona_folder_itself_is_not_a_file_inside_it(roots):
-    p = roots["persona"]
-    assert keep_aside_decision(p, p) is KeepAside.NONE  # not inside itself; it is under the home
+    (roots["home"] / "files").mkdir()
+    assert keep_aside_decision(roots["tmp"] / path, p if given else None) is decision
 
 
 def test_a_home_that_does_not_exist_holds_nothing(tmp_path, monkeypatch):
@@ -280,37 +258,34 @@ def test_a_home_that_does_not_exist_holds_nothing(tmp_path, monkeypatch):
     assert keep_aside_decision(tmp_path / "s.json", tmp_path) is KeepAside.PERSONA
 
 
-def test_a_symlinked_persona_folder_still_holds_its_files(roots, requires_symlinks):
-    link = roots["tmp"] / "persona_link"
-    os.symlink(roots["persona"], link)
-    assert keep_aside_decision(link / "s.json", link) is KeepAside.PERSONA
-    assert keep_aside_decision(link / "s.json", roots["persona"]) is KeepAside.PERSONA
-
-
-def test_a_symlinked_sub_folder_is_judged_by_where_it_really_is(roots, requires_symlinks):
-    p, home, out = roots["persona"], roots["home"], roots["outside"]
+@pytest.mark.parametrize(
+    ("path", "persona", "decision"),
+    [
+        pytest.param("persona_link/s.json", "persona_link", KeepAside.PERSONA, id="linked-persona"),
+        pytest.param("persona_link/s.json", "home/personas/Nell", KeepAside.PERSONA, id="linked-path-real-persona"),
+        pytest.param("home/personas/Nell/to_outside/s.json", "home/personas/Nell", KeepAside.NOT_REPAIRED, id="link-out"),
+        pytest.param("home/personas/Nell/to_home_files/s.json", "home/personas/Nell", KeepAside.NONE, id="link-into-home"),
+        pytest.param("home/personas/Nell/back_inside/s.json", "home/personas/Nell", KeepAside.PERSONA, id="link-back-in"),
+        # by the spelled path with its parent resolved (as kept_aside_path's): the link's target is not followed
+        pytest.param("home/personas/Nell/link.json", "home/personas/Nell", KeepAside.PERSONA, id="linked-file"),
+        pytest.param("elsewhere/into_home/s.json", None, KeepAside.NONE, id="outside-link-into-home"),
+    ],
+)
+def test_the_decision_for_a_path_through_a_symlink(roots, requires_symlinks, path, persona, decision):
+    p, home, out, tmp = roots["persona"], roots["home"], roots["outside"], roots["tmp"]
     (home / "files").mkdir()
-    os.symlink(out, p / "to_outside")
-    os.symlink(home / "files", p / "to_home_files")
-    os.symlink(p, p / "back_inside")
-    assert keep_aside_decision(p / "to_outside" / "s.json", p) is KeepAside.NOT_REPAIRED
-    assert keep_aside_decision(p / "to_home_files" / "s.json", p) is KeepAside.NONE
-    assert keep_aside_decision(p / "back_inside" / "s.json", p) is KeepAside.PERSONA
-
-
-def test_a_symlink_to_a_file_in_the_persona_folder_is_kept_under_its_own_name(roots, requires_symlinks):
-    """The persona test is by the spelled path with its parent resolved (as kept_aside_path's): the link's target is not followed."""
-    p, out = roots["persona"], roots["outside"]
     (out / "real.json").write_text("{}")
-    os.symlink(out / "real.json", p / "link.json")
-    assert keep_aside_decision(p / "link.json", p) is KeepAside.PERSONA
-
-
-def test_a_link_outside_every_root_that_points_under_the_home_is_kept_nowhere(roots, requires_symlinks):
-    home, out = roots["home"], roots["outside"]
-    (home / "files").mkdir()
-    os.symlink(home / "files", out / "into_home")
-    assert keep_aside_decision(out / "into_home" / "s.json", None) is KeepAside.NONE
+    links = {
+        tmp / "persona_link": p,
+        p / "to_outside": out,
+        p / "to_home_files": home / "files",
+        p / "back_inside": p,
+        p / "link.json": out / "real.json",
+        out / "into_home": home / "files",
+    }
+    for link, target in links.items():
+        os.symlink(target, link)
+    assert keep_aside_decision(tmp / path, None if persona is None else tmp / persona) is decision
 
 
 def test_the_decision_and_the_path_function_agree_on_what_is_inside(roots):
@@ -322,14 +297,6 @@ def test_the_decision_and_the_path_function_agree_on_what_is_inside(roots):
         else:
             with pytest.raises(ValueError):
                 kept_aside_path(p, path, STAMP)
-
-
-def test_is_within_authorized_lives_in_path_identity_and_write_guard_still_exports_it():
-    """The one definition is in path_identity; write_guard's users still import it from there (the removal is in the removed-names registry)."""
-    from brain.files import path_identity, write_guard
-
-    assert path_identity.is_within_authorized.__module__ == "brain.files.path_identity"
-    assert write_guard.is_within_authorized is path_identity.is_within_authorized
 
 
 # ---- #838 step 17: the one mover into damaged_files/ (a corrupt backup, a damaged blob) --------------------------------------

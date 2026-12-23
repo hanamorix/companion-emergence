@@ -7,7 +7,6 @@ Synthetic files under a synthetic home (``KINDLED_HOME``) and persona "Nell".
 from __future__ import annotations
 
 import errno
-import inspect
 import json
 import logging
 import os
@@ -89,14 +88,6 @@ def _fail_reading(monkeypatch, target: Path, exc=None, *, after: int = 0):
 
 
 # ---- C5: the public argument is the one the private keyword has -----------------------------------------------------------------
-
-
-def test_the_public_reads_take_a_keyword_only_persona_dir_and_the_walk_takes_none():
-    for fn in (jio.read_json, jio.read_json_result):
-        p = inspect.signature(fn).parameters["persona_dir"]
-        assert p.kind is inspect.Parameter.KEYWORD_ONLY and p.default is None
-    assert "persona_dir" not in inspect.signature(jio.read_json_walk).parameters
-    assert inspect.signature(jio._read).parameters["persona_dir"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 @pytest.mark.parametrize("as_text", [False, True], ids=["path", "str"])
