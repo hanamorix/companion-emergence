@@ -940,6 +940,10 @@ def _walk(path: Path, kind: _Kind) -> JsonWalk:
     return JsonWalk(None, None, "unreadable" if found else "missing", None, main)
 
 
+# The states of a :class:`DamagedRead` that are a database's, whose open was refused.
+DATABASE_STATES = ("lost_changes", "damaged_database")
+
+
 @dataclass(frozen=True)
 class DamagedRead:
     """One file a dry run's read found with a present main it could not use (#838 S99, B11 Q2), or one database a dry run's open

@@ -124,8 +124,8 @@ async function runningOverlay(persona: string): Promise<{ commit: string | null;
   }
 }
 
-/** True when a damaged database stopped the app and its repair has not finished (#838): a start or restart that failed
- *  then says nothing about the brain, so no update is taken back for it. */
+/** True when a damaged database stopped the app and its repair has not finished, or it cannot be told whether there is a
+ *  damage note (#838): a start or restart that failed then says nothing about the brain, so no update is taken back. */
 export async function repairPending(persona: string): Promise<boolean> {
   try {
     return (await bridgeStatus(persona)).repair_pending === true;

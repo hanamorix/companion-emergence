@@ -341,6 +341,7 @@ _MAY_IMPORT_REPORT = (
     "brain/forgetting/graveyard.py",
     "brain/health/daily_copy.py",
     "brain/health/db_copy.py",
+    "brain/health/damage_note.py",  # a note that cannot be looked at is one disk-fault row (8.5)
     "brain/health/json_io.py",
     "brain/engines/heartbeat.py",
     "brain/cli.py",

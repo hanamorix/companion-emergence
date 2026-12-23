@@ -781,17 +781,39 @@ fn read_if_present(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// The shared look at a file the app only reads, with no read: false when there is no file, an error when it cannot be told.
+fn look_if_present(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// What the window shows of the damage note.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct DamageNote {
     /// The damaged databases by name; empty when the note cannot be read.
     pub databases: Vec<String>,
+    /// The note's file and the system's error when it cannot be told whether there is a note (spec 8.5).
+    pub unseen: Option<String>,
 }
 
 /// The damage note of a persona folder, or None when there is none. A note that is there but cannot be read or parsed still
-/// counts (spec 8.5), with no database names.
+/// counts (spec 8.5), with no database names; a note that cannot be looked at is told apart, as no damage is claimed for it.
 fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
-    let raw = match read_if_present(&dir.join(DAMAGE_NOTE_FILE)) {
+    let path = dir.join(DAMAGE_NOTE_FILE);
+    match look_if_present(&path) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            return Some(DamageNote {
+                databases: Vec::new(),
+                unseen: Some(format!("{}: {}", path.display(), e)),
+            })
+        }
+    }
+    let raw = match read_if_present(&path) {
         Ok(None) => return None,
         Ok(Some(raw)) => raw,
         Err(_) => Vec::new(),
@@ -802,7 +824,10 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
         .and_then(|v| v.as_array())
         .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    Some(DamageNote { databases })
+    Some(DamageNote {
+        databases,
+        unseen: None,
+    })
 }
 
 // ── #838: the window's questions about damaged files (spec 6.5) ──
@@ -1256,6 +1281,14 @@ async fn preflight_recover(
         .await
         .map_err(|_| "recover_preflight_timeout".to_string())?
         .map_err(|e| format!("spawn nell recover --dry-run: {}", e))?;
+    // A damaged database ends the dry run with exit 1 and a last line that names it, which is no preflight (#838 spec 3.6).
+    if !output.status.success() {
+        return Err(format!(
+            "recover preflight exit {}: {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let last = stdout.lines().last().unwrap_or("").trim();
     let v: serde_json::Value = serde_json::from_str(last)
@@ -3324,14 +3357,22 @@ mod damage_note_tests {
             .join("damage_note");
         assert_eq!(
             read_damage_note_at(&dir),
-            Some(DamageNote { databases: vec!["memories.db".into(), "hebbian.db".into()] })
+            Some(DamageNote {
+                databases: vec!["memories.db".into(), "hebbian.db".into()],
+                unseen: None,
+            })
         );
     }
 
     #[test]
     fn no_note_reads_as_none_and_any_note_that_is_there_counts() {
         // (what is at the note's path, what is read)
-        let nameless = || Some(DamageNote { databases: Vec::new() });
+        let nameless = || {
+            Some(DamageNote {
+                databases: Vec::new(),
+                unseen: None,
+            })
+        };
         let cases: [(Option<&str>, Option<DamageNote>); 5] = [
             (None, None),
             (Some("not json"), nameless()),
@@ -3339,7 +3380,10 @@ mod damage_note_tests {
             (Some(r#"{"databases": "memories.db"}"#), nameless()),
             (
                 Some(r#"{"databases": ["works.db", 7]}"#),
-                Some(DamageNote { databases: vec!["works.db".into()] }),
+                Some(DamageNote {
+                    databases: vec!["works.db".into()],
+                    unseen: None,
+                }),
             ),
         ];
         for (content, expected) in cases {
@@ -3353,6 +3397,22 @@ mod damage_note_tests {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join(DAMAGE_NOTE_FILE)).unwrap();
         assert_eq!(read_damage_note_at(dir.path()), nameless());
+    }
+
+    // A "folder" that is a file makes the look itself fail; only unix answers that with something other than not-found.
+    #[cfg(unix)]
+    #[test]
+    fn a_note_that_cannot_be_looked_at_names_its_file_and_the_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("bob");
+        std::fs::write(&folder, "").unwrap();
+        let note = read_damage_note_at(&folder).unwrap();
+        assert!(note.databases.is_empty());
+        let unseen = note.unseen.unwrap();
+        assert!(unseen.starts_with(&format!(
+            "{}: ",
+            folder.join(DAMAGE_NOTE_FILE).display()
+        )));
     }
 }
 

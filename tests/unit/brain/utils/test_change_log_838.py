@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 from brain import cli, dev_constants
-from brain.bridge import persisted_cadence
+from brain.bridge import persisted_cadence, stop_watch
 from brain.health import damage_note
 from brain.health.anomaly import BrainIntegrityError
 from brain.health.json_io import DryRunReads
@@ -410,6 +410,7 @@ def test_a_dry_run_command_reports_a_database_behind_its_log_and_offers_the_repa
     _raw(persona / name, "UPDATE change_counter SET seq = 0")
     held = (persona / name).read_bytes()
     monkeypatch.setattr("builtins.input", lambda prompt="": answer)
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: True)
     monkeypatch.setattr(cli, "_engine_ready_or_refuse", lambda persona_dir, dry_run: None)  # the links open after it
 
     assert cli.main(["dream", "--persona", "bob", "--dry-run"]) == 1
@@ -417,6 +418,7 @@ def test_a_dry_run_command_reports_a_database_behind_its_log_and_offers_the_repa
     assert f"{name}: has lost saved changes" in capsys.readouterr().err
     assert (persona / name).read_bytes() == held
     assert bool(damage_note.noted_databases(persona)) == (answer == "y")
+    assert damage_note.noted_field(persona, "older") == (name if answer == "y" else None)
 
 
 def test_a_new_pair_record_is_read_at_the_next_open(tmp_path):

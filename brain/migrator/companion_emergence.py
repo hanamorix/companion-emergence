@@ -26,8 +26,9 @@ from pathlib import Path
 from typing import Any
 
 from brain import app_config, dev_constants
+from brain.bridge.daemon import lock_holder
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
-from brain.migrator.install_swap import install_over, refuse_if_in_use
+from brain.migrator.install_swap import PersonaInUseError, install_over, refuse_if_in_use
 from brain.migrator.report import MigrationReport
 from brain.paths import get_persona_dir
 from brain.utils.sqlite_open import DatabaseFile, database_file_state
@@ -196,6 +197,11 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
     work_dir = target_dir.with_name(f"{target_dir.name}.new")
     if work_dir.exists():
         shutil.rmtree(work_dir)
+    # #838 3.12: a folder copied while its app runs can hold a change log ahead of the databases beside it. The probe writes
+    # nothing in the source. Accepted edges (P4): a lock whose process id cannot be read, or that cannot be opened for writing,
+    # reads as free; commands are not seen; nor is an app that starts while the copy runs.
+    if lock_holder(args.input_dir) is not None:
+        raise PersonaInUseError(args.input_dir, source=True)
     shutil.copytree(args.input_dir, work_dir, dirs_exist_ok=False)
 
     manifest = {

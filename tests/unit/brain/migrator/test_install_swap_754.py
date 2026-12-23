@@ -427,6 +427,33 @@ def test_a_forced_companion_emergence_install_refuses_while_the_persona_is_in_us
     _assert_untouched(persona)
 
 
+def test_a_source_whose_app_is_running_is_refused_before_anything_is_copied(tmp_path, monkeypatch, capsys):
+    from brain import cli
+    from tests.unit.brain.migrator.test_companion_emergence import _make_v012_persona
+
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
+    src = _make_v012_persona(tmp_path / "src", name="nell")
+    (src / "change_log").mkdir()
+    (src / "change_log" / "memories_changes.db").write_bytes(b"log")
+    (src / "db_pair_copy.json").write_text("{}", encoding="utf-8")
+    command = ["migrate", "--source", "companion-emergence", "--input", str(src), "--install-as", "nell"]
+    fd = _held(src)
+    try:
+        before = sorted((path, path.stat().st_mtime_ns) for path in src.rglob("*"))
+        assert cli.main(command) == 1
+        assert sorted((path, path.stat().st_mtime_ns) for path in src.rglob("*")) == before
+    finally:
+        release_lock(src, fd)
+    said = capsys.readouterr().err
+    assert f"The folder to import from, {src}, belongs to a kindled that is running" in said
+    personas = tmp_path / "home" / "personas"
+    assert not (personas / "nell").exists() and not (personas / "nell.new").exists()
+
+    assert cli.main(command) == 0  # not running any more: copied whole, the change log and the pair record too
+    assert (personas / "nell" / "change_log" / "memories_changes.db").read_bytes() == b"log"
+    assert (personas / "nell" / "db_pair_copy.json").is_file()
+
+
 def test_a_start_during_a_companion_emergence_copy_is_refused_at_the_swap(tmp_path, monkeypatch):
     """The copy goes to `<name>.new`, never into the live path, and the swap takes the start lock."""
     from brain.migrator import companion_emergence as ce

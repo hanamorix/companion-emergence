@@ -26,7 +26,7 @@ from brain.bridge.stop_everything import _stop_is_off as real_stop_is_off
 from brain.bridge.stop_everything import spawn_repair as real_spawn_repair
 from brain.emotion import engine_files
 from brain.emotion.engine_files import register_command_run as real_register
-from brain.health import damage_note, db_copy, integrity_retry, walker
+from brain.health import damage_note, db_copy, integrity_retry, unreadable, walker
 from brain.health.anomaly import BrainIntegrityError
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
@@ -118,6 +118,93 @@ def test_a_note_that_cannot_be_read_counts_as_a_note(persona):
     _write_note(persona, "{ not json")
     with pytest.raises(BrainIntegrityError, match="the note cannot be read"):
         _open(persona / "memories.db")
+
+
+@pytest.fixture
+def unseen(persona, monkeypatch) -> Path:
+    """The note's file cannot be looked at; returns its path."""
+    path = persona / NOTE
+    real = damage_note.stat_path
+
+    def look(target):
+        if Path(target) == path:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real(target)
+
+    monkeypatch.setattr(damage_note, "stat_path", look)
+    return path
+
+
+def _says_unseen(said: str, path: Path) -> None:
+    assert str(path) in said and "Permission denied" in said and "start it again then" in said
+    assert "damaged, repair" not in said and "repair pending" not in said
+
+
+@pytest.mark.parametrize("check", [True, False], ids=["checked", "unchecked"])
+def test_an_open_that_cannot_tell_whether_there_is_a_note_is_refused_with_no_repair(persona, unseen, _no_real_stop, check):
+    for _ in range(2):
+        with pytest.raises(damage_note.NoteUnseenError) as refused:
+            _open(persona / "memories.db", check=check)
+    _says_unseen(str(refused.value), unseen)
+    assert not integrity_retry.is_damage(refused.value) and not sqlite_open.is_lock_error(refused.value)
+    assert not (persona / "memories.db").exists() and _no_real_stop == []
+    assert [(r["kind"], r["file"]) for r in _rows(persona)] == [("io_fault", NOTE)]
+    _says_unseen(_rows(persona)[0]["detail"].replace("can go on once", "start it again then"), unseen)
+
+
+@pytest.mark.parametrize(("command", "code"), [("start", 2), ("run", 0)])
+def test_a_start_that_cannot_tell_whether_there_is_a_note_waits_with_no_repair(
+    persona, unseen, monkeypatch, _no_real_stop, capsys, command, code
+):
+    def never(*args, **kwargs):
+        raise AssertionError("no lock is taken and no bridge started")
+
+    for name in ("acquire_lock", "spawn_detached"):
+        monkeypatch.setattr(daemon, name, never)
+
+    assert cli.main(["supervisor", command, "--persona", "bob"]) == code
+
+    _says_unseen(capsys.readouterr().err, unseen)
+    assert _no_real_stop == [] and [r["file"] for r in _rows(persona)] == [NOTE]
+    assert daemon._noted(persona) is True, "a restart waits for no service start, and no brain update is taken back"
+
+
+@pytest.mark.parametrize("command", [["dream"], ["recover"]], ids=lambda c: c[0])
+def test_a_dry_run_that_cannot_tell_whether_there_is_a_note_says_so_and_writes_no_row(
+    persona, unseen, _no_real_stop, capsys, command
+):
+    _make(persona / "memories.db")
+
+    assert cli.main([*command, "--persona", "bob", "--dry-run"]) == 1
+
+    _says_unseen(capsys.readouterr().err, unseen)
+    assert _rows(persona) == [] and _no_real_stop == []
+
+
+def test_the_health_walker_takes_a_note_that_cannot_be_looked_at_for_a_disk_fault(persona, unseen, _no_real_stop):
+    _make(persona / "memories.db")
+
+    found = [a for a in walker.walk_persona(persona) if a.file == "memories.db"]
+
+    assert [a.kind for a in found] == ["io_fault"] and _no_real_stop == []
+
+
+def test_the_pass_over_unreadable_files_does_not_take_an_unlookable_note_for_a_note(persona, unseen, _no_real_stop):
+    _make(persona / "memories.db")
+
+    assert unreadable._handle(persona, persona / "memories.db", False) is False  # noqa: SLF001 - one path of the pass
+
+    assert _rows(persona) == [] and _no_real_stop == []
+
+
+def test_damage_found_while_the_note_cannot_be_looked_at_writes_no_note_and_still_stops(persona, unseen, _no_real_stop):
+    with pytest.raises(OSError, match="Permission denied"):
+        damage_note.write_note_once(persona, PAIR, "test")
+
+    stop_everything.stop_for_damage(persona, PAIR, "test")
+
+    assert not unseen.exists() and _no_real_stop == [], "no note, so no repair is started"
+    assert [r["file"] for r in _rows(persona) if r["action"] == "app_stopped"] == PAIR
 
 
 @pytest.mark.parametrize(
