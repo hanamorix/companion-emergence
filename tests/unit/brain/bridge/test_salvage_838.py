@@ -512,7 +512,20 @@ def _keys_and_a_leaf(data, inner, leaves):
     return lost
 
 
-@pytest.mark.parametrize("spoil", [_root_key, _several_keys, _keys_and_a_leaf], ids=["root", "several-pages", "and-a-leaf"])
+def _numbers_that_send_a_seek_back(data, inner, leaves):
+    """The numbers before a ruined leaf read small, so the reading seeks from far back; there one seek hands out a number
+    below the one it was asked for, which must not send the reading further back."""
+    lost = _ruin(data, leaves[8])
+    for leaf, cell, value in ((5, -1, 5), (6, 0, 7), (7, 0, 3), (7, 1, 3)):
+        _set_number(data, leaves[leaf], cell, value)
+    return lost
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [_root_key, _several_keys, _keys_and_a_leaf, _numbers_that_send_a_seek_back],
+    ids=["root", "several-pages", "and-a-leaf", "a-seek-sent-back"],
+)
 def test_every_row_a_scan_or_a_fetch_can_read_is_given_once(tmp_path, spoil):
     path = tmp_path / "m.db"
     texts = _keyed(path)

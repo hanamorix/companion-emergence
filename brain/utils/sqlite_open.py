@@ -2050,7 +2050,7 @@ def _reads_to_the_end(copy: Path) -> bool:
     """True when every row of every table of ``copy`` can be read; the search indexes, which are built anew, are left out."""
     faults: list[Exception] = []
 
-    def index_fault(exc: Exception) -> None:  # an index that does not list costs no row
+    def index_fault(exc: Exception) -> None:  # an index that does not list is by itself no row lost
         if not _about_the_data(exc):
             raise exc
 
@@ -2306,10 +2306,12 @@ def readable_rows(
     and values are one row.
     Only numbers and hashes are held, never rows.
 
-    Accepted edges (P4): behind a stretch of row numbers wider than a page's bytes that cannot be read (several bad pages or
-    long values in a row), a readable run shorter than that stretch can be passed over, and so can the rows behind a bad page
-    whose last number before it is damaged and reads very high, both in a table with no index that reads; a changed number in
-    an index names a row that is not there, which is told although no row is lost."""
+    Accepted edges (P4). With a fault told, rows that another way of reading would reach can be passed over, in a table with no
+    index that reads: behind a stretch of row numbers wider than a page's bytes that cannot be read (several bad pages or long
+    values in a row), behind a bad page whose last number before it reads very high, and behind a bad page when the keys above
+    it are damaged too (a reading from the end could get some). Only the one index SQLite picks is listed, so where it is
+    damaged as well as the table's keys, rows can go missing unsaid. A changed number, in the table or in an index, is told as
+    a row not read although every row came."""
     name = _quoted(table)
     make = conn.row_factory
     cursor = conn.cursor()
@@ -2459,8 +2461,9 @@ def _copy_rows(
     store has, only up to its first unreadable page). ``names`` are the columns the values go to, else the query's own.
 
     Damage can give two rows one number: the second gets a new one, after all the others, so that no later row is pushed off
-    its own. Accepted edge (P4): where the number is also a column of the table (INTEGER PRIMARY KEY), or the key is taken
-    too, the second row is left out; the log says it, the salvage's question does not."""
+    its own. Accepted edge (P4): a row the table still does not take is left out, which the log says and the salvage's question
+    does not: a second row whose number is also a column (INTEGER PRIMARY KEY) or whose key is taken, and a row that damage
+    gave a NULL where the table allows none."""
     faults: list[Exception] = []
     doubled: list = []  # rows whose number was taken: only damage makes one
 
@@ -2484,8 +2487,11 @@ def _copy_rows(
             except integrity_retry.DATABASE_FAULTS as exc:  # a row that damage made no row of this table
                 fault(exc)
         for row in doubled:
-            if not dst.execute(insert, (None, *row[1:])).rowcount:
-                fault(sqlite3.IntegrityError("a row with a number or key that another row has is left out"))
+            try:
+                if not dst.execute(insert, (None, *row[1:])).rowcount:
+                    fault(sqlite3.IntegrityError("a row that the new table does not take is left out"))
+            except integrity_retry.DATABASE_FAULTS as exc:
+                fault(exc)
     except integrity_retry.DATABASE_FAULTS as exc:
         fault(exc)
     if faults:
