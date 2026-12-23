@@ -737,7 +737,9 @@ def _link_to_a_log_that_cannot_be_prepared(outside: Path) -> None:
 
 
 @pytest.mark.parametrize("arrange", [_link_to_nothing, _link_to_garbage, _link_to_a_log_that_cannot_be_prepared])
-def test_a_change_log_folder_that_leads_out_of_the_persona_folder_is_reported_by_its_plain_name(tmp_path, arrange):
+def test_a_change_log_folder_that_leads_out_of_the_persona_folder_is_reported_by_its_plain_name(
+    requires_symlinks, tmp_path, arrange
+):
     persona = tmp_path / "bob"
     persona.mkdir()
     db = _three_changes(persona)
