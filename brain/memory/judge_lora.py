@@ -436,8 +436,8 @@ def second_look(persona_dir: str | Path) -> None:
 
 
 def report_load_fault(persona_dir: str | Path, read: PointerRead) -> None:
-    """After a training that failed: when the files of the checkpoint it started from cannot be read (a missing right and a file
-    held by another program included), that is a fault on the judge (#838 B45). Never raises."""
+    """After a training or a daily step that failed to load the current checkpoint of ``read``: when its files cannot be read (a
+    missing right and a file held by another program included), that is a fault on the judge (#838 B45, B49). Never raises."""
     current = resolve_current_checkpoint(persona_dir, read=read)
     if current is None or (fault := checkpoint_fault(current)) is None:
         return

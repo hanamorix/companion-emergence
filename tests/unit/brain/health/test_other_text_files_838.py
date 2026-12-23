@@ -686,6 +686,31 @@ def test_a_checkpoint_that_cannot_be_looked_at_is_not_taken_for_none_stored(
     assert (root / "current").read_bytes() == b"adapter-0"  # not removed, which would let the clean-up delete it
 
 
+@pytest.mark.parametrize("case", ["files-read", "a-file-does-not", "the-report-fails"])
+def test_the_daily_step_that_cannot_load_the_checkpoint_looks_at_its_files(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    store.log_calibration_sample(query="q", candidate_ids=["m"], reranker_scores=[0.5], reranker_model_id="m")
+    asked = []
+
+    def no_load(full_model_dir: str | None = None):
+        asked.append(full_model_dir)
+        (root / "current").write_bytes(b"adapter-1")  # the report names what was loaded, whatever the pointer says by now
+        raise RuntimeError("cannot load")
+
+    monkeypatch.setattr(relevance_judge, "build_judge_provider", no_load)
+    if case != "files-read":
+        _fail_reads(monkeypatch, "model.safetensors")
+    if case == "the-report-fails":
+        monkeypatch.setattr(judge_lora, "report_io_fault", lambda *_a: 1 / 0)
+    assert supervisor._run_calibration_tick(persona, provider=object()) is True
+    assert asked == [str(root / "adapter-0")]
+    assert len(store.sample_unlabeled_calibration_rows(limit=5, cosine=False)) == 1
+    assert _entry(persona) == ("found_once" if case == "a-file-does-not" else None)
+    assert [r["file"] for r in _rows(persona) if r["kind"] == "io_fault"] == (["adapter-0"] if case == "a-file-does-not" else [])
+
+
 def test_a_judge_folder_renamed_beside_itself_is_deleted_after_14_days_or_reported(
     persona: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
