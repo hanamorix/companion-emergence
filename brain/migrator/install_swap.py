@@ -247,7 +247,7 @@ def refuse_if_in_use(final_dir: Path) -> None:
 
 def refuse_install_over(final_dir: Path, force: bool) -> None:
     """An install's refusals before any work: a persona that is there without --force, or one that is in use."""
-    if final_dir.exists() and not force:
+    if file_ops.stat_path(final_dir) is not None and not force:
         raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
             f"A Kindled named `{final_dir.name}` already exists at {final_dir}. Re-run with --force to back up and overwrite."
         )

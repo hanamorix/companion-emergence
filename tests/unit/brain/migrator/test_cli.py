@@ -168,7 +168,7 @@ def test_run_migrate_install_as_refuses_without_force(
     get_persona_dir("nell").mkdir(parents=True)
 
     args = MigrateArgs(input_dir=og_dir, output_dir=None, install_as="nell", force=False)
-    with pytest.raises(OutputRefused, match="persona"):
+    with pytest.raises(OutputRefused, match="already exists"):
         run_migrate(args)
 
 

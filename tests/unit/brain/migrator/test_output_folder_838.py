@@ -265,6 +265,8 @@ def test_a_folder_that_cannot_be_put_in_place_is_refused(tmp_path, monkeypatch, 
     said = capsys.readouterr().err
     assert str(out.resolve()) in said
     assert "installed persona" not in said and "Kindled `" not in said
+    if why.startswith("in_use"):
+        assert f"--install-as <name>. {install_swap.INSTALL_AS_NEEDS_FORCE}" in said
 
 
 def test_a_folder_that_is_no_earlier_output_is_refused(tmp_path, capsys):
