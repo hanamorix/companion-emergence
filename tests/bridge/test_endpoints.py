@@ -1021,6 +1021,20 @@ def test_post_voice_edit_accept_applies_diff_and_writes_three_places(
     assert evolutions[0].user_modified is False
 
 
+def test_post_voice_edit_accept_never_writes_the_starter_template_over_a_damaged_voice(persona_dir: Path) -> None:
+    """A damaged voice.md with no valid copy reads as the starter template; an edit of that text must not replace the file."""
+    from brain.chat.voice import DEFAULT_VOICE_TEMPLATE
+
+    voice_path = persona_dir / "voice.md"
+    voice_path.write_bytes(b"\x00")
+    starter_line = DEFAULT_VOICE_TEMPLATE.format(persona_name=persona_dir.name).splitlines()[0]
+    _seed_voice_edit_audit(persona_dir, audit_id="ia_ve_001", old_text=starter_line, new_text="new line")
+    with _make_client(persona_dir) as c:
+        r = c.post("/initiate/voice-edit/accept", json={"audit_id": "ia_ve_001", "with_edits": None})
+    assert r.status_code == 409, r.text
+    assert voice_path.read_bytes() == b"\x00"
+
+
 def test_post_voice_edit_accept_with_edits_records_user_modified(
     persona_dir: Path,
 ) -> None:

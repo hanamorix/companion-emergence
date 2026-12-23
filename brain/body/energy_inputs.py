@@ -112,7 +112,7 @@ def _window_rows(persona_dir: Path, cutoff: datetime) -> dict[tuple, _Row]:
             add(raw)
     for path in archived_files_written_since(persona_dir, cutoff):
         try:
-            for raw in iter_jsonl(path):
+            for raw in iter_jsonl(path, persona_dir=persona_dir):
                 add(raw)
         except Exception:
             logger.warning("body energy: archive file %s cannot be read; its messages are skipped", path.name, exc_info=True)

@@ -87,7 +87,7 @@ def _valid_count(value: Any) -> bool:
 
 def read(persona_dir: Path) -> Record:
     """The record; missing, unreadable or invalid content reads as no failures (json_io logs the evidence)."""
-    raw = read_json(_path(persona_dir), default=dict)
+    raw = read_json(_path(persona_dir), default=dict, persona_dir=persona_dir)
     if not isinstance(raw, dict):
         return Record()
     count, at = raw.get("unproven_starts"), raw.get("at")

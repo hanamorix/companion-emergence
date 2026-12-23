@@ -166,7 +166,7 @@ def _run_attunement_pass2(
         try:  # same fail-soft PersonaConfig read as build_system_message
             from brain.persona_config import PersonaConfig
 
-            cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+            cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
             user_name = cfg.user_name or ""
             user_pronouns = cfg.user_pronouns
         except Exception:  # noqa: BLE001

@@ -135,7 +135,7 @@ def _load_state(persona_dir: Path):  # -> BackfillState | None
 
     # CONTENT: an unreadable file still raises (as it always did); a missing or corrupt one is "no state".
     raw = read_json(
-        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
     )
     if not raw:
         return None
@@ -157,7 +157,7 @@ def _read_buffer_turns(persona_dir: Path) -> list[BufferTurn]:
         return []
     rows: list[tuple[str, BufferTurn]] = []
     for jsonl_file in sorted(convs.glob("*.jsonl")):
-        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE):
+        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE, persona_dir=persona_dir):
             if row.get("role") != "user":
                 continue
             tid = str(row.get("id") or row.get("ts") or "")
@@ -313,7 +313,7 @@ def run_backfill(
         try:  # same fail-soft PersonaConfig read as the live pass-2 path
             from brain.persona_config import PersonaConfig
 
-            _cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
             _uname = _cfg.user_name or ""
             _upron = _cfg.user_pronouns
         except Exception:  # noqa: BLE001

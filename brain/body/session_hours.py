@@ -49,11 +49,11 @@ def _parse_ts(raw: object) -> datetime | None:
     return dt
 
 
-def _entry_timestamps(buffer: Path) -> list[datetime]:
+def _entry_timestamps(buffer: Path, *, persona_dir: Path | None = None) -> list[datetime]:
     """Parsed, tz-aware timestamps for every turn in a buffer, in file (turn)
     order. Unparseable / malformed lines are skipped."""
     stamps: list[datetime] = []
-    for entry in iter_jsonl(buffer, recover=Recovery.RAISE):
+    for entry in iter_jsonl(buffer, recover=Recovery.RAISE, persona_dir=persona_dir):
         # A compaction `summary` row carries a compaction-time ts, not a turn
         # timestamp — exclude it from live session-age.
         if entry.get("speaker") == "summary":
@@ -102,7 +102,7 @@ def compute_active_session_hours(persona_dir: Path, *, now: datetime) -> float:
     try:
         for buffer in conv_dir.glob("*.jsonl"):
             try:
-                stamps = _entry_timestamps(buffer)
+                stamps = _entry_timestamps(buffer, persona_dir=persona_dir)
             except OSError:
                 continue
             if not stamps:
