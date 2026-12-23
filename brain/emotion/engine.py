@@ -70,9 +70,7 @@ from brain.emotion import (
     engine_files,
     engine_rebuild,
     nudge_scale_fix,
-    persona_loader,
     vocabulary,
-    vocabulary_file,
 )
 from brain.emotion.engine_files import VocabularyHalfLives
 from brain.emotion.engine_utils import (
@@ -252,7 +250,6 @@ class EmotionEngine:
         self._failure_logged_days: dict[str, str | None] = {}  # failure kind -> the local day it was last logged for (once per active day, per kind)
         self._last_queue_key: object = _UNSET  # the queue file's stat key as this instance's last clean drain left it
         self._warned_names: set[str] = set()  # unregistered emotion names `read()` already named, once per name
-        self._refresh_logged: set[str] = set()  # distinct refresh failures `read()` already logged
         self._batch = threading.local()  # `events` is a list while this thread is inside `batch()`, else absent or None
 
     # --- hooks the memory store and the extractor call ------------------------------------------------
@@ -809,14 +806,13 @@ class EmotionEngine:
         """Each present emotion's `Reading(short, long, difference, shift)`; `{}` when nothing can be read.
 
         Present: its long average has weight. Only names in the vocabulary registry appear (an unregistered name is logged
-        once per name per engine instance; the stored state keeps it, and registering it later makes it appear). `difference`
-        is `short - long`. The shift is worked out from the snapshot and the start gate once per state load and kept with the
+        once per name per engine instance; the stored state keeps it, and registering it later makes it appear). The registry
+        follows her vocabulary file, so a name another process adds there is seen. `difference` is `short - long`. The shift is worked out from the snapshot and the start gate once per state load and kept with the
         cached state. Empty while the state is missing or unreadable, while a catch-up failed (the flag), and when the read
         itself fails. A state loaded from a backup copy is read as it is (its values are older). Never writes, never recovers,
         never takes the lock.
         """
         try:
-            self._refresh_vocabulary()
             if self._catch_up_failed:
                 return {}
             loaded = self._state_cache.get()
@@ -842,23 +838,6 @@ class EmotionEngine:
         except Exception:
             warn_throttled(logger, f"engine:read:{self.persona_dir}", "emotion engine: read() failed; nothing is returned")
             return {}
-
-    def _refresh_vocabulary(self) -> None:
-        """Ask the persona loader to re-read the vocabulary file if another process changed it, so a word registered there is seen.
-
-        Its own `try`: a refresh that raises, takes another argument list, or does not exist yet is logged (once per distinct
-        failure) and `read()` goes on with the registry as it is, never with `{}`.
-        """
-        refresh = getattr(persona_loader, "refresh_if_changed", None)
-        if refresh is None:
-            return
-        try:
-            refresh(vocabulary_file.vocabulary_path(self.persona_dir))
-        except Exception as exc:
-            failure = f"{type(exc).__name__}: {exc}"
-            if failure not in self._refresh_logged:
-                self._refresh_logged.add(failure)
-                logger.warning("emotion engine: the vocabulary refresh failed (%s); read() goes on with the registry as it is", failure, exc_info=True)
 
     def status(self) -> EngineStatus:
         """`EngineStatus(caught_up, reset_at)`: False while the state is a backup copy or a catch-up failed, `reset_at` from the state.
