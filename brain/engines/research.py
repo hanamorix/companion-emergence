@@ -23,6 +23,7 @@ from brain.engines._interests import Interest, InterestSet, interests_lock, spaw
 from brain.engines.heartbeat import HeartbeatConfig
 from brain.engines.research_notes import append_session_notes, read_notes_tail
 from brain.engines.research_session import extract_felt_lines, parse_session_output
+from brain.health.entries import Items, Parts
 from brain.health.json_io import DryRunReads, Recovery, dry_kwargs, read_json_result, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import Memory, MemoryStore
@@ -134,9 +135,11 @@ class ResearchFire:
     web_used: bool
     web_result_count: int
     output_memory_id: str | None  # None in dry-run
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
 
     def to_dict(self) -> dict:
         return {
+            **dict(self.extra),
             "interest_id": self.interest_id,
             "topic": self.topic,
             "fired_at": iso_utc(self.fired_at),
@@ -156,7 +159,13 @@ class ResearchFire:
             web_used=bool(data["web_used"]),
             web_result_count=int(data["web_result_count"]),
             output_memory_id=data.get("output_memory_id"),
+            extra=tuple((k, v) for k, v in data.items() if k not in _FIRE_KEYS),
         )
+
+
+_FIRE_KEYS = ("interest_id", "topic", "fired_at", "trigger", "web_used", "web_result_count", "output_memory_id")
+# The entries of research_log.json (#838 3.13, 3.16): each fire, named by interest and time.
+_FIRE_ENTRIES = Parts({"fires": Items(ResearchFire.from_dict, name=lambda raw: (raw["interest_id"], raw["fired_at"]))})
 
 
 @dataclass(frozen=True)
@@ -929,23 +938,20 @@ class ResearchLog:
     """
 
     fires: tuple[ResearchFire, ...] = ()
+    extra: tuple[tuple[str, object], ...] = ()  # the file's members this app does not know, written back as read
 
     @classmethod
     def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> ResearchLog:
-        """Load the log; heal from .bak rotation if corrupt, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
+        """Load the log; a damaged one is repaired fire by fire, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
         nothing is healed: the walk's copy is read and a damaged file is recorded in the collector."""
         def _default_factory() -> dict:
             return {"version": 1, "fires": []}
-
-        def _schema_validator(data: object) -> None:
-            if not isinstance(data, dict) or not isinstance(data.get("fires"), list):
-                raise ValueError("research log schema invalid: missing 'fires' list")
 
         _res = read_json_result(
             path,
             default=_default_factory,
             recover=Recovery.HEAL,
-            validate=_schema_validator,
+            entries=_FIRE_ENTRIES,
             dry_reads=dry_reads,
             persona_dir=persona_dir,
         )
@@ -957,15 +963,15 @@ class ResearchLog:
                 anomaly.action,
                 anomaly.file,
             )
-        fires_raw = data.get("fires", [])
-        return cls(fires=tuple(ResearchFire.from_dict(f) for f in fires_raw if isinstance(f, dict)))
+        fires = tuple(ResearchFire.from_dict(f) for f in data["fires"])
+        return cls(fires=fires, extra=tuple((k, v) for k, v in data.items() if k not in ("version", "fires")))
 
     def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
-        payload = {"version": 1, "fires": [f.to_dict() for f in self.fires]}
+        payload = {**dict(self.extra), "version": 1, "fires": [f.to_dict() for f in self.fires]}
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count, persona_dir=persona_dir)
 
     def appended(self, fire: ResearchFire) -> ResearchLog:
-        return ResearchLog(fires=self.fires + (fire,))
+        return dataclasses.replace(self, fires=self.fires + (fire,))

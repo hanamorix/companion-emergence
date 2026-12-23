@@ -162,7 +162,9 @@ def test_the_walk_of_a_process_that_is_not_the_owner_repairs_and_reports_the_dam
     """The walk reads her vocabulary before the reflex-arc load, whose own lookup would repair it unreported."""
     assert not vocabulary.is_bridge_owner()
     path.write_bytes(damaged)
-    assert [a.action for a in walk_persona(persona) if a.file == VOCAB] == ["reset_to_default"]
+    # a file that parses but lacks the list keeps the rest and gets an empty list: a repair, not a reset
+    action = "entries_left_out" if damaged.startswith(b'{"version"') else "reset_to_default"
+    assert [a.action for a in walk_persona(persona) if a.file == VOCAB] == [action]
     assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
 
 

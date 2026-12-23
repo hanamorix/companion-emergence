@@ -328,4 +328,4 @@ def _link(persona_dir: Path, log_path: Path, linked: dict[str, str]) -> None:
         if f.output_memory_id is None and _fire_key(f) in linked else f
         for f in log.fires
     )
-    ResearchLog(fires=fires).save(log_path, persona_dir=persona_dir)
+    dataclasses.replace(log, fires=fires).save(log_path, persona_dir=persona_dir)

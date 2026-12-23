@@ -45,7 +45,9 @@ PATH_READERS = {
     "load_with_anomaly",
     "read_behavioral_log",
     "read_growth_log",
+    "read_persona_config",
     "read_raw_keys",
+    "read_reflex_arcs",
     "repair_and_clean",
 }
 #: ``<receiver>.<name>`` forms whose bare name is too common to match alone.

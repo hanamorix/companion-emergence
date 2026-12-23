@@ -12,13 +12,15 @@ NellBrain/data/daemon_state.json file shape.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 from brain.health.anomaly import BrainAnomaly
-from brain.health.json_io import Recovery, read_json_result, write_json
+from brain.health.entries import Parts, Value
+from brain.health.json_io import JsonRead, Recovery, read_json_result, write_json
 from brain.utils.time import iso_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
@@ -90,6 +92,7 @@ class DaemonFireEntry:
     theme: str  # short topic line (~80 chars)
     summary: str  # ≤250 chars; enforced on construction
     trigger: str | None = None  # only set for reflex fires
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
 
     def __post_init__(self) -> None:
         # Enforce summary truncation even if caller forgets. Cuts on the
@@ -105,6 +108,7 @@ class DaemonFireEntry:
 
     def to_dict(self) -> dict:
         d: dict = {
+            **dict(self.extra),
             "timestamp": iso_utc(self.timestamp),
             "dominant_emotion": self.dominant_emotion,
             "intensity": self.intensity,
@@ -124,6 +128,11 @@ class DaemonFireEntry:
             theme=str(d["theme"]),
             summary=str(d["summary"]),
             trigger=d.get("trigger") or None,
+            extra=tuple(
+                (k, v)
+                for k, v in d.items()
+                if k not in ("timestamp", "dominant_emotion", "intensity", "theme", "summary", "trigger")
+            ),
         )
 
 
@@ -139,9 +148,11 @@ class EmotionalResidue:
     intensity: int  # 0–10; computed = max(1, int(source_intensity * 0.4))
     source: str  # "<daemon_type> at <iso-truncated-to-minute>"
     decays_by: datetime  # source_timestamp + 12 hours
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read
 
     def to_dict(self) -> dict:
         return {
+            **dict(self.extra),
             "emotion": self.emotion,
             "intensity": self.intensity,
             "source": self.source,
@@ -159,6 +170,7 @@ class EmotionalResidue:
             intensity=int(d["intensity"]),
             source=str(d["source"]),
             decays_by=parse_iso_utc(str(d["decays_by"])),
+            extra=tuple((k, v) for k, v in d.items() if k not in ("emotion", "intensity", "source", "decays_by")),
         )
 
     @classmethod
@@ -191,10 +203,11 @@ class DaemonState:
     last_research: DaemonFireEntry | None = None
     emotional_residue: EmotionalResidue | None = None
     last_growth_tick_at: datetime | None = None
+    extra: tuple[tuple[str, object], ...] = ()  # the file's members this app does not know, written back as read
 
     def to_dict(self) -> dict:
         """Serialise to dict — only non-None keys are included."""
-        d: dict = {}
+        d: dict = dict(self.extra)
         if self.last_dream is not None:
             d["last_dream"] = self.last_dream.to_dict()
         if self.last_heartbeat is not None:
@@ -211,41 +224,9 @@ class DaemonState:
 
     @classmethod
     def from_dict(cls, d: dict) -> DaemonState:
-        def _parse_fire(key: str) -> DaemonFireEntry | None:
-            raw = d.get(key)
-            if not raw:
-                return None
-            try:
-                return DaemonFireEntry.from_dict(raw)
-            except (KeyError, TypeError, ValueError):
-                return None
-
-        def _parse_residue() -> EmotionalResidue | None:
-            raw = d.get("emotional_residue")
-            if not raw:
-                return None
-            try:
-                return EmotionalResidue.from_dict(raw)
-            except (KeyError, TypeError, ValueError):
-                return None
-
-        def _parse_growth_tick_at() -> datetime | None:
-            raw = d.get("last_growth_tick_at")
-            if not raw:
-                return None
-            try:
-                return parse_iso_utc(str(raw))
-            except (TypeError, ValueError):
-                return None
-
-        return cls(
-            last_dream=_parse_fire("last_dream"),
-            last_heartbeat=_parse_fire("last_heartbeat"),
-            last_reflex=_parse_fire("last_reflex"),
-            last_research=_parse_fire("last_research"),
-            emotional_residue=_parse_residue(),
-            last_growth_tick_at=_parse_growth_tick_at(),
-        )
+        """Build from a document the read has checked: every section passes its converter."""
+        params = {name: convert(d.get(name)) for name, convert in _SECTIONS.items()}
+        return cls(**params, extra=tuple((k, v) for k, v in d.items() if k not in _SECTIONS))
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +234,44 @@ class DaemonState:
 # ---------------------------------------------------------------------------
 
 _STATE_FILENAME = "daemon_state.json"
+
+
+# One converter per section (#838 3.13, 3.16): it is both what `from_dict` uses and the check of that one entry. A blank section
+# is no section.
+def _fire(raw: object) -> DaemonFireEntry | None:
+    return DaemonFireEntry.from_dict(raw) if raw else None  # type: ignore[arg-type]
+
+
+def _residue(raw: object) -> EmotionalResidue | None:
+    return EmotionalResidue.from_dict(raw) if raw else None  # type: ignore[arg-type]
+
+
+def _growth_tick(raw: object) -> datetime | None:
+    return parse_iso_utc(str(raw)) if raw else None
+
+
+_SECTIONS: dict[str, Callable] = {
+    "last_dream": _fire,
+    "last_heartbeat": _fire,
+    "last_reflex": _fire,
+    "last_research": _fire,
+    "emotional_residue": _residue,
+    "last_growth_tick_at": _growth_tick,
+}
+# No section is written by every version, so a section's absence is damage only when the newest backup has it.
+_ENTRIES = Parts(
+    {
+        name: Value(convert, always=False, written=(str,) if convert is _growth_tick else (dict,))
+        for name, convert in _SECTIONS.items()
+    }
+)
+
+
+def read_daemon_state(persona_dir: Path) -> JsonRead:
+    """The one read of daemon_state.json: a damaged one is repaired section by section. Missing → ``{}``."""
+    return read_json_result(
+        persona_dir / _STATE_FILENAME, default=dict, recover=Recovery.HEAL, entries=_ENTRIES, persona_dir=persona_dir
+    )
 
 
 def save_daemon_state(persona_dir: Path, state: DaemonState) -> None:
@@ -268,20 +287,11 @@ def load_daemon_state(
 
     Returns (state, anomaly).
       - Missing file → (DaemonState(), None) silently (first-ever tick path).
-      - Corrupt JSON → restore from .bak1/.bak2/.bak3 (the damaged copy is kept under damaged_files/); if all
-        baks are also corrupt, returns (DaemonState(), anomaly).
+      - Damaged file → repaired section by section (the damaged copy is kept under damaged_files/); if nothing in it or
+        a backup can be read, returns (DaemonState(), anomaly).
     """
-    path = persona_dir / _STATE_FILENAME
-    _res = read_json_result(path, default=dict, recover=Recovery.HEAL, persona_dir=persona_dir)
-    raw_dict, anomaly = _res.data, _res.anomaly
-    if not isinstance(raw_dict, dict):
-        raw_dict = {}
-    try:
-        state = DaemonState.from_dict(raw_dict)
-    except Exception as exc:
-        logger.warning("daemon_state deserialization failed: %.200s", exc)
-        state = DaemonState()
-    return state, anomaly
+    res = read_daemon_state(persona_dir)
+    return DaemonState.from_dict(res.data), res.anomaly
 
 
 def update_daemon_state(
@@ -322,13 +332,7 @@ def update_daemon_state(
     current, _ = load_daemon_state(persona_dir)
 
     # Build updated state, replacing only the fired engine's entry.
-    updated = DaemonState(
-        last_dream=fire if daemon_type == "dream" else current.last_dream,
-        last_heartbeat=fire if daemon_type == "heartbeat" else current.last_heartbeat,
-        last_reflex=fire if daemon_type == "reflex" else current.last_reflex,
-        last_research=fire if daemon_type == "research" else current.last_research,
-        emotional_residue=residue,
-    )
+    updated = replace(current, **{f"last_{daemon_type}": fire}, emotional_residue=residue)
 
     path = persona_dir / _STATE_FILENAME
     write_json(path, updated.to_dict(), backups=3, persona_dir=persona_dir)

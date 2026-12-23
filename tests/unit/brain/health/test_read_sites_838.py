@@ -55,7 +55,11 @@ def _kept(persona: Path, name: str) -> list[bytes]:
 @pytest.mark.parametrize(
     ("name", "good", "read"),
     [
-        ("persona_config.json", b'{"user_name": "Bob"}', lambda p: PersonaConfig.load(p / "persona_config.json", persona_dir=p)),
+        (
+            "persona_config.json",
+            b'{"provider": "claude-cli", "searcher": "ddgs", "user_name": "Bob"}',
+            lambda p: PersonaConfig.load(p / "persona_config.json", persona_dir=p),
+        ),
         (
             "heartbeat_config.json",
             b"{}",

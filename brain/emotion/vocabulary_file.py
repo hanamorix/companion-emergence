@@ -48,6 +48,7 @@ from brain import dev_constants
 from brain.emotion import vocab_heal_marker, vocabulary
 from brain.emotion.vocabulary import Emotion
 from brain.health.adaptive import compute_treatment
+from brain.health.entries import Items, Parts
 from brain.health.json_io import (
     DryRunReads,
     JsonFileError,
@@ -57,7 +58,6 @@ from brain.health.json_io import (
     write_json,
 )
 from brain.utils import file_lock, file_ops
-from brain.utils.log_throttle import warn_throttled
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
@@ -99,12 +99,6 @@ def default_vocabulary() -> dict:
     return {"version": 1, "emotions": []}
 
 
-def validate_schema(data: object) -> None:
-    """The one check that the file holds an `emotions` list."""
-    if not isinstance(data, dict) or not isinstance(data.get("emotions"), list):
-        raise ValueError("emotion_vocabulary schema invalid: missing 'emotions' list")
-
-
 def read(
     path: Path,
     *,
@@ -121,7 +115,7 @@ def read(
     if dry_reads is None and recover is Recovery.HEAL:
         return repair(path, persona_dir=persona_dir)[0]
     res = read_json_result(
-        path, default=default_vocabulary, recover=recover, validate=validate_schema, dry_reads=dry_reads, persona_dir=persona_dir
+        path, default=default_vocabulary, recover=recover, entries=_ENTRIES, dry_reads=dry_reads, persona_dir=persona_dir
     )
     if dry_reads is not None:
         dry_reads.use_repair(path, partial(repair, path, persona_dir=dry_reads.persona_dir))  # the file's own accessor, not a generic heal
@@ -149,14 +143,14 @@ def repair(path: Path, *, persona_dir: Path | None = None) -> tuple[JsonRead, in
     cannot read the repaired file is logged and left: the file changed, so the next read's stat check reloads.
     """
     try:
-        return read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, validate=validate_schema, persona_dir=persona_dir), 0  # json-io: ok -- 3.9 (repair itself)
+        return read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, entries=_ENTRIES, persona_dir=persona_dir), 0  # json-io: ok -- 3.9 (repair itself)
     except JsonFileError as damaged:
         if damaged.kind == "io":
             raise
     try:
         with file_lock.locked_within(path, dev_constants.EMOTION_VOCABULARY_LOCK_WAIT_S), vocabulary.suspended():
             res = read_json_result(
-                path, default=default_vocabulary, recover=Recovery.HEAL, validate=validate_schema, persona_dir=persona_dir
+                path, default=default_vocabulary, recover=Recovery.HEAL, entries=_ENTRIES, persona_dir=persona_dir
             )
             if res.anomaly is not None:
                 # A restored or reset file may lack names her memories use: the next store-carrying load heals again (#784 A4 item 2).
@@ -232,6 +226,14 @@ def _entry_to_emotion(entry: dict) -> Emotion:
     )
 
 
+# The entries of her file (#838 3.13, 3.16): each item of `emotions`, named by its tidied name. Every read of the file goes through
+# this module, which passes this. A name over the length limit and a core feeling are a good entry here, carried in the file and
+# left out of the registry (`_match_registry`).
+_ENTRIES = Parts(
+    {"emotions": Items(_entry_to_emotion, name=lambda raw: vocabulary.canonical_name(str(raw["name"])))}
+)
+
+
 def _match_registry(data: dict) -> int:
     """Make the registry hold exactly what a parsed vocabulary dict holds, plus the framework's own entries; the count of changes.
 
@@ -240,18 +242,12 @@ def _match_registry(data: dict) -> int:
 
     An entry of the file is added, or has its fields replaced when its Emotion differs from the registered one; a registered name
     the file no longer holds is removed. An entry the gate refuses (empty once tidied, or too long) is skipped with the gate's warning
-    and stays in the file; an entry that fails validation is skipped with a warning (so a registered name whose file entry has turned
-    invalid is removed, which is what a fresh load gives); a core name stays the framework's entry; of two entries that tidy the same
-    the first in the file wins. The framework's entries are never removed. An unchanged file changes nothing (0).
+    and stays in the file; a core name stays the framework's entry; of two entries that tidy the same the first in the file wins.
+    The framework's entries are never removed. An unchanged file changes nothing (0). Every entry here has passed the read's check.
     """
     wanted: dict[str, Emotion] = {}
     for entry in data.get("emotions", []):
-        try:
-            emotion = _entry_to_emotion(entry)
-        except _ENTRY_ERRORS as exc:
-            entry_name = entry.get("name", "<unnamed>") if isinstance(entry, dict) else "<not a dict>"
-            logger.warning("skipping emotion entry %r: %s", entry_name, exc)
-            continue
+        emotion = _entry_to_emotion(entry)
         key = vocabulary.gate_name(emotion.name)
         if key is None:
             continue  # the gate has logged why
@@ -319,24 +315,6 @@ def _key_of(res: JsonRead) -> tuple[int, int, int] | None:
     return res.sig
 
 
-def _note_if_unregistrable(path: Path, key: str, entry: dict) -> None:
-    """An `add` met an entry of her file that the registry skips (it fails `_entry_to_emotion`): the file is the record, so the name
-    is still `used`, but `vocabulary.get` will not know it. Say so, once per interval per file and name, with the entry's problem."""
-    try:
-        _entry_to_emotion(entry)
-    except _ENTRY_ERRORS as exc:
-        warn_throttled(
-            logger,
-            f"vocabulary_file:unregistrable_entry:{path}:{key}",
-            "vocabulary: %s holds an entry %r that is not registered (%s: %s); an add of that name is answered `used` from the file",
-            path.name,
-            key,
-            type(exc).__name__,
-            exc,
-            exc_info=False,
-        )
-
-
 def _register_new(entry: dict) -> None:
     """Registry step of an add: register the entry unless its name is registered already."""
     try:
@@ -388,7 +366,7 @@ def _transact(path: Path, mutate: _Mutation, action: str, *, persona_dir: Path |
     try:
         with file_lock.locked_within(path, dev_constants.EMOTION_VOCABULARY_LOCK_WAIT_S), vocabulary.suspended():
             res = read_json_result(
-                path, default=default_vocabulary, recover=Recovery.RAISE, validate=validate_schema, persona_dir=persona_dir
+                path, default=default_vocabulary, recover=Recovery.RAISE, entries=_ENTRIES, persona_dir=persona_dir
             )
             data = res.data
             payload, registry_step = mutate(data)
@@ -473,8 +451,7 @@ def add(
     """Add names to her vocabulary file: one result per `(raw_name, fields_or_None)` item, in order.
 
     A name the gate refuses, and a core feeling, is `refused`. A name whose tidied form is already in the FILE is `used` under the spelling there and
-    nothing is written for it (the registry is not consulted: the file is the record; an entry the registry skips as invalid is still
-    `used`, with a throttled warning naming its problem, `_note_if_unregistrable`). Any other name is appended under its
+    nothing is written for it (the registry is not consulted: the file is the record). Any other name is appended under its
     tidied form with the given fields over the defaults (placeholder description, `persona_extension`, the placeholder half-life,
     clamp 10.0) and registered. One locked write for the whole list.
     """
@@ -493,7 +470,6 @@ def add(
         for i, raw, key, fields in accepted:
             if key in index:
                 spelling = _entry_name(index[key])
-                _note_if_unregistrable(path, key, index[key])
                 results[i] = NameResult(raw, spelling, "used")
                 continue
             entry: dict[str, Any] = {

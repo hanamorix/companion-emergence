@@ -87,6 +87,11 @@ def test_build_persona_state_body_block_when_memories_exist(tmp_path: Path) -> N
     assert isinstance(body["body_emotions"], dict)
 
 
+def _section(timestamp: str = "2026-05-08T12:00:00+00:00", **fields) -> dict:
+    """A daemon_state section as the app writes it."""
+    return {"timestamp": timestamp, "dominant_emotion": "awe", "intensity": 5, "theme": "", "summary": "", **fields}
+
+
 def test_build_persona_state_interior_from_daemon_state(tmp_path: Path) -> None:
     """daemon_state.json is read directly — no LLM call. Each entry is
     returned as ``{"summary": str, "ts": str | None}`` so the UI can
@@ -97,20 +102,9 @@ def test_build_persona_state_interior_from_daemon_state(tmp_path: Path) -> None:
     (persona_dir / "daemon_state.json").write_text(
         json.dumps(
             {
-                "last_dream": {
-                    "theme": "a window facing nothing",
-                    "dominant_emotion": "awe",
-                    "timestamp": "2026-05-08T12:00:00+00:00",
-                },
-                "last_research": {
-                    "theme": "Lispector diagonal syntax",
-                    "ts": "2026-05-08T11:30:00Z",
-                },
-                "last_heartbeat": {
-                    "dominant_emotion": "love",
-                    "intensity": 9.0,
-                    "written_at": "2026-05-08T13:15:00+00:00",
-                },
+                "last_dream": _section("2026-05-08T12:00:00+00:00", theme="a window facing nothing"),
+                "last_research": _section("2026-05-08T11:30:00Z", theme="Lispector diagonal syntax"),
+                "last_heartbeat": _section("2026-05-08T13:15:00+00:00", dominant_emotion="love", intensity=9),
             }
         )
     )
@@ -120,7 +114,7 @@ def test_build_persona_state_interior_from_daemon_state(tmp_path: Path) -> None:
     assert interior["dream"]["ts"] == "2026-05-08T12:00:00+00:00"
     assert interior["research"]["summary"] == "Lispector diagonal syntax"
     assert interior["research"]["ts"] == "2026-05-08T11:30:00Z"
-    assert interior["heartbeat"]["summary"] == "love 9.0/10"
+    assert interior["heartbeat"]["summary"] == "love 9/10"
     assert interior["heartbeat"]["ts"] == "2026-05-08T13:15:00+00:00"
     assert interior["reflex"] is None  # not seeded
 
@@ -135,9 +129,9 @@ def test_build_persona_state_interior_strips_self_narrated_label(tmp_path: Path)
     (persona_dir / "daemon_state.json").write_text(
         json.dumps(
             {
-                "last_dream": {"theme": "DREAM: I was back in every conversation"},
-                "last_research": {"theme": "research — Lispector diagonal syntax"},
-                "last_reflex": {"summary": "Reflex: love and grief in the same chest"},
+                "last_dream": _section(theme="DREAM: I was back in every conversation"),
+                "last_research": _section(theme="research — Lispector diagonal syntax"),
+                "last_reflex": _section(summary="Reflex: love and grief in the same chest"),
             }
         )
     )
@@ -146,8 +140,6 @@ def test_build_persona_state_interior_strips_self_narrated_label(tmp_path: Path)
     assert interior["dream"]["summary"] == "I was back in every conversation"
     assert interior["research"]["summary"] == "Lispector diagonal syntax"
     assert interior["reflex"]["summary"] == "love and grief in the same chest"
-    # Timestamps are nullable when the writer didn't record one.
-    assert interior["dream"]["ts"] is None
 
 
 def test_build_persona_state_interior_corrupt_daemon_state_fails_soft(tmp_path: Path) -> None:

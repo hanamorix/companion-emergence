@@ -10,7 +10,8 @@ seen, and an old file that turns up later (an imported or restored persona) is h
 before ``touch_last_opened``, and (b) at the start of the CLI write commands. It has two steps.
 
 1. DECISION (only while the marker ``<home>/model_migration.done`` is absent). Every persona's config is read
-   read-only BEFORE the migration lock is taken (a damaged file is skipped with a log, never healed). Candidates are
+   BEFORE the migration lock is taken (a damaged file is repaired first, as every read repairs it; one that cannot be read or
+   repaired is skipped with a log). Candidates are
    personas on the Claude provider kind with a valid saved ``model`` or valid ``tier_models`` (a persona on another
    provider kind never chose a Claude model, so its saved value is never applied). With no candidate nothing is written
    and NO marker is written, so a persona imported later still goes through the decision. Otherwise the candidate with
@@ -55,8 +56,13 @@ from brain.bridge.model_tier import (
     shipped_default,
     unsupported_display,
 )
-from brain.health.json_io import JsonFileError, Recovery, read_json, read_json_result, write_json
-from brain.persona_config import DEFAULT_PROVIDER, KNOWN_PROVIDERS, LEGACY_MODEL_KEYS
+from brain.health.json_io import JsonFileError, Recovery, read_json_result, write_json
+from brain.persona_config import (
+    DEFAULT_PROVIDER,
+    KNOWN_PROVIDERS,
+    LEGACY_MODEL_KEYS,
+    read_persona_config,
+)
 from brain.tunables import TunablesWriteError
 from brain.utils.file_lock import LockTimeoutError, locked_within
 from brain.utils.time import lenient_utc
@@ -103,16 +109,12 @@ def _scan_candidates(skipped: list[str]) -> list[_Candidate]:
     for name in paths.list_persona_names():
         path = paths.get_persona_dir(name) / "persona_config.json"
         try:
-            res = read_json_result(path, default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=path.parent)
-        except JsonFileError as exc:  # an I/O fault that persisted
+            res = read_persona_config(path, persona_dir=path.parent)  # a damaged one is repaired first
+        except JsonFileError as exc:  # an I/O fault that persisted, or a repair that failed
             logger.warning("model migration: could not read persona %s's config (%s); skipped", name, exc)
             skipped.append(name)
             continue
-        if res.outcome == "defaulted":
-            logger.info("model migration: persona %s's config is damaged (%s); skipped", name, res.kind)
-            skipped.append(name)
-            continue
-        if res.outcome != "ok":
+        if res.outcome == "missing":
             continue  # no config file: nothing to migrate
         if _provider_kind(res.data) != _CLAUDE_PROVIDER:
             continue  # its saved model was never a Claude choice
@@ -246,7 +248,7 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
     path = persona_dir / "persona_config.json"
     if not path.exists():
         return
-    data = read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir)
+    data = read_persona_config(path, persona_dir=persona_dir).data  # the raw data, repaired when damaged
     legacy = {k: data[k] for k in LEGACY_MODEL_KEYS if k in data}
     if not legacy:
         return

@@ -14,12 +14,15 @@ audit (PR-B), which was never committed and is lost (#797).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from brain.health.json_io import Recovery, read_json_result, write_json
+from brain.health.entries import Parts, Value
+from brain.health.json_io import JsonRead, Recovery, read_json_result, write_json
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
@@ -35,9 +38,9 @@ DEFAULT_MCP_AUDIT_LOG_LEVEL = "redacted"
 DEFAULT_KINDLED_RELAY_URL = "https://kindled-relay.kindledrelay.workers.dev"
 
 # Allowlists for hand-edited or migrated config files. A value outside
-# the set degrades to the default with a json_io HEAL anomaly logged
-# rather than letting an invalid choice surface as a runtime crash at
-# bridge startup or in a heartbeat. Keep these in sync with
+# the set is a damaged setting, repaired by the read (from a backup, else
+# the default), rather than a runtime crash at bridge startup or in a
+# heartbeat. Keep these in sync with
 # brain/bridge/provider.py:get_provider and brain/search/factory.py.
 KNOWN_PROVIDERS = frozenset({"claude-cli", "ollama", "fake"})
 KNOWN_SEARCHERS = frozenset({"ddgs", "noop"})
@@ -61,6 +64,97 @@ def _default_persona_config_dict() -> dict:
     }
 
 
+# One converter per setting (#838 3.13, 3.16): it is both what `_parse_data` uses and the check of that one entry. None, or a blank
+# where the loader reads blank as "not set", gives the default; a value the loader could not use raises ValueError.
+def _known(known: frozenset[str], default: str) -> Callable[[object], str]:
+    def convert(raw: object) -> str:
+        if raw is None or raw == "":
+            return default
+        if isinstance(raw, str) and raw in known:
+            return raw
+        raise ValueError(f"unknown value {raw!r}")
+
+    return convert
+
+
+def _audit_level(raw: object) -> str:
+    if raw is None or raw == "":
+        return DEFAULT_MCP_AUDIT_LOG_LEVEL
+    level = raw.strip().lower() if isinstance(raw, str) else ""
+    if level not in {"off", "metadata", "redacted", "full"}:
+        raise ValueError(f"unknown audit level {raw!r}")
+    return level
+
+
+def _optional_text(raw: object) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"not a text: {raw!r}")
+    return raw
+
+
+def _user_name(raw: object) -> str | None:
+    name = _optional_text(raw)
+    return None if name is None else name.strip()
+
+
+def _pronouns(raw: object) -> dict | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"not a pronoun set: {raw!r}")
+    return raw
+
+
+_SETTINGS: dict[str, Callable[[object], object]] = {
+    "provider": _known(KNOWN_PROVIDERS, DEFAULT_PROVIDER),
+    "searcher": _known(KNOWN_SEARCHERS, DEFAULT_SEARCHER),
+    "mcp_audit_log_level": _audit_level,
+    "user_name": _user_name,
+    "last_opened_at": _optional_text,
+    "user_pronouns": _pronouns,
+    "notes_enabled": bool,
+    "notes_folder": _optional_text,
+    "kindled_link_enabled": bool,
+    "kindled_relay_url": _optional_text,
+}
+
+
+def _entries() -> Parts:
+    """The entries of persona_config.json: each setting. The first version of the app wrote only ``provider`` and ``searcher``, so
+    only those count as damage by being absent with no backup. The legacy model keys are not settings: they are carried."""
+    defaults = _default_persona_config_dict()
+    parts = {}
+    for name, convert in _SETTINGS.items():
+        written = {"notes_enabled": (bool,), "kindled_link_enabled": (bool,), "user_pronouns": (dict,)}.get(name, (str,))
+        first = name in ("provider", "searcher")
+        default = partial(defaults.get, name) if first else None
+        parts[name] = Value(convert, default=default, always=first, written=written)
+    return Parts(parts)
+
+
+_ENTRIES = _entries()
+
+
+def read_persona_config(
+    path: Path,
+    *,
+    recover: Recovery = Recovery.HEAL,
+    dry_reads: DryRunReads | None = None,
+    persona_dir: Path | None = None,
+) -> JsonRead:
+    """The one read of a persona's persona_config.json: a damaged one is repaired setting by setting."""
+    return read_json_result(
+        path,
+        default=_default_persona_config_dict,
+        recover=recover,
+        entries=_ENTRIES,
+        dry_reads=dry_reads,
+        persona_dir=persona_dir,
+    )
+
+
 @dataclass
 class PersonaConfig:
     """Per-persona routing config (currently provider + searcher). The model is NOT here: which model runs a job
@@ -68,8 +162,8 @@ class PersonaConfig:
 
     Future fields (face, body, voice presets) will land here too — the
     file is the persona's "who am I" surface, separate from the heartbeat's
-    internal calibration. Hand-edited config with wrong-type values
-    degrades to defaults rather than crashing the CLI.
+    internal calibration. A hand-edited value of the wrong type is
+    repaired by the read rather than crashing the CLI.
 
     user_name: name the persona's user/owner goes by in conversation.
     Used to disambiguate transcript extraction so the LLM doesn't
@@ -98,81 +192,20 @@ class PersonaConfig:
     # a load -> save, so without this field a saved model would be erased before `brain.model_migration` reads it.
     # Re-emitted by `save()` while non-empty; the migration removes the keys from the file once it has dealt with them.
     legacy_model_settings: dict = field(default_factory=dict)
+    extra: tuple[tuple[str, object], ...] = ()  # the other settings this app does not know, written back as read (#838 3.13)
 
     def touch_last_opened(self) -> None:
         """Set last_opened_at to current UTC time, ISO8601 with Z suffix."""
         self.last_opened_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
     @classmethod
-    def _parse_data(cls, data: object) -> PersonaConfig:
-        """Build instance from already-parsed JSON data (dict expected)."""
-        if not isinstance(data, dict):
-            return cls()
-        provider_raw = data.get("provider", DEFAULT_PROVIDER)
-        searcher_raw = data.get("searcher", DEFAULT_SEARCHER)
-        audit_raw = data.get("mcp_audit_log_level", DEFAULT_MCP_AUDIT_LOG_LEVEL)
-        user_name_raw = data.get("user_name")
-        provider_str = (
-            provider_raw if isinstance(provider_raw, str) and provider_raw else DEFAULT_PROVIDER
-        )
-        provider = provider_str if provider_str in KNOWN_PROVIDERS else DEFAULT_PROVIDER
-        if provider != provider_str:
-            logger.warning(
-                "PersonaConfig: unknown provider %r — falling back to %r",
-                provider_str,
-                DEFAULT_PROVIDER,
-            )
-        searcher_str = (
-            searcher_raw if isinstance(searcher_raw, str) and searcher_raw else DEFAULT_SEARCHER
-        )
-        searcher = searcher_str if searcher_str in KNOWN_SEARCHERS else DEFAULT_SEARCHER
-        if searcher != searcher_str:
-            logger.warning(
-                "PersonaConfig: unknown searcher %r — falling back to %r",
-                searcher_str,
-                DEFAULT_SEARCHER,
-            )
-        audit_level = audit_raw.strip().lower() if isinstance(audit_raw, str) else ""
-        if audit_level not in {"off", "metadata", "redacted", "full"}:
-            audit_level = DEFAULT_MCP_AUDIT_LOG_LEVEL
-        user_name = (
-            user_name_raw.strip()
-            if isinstance(user_name_raw, str) and user_name_raw.strip()
-            else None
-        )
-        user_pronouns_raw = data.get("user_pronouns")
-        user_pronouns = user_pronouns_raw if isinstance(user_pronouns_raw, dict) else None
-        notes_enabled = bool(data.get("notes_enabled", False))
-        kindled_link_enabled = bool(data.get("kindled_link_enabled", False))
-        notes_folder_raw = data.get("notes_folder")
-        notes_folder = (
-            notes_folder_raw if isinstance(notes_folder_raw, str) and notes_folder_raw else None
-        )
-        kindled_relay_url_raw = data.get("kindled_relay_url")
-        kindled_relay_url = (
-            kindled_relay_url_raw
-            if isinstance(kindled_relay_url_raw, str) and kindled_relay_url_raw.strip()
-            else None
-        )
-        legacy_model_settings = {k: data[k] for k in LEGACY_MODEL_KEYS if k in data}
-        last_opened_at_raw = data.get("last_opened_at")
-        last_opened_at = (
-            last_opened_at_raw
-            if isinstance(last_opened_at_raw, str) and last_opened_at_raw.strip()
-            else None
-        )
+    def _parse_data(cls, data: dict) -> PersonaConfig:
+        """Build instance from a document the read has checked (every setting passes its converter)."""
+        params = {name: convert(data.get(name)) for name, convert in _SETTINGS.items()}
         return cls(
-            provider=provider,
-            searcher=searcher,
-            mcp_audit_log_level=audit_level,
-            user_name=user_name,
-            last_opened_at=last_opened_at,
-            user_pronouns=user_pronouns,
-            notes_enabled=notes_enabled,
-            notes_folder=notes_folder,
-            kindled_link_enabled=kindled_link_enabled,
-            kindled_relay_url=kindled_relay_url,
-            legacy_model_settings=legacy_model_settings,
+            **params,
+            legacy_model_settings={k: data[k] for k in LEGACY_MODEL_KEYS if k in data},
+            extra=tuple((k, v) for k, v in data.items() if k not in _SETTINGS and k not in LEGACY_MODEL_KEYS),
         )
 
     @classmethod
@@ -182,13 +215,11 @@ class PersonaConfig:
         """Load with self-healing from .bak rotation if corrupt.
 
         Returns (instance, anomaly_or_None). Missing file → defaults, no anomaly.
-        Corrupt file → restore from .bak1/.bak2/.bak3 or reset (kept under damaged_files/ of ``persona_dir``).
+        Damaged file (a wrong setting included) → repaired setting by setting (kept under damaged_files/ of ``persona_dir``).
         With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the read walks the file and its backups and
         records a damaged file in the collector; the anomaly is None.
         """
-        res = read_json_result(
-            path, default=_default_persona_config_dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir
-        )
+        res = read_persona_config(path, dry_reads=dry_reads, persona_dir=persona_dir)
         return cls._parse_data(res.data), res.anomaly
 
     @classmethod
@@ -208,6 +239,7 @@ class PersonaConfig:
         from brain.health.adaptive import compute_treatment
 
         payload = {
+            **dict(self.extra),
             "provider": self.provider,
             "searcher": self.searcher,
             "mcp_audit_log_level": self.mcp_audit_log_level,

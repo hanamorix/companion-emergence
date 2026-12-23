@@ -28,7 +28,7 @@ from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider, ProviderError
 from brain.emotion import vocabulary_access
 from brain.emotion.vocabulary import canonical_name, pool_by_canonical_name
-from brain.engines.reflex import ArcFire, ReflexArc
+from brain.engines.reflex import ArcFire, ReflexArc, ReflexLog
 from brain.growth.arc_storage import read_removed_arcs
 from brain.growth.log import read_growth_log
 from brain.growth.proposal import (
@@ -36,7 +36,7 @@ from brain.growth.proposal import (
     ReflexCrystallizationResult,
     ReflexPruneProposal,
 )
-from brain.health.json_io import read_json
+from brain.health.json_io import JsonFileError
 from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import MemoryStore
 
@@ -71,15 +71,12 @@ def _build_corpus(
 
     persona_block = {"name": persona_name, "pronouns": persona_pronouns}
 
-    # 1. Fire log — load from reflex_log.json (raw, defensive)
-    fire_log_path = persona_dir / "reflex_log.json"
-    all_fires: list[ArcFire] = []
-    raw = read_json(fire_log_path, default=dict, expect=dict, persona_dir=persona_dir)  # missing/corrupt/unreadable: no fires (module warns)
-    for f in raw.get("fires", []):
-        try:
-            all_fires.append(ArcFire.from_dict(f))
-        except (KeyError, ValueError, TypeError):
-            pass  # skip malformed entries
+    # 1. Fire log — the loader's read of reflex_log.json
+    try:
+        all_fires: tuple[ArcFire, ...] = ReflexLog.load(persona_dir / "reflex_log.json", persona_dir=persona_dir).fires
+    except JsonFileError as exc:  # unreadable: no fires
+        logger.warning("reflex crystallizer: the fire log cannot be read (%s)", exc)
+        all_fires = ()
 
     fires_in_window = [f for f in all_fires if f.fired_at >= cutoff]
     fires_by_arc: dict[str, list[ArcFire]] = {}

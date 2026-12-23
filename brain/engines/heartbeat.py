@@ -9,6 +9,7 @@ the hosting application (or CI) calls this on app open/close.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -29,6 +30,7 @@ from brain.emotion import engine as emotion_engine
 from brain.engines.daemon_state import update_daemon_state
 from brain.health.alarm import compute_pending_alarms
 from brain.health.anomaly import BrainAnomaly
+from brain.health.entries import Parts, Value
 from brain.health.json_io import DryRunReads, Recovery, dry_kwargs, read_json_result, write_json
 from brain.health.report import report_row
 from brain.health.walker import walk_persona
@@ -55,6 +57,57 @@ EmitMemoryMode = Literal["always", "conditional", "never"]
 # Single source of truth — derived from the Literal so a new mode added
 # above only needs to land in one place.
 _VALID_EMIT_MODES: tuple[str, ...] = get_args(EmitMemoryMode)
+
+
+# One converter per setting and per state field (#838 3.13, 3.16): it is both what the loader uses and the check of that one entry.
+def _emit_mode(raw: object) -> str:
+    if raw is None or raw == "":
+        return "conditional"
+    if raw not in _VALID_EMIT_MODES:
+        raise ValueError(f"unknown emit_memory {raw!r}")
+    return str(raw)
+
+
+def _optional_time(raw: object) -> datetime | None:
+    return None if raw is None or raw == "" else parse_iso_utc(raw)  # type: ignore[arg-type]
+
+
+_CONFIG_SETTINGS: dict[str, Callable] = {
+    "dream_every_hours": float,
+    "decay_rate_per_tick": float,
+    "gc_threshold": float,
+    "emit_memory": _emit_mode,
+    "reflex_enabled": bool,
+    "reflex_max_fires_per_tick": int,
+    "research_enabled": bool,
+    "research_days_since_human_min": float,
+    "research_cooldown_hours_per_interest": float,
+    "interest_bump_per_match": float,
+    "growth_enabled": bool,
+    "growth_every_hours": float,
+}
+_WRITTEN: dict[Callable, tuple[type, ...]] = {float: (int, float), int: (int,), bool: (bool,), _emit_mode: (str,)}
+# heartbeat_config.json is hand-set, so no setting's absence is damage by itself.
+_CONFIG_ENTRIES = Parts(
+    {name: Value(convert, always=False, written=_WRITTEN[convert]) for name, convert in _CONFIG_SETTINGS.items()}
+)
+
+
+def _now_text() -> str:
+    return iso_utc(datetime.now(UTC))
+
+
+_STATE_ENTRIES = Parts(
+    {
+        **{
+            name: Value(parse_iso_utc, default=_now_text, written=(str,))
+            for name in ("last_tick_at", "last_dream_at", "last_research_at")
+        },
+        "last_growth_at": Value(_optional_time, always=False, written=(str,)),  # not written by the first version
+        "tick_count": Value(int, default=lambda: 0, written=(int,)),
+        "last_trigger": Value(str, default=lambda: "manual", written=(str,)),
+    }
+)
 
 
 @dataclass
@@ -88,6 +141,7 @@ class HeartbeatConfig:
     interest_bump_per_match: float = 0.1
     growth_enabled: bool = True
     growth_every_hours: float = 168.0  # weekly default
+    extra: tuple[tuple[str, object], ...] = ()  # settings this app does not know, written back as read (#838 3.13)
 
     @classmethod
     def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> HeartbeatConfig:
@@ -126,40 +180,11 @@ class HeartbeatConfig:
         return cfg, anomaly
 
     @classmethod
-    def _parse_internal_data(cls, data: object) -> HeartbeatConfig:
-        """Build instance from already-parsed JSON data (dict expected).
-
-        Applies per-field type-coercion; falls back to defaults on type errors.
-        """
-        if not isinstance(data, dict):
-            return cls()
-
-        emit = data.get("emit_memory", "conditional")
-        if emit not in _VALID_EMIT_MODES:
-            emit = "conditional"
-
-        try:
-            return cls(
-                dream_every_hours=float(data.get("dream_every_hours", 24.0)),
-                decay_rate_per_tick=float(data.get("decay_rate_per_tick", 0.01)),
-                gc_threshold=float(data.get("gc_threshold", 0.01)),
-                emit_memory=emit,  # type: ignore[arg-type]
-                reflex_enabled=bool(data.get("reflex_enabled", True)),
-                reflex_max_fires_per_tick=int(data.get("reflex_max_fires_per_tick", 1)),
-                research_enabled=bool(data.get("research_enabled", True)),
-                research_days_since_human_min=float(data.get("research_days_since_human_min", 1.5)),
-                research_cooldown_hours_per_interest=float(
-                    data.get("research_cooldown_hours_per_interest", 24.0)
-                ),
-                interest_bump_per_match=float(data.get("interest_bump_per_match", 0.1)),
-                growth_enabled=bool(data.get("growth_enabled", True)),
-                growth_every_hours=float(data.get("growth_every_hours", 168.0)),
-            )
-        except (TypeError, ValueError):
-            # Hand-edited config with wrong-type values (e.g. dream_every_hours={}
-            # or dream_every_hours=[1,2]) should degrade to defaults rather than
-            # crash the CLI with a traceback.
-            return cls()
+    def _parse_internal_data(cls, data: dict) -> HeartbeatConfig:
+        """Build instance from a document the read has checked (every setting passes its converter; an absent one is the
+        default)."""
+        params = {name: convert(data[name]) for name, convert in _CONFIG_SETTINGS.items() if name in data}
+        return cls(**params, extra=tuple((k, v) for k, v in data.items() if k not in _CONFIG_SETTINGS))
 
     @classmethod
     def _load_internal_with_anomaly(
@@ -170,7 +195,9 @@ class HeartbeatConfig:
         Returns (cfg, anomaly_or_None). The outer load() uses the anomaly-dropping
         wrapper _load_internal to preserve existing call sites unchanged.
         """
-        res = read_json_result(path, default=dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir)
+        res = read_json_result(
+            path, default=dict, recover=Recovery.HEAL, entries=_CONFIG_ENTRIES, dry_reads=dry_reads, persona_dir=persona_dir
+        )
         return cls._parse_internal_data(res.data), res.anomaly
 
     @classmethod
@@ -195,6 +222,7 @@ class HeartbeatConfig:
         from brain.health.adaptive import compute_treatment
 
         payload = {
+            **dict(self.extra),
             "dream_every_hours": self.dream_every_hours,
             "decay_rate_per_tick": self.decay_rate_per_tick,
             "gc_threshold": self.gc_threshold,
@@ -224,28 +252,23 @@ class HeartbeatState:
     last_growth_at: datetime  # tz-aware UTC; defaults to now on first save
     tick_count: int
     last_trigger: str
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
 
     @classmethod
-    def _parse_state_data(cls, data: object) -> HeartbeatState | None:
-        """Build instance from already-parsed JSON data; return None on bad shape.
-
-        A `decay_cursor` key left in the file by a build that still ran the
-        old per-memory decay pass is ignored: that pass is gone and its cursor
-        is not read or written any more (the next save drops it)."""
-        if not isinstance(data, dict):
-            return None
-        try:
-            return cls(
-                last_tick_at=parse_iso_utc(data["last_tick_at"]),
-                last_dream_at=parse_iso_utc(data["last_dream_at"]),
-                last_research_at=parse_iso_utc(data["last_research_at"]),
-                # Back-compat: last_growth_at absent → fall back to last_tick_at.
-                last_growth_at=parse_iso_utc(data.get("last_growth_at") or data["last_tick_at"]),
-                tick_count=int(data["tick_count"]),
-                last_trigger=str(data["last_trigger"]),
-            )
-        except (KeyError, TypeError, ValueError):
-            return None
+    def _parse_state_data(cls, data: dict) -> HeartbeatState:
+        """Build instance from a document the read has checked. A member this app does not know (a retired one of an older
+        build included) is carried into the next save."""
+        last_tick_at = parse_iso_utc(data["last_tick_at"])
+        return cls(
+            last_tick_at=last_tick_at,
+            last_dream_at=parse_iso_utc(data["last_dream_at"]),
+            last_research_at=parse_iso_utc(data["last_research_at"]),
+            # Back-compat: last_growth_at absent → fall back to last_tick_at.
+            last_growth_at=_optional_time(data.get("last_growth_at")) or last_tick_at,
+            tick_count=int(data["tick_count"]),
+            last_trigger=str(data["last_trigger"]),
+            extra=tuple((k, v) for k, v in data.items() if k not in _STATE_ENTRIES.parts),
+        )
 
     @classmethod
     def load_with_anomaly(
@@ -255,16 +278,26 @@ class HeartbeatState:
 
         Returns (state_or_None, anomaly_or_None).
           - Missing file → (None, None) — normal first-tick path.
-          - Corrupt file → restore from .bak1/.bak2/.bak3 or reset (the damaged copy is kept under damaged_files/ of ``persona_dir``).
-            If all baks are corrupt/missing, data=={} → parse returns None → engine
-            treats as first-ever tick and reinitialises (same safe recovery as before).
+          - Damaged file → repaired entry by entry, so one bad field does not restart every timer (the damaged copy is kept
+            under damaged_files/ of ``persona_dir``). If nothing in the file or a backup can be read it is reset and None is
+            returned: the engine treats it as the first-ever tick and reinitialises.
           - With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the walk's copy is parsed, a damaged
             file is recorded in the collector, and the anomaly is None.
         """
         if not path.exists():
             return None, None
 
-        res = read_json_result(path, default=dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir)
+        res = read_json_result(
+            path,
+            # a reset writes this: a file that passes its own check (`{}` would not)
+            default=lambda: cls.fresh("manual")._payload(),
+            recover=Recovery.HEAL,
+            entries=_STATE_ENTRIES,
+            dry_reads=dry_reads,
+            persona_dir=persona_dir,
+        )
+        if res.outcome in ("reset", "defaulted"):
+            return None, res.anomaly
         return cls._parse_state_data(res.data), res.anomaly
 
     @classmethod
@@ -303,7 +336,15 @@ class HeartbeatState:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
 
-        payload = {
+        treatment = compute_treatment(path.parent, path.name)
+        write_json(
+            path, self._payload(), backups=treatment.backup_count, verify=treatment.verify_after_write, persona_dir=persona_dir
+        )
+
+    def _payload(self) -> dict:
+        """The file's document for this state."""
+        return {
+            **dict(self.extra),
             "last_tick_at": iso_utc(self.last_tick_at),
             "last_dream_at": iso_utc(self.last_dream_at),
             "last_research_at": iso_utc(self.last_research_at),
@@ -311,10 +352,6 @@ class HeartbeatState:
             "tick_count": self.tick_count,
             "last_trigger": self.last_trigger,
         }
-        treatment = compute_treatment(path.parent, path.name)
-        write_json(
-            path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write, persona_dir=persona_dir
-        )
 
 
 @dataclass(frozen=True)

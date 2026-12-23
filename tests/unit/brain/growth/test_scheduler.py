@@ -525,7 +525,14 @@ def test_read_current_vocabulary_names_corrupt_quarantines_restores_bak(
     vocab_path = persona_dir / "emotion_vocabulary.json"
     bak1 = persona_dir / "emotion_vocabulary.json.bak1"
     bak1.write_text(
-        json.dumps({"version": 1, "emotions": [{"name": "joy"}, {"name": "love"}]}),
+        json.dumps(
+            {
+                "version": 1,
+                "emotions": [
+                    {"name": n, "description": "d", "category": "core", "decay_half_life_days": 3.0} for n in ("joy", "love")
+                ],
+            }
+        ),
         encoding="utf-8",
     )
     vocab_path.write_text("{corrupt{{", encoding="utf-8")

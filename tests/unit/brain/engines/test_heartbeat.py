@@ -112,10 +112,11 @@ def test_heartbeat_config_load_tolerates_unknown_fields(tmp_path: Path) -> None:
     assert c.dream_every_hours == 12.0
 
 
-def test_heartbeat_config_old_research_emotion_threshold_key_loads_and_is_not_saved_again(
+def test_heartbeat_config_old_research_emotion_threshold_key_loads_and_is_carried(
     tmp_path: Path,
 ) -> None:
-    """The research emotion setting is gone (the engine's own "high" level is the gate's); an old file holding it still loads."""
+    """The research emotion setting is gone (the engine's own "high" level is the gate's); an old file holding it still loads,
+    and a save carries it as it does any setting the app does not know (#838 3.13)."""
     path = tmp_path / "cfg.json"
     path.write_text(
         json.dumps({"research_days_since_human_min": 4.0, "research_emotion_threshold": 7.0})
@@ -125,7 +126,7 @@ def test_heartbeat_config_old_research_emotion_threshold_key_loads_and_is_not_sa
     assert not hasattr(c, "research_emotion_threshold")
     c.save(path)
     saved = json.loads(path.read_text())
-    assert "research_emotion_threshold" not in saved
+    assert saved["research_emotion_threshold"] == 7.0
     assert saved["research_days_since_human_min"] == 4.0
 
 
@@ -378,11 +379,11 @@ def test_heartbeat_config_load_wrong_type_value_returns_defaults(tmp_path: Path)
     assert c.dream_every_hours == 24.0
 
 
-def test_heartbeat_state_load_missing_keys_returns_none(tmp_path: Path) -> None:
-    """State file missing required keys returns None — same graceful recovery."""
+def test_heartbeat_state_load_missing_keys_keeps_what_reads(tmp_path: Path) -> None:
+    """A state file missing keys keeps the ones it has; the others get their default (#838 3.15)."""
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"tick_count": 5}))
-    assert HeartbeatState.load(path) is None
+    assert HeartbeatState.load(path, persona_dir=tmp_path).tick_count == 5
 
 
 def test_heartbeat_state_save_rejects_naive_datetime(tmp_path: Path) -> None:
@@ -668,7 +669,7 @@ def test_the_heartbeat_memory_prompt_names_no_decay_pass(
     assert captured["system"].startswith("You are Nell. You just finished a background heartbeat cycle")
 
 
-def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_loads_and_drops_it_on_save(
+def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_loads_and_carries_it(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "state.json"
@@ -684,7 +685,7 @@ def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_lo
         assert loaded is not None
         assert loaded.tick_count == 0
         loaded.save(path)
-        assert "decay_cursor" not in json.loads(path.read_text())
+        assert json.loads(path.read_text())["decay_cursor"] == cursor
 
 
 def test_dry_run_dream_eligible_returns_would_fire_reason(

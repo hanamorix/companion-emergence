@@ -54,7 +54,7 @@ from pathlib import Path
 from brain.bridge import central_cadence, cli_throttle
 from brain.bridge.central_cadence import GatedJob, JobOutcome
 from brain.bridge.provider import LLMProvider
-from brain.health.json_io import DryRunReads, read_json, read_jsonl, write_json
+from brain.health.json_io import DryRunReads, JsonFileError, read_json, read_jsonl, write_json
 from brain.ingest.extract import format_turn_line
 from brain.ingest.ingest_utils import (
     chunk_turns,
@@ -67,6 +67,7 @@ from brain.ingest.pipeline import _BACKOFF_FAILURE_THRESHOLD, ChunkResult, run_c
 from brain.ingest.types import IngestReport
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.persona_config import PersonaConfig
 from brain.utils.file_lock import file_lock
 from brain.utils.time import lenient_utc
 
@@ -178,16 +179,16 @@ def _rows_of(persona_dir: Path, sid: str, cutoff: datetime, *, dry_reads: DryRun
 
 
 def _user_name(persona_dir: Path, dry_reads: DryRunReads | None = None) -> str | None:
-    """``persona_config.json``'s ``user_name``, read without the config loader's heal (which may write): a plan and a dry
-    run write nothing. ``dry_reads`` (a dry run's collector) makes the read the read-only walk and records a damaged file."""
+    """``persona_config.json``'s ``user_name``, through the config loader (a damaged file is repaired). ``dry_reads`` (a dry
+    run's collector) makes the read the read-only walk and records a damaged file, writing nothing."""
     path = persona_dir / "persona_config.json"
     if not path.is_file():
         return None
-    # Accepted edge (#838 B11, P4): a dry run's yes on a damaged persona_config.json with no valid backup resets it to `{}` here (the
-    # config loader's own default is richer); every other command's read of this file repairs through the loader, and step 10 moves
-    # this read onto it.
-    name = read_json(path, default=dict, expect=dict, dry_reads=dry_reads, persona_dir=persona_dir).get("user_name")
-    return name if isinstance(name, str) and name else None
+    try:
+        return PersonaConfig.load(path, dry_reads=dry_reads, persona_dir=persona_dir).user_name
+    except JsonFileError as exc:  # unreadable: no name
+        logger.warning("extraction backfill: persona_config.json cannot be read (%s)", exc)
+        return None
 
 
 def _labels(persona_dir: Path, dry_reads: DryRunReads | None = None) -> tuple[str | None, str]:

@@ -45,9 +45,12 @@ class Value:
     wrote is in no copy. ``name`` gives the entry's name (None: the part's own). Parts of one ``kind`` share names. ``spill`` names
     the list that takes a put-back value whose place is taken. ``keys`` makes several sibling keys one entry, whose value is the
     object of them. ``always``: every version of the app wrote it (else its absence is damage only when the newest backup has it);
-    ``sometimes``: written only at times, filled from a backup in a repair and never itself damage."""
+    ``sometimes``: written only at times, filled from a backup in a repair and never itself damage. ``written`` lists the JSON types
+    the app writes here: where ``check`` converts more than that (a flag takes anything), an unknown name is read as this part
+    (3.14, "content fits") only when it holds one of them."""
 
     check: Callable[[Any], object]
+    written: tuple[type, ...] = ()
     default: Callable[[], Any] | None = None
     name: Callable[[Any], object] | None = None
     kind: str | None = None
@@ -255,6 +258,8 @@ def _walk(value: Any, shape: Any, path: Path_, out: _Read, theirs: set[Path_], h
                 for n, p in part.parts.items()
                 if not isinstance(p, Value)
             )
+        if part.written and type(item) not in part.written:
+            return False
         return ok(part, item)
 
     # an unknown name whose content fits the one missing part is that part misnamed, unless the newest backup holds the name too
