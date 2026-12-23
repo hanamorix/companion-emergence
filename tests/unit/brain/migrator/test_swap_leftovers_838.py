@@ -157,6 +157,7 @@ def test_a_leftover_that_cannot_be_deleted_is_named(tmp_path, home, monkeypatch,
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the locked flag is macOS's")
+@pytest.mark.no_base_failure(reason="runs on macOS only: skipped on the Linux machine that makes the new-tests check")
 @pytest.mark.parametrize("source", ["emergence-kit", "companion-emergence"])
 def test_a_locked_source_file_is_not_locked_in_the_install(tmp_path, home, source):
     input_dir = _source(tmp_path / "disc", source)
