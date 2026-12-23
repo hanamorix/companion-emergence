@@ -692,7 +692,7 @@ def test_the_lifespan_runs_sync_then_the_json_fold_then_the_persona_migration_th
     real_migrate = model_migration.migrate_persona_models
     real_touch = PersonaConfig.touch_last_opened
 
-    monkeypatch.setattr(tunables, "sync_file", lambda: (calls.append("sync"), real_sync())[1])
+    monkeypatch.setattr(tunables, "sync_file", lambda **kw: (calls.append("sync"), real_sync(**kw))[1])
     monkeypatch.setattr(tm, "migrate_legacy_json", lambda h, **kw: (calls.append("fold"), real_fold(h, **kw))[1])
     monkeypatch.setattr(model_migration, "migrate_persona_models", lambda h, p: (calls.append("migrate"), real_migrate(h, p))[1])
     monkeypatch.setattr(PersonaConfig, "touch_last_opened", lambda self: (calls.append("touch"), real_touch(self))[1])

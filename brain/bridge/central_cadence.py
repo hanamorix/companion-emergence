@@ -105,7 +105,8 @@ GATED_JOB_ORDER: tuple[str, ...] = (
     "weekly_selftune",
     "finalize",
     "initiate_review",
-    # The hourly database copy (#838 spec 8.3) is last.
+    # The weekly backup zips (#838 spec 7.8, 7.9), then the hourly database copy (#838 spec 8.3), which is last.
+    "weekly_backup",
     "db_copy",
 )
 

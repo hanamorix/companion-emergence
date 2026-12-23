@@ -8,6 +8,8 @@ from brain.maker.maker import Making
 logger = logging.getLogger(__name__)
 
 # base + per-source accent (mirrors the W8 reach_emotion map shape)
+# The x10 fix's test for a waiting making (`brain.memory.pending`) rests on these two tables: it picks one whose largest
+# feeling is below the smallest value here, times the fix's factor (`smallest_making_value`).
 _BASE = {"satisfaction": 0.12, "tenderness": 0.08}
 _SOURCE_ACCENT = {
     "grief": {"tenderness": 0.10},
@@ -20,6 +22,11 @@ _SOURCE_ACCENT = {
 # satisfaction and wonder are words a persona grows, not baseline emotions. One that hasn't grown them feels the
 # closest baseline name instead (#720); one that has keeps her own word.
 _BASELINE_FALLBACK = {"satisfaction": "pride", "wonder": "awe"}
+
+
+def smallest_making_value() -> float:
+    """The smallest feeling value a making is given, on the old small scale."""
+    return min(value for table in (_BASE, *_SOURCE_ACCENT.values()) for value in table.values())
 
 
 def making_emotion_delta(making: Making, *, dominant_source: str | None, engine_scale: bool = False) -> dict[str, float]:

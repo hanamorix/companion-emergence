@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from brain.health.json_io import (
     Recovery,
@@ -31,6 +32,7 @@ from brain.health.json_io import (
     write_json,
     write_jsonl,
 )
+from brain.health.jsonl_nul_repair import keep_damaged_lines
 from brain.utils.atomic_write import fsync_dir, save_with_backup_text
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, list_dir, stat_path
@@ -260,11 +262,28 @@ def write_rolled_to(persona_dir: Path, session_id: str, successor_id: str) -> No
     )
 
 
-def read_rolled_to(persona_dir: Path, session_id: str) -> str | None:
-    """Return the successor sid this session rolled over to, or None if absent/malformed."""
-    data = read_json(_rolled_to_path(persona_dir, session_id), default=dict, expect=dict)
+def read_rolled_to(persona_dir: Path, session_id: str, *, recover: Recovery = Recovery.DEFAULT) -> str | None:
+    """Return the successor sid this session rolled over to, or None if absent/malformed. With ``Recovery.RAISE`` a pointer that
+    is there and cannot be used raises instead."""
+    data = read_json(_rolled_to_path(persona_dir, session_id), default=dict, recover=recover, expect=dict)
     succ = data.get("successor")
     return succ if isinstance(succ, str) and succ else None
+
+
+def successor_chain(persona_dir: Path, session_id: str, *, recover: Recovery = Recovery.DEFAULT) -> Iterator[str]:
+    """The sids ``session_id`` rolled over to, nearest first (the one walk of the ``rolled_to`` pointers).
+
+    A visited set guards a cycle, not a depth cap, so a long legitimate chain is followed to its end (round-6 L-1). Raises
+    ``ValueError`` for a cycle or a pointer naming a sid that fails validation; ``recover`` as in :func:`read_rolled_to`."""
+    visited = {session_id}
+    current = session_id
+    while (nxt := read_rolled_to(persona_dir, current, recover=recover)) is not None:
+        _validate_session_id(nxt)
+        if nxt in visited:
+            raise ValueError(f"cyclic rolled_to chain from {session_id!r}")
+        visited.add(nxt)
+        yield nxt
+        current = nxt
 
 
 def _backoff_path(persona_dir: Path, session_id: str) -> Path:
@@ -315,6 +334,32 @@ def delete_backoff(persona_dir: Path, session_id: str) -> None:
     delete_file(path)
 
 
+class NotNow(NamedTuple):
+    """Why a conversation must not be rewritten, rolled over or deleted now: the persona-relative path of the file or folder at
+    fault, or None for a busy lock."""
+
+    file: str | None
+
+
+def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held: bool = False, lock_held: bool = False) -> int | NotNow:
+    """The call every path makes before it rewrites, rolls over or deletes a conversation's buffer (#838 4.1, 7.8).
+
+    First the daily step for this one conversation puts back what it lost (``daily_copy.run_conversation_copies``); then the
+    buffer's damaged lines are kept aside, the readable records of a damaged line taking its place
+    (``jsonl_nul_repair.keep_damaged_lines``, whose arguments and count these are). ``NotNow`` when something is lost and not
+    put back, or that cannot be told, or the file is busy: the caller then neither rewrites nor deletes. ``marker_held`` and
+    ``lock_held`` name the locks the caller holds for this conversation."""
+    # lazy: that module imports this one
+    from brain.health.daily_copy import run_conversation_copies
+
+    persona_dir = Path(persona_dir)
+    held = run_conversation_copies(persona_dir, only={session_id}, marker_held=marker_held, lock_held=lock_held).held
+    if held:
+        return held.get(session_id) or next(iter(held.values()))
+    kept = keep_damaged_lines(persona_dir, _session_path(persona_dir, session_id), marker_held=marker_held, lock_held=lock_held)
+    return NotNow(None) if kept is None else kept  # None: another holds the marker, or a damaged line arrived meanwhile
+
+
 def rewrite_session_atomic(persona_dir: Path, session_id: str, turns: list[dict]) -> None:
     """Atomically replace the active buffer with ``turns`` (verbatim).
 
@@ -342,14 +387,6 @@ def rewrite_session_atomic(persona_dir: Path, session_id: str, turns: list[dict]
 _ARCHIVE_SEGMENT_MAX_BYTES = 5 * 1024 * 1024
 
 
-def _archive_path(persona_dir: Path, session_id: str) -> Path:
-    """Resolve the LEGACY single-file archive path <persona>/archived_conversations/
-    <session_id>.jsonl. Retained for back-compat: a pre-segmentation archive still
-    reads. New writes roll into ``<session_id>.<NNN>.jsonl`` segments."""
-    _validate_session_id(session_id)
-    return _archived_conversations_dir(persona_dir) / f"{session_id}.jsonl"
-
-
 def _archive_segments(persona_dir: Path, session_id: str) -> list[tuple[int, Path]]:
     """Return existing ``<sid>.<NNN>.jsonl`` segments as (num, path), numeric-sorted."""
     _validate_session_id(session_id)
@@ -365,15 +402,20 @@ def _archive_segments(persona_dir: Path, session_id: str) -> list[tuple[int, Pat
     return out
 
 
-def _archive_read_order(persona_dir: Path, session_id: str) -> list[Path]:
+def archive_files(persona_dir: Path, session_id: str) -> list[Path]:
     """All archive files for a sid in provenance order: the legacy single file (if
-    present, the oldest) then every rolling segment, numeric-ordered."""
-    paths: list[Path] = []
-    legacy = _archive_path(persona_dir, session_id)
-    if legacy.exists():
-        paths.append(legacy)
-    paths.extend(p for _, p in _archive_segments(persona_dir, session_id))
-    return paths
+    present, the oldest: the LEGACY ``<sid>.jsonl``, which a pre-segmentation archive
+    still is) then every rolling segment ``<sid>.<NNN>.jsonl``, numeric-ordered. Reads
+    only: no folder is made (a missing one has no files), and one that cannot be listed
+    raises."""
+    _validate_session_id(session_id)
+    folder = persona_dir / "archived_conversations"
+    ranked: list[tuple[int, str]] = []
+    for name in list_dir(folder):
+        parsed = conversation_file_session(name)
+        if parsed is not None and parsed[0] == session_id:
+            ranked.append((parsed[1], name))
+    return [folder / name for _rank, name in sorted(ranked)]
 
 
 def append_archive(persona_dir: Path, session_id: str, records: list[dict]) -> int:
@@ -424,7 +466,7 @@ def read_archive(persona_dir: Path, session_id: str) -> list[dict]:
     provenance order, skipping corrupt lines (tolerates a torn trailing line / a
     zero-length trailing segment left by a crash mid-roll)."""
     out: list[dict] = []
-    for p in _archive_read_order(persona_dir, session_id):
+    for p in archive_files(persona_dir, session_id):
         out.extend(read_jsonl(p, recover=Recovery.RAISE))
     return out
 
@@ -483,7 +525,7 @@ def _latest_user_ts_in_active_files(persona_dir: Path) -> datetime | None:
 def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> datetime | None:
     """The latest user ``ts`` of one archived session: its files from the last backwards, stopping at the first that holds one."""
     try:
-        files = _archive_read_order(persona_dir, session_id)
+        files = archive_files(persona_dir, session_id)
     except OSError:
         warn_throttled(
             logger, "last_user_turn_ts:unlistable_session", "last_user_turn_ts: the archived files of session %s cannot be listed",
@@ -497,8 +539,8 @@ def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> da
     return None
 
 
-def _archived_file_session(name: str) -> tuple[str, int] | None:
-    """The session id and rank of an archived conversation file's name, or None for any other name.
+def conversation_file_session(name: str) -> tuple[str, int] | None:
+    """The session id and rank of a conversation file's name (a buffer's ``<sid>.jsonl`` has rank -1), or None for any other name.
 
     ``<sid>.jsonl`` is the legacy single file (rank -1, before every segment); ``<sid>.<NNN>.jsonl`` is segment NNN. A session id
     holds no dot, so the first dot ends it."""
@@ -529,7 +571,7 @@ def archived_files_written_since(persona_dir: Path, since: datetime) -> list[Pat
     since_ns = (since - _EPOCH) // timedelta(microseconds=1) * 1000
     out: list[Path] = []
     for name in names:
-        if _archived_file_session(name) is None:
+        if conversation_file_session(name) is None:
             continue
         try:
             stat = stat_path(folder / name)
@@ -557,7 +599,7 @@ def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> date
     # Each session's last file is read off this one listing: its largest numbered segment, else the legacy file.
     last_file: dict[str, tuple[int, str]] = {}
     for name in names:
-        parsed = _archived_file_session(name)
+        parsed = conversation_file_session(name)
         if parsed is None:
             continue
         session_id, rank = parsed

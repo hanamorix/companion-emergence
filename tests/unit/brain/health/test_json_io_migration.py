@@ -173,15 +173,16 @@ def test_bc15_an_append_between_a_rewriters_read_and_replace_is_not_lost(tmp_pat
         )
     target = emit.read_candidates(tmp_path)[0].candidate_id
     started, finish = threading.Event(), threading.Event()
-    real = emit.read_candidates
+    real = emit.iter_jsonl_raw
 
-    def slow_read(pd):
-        out = real(pd)
-        started.set()
-        finish.wait()
+    def slow_read(path, **kwargs):
+        out = list(real(path, **kwargs))
+        if not started.is_set():  # the remover's read only
+            started.set()
+            finish.wait()
         return out
 
-    emit.read_candidates = slow_read
+    emit.iter_jsonl_raw = slow_read
     threads: list[threading.Thread] = []
     try:
         remover = threading.Thread(target=emit.remove_candidate, args=(tmp_path, target))
@@ -201,9 +202,9 @@ def test_bc15_an_append_between_a_rewriters_read_and_replace_is_not_lost(tmp_pat
     finally:
         finish.set()  # whatever assert ended the test early, no thread stays parked on the gate
         finish_threads(*threads)
-        emit.read_candidates = real
-    ids = {c.source_id for c in real(tmp_path)}
-    assert "late" in ids and target not in {c.candidate_id for c in real(tmp_path)}
+        emit.iter_jsonl_raw = real
+    kept = emit.read_candidates(tmp_path)
+    assert "late" in {c.source_id for c in kept} and target not in {c.candidate_id for c in kept}
 
 
 def test_bc17_the_new_sidecars_are_ignored_by_the_sweep_and_the_walker(tmp_path: Path) -> None:

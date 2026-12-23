@@ -16,6 +16,7 @@ outcomes) is the code under test, not a proxy.
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -45,6 +46,7 @@ INTERVAL_JOBS: dict[str, tuple[str, float]] = {
     "weekly_selftune": (dev_constants.JUDGE_TUNE_CADENCE_FILE, 7 * 86400.0),
     "finalize": ("finalize_cadence.json", 3600.0),
     "initiate_review": ("initiate_review_cadence.json", 900.0),
+    "weekly_backup": (dev_constants.WEEKLY_BACKUP_CADENCE_FILE, 7 * 86400.0),
     "db_copy": ("db_copy_cadence.json", 3600.0),
 }
 NO_INTERVAL_JOBS = (
@@ -116,6 +118,7 @@ def _real_jobs(persona_dir: Path, **overrides) -> list[GatedJob]:
         "interest_sweep_interval_s": INTERVAL_JOBS["interest_sweep"][1],
         "judge_selftune_interval_s": INTERVAL_JOBS["weekly_selftune"][1],
         "clustering_interval_s": INTERVAL_JOBS["clustering"][1],
+        "weekly_backup_interval_s": INTERVAL_JOBS["weekly_backup"][1],
         "db_copy_interval_s": INTERVAL_JOBS["db_copy"][1],
         "intensity_drivers": lambda: None,
         "tick_stats": {"closed_sessions": 0, "pruned_empty_sessions": 0},
@@ -268,6 +271,7 @@ def stubs(monkeypatch):
     monkeypatch.setattr(supervisor, "_run_judge_selftune_tick", rec("weekly_selftune"))
     monkeypatch.setattr(supervisor, "_run_finalize_tick", rec("finalize"))
     monkeypatch.setattr(supervisor, "_run_initiate_review_tick", rec("initiate_review"))
+    monkeypatch.setattr(supervisor.weekly_backup, "run_weekly_backups", rec("weekly_backup"))
     monkeypatch.setattr(supervisor.db_copy, "copy_databases", rec("db_copy", True))
     # #523: the extraction backfill job stays real down to its one-chunk leaf.
     monkeypatch.setattr(supervisor.extraction_backfill, "has_work", lambda _pd: work["extraction_backfill"])
@@ -300,14 +304,14 @@ def _fake_jobs(names, log, *, due=True):
 # ---------------------------------------------------------------------------
 
 
-def test_job_table_is_the_22_gated_jobs_in_the_s55_order(tmp_path):
+def test_job_table_is_the_23_gated_jobs_in_the_s55_order(tmp_path):
     names = [j.name for j in _real_jobs(_persona(tmp_path))]
     assert names == list(GATED_JOB_ORDER)
     # #523: the extraction backfill joined after the recall diagnostics flush; #591: the research recovery after the session
     # snapshot/prune; Engine 6 (#584): the emotion recovery rebuild runs first; #747: the emotion backfill job is gone;
     # #650 finding 5: pass 2 is not a job (its own short-lived thread per reply)
-    assert len(names) == 22
-    assert names[-1] == "db_copy"  # #838 spec 8.3: the hourly database copy has the last slot
+    assert len(names) == 23
+    assert names[-2:] == ["weekly_backup", "db_copy"]  # #838 7.9, 8.3: the weekly backup is before the hourly copy, which is last
     assert names[0] == "emotion_recovery_rebuild"
     # S85 (revised): the two floor-bootstrap RETRY jobs follow embedding backfill;
     # name-recall fix S100: the stuck-width re-measure follows them, and S164's
@@ -372,7 +376,7 @@ def test_c15a_all_17_due_run_in_s55_order_real_table(tmp_path, stubs):
 
 
 # The loop asks is-chat-idle in one place before every job (no per-job branch), so the first and second job, one in
-# the middle and the last stand for all 23; the real-table test below pins the calibration boundary.
+# the middle and the last stand for all of them; the real-table test below pins the calibration boundary.
 @pytest.mark.parametrize("j", [0, 1, len(GATED_JOB_ORDER) // 2, len(GATED_JOB_ORDER) - 1])
 def test_c15a_idle_flip_before_job_j_stops_the_sequence_at_j(tmp_path, j):
     log: list[str] = []
@@ -428,6 +432,29 @@ def test_the_emotion_recovery_job_is_due_while_the_engine_needs_recovery_and_map
     assert [call for call in emotion_engine_stub.recorded_calls if call[0] == "recovery_rebuild"] == [("recovery_rebuild",)]
     monkeypatch.setattr(supervisor.emotion_engine, "recovery_job_run", lambda _pd: False)
     assert job.run() is JobOutcome.SKIPPED
+
+
+@pytest.mark.parametrize(("stopping", "outcome"), [(False, JobOutcome.COMPLETED), (True, JobOutcome.PAUSED)])
+def test_a_weekly_backup_run_the_app_stops_is_not_counted_as_done(tmp_path, monkeypatch, stopping, outcome):
+    monkeypatch.setattr(supervisor.weekly_backup, "run_weekly_backups", lambda _pd, _should_stop: None)
+    job = next(j for j in _real_jobs(_persona(tmp_path), should_stop=lambda: stopping) if j.name == "weekly_backup")
+
+    assert job.run() is outcome
+
+
+@pytest.mark.parametrize("upload", ["wrong-content", "cannot-be-read"])
+def test_an_upload_left_out_does_not_keep_the_weekly_backup_due(tmp_path, upload):
+    persona_dir = _persona(tmp_path)
+    target = persona_dir / "files" / hashlib.sha256(b"what was stored").hexdigest()
+    target.parent.mkdir()
+    if upload == "wrong-content":
+        target.write_bytes(b"not what was stored")
+    else:
+        target.mkdir()  # a folder in the file's place cannot be read
+    job = next(j for j in _real_jobs(persona_dir, should_stop=lambda: False) if j.name == "weekly_backup")
+
+    assert job.run() is JobOutcome.COMPLETED
+    assert target.name in (persona_dir / dev_constants.HEARTBEAT_LOG_NAME).read_text()  # it was tried, and reported
 
 
 def test_c15a_idle_flip_real_table_stops_before_calibration(tmp_path, stubs):

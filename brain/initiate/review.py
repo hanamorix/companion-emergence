@@ -6,8 +6,16 @@ Per tick:
   1. Read up to cap_per_tick candidates from initiate_candidates.jsonl
   2. For each: run three-prompt pipeline (subject -> tone -> decision)
   3. If decision is a send, check the cost-cap gate
-  4. Write audit row (decision + gate result)
-  5. Remove the candidate from the queue (whether sent, held, or errored)
+  4. For a send: remove the candidate from the queue, then write the audit row,
+     then send. Otherwise (held, dropped, errored): write the row, then remove it
+
+A send takes the candidate out of the queue BEFORE its audit row is written and
+before it is sent (#838 B24): an entry that cannot be taken out is not sent, and
+a filtered one is written to the draft space only once it is out. An entry that
+cannot be taken out ends the tick: the next one would meet the same fault after
+the same model calls. Accepted edge (P4): an app that stops in the moment after
+taking an entry out loses that outreach (a voice proposal included), or that
+line of the draft space.
 
 Fault isolation: a per-candidate exception is logged + recorded as
 decision="error"; the candidate is removed (not requeued) so the queue
@@ -29,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import prompt_strings
+from brain.health.report import report_io_fault
 from brain.initiate.adaptive import detect_drift
 from brain.initiate.audit import (
     append_audit_row,
@@ -44,7 +53,13 @@ from brain.initiate.compose import (
     compose_subject,
     compose_tone,
 )
-from brain.initiate.emit import read_candidates, remove_candidate
+from brain.initiate.emit import (
+    queue_key,
+    read_candidates,
+    remove_candidate,
+    take_in_leftover_candidates,
+    waits_on_a_leftover,
+)
 from brain.initiate.gates import check_send_allowed
 from brain.initiate.memory import write_initiate_memory
 from brain.initiate.reflection import (
@@ -109,8 +124,10 @@ def _process_one_candidate(
     user_name: str = "my user",
     companion_name: str,
     user_presence: UserPresence | None = None,
-) -> None:
+) -> bool:
     """Run the three-prompt pipeline on a single candidate, write audit, remove.
+
+    True when the candidate could not be taken out of the queue, so the tick stops.
 
     Two routes by ``candidate.kind``:
 
@@ -238,8 +255,7 @@ def _process_one_candidate(
             delivery=None,
         )
         append_audit_row(persona_dir, row)
-        remove_candidate(persona_dir, candidate.candidate_id)
-        return
+        return not remove_candidate(persona_dir, candidate.candidate_id)
 
     final_decision = decision_result.decision
     final_reasoning = decision_result.reasoning
@@ -274,15 +290,13 @@ def _process_one_candidate(
         delivery=None,
         diff=diff_payload,
     )
-    append_audit_row(persona_dir, row)
 
     if final_decision in ("send_notify", "send_quiet"):
-        update_audit_state(
-            persona_dir,
-            audit_id=audit_id,
-            new_state="delivered",
-            at=now.isoformat(),
-        )
+        # B24: out of the queue first, so it cannot be sent again; no row for a send that will not happen (the daily
+        # limits and the pause between sends count the rows).
+        if not remove_candidate(persona_dir, candidate.candidate_id):
+            return True
+        _record_send(persona_dir, row, at=now.isoformat())
 
         # Bridge event-bus publish — wakes the renderer's banner pipeline.
         # The ChatPanel listens for `initiate_delivered` and surfaces the
@@ -347,8 +361,23 @@ def _process_one_candidate(
                 store.close()
         except Exception:
             logger.exception("initiate memory write failed for audit %s", audit_id)
+        return False
 
-    remove_candidate(persona_dir, candidate.candidate_id)
+    append_audit_row(persona_dir, row)
+    return not remove_candidate(persona_dir, candidate.candidate_id)
+
+
+def _record_send(persona_dir: Path, row: AuditRow, *, at: str) -> None:
+    """Write the audit row of a send and mark it delivered. The entry is already out of the queue, so a fault here is
+    reported and never raised: the send goes on (#838 B24)."""
+    try:
+        if not append_audit_row(persona_dir, row):
+            raise OSError("its audit row could not be written")
+        if not update_audit_state(persona_dir, audit_id=row.audit_id, new_state="delivered", at=at):
+            raise OSError("its audit row could not be marked as delivered")
+    except Exception as exc:  # noqa: BLE001 - nothing here may stop the send
+        logger.warning("initiate audit %s: %s", row.audit_id, exc, exc_info=True)
+        report_io_fault(persona_dir, persona_dir / "initiate_audit.jsonl", exc, note="the outreach is sent all the same")
 
 
 def run_initiate_review_tick(
@@ -380,9 +409,15 @@ def run_initiate_review_tick(
     processing does not block the others.
     """
     now = now or datetime.now(UTC)
+    # Before anything reads the queue: files set aside because they could not be read come back in (#838 2.3).
+    held = take_in_leftover_candidates(persona_dir)
     run_calibration_closer_tick(persona_dir, now=now)
     run_resonance_tick(persona_dir, now=now, is_rest_state=is_rest_state)
-    candidates = read_candidates(persona_dir)[:cap_per_tick]
+    candidates = [
+        c
+        for c in read_candidates(persona_dir)
+        if queue_key(c) not in held and not waits_on_a_leftover(persona_dir, c)
+    ][:cap_per_tick]
 
     if not candidates:
         return
@@ -481,16 +516,24 @@ def run_initiate_review_tick(
                     if cli_throttle.should_yield():  # #533 S20: chat began during D; compose nothing this tick
                         return
                     for c in candidates:
-                        _process_one_candidate(
-                            persona_dir,
-                            c,
-                            provider=provider,
-                            voice_template=voice_template,
-                            now=now,
-                            user_name=user_name,
-                            companion_name=companion_name,
-                            user_presence=user_presence,
-                        )
+                        try:
+                            stuck = _process_one_candidate(
+                                persona_dir,
+                                c,
+                                provider=provider,
+                                voice_template=voice_template,
+                                now=now,
+                                user_name=user_name,
+                                companion_name=companion_name,
+                                user_presence=user_presence,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "initiate review tick: unrecoverable error on candidate %s", c.candidate_id
+                            )
+                            continue
+                        if stuck:
+                            return
                     return
                 # Fewer than 3 consecutive failures — passthrough retry.
                 return
@@ -505,8 +548,9 @@ def run_initiate_review_tick(
                         reason="rate_limit — D could not review this tick",
                         confidence="high",
                     )
+                    if not remove_candidate(persona_dir, c.candidate_id):
+                        return  # B24: not out, so no draft line: it would be written again at every tick
                     demote_to_draft_space(persona_dir, candidate=c, decision=synthetic, now=now)
-                    remove_candidate(persona_dir, c.candidate_id)
                 return
             if dcall.failure_type == "malformed_json":
                 # Promote all — fall through to composition loop below.
@@ -537,8 +581,9 @@ def run_initiate_review_tick(
                 decided_indices.add(idx)
                 c = candidates[idx]
                 if d.decision == "filter":
+                    if not remove_candidate(persona_dir, c.candidate_id):
+                        return  # B24: not out, so no draft line
                     demote_to_draft_space(persona_dir, candidate=c, decision=d, now=now)
-                    remove_candidate(persona_dir, c.candidate_id)
                 else:
                     promote_ids.add(c.candidate_id)
             # Any candidate not covered by a D decision is promoted (safe default).
@@ -555,7 +600,7 @@ def run_initiate_review_tick(
             if candidate.candidate_id not in promote_ids:
                 continue
             try:
-                _process_one_candidate(
+                if _process_one_candidate(
                     persona_dir,
                     candidate,
                     provider=provider,
@@ -564,7 +609,8 @@ def run_initiate_review_tick(
                     user_name=user_name,
                     companion_name=companion_name,
                     user_presence=user_presence,
-                )
+                ):
+                    return
             except Exception:
                 logger.exception(
                     "initiate review tick: unrecoverable error on candidate %s",

@@ -81,6 +81,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. A damaged current file is set aside under `persona_dir`'s `damaged_files/` instead of being rotated, so pass `persona_dir`. |
 | `parse_json_bytes`, `decode_text`, `BadContentError` (class) | brain/utils/atomic_write.py | The parse-only tests of a damaged file: a JSON file's bytes to its value, a text file's bytes to text with no NUL; the error says which kind (`encoding`, `empty`, `malformed`). `json_io`'s readers and the save's check use them. |
 | `save_bytes_atomic` | brain/utils/atomic_write.py:334 | Atomic raw-bytes save: unique temp in the same directory, optional mode and fsync, one retried replace; the .bak1..N chain of `save_with_backup_text` on request (`keep_backups`, `backup_count`, `backup_mode`), none by default. With a chain, pass `damage_of` (a check of the file's own kind) and `persona_dir`: a damaged current file is set aside instead of rotated. |
+| `copy_synced` | brain/utils/atomic_write.py | Copy a file, fsynced, to the caller's own temp name, for a caller that then changes and publishes the copy; with `should_stop` it copies in pieces, and a stop between two removes the copy. |
 | `save_blob_once` | brain/utils/atomic_write.py:368 | Write a content-addressed blob once; an existing target is skipped only when the required `on_existing(target)` check says its bytes hash to its name, and a concurrent writer of the same content is tolerated. Call it through `blob_repair.save_blob_checked` (used by images and file_store). |
 | `move_aside` | brain/utils/damaged_files.py | The one mover into `damaged_files/<stamp>/`: one atomic rename of a damaged file (a corrupt backup, a damaged blob, a damaged database set via `sqlite_open.move_database_aside`) to `kept_aside_path`, a taken name gets `-<n>`; the caller has run `keep_aside_decision` first. |
 | `link_aside` | brain/utils/damaged_files.py | The one linker into `damaged_files/<stamp>/`: keeps a file's bytes by a hard link (a copy with times and mode where links are unsupported) WITHOUT moving it, so the live path is never absent; a taken name gets `-<n>`; `FileNotFoundError` for a vanished file. |
@@ -164,6 +165,19 @@ The one writer of a persona's alarm log, `heartbeats.log.jsonl` (name: `dev_cons
 | `report_row` | brain/health/report.py | Append one row to the alarm log at a given path through `append_jsonl`; with a `failure_key` a repeating failure is written once per interval per process; an illegal (kind, action) pair is warned about and written. |
 | `report_anomaly` | brain/health/report.py | Write a `BrainAnomaly` as a row of a persona folder's alarm log; a repair passes no `failure_of`, a failure passes its file's path and is throttled per kind and file; never raises into a repair. |
 | `report_io_fault` | brain/health/report.py | The one builder of the `io_fault` row of a file that could not be read or moved (throttled per file; the detail cut to json_io's anomaly cap; named by `path.name` or by the `file` the caller gives, a database by its persona-relative path); never raises. |
+| `reporting_io_fault` | brain/health/report.py | Context manager around a plain read or write of a saved file: an `OSError` inside it is reported with `report_io_fault` and raised again (a missing file is not reported). |
+
+### `brain/health/unreadable.py` and `brain/utils/unreadable_marks.py`
+
+A file whose bytes cannot be read is noted by whoever meets the fault and dealt with at the next maintenance pass, by its class.
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `note`, `noted`, `forget` | brain/utils/unreadable_marks.py | This process's set of files that could not be read: a reader notes, the maintenance pass takes. `json_io`'s readers and `report_io_fault` note already. |
+| `classify`, `FileClass` (class) | brain/health/unreadable.py | The one list of what each saved file is (data that would be lost, restorable, rebuildable, left alone): class a new saved-file kind here. |
+| `read_fault` | brain/health/unreadable.py | One read of a whole file (a database through SQLite): None when it reads or is gone, else the error. |
+| `move_queue_aside` | brain/health/unreadable.py | Rename a queue's files beside themselves when one cannot be read, so that work goes on with a fresh one; the caller holds the queue's lock. |
+| `queue_leftovers`, `leftover_path` | brain/health/unreadable.py | The set-aside files of a queue, by tag, and the name one gets. |
 
 ### `brain/health/parse_failures.py`
 

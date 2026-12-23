@@ -42,6 +42,7 @@ from brain.dev_constants import MONOLOGUE_MERGE_TYPES
 from brain.emotion import engine
 from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import append_jsonl
+from brain.health.report import report_io_fault
 from brain.ingest.emotion_tagger import EmotionTagger, make_emotion_tagger, tag_if_feelingless
 from brain.memory import embeddings as embeddings_mod
 from brain.memory.embedding_matrix import build_embedding_matrix
@@ -273,7 +274,8 @@ def run_consolidation(
     processing file until each item is settled), and an item whose work raises is
     requeued (the failure depends on the store or filesystem; the pass then ends and
     the rest wait for the next run), quarantined in ``consolidation_quarantine.jsonl``
-    (it would fail the same way again), or left alone (already saved). A deferred
+    (it would fail the same way again; if that file cannot be written, the item waits and the run goes on), or left
+    alone (already saved). A deferred
     Claude call (expired login) means "not now": nothing is promoted unclassified, the
     item and the rest stay for the next run. A run killed midway is recovered by the
     next one. A classifier reply with no usable verdict quarantines the candidate (with
@@ -346,7 +348,7 @@ def _run_locked(
     pending = PendingQueue(persona_dir)
     # Claimed, not drained: the batch stays in a processing file until each item is settled, so an exception or a kill
     # during the slow per-item work below cannot lose it (#459).
-    claim = pending.claim()
+    claim = pending.claim(store)
     batch = claim.entries
 
     # Change 3: split out existing-memory re-appraise items BEFORE the normal
@@ -523,8 +525,9 @@ def _settle_failed_item(
 ) -> bool:
     """Decide what happens to an item whose work raised. Returns True to END the pass. Total: never raises.
 
-    If settling itself fails (the quarantine file cannot be written, the requeue fails, anything), the entry is left
-    UNSETTLED, so it stays in the processing file and the next run retries it; one ERROR says so, and the pass ends.
+    An item that cannot be written to the quarantine file is left unsettled, reported, and the pass goes on. If settling
+    fails in any other way (the requeue fails, anything), the entry is left UNSETTLED too, so it stays in the processing
+    file and the next run retries it; one ERROR says so, and the pass ends.
     """
     try:
         return _settle_failed_item_inner(store, pending, persona_dir, claim, entry, cand, stage, exc, result, detail)
@@ -568,7 +571,18 @@ def _settle_failed_item_inner(
             existing = probe[1]
     scope = "item" if existing is not None else settle_scope(exc, store)
     if scope == "item":
-        _quarantine(persona_dir, entry, stage, exc, existing)
+        try:
+            _quarantine(persona_dir, entry, stage, exc, existing)
+        except OSError as write_exc:
+            # #838 B22: only this item waits. It stays unsettled, so the batch is not closed and the next run takes it again
+            # (accepted edge, P4: it is judged again at each run while the quarantine file cannot be written); the items
+            # behind it are dealt with now.
+            report_io_fault(persona_dir, persona_dir / _QUARANTINE_FILENAME, write_exc)
+            logger.error(
+                "consolidation gate: %s could not be set aside (%s: %s), after %s: %s; it stays for the next run",
+                label, type(write_exc).__name__, write_exc, type(exc).__name__, str(exc)[:200],
+            )
+            return False
         logger.error(
             "consolidation gate: %s quarantined (%s: %s)", label, type(exc).__name__, str(exc)[:200], exc_info=exc
         )

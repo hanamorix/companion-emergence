@@ -182,6 +182,11 @@ CHANGE_LOG_CLEAR_SLICE_S: float = 0.1
 DAMAGED_BLOB_MOVE_LOCK_NAME: str = "damaged_blob.move"
 RECOVER_BACKUP_PREFIX: str = "recover-backup-"
 BACKUPS_DIRNAME: str = "backups"
+# The two zips inside it (#838 7.8, 7.9) and the weekly job that fills them (`brain.health.weekly_backup`).
+CONVERSATIONS_BACKUP_ZIP: str = "conversations.zip"
+UPLOADS_BACKUP_ZIP: str = "uploads.zip"
+WEEKLY_BACKUP_CADENCE_FILE: str = "weekly_backup_cadence.json"
+BACKUP_ZIP_INTERVAL_HOURS: float = 168.0
 # The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
 # A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).
 DATABASE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-journal", "-wal", "-shm")
@@ -206,9 +211,10 @@ BACKUP_COPIES: int = 3
 # the one-time fix (`brain/emotion/nudge_scale_fix.py`) multiplies the feelings, the score and the
 # peak of those rows by the factor, but only for a row whose stored peak and every stored feeling are below the threshold (a
 # row with any value of 1 or more is not multiplied; a negative value is held to 0.0 first). It also multiplies the `making`
-# candidates still waiting in the pending queue the same way. No row or candidate carries a marker: the fix's progress is one
-# number in `memories.db`'s `PRAGMA user_version` (rows done, then queue step started), so a start-up that fails part way
-# and is run again never multiplies twice. The list comes from a survey of every
+# candidates still waiting in the pending queue, where the limit is not the threshold but the maker's smallest value times the
+# factor (`brain.memory.pending`), and where the gate's claim tests them again. No row or candidate carries a marker: the
+# fix's progress is one number in `memories.db`'s `PRAGMA user_version` (rows done, then queue step started), so a start-up
+# that fails part way and is run again never multiplies twice. The list comes from a survey of every
 # writer of feelings in `brain/`; `tests/unit/brain/emotion/test_nudge_scale_types.py` drives each known writer against it.
 # They are separate named constants on purpose: the factor is the scale change itself, not the engine's value cap
 # (`EMOTION_VALUE_CAP`); "below 1" is the owner's rule for what counts as a small row; the two progress numbers are a stored

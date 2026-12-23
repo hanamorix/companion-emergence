@@ -7,7 +7,9 @@ and :class:`CheckedReader` (the stream the ``read_file`` tool already reads).
 
 A damaged blob is MOVED aside, not linked: renamed into ``damaged_files/<stamp>/<path relative to the persona folder>`` with the
 shared mover (``damaged_files.move_aside``), so its live path is empty and a later read finds a missing file and does not rehash it;
-one ``blob_mismatch`` / ``blob_moved_aside`` row is written (spec 6.1, not throttled). The root decision (spec 5.1, build answer B3 Q3)
+one ``blob_mismatch`` / ``blob_moved_aside`` row is written (spec 6.1, not throttled). Then the member of ``backups/uploads.zip``
+with that path, when there is one and it hashes to the name, is written back (``blob_put_back``, spec 9.2); with no such member
+the blob counts as missing until the same content is stored again. The root decision (spec 5.1, build answer B3 Q3)
 runs first: only a persona folder that holds the blob keeps anything aside; any other outcome leaves the blob where it is and
 unreadable to the caller, reported in the app's log only. A blob that cannot be read, or cannot be moved, is an I/O fault: one
 throttled ``io_fault`` row per file, and the live file is left as it was.
@@ -23,8 +25,6 @@ Accepted edges (#838 9.2, P4):
   "set aside": both harmless and rare.
 - [#838 s17 E2] Every save of content that is already stored (an upload of the same image twice, ``read_file`` of a file outside the
   store) now reads and hashes the existing blob once: the spec's check of an existing target (9.2).
-- [#838 s17 E3] Nothing is put back from ``backups/uploads.zip``: the uploads backup is steps 29 and 30, and 9.2 says a blob counts
-  as missing until it exists.
 - [#838 s17 E4] A blob the ``read_file`` tool recognises by identity (a ``files/`` folder that is a symlink out of the persona folder,
   a persona folder spelled in another case on a case-insensitive volume) but the root decision does not is refused and left where it is.
 - [#838 s17 E5] A rename that fails leaves the empty ``damaged_files/<stamp>/`` folders the path function made; the reaper deletes
@@ -55,10 +55,16 @@ from pathlib import Path
 from typing import BinaryIO, NamedTuple
 
 from brain import dev_constants
-from brain.health.anomaly import BrainAnomaly
+from brain.health.anomaly import AnomalyAction, BrainAnomaly
+from brain.health.backup_zip import read_member
 from brain.health.report import report_anomaly, report_io_fault
 from brain.utils.atomic_write import save_blob_once
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
+from brain.utils.damaged_files import (
+    KeepAside,
+    keep_aside_decision,
+    move_aside,
+    relative_to_persona,
+)
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import handle_key, open_read, read_bytes_stat, stat_path
 from brain.utils.log_throttle import warn_throttled
@@ -185,8 +191,9 @@ class CheckedReader:
 
 
 def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -> bool:
-    """Keep the damaged blob ``path`` (judged ``checked``) aside for the persona folder ``persona_dir``; True when its live path no
-    longer holds the damaged bytes (moved, already gone, or replaced by a copy that now checks out).
+    """Keep the damaged blob ``path`` (judged ``checked``) aside for the persona folder ``persona_dir``, then put it back from the
+    uploads zip when that holds it; True when its live path no longer holds the damaged bytes (moved, put back, already gone, or
+    replaced by a copy that now checks out).
 
     Order: the root decision (``keep_aside_decision``) first: any outcome but ``PERSONA`` moves nothing, logs once in the app's log
     and returns False. If the live file's stat key is no longer the one judged (a writer stored the content since), it is checked
@@ -221,23 +228,50 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
                     return False
             stamp = _filename_safe_timestamp(datetime.now(UTC))
             kept = move_aside(path, persona_dir, stamp)
+            put_back = _put_back_from_zip(persona_dir, path)
     except FileNotFoundError:
         return True
     except OSError as exc:
         report_io_fault(persona_dir, path, exc)
         return False
+    kept_as = kept.relative_to(persona_dir).as_posix()
+    _report_mismatch(persona_dir, path, "blob_moved_aside", kept_as, "the sha256 of the bytes does not match the name")
+    if put_back:
+        _report_mismatch(persona_dir, path, "blob_put_back", kept_as, "the stored file is written back from the uploads backup")
+    return True
+
+
+def _report_mismatch(persona_dir: Path, path: Path, action: AnomalyAction, kept_as: str, detail: str) -> None:
     report_anomaly(
         persona_dir,
         BrainAnomaly(
             timestamp=datetime.now(UTC),
             file=path.name,
             kind="blob_mismatch",
-            action="blob_moved_aside",
-            quarantine_path=kept.relative_to(persona_dir).as_posix(),
+            action=action,
+            quarantine_path=kept_as,
             likely_cause="unknown",
-            detail="the sha256 of the bytes does not match the name",
+            detail=detail,
         ),
     )
+
+
+def _put_back_from_zip(persona_dir: Path, path: Path) -> bool:
+    """Write the blob ``path`` (moved aside) back from ``backups/uploads.zip``; True when its member hashed to the name and is
+    written. A zip or a write that fails is an ``io_fault`` row, and the blob stays missing."""
+    zip_path = persona_dir / dev_constants.BACKUPS_DIRNAME / dev_constants.UPLOADS_BACKUP_ZIP
+    try:
+        data = read_member(
+            zip_path,
+            relative_to_persona(persona_dir, path).as_posix(),
+            check=lambda member: hashlib.sha256(member).hexdigest() == name_sha(path),
+        )
+        if data is None:
+            return False
+        save_blob_once(path, data, on_existing=lambda _target: True)  # a writer stored this content since the move: left
+    except OSError as exc:
+        report_io_fault(persona_dir, zip_path, exc)
+        return False
     return True
 
 

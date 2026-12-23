@@ -25,7 +25,7 @@ STOPPING_DATABASES = frozenset(
         "crystallizations.db",
         *WORKS_DB_RELATIVE_PATHS,
         "kindled_link/kindled_link.db",
-        "known_names.db",
+        dev_constants.KNOWN_NAMES_DB_FILENAME,
     }
 )
 # The databases that can be rebuilt: damage in one refuses its opens and stops nothing (spec 2.3, 8.5, S79).

@@ -42,6 +42,7 @@ from brain.engines.research import ResearchFire, ResearchLog, build_research_mem
 from brain.engines.research_notes import notes_path
 from brain.engines.research_session import parse_session_output
 from brain.health.json_io import Recovery, append_jsonl, read_json, read_jsonl, write_json
+from brain.health.report import reporting_io_fault
 from brain.memory.pending import PendingQueue, route_write
 from brain.memory.store import MemoryStore
 from brain.utils.atomic_write import save_with_backup_text
@@ -119,7 +120,8 @@ def _recoverable_blocks(persona_dir: Path, interest_id: str) -> dict[str, list[s
     path = notes_path(persona_dir, interest_id)
     if not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8")
+    with reporting_io_fault(persona_dir, path):
+        text = path.read_text(encoding="utf-8")
     headers = list(_HEADER.finditer(text))
     found: dict[str, list[str]] = {}
     for n, header in enumerate(headers):

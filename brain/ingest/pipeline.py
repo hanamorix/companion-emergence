@@ -33,12 +33,15 @@ from pathlib import Path
 from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider
 from brain.health.json_io import append_jsonl
+from brain.health.report import reporting_io_fault
 from brain.ingest.buffer import (
+    NotNow,
     archive_once,
     delete_backoff,
     delete_cursor,
     delete_session_buffer,
     extract_lock_path,
+    keep_damaged_turns_aside,
     list_active_sessions,
     read_backoff,
     read_cursor,
@@ -155,8 +158,11 @@ def poison_unextracted_span(persona_dir: Path, session_id: str) -> int | None:
             assistant_name=persona_dir.name,
         )[0]
         poison_dir = persona_dir / "active_conversations" / "poison"
-        poison_dir.mkdir(parents=True, exist_ok=True)
-        append_jsonl(poison_dir / f"{session_id}.span.jsonl", list(failing.turns), fsync=True)
+        poison_path = poison_dir / f"{session_id}.span.jsonl"
+        # Reported and noted (#838 6.1, B22): the maintenance pass reads a noted file again and starts it anew.
+        with reporting_io_fault(persona_dir, poison_path):
+            poison_dir.mkdir(parents=True, exist_ok=True)
+            append_jsonl(poison_path, list(failing.turns), fsync=True)
         if failing.cursor_ts:
             write_cursor(persona_dir, session_id, failing.cursor_ts)
         delete_backoff(persona_dir, session_id)
@@ -479,14 +485,16 @@ def _close_session_locked(
     check, the archive, a confirming re-read and the removal run under the buffer's append lock (``session_append_lock``),
     so an ``ingest_turn`` row cannot land between the check and the removal. A buffer that a writer without that lock
     (compaction's rewrite) changed during the archive write is kept (``conversation_close_changed_during_archive``, the report
-    does not reach the end) and the retry archives it again. An unparseable line is skipped by the buffer reader and is
-    dropped with the file, as compaction and the rollover drop it.
+    does not reach the end) and the retry archives it again. A damaged line is kept aside before the buffer is read to be
+    removed (#838 4.1); while that cannot be done the buffer stays and the report does not reach the end.
 
     ``config`` knobs: see ``run_chunk_stages``.
     """
     cfg = config or {}
     report = IngestReport(session_id=session_id)
 
+    if isinstance(keep_damaged_turns_aside(persona_dir, session_id), NotNow):
+        return report
     cursor = read_cursor(persona_dir, session_id)
     turns = [t for t in read_session_after(persona_dir, session_id, cursor) if t.get("speaker") != "summary"]
     if turns:
@@ -533,6 +541,10 @@ def _close_session_locked(
     # The buffer's append lock (the one ``ingest_turn`` takes) is held from the late-rows check to the removal, so a row an
     # appender adds in between waits and cannot be removed unseen; it lands in a freshly created buffer afterwards.
     with session_append_lock(persona_dir, session_id):
+        # Before the late-rows read, so that a row put back here that the pass never saw keeps the buffer.
+        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, lock_held=True), NotNow):
+            report.reached_end = False
+            return report
         # The pass took one or more model calls; a row persisted meanwhile is after the cursor and was never
         # extracted. The rows the pass itself extracted are excluded by identity, so a failed cursor write cannot hold a buffer.
         seen = {_row_key(t) for t in turns}
@@ -699,13 +711,19 @@ def _extract_session_snapshot_locked(
 
 
 def _delete_ghost_buffer(persona_dir: Path, session_id: str) -> None:
-    """Remove a buffer a sweep read as empty, unless a turn landed since that read.
+    """Remove a buffer a sweep read as empty, when it is really empty and its daily copy holds nothing it lost (#838 4.1, 7.8).
 
-    The re-read and the unlink run under the buffer's append lock (the one ``ingest_turn`` takes), so a row appended
-    between the sweep's read and the unlink keeps the buffer instead of being deleted unseen.
+    A buffer with damaged lines has them kept aside and is not removed by this call. The re-read and the unlink run under the
+    buffer's append lock (the one ``ingest_turn`` takes), so a row appended between the sweep's read and the unlink keeps the
+    buffer instead of being deleted unseen.
     """
+    # lazy: that module imports this package
+    from brain.health.daily_copy import ghost_may_be_deleted
+
+    if keep_damaged_turns_aside(persona_dir, session_id) != 0:
+        return
     with session_append_lock(persona_dir, session_id):
-        if not read_session(persona_dir, session_id):
+        if ghost_may_be_deleted(persona_dir, session_id):
             delete_session_buffer(persona_dir, session_id)
 
 
@@ -733,7 +751,7 @@ def snapshot_stale_sessions(
 
     Returns reports for sessions where extract_session_snapshot ran. Skips
     fresh sessions; silently cleans up ghost buffers (files with no
-    readable turns).
+    readable turns) where ``_delete_ghost_buffer`` allows it.
 
     Per-session try/except so a single bad session (corrupt buffer,
     transient FS error) can't abort the whole sweep — mirrors the
@@ -925,7 +943,7 @@ def close_stale_sessions(
     For that periodic non-destructive sweep, use ``snapshot_stale_sessions``.
     For the 24h extraction-only cadence, use ``finalize_stale_sessions``.
 
-    Empty sessions (no turns) are cleaned up silently without running the
+    Empty sessions (no turns) are cleaned up silently (``_delete_ghost_buffer``) without running the
     full pipeline.
 
     Returns reports for closed sessions only (skips fresh sessions).
