@@ -2164,6 +2164,11 @@ def readable_rows(
     raises the ones that must end the reading."""
     name = _quoted(table)
     keys: set[int] = set()
+    try:  # a schema that does not read, or no such table: one fault, and nothing to seek in
+        conn.execute(f"SELECT rowid FROM {name} LIMIT 0")  # noqa: S608
+    except integrity_retry.DATABASE_FAULTS as exc:
+        on_fault(exc)
+        return
     try:  # whatever index SQLite picks: it can hold the keys of rows whose own page is read only by a seek
         for row in conn.execute(f"SELECT rowid FROM {name}"):  # noqa: S608
             keys.add(row[0])
