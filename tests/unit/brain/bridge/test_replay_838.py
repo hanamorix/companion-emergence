@@ -406,7 +406,7 @@ def test_a_replay_over_a_decay_cut_between_two_pieces_gives_the_same_weights(per
     _copy(persona)
     holder = sqlite3.connect(persona / "hebbian.db", isolation_level=None)
     with closing(holder), closing(HebbianMatrix(persona / "hebbian.db")) as links:
-        links._conn.execute("PRAGMA busy_timeout = 50")
+        links._conn.execute("PRAGMA busy_timeout = 0")
 
         def take_the_lock(_seconds: float) -> None:
             if not holder.in_transaction:

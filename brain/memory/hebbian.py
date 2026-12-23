@@ -245,7 +245,7 @@ class HebbianMatrix:
         except sqlite3.OperationalError as exc:
             if not (is_lock_error(exc) or getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_FULL):
                 raise
-            log.warning("hebbian: the links' decay ended early; the rest miss this span (%s)", exc)
+            log.warning("hebbian: the links' decay ended early; any link not reached misses this span (%s)", exc)
 
     def garbage_collect(self, threshold: float = 0.01) -> int:
         """Remove edges with weight < threshold. Returns the count removed."""

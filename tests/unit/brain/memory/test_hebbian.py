@@ -22,7 +22,7 @@ def _many_links(path) -> HebbianMatrix:
     ids = [f"a{i:02}" + "x" * 1500 for i in range(60)]
     for i, memory_id in enumerate(ids):
         matrix.set_edge_weight(memory_id, "b", 0.0005 + i / 7)
-    for memory_id in ids[::3]:
+    for memory_id in ids[1::3]:  # the first link stays: its weight is under the rate, so the floor is met too
         matrix.remove_memory(memory_id)
     return matrix
 
@@ -70,7 +70,7 @@ def test_a_decay_in_pieces_lets_a_writer_in_and_lowers_each_link_as_one_statemen
 @pytest.mark.parametrize("failure", ["lock-held", "disk-full"])
 def test_a_piece_that_cannot_be_written_ends_the_decay_with_one_warning(tmp_path, monkeypatch, caplog, failure) -> None:
     with closing(_many_links(tmp_path / "hebbian.db")) as matrix:
-        matrix._conn.execute("PRAGMA busy_timeout = 50")
+        matrix._conn.execute("PRAGMA busy_timeout = 0")
         before, setting = _weights(matrix), _autocheckpoint(matrix)
         with closing(sqlite3.connect(tmp_path / "hebbian.db", isolation_level=None)) as holder:
 
@@ -114,8 +114,8 @@ def test_any_other_end_of_a_decay_is_raised_and_the_next_one_lowers_the_finished
         first = next(iter(before))
         assert _weights(matrix) == before | {first: max(before[first] - 0.001, 0.0)}  # the first piece is one link
         assert _autocheckpoint(matrix) == setting
-        matrix.decay_all(0.001)
-        twice = max(max(before[first] - 0.001, 0.0) - 0.001, 0.0)
+        _decay_with(monkeypatch, matrix, 0.001, lambda: None)
+        twice =max(max(before[first] - 0.001, 0.0) - 0.001, 0.0)
         assert _weights(matrix) == {k: max(w - 0.001, 0.0) for k, w in before.items()} | {first: twice}
 
 

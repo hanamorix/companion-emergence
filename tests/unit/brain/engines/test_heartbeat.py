@@ -542,7 +542,7 @@ def test_a_tick_whose_decay_cannot_be_written_still_cleans_up_and_saves_its_time
     assert state is not None
     state.last_tick_at = state.last_tick_at - timedelta(hours=48)
     state.save(live_engine.state_path)
-    live_engine.hebbian._conn.execute("PRAGMA busy_timeout = 50")
+    live_engine.hebbian._conn.execute("PRAGMA busy_timeout = 0")
     holder = sqlite3.connect(links, isolation_level=None)
 
     class Release(logging.Handler):
