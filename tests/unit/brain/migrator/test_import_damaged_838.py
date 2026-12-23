@@ -354,16 +354,28 @@ def test_felt_time_of_another_install_that_does_not_read_is_left_out_and_named(t
     assert _snapshot(src) == before
 
 
-def test_a_database_that_cannot_be_counted_is_named_and_not_counted_as_nothing(tmp_path, home, capsys):
+@pytest.mark.parametrize(
+    ("name", "key", "content", "copy"),
+    [
+        ("crystallizations.db", "crystallizations_migrated", b"not a database", None),
+        ("hebbian.db", "edges_migrated", b"", b"the copy"),
+    ],
+    ids=["not-a-database", "emptied-with-a-copy"],
+)
+def test_a_database_that_cannot_be_counted_is_named_and_not_counted_as_nothing(
+    tmp_path, home, capsys, name, key, content, copy
+):
     src = _install(tmp_path / "other")
-    _put(src / "crystallizations.db", b"not a database")
+    _put(src / name, content)
+    if copy is not None:
+        _put(src / f"{name}.bak1", copy)
     before = _snapshot(src)
 
     code = _migrate(src, "--source", "companion-emergence", "--json")
 
     report = _report(capsys)
     assert code == 0 and report["headline"] == "Migration complete."
-    assert report["crystallizations_migrated"] is None and report["memories_migrated"] == 1
-    assert [item["file"] for item in report["uncounted"]] == ["crystallizations.db"] and report["uncounted"][0]["reason"]
-    assert (home / "personas" / "bob" / "crystallizations.db").read_bytes() == b"not a database"
+    assert report[key] is None and report["memories_migrated"] == 1
+    assert [item["file"] for item in report["uncounted"]] == [name] and report["uncounted"][0]["reason"]
+    assert (home / "personas" / "bob" / name).read_bytes() == content
     assert _snapshot(src) == before

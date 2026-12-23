@@ -115,6 +115,8 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
             print(f"{label}: has lost saved changes (damaged); not repaired.", file=sys.stderr)
         elif found.state == "damaged_database":
             print(f"{label}: is damaged; not repaired. The app may be running on it.", file=sys.stderr)
+        elif found.state == "unreadable" and found.copy == "merged":
+            print(f"{label}: could not be read, so the backups were read together; not repaired.", file=sys.stderr)
         elif found.state == "unreadable" and found.copy is not None:
             print(f"{label}: could not be read, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
         elif found.state == "unreadable":
