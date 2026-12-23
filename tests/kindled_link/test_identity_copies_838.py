@@ -297,6 +297,17 @@ def test_a_copy_that_cannot_be_kept_aside_is_not_replaced(persona, key, sib, rec
     assert ((persona / KEY).read_bytes(), (persona / SIB).read_bytes()) == (key, sib)
 
 
+def test_with_a_linked_second_copy_no_damaged_copy_is_kept_again_at_each_load(persona, tmp_path, requires_symlinks):
+    _plant(persona, BAD, None, A)
+    (tmp_path / "linked").write_bytes(BAD)
+    (persona / SIB).symlink_to(tmp_path / "linked")
+
+    with pytest.raises(OSError):
+        KindledIdentity.load_or_create(persona)
+
+    assert not (persona / "damaged_files").exists()
+
+
 @pytest.mark.parametrize(
     "key, loads",
     [pytest.param(A, True, id="key-there"), pytest.param(None, False, id="key-missing")],

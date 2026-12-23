@@ -212,11 +212,16 @@ def _damaged_copies(key_path: Path) -> list[Path] | None:
 
 def _keep_copies_aside(persona_dir: Path, copies: list[Path]) -> None:
     """Keep the damaged copies under one folder of ``damaged_files/`` (9.3); ``OSError`` when one cannot be, or is reached
-    through a link."""
+    through a link. Every copy is checked for a link before any is kept, so that the next load does not keep the other one
+    again and again.
+
+    Accepted edge (#838 9.3, P4; a failing disk): a second copy that cannot be kept for a disk fault leaves the first one
+    kept once more at each load, until the clean-up deletes them."""
     stamp = _filename_safe_timestamp(datetime.now(UTC))
     for path in copies:
         if is_link(path) or keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
             raise OSError(f"{path.name} is reached through a link, so no copy of it is kept")
+    for path in copies:
         link_aside(path, persona_dir, stamp)
 
 

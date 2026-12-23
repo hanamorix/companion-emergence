@@ -70,11 +70,14 @@ def read_source_memories(source_dir: Path, *, unread: list[str] | None = None) -
             continue
         if memory is not None:
             out[memory.id] = memory
+        elif unread is not None:
+            unread.append("a memory with no id, text or time that reads")
     return out
 
 
 def _readable_rows(conn: sqlite3.Connection, unread: list[str]) -> list[sqlite3.Row]:
     """Each row of the memories table that can be read, so that one damaged page or value loses only its own rows."""
+    before = len(unread)
     keys: dict[int, None] = {}
     # both the table itself and whatever index SQLite would pick: a damaged page of one does not lose the other's rows
     for query in ("SELECT rowid FROM memories NOT INDEXED", "SELECT rowid FROM memories"):
@@ -89,8 +92,8 @@ def _readable_rows(conn: sqlite3.Connection, unread: list[str]) -> list[sqlite3.
             rows.extend(conn.execute("SELECT * FROM memories WHERE rowid = ?", (key,)).fetchall())
         except sqlite3.Error as exc:
             unread.append(str(exc))
-    if unread and not rows:
-        raise sqlite3.DatabaseError(unread[0])  # nothing was read: not a yes that was carried out
+    if len(unread) > before and not rows:  # ``unread`` can already hold the link reader's faults
+        raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
     return rows
 
 

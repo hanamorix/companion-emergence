@@ -257,6 +257,8 @@ def _break_the_index(db: Path) -> None:
     [
         pytest.param("a-value-that-is-no-text", ["good"], id="a-value-that-is-no-text"),
         pytest.param("a-damaged-index", ["bad", "good"], id="a-damaged-index"),
+        pytest.param("a-time-that-does-not-read", ["good"], id="a-time-that-does-not-read"),
+        pytest.param("damaged-links-and-no-memories", [], id="damaged-links-and-no-memories"),
         pytest.param("not-a-database", None, id="not-a-database"),
         pytest.param("deleted", None, id="deleted"),
     ],
@@ -273,6 +275,15 @@ def test_an_add_back_from_a_damaged_or_deleted_kept_file(persona, kept, added):
             store._conn.commit()
     elif kept == "a-damaged-index":
         _break_the_index(database)
+    elif kept == "a-time-that-does-not-read":
+        with closing(MemoryStore(database)) as store:
+            store._conn.execute("UPDATE memories SET created_at = 'garbled' WHERE id = 'b'")
+            store._conn.commit()
+    elif kept == "damaged-links-and-no-memories":
+        with closing(MemoryStore(database)) as store:
+            store._conn.execute("DELETE FROM memories")
+            store._conn.commit()
+        _damage(persona / name / "hebbian.db")
     elif kept == "not-a-database":
         _damage(database)
     else:
