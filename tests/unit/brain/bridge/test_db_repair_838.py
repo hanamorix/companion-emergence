@@ -207,6 +207,7 @@ def _edit_record(persona: Path, field: str) -> None:
         pytest.param(
             lambda p: (p / "hebbian.db.bak1").write_bytes(b"x" * (p / "hebbian.db.bak1").stat().st_size), id="copy-damaged"
         ),
+        pytest.param(lambda p: bad_error_text(p / "hebbian.db.bak1"), id="copy-error-text-not-utf8"),
     ],
 )
 def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_stop, spoil):

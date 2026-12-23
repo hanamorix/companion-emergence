@@ -437,7 +437,7 @@ def test_each_reader_notes_its_fault(persona, locked, name, read):
 NOT_SAVED = re.compile(
     r"^(nell[_-].*|default_.*|og_.*)$"
     r"|^(memories_v2\.json|memories\.json|soul_template\.json|soul\.json|hebbian_state\.json|personality\.json|emotion_blends\.json"
-    r"|self_model\.json|adapter_config\.json|prompt_strings\.toml|pyproject\.toml|credentials\.toml|credentials\.tfrc\.json"
+    r"|self_model\.json|example-voice\.md|adapter_config\.json|prompt_strings\.toml|pyproject\.toml|credentials\.toml|credentials\.tfrc\.json"
     r"|\.claude\.json|CLAUDE\.md|CLAUDE\.local\.md|migration-report\.md|embeddings\.db|k\.db|turns\.jsonl)$"
     r"|^\.(000|damaged|span)\.jsonl$"
 )

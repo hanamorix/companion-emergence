@@ -2,8 +2,9 @@
 
 Main's rule: a migration never WIDENS what a caller swallows. Each reader below is in the mode the site map
 gives it (DEFAULT: a handler swallowed an I/O fault before; CONTENT: only bad content falls back; HEAL: the two
-budget files). A directory where the file should be is an I/O fault on every
-platform. Writers: the file parses back with the stdlib, a second save replaces it, no temp file is left.
+budget files; RAISE: an import source, left as it is, whose damage and I/O faults both raise). A directory where
+the file should be is an I/O fault on every platform. Writers: the file parses back with the stdlib, a second save
+replaces it, no temp file is left.
 Each test calls the REAL function on a ``tmp_path``. Nothing here touches a persona directory.
 """
 
@@ -49,10 +50,10 @@ READERS = {
         "reflection_state.json", lambda pd: _imp("brain.chat.reflection_gate")._load(pd), "CONTENT", {}),
     "migrator.companion_emergence._read_source_lived_age": (
         "felt_time_state.json",
-        lambda pd: _imp("brain.migrator.companion_emergence")._read_source_lived_age(pd), "DEFAULT", 0.0),
+        lambda pd: _imp("brain.migrator.companion_emergence")._read_source_lived_age(pd), "RAISE", 0.0),
     "migrator.og_interests.extract_soul_names_best_effort": (
         "nell_soul.json",
-        lambda pd: _imp("brain.migrator.og_interests").extract_soul_names_best_effort(pd), "CONTENT", set()),
+        lambda pd: _imp("brain.migrator.og_interests").extract_soul_names_best_effort(pd), "RAISE", set()),
     "persona_state._build_connection": (
         "heartbeat_state.json", lambda pd: _imp("brain.bridge.persona_state")._build_connection(pd), "DEFAULT", None),
     "persona_state._build_interior": (
@@ -93,7 +94,11 @@ def test_group_d_reader_corrupt_bytes(tmp_path: Path, name: str) -> None:
     f = _file_for(name, pd)
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_bytes(b"\xff{not json")
-    call(pd)  # DEFAULT and CONTENT: bad content takes the fallback
+    if mode == "RAISE":
+        with pytest.raises(JsonFileError):
+            call(pd)
+    else:
+        call(pd)  # DEFAULT and CONTENT: bad content takes the fallback
 
 
 @pytest.mark.parametrize("name", sorted(READERS))

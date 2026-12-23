@@ -79,6 +79,7 @@ def test_a_repair_that_cannot_be_written_is_an_io_fault_under_each_policy(tmp_pa
 
 @pytest.mark.parametrize("policy", [json_io.Recovery.DEFAULT, json_io.Recovery.CONTENT], ids=["default", "content"])
 def test_a_damaged_import_source_stops_the_import_and_is_left_as_it_is(tmp_path: Path, monkeypatch, policy):
+    """5.1's refusal for a file under neither root. The import itself reads its sources with RAISE (3.12)."""
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     source = tmp_path / "another-install" / "nell_soul.json"
     source.parent.mkdir()

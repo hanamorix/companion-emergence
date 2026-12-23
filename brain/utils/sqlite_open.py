@@ -12,7 +12,9 @@ corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
 Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes, after the
-memories FTS check, rebuilding the indexes when the check finds only them wrong (#838 spec 8.5, 8.7).
+memories FTS check. Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
+mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7). In the
+live pair a short ordinary index is damage too while the pair has a verified copy (`_mend_indexes`).
 
 A named `OpenProfile` holds what differs between callers: the busy timeout, the
 journal mode and its failure policy, autocommit, read-only and change recording. The connections
@@ -136,6 +138,7 @@ from brain.utils.sqlite_program import bundled_sqlite3
 from brain.utils.time import _filename_safe_timestamp
 
 if TYPE_CHECKING:
+    from brain.health.anomaly import BrainIntegrityError
     from brain.health.json_io import DryRunReads
 
 logger = logging.getLogger(__name__)
@@ -172,11 +175,11 @@ _LOST_CHANGES = {
     "log_ahead": "the database is behind its change log: it lost committed changes",
     "behind_copy": "the database is behind its newest copy: it was rolled back",
 }  # wording: owner, end of build
-# Errors of a replay that say nothing about the log: the attempt fails and is made again (spec 8.7 (d)). Any other error of
-# applying a log row says the log cannot be replayed.
-_NOT_THE_LOGS_FAULT = frozenset(
+# Errors that say nothing about what a file holds: a mend or a replay that meets one fails and is made again (spec 8.7 (d)).
+# Any other error of applying a log row says the log cannot be replayed; any other error of a mend leaves the damage standing.
+_NOT_THE_FILES_FAULT = frozenset(
     {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_CANTOPEN,
-     sqlite3.SQLITE_IOERR}
+     sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY}
 )
 
 
@@ -482,9 +485,11 @@ def check_failed(db_path: str | Path, exc: BaseException, *, finder: str, older:
 _checked: set[str] = set()
 _checking: set[str] = set()
 _first_open_lock = threading.RLock()
-# The rows of a failed integrity check that say only an index is wrong: REINDEX rebuilds it from its table and loses nothing.
+# The rows of a failed integrity check that name only an index or a search index (newer SQLite words the second "fts5: ...").
 # Anything else (a page, a raised error) is left alone: REINDEX over a damaged tree can lose rows that could still be read.
-_INDEX_ONLY_ROW = re.compile(r"(row \d+ missing from index|wrong # of entries in index|non-unique entry in index) ")
+# `_mend_indexes` says when such rows are mended.
+_ORDINARY_INDEX_ROW = re.compile(r"(row \d+ missing from index|wrong # of entries in index|non-unique entry in index) ")
+_INDEX_ONLY_ROW = re.compile(rf"{_ORDINARY_INDEX_ROW.pattern}|(malformed inverted index for FTS5 table|fts5:) ")
 
 
 def _is_covered(db_path: Path) -> bool:
@@ -518,13 +523,78 @@ def _check_search_index(db_path: Path) -> None:
         report_io_fault(damage_note.persona_dir_of(db_path), db_path, exc)
 
 
-def _rebuild_indexes(db_path: Path) -> None:
-    """``reindex`` on a connection of its own; a failure is logged and the check that follows decides."""
+def _index_holds_more(conn: sqlite3.Connection) -> bool:
+    """True when an index of the database holds an entry its table lacks, or cannot be compared. One side is read from the index
+    alone and the other from the table alone, key values and rowid: counts would not show a changed value. No text is fetched.
+    No store has a partial index (the query raises) or one on an expression (True here); either would count as damage."""
+    indexes = conn.execute("SELECT name, tbl_name FROM main.sqlite_master WHERE type = 'index'").fetchall()
+    for index, table in indexes:
+        keys = [row[2] for row in conn.execute(f"PRAGMA main.index_xinfo({_quoted(index)})").fetchall() if row[5]]
+        if None in keys:
+            return True
+        picked = ", ".join(["_rowid_", *(f"{_quoted(key)} COLLATE BINARY" for key in keys)])
+        source = f"SELECT {picked} FROM main.{_quoted(table)}"
+        query = f"SELECT EXISTS ({source} INDEXED BY {_quoted(index)} EXCEPT {source} NOT INDEXED)"
+        if conn.execute(query).fetchone()[0]:
+            return True
+    return False
+
+
+def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, live: Path) -> bool:
+    """Rebuild the indexes of ``db_path`` when the failed check ``found`` names only indexes and no index holds an entry its
+    table lacks; the comparison and the rebuild run under one write lock. True: check again. False: what was found is damage.
+    A lock, or a full or read-only disk, raises its ``sqlite3.Error`` (not damage), a fault of the disk reported under ``live``.
+
+    An index that holds such an entry is damage: either the table lost a write, and a rebuild would hide the lost row, or the
+    index did, and the file does not show which. In the live ``memories.db`` and ``hebbian.db`` an index that is only short is
+    damage too while the pair has a verified copy (build answer B43): a lost table page can hold a delete and a newer change of
+    another row, and the copy with the replay brings both back. The search indexes are always mended when nothing else is wrong.
+
+    Accepted edges (build answers B42, B43, P4):
+    - when it was the index, the pair loses nothing (the replay), but the four databases without a change log lose what was
+      written since their last hourly copy (it stays 14 days in the kept file);
+    - where an index is mended (the four databases, the pair without a verified copy), a deleted row can be back, and other
+      rows of the same lost page can be back at older values;
+    - where the pair is repaired, a stale row that the app saved again before the damage was found keeps its old values,
+      because the log holds them as the newest; and when the replay cannot run in full, the copy alone goes back with the
+      offer to add the newer memories, although the index may have been the only fault;
+    - anywhere, a lost page that held no insert, no delete and no change of an indexed column shows nothing to any check, and
+      the next hourly copy takes its old values;
+    - a copy the hourly job is publishing at that moment (or left half published by a killed job) does not read as verified,
+      so the pair's index is mended;
+    - the search index of ``works.db`` keeps its own copy of the text: if a lost write took a work out of that copy, the mend
+      leaves the work listed but not found by search; no text of the work is lost."""
+    rows = found.detail.split("; ")
+    if found.__cause__ is not None or not all(_INDEX_ONLY_ROW.match(row) for row in rows):
+        return False
+    if db_path == live and live.name in PAIR_DATABASES and any(_ORDINARY_INDEX_ROW.match(row) for row in rows):
+        # imported here: `unreadable` imports this module
+        from brain.health import damage_note
+        from brain.health.unreadable import _database_copies_ok
+
+        if _database_copies_ok(damage_note.persona_dir_of(live), list(PAIR_DATABASES)):
+            return False
     try:
-        with closing(sqlite3.connect(_file_uri(db_path, "rw"), uri=True, timeout=default_profile().busy_timeout_s)) as conn:
-            reindex(conn)
-    except sqlite3.Error as exc:
-        logger.warning("could not rebuild the indexes of %s (%s)", db_path, exc)
+        with closing(sqlite3.connect(_file_uri(db_path, "rw"), uri=True, timeout=timeout, isolation_level=None)) as conn:
+            with _write_transaction(conn):
+                if _index_holds_more(conn):
+                    return False
+                logger.warning("rebuilding the indexes of %s: %s", db_path, found.detail)
+                reindex(conn)
+    except integrity_retry.DATABASE_FAULTS as exc:
+        if not is_not_the_files_fault(exc):
+            logger.warning("could not rebuild the indexes of %s (%s)", db_path, exc)
+            return False
+        if not is_lock_error(exc):
+            from brain.health import damage_note
+            from brain.health.report import report_io_fault
+
+            persona_dir = damage_note.persona_dir_of(live)
+            # a temp beside the database is gone a moment later and takes its name; a change log keeps its own
+            faulty = live if db_path.parent == live.parent else db_path
+            report_io_fault(persona_dir, faulty, exc, file=_reported_name(persona_dir, faulty))
+        raise
+    return True
 
 
 def _report_reindexed(db_path: Path) -> None:
@@ -548,43 +618,73 @@ def _report_reindexed(db_path: Path) -> None:
     )
 
 
+def _check_and_mend(
+    connect: Callable[[], sqlite3.Connection], db_path: str | Path, caller: str, *, timeout: float, mends: Path | None
+) -> sqlite3.Connection:
+    """A new connection that has passed the integrity check. The one order (spec 8.7): check; mend what `_mend_indexes` mends;
+    check again; what is left raises ``BrainIntegrityError``. ``mends``: the live database this check is for (``db_path``
+    itself, or the one a temp file or a change log belongs to), None to mend nothing. The row of a mend is the live file's only."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    conn = connect()
+    try:
+        with close_on_error(conn):
+            check_integrity(conn, db_path, caller=caller)
+        return conn
+    except BrainIntegrityError as exc:
+        if mends is None or not _mend_indexes(Path(db_path), exc, timeout, mends):
+            raise
+    conn = connect()
+    with close_on_error(conn):
+        check_integrity(conn, db_path, caller=caller)
+    if Path(db_path) == mends:
+        _report_reindexed(mends)
+    return conn
+
+
 def _connect_checked(
-    connect: Callable[[], sqlite3.Connection], db_path: str | Path, caller: str, asked: bool, first: bool
+    connect: Callable[[], sqlite3.Connection],
+    db_path: str | Path,
+    caller: str,
+    asked: bool,
+    first: bool,
+    *,
+    timeout: float,
+    mends: Path | None,
 ) -> tuple[sqlite3.Connection, bool]:
     """A new connection that has passed the integrity check when one is due, and whether the database was checked.
 
     ``asked``: the store passed ``integrity_check=True``. ``first``: this process's first open of the database, which checks
-    whatever the store passed; index damage is rebuilt and checked again, and damage that remains goes to ``check_failed``. A
-    check that could not be made (a held or unreadable database) is no damage: it fails only an open that asked for it."""
+    whatever the store passed; damage that `_check_and_mend` leaves goes to ``check_failed``. A check that could not be made
+    (a held or unreadable database) is no damage: it fails only an open that asked for it. A mend that met a lock or a full or
+    read-only disk fails the open either way."""
     from brain.health.anomaly import BrainIntegrityError
 
-    conn = connect()
     if not (asked or first):
-        return conn, False
-    rebuilt = False
-    for rebuild in (first, False):
-        try:
-            with close_on_error(conn):
-                check_integrity(conn, db_path, caller=caller)
-            if rebuilt:
-                _report_reindexed(Path(db_path))
-            return conn, True
-        except BrainIntegrityError as exc:
-            conn.close()  # before the stop, which may end this process
-            damaged = integrity_retry.is_damage(exc)
-            index_only = exc.__cause__ is None and all(_INDEX_ONLY_ROW.match(row) for row in exc.detail.split("; "))
-            if rebuild and damaged and index_only:
-                logger.warning("rebuilding the indexes of %s: %s", db_path, exc.detail)
-                _rebuild_indexes(Path(db_path))
-                conn = connect()
-                rebuilt = True
-                continue
-            if str(db_path) != ":memory:" and (damaged or asked):
-                check_failed(db_path, exc, finder=caller)
-            if damaged or asked:
-                raise
-            return connect(), False
-    raise AssertionError("unreachable")
+        return connect(), False
+    try:
+        return _check_and_mend(connect, db_path, caller, timeout=timeout, mends=mends), True
+    except BrainIntegrityError as exc:
+        damaged = integrity_retry.is_damage(exc)
+        if str(db_path) != ":memory:" and (damaged or asked):
+            check_failed(db_path, exc, finder=caller)
+        if damaged or asked:
+            raise
+        return connect(), False
+
+
+def untouched_uri_options(db_path: Path) -> str:
+    """What to add to a ``mode=ro`` URI so that reading the database leaves the files beside it as they are:
+    - no ``-wal``: ``immutable=1``. A plain read-only open of a closed WAL database creates its ``-wal`` and ``-shm``.
+    - a ``-wal`` and ``-shm``: ``readonly_shm=1``. A plain read-only open rewrites a left ``-shm``.
+    - a ``-wal`` alone: nothing. The open makes the ``-shm``, an index of the ``-wal`` that holds no data (accepted, P4).
+
+    ``immutable`` takes no lock and reads no ``-journal``."""
+    if stat_path(db_path.with_name(db_path.name + "-wal")) is None:
+        return "&immutable=1"
+    if stat_path(db_path.with_name(db_path.name + "-shm")) is not None:
+        return "&readonly_shm=1"
+    return ""
 
 
 def _dry_run_check(db_path: Path, caller: str, asked: bool, dry_refuse: Callable[..., NoReturn]) -> None:
@@ -592,24 +692,13 @@ def _dry_run_check(db_path: Path, caller: str, asked: bool, dry_refuse: Callable
     writes nothing, before the store connects. Damage, an index alone included, goes to ``dry_refuse``. A check that could not
     be made is no damage: it fails only an open that asked for it, with no row.
 
-    How the files are left alone depends on what is beside the database:
-    - no ``-wal``: ``immutable=1``. A plain read-only open of a closed WAL database creates its ``-wal`` and ``-shm``.
-    - a ``-wal`` and ``-shm``: ``readonly_shm=1``. A plain read-only open rewrites a left ``-shm``.
-    - a ``-wal`` alone: a plain read-only open, which makes the ``-shm``, an index of the ``-wal`` that holds no data.
-
-    Accepted edges (#838 step 24d, P4): that new ``-shm``; and ``immutable`` takes no lock and reads no ``-journal``, so beside a
-    left rollback journal, or a writer that starts during the check, it can name a healthy database as damaged. A yes then
+    Accepted edge (#838 step 24d, P4): ``immutable`` (`untouched_uri_options`) takes no lock and reads no ``-journal``, so beside
+    a left rollback journal, or a writer that starts during the check, it can name a healthy database as damaged. A yes then
     checks again with an ordinary open, which stops nothing for a healthy database."""
     from brain.health.anomaly import BrainIntegrityError
 
-    if stat_path(db_path.with_name(db_path.name + "-wal")) is None:
-        options = "&immutable=1"
-    elif stat_path(db_path.with_name(db_path.name + "-shm")) is not None:
-        options = "&readonly_shm=1"
-    else:
-        options = ""
     try:
-        check_database_file(db_path, caller=caller, read_only=True, uri_options=options)
+        check_database_file(db_path, caller=caller, read_only=True, uri_options=untouched_uri_options(db_path))
     except BrainIntegrityError as exc:
         if integrity_retry.is_damage(exc):
             dry_refuse(exc.detail)
@@ -637,7 +726,7 @@ def _dry_run_refusal(
             if not integrity_retry.is_damage(exc):  # held, or a disk fault: nothing was started
                 raise OSError(errno.EIO, exc.detail) from exc
             return False
-        except sqlite3.Error as exc:
+        except integrity_retry.DATABASE_FAULTS as exc:
             raise OSError(errno.EIO, str(exc)) from exc
         return True
 
@@ -719,12 +808,16 @@ def open_store_connection(
     def connect() -> sqlite3.Connection:
         return sqlite3.connect(target, **options)
 
+    path = Path(db_path)
+    mends = path if on_disk else None
+    wait_s = 5.0 if profile.busy_timeout_s is None else profile.busy_timeout_s  # 5 s: `sqlite3.connect`'s own default
+
     def open_once(first: bool) -> tuple[sqlite3.Connection, bool]:
-        conn, checked = _connect_checked(connect, db_path, caller, integrity_check and dry_reads is None, first)
+        asked = integrity_check and dry_reads is None  # a dry run has its own check, which mends nothing (`_dry_run_check`)
+        conn, checked = _connect_checked(connect, db_path, caller, asked, first, timeout=wait_s, mends=mends)
         _set_up(conn, db_path, profile, recording, setup, caller, dry_reads)
         return conn, checked
 
-    path = Path(db_path)
     covered = on_disk and _is_covered(path)
     key = str(path.absolute())
     dry_refuse = None
@@ -805,7 +898,7 @@ def _schema_version(conn: sqlite3.Connection) -> int | None:
     """The database's schema version, None when it cannot be read (the second look then reads the layout itself)."""
     try:
         return conn.execute("PRAGMA main.schema_version").fetchone()[0]
-    except sqlite3.DatabaseError:
+    except integrity_retry.DATABASE_FAULTS:
         return None
 
 
@@ -872,7 +965,7 @@ def _report_unrecorded(db_path: Path, faulty: Path, exc: BaseException) -> None:
     report_io_fault(db_path.parent, faulty, exc, file=_reported_name(db_path.parent, faulty))
 
 
-def _report_database(db_path: Path, exc: sqlite3.Error, effect: str) -> None:
+def _report_database(db_path: Path, exc: Exception, effect: str) -> None:
     """The DATABASE could not be used at the open: one throttled warning, and an alarm-log row unless it was only held (build
     answer B28)."""
     from brain.health.report import report_io_fault
@@ -896,7 +989,7 @@ def _detach_log(conn: sqlite3.Connection) -> None:
     if _attached_log(conn) is not None and not conn.in_transaction:
         try:
             conn.execute(f"DETACH DATABASE {_LOG_SCHEMA}")
-        except sqlite3.Error:
+        except integrity_retry.DATABASE_FAULTS:
             logger.debug("could not detach the unusable change log", exc_info=True)
 
 
@@ -928,9 +1021,9 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
             except sqlite3.OperationalError:
                 pass  # another connection holds it; the mode is a property of the file and a later open sets it
             return
-        except (sqlite3.Error, OSError) as exc:
+        except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
             _detach_log(conn)
-            if may_move and isinstance(exc, sqlite3.Error) and integrity_retry.is_damage(exc):
+            if may_move and isinstance(exc, integrity_retry.DATABASE_FAULTS) and integrity_retry.is_damage(exc):
                 # Accepted edge (spec 8.4, build answer B41): another process that still holds the old log goes on writing into
                 # the moved file and cannot notice. It takes damage to the log at a place that that other process's writes do
                 # not touch, and then damage to the database before a good copy that holds those writes is made; the gap comes
@@ -949,7 +1042,7 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
             return
 
 
-def _log_lock_fault(conn: sqlite3.Connection) -> sqlite3.Error | None:
+def _log_lock_fault(conn: sqlite3.Connection) -> Exception | None:
     """Take the attached log's write lock ALONE, with the usual wait, and give it back; the error when it cannot be had. A
     ``BEGIN IMMEDIATE`` would lock the database too, so its error would not say which of the two is held."""
     try:
@@ -958,7 +1051,7 @@ def _log_lock_fault(conn: sqlite3.Connection) -> sqlite3.Error | None:
             conn.execute(f"PRAGMA {_LOG_SCHEMA}.user_version = 0")
         finally:
             conn.rollback()
-    except sqlite3.Error as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         return exc
     return None
 
@@ -978,7 +1071,7 @@ def _start_change_recording(
     try:
         # reads the schema, so a file that is no database, or one held against readers, fails here
         conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_RECORDING_MARK} (x)")
-    except sqlite3.DatabaseError as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         _report_database(db_path, exc, "the open fails")
         raise
     _attach_log(conn, db_path, move_unusable=dry_reads is None)
@@ -1085,7 +1178,7 @@ def _install_change_recording(conn: sqlite3.Connection, db_path: Path, *, dry_re
             _create_counter(conn)
             if detached:
                 _attach_log(conn, db_path)
-    except sqlite3.Error as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         if _has_recording_triggers(conn):
             _report_database(db_path, exc, "the triggers already there stay")
             return
@@ -1101,7 +1194,7 @@ def _install_change_recording(conn: sqlite3.Connection, db_path: Path, *, dry_re
             layout_ids = _prepare_log(conn, log_path.stem, f"{db_path.stem}_layouts", tables)
             # Read the log first: a write that lands between the two reads can then only raise the counter.
             ahead = _log_high_water(conn, log_path.stem) > _database_counter(conn)
-        except (sqlite3.Error, OSError) as exc:
+        except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
             layout_ids = None
             # preparing the log locks the database too: a lock with the log free is the database's. The usual wait has just
             # been spent, so this only asks whether the log is held now
@@ -1349,7 +1442,7 @@ def _compare_change_counter(
         if _attached_log(conn) is not None:
             try:
                 log = _log_high_water(conn, log_path.stem)  # before the counter: a write in between cannot look like "ahead"
-            except sqlite3.Error as exc:
+            except integrity_retry.DATABASE_FAULTS as exc:
                 _report_unrecorded(db_path, log_path, exc)
                 _detach_log(conn)
         return _finding(_database_counter(conn), log, copy)
@@ -1370,7 +1463,7 @@ def _compare_change_counter(
         finally:
             if conn.in_transaction:
                 conn.rollback()
-    except sqlite3.Error:
+    except integrity_retry.DATABASE_FAULTS:
         logger.debug("could not compare %s with its change log", db_path, exc_info=True)
         return None
     except OSError as exc:  # the pair record cannot be looked at or read: no compare, and the open goes on
@@ -1476,7 +1569,7 @@ def clear_change_log(db_path: str | Path, up_to: int) -> None:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
                 return
             _clear_in_slices(conn, log, up_to)
-    except (sqlite3.Error, OSError) as exc:
+    except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
         from brain.health.report import report_io_fault
 
         folder = db_path.parent
@@ -1498,15 +1591,16 @@ def readable_counter(db_path: str | Path) -> int | None:
         if database_file_state(db_path) is not DatabaseFile.PRESENT:
             return None
         counter = stored_counter(db_path)
-    except (OSError, sqlite3.Error, UnicodeDecodeError):  # the last: SQLite's error text quotes a damaged file's bytes
+    except (OSError, *integrity_retry.DATABASE_FAULTS):
         return None
     return counter if type(counter) is int else None
 
 
-def is_replay_retryable(exc: sqlite3.Error) -> bool:
-    """True when ``exc`` says nothing about the log (a held file, a full disk, a disk error): the attempt is made again."""
+def is_not_the_files_fault(exc: sqlite3.Error) -> bool:
+    """True when ``exc`` says nothing about what the file holds (a held file, a full or read-only disk, a disk error): the
+    attempt is made again."""
     code = getattr(exc, "sqlite_errorcode", None)
-    return isinstance(code, int) and code & 0xFF in _NOT_THE_LOGS_FAULT
+    return isinstance(code, int) and code & 0xFF in _NOT_THE_FILES_FAULT
 
 
 def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: int | None) -> None:
@@ -1519,7 +1613,7 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
     ``ReplayImpossibleError`` when the replay would not be in full: the log is missing, damaged or cannot be read; two or more
     numbers are missing in a row (one is the crash between the two commits, S43); ``damaged``, the damaged file's counter, is
     more than one above the last number the log gave out; or a layout is not what the copy or the triggers have. A statement
-    that fails raises its ``sqlite3.Error``, which `is_replay_retryable` tells apart.
+    that fails raises its ``sqlite3.Error``, which `is_not_the_files_fault` tells apart.
 
     Accepted edges (#838 step 24b, P4):
     - an ``INSERT OR REPLACE`` replays as a delete and an insert, and the new row can get another ``rowid`` than it had (only
@@ -1528,7 +1622,7 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
     log_path = _change_log_path(Path(db_path))
     log = log_path.stem
     try:
-        _check_log(log_path)
+        _check_log(log_path, Path(db_path))
     except OSError as exc:  # it cannot even be looked at: a file at the folder's place, or no permission
         raise ReplayImpossibleError(f"the change log cannot be read: {exc}") from exc
     try:
@@ -1563,21 +1657,25 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
         raise ReplayImpossibleError(f"the change log cannot be applied: {exc!r}") from exc
 
 
-def _check_log(log_path: Path) -> None:
-    """``ReplayImpossibleError`` unless the change log is there and passes the integrity check; a held one propagates."""
+def _check_log(log_path: Path, db_path: Path) -> None:
+    """``ReplayImpossibleError`` unless the change log of ``db_path`` is there and passes the integrity check (a short index in it
+    is always mended). A held log propagates, and so does a mend's full or read-only disk; a log that cannot be opened is one
+    that cannot be read (spec 8.7 (b))."""
     from brain.health.anomaly import BrainIntegrityError
 
     found = stat_path(log_path)
     if found is None or found.size == 0:  # an empty file is no log, and a connect would delete the ``-wal`` beside it
         raise ReplayImpossibleError("the change log is missing")
     try:
-        check_database_file(log_path, caller="replay")
+        check_database_file(log_path, caller="replay", mends=db_path)
     except BrainIntegrityError as exc:
         if isinstance(exc.__cause__, sqlite3.Error) and is_lock_error(exc.__cause__):
             raise exc.__cause__ from None
         raise ReplayImpossibleError(f"the change log cannot be read: {exc.detail}") from exc
-    except sqlite3.Error as exc:
-        if is_lock_error(exc):
+    except integrity_retry.DATABASE_FAULTS as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        cannot_open = isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_CANTOPEN
+        if is_lock_error(exc) or (is_not_the_files_fault(exc) and not cannot_open):
             raise
         raise ReplayImpossibleError(f"the change log cannot be read: {exc}") from exc
 
@@ -1622,13 +1720,22 @@ def _apply(conn: sqlite3.Connection, statements: dict[str, str], op: str, seq: i
 
 
 def reindex(conn: sqlite3.Connection) -> None:
-    """Rebuild every index of the database itself with SQLite's own ``REINDEX``, table by table under ``main.``, so that an
-    attached change log is left alone (build answer B18). The caller runs the integrity check again afterwards (spec 8.7)."""
-    tables = conn.execute(
-        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'"
-    ).fetchall()
-    for (name,) in tables:
-        conn.execute(f"REINDEX main.{_quoted(name)}")
+    """Rebuild every index of the database itself: SQLite's own ``REINDEX``, table by table, and each search index. Under
+    ``main.``, so that an attached change log is left alone (build answer B18). The caller runs the integrity check again
+    afterwards (spec 8.7)."""
+    tables = conn.execute("SELECT name, sql FROM main.sqlite_master WHERE type = 'table'").fetchall()
+    for name, sql in tables:
+        if not sql.startswith("CREATE VIRTUAL"):
+            conn.execute(f"REINDEX main.{_quoted(name)}")
+        elif "USING FTS5(" in sql.upper():
+            rebuild_search_index(conn, name)
+
+
+def rebuild_search_index(conn: sqlite3.Connection, table: str) -> None:
+    """Rebuild one FTS5 search index from what it indexes (``memories``, or the copy of the text that ``works.db``'s keeps).
+    The caller ends the transaction."""
+    name = _quoted(table)
+    conn.execute(f"INSERT INTO main.{name}({name}) VALUES('rebuild')")
 
 
 def set_change_log_aside(db_path: str | Path, persona_dir: str | Path, stamp: str) -> None:
@@ -1661,11 +1768,17 @@ def open_copy_source(db_path: str | Path, uri_options: str = "") -> sqlite3.Conn
     )
 
 
-def check_database_file(path: str | Path, *, caller: str, read_only: bool = False, uri_options: str = "") -> None:
-    """Run :func:`check_integrity` on a database file, on a connection of its own that is closed: a file nothing else has open (a
-    finished copy), or with ``read_only`` a live one that must not be written (``uri_options``: see `open_copy_source`)."""
-    with closing(open_copy_source(path, uri_options) if read_only else sqlite3.connect(str(path))) as conn:
-        check_integrity(conn, path, caller=caller)
+def check_database_file(
+    path: str | Path, *, caller: str, read_only: bool = False, uri_options: str = "", mends: Path | None = None
+) -> None:
+    """Run the integrity check on a database file, on a connection of its own that is closed: a file nothing else has open (a
+    finished copy), or with ``read_only`` a live one that the check itself must not write (``uri_options``: see
+    `open_copy_source`). ``mends``: see `_check_and_mend`."""
+
+    def connect() -> sqlite3.Connection:
+        return open_copy_source(path, uri_options) if read_only else sqlite3.connect(str(path))
+
+    _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends).close()
 
 
 def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
@@ -1838,7 +1951,7 @@ def _about_the_data(exc: BaseException) -> bool:
 
     if isinstance(exc, BrainIntegrityError):
         return integrity_retry.is_damage(exc)
-    return not (isinstance(exc, sqlite3.Error) and is_replay_retryable(exc))
+    return not (isinstance(exc, sqlite3.Error) and is_not_the_files_fault(exc))
 
 
 def _is_salvage(out: Path, needs: str | None) -> bool:
@@ -1849,7 +1962,7 @@ def _is_salvage(out: Path, needs: str | None) -> bool:
         check_database_file(out, caller="salvage")
         with closing(sqlite3.connect(out)) as conn:
             names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-    except (BrainIntegrityError, sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+    except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
         return False
@@ -1865,7 +1978,7 @@ def _copy_if_sound(copy: Path, out: Path) -> bool:
         check_database_file(copy, caller="salvage")
         with closing(open_copy_source(copy)) as conn:
             copy_database(conn, out)
-    except (BrainIntegrityError, sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+    except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
         return False
@@ -1926,7 +2039,7 @@ def _read_with_python(source: Path, out: Path) -> bool:
             src.text_factory = lambda raw: raw.decode("utf-8", "replace")
             _read_into(src, dst)
             dst.commit()
-    except (sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         if not _about_the_data(exc):
             raise
         logger.warning("salvage: %s cannot be read (%s)", source.name, exc)
@@ -1965,7 +2078,7 @@ def _read_into(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
             if name == "memories_fts":
                 try:
                     MemoryStore.fts_rebuild(dst)
-                except sqlite3.DatabaseError as exc:  # no memories table was read: the store makes it anew
+                except integrity_retry.DATABASE_FAULTS as exc:  # no memories table was read: the store makes it anew
                     if not _about_the_data(exc):
                         raise
             continue
@@ -1984,7 +2097,7 @@ def _read_into(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
 def _create(dst: sqlite3.Connection, sql: str) -> None:
     try:
         dst.execute(sql)
-    except sqlite3.Error as exc:  # a garbled or doubled entry of the schema: its store makes what it needs at the next open
+    except integrity_retry.DATABASE_FAULTS as exc:  # a garbled or doubled schema entry: its store remakes it at the next open
         if not _about_the_data(exc):
             raise
         logger.warning("salvage: a part of the schema is left out (%s)", exc)
@@ -2012,11 +2125,11 @@ def _copy_rows(
         while (row := cursor.fetchone()) is not None:
             try:
                 dst.execute(insert, row)
-            except sqlite3.DatabaseError as exc:  # a row that damage made no row of this table
+            except integrity_retry.DATABASE_FAULTS as exc:  # a row that damage made no row of this table
                 if not _about_the_data(exc):
                     raise
                 logger.warning("salvage: a row of %s is left out (%s)", table, exc)
-    except (sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+    except integrity_retry.DATABASE_FAULTS as exc:
         if not _about_the_data(exc):
             raise
         logger.warning("salvage: %s is read only up to %s", table, exc)

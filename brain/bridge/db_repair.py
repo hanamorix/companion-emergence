@@ -8,7 +8,8 @@ from its verified hourly copy, through temp files, keeping the damaged set in ``
 the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged, and the
 changes logged after the copy are replayed onto the temp files (`sqlite_open.replay_change_log`). When the replay cannot run in
 full the copies go back as they are, the loss is reported, the window is asked whether the newer memories may be added back,
-and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. While the note
+and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. When the note
+names one as older than the app's own records of it, the window is also told so and how to go back. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
 next open that finds no repair running spawns a new one, which starts over. A copy is changed by no step; only the salvage
 moves one away, after reading it.
@@ -83,6 +84,7 @@ from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityErro
 from brain.health.db_copy import record_entry
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.health.report import report_anomaly, report_io_fault
+from brain.health.sidecar_sweep import kept_until
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
@@ -108,7 +110,7 @@ from brain.utils.sqlite_open import (
     database_copy_path,
     database_file_state,
     end_put_back_refusal,
-    is_replay_retryable,
+    is_not_the_files_fault,
     keep_existing_links,
     mark_repair_process,
     move_database_aside,
@@ -123,7 +125,7 @@ from brain.utils.sqlite_open import (
     stored_counter,
     strict_wal_profile,
 )
-from brain.utils.time import _filename_safe_timestamp, iso_utc
+from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display, to_local
 
 logger = logging.getLogger(__name__)
 
@@ -478,7 +480,7 @@ def _is_broken(db: Path) -> bool:
     if state is not DatabaseFile.PRESENT:
         return state is DatabaseFile.EMPTIED
     try:
-        check_database_file(db, caller="repair", read_only=True)
+        check_database_file(db, caller="repair", read_only=True, mends=db)
     except BrainIntegrityError as exc:
         if not integrity_retry.is_damage(exc):
             raise
@@ -504,7 +506,8 @@ def _restore(
 ) -> None:
     """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap. ``action``
     replaces the action of the rows. The row of the database named ``older`` also says that it was older than the app's own
-    records of it and where that file is kept (spec 8.6), as the note records it before anything is swapped.
+    records of it and where that file is kept (spec 8.6), as the note records it before anything is swapped, and the window is
+    told the same with the way back (:func:`_tell_of_older`).
 
     Accepted edge (P4): the put-back of a rebuildable database does not ask :func:`_folder_in_the_way` first; behind a folder
     that links out of the persona folder it fails and is tried again at the next maintenance pass, the app on."""
@@ -543,6 +546,8 @@ def _restore(
         _report(persona_dir, name, action or usual, detail)
         if lost is not None and name == "memories.db":
             recovery.offer_add_back(persona_dir, stamp, copied, lost)  # before the logs go and before the note does
+        if name == older:
+            _tell_of_older(persona_dir, name, where, copied, lost)  # before the logs go and before the note does
     if lost is not None:
         # The old log's numbers would be ahead of the restored counter, which the next open would call damage (spec 8.7): the log
         # is made anew, after the loss is reported and before the note goes.
@@ -558,6 +563,10 @@ def _swap(persona_dir: Path, names: list[str], temps: list[Path], stamp: str, ol
     """Keep the databases of one group aside and rename ``temps`` over them (spec 8.7 step 3 (d)). ``older`` is the name of
     the database whose kept file the note is to say."""
     databases = [persona_dir / name for name in names]
+    for temp in temps:  # after the last thing that writes them: a replay, a check's mend or the salvage
+        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
+            if stat_path(temp.with_name(temp.name + suffix)) is not None:
+                raise OSError(f"{temp.name}{suffix} was left beside the new file")
     for name, db in zip(names, databases, strict=True):  # all kept aside before the first rename: a failure swaps nothing
         present = stat_path(db) is not None
         kept = move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp)
@@ -571,6 +580,31 @@ def _swap(persona_dir: Path, names: list[str], temps: list[Path], stamp: str, ol
                 raise OSError(f"{db.name}{suffix} could not be moved aside")
     for db, temp in zip(databases, temps, strict=True):  # memories first, then hebbian
         replace_file(temp, db)  # atomic-write: ok -- publishes a checked database over the damaged one by rename
+
+
+def _tell_of_older(persona_dir: Path, name: str, where: str, copied: str, lost: str | None) -> None:
+    """The window's information notice after a newer state was put over an older database (spec 6.5, B45 Q2). ``where`` is
+    where the older file is kept, as the row has it. A notice that cannot be written is logged: the repair goes on.
+
+    Accepted edges (P4): there is none after a salvage (which does not come through here), and none when another finder wrote
+    the note first, without the cause; the row in the log stays. When the note could not record the kept file's place, the
+    notice names the folder of the kept files and no day."""
+    try:
+        kept = Path(where).parts
+        until = f" until {to_local(kept_until(kept[1])).date().isoformat()}" if len(kept) > 1 else ""
+        put_back = (  # wording: owner, end of build
+            "with the changes logged after it" if lost is None else "and the changes made after it could not be put back"
+        )
+        why = (  # wording: owner, end of build
+            f"this file was older than the app's own records of it. The copy made at {local_display(copied)} was put in its "
+            f"place, {put_back}. The older file is kept at {persona_dir / where}{until}. If you put it there on purpose and "
+            "want to go back: quit the app, then put a whole older copy of this kindled's folder into an empty one. The single "
+            "file put back by itself would be replaced again."
+        )
+        found_at = damage_note.noted_field(persona_dir, "found_at")
+        question_notice.add_info(persona_dir, name, why, repaired=True, found_at=found_at)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the notice does not hold up the repair
+        logger.warning("could not tell the user that %s of %s was older (%s)", name, persona_dir.name, exc)
 
 
 def _logs_there(databases: list[Path]) -> list[Path]:
@@ -614,7 +648,9 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
             replace_file(fresh, temp)  # atomic-write: ok -- over a temp that is there, so that it is never absent in between
             if record and stored_counter(temp) != record[db.name].get("counter"):
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
-            check_database_file(temp, caller="repair")
+            check_database_file(temp, caller="repair", mends=db)
+        except UnicodeDecodeError as exc:  # from reading the counter: SQLite's error text quotes a damaged file's bytes
+            raise _NoVerifiedCopyError(f"the copy of {db.name} is damaged") from exc
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):
                 raise
@@ -646,19 +682,16 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
             conn.commit()
     except ReplayImpossibleError as exc:  # json-io: ok -- #838 spec 8.7: the restore reports the reason
         return str(exc)
-    except sqlite3.Error as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; reported as above
-        if is_replay_retryable(exc):
+    except integrity_retry.DATABASE_FAULTS as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; as above
+        if is_not_the_files_fault(exc):
             raise
         return f"the change log cannot be applied: {exc}"
     finally:
         for conn in opened:
             conn.close()  # which rolls back what was not committed
-    for temp in temps:
-        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
-            if stat_path(temp.with_name(temp.name + suffix)) is not None:
-                raise OSError(f"{temp.name}{suffix} was left after the replay")
+    for db, temp in zip(databases, temps, strict=True):
         try:
-            check_database_file(temp, caller="replay")
+            check_database_file(temp, caller="replay", mends=db)
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):
                 raise
@@ -714,7 +747,7 @@ def put_back_rebuildable(persona_dir: Path) -> None:
             if _is_broken(db):
                 _put_back(persona_dir, name)
             end_put_back_refusal(db)
-        except (OSError, sqlite3.Error, BrainIntegrityError) as exc:
+        except (OSError, *integrity_retry.DATABASE_FAULTS, BrainIntegrityError) as exc:
             logger.warning("could not put back %s of %s (%s)", name, persona_dir.name, exc)
             report_io_fault(persona_dir, db, exc, file=name)
 

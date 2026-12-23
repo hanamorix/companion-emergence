@@ -7,11 +7,12 @@ Synthetic persona "bob" only; the stop's acts are recorded by ``tests/conftest.p
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from brain.memory.embedding_matrix import EmbeddingMatrix
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.migrator import companion_emergence
+from brain.migrator.cli import build_parser
 from brain.recovery.source_reader import read_source_edges, read_source_memories
 from brain.soul.store import SoulStore
 from brain.utils import log_throttle, sqlite_open
@@ -135,19 +137,6 @@ def test_a_page_reported_in_the_check_rows_is_not_rebuilt_over(persona, _no_real
         _open(persona / "works.db")
 
     assert reindexed == [] and _note(persona)["databases"] == ["works.db"]
-
-
-@pytest.mark.parametrize("check", [True, False])
-def test_an_index_that_is_wrong_is_rebuilt_and_stops_nothing(persona, _no_real_stop, check):
-    path = persona / "works.db"
-    _wrong_index(path)
-
-    _open(path, check=check)
-
-    with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        assert conn.execute("SELECT count(*) FROM t").fetchone() == (5,)
-    assert _note(persona) is None and _no_real_stop == []
 
 
 def _bad_check_row(path: Path) -> None:
@@ -548,7 +537,16 @@ def _raises(error: type[Exception], read):
 
 
 def _preflight(persona: Path):
-    assert _count(persona) == 0
+    """Through the command: the emptied database is named as not counted, and no error gets out."""
+    (persona / "persona_config.json").write_text('{"user_name": "Bob"}', encoding="utf-8")
+    argv = ["--source", "companion-emergence", "--input", str(persona), "--preflight"]
+    args = build_parser().parse_args(argv)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        assert args.func(args) == 0
+    result = json.loads(out.getvalue())
+    assert result["memory_count"] is None
+    assert [w["detail"]["database"] for w in result["warnings"]] == ["memories.db"]
 
 
 def _replace_offer_look(persona: Path):

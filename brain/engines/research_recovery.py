@@ -32,7 +32,6 @@ from __future__ import annotations
 import dataclasses
 import logging
 import re
-import sqlite3
 import sys
 import uuid
 from dataclasses import dataclass
@@ -43,6 +42,7 @@ from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
 from brain.engines.research import ResearchFire, ResearchLog, build_research_memory
 from brain.engines.research_notes import notes_path, read_notes
 from brain.engines.research_session import parse_session_output
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import JsonFileError, append_jsonl, read_json, read_jsonl, write_json
 from brain.memory.pending import PendingQueue, route_write
 from brain.memory.store import MemoryStore
@@ -305,7 +305,7 @@ def _write_pairs(
                 append_jsonl(journal_path, {"key": _fire_key(fire), "memory_id": memory_id})
                 counts["recovered"] += 1
             linked[_fire_key(fire)] = memory_id
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, *DATABASE_FAULTS) as exc:
             logger.warning("research recovery: fire %s could not be recovered (%s: %s)", _fire_key(fire), type(exc).__name__, exc)
             counts["errors"] += 1
             deferred.add(_fire_key(fire))

@@ -13,21 +13,23 @@ import shutil
 import sqlite3
 import sys
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from brain import dev_constants
 from brain.bridge import db_repair
-from brain.health import db_copy
+from brain.health import damage_note, db_copy, question_notice, unreadable
 from brain.health.anomaly import BrainIntegrityError
+from brain.health.sidecar_sweep import kept_until, sweep_stale_sidecars
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import sqlite_open
-from brain.utils.time import _filename_safe_timestamp
+from brain.utils.time import _filename_safe_timestamp, local_display, to_local
 from tests.unit.brain.bridge.test_db_repair_838 import (
     PAIR,
+    RECORD,
     Killed,
     _damage,
     _kept,
@@ -219,32 +221,53 @@ def _no_store_method(*args, **kwargs):
     raise AssertionError("the replay is plain SQL")
 
 
+def _open(persona: Path, name: str) -> None:
+    (MemoryStore if name == "memories.db" else HebbianMatrix)(persona / name).close()
+
+
+def _info(persona: Path, name: str) -> list[str]:
+    return [entry["why"] for entry in question_notice.read(persona)["info"] if entry["file"] == name]
+
+
 @pytest.mark.parametrize(
-    ("log_kept", "killed"),
-    [(True, False), (False, False), (True, True)],
-    ids=["behind-its-log", "behind-the-newest-copy", "repair-killed-after-the-swap"],
+    ("name", "log_kept", "killed"),
+    [
+        ("memories.db", True, None),
+        ("memories.db", False, None),
+        ("hebbian.db", True, None),
+        ("memories.db", True, (db_repair, "_report")),
+        ("memories.db", True, (damage_note, "remove_note")),
+    ],
+    ids=[
+        "behind-its-log",
+        "behind-the-newest-copy",
+        "hebbian",
+        "repair-killed-after-the-swap",
+        "repair-killed-after-the-notice",
+    ],
 )
 def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so(
-    persona, starts, _no_real_stop, monkeypatch, log_kept, killed
+    persona, starts, _no_real_stop, monkeypatch, name, log_kept, killed
 ):
+    """And the window's notice (S205): once, with the kept file's place and day and the way back, until it is closed."""
     _remember(persona, "old")
     _new_process()
-    older = (persona / "memories.db").read_bytes()
+    older = (persona / name).read_bytes()
     _remember(persona, "newer")
     expected = _copy(persona)
     for suffix in ("-wal", "-shm"):
-        (persona / f"memories.db{suffix}").unlink(missing_ok=True)
-    (persona / "memories.db").write_bytes(older)
+        (persona / f"{name}{suffix}").unlink(missing_ok=True)
+    (persona / name).write_bytes(older)
     if not log_kept:
         shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
     _new_process()
 
     with pytest.raises(BrainIntegrityError):
-        MemoryStore(persona / "memories.db")
-    assert _note(persona)["older"] == "memories.db"
+        _open(persona, name)
+    assert _note(persona)["older"] == name
     if killed:  # the run that follows keeps the restored file aside too, and must still name the older one
         with monkeypatch.context() as patch:
-            _stage(patch, db_repair, "_report", 1, Killed())
+            _stage(patch, *killed, 1, Killed())
             with pytest.raises(Killed):
                 _repair(persona)
     _repair(persona)
@@ -252,12 +275,69 @@ def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so
     action = "database_restored" if log_kept else "restored_without_replay"
     details = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == action}
     head = "the database was older than the app's own records of it; the older file is kept at "
-    assert details["memories.db"].startswith(head)
-    assert "; restored from the copy of " in details["memories.db"]
-    assert (", with the changes logged after it" in details["memories.db"]) == log_kept
-    assert (persona / details["memories.db"].removeprefix(head).split(";")[0]).read_bytes() == older
-    assert details["hebbian.db"].startswith("restored from the copy of ")
+    assert details[name].startswith(head)
+    assert "; restored from the copy of " in details[name]
+    assert (", with the changes logged after it" in details[name]) == log_kept
+    kept = details[name].removeprefix(head).split(";")[0]
+    assert (persona / kept).read_bytes() == older
+    assert details["hebbian.db" if name == "memories.db" else "memories.db"].startswith("restored from the copy of ")
     assert _state(persona) == expected
+
+    (why,) = _info(persona, name)
+    copied = json.loads((persona / RECORD).read_text(encoding="utf-8"))[name]["copied_at"]
+    deleted_after = kept_until(Path(kept).parts[1])
+    assert "older than the app's own records of it" in why
+    assert f"The copy made at {local_display(copied)} was put in its place" in why
+    assert ("with the changes logged after it" in why) == log_kept
+    assert ("could not be put back" in why) != log_kept
+    assert f"kept at {persona / kept} until {to_local(deleted_after).date().isoformat()}." in why
+    assert "quit the app" in why and "into an empty one" in why
+    offers = [e["question"] for e in question_notice.read(persona)["files"].values()]
+    assert offers == ([] if log_kept else [question_notice.ADD_BACK])
+    # the day is the sweep's
+    sweep_stale_sidecars(persona, now=deleted_after - timedelta(hours=1))
+    assert (persona / kept).exists()
+    sweep_stale_sidecars(persona, now=deleted_after + timedelta(hours=1))
+    assert not (persona / kept).exists()
+
+    question_notice.add_info(persona, name, "could not")
+    assert _info(persona, name) == [why, "could not"]
+    request = persona / f"{dev_constants.QUESTION_REQUEST_PREFIX}1000000000000.json"
+    request.write_text(json.dumps({"question": "replace", "answer": "close", "files": [name]}), encoding="utf-8")
+    unreadable.answer_requests(persona)
+    assert _info(persona, name) == []
+
+
+def test_a_notice_without_the_kept_place_names_the_folder_and_no_day(persona, starts, _no_real_stop, monkeypatch):
+    _remember(persona, "old")
+    _copy(persona)
+    damage_note.write_note(persona, list(PAIR), "test", older="memories.db")
+    monkeypatch.setattr(damage_note, "set_older_kept", lambda *args: None)  # as a note that cannot be written leaves it
+
+    _repair(persona)
+
+    (why,) = _info(persona, "memories.db")
+    assert f"kept at {persona / dev_constants.DAMAGED_FILES_DIRNAME}. " in why
+
+
+@pytest.mark.parametrize("cause", ["another-finder-wrote-the-note", "the-notice-cannot-be-written"])
+def test_a_repair_without_a_notice_still_ends(persona, starts, _no_real_stop, monkeypatch, caplog, cause):
+    _remember(persona, "old")
+    _copy(persona)
+    unwritable = cause == "the-notice-cannot-be-written"
+    damage_note.write_note(persona, list(PAIR), "test", older="memories.db" if unwritable else None)
+    if unwritable:
+
+        def full_disk(*args, **kwargs):
+            raise OSError("no space left")
+
+        monkeypatch.setattr(question_notice, "add_info", full_disk)
+
+    _repair(persona)
+
+    assert _note(persona) is None and len(starts) == 1
+    assert question_notice.read(persona)["info"] == []
+    assert ("could not tell the user that memories.db of bob was older" in caplog.text) == unwritable
 
 
 def test_what_an_older_version_wrote_is_lost_and_reported_as_a_full_restore(persona, starts, _no_real_stop):
@@ -455,6 +535,11 @@ def _a_file_where_the_log_folder_belongs(persona: Path) -> None:
     (persona / dev_constants.CHANGE_LOG_DIRNAME).write_bytes(b"")
 
 
+def _a_folder_where_a_log_belongs(persona: Path) -> None:
+    _log_path(persona, "hebbian.db").unlink()
+    _log_path(persona, "hebbian.db").mkdir()
+
+
 def _row_that_cannot_be_applied(persona: Path) -> None:
     """The last row of the second file, so that the first has applied in full and the second in part: the replay fails halfway."""
     _sql(_log_path(persona, "hebbian.db"), "UPDATE hebbian_changes SET op = 'bogus' WHERE seq = (SELECT max(seq) FROM hebbian_changes)")
@@ -479,6 +564,7 @@ def _a_row_twice(persona: Path) -> None:
         _log_that_is_no_database,
         _empty_log,
         _a_file_where_the_log_folder_belongs,
+        _a_folder_where_a_log_belongs,
         _row_that_cannot_be_applied,
         _column_the_copy_does_not_have,
         _a_row_twice,
@@ -535,11 +621,7 @@ def test_damage_to_the_write_ahead_log_is_found_by_the_open_and_repaired_in_full
     _assert_replayed(persona, expected, starts)
 
 
-def test_a_replayed_copy_that_fails_its_check_is_restored_without_the_replay(persona, starts, monkeypatch):
-    _remember(persona, "old")
-    _copy(persona)
-    _remember(persona, "newer")
-    copies = _state_of_copies(persona)
+def _fails_its_check(monkeypatch) -> None:
     real = db_repair.check_database_file
 
     def failing(path, *, caller, **kwargs):
@@ -548,6 +630,24 @@ def test_a_replayed_copy_that_fails_its_check_is_restored_without_the_replay(per
         real(path, caller=caller, **kwargs)
 
     monkeypatch.setattr(db_repair, "check_database_file", failing)
+
+
+def _meets_error_text_that_is_not_utf8(monkeypatch) -> None:
+    """At the layout step: the replay's own statements report theirs as a log that cannot be applied."""
+
+    def step(conn) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(db_repair.MemoryStore, "layout_setup", lambda path: step)
+
+
+@pytest.mark.parametrize("spoil", [_fails_its_check, _meets_error_text_that_is_not_utf8], ids=["check", "not-utf8"])
+def test_a_replayed_copy_that_fails_is_restored_without_the_replay(persona, starts, monkeypatch, spoil):
+    _remember(persona, "old")
+    _copy(persona)
+    _remember(persona, "newer")
+    copies = _state_of_copies(persona)
+    spoil(monkeypatch)
     _damage(persona / "memories.db")
     _write_note(persona)
 

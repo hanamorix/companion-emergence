@@ -27,12 +27,19 @@ from typing import Any
 
 from brain import app_config, dev_constants
 from brain.bridge.daemon import lock_holder
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
-from brain.migrator.install_swap import PersonaInUseError, install_over, refuse_if_in_use
+from brain.migrator.install_swap import (
+    PersonaInUseError,
+    install_build,
+    install_over,
+    refuse_if_in_use,
+    refuse_input_overlap,
+)
 from brain.migrator.left_out import ImportStopped, LeftOut, left_out, stops_import
 from brain.migrator.report import MigrationReport
 from brain.paths import get_persona_dir
-from brain.utils.sqlite_open import DatabaseFile, database_file_state
+from brain.utils.sqlite_open import DatabaseFile, database_file_state, untouched_uri_options
 
 
 @dataclass(frozen=True)
@@ -71,11 +78,12 @@ def _count_rows(db: Path, table: str) -> int:
         raise sqlite3.DatabaseError("the database is empty or missing while a copy of it is there")
     if state is not DatabaseFile.PRESENT:
         return 0
-    # This only reads: a mode=ro open, outside the shared open (#838 spec 8.5).
+    # This only reads: a mode=ro open, outside the shared open (#838 spec 8.5), that makes and changes no file in the source
+    # folder (3.12).
     # memdb-single-writer reader exception: only a SELECT COUNT(*) of a SOURCE persona's
     # tables (memories.db among them) for the migrate preflight. It stays outside
     # MemoryStore for now (owner ruling); the scanner is tests/unit/test_memories_db_single_writer.py.
-    conn = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro{untouched_uri_options(db)}", uri=True)
     try:
         return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
     finally:
@@ -84,9 +92,9 @@ def _count_rows(db: Path, table: str) -> int:
 
 def _read_source_lived_age(input_dir: Path) -> float:
     """Read lived_age_hours from the source's felt_time_state.json without
-    mutating it. 0.0 if absent or unreadable (fresh-brain default); a
-    damaged one, or a value that is no number, raises."""
-    data = read_json(input_dir / "felt_time_state.json", default=dict, expect=dict)
+    mutating it. 0.0 if absent (fresh-brain default); a damaged or
+    unreadable one, or a value that is no number, raises."""
+    data = read_json(input_dir / "felt_time_state.json", default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
     return float(data.get("lived_age_hours", 0.0))
 
 
@@ -163,7 +171,7 @@ def preflight_companion_emergence(input_dir: Path) -> dict[str, Any]:
     for key, name, table in _COUNTED:
         try:
             result[key] = _count_rows(input_dir / name, table)
-        except (sqlite3.DatabaseError, OSError) as exc:  # json-io: ok -- 3.12: the count stays None and the database is named
+        except (*DATABASE_FAULTS, OSError) as exc:  # json-io: ok -- 3.12: the count stays None and the database is named
             result["warnings"].append(
                 {"code": "uncounted_database", "message": f"{name}: {exc}", "detail": {"database": name}}
             )
@@ -180,7 +188,9 @@ def migrate_companion_emergence(args: CompanionEmergenceMigrateArgs) -> Migratio
     """
     from brain.migrator.cli import _acquire_migrate_lock, _migrate_lock_path, _release_migrate_lock
 
-    lock_path = _migrate_lock_path(get_persona_dir(args.install_as))
+    target_dir = get_persona_dir(args.install_as)
+    refuse_input_overlap(args.input_dir, target_dir)
+    lock_path = _migrate_lock_path(target_dir)
     lock_fd = _acquire_migrate_lock(lock_path)
     try:
         return _migrate_companion_emergence_locked(args)
@@ -206,48 +216,47 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
             )
         refuse_if_in_use(target_dir)  # #754: before any work; install_over checks again at the swap
 
-    # #754: build the copy in <name>.new and swap it in under the start lock, so nothing starts in a half-copied folder.
-    work_dir = target_dir.with_name(f"{target_dir.name}.new")
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
     # #838 3.12: a folder copied while its app runs can hold a change log ahead of the databases beside it. The probe writes
     # nothing in the source. Accepted edges (P4): a lock whose process id cannot be read, or that cannot be opened for writing,
     # reads as free; commands are not seen; nor is an app that starts while the copy runs.
     if lock_holder(args.input_dir) is not None:
         raise PersonaInUseError(args.input_dir, source=True)
-    with stops_import(args.input_dir):  # a file that cannot be copied is named in the error
-        shutil.copytree(args.input_dir, work_dir, dirs_exist_ok=False)
 
-    not_read: list[LeftOut] = []
-    try:
-        lived_age = _read_source_lived_age(args.input_dir)
-    except (OSError, TypeError, ValueError) as exc:  # read only for this record: left out and named (#838 3.12)
-        lived_age = 0.0
-        not_read.append(left_out(args.input_dir / "felt_time_state.json", exc))
+    # #754: build the copy in <name>.new and swap it in under the start lock, so nothing starts in a half-copied folder.
+    with install_build(target_dir) as work_dir:
+        with stops_import(args.input_dir):  # a file that cannot be copied is named in the error
+            shutil.copytree(args.input_dir, work_dir, dirs_exist_ok=True)  # `install_build` made it, empty
 
-    manifest = {
-        "generated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "migrated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "source_kind": "companion-emergence",
-        "source_input_dir": str(args.input_dir),
-        "source_size_bytes": preflight["source_size_bytes"],
-        "memory_count": preflight["memory_count"],
-        "crystallization_count": preflight["crystallization_count"],
-        "hebbian_edge_count": preflight["hebbian_edge_count"],
-        "lived_age_hours_at_migration": lived_age,
-    }
-    # The import record keeps the chain its fourth writer (migrator/report.py) keeps (#838 spec 7.2); the folder was
-    # copied from the input folder, so the chain is empty unless that folder already held a record. [#838 E3] The write
-    # also leaves `source-manifest.json.heal.lock` in the folder, which travels into the installed persona.
-    write_json(
-        work_dir / "source-manifest.json",
-        manifest,
-        indent=2,
-        fsync=False,
-        backups=dev_constants.BACKUP_COPIES,
-        persona_dir=work_dir,
-    )
-    install_over(target_dir, work_dir)  # raises PersonaInUseError while the start lock is held
+        not_read: list[LeftOut] = []
+        try:
+            lived_age = _read_source_lived_age(args.input_dir)
+        except (OSError, TypeError, ValueError) as exc:  # read only for this record: left out and named (#838 3.12)
+            lived_age = 0.0
+            not_read.append(left_out(args.input_dir / "felt_time_state.json", exc))
+
+        manifest = {
+            "generated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "migrated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "source_kind": "companion-emergence",
+            "source_input_dir": str(args.input_dir),
+            "source_size_bytes": preflight["source_size_bytes"],
+            "memory_count": preflight["memory_count"],
+            "crystallization_count": preflight["crystallization_count"],
+            "hebbian_edge_count": preflight["hebbian_edge_count"],
+            "lived_age_hours_at_migration": lived_age,
+        }
+        # The import record keeps the chain its fourth writer (migrator/report.py) keeps (#838 spec 7.2); the folder was
+        # copied from the input folder, so the chain is empty unless that folder already held a record. [#838 E3] The write
+        # also leaves `source-manifest.json.heal.lock` in the folder, which travels into the installed persona.
+        write_json(
+            work_dir / "source-manifest.json",
+            manifest,
+            indent=2,
+            fsync=False,
+            backups=dev_constants.BACKUP_COPIES,
+            persona_dir=work_dir,
+        )
+        install_over(target_dir, work_dir)  # raises PersonaInUseError while the start lock is held
 
     app_config.write_if_missing(args.install_as)
 
