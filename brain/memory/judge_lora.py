@@ -38,6 +38,7 @@ the trained head (verified by the inc7 merge round-trip tests).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 import uuid
@@ -46,8 +47,10 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from brain import tunables
+from brain.health import question_notice
 from brain.health.json_io import read_text_result
 from brain.health.report import report_io_fault
+from brain.health.unreadable import read_fault
 from brain.memory.relevance_judge import label_for_score
 from brain.utils.atomic_write import save_with_backup_text
 from brain.utils.file_ops import list_dir, stat_path
@@ -368,20 +371,91 @@ def resolve_current_checkpoint(persona_dir: str | Path, *, read: PointerRead | N
 
 
 def stored_checkpoints(champion_root: str | Path) -> list[str]:
-    """The names of the stored `adapter-*` checkpoint dirs under `champion_root`. Raises `OSError` when it cannot be listed."""
+    """The names of the stored `adapter-*` checkpoint dirs under `champion_root`. Raises `OSError` when it cannot be listed.
+
+    One that cannot be looked at is counted: a fault on a checkpoint that the pointer does not name stops nothing (#838 B45),
+    and no rebuild of a damaged pointer takes it for "none stored"."""
     root = Path(champion_root)
-    names = (name for name in list_dir(root) if name.startswith(_ADAPTER_PREFIX))
-    return [name for name in names if (found := stat_path(root / name)) is not None and found.is_dir]
+    stored = []
+    for name in list_dir(root):
+        if not name.startswith(_ADAPTER_PREFIX):
+            continue
+        try:
+            found = stat_path(root / name)
+        except OSError:
+            stored.append(name)
+            continue
+        if found is not None and found.is_dir:
+            stored.append(name)
+    return stored
+
+
+def checkpoint_fault(folder: str | Path) -> OSError | None:
+    """Read every file of a stored checkpoint through (`read_fault`): the first fault, or None when all read."""
+    try:
+        for name in list_dir(folder):
+            path = Path(folder) / name
+            found = stat_path(path)
+            fault = checkpoint_fault(path) if found is not None and found.is_dir else read_fault(path)
+            if fault is not None:
+                return fault
+    except OSError as exc:  # json-io: ok -- 2.3: the caller reports it
+        return exc
+    return None
+
+
+def _fault_state(persona_dir: str | Path) -> str | None:
+    """The state of the judge's one entry in the notice file (#838 B45), or None without one (or when the notice cannot be
+    read). It is listed under the pointer's own path, whatever met the fault."""
+    name = pointer_file(champion_dir("")).as_posix()
+    try:
+        entry = question_notice.read(Path(persona_dir))["files"].get(name)
+    except (OSError, ValueError):  # json-io: ok -- #838 6.5: an unreadable notice is read again at the next look
+        return None
+    return None if entry is None else entry.get("state")
+
+
+def fault_is_lasting(persona_dir: str | Path) -> bool:
+    """Whether the maintenance pass's second look found the judge's fault still there (#838 B45)."""
+    return _fault_state(persona_dir) == question_notice.LASTING
+
+
+def second_look(persona_dir: str | Path) -> None:
+    """The maintenance pass's look at the judge (#838 2.3, 3.10): a fault still there is marked as lasting. Nothing else is
+    changed here; the next judge step rebuilds, because it needs the settings rows."""
+    persona_dir = Path(persona_dir)
+    if read_pointer(champion_dir(persona_dir), persona_dir=persona_dir).state != "unreadable":
+        return
+    name = pointer_file(champion_dir("")).as_posix()
+
+    def mark(data: dict) -> None:
+        if name in data["files"]:
+            data["files"][name]["state"] = question_notice.LASTING
+
+    question_notice.update(persona_dir, mark)
+
+
+def report_load_fault(persona_dir: str | Path, read: PointerRead) -> None:
+    """After a training that failed: when the files of the checkpoint it started from cannot be read (a missing right and a file
+    held by another program included), that is a fault on the judge (#838 B45). Never raises."""
+    current = resolve_current_checkpoint(persona_dir, read=read)
+    if current is None or (fault := checkpoint_fault(current)) is None:
+        return
+    report_io_fault(Path(persona_dir), current, fault)
+    question_notice.note(pointer_file(champion_dir(persona_dir)), Path(persona_dir))
 
 
 def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = None) -> PointerRead:
     """What the `current` pointer says, and the name it holds (#838 3.10): the one read of it. Never raises.
 
     `damaged`: not UTF-8, a NUL byte, empty (name None), or a name that is no stored checkpoint. `unreadable`: an I/O fault on the
-    pointer, on listing the checkpoint folder (which looks at every checkpoint in it), or on looking into the checkpoint the
-    pointer names; it is reported, and the
-    weekly step is skipped. Either way the pointer is left as it is; `judge_selftune.repair_judge_pointer` rebuilds a damaged one
-    where it can. A missing pointer is `absent`, and nothing is written."""
+    pointer, on listing the checkpoint folder, or on looking into the checkpoint the pointer names; it is reported, noted as the
+    judge's one entry, and the weekly step is skipped. Either way the pointer is left as it is;
+    `judge_selftune.repair_judge_pointer` rebuilds a damaged one where it can, and the judge one whose fault lasts. A missing
+    pointer is `absent`, and nothing is written.
+
+    While the judge's entry stands (B45), the named checkpoint's files are read through, and only a look that has read them
+    takes the entry away."""
     pointer = pointer_file(champion_root)
     looked = pointer  # what the report names
     try:
@@ -389,26 +463,32 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
         stored = stored_checkpoints(champion_root)
         # stat_path, not exists(): a pointer that cannot be looked at is never taken for an absent one (the clean-ups delete then)
         if stat_path(pointer) is None:
-            return PointerRead("absent", None)
-        # the default is not blank so that an empty pointer counts as damaged; reset=False leaves a damaged one in place
-        res = read_text_result(pointer, default=lambda: "?", reset=False, persona_dir=persona_dir)
-        if res.outcome == "defaulted":
-            return PointerRead("damaged", None)
-        name = res.data.strip()
-        if name not in stored:
-            return PointerRead("damaged", name)
-        looked = Path(champion_root) / name
-        # stat_path, not exists(), which answers False for a folder it cannot look into (B40)
-        return PointerRead("ok", name, stat_path(looked / _ADAPTER_CONFIG_FILE) is not None)
+            answer = PointerRead("absent", None)
+        else:
+            # the default is not blank so that an empty pointer counts as damaged; reset=False leaves a damaged one in place
+            res = read_text_result(pointer, default=lambda: "?", reset=False, persona_dir=persona_dir)
+            name = None if res.outcome == "defaulted" else res.data.strip()
+            if name not in stored:
+                answer = PointerRead("damaged", name)
+            else:
+                looked = Path(champion_root) / name
+                # stat_path, not exists(), which answers False for a folder it cannot look into (B40)
+                stat_path(looked)
+                answer = PointerRead("ok", name, stat_path(looked / _ADAPTER_CONFIG_FILE) is not None)
+        if persona_dir is not None and _fault_state(persona_dir) is not None:
+            if answer.state == "ok" and (fault := checkpoint_fault(looked)) is not None:
+                raise fault
+            # one that cannot be taken away now is tried again at the next look
+            with contextlib.suppress(OSError, ValueError):
+                question_notice.forget(pointer, Path(persona_dir))
+        return answer
     except OSError as exc:  # json-io: ok -- 2.3: reported here; nothing is moved, written or deleted for it
-        # Accepted (#838 B37, B40, the exceptions to 2.3's rebuild): a fault on the pointer or on the checkpoint it names that
-        # lasts keeps the weekly training off as long as it lasts. Rebuilding would move the file away: a missing pointer lets
-        # the clean-up delete every checkpoint, and a missing checkpoint is the tuned judge lost.
-        failed = Path(exc.filename or "")
-        if failed.name.startswith(_ADAPTER_PREFIX):  # the listing could not look at a checkpoint folder
-            looked = failed
         if persona_dir is not None:
-            report_io_fault(Path(persona_dir), looked, exc)
+            # muted: the report would note the path it names, and the judge has one entry, under its pointer (B45)
+            with question_notice.muted():
+                report_io_fault(Path(persona_dir), looked, exc)
+            # Accepted (#838 P4): a `current` that is itself a folder is never noted (no saved file), so it is not rebuilt.
+            question_notice.note(pointer, Path(persona_dir))
         warn_throttled(logger, f"judge_pointer:{looked}", "read_pointer: cannot read %s", looked)
         return PointerRead("unreadable", None)
 

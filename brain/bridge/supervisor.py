@@ -1590,11 +1590,11 @@ def _build_gated_jobs(
             from brain.memory import judge_lora
 
             # #838 B37, B40: while the judge pointer cannot be read, or the checkpoint it names cannot be looked into, the step does
-            # nothing and is tried again at the next quiet moment.
+            # nothing and is tried again at the next quiet moment, until the fault counts as lasting and the step rebuilds (B45).
             # Looked at before memories.db is opened, since a skipped step comes again about once a minute while the app is idle.
-            # A lasting fault keeps the training off as long as it lasts (accepted). This read is handed to the step.
+            # This read is handed to the step.
             pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
-            if pointer[0] == "unreadable":
+            if pointer[0] == "unreadable" and not judge_lora.fault_is_lasting(persona_dir):
                 return JobOutcome.SKIPPED
             with ExitStack() as stack, cli_throttle.background_slot() as slot:
                 if not slot:

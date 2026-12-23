@@ -363,6 +363,7 @@ _MAY_IMPORT_REPORT = (
     "brain/ingest/pipeline.py",  # the poison file (B22)
     "brain/memory/judge_selftune.py",  # the one row of a damaged judge pointer, rebuilt, removed or left (3.10, 6.1)
     "brain/memory/judge_lora.py",  # a pointer, folder or checkpoint that cannot be looked at: no read wrote its row (B37, B40)
+    "brain/health/sidecar_sweep.py",  # a set-aside folder the 14-day clean-up cannot delete (B45)
 )
 
 
