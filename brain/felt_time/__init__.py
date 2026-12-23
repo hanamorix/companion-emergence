@@ -357,6 +357,7 @@ class FeltTime:
             energy_long_avg=carry.long_avg,
             energy_long_weight=carry.long_weight,
             energy_feelings=feelings,
+            extra=self._state.extra,
         )
         persist(self._state, self.persona_dir)
 
@@ -367,7 +368,7 @@ def _replay_from_logs(persona_dir: Path) -> FeltTimeState:
     after a replay — this is honest: a recovered brain doesn't get to fabricate
     its accumulated age."""
     # Arc anchors only (#676 D16): dream, growth and soul are filled by the next tick under
-    # D7, so the read-only loader never opens memories.db for a dream label. Like a tick, keep
+    # D7, so the loader never opens memories.db for a dream label. Like a tick, keep
     # the last _ARC_ANCHOR_CAP arc events and take the last as the arc anchor, in write order
     # (position in arcs.log.jsonl), not by timestamp (#676 D27): an arc_opened row is stamped
     # with its seed's earlier time, and a rebuild that kept by timestamp would leave the next

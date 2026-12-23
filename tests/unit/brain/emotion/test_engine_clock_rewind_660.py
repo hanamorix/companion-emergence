@@ -314,8 +314,14 @@ def test_a_recovery_rebuild_after_a_corrected_clock_has_no_future_day(tmp_path: 
     assert all(d.day <= _day(11) for e in state.emotions.values() for d in e.snapshot)
 
 
-@pytest.mark.parametrize("damage", ["one bad feeling in the main file", "a main file that does not parse"])
-def test_a_repair_from_copies_after_a_corrected_clock_neither_freezes_nor_counts_twice(tmp_path: Path, damage: str) -> None:
+@pytest.mark.parametrize(
+    ("damage", "corrected"),
+    [("one bad feeling in the main file", 11), ("a main file that does not parse", 11), ("its only feeling bad in the main file", 10)],
+    ids=["one-bad-feeling", "unparsable", "only-feeling-bad-same-day"],
+)
+def test_a_repair_from_copies_after_a_corrected_clock_neither_freezes_nor_counts_twice(
+    tmp_path: Path, damage: str, corrected: int
+) -> None:
     # #660 with #838: the copies were saved on the wrong clock and have counted the row made then already.
     persona = make_persona(tmp_path / "persona", [row(_WRONG, emotions={"joy": 9.0}, mid="m")])
     saved = _forward_state(real=10, wrong_until=22)
@@ -327,13 +333,17 @@ def test_a_repair_from_copies_after_a_corrected_clock_neither_freezes_nor_counts
         data = json.loads(main.read_text(encoding="utf-8"))
         data["emotions"]["grief"] = "not a feeling"
         main.write_text(json.dumps(data), encoding="utf-8")
+    elif damage == "its only feeling bad in the main file":
+        data = json.loads(main.read_text(encoding="utf-8"))
+        data["emotions"]["joy"] = "not a feeling"
+        main.write_text(json.dumps(data), encoding="utf-8")
     else:
         main.write_bytes(b"\x00 not json")
-    clock = local_noon(local_day(11))
+    clock = local_noon(local_day(corrected))
     engine_rebuild.rebuild(persona, "recovery", clock, faded_emotions_of=engine_rebuild._stored_emotions, modifier_of=lambda _m: 1.0)
     state = state_of(persona)
     joy = state.emotions["joy"]
-    assert state.active_day == _day(11)
+    assert state.active_day == _day(11)  # day 10 has its snapshot, so the open day comes back to day 11 at the earliest
     assert [d.day for d in joy.snapshot] == [_day(8), _day(9), _day(10)]
     assert joy.short.avg <= 4.0
     later = local_noon(local_day(12))

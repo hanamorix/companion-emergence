@@ -400,7 +400,8 @@ def repair_judge_pointer(store, persona_dir: Path) -> None:
     has its knob row (every checkpoint that was in use has one; a rejected or half-written one has none) the pointer gets its
     name again; with no stored checkpoint it is moved aside, as when no judge was ever trained; otherwise it is reported and left,
     the base judge serves and nothing is deleted. The damaged pointer is kept aside for 14 days where it is replaced or removed.
-    A pointer that cannot be read is only reported (by the read), and nothing is deleted for it either. Nothing swaps a checkpoint in meanwhile: the two steps and
+    A pointer that cannot be read, or whose checkpoint cannot be looked into, is only reported (by the read), and nothing is
+    deleted for it either. Nothing swaps a checkpoint in meanwhile: the two steps and
     the weekly swap all run one after the other in the supervisor's one loop.
 
     Accepted (#838 P4): when it is left damaged, the next accepted swap deletes the older checkpoints, and with them what
@@ -473,7 +474,7 @@ def _reap_orphan_knob_rows(store, persona_dir: Path) -> int:
     from brain.memory.relevance_judge import judge_knob_key
 
     root = judge_lora.champion_dir(persona_dir)
-    state, name = judge_lora.read_pointer(root, persona_dir=persona_dir)
+    state, name, _ = judge_lora.read_pointer(root, persona_dir=persona_dir)
     if state not in ("ok", "absent"):
         logger.warning("judge self-tune: %s is %s; skipping the knob-row reap", judge_lora.pointer_file(root), state)
         return 0
@@ -696,8 +697,9 @@ def _run_judge_selftune_tick(
 
     First (before the gate, when `persona_dir` is given) it takes the `current`
     pointer's read (`pointer`, the caller's, or its own), rebuilding a damaged
-    one (`repair_judge_pointer`) and reading again. One that cannot be read
-    ends the tick there, with nothing done (`pointer_unreadable`, #838 B37):
+    one (`repair_judge_pointer`) and reading again. One that cannot be read,
+    or whose checkpoint cannot be looked into, ends the tick there, with
+    nothing done (`pointer_unreadable`, #838 B37, B40):
     the skip and the current checkpoint come from that one read. Then it reaps stored
     checkpoint dirs the pointer does not name (`judge_lora.reap_unreferenced`):
     the retry path for a previous checkpoint whose post-swap delete the OS

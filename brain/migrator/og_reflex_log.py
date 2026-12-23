@@ -33,14 +33,17 @@ def migrate_reflex_log(
     *,
     og_data_dir: Path,
     persona_dir: Path,
+    dropped: list[str] | None = None,
 ) -> int:
-    """Read og_data_dir/nell_reflex_log.json, transform, write to persona_dir/reflex_log.json.
+    """Read og_data_dir/nell_reflex_log.json, transform, write to persona_dir/reflex_log.json. A fire that cannot be used is
+    left out, its reason added to ``dropped``.
 
     Returns:
         migrated_fires — count of fires migrated.
 
     Returns 0 silently if the OG file is missing or has no fires.
     """
+    dropped = [] if dropped is None else dropped
     src = og_data_dir / "nell_reflex_log.json"
     # CONTENT: a missing source is 0 fires; a damaged or unreadable one raises.
     og = read_json(src, default=dict, recover=Recovery.CONTENT, expect=dict)
@@ -50,13 +53,16 @@ def migrate_reflex_log(
     og_fires = og.get("fires", [])
     if not isinstance(og_fires, list):
         logger.warning("nell_reflex_log.json 'fires' is not a list; skipping")
+        dropped.append("'fires' is not a list")
         return 0
 
     migrated_fires: list[dict[str, Any]] = []
     for og_fire in og_fires:
         if not isinstance(og_fire, dict):
+            dropped.append("a fire that is not an object")
             continue
         if "arc" not in og_fire or "fired_at" not in og_fire:
+            dropped.append("a fire without arc or fired_at")
             continue
         new_fire = {
             "arc": og_fire["arc"],
@@ -68,6 +74,7 @@ def migrate_reflex_log(
             ArcFire.from_dict(new_fire)  # a fire the file's own check would refuse is not written
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             logger.warning("nell_reflex_log.json: a fire of arc %r is not usable and is left out (%s)", new_fire["arc"], exc)
+            dropped.append(f"a fire of arc {new_fire['arc']}: {exc}")
             continue
         migrated_fires.append(new_fire)
 
