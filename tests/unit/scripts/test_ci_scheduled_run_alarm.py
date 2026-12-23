@@ -236,3 +236,8 @@ def test_the_workflow_watches_scheduled_runs_on_the_default_branch_with_least_pr
         "REPO": "${{ github.repository }}",
         "GH_TOKEN": "${{ github.token }}",
     }
+    # the excluded-test report relies on mutation.yml's artifact and file names; a rename there would silence it
+    mutate = _workflows()[WORKFLOWS / "mutation.yml"]["jobs"]["mutate"]["steps"]
+    (upload,) = [s for s in mutate if str(s.get("uses", "")).startswith("actions/upload-artifact")]
+    assert upload["with"]["name"] == _load()._REPORT + "${{ matrix.package }}" and upload["with"]["path"] == "report/"
+    assert any("report/excluded-tests.txt" in s.get("run", "") for s in mutate)
