@@ -44,6 +44,7 @@ from brain.ingest.buffer import (
     read_session,
     release_compaction_lock,
     rewrite_session_atomic,
+    session_append_lock,
 )
 
 logger = logging.getLogger(__name__)
@@ -303,9 +304,9 @@ def _migrate_one_session_sections(
 
     Idempotent: an already-sectioned row (or no summary / empty summary) returns
     NOOP. Immediately before the rewrite it RE-READS the buffer fresh and re-locates
-    the summary row in the fresh turns, swapping only that row — mirroring
-    _install_cascade_row (compaction.py:947-959) so a concurrent lock-free
-    ingest_turn append landing in the read→rewrite window survives.
+    the summary row in the fresh turns, swapping only that row, as
+    _install_cascade_row does, and holds the append lock from that read's
+    keep-aside to the replace, so no ingest_turn append is lost.
     """
     from brain.chat.compaction import _LEGACY_AGE_FLOOR, _render_sections
 
@@ -346,31 +347,35 @@ def _migrate_one_session_sections(
         new_row["text"] = _render_sections(new_sections)
 
         # Re-read fresh immediately before the rewrite (CC1 fix): the compaction
-        # lock excludes every other lock-holding writer, but the lock-free
-        # ingest_turn appender never takes it, so a live raw turn can have landed
-        # since the read above. Re-locate the summary row in the FRESH turns and
-        # swap only that row, keeping every fresh raw turn — so the append survives
-        # migration's whole-file rewrite. (ingest_turn is append-only and never
-        # touches the summary row, so the stale-computed new_row is still valid.)
-        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, marker_held=True), NotNow):
-            return _SectionsOutcome.CONTENDED
-        fresh_turns = read_session(persona_dir, session_id)
-        fresh_idx: int | None = None
-        for i, t in enumerate(fresh_turns):
-            if t.get("speaker") == "summary":
-                fresh_idx = i
-                break
-        if fresh_idx is None:
-            return _SectionsOutcome.NOOP  # summary row vanished under us → nothing to patch
-        fresh_comp = fresh_turns[fresh_idx].get("compaction") or {}
-        fresh_sections = fresh_comp.get("sections")
-        if isinstance(fresh_sections, dict) and fresh_sections:
-            # Another pass sectioned it while we worked → idempotent no-op, do not
-            # overwrite.
-            return _SectionsOutcome.NOOP
-        new_turns = list(fresh_turns)
-        new_turns[fresh_idx] = new_row
-        rewrite_session_atomic(persona_dir, session_id, new_turns)
+        # lock excludes every other lock-holding writer, but ingest_turn never takes
+        # it, so a live raw turn can have landed since the read above. Re-locate the
+        # summary row in the FRESH turns and swap only that row, keeping every fresh
+        # raw turn. (ingest_turn is append-only and never touches the summary row, so
+        # the stale-computed new_row is still valid.) The append lock (#838 B31) is
+        # held from here to the replace, so no turn lands between the read and it:
+        # one saved meanwhile waits and goes into the rewritten file. The accepted
+        # cost of that wait is written at ``compaction._still_held``.
+        with session_append_lock(persona_dir, session_id):
+            kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True, lock_held=True)
+            if isinstance(kept, NotNow):
+                return _SectionsOutcome.CONTENDED
+            fresh_turns = read_session(persona_dir, session_id)
+            fresh_idx: int | None = None
+            for i, t in enumerate(fresh_turns):
+                if t.get("speaker") == "summary":
+                    fresh_idx = i
+                    break
+            if fresh_idx is None:
+                return _SectionsOutcome.NOOP  # summary row vanished under us → nothing to patch
+            fresh_comp = fresh_turns[fresh_idx].get("compaction") or {}
+            fresh_sections = fresh_comp.get("sections")
+            if isinstance(fresh_sections, dict) and fresh_sections:
+                # Another pass sectioned it while we worked → idempotent no-op, do not
+                # overwrite.
+                return _SectionsOutcome.NOOP
+            new_turns = list(fresh_turns)
+            new_turns[fresh_idx] = new_row
+            rewrite_session_atomic(persona_dir, session_id, new_turns)
         return _SectionsOutcome.MIGRATED
     finally:
         release_compaction_lock(persona_dir, session_id)

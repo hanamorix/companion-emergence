@@ -1643,7 +1643,8 @@ def test_a_crash_between_the_archive_append_and_its_marker_loses_no_row(
 def test_a_writer_that_takes_no_append_lock_keeps_the_buffer_and_the_retry_archives_its_row(
     tmp_path: Path, store: MemoryStore, hebbian: HebbianMatrix, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C5: compaction's whole-file rewrite takes no append lock; a row it leaves in the buffer during the archive write is never removed unarchived."""
+    """C5: where a rewrite runs without the append lock (a filesystem that refuses locks), a row it leaves in the buffer during the
+    archive write is never removed unarchived."""
     from brain.ingest import buffer as buffer_mod
 
     rows = _seed_closable(

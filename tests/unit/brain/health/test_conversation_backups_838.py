@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import importlib
 import json
+import shutil
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -48,6 +49,8 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.tools.impls.compact_history import compact_history
 from brain.utils import log_throttle
+from brain.utils.file_lock import file_lock
+from tests.thread_support import finish_threads
 
 SID = "sess_one"
 NEXT = "sess_two"
@@ -699,3 +702,111 @@ def test_the_ghost_clean_up_deletes_only_a_really_empty_buffer(persona: Path, mo
 
     assert _buffer(persona).exists() is stays
     assert (persona / dev_constants.BACKUPS_DIRNAME / "active_conversations" / f"{SID}.jsonl").exists() is bool(copied)
+
+
+class _During(_Provider):
+    """Runs ``during`` inside the first model call, and notes for every call whether the buffer's append lock was free."""
+
+    def __init__(self, persona: Path, during) -> None:
+        self.persona, self.during, self.free = persona, during, []
+
+    def generate(self, prompt: str, *, system: str | None = None, **kw) -> str:
+        with file_lock(_buffer(self.persona), blocking=False) as free:
+            self.free.append(free)
+        if len(self.free) == 1:
+            self.during()
+        return super().generate(prompt)
+
+
+# A summary whose 24h section has aged out of its band, so a fold that finds no turn to archive still graduates it.
+GRADUATING = SUMMARY | {
+    "compaction": {
+        "gen": 1,
+        "sections": {
+            "24h": {
+                "text": "what came before",
+                "covers_from_ts": (datetime.now(UTC) - timedelta(hours=50)).isoformat(timespec="seconds"),
+                "covers_until_ts": ONE["ts"],
+            }
+        },
+    }
+}
+LATE = _row("late", 9)
+# the rewrite, and the buffer it finds
+FOLDS = {
+    "compaction": (
+        lambda p, provider: compact_conversation(
+            p, SID, older_than=timedelta(0), fold_existing_summary=True, provider=provider, min_keep_tail=1
+        ),
+        (SUMMARY, ONE, TWO, THREE, FOUR),
+    ),
+    "cascade": (lambda p, provider: cascade_conversation(p, SID, provider=provider, min_keep_tail=1), (SUMMARY, ONE, TWO, THREE, FOUR)),
+    "emergency": (lambda p, provider: emergency_fold_24h(p, SID, provider=provider, min_keep_tail=1), (SUMMARY, ONE, TWO, THREE, FOUR)),
+    "graduation": (lambda p, provider: cascade_conversation(p, SID, provider=provider, min_keep_tail=1), (GRADUATING, ONE)),
+}
+
+
+@pytest.mark.parametrize("step", [*FOLDS, "migration"])
+def test_a_message_saved_just_before_the_replace_is_kept(persona: Path, monkeypatch, step: str) -> None:
+    """#838 B31: the message waits for the rewrite and goes into the new file; a line damaged before the lock is kept aside; no
+    model call runs under the lock. A rewrite that took the lock twice would hang here until the test's time limit."""
+    late = b"\x00\x00" + json.dumps(LATE).encode()
+
+    def damage() -> None:
+        with _buffer(persona).open("ab") as fh:
+            fh.write(late + b"\n")
+
+    appender = threading.Thread(target=ingest_turn, args=(persona, _row("saved meanwhile", 10)))
+    real_replace = compaction.rewrite_session_atomic
+
+    def replace_after_an_append(*args):
+        appender.start()
+        appender.join(0.2)  # a probe: long enough for an append that nothing holds back to land before the replace
+        real_replace(*args)
+
+    for module in ("compaction", "compaction_migration"):
+        monkeypatch.setattr(f"brain.chat.{module}.rewrite_session_atomic", replace_after_an_append)
+    provider = _During(persona, damage)
+    if step == "migration":  # no model call: the line arrives between its two looks
+        real_render = compaction._render_sections
+        monkeypatch.setattr(compaction, "_render_sections", lambda sections: (damage(), real_render(sections))[1])
+        _write(persona, SUMMARY, ONE)
+        _migrate(persona)
+        assert "sections" in read_session(persona, SID)[0]["compaction"]
+    else:
+        fold, rows = FOLDS[step]
+        _write(persona, *rows)
+        write_cursor(persona, SID, FOUR["ts"])
+        assert fold(persona, provider).compacted
+        assert provider.free and all(provider.free)
+    finish_threads(appender)
+
+    assert _texts(persona)[-2:] == ["late", "saved meanwhile"]
+    kept = b"".join(p.read_bytes() for p in _kept(persona, f"{SID}.damaged.jsonl"))
+    assert base64.b64encode(late) in kept
+
+
+@pytest.mark.parametrize("saved_after", [False, True], ids=["closed", "closed-then-a-message"])
+@pytest.mark.parametrize("step", list(FOLDS))
+def test_a_conversation_closed_during_the_model_call_stays_closed(persona: Path, step: str, saved_after: bool) -> None:
+    """#838 B31: nothing is written, the archive included, so it holds each turn once."""
+    fold, rows = FOLDS[step]
+    _write(persona, *rows)
+    write_cursor(persona, SID, FOUR["ts"])
+
+    def close() -> None:
+        _close(persona)
+        assert not _buffer(persona).exists()
+        if saved_after:
+            shutil.rmtree(persona / dev_constants.BACKUPS_DIRNAME)  # no daily copy, which would put the summary back
+            ingest_turn(persona, _row("after the close", 10))
+
+    result = fold(persona, _During(persona, close))
+
+    assert (result.compacted, result.reason) == (False, "nothing_aged")  # what a backlog migration counts as done
+    if saved_after:
+        assert _texts(persona) == ["after the close"]
+    else:
+        assert not _buffer(persona).exists()
+    # the close's stats row has no text; every conversation row, the summary included, is there once
+    assert [r["text"] for r in read_archive(persona, SID) if "text" in r] == [r["text"] for r in rows]

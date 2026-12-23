@@ -483,9 +483,9 @@ def _close_session_locked(
     after the archive and before the removal leaves the buffer, and the retry finds the batch already archived (see
     ``_archive_buffer`` for the one window where it is repeated instead). The late-rows
     check, the archive, a confirming re-read and the removal run under the buffer's append lock (``session_append_lock``),
-    so an ``ingest_turn`` row cannot land between the check and the removal. A buffer that a writer without that lock
-    (compaction's rewrite) changed during the archive write is kept (``conversation_close_changed_during_archive``, the report
-    does not reach the end) and the retry archives it again. A damaged line is kept aside before the buffer is read to be
+    so an ``ingest_turn`` row cannot land between the check and the removal; compaction's rewrites take it too. A buffer that
+    changed during the archive write all the same (where the filesystem refuses locks, every writer runs unlocked) is kept
+    (``conversation_close_changed_during_archive``, the report does not reach the end) and the retry archives it again. A damaged line is kept aside before the buffer is read to be
     removed (#838 4.1); while that cannot be done the buffer stays and the report does not reach the end.
 
     ``config`` knobs: see ``run_chunk_stages``.
@@ -561,7 +561,7 @@ def _close_session_locked(
             return report
 
         archived = _archive_buffer(persona_dir, session_id)
-        # A writer that takes no append lock (compaction's whole-file rewrite) may have changed the buffer since the archive read.
+        # Where the filesystem refuses locks, every writer runs unlocked, so the buffer may have changed since the archive read.
         if read_session(persona_dir, session_id) != archived:
             report.reached_end = False
             logger.warning(
