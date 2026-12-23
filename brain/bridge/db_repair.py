@@ -33,9 +33,9 @@ swap, which moves it away.
 Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
 - a second repair process spawned while the first was still waiting keeps waiting until the note is gone;
-- a note that names several groups restores the good ones again at each repair process started while another one stays (cannot
-  be read or fixed, a folder in the way, a failure, or a salvage not agreed to; the window's watchdog starts one too when it
-  restarts a crashed bridge), and keeps another set of files each time; its own retries do not;
+- a note that names several groups restores the good ones again, and keeps another set of files, when a repair process was
+  killed or ended by a failure or an unanswered salvage before it could take them out of the note (which it does when another
+  one cannot be read or fixed or has a folder in the way); its own retries do not;
 - a salvage killed between the swap and the removal of the note is done once more, from what it put there, and asks again;
 - each start or first open of a database that stays unreadable is a full repair attempt (S81);
 - ``hebbian.db`` gone with its copy, and with neither a change log nor a pair record, is made new without a word of links:
@@ -87,12 +87,18 @@ from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityErro
 from brain.health.db_copy import record_entry
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.health.report import report_anomaly, report_io_fault
-from brain.health.sidecar_sweep import MAX_AGE_DAYS, kept_until
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
 from brain.utils.atomic_write import fsync_dir
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, move_aside
+from brain.utils.damaged_files import (
+    MAX_AGE_DAYS,
+    KeepAside,
+    keep_aside_decision,
+    link_aside,
+    move_aside,
+    until_words,
+)
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import (
     delete_file,
@@ -129,7 +135,7 @@ from brain.utils.sqlite_open import (
     stored_counter,
     strict_wal_profile,
 )
-from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display, to_local
+from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +177,9 @@ def _wait_for_the_databases(persona_dir: Path, sleep: Callable[[float], None]) -
     """End what uses the databases until no command's run record is left and the start lock is free, then take it; None when the
     note is gone or the lock was taken by another meanwhile."""
     told: set[object] = set()  # what has been logged, so that a long wait says each thing once
+    said = False  # that the note says "waiting"
     while _note_there(persona_dir, if_unseen=True):
+        said = said or _say_waiting(persona_dir)
         if not stop_everything.end_for_repair(persona_dir, told):
             holder = daemon.lock_holder(persona_dir)
             if holder is None:
@@ -185,6 +193,23 @@ def _wait_for_the_databases(persona_dir: Path, sleep: Callable[[float], None]) -
         sleep(shutdown.POLL_S)
     logger.info("repair: %s has no damage note; nothing to do", persona_dir.name)
     return None
+
+
+def _say_waiting(persona_dir: Path) -> bool:
+    """Set the note's state to "waiting", under the start lock: what an earlier, killed repair left there does not stay up, and
+    the state of a repair that runs, which holds that lock for as long as it does, is never written over (spec 8.5). False when
+    the lock was not to be had; the wait's own take of it says why."""
+    try:
+        fd = daemon.acquire_lock(persona_dir)
+    except OSError:
+        return False
+    if fd is None:
+        return False
+    try:
+        damage_note.set_state(persona_dir, "waiting")
+    finally:
+        daemon.release_lock(persona_dir, fd)
+    return True
 
 
 def _delays() -> tuple[float, ...]:
@@ -251,18 +276,21 @@ def _attempt(persona_dir: Path, stamp: str, sleep: Callable[[float], None], rest
         if folder is not None:
             _left_for_a_folder(persona_dir, group, folder, in_the_way)
     unreadable: list[str] = []
+    salvaged: list[str] = []
     if without_copy:
         salvage = _salvage(persona_dir, without_copy, in_the_way, sleep)
         if salvage is None:
             return False
         unreadable, salvaged = salvage
+    done = [*restored, *salvaged]
+    for folder in {persona_dir, *((persona_dir / name).parent for name in done)}:
+        fsync_dir(folder)  # the renames are on the disk before the note stops guarding them
     if in_the_way or unreadable:  # the user has to act: this state says so
-        if without_copy:
-            damage_note.drop_databases(persona_dir, salvaged)
+        # What was put back leaves the note, so that the next repair process does not restore it again and keep another set
+        # of files. An older question about one of them shows again; a yes to it finds the file reading and drops it.
+        damage_note.drop_databases(persona_dir, done)
         damage_note.set_cannot_fix(persona_dir, sorted(in_the_way), unreadable)
         return False
-    for folder in {persona_dir, *((persona_dir / name).parent for name in names)}:
-        fsync_dir(folder)  # the renames are on the disk before the note that guards them goes
     damage_note.remove_note(persona_dir)  # last: until here every other open is refused
     return True
 
@@ -451,8 +479,9 @@ def _findings(
     if in_the_way:
         words.append(damage_note.folder_words(persona_dir, sorted(in_the_way)))
     words.append(
-        "Until you say yes nothing is changed and the app stays stopped. Put what can be read in place of the damaged "
-        "database? The damaged one is kept for 14 days."
+        "Until you say yes nothing is changed and the app stays stopped. A no changes nothing: the app stays stopped and "
+        "this question stays here. Put what can be read in place of the damaged database? The damaged one is kept for "
+        f"{MAX_AGE_DAYS} days."
     )
     return " ".join(words)
 
@@ -482,6 +511,7 @@ def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Call
             for name in names:
                 detail = "the user agreed to the salvage"  # wording: owner, end of build
                 _report(persona_dir, name, "salvage_agreed", detail)
+            damage_note.set_state(persona_dir, "restoring")  # the answer is taken (spec 8.5)
             return True
         for path, _ in answers:
             logger.warning("the user did not agree to the salvage of %s; it can still be agreed to", persona_dir.name)
@@ -664,8 +694,7 @@ def _tell_of_older(persona_dir: Path, name: str, where: str, copied: str, lost: 
     the note first, without the cause; the row in the log stays. When the note could not record the kept file's place, the
     notice names the folder of the kept files and no day."""
     try:
-        kept = Path(where).parts
-        until = f" until {to_local(kept_until(kept[1])).date().isoformat()}" if len(kept) > 1 else ""
+        until = until_words(where)
         put_back = (  # wording: owner, end of build
             "with the changes logged after it" if lost is None else "and the changes made after it could not be put back"
         )

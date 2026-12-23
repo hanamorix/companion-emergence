@@ -24,7 +24,13 @@ from brain.health import question_notice
 from brain.health.anomaly import BrainAnomaly
 from brain.health.json_io import read_text_result
 from brain.utils.atomic_write import save_with_backup_text
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
+from brain.utils.damaged_files import (
+    MAX_AGE_DAYS,
+    KeepAside,
+    keep_aside_decision,
+    link_aside,
+    until_words,
+)
 from brain.utils.file_lock import locked_within
 from brain.utils.file_ops import is_link, read_bytes_stat, stat_path
 from brain.utils.time import _filename_safe_timestamp, iso_utc
@@ -86,7 +92,8 @@ def _tell_the_user(persona_dir: Path, anomaly: BrainAnomaly) -> None:
             when = "" if found is None else f" of {iso_utc(datetime.fromtimestamp(found.mtime_ns / 1e9, UTC))}"
             why = f"it was damaged and put back from its backup{when}"  # wording: owner, end of build
             if anomaly.quarantine_path is not None:
-                why += f"; the damaged file is kept at {persona_dir / anomaly.quarantine_path}"  # wording: owner, end of build
+                kept = persona_dir / anomaly.quarantine_path
+                why += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
             question_notice.add_info(persona_dir, _NAME, why, repaired=True)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next read asks again
         logger.warning("could not tell the user about %s (%s)", path, exc)
@@ -104,12 +111,15 @@ def _offer_words(persona_dir: Path) -> str | None:
         return None
     if text is None:
         # wording: owner, end of build
-        return "voice.md is damaged and nothing readable is left in it. Replace it with the starter voice? The damaged file is kept."
+        return (
+            "voice.md is damaged and nothing readable is left in it. Replace it with the starter voice? The damaged file is "
+            f"kept for {MAX_AGE_DAYS} days."
+        )
     if not removed:
         return None
     return (  # wording: owner, end of build
         f"voice.md is damaged. A salvage removes {removed} bytes in {gaps} places and marks each {_GAP}. Salvage it? "
-        "The damaged file is kept."
+        f"The damaged file is kept for {MAX_AGE_DAYS} days."
     )
 
 
@@ -140,7 +150,7 @@ def accept_offer(persona_dir: Path, _name: str) -> str:
         else:
             save_with_backup_text(path, text, keep_backups=False, newline="")  # the line ends stay as they were
     done = "the starter voice was written to" if text is None else "the salvaged voice is in"  # wording: owner, end of build
-    return f"{done} {path}; the damaged file is kept at {kept}"  # wording: owner, end of build
+    return f"{done} {path}; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
 
 
 def read_own_voice(persona_dir: Path) -> str:

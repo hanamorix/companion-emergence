@@ -23,6 +23,7 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery.report import RecoveryReport
 from brain.recovery.source_reader import read_source_edges, read_source_memories
+from brain.utils.damaged_files import until_words
 from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
@@ -195,7 +196,8 @@ def offer_add_back(persona_dir: Path, stamp: str, copied: str, lost: str) -> Non
     why = (  # wording: owner, end of build
         f"The database was put back from the copy of {copied}, and the changes made after it could not be replayed ({lost}). "
         "What was saved after that time may be missing, more if the app was busy or off. Add back the newer memories from the "
-        "kept damaged file? An added memory can carry damage that no check catches."
+        "kept damaged file? An added memory can carry damage that no check catches. "
+        f"The damaged file is kept{until_words(name)}, and this question goes with it."
     )
     question_notice.offer(persona_dir, question_notice.ADD_BACK, name, why, found_at=found_at)
 
@@ -230,7 +232,9 @@ def add_back(persona_dir: Path, name: str) -> str:
     words = f"{added} memories were added back"  # wording: owner, end of build
     if unread:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
-        words += "; part of the kept damaged files could not be read, so not all may be back"  # wording: owner, end of build
+        words += (  # wording: owner, end of build
+            f"; part of the damaged files, kept{until_words(name)}, could not be read, so not all may be back"
+        )
     return words
 
 

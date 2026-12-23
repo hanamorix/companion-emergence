@@ -81,6 +81,7 @@ def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, damaged, 
     assert path.read_bytes() == damaged
     assert _files(persona)["voice.md"]["state"] == question_notice.ASK and said in _files(persona)["voice.md"]["why"]
     assert ("voice.md", "json_parse_error", "voice_offered") in _rows(persona)
+    assert _files(persona)["voice.md"]["why"].endswith("The damaged file is kept for 14 days.")
     _press(persona, "voice", "no", "voice.md")
     load_voice(persona)
     unreadable.run_unreadable_pass(persona)
@@ -94,7 +95,7 @@ def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, damaged, 
     assert damaged in _kept_voice(persona)
     assert _files(persona) == {}
     (why,) = _info(persona)
-    assert str(path) in why and str(persona / "damaged_files") in why
+    assert str(path) in why and str(persona / "damaged_files") in why and "voice.md until 2" in why
     assert ("voice.md", "json_parse_error", "voice_answered") in _rows(persona)
 
 
@@ -135,7 +136,7 @@ def test_a_voice_put_back_from_its_backup_is_told_with_the_time_and_the_kept_cop
 
     assert _files(persona) == {}
     (why,) = _info(persona)
-    assert "2023-11-14T22:13:20" in why and str(persona / "damaged_files") in why
+    assert "2023-11-14T22:13:20" in why and str(persona / "damaged_files") in why and "voice.md until 2" in why
 
 
 # ── the add-back ────────────────────────────────────────────────────────────
@@ -179,6 +180,7 @@ def test_the_offer_is_written_before_the_logs_go_and_a_kill_keeps_the_first_one(
     assert _note(persona) is None
     assert _offer(persona) == (name, entry), "the first offer and its folder stay"
     assert "could not be replayed" in entry["why"]
+    assert "The damaged file is kept until 2" in entry["why"] and entry["why"].endswith("this question goes with it.")
     assert (persona / name / "memories.db").exists()
     assert sum(row[2] == "add_back_offered" for row in _rows(persona)) == 1
 
@@ -198,7 +200,7 @@ def test_a_yes_adds_what_the_restored_database_lacks(persona, starts, _no_real_s
     assert _files(persona) == {}
     (why,) = _info(persona)
     assert why.startswith("3 memories were added back")
-    assert "part of the kept damaged files could not be read" in why  # the kept hebbian.db is the damaged one
+    assert "part of the damaged files, kept until 2" in why  # the kept hebbian.db is the damaged one
     assert not (persona / "source-manifest.json").exists()
     assert sum(row[2] == "add_back_answered" for row in _rows(persona)) == 2
 

@@ -64,6 +64,7 @@ from brain.setup import (
     validate_persona_name,
     write_persona_config,
 )
+from brain.utils.damaged_files import MAX_AGE_DAYS
 from brain.utils.time import iso_utc
 
 # Text externalized to prompt_strings.toml [cli] (issue #129 stage 2b).
@@ -132,7 +133,10 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
         return
     try:
         # wording: owner, end of build
-        answer = _prompt_yes_no("Repair the damaged files now?")
+        stops = {Path(name).name for name in damage_note.STOPPING_DATABASES}
+        stop = any(found.state in DATABASE_STATES and found.path.name in stops for found in damaged)
+        warning = " A yes can stop the app while a database is repaired." if stop else ""
+        answer = _prompt_yes_no(f"Repair the damaged files now?{warning}")
     except (OSError, ValueError, RuntimeError):  # no terminal to read from (stdin captured, closed or gone): the same as end of input, no
         answer = False
     if not answer:
@@ -1652,7 +1656,9 @@ def _health_show_handler(args: argparse.Namespace) -> int:
         qpath = t.get("quarantine_path")
         print(f"    {ts_str}  {f}  {action}  (cause: {cause})")
         if qpath:
-            print(f"             forensic: {qpath}")
+            # wording: owner, end of build
+            kept = dev_constants.DAMAGED_FILES_DIRNAME in Path(qpath).parts
+            print(f"             forensic: {qpath}{f' (kept for {MAX_AGE_DAYS} days)' if kept else ''}")
 
     return 0
 

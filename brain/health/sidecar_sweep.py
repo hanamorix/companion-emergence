@@ -49,26 +49,14 @@ from brain import dev_constants
 from brain.health.report import report_io_fault
 from brain.health.unreadable import read_fault
 from brain.memory.judge_lora import champion_dir
-from brain.utils.damaged_files import queue_file_of
+from brain.utils.damaged_files import MAX_AGE_DAYS, kept_until, queue_file_of
 from brain.utils.file_ops import delete_file, delete_tree, list_dir, stat_path
 from brain.utils.log_throttle import warn_throttled
-from brain.utils.time import lenient_utc, parse_filename_safe_timestamp
+from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
-# ponytail: one fixed shelf life; make it an ops tunable if anyone asks.
-MAX_AGE_DAYS = 14
 _PATTERNS = ("*.lock.stale-*", "*.corrupt-*")
-
-
-def kept_until(stamp: str, max_age_days: float = MAX_AGE_DAYS) -> datetime:
-    """The moment after which a set-aside entry dated ``stamp`` is deleted. ``ValueError`` when ``stamp`` is not a stamp, or
-    one so late that there is no such moment."""
-    made = parse_filename_safe_timestamp(stamp)
-    try:
-        return made + timedelta(days=max_age_days)
-    except OverflowError as exc:
-        raise ValueError(f"no date {max_age_days} days after {stamp!r}") from exc
 
 
 def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:

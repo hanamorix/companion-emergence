@@ -54,7 +54,7 @@ from typing import Any
 
 from brain import dev_constants
 from brain.paths import get_home
-from brain.utils.damaged_files import relative_to_persona
+from brain.utils.damaged_files import relative_to_persona, until_words
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, list_dir
 from brain.utils.time import iso_utc
@@ -224,7 +224,7 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None)
                 return
         why = f"it was damaged and repaired: {said or 'what the damaged part held is not known'}"  # wording: owner, end of build
         if kept is not None:
-            why += f"; the damaged file is kept at {kept}"  # wording: owner, end of build
+            why += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
         add_info(persona_dir, path.name, why, repaired=True)
     except Exception:  # noqa: BLE001 - telling must not undo a repair
         logger.warning("could not tell the user about the repair of %s", path, exc_info=True)

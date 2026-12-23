@@ -51,7 +51,7 @@ from brain.health import question_notice
 from brain.health.json_io import read_json, write_json
 from brain.utils import toml_io
 from brain.utils.atomic_write import copy_checked
-from brain.utils.damaged_files import link_aside
+from brain.utils.damaged_files import link_aside, until_words
 from brain.utils.file_lock import LockTimeoutError, file_lock, locked_within
 from brain.utils.file_ops import delete_file, is_link, stat_path
 from brain.utils.log_throttle import warn_throttled
@@ -593,7 +593,7 @@ def _repair_words(report: dict[str, Any]) -> str:
             said.append(f"left out: {', '.join(report['left_out'])}")
         if report.get("commented"):
             said.append(f"lines made comments: {', '.join(map(str, report['commented']))}")
-    said.append(f"the damaged file is kept at {report['kept']}")
+    said.append(f"the damaged file is kept at {report['kept']}{until_words(report['kept'])}")
     return "it was repaired: " + "; ".join(said)
 
 

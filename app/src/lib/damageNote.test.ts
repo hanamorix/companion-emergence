@@ -50,19 +50,34 @@ describe("databaseWarnings", () => {
 });
 
 describe("damageNoticeMessage", () => {
-  it("names the damaged databases, and reads without names", () => {
-    expect(damageNoticeMessage({ databases: ["memories.db", "hebbian.db"] })).toContain("memories.db, hebbian.db");
-    expect(damageNoticeMessage({ databases: [] })).toMatch(/repair is under way\.$/);
+  const databases = ["memories.db", "hebbian.db"];
+  const named = "memories.db, hebbian.db";
+
+  it.each([
+    [{ state: "waiting" }, `${named}. The repair is waiting for nothing to use the database.`],
+    [{ state: "restoring", words: "Use what can be read?" }, `A database repair is restoring: ${named}.`],
+    [{ state: "failed", failure_error: "no room", failure_file: "/k/w.db" }, `${named}. no room (/k/w.db)`],
+    [{ state: "failed", failure_error: "no room" }, `${named}. no room`],
+    [{ state: "failed" }, `tried again: ${named}.`],
+    [{ state: "salvage_question" }, "Your answer is waiting to be taken."],
+    [{ state: "cannot_be_read_or_fixed", words: "works.db cannot be read or fixed." }, "works.db cannot be read or fixed."],
+    [{ state: "something new" }, `the repair is not known to run: ${named}.`],
+    [{}, `the repair is not known to run: ${named}.`],
+  ])("says the state of %j", (note, ending) => {
+    const message = damageNoticeMessage({ databases, ...note }, false);
+    expect(message?.endsWith(ending)).toBe(true);
   });
 
-  it("says the brain's words of a database that cannot be fixed, and claims no repair", () => {
-    const message = damageNoticeMessage({ databases: ["memories.db"], words: "memories.db cannot be read or fixed." });
-    expect(message).toContain("memories.db cannot be read or fixed.");
-    expect(message).not.toMatch(/under way/);
+  it("says nothing about the note while the salvage question is on the screen", () => {
+    expect(damageNoticeMessage({ databases, state: "salvage_question" }, true)).toBeNull();
+  });
+
+  it("reads without names", () => {
+    expect(damageNoticeMessage({ databases: [] }, false)).toMatch(/not known to run\.$/);
   });
 
   it("names the file and the error of a note that cannot be looked at, and claims no repair", () => {
-    const message = damageNoticeMessage({ databases: [], unseen: "/k/database_damage.json: permission denied" });
+    const message = damageNoticeMessage({ databases: [], unseen: "/k/database_damage.json: permission denied" }, false);
     expect(message).toContain("/k/database_damage.json: permission denied");
     expect(message).not.toMatch(/repair|damaged/i);
   });

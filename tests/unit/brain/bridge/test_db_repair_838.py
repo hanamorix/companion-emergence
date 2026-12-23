@@ -429,6 +429,50 @@ def test_the_repair_waits_until_nothing_uses_the_databases(persona, starts, _no_
     assert starts == [] and (persona / "memories.db").read_bytes() == GARBAGE
 
 
+@pytest.mark.parametrize(("held", "said"), [(False, "waiting"), (True, "restoring")], ids=["free", "another-holds-the-lock"])
+def test_a_repair_that_begins_to_wait_says_so_unless_another_holds_the_start_lock(
+    persona, starts, _no_real_stop, monkeypatch, held, said
+):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    damage_note.set_state(persona, "restoring")  # as a killed repair leaves it, or a running one has it
+    monkeypatch.setattr(engine_files, "live_command_runs", lambda persona_dir: [{"pid": 1}])
+    fd = daemon.acquire_lock(persona) if held else None
+    seen: list = []
+
+    def sleep(seconds: float) -> None:
+        seen.append(_note(persona)["state"])
+        (persona / NOTE).unlink()
+
+    try:
+        db_repair.run_repair(persona, sleep=sleep)
+    finally:
+        if fd is not None:
+            daemon.release_lock(persona, fd)
+
+    assert seen == [said]
+
+
+def test_a_repair_over_a_database_that_cannot_be_fixed_keeps_nothing_again(persona, starts, _no_real_stop):
+    for name in ("works.db", "crystallizations.db"):
+        _make_db(persona / name)
+    assert db_copy.copy_databases(persona)
+    _damage(persona / "works.db")
+    _damage(persona / "crystallizations.db")
+    (persona / "works.db.bak1").write_bytes(GARBAGE)
+    _write_note(persona, ["works.db", "crystallizations.db"])
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    kept = sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).rglob("*"))
+    assert kept and _note(persona)["databases"] == ["works.db"]
+    _new_process()
+    db_repair.run_repair(persona, sleep=_no_sleep)
+    assert sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).rglob("*")) == kept
+    assert (_note(persona)["state"], starts) == ("cannot_be_read_or_fixed", [])
+
+
 def _unlookable(monkeypatch) -> list[bool]:
     """While the list holds True, the note's file cannot be looked at."""
     on = [True]
@@ -587,6 +631,7 @@ def test_a_database_behind_a_linked_folder_is_left_until_the_folder_is_back(
     assert _files(outside) == before and not _kept(persona, name), "nothing of it changed"
     assert _old_rows(persona / "crystallizations.db") == [("old",)], "the other one is restored"
     assert (_note(persona)["state"], starts) == ("cannot_be_read_or_fixed", [])
+    assert _note(persona)["databases"] == [name]
     words = damage_note.refusal_words(persona)
     assert str(persona / folder) in words.split(". ")[0]
     assert name in words and "reinstall" in words and "GitHub" in words and "cannot be read" not in words

@@ -38,7 +38,7 @@ from brain.health.json_io import (
 )
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.utils.atomic_write import BadContentError, save_bytes_atomic
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
+from brain.utils.damaged_files import MAX_AGE_DAYS, KeepAside, keep_aside_decision, link_aside
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, is_link, make_private, read_bytes_stat, stat_path
 from brain.utils.time import _filename_safe_timestamp
@@ -261,7 +261,7 @@ def _offer_new_key(persona_dir: Path, key_path: Path) -> None:
         return
     if damaged is None:
         return
-    kept = " The damaged files are kept." if damaged else ""  # wording: owner, end of build
+    kept = f" The damaged files are kept for {MAX_AGE_DAYS} days." if damaged else ""  # wording: owner, end of build
     why = (  # wording: owner, end of build
         "The link key cannot be repaired. If a new key is made, everyone paired with this kindled has to pair again. "
         f"Make a new key?{kept}"

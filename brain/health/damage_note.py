@@ -204,7 +204,10 @@ def unreadable_words(names: list[str]) -> str:
 def set_cannot_fix(persona_dir: Path, folders: list[str], unreadable: list[str]) -> None:
     """Record that a database cannot be read or fixed, with the words the window and a refused open say (spec 8.11 step 7):
     first the folders that are links leading outside the persona folder, then the databases nothing can be read of, then what
-    to try. For the repair process only."""
+    to try. For the repair process only.
+
+    Accepted edge (P4): on a disk too full to take the note, the note keeps the state it had, and the window shows that state
+    although the repair has ended, until the next start or command."""
     said = [folder_words(persona_dir, folders)] if folders else []
     if unreadable:
         said.append(unreadable_words(unreadable))
@@ -226,9 +229,10 @@ def ask_salvage(persona_dir: Path, words: str) -> None:
 
 
 def drop_databases(persona_dir: Path, names: list[str]) -> None:
-    """Take databases that have been salvaged out of the note that stays for another one, so that they are not asked about
-    again; for the repair process only."""
-    _change(persona_dir, {"databases": [name for name in noted_databases(persona_dir) if name not in names]})
+    """Take databases that have been put back or salvaged out of the note that stays for another one, so that they are not
+    restored or asked about again; for the repair process only. A note whose names cannot be read is left as it is."""
+    if noted := noted_databases(persona_dir):
+        _change(persona_dir, {"databases": [name for name in noted if name not in names]})
 
 
 def remove_note(persona_dir: Path) -> None:

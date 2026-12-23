@@ -797,15 +797,13 @@ pub struct DamageNote {
     pub databases: Vec<String>,
     /// The note's file and the system's error when it cannot be told whether there is a note (spec 8.5).
     pub unseen: Option<String>,
-    /// The brain's words when a database cannot be read or fixed (spec 8.11 step 7).
-    pub words: Option<String>,
     /// The repair's state as the note holds it (spec 8.7); None when the note cannot be read or has none.
     pub state: Option<String>,
-}
-
-/// The words the brain wrote into the note for the window while it is in `state`.
-fn note_words(note: &serde_json::Value, state: &str) -> Option<String> {
-    (note["state"] == state).then(|| note["words"].as_str().map(str::to_string)).flatten()
+    /// The words the brain wrote into the note: the salvage question, or what cannot be read or fixed (spec 8.11).
+    pub words: Option<String>,
+    /// What the system said of the last failed attempt, and the file it named (spec 8.5).
+    pub failure_error: Option<String>,
+    pub failure_file: Option<String>,
 }
 
 /// The damage note of a persona folder, or None when there is none. A note that is there but cannot be read or parsed still
@@ -819,8 +817,10 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
             return Some(DamageNote {
                 databases: Vec::new(),
                 unseen: Some(format!("{}: {}", path.display(), e)),
-                words: None,
                 state: None,
+                words: None,
+                failure_error: None,
+                failure_file: None,
             })
         }
     }
@@ -835,12 +835,14 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
         .and_then(|v| v.as_array())
         .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let state = note.get("state").and_then(|v| v.as_str()).map(str::to_string);
+    let text = |key: &str| note.get(key).and_then(|v| v.as_str()).map(str::to_string);
     Some(DamageNote {
         databases,
         unseen: None,
-        words: note_words(&note, "cannot_be_read_or_fixed"),
-        state,
+        state: text("state"),
+        words: text("words"),
+        failure_error: text("failure_error"),
+        failure_file: text("failure_file"),
     })
 }
 
@@ -955,12 +957,11 @@ fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> Dama
         })
         .collect();
     offers.sort_by(|a, b| a.file.cmp(&b.file));
-    // The salvage of a damaged database is asked in the damage note itself (spec 8.11 step 5).
-    let raw_note = read_if_present(&dir.join(DAMAGE_NOTE_FILE)).ok().flatten().unwrap_or_default();
-    let note: serde_json::Value = serde_json::from_slice(&raw_note).unwrap_or_default();
-    if let Some(why) = note_words(&note, "salvage_question") {
-        if !answered.iter().any(|file| file == DAMAGE_NOTE_FILE) {
-            offers.push(QuestionOffer { question: "salvage".into(), file: DAMAGE_NOTE_FILE.into(), why });
+    // The salvage of a damaged database is asked in the damage note itself (spec 8.11 step 5). From the one read of the note
+    // above, so that the window's line about the note and the question agree.
+    if let Some(DamageNote { state: Some(state), words: Some(why), .. }) = &damage {
+        if state == "salvage_question" && !answered.iter().any(|file| file == DAMAGE_NOTE_FILE) {
+            offers.push(QuestionOffer { question: "salvage".into(), file: DAMAGE_NOTE_FILE.into(), why: why.clone() });
         }
     }
     let info = notice["info"]
@@ -3416,8 +3417,10 @@ mod damage_note_tests {
             Some(DamageNote {
                 databases: vec!["memories.db".into(), "hebbian.db".into()],
                 unseen: None,
-                words: None,
                 state: Some("waiting".into()),
+                words: None,
+                failure_error: None,
+                failure_file: None,
             })
         );
     }
@@ -3429,8 +3432,10 @@ mod damage_note_tests {
             Some(DamageNote {
                 databases: Vec::new(),
                 unseen: None,
-                words: None,
                 state: None,
+                words: None,
+                failure_error: None,
+                failure_file: None,
             })
         };
         let cases: [(Option<&str>, Option<DamageNote>); 5] = [
@@ -3443,8 +3448,10 @@ mod damage_note_tests {
                 Some(DamageNote {
                     databases: vec!["works.db".into()],
                     unseen: None,
-                    words: None,
                     state: None,
+                    words: None,
+                    failure_error: None,
+                    failure_file: None,
                 }),
             ),
         ];
@@ -3528,15 +3535,21 @@ mod question_notice_tests {
             let notices = read_damage_notices_at(dir.path(), dir.path());
             (notices.damage.and_then(|note| note.words), notices.offers.len())
         };
+        let w = || Some("w".to_string());
         write("salvage_question");
-        assert_eq!(read(), (None, 1));
+        assert_eq!(read(), (w(), 1));
         let yes = r#"{"question": "salvage", "answer": "yes", "files": ["database_damage.json"]}"#;
         std::fs::write(dir.path().join("question_request_0000000000001.json"), yes).unwrap();
-        assert_eq!(read(), (None, 0));
+        assert_eq!(read(), (w(), 0));
+        write("restoring");
+        assert_eq!(read(), (w(), 0));
         write("cannot_be_read_or_fixed");
         assert_eq!(read(), (Some("w".to_string()), 0));
-        write("restoring");
-        assert_eq!(read(), (None, 0));
+        // A failed attempt: what the system said and the file reach the window.
+        let note = r#"{"databases": [], "state": "failed", "failure_error": "no room", "failure_file": "works.db"}"#;
+        std::fs::write(dir.path().join(DAMAGE_NOTE_FILE), note).unwrap();
+        let failed = read_damage_note_at(dir.path()).unwrap();
+        assert_eq!((failed.failure_error.as_deref(), failed.failure_file.as_deref()), (Some("no room"), Some("works.db")));
     }
 
     #[test]

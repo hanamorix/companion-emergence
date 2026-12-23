@@ -433,6 +433,7 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
 
     assert [state for state, _ in seen] == ["salvage_question"] * 2
     assert "5 memories" in seen[0][1] and "4 links" in seen[0][1] and "suspect" in seen[0][1]
+    assert "A no changes nothing: the app stays stopped" in seen[0][1] and "kept for 14 days." in seen[0][1]
     assert _note(persona) is None and starts == ["bob"] and other.exists()
     assert [p.name for p in persona.glob("question_request*")] == [other.name]
     assert _content(persona) == (original[0], wanted)
@@ -548,11 +549,14 @@ def test_a_database_outside_the_pair_is_salvaged_while_the_pair_cannot_be(person
     assert (note["state"], note["databases"], starts) == ("cannot_be_read_or_fixed", PAIR, [])
 
 
-def test_a_pair_with_no_links_is_salvaged_and_offered(persona, starts, _no_real_stop):
+def test_a_pair_with_no_links_is_salvaged_and_offered(persona, starts, _no_real_stop, monkeypatch):
     _pair(persona, links=False)
     _bad_index(persona / "hebbian.db", "idx_hebbian_a")
     _write_note(persona)
     pressed: list[datetime] = []
+    swapping: list[str] = []  # the note's state once the answer has been taken
+    swap = db_repair._swap
+    monkeypatch.setattr(db_repair, "_swap", lambda *args: swapping.append(_note(persona)["state"]) or swap(*args))
 
     def yes() -> None:
         pressed.append(datetime.now(UTC))
@@ -561,6 +565,7 @@ def test_a_pair_with_no_links_is_salvaged_and_offered(persona, starts, _no_real_
     db_repair.run_repair(persona, sleep=_user(yes))
 
     assert _note(persona) is None and _content(persona)[1] == [] and len(_content(persona)[0]) == 5
+    assert swapping == ["restoring"]
     [kept] = _kept(persona, "memories.db")  # dated from the swap: its 14 days start then, however long the question stood
     assert parse_filename_safe_timestamp(kept.parent.name) >= pressed[0]
 
