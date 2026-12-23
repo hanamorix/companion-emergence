@@ -75,7 +75,7 @@ export async function answerQuestion(
   await invoke("write_question_answer", { persona, answer, files, question });
 }
 
-/** How long the brain keeps a damaged file: MAX_AGE_DAYS of brain/utils/damaged_files.py (a test there ties the two). */
+/** How long the brain keeps a damaged file: DAMAGED_FILES_MAX_AGE_DAYS of brain/dev_constants.py (a test ties the two). */
 const KEPT_DAYS = 14;
 const KEPT = `What is there now is kept for ${KEPT_DAYS} days.`;
 

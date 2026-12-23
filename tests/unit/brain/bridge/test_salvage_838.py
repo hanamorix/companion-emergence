@@ -549,6 +549,23 @@ def test_a_database_outside_the_pair_is_salvaged_while_the_pair_cannot_be(person
     assert (note["state"], note["databases"], starts) == ("cannot_be_read_or_fixed", PAIR, [])
 
 
+def test_what_was_restored_leaves_the_note_while_the_question_waits(persona, starts, _no_real_stop):
+    works, crystals = persona / "works.db", persona / "crystallizations.db"
+    _run(crystals, "CREATE TABLE t(x)")
+    assert db_copy.copy_databases(persona)
+    crystals.write_bytes(GARBAGE)
+    WorksStore(works).close()  # no copy of it: it is asked about
+    _bad_index(works, "idx_works_type")
+    _new_process()
+    _write_note(persona, ["works.db", "crystallizations.db"])
+
+    with pytest.raises(Killed):
+        db_repair.run_repair(persona, sleep=_user())
+
+    assert (_note(persona)["state"], _note(persona)["databases"]) == ("salvage_question", ["works.db"])
+    assert _query(crystals, "PRAGMA integrity_check") == [("ok",)]
+
+
 def test_a_pair_with_no_links_is_salvaged_and_offered(persona, starts, _no_real_stop, monkeypatch):
     _pair(persona, links=False)
     _bad_index(persona / "hebbian.db", "idx_hebbian_a")

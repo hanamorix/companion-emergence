@@ -46,6 +46,7 @@ from brain.health.json_io import (
 from brain.health.report import report_row
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
+from brain.memory.judge_lora import champion_dir
 from brain.memory.store import Memory, MemoryStore
 from brain.migrator.cli import build_parser as _build_migrate_parser
 from brain.paths import (
@@ -64,7 +65,6 @@ from brain.setup import (
     validate_persona_name,
     write_persona_config,
 )
-from brain.utils.damaged_files import MAX_AGE_DAYS
 from brain.utils.time import iso_utc
 
 # Text externalized to prompt_strings.toml [cli] (issue #129 stage 2b).
@@ -1657,8 +1657,10 @@ def _health_show_handler(args: argparse.Namespace) -> int:
         print(f"    {ts_str}  {f}  {action}  (cause: {cause})")
         if qpath:
             # wording: owner, end of build
-            kept = dev_constants.DAMAGED_FILES_DIRNAME in Path(qpath).parts
-            print(f"             forensic: {qpath}{f' (kept for {MAX_AGE_DAYS} days)' if kept else ''}")
+            found = Path(qpath)  # a judge folder that could not be moved is set aside beside itself, and goes the same way
+            kept = dev_constants.DAMAGED_FILES_DIRNAME in found.parts or found.name.startswith(f"{champion_dir(persona_dir).name}.")
+            said = f" (kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days)" if kept else ""
+            print(f"             forensic: {qpath}{said}")
 
     return 0
 

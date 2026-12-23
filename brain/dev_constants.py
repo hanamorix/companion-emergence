@@ -170,6 +170,9 @@ COMMAND_RUNS_DIRNAME: str = "command_runs"
 # `nell recover` makes before it restores (a prefix, kept lower case: `is_skipped_dir_name` compares a folded name with it);
 # `backups` holds the daily and weekly copies (#838 spec 7.8).
 DAMAGED_FILES_DIRNAME: str = "damaged_files"
+# How long what a repair kept aside stays, and the older set-aside files beside it (`brain.health.sidecar_sweep`); the texts
+# about them say it (#838 6.5). The window's copy of the number is `KEPT_DAYS` in app/src/lib/damageNote.ts.
+DAMAGED_FILES_MAX_AGE_DAYS: int = 14
 # The files of the two queues, at the persona root: the memories waiting for the gate (with the batch a gate run has claimed and
 # its marks) and the reach-outs not yet reviewed. One that cannot be read is moved straight into `damaged_files/`, under its own
 # name with the date behind it (#838 2.3; `brain.utils.damaged_files.queue_file_of` reads such a name).

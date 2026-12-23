@@ -99,9 +99,10 @@ def test_cli_health_show_with_treatment_history(monkeypatch, tmp_path: Path, cap
     ("kept", "said"),
     [
         ("damaged_files/2026-01-01T00-00-00Z/works.db", " (kept for 14 days)\n"),
+        ("models/relevance_judge.2026-01-01T00-00-00Z", " (kept for 14 days)\n"),
         ("user_preferences.json.corrupt-1", "corrupt-1\n"),
     ],
-    ids=["in-damaged-files", "older-name"],
+    ids=["in-damaged-files", "judge-folder", "older-name"],
 )
 def test_cli_health_show_says_how_long_a_kept_file_stays(monkeypatch, tmp_path: Path, capsys, kept, said):
     monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))

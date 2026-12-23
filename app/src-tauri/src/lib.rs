@@ -925,10 +925,10 @@ fn waiting_answers(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
 /// be read or has another shape asks and tells nothing; so does an entry with an unknown question or state. A file with an answer waiting is not shown again for it, and while a
 /// damage note names a database that database is not asked about (a note that names none covers every database).
 fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> DamageNotices {
-    let damage = read_damage_note_at(dir);
-    // Before the notice: the brain writes the notice before it deletes an answer, so an answer not listed here has
+    // Before the note and the notice: the brain writes them before it deletes an answer, so an answer not listed here has
     // already changed what is read below.
     let (answered, closed) = waiting_answers(dir);
+    let damage = read_damage_note_at(dir);
     let raw = read_if_present(&dir.join(QUESTION_NOTICE_FILE)).ok().flatten().unwrap_or_default();
     let notice: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
     let repairing = |file: &str| match &damage {

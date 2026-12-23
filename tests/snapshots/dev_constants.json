@@ -41,6 +41,7 @@
   "COST_SERIES_WINDOW_S": "86400",
   "DAMAGED_BLOB_MOVE_LOCK_NAME": "'damaged_blob.move'",
   "DAMAGED_FILES_DIRNAME": "'damaged_files'",
+  "DAMAGED_FILES_MAX_AGE_DAYS": "14",
   "DAMAGE_NOTE_FILENAME": "'database_damage.json'",
   "DATABASE_REPAIR_RETRY_1_S": "30.0",
   "DATABASE_REPAIR_RETRY_2_S": "60.0",

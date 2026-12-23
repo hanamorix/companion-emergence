@@ -34,8 +34,8 @@ Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
 - a second repair process spawned while the first was still waiting keeps waiting until the note is gone;
 - a note that names several groups restores the good ones again, and keeps another set of files, when a repair process was
-  killed or ended by a failure or an unanswered salvage before it could take them out of the note (which it does when another
-  one cannot be read or fixed or has a folder in the way); its own retries do not;
+  killed or ended by a failure before it could take them out of the note (which it does before a salvage is asked about and
+  when another one has a folder in the way); its own retries do not;
 - a salvage killed between the swap and the removal of the note is done once more, from what it put there, and asks again;
 - each start or first open of a database that stays unreadable is a full repair attempt (S81);
 - ``hebbian.db`` gone with its copy, and with neither a change log nor a pair record, is made new without a word of links:
@@ -92,7 +92,6 @@ from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
 from brain.utils.atomic_write import fsync_dir
 from brain.utils.damaged_files import (
-    MAX_AGE_DAYS,
     KeepAside,
     keep_aside_decision,
     link_aside,
@@ -276,23 +275,30 @@ def _attempt(persona_dir: Path, stamp: str, sleep: Callable[[float], None], rest
         if folder is not None:
             _left_for_a_folder(persona_dir, group, folder, in_the_way)
     unreadable: list[str] = []
-    salvaged: list[str] = []
+    if without_copy or in_the_way:  # the note stays, for a while or for good
+        _leave_the_note(persona_dir, restored)
     if without_copy:
         salvage = _salvage(persona_dir, without_copy, in_the_way, sleep)
         if salvage is None:
             return False
         unreadable, salvaged = salvage
-    done = [*restored, *salvaged]
-    for folder in {persona_dir, *((persona_dir / name).parent for name in done)}:
-        fsync_dir(folder)  # the renames are on the disk before the note stops guarding them
     if in_the_way or unreadable:  # the user has to act: this state says so
-        # What was put back leaves the note, so that the next repair process does not restore it again and keep another set
-        # of files. An older question about one of them shows again; a yes to it finds the file reading and drops it.
-        damage_note.drop_databases(persona_dir, done)
+        if without_copy:
+            _leave_the_note(persona_dir, salvaged)
         damage_note.set_cannot_fix(persona_dir, sorted(in_the_way), unreadable)
         return False
+    for folder in {persona_dir, *((persona_dir / name).parent for name in names)}:
+        fsync_dir(folder)  # the renames are on the disk before the note that guards them goes
     damage_note.remove_note(persona_dir)  # last: until here every other open is refused
     return True
+
+
+def _leave_the_note(persona_dir: Path, names: set[str] | list[str]) -> None:
+    """Take databases that are back out of a note that stays, so that the next repair process does not restore them again and
+    keep another set of files. An older question about one of them shows again; a yes to it finds the file reading."""
+    for folder in {persona_dir, *((persona_dir / name).parent for name in names)}:
+        fsync_dir(folder)  # the renames are on the disk before the note stops guarding them
+    damage_note.drop_databases(persona_dir, list(names))
 
 
 def _left_for_a_folder(persona_dir: Path, group: list[str], folder: str, in_the_way: set[str]) -> None:
@@ -429,7 +435,7 @@ def _read_member(persona_dir: Path, name: str, workdir: Path) -> tuple[Path | No
             of_it = "nothing" if of_copy is None else _counted(name, of_copy)
             words.append(  # wording: owner, end of build
                 f"There is also an hourly copy of {name}, {made}; {of_it} can be read of it. It is kept in "
-                f"{dev_constants.DAMAGED_FILES_DIRNAME}/ for {MAX_AGE_DAYS} days."
+                f"{dev_constants.DAMAGED_FILES_DIRNAME}/ for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
             )
     if temp is not None and in_part:
         words.append(f"{name} could not be read to the end, so some of it may be missing.")  # wording: owner, end of build
@@ -481,7 +487,7 @@ def _findings(
     words.append(
         "Until you say yes nothing is changed and the app stays stopped. A no changes nothing: the app stays stopped and "
         "this question stays here. Put what can be read in place of the damaged database? The damaged one is kept for "
-        f"{MAX_AGE_DAYS} days."
+        f"{dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
     )
     return " ".join(words)
 

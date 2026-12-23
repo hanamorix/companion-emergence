@@ -78,14 +78,12 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
     return KeepAside.NONE if is_within_authorized(path, get_home()) else KeepAside.NOT_REPAIRED
 
 
-# ponytail: one fixed shelf life; make it an ops tunable if anyone asks.
-MAX_AGE_DAYS = 14
-
-
-def kept_until(stamp: str, max_age_days: float = MAX_AGE_DAYS) -> datetime:
-    """The moment after which a set-aside entry dated ``stamp`` is deleted. ``ValueError`` when ``stamp`` is not a stamp, or
-    one so late that there is no such moment."""
+def kept_until(stamp: str, max_age_days: float | None = None) -> datetime:
+    """The moment after which a set-aside entry dated ``stamp`` is deleted (``max_age_days``: the usual shelf life unless
+    given). ``ValueError`` when ``stamp`` is not a stamp, or one so late that there is no such moment."""
     made = parse_filename_safe_timestamp(stamp)
+    if max_age_days is None:
+        max_age_days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
     try:
         return made + timedelta(days=max_age_days)
     except OverflowError as exc:
