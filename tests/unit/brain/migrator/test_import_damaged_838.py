@@ -365,6 +365,9 @@ _UNDER_HOME = [  # (kind of source, the damaged file, a healthy copy of it, whet
 ]
 
 
+@pytest.mark.large_grid(
+    reason="each of the five files has its own reader, and each must not be reset (no backup) nor put back (backup)", ids=10
+)
 @pytest.mark.parametrize("backup", [False, True], ids=["no-backup", "backup"])
 @pytest.mark.parametrize(
     ("kind", "rel", "healthy", "stops"),
