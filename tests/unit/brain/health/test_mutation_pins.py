@@ -2,6 +2,7 @@
 
 Each RAISE/CONTENT site is exercised with a read fault that is NOT a directory (a denied open), so a site
 demoted to DEFAULT is caught, and a destructive step cannot fail on its own and hide the demotion.
+``read_raw_keys`` is DEFAULT on purpose (#838 B60): its pin expects the empty set.
 The best-effort/encoder pins call the real writers with a NaN row. Nothing touches a persona directory.
 """
 
