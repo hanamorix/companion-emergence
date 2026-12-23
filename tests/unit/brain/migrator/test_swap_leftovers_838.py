@@ -206,7 +206,7 @@ def test_a_build_kept_because_the_kindled_is_running_is_private(tmp_path, home, 
     input_dir.chmod(0o755)
     bob = _kindled(home / "personas" / "bob")
     bob.chmod(0o700)
-    monkeypatch.setattr("brain.migrator.companion_emergence.refuse_if_in_use", lambda folder: None)
+    monkeypatch.setattr(install_swap, "refuse_if_in_use", lambda folder: None)
     fd = acquire_lock(bob)  # a start during the copy
     try:
         assert _run(tmp_path, input_dir, source="companion-emergence") == "exit 1"
