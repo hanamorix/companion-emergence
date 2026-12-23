@@ -177,6 +177,24 @@ def test_an_entry_that_cannot_be_taken_out_is_not_sent_and_the_next_run_sends_it
     assert sent == [kind, kind] and read_candidates(tmp_path) == []
 
 
+def test_a_line_that_cannot_be_loaded_does_not_end_the_review_and_nothing_is_sent(
+    tmp_path, decision, composed, sent
+) -> None:
+    _emit(tmp_path, "good")
+    _queue(tmp_path).write_text("[" * 100_000 + "\n" + _queue(tmp_path).read_text())
+    before = _queue(tmp_path).read_bytes()
+
+    _tick(tmp_path)
+
+    assert len(composed) == 1  # the entry behind the line was reviewed
+    assert sent == [] and _lines(tmp_path / "initiate_audit.jsonl") == []  # it cannot be taken out, so nothing goes
+    assert _queue(tmp_path).read_bytes() == before
+    name = _queue(tmp_path).name
+    assert {(name, "schema_mismatch"), (name, "io_fault")} <= _reported(tmp_path)
+    _emit(tmp_path, "later")  # the line does not stop the next emit either
+    assert [c.source_id for c in read_candidates(tmp_path)] == ["good", "later"]
+
+
 @pytest.mark.parametrize("gone", ["entry", "file"])
 def test_an_entry_that_left_the_queue_while_it_was_composed_is_not_sent(tmp_path, monkeypatch, decision, sent, gone) -> None:
     _emit(tmp_path)

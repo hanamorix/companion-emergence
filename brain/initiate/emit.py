@@ -18,7 +18,6 @@ from brain.health.anomaly import BrainAnomaly
 from brain.health.json_io import (
     Recovery,
     append_jsonl,
-    iter_jsonl,
     iter_jsonl_raw,
     keep_lines_aside,
     write_jsonl,
@@ -50,9 +49,10 @@ def queue_key(candidate: InitiateCandidate) -> QueueKey:
 
 
 def _is_queued(queue: Path, key: QueueKey) -> bool:
+    # The raw reader goes past a line the parser cannot load, so one such line does not stop every emit.
     return any(
         (row.get("kind"), row.get("source"), row.get("source_id")) == key
-        for row in iter_jsonl(queue, recover=Recovery.RAISE)
+        for _text, row in iter_jsonl_raw(queue, recover=Recovery.RAISE)
     )
 
 
@@ -211,33 +211,47 @@ def _candidate_from_row(row: dict[str, Any]) -> tuple[InitiateCandidate, datetim
 def read_candidates(persona_dir: Path) -> list[InitiateCandidate]:
     """Return all queued candidates the review can use, in queue order.
 
-    A row it cannot use is reported, skipped and left in the queue (#838 2.3, 6.1). Accepted edge (P4): while it is there,
-    the same reach-out emitted again is refused as queued already.
+    A row it cannot use, and a line the parser cannot load, are reported, skipped and left in the queue (#838 2.3, 6.1).
+    Accepted edges (P4): while an unusable row is there, the same reach-out emitted again is refused as queued already;
+    while an unloadable line is there, no entry can be taken out (:func:`remove_candidate`), so nothing is sent.
     """
     queue = persona_dir / "initiate_candidates.jsonl"
     out: list[InitiateCandidate] = []
     # RAISE: a failed read must not look like an empty queue.
-    for raw in iter_jsonl(queue, recover=Recovery.RAISE):
+    for text, raw in iter_jsonl_raw(queue, recover=Recovery.RAISE, bad_lines=True):
+        if raw is None:
+            verdict = classify_line(text)
+            if verdict.unloadable:
+                _report_skipped(persona_dir, queue, f"a line cannot be loaded; it is skipped and kept: {verdict.reason}")
+            continue
         try:
             candidate, _queued_at = _candidate_from_row(raw)
         except _UNUSABLE_ROW as exc:
-            report_anomaly(
+            _report_skipped(
                 persona_dir,
-                BrainAnomaly(
-                    timestamp=datetime.now(UTC),
-                    file=queue.name,
-                    kind="schema_mismatch",
-                    action="alarmed_unrecoverable",
-                    quarantine_path=None,
-                    likely_cause="unknown",
-                    detail=f"an entry cannot be used; it is skipped and kept in the queue: "
-                    f"{raw.get('candidate_id')!r:.80}: {type(exc).__name__}: {exc}"[:200],
-                ),
-                failure_of=queue,
+                queue,
+                f"an entry cannot be used; it is skipped and kept in the queue: "
+                f"{raw.get('candidate_id')!r:.80}: {type(exc).__name__}: {exc}",
             )
             continue
         out.append(candidate)
     return out
+
+
+def _report_skipped(persona_dir: Path, queue: Path, detail: str) -> None:
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=queue.name,
+            kind="schema_mismatch",
+            action="alarmed_unrecoverable",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=detail[:200],
+        ),
+        failure_of=queue,
+    )
 
 
 def remove_candidate(persona_dir: Path, candidate_id: str) -> bool:
@@ -266,7 +280,7 @@ def remove_candidate(persona_dir: Path, candidate_id: str) -> bool:
                 raise OSError(f"the entry is no longer in {queue.name}")
             keep_lines_aside(queue, persona_dir, plan.kept)
             write_jsonl(queue, surviving, nonfinite="null")  # synced: a power cut must not bring a sent entry back
-    except OSError as exc:  # json-io: ok -- B24: reported; the caller sends nothing
+    except (OSError, UnloadableJsonlLineError) as exc:  # json-io: ok -- B24: reported; the caller sends nothing
         logger.warning("initiate queue: entry %s was not taken out: %s", candidate_id, exc)
         report_io_fault(
             persona_dir, queue, exc, note="an entry could not be taken out of the queue; nothing is sent from it now"
