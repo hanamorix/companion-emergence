@@ -393,7 +393,9 @@ def test_an_entry_that_cannot_be_set_aside_waits_alone_and_the_ones_behind_it_ar
     quarantine.rmdir()
     result = run()
 
-    assert result.quarantined == 1 and len(quarantine.read_text().splitlines()) == 1
+    assert result.quarantined == 1
+    (line,) = quarantine.read_text().splitlines()
+    assert ("bravo boats" if kind == "memory" else row.id) in line
     assert _stored(store).count("cedar cones") == 1 and not queue.processing_path.exists()
 
 

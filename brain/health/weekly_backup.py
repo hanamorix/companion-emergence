@@ -63,7 +63,7 @@ def _sweep_conversations(persona_dir: Path, zip_path: Path, *, should_stop: Call
     ended = set(_ended_copies(persona_dir))
     if not ended:
         return
-    result = run_conversation_copies(persona_dir, only=ended)
+    result = run_conversation_copies(persona_dir, only=ended, should_stop=should_stop)
     unsettled = result.held.keys() | result.stale  # a copy that was not written is older than its file
     # Listed again: the refresh may have made a copy, and a put-back may have brought a buffer back.
     names = [name for sid, names in _ended_copies(persona_dir).items() if sid in ended - unsettled for name in names]

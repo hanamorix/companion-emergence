@@ -358,6 +358,8 @@ _MAY_IMPORT_REPORT = (
     "brain/engines/consolidation.py",
     "brain/initiate/emit.py",
     "brain/memory/pending.py",
+    "brain/initiate/review.py",  # an audit row of a send that could not be written or marked (B24)
+    "brain/ingest/pipeline.py",  # the poison file (B22)
 )
 
 

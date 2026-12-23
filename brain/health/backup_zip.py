@@ -89,7 +89,8 @@ def add_to_zip(
     matching CRC), False when it holds different bytes under that name (neither replaced nor removed). One file's bytes are
     held at a time. ``OSError`` when the zip cannot be read or written; the zip is then as it was.
 
-    ``should_stop`` is asked before each file, once after the old zip is copied, and before each old member is tested. A stop
+    ``should_stop`` is asked before each file, between two pieces of the copy of the old zip and once after it, and before
+    each old member is tested. A stop
     between two files publishes what was added, after the quick check alone (the old bytes up to the list of members are the
     same, and the new list names every old member and every added one as written); one during the copy publishes nothing. A
     run that is not stopped also tests every old member. No unfinished copy is left by an error or a stop.
@@ -130,8 +131,7 @@ def add_to_zip(
                         make_dirs(zip_path.parent)
                         unfinished = True
                         if existing:
-                            copy_synced(zip_path, staged)
-                            if should_stop():
+                            if not copy_synced(zip_path, staged, should_stop=should_stop) or should_stop():
                                 return held
                         out = zipfile.ZipFile(staged, "a" if existing else "w", compression=zipfile.ZIP_BZIP2)
                     out.writestr(name, data)

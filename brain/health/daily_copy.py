@@ -247,13 +247,20 @@ def _conversation_files(persona_dir: Path, folder: str) -> dict[str, list[str]]:
 
 
 def run_conversation_copies(
-    persona_dir: Path, only: set[str] | None = None, *, marker_held: bool = False, lock_held: bool = False
+    persona_dir: Path,
+    only: set[str] | None = None,
+    *,
+    marker_held: bool = False,
+    lock_held: bool = False,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Unsettled:
     """The daily step for the conversation files (7.8), for every conversation or for those of ``only`` (with the conversations
     that continued them).
 
     ``marker_held`` and ``lock_held``: the caller holds the compaction marker or the append lock of the buffers of ``only`` (not
-    of the conversations that continued them). With ``lock_held`` no put-back waits for the registry lock."""
+    of the conversations that continued them). With ``lock_held`` no put-back waits for the registry lock.
+
+    ``should_stop`` is asked between two conversations; after a stop, those not reached are held (not now)."""
     zip_path = persona_dir / dev_constants.BACKUPS_DIRNAME / dev_constants.CONVERSATIONS_BACKUP_ZIP
     try:
         zipped = member_names(zip_path)
@@ -275,9 +282,11 @@ def run_conversation_copies(
         return Unsettled(dict.fromkeys(only or (), why), set())
     judged: dict[str, NotNow | None] = {}
     stale: set[str] = set()
-    for sid in sorted(buffers.keys() | segments.keys()):
-        if only is not None and sid not in only:
-            continue
+    wanted = [sid for sid in sorted(buffers.keys() | segments.keys()) if only is None or sid in only]
+    for position, sid in enumerate(wanted):
+        if position and should_stop is not None and should_stop():
+            judged.update({left: NotNow(None) for left in wanted[position:] if left not in judged})
+            break
         chain = [sid]
         waiting: NotNow | None = None
         if sid in buffers:

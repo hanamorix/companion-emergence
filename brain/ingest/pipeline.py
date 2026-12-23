@@ -33,6 +33,7 @@ from pathlib import Path
 from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider
 from brain.health.json_io import append_jsonl
+from brain.health.report import reporting_io_fault
 from brain.ingest.buffer import (
     NotNow,
     archive_once,
@@ -157,8 +158,11 @@ def poison_unextracted_span(persona_dir: Path, session_id: str) -> int | None:
             assistant_name=persona_dir.name,
         )[0]
         poison_dir = persona_dir / "active_conversations" / "poison"
-        poison_dir.mkdir(parents=True, exist_ok=True)
-        append_jsonl(poison_dir / f"{session_id}.span.jsonl", list(failing.turns), fsync=True)
+        poison_path = poison_dir / f"{session_id}.span.jsonl"
+        # Reported and noted (#838 6.1, B22): the maintenance pass reads a noted file again and starts it anew.
+        with reporting_io_fault(persona_dir, poison_path):
+            poison_dir.mkdir(parents=True, exist_ok=True)
+            append_jsonl(poison_path, list(failing.turns), fsync=True)
         if failing.cursor_ts:
             write_cursor(persona_dir, session_id, failing.cursor_ts)
         delete_backoff(persona_dir, session_id)

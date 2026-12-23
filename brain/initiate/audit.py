@@ -55,9 +55,10 @@ _SEND_DECISIONS = frozenset({"send_notify", "send_quiet"})
 _AUDIT_LOCK = threading.Lock()
 
 
-def append_audit_row(persona_dir: Path, row: AuditRow) -> None:
-    """Append one row to initiate_audit.jsonl (creates file lazily)."""
-    append_jsonl(persona_dir / "initiate_audit.jsonl", row.to_dict(), on_error="log", nonfinite="null")
+def append_audit_row(persona_dir: Path, row: AuditRow) -> bool:
+    """Append one row to initiate_audit.jsonl (creates file lazily); False when it could not be written (logged)."""
+    path = persona_dir / "initiate_audit.jsonl"
+    return append_jsonl(path, row.to_dict(), on_error="log", nonfinite="null") is not None
 
 
 def update_audit_state(
@@ -66,8 +67,8 @@ def update_audit_state(
     audit_id: str,
     new_state: StateName,
     at: str,
-) -> None:
-    """Mutate one audit row's delivery block to record a state transition.
+) -> bool:
+    """Mutate one audit row's delivery block to record a state transition; True when the log was rewritten with it.
 
     Atomic via temp + rename. The audit log row mutates in place — the
     delivery.state_transitions array carries the full timeline, but the
@@ -86,7 +87,7 @@ def update_audit_state(
     """
     path = persona_dir / "initiate_audit.jsonl"
     if not path.exists():
-        return
+        return False
     with _AUDIT_LOCK:
         rows: list[AuditRow | dict] = []
         found = False
@@ -122,20 +123,21 @@ def update_audit_state(
                         lag_seconds = _reply_lag_seconds(send_ts_str, at)
                 rows.append(row)
             if not found:
-                return
+                return False
             # The rewrite drops or replaces the damaged lines, so their bytes are kept aside first (#838 4.1).
             try:
                 keep_lines_aside(path, persona_dir, plan.kept)
             except OSError:  # json-io: ok -- spec 4.1: keep_lines_aside reported the fault; nothing is rewritten
-                return
+                return False
             records = [r.to_dict() if isinstance(r, AuditRow) else r for r in rows]
             if not write_jsonl(path, records, fsync=False, on_error="log", nonfinite="null"):
-                return
+                return False
         if lag_seconds is not None:
             try:
                 presence_state.fold_reply_lag(persona_dir, lag_seconds)
             except Exception:
                 logger.debug("update_audit_state: fold_reply_lag failed", exc_info=True)
+    return True
 
 
 def _reply_lag_seconds(send_ts_str: str, reply_at_str: str) -> float | None:

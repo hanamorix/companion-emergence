@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import io
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ from typing import Any, Literal
 
 from brain import dev_constants
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
-from brain.utils.file_ops import read_bytes_stat, replace_file, retry_transient
+from brain.utils.file_ops import open_read, read_bytes_stat, replace_file, retry_transient
 from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
@@ -146,8 +147,10 @@ def _set_damaged_aside(
     return kept is not None, partial(report_damaged_at_save, path, bad, persona_dir, kept)
 
 
-def _copy_for_backup(src: Path, dst: Path) -> bool:
+def _copy_for_backup(src: Path, dst: Path, should_stop: Callable[[], bool] | None = None) -> bool:
     """Copy ``src`` to ``dst`` (a temp name) for the backup chain; True if a copy was made.
+
+    With ``should_stop`` the copy is made in pieces and it is asked between two of them; a stop removes ``dst`` (False).
 
     The live file is copied, never renamed, so the live path is never absent
     (#387). The copy keeps the source's mode (it may hold a token) from the
@@ -162,16 +165,28 @@ def _copy_for_backup(src: Path, dst: Path) -> bool:
     def attempt() -> bool:
         dst.unlink(missing_ok=True)
         try:
-            src_file = open(src, "rb")
+            src_file = open_read(src)
         except FileNotFoundError:
             return False
+        stopped = False
         with src_file:
             mode = stat.S_IMODE(os.fstat(src_file.fileno()).st_mode)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
             with os.fdopen(os.open(dst, flags, mode), "wb") as out:
-                shutil.copyfileobj(src_file, out)
-                out.flush()
-                os.fsync(out.fileno())
+                if should_stop is None:
+                    shutil.copyfileobj(src_file, out)
+                else:
+                    piece = src_file.read(io.DEFAULT_BUFFER_SIZE)
+                    while piece and not stopped:
+                        out.write(piece)
+                        piece = src_file.read(io.DEFAULT_BUFFER_SIZE)
+                        stopped = bool(piece) and should_stop()
+                if not stopped:
+                    out.flush()
+                    os.fsync(out.fileno())
+        if stopped:
+            dst.unlink(missing_ok=True)  # after both handles are closed (Windows)
+            return False
         shutil.copystat(src, dst)
         return True
 
@@ -185,10 +200,10 @@ def _copy_for_backup(src: Path, dst: Path) -> bool:
         raise
 
 
-def copy_synced(src: Path, dst: Path) -> bool:
+def copy_synced(src: Path, dst: Path, *, should_stop: Callable[[], bool] | None = None) -> bool:
     """Copy ``src`` to ``dst`` (the caller's own temp name), fsynced, for a caller that goes on to change the copy and publish it:
-    the backup chain's copy (:func:`_copy_for_backup`), which says what it keeps and returns."""
-    return _copy_for_backup(src, dst)
+    the backup chain's copy (:func:`_copy_for_backup`), which says what it keeps and returns, and what ``should_stop`` does."""
+    return _copy_for_backup(src, dst, should_stop)
 
 
 def copy_checked(src: Path, dst: Path, valid: Callable[[Path], bool]) -> bool:

@@ -5,7 +5,9 @@ upload from ``backups/uploads.zip``. Synthetic files in a synthetic persona fold
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 import zipfile
 from pathlib import Path
 
@@ -64,13 +66,13 @@ def _actions(persona: Path) -> list[str]:
     return [a["action"] for line in log.read_text().splitlines() for a in json.loads(line)["anomalies"]]
 
 
-def _ended_conversation(persona: Path) -> None:
+def _ended_conversation(persona: Path, sid: str = SID) -> None:
     """A conversation copied by the daily step, then closed: its last turns went to the archive just before the buffer went."""
-    buffer = persona / BUFFER_NAME
-    buffer.write_bytes(json.dumps(_turn("a")).encode() + b"\n")
-    append_archive(persona, SID, [_turn("bb")])
+    buffer = persona / f"active_conversations/{sid}.jsonl"
+    buffer.write_bytes(json.dumps(_turn("a") | {"session_id": sid}).encode() + b"\n")
+    append_archive(persona, sid, [_turn("bb") | {"session_id": sid}])
     run_daily_copies(persona)
-    append_archive(persona, SID, [_turn("a")])
+    append_archive(persona, sid, [_turn("a") | {"session_id": sid}])
     buffer.unlink()
 
 
@@ -297,13 +299,37 @@ def test_the_old_members_are_tested_only_until_a_stop(persona: Path, damaged: in
 
 def test_a_stop_during_the_copy_of_the_old_zip_publishes_nothing(persona: Path) -> None:
     target = _zip(persona, "uploads.zip")
-    add_to_zip(target, [("files/old", lambda: b"old")])
+    old = os.urandom(4 * io.DEFAULT_BUFFER_SIZE)  # does not compress: the zip is several pieces long
+    add_to_zip(target, [("files/old", lambda: old)])
     before = target.read_bytes()
+    staged = target.with_name("uploads.zip.next")
 
-    assert add_to_zip(target, [("files/new", lambda: b"new")], should_stop=_stop_from(2)) == {}
+    def stop() -> bool:
+        return staged.exists() and staged.stat().st_size < len(before)  # only ever true while the copy is unfinished
+
+    assert add_to_zip(target, [("files/new", lambda: b"new")], should_stop=stop) == {}
 
     assert target.read_bytes() == before
     assert _left(target.parent) == ["uploads.zip"]
+
+
+def test_a_stop_during_the_refresh_leaves_the_conversations_not_reached_as_they_are(persona: Path) -> None:
+    sids = ("sess_a", "sess_b")
+    for sid in sids:
+        _ended_conversation(persona, sid)
+    later = _copy(persona, f"archived_conversations/{sids[1]}.000.jsonl")
+    later_before = later.read_bytes()
+    asked: list[int] = []
+
+    def stop_once() -> bool:  # asked between the two conversations; it does not stay set
+        asked.append(1)
+        return len(asked) == 1
+
+    run_weekly_backups(persona, stop_once)
+
+    assert later.read_bytes() == later_before  # not refreshed, and not in the zip
+    assert f"archived_conversations/{sids[1]}.000.jsonl" not in _members(persona, "conversations.zip")
+    assert f"archived_conversations/{sids[0]}.000.jsonl" in _members(persona, "conversations.zip")
 
 
 def test_a_conversation_whose_copy_cannot_be_written_keeps_its_loose_copies(persona: Path) -> None:
