@@ -14,6 +14,7 @@ import io
 import lzma
 import os
 import shutil
+import struct
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator
@@ -25,8 +26,9 @@ from brain.utils.atomic_write import copy_synced, fsync_dir, fsync_file
 from brain.utils.file_ops import delete_file, make_dirs, open_read, replace_file, stat_path
 
 # What zipfile raises for a zip or a member that cannot be read (a damaged compression method or encryption flag included:
-# ``LZMAError``, ``RuntimeError``); a caller sees one OSError.
-_ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, ValueError, RuntimeError)
+# ``LZMAError``, ``RuntimeError``; a damaged place in the list, when the list is written again: ``struct.error``); a caller
+# sees one OSError.
+_ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, struct.error, EOFError, ValueError, RuntimeError)
 
 
 @contextmanager
@@ -220,8 +222,9 @@ class Rebuilt(NamedTuple):
     """What ``rebuild_zip`` made of a damaged zip."""
 
     held: dict[str, bool]  # per name read from the disk, as ``add_to_zip`` returns it
-    lost: list[str]  # the old zip's listed members that no longer read
+    lost: dict[str, int]  # the old zip's listed members that no longer read, each with the size its list gives
     list_damaged: bool  # its list could not be read, or not whole: what only it held is not known
+    published: bool = True  # False: a stop was asked for, and nothing was changed
 
 
 def rebuild_zip(
@@ -242,8 +245,8 @@ def rebuild_zip(
     at the free space. ``before_swap`` sets the old zip aside and says so, and returns where it is kept: until then the old zip
     stays in place, and the new one that takes it holds every member the old one still gave.
 
-    ``should_stop`` is asked before each old member and each source. A stop before the last old member is carried publishes
-    nothing (accepted, P4: that run's work is lost); a later one publishes what is there."""
+    ``should_stop`` is asked before each old member and each source. A stop publishes nothing: the old zip stays (accepted,
+    P4: that run's work is lost)."""
     should_stop = should_stop or (lambda: False)
 
     def unless_damage(exc: OSError) -> None:
@@ -262,7 +265,8 @@ def rebuild_zip(
     staged = zip_path.with_name(f"{zip_path.name}.next")
     written: dict[str, int] = {}
     held: dict[str, bool] = {}
-    lost: list[str] = []
+    lost: dict[str, int] = {}
+    stopped = Rebuilt({}, {}, list_damaged, published=False)
     try:
         infos = [] if old is None else old.infolist()
         found = stat_path(zip_path)
@@ -275,32 +279,33 @@ def rebuild_zip(
 
             def put(name: str, data: bytes) -> None:
                 out.writestr(name, data)
-                _test_member(out, out.getinfo(name))
+                with _as_os_error(staged):
+                    _test_member(out, out.getinfo(name))
                 written[name] = zlib.crc32(data)
 
             for info in infos:
                 if should_stop():
-                    return Rebuilt({}, [], list_damaged)
+                    return stopped
                 try:
                     with _as_os_error(zip_path):
                         data = old.read(info)
                 except OSError as exc:
                     unless_damage(exc)
-                    lost.append(info.filename)
+                    lost[info.filename] = info.file_size
                     continue
                 put(info.filename, data)
             if not (list_damaged or lost):
                 return None
             for name, read in sources:
                 if should_stop():
-                    break
+                    return stopped
                 data = read()
                 if data is None:
                     continue
                 if name not in written:
                     put(name, data)
                 held[name] = written[name] == zlib.crc32(data)
-        with zipfile.ZipFile(staged) as zf:
+        with _as_os_error(staged), zipfile.ZipFile(staged) as zf:
             if [(info.filename, info.CRC) for info in zf.infolist()] != list(written.items()):
                 raise OSError(f"{staged} failed its check; {zip_path.name} is left as it was")
         fsync_file(staged)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 
@@ -187,6 +188,29 @@ def test_the_notice_about_voicecraft_stays_closed_until_a_start_and_goes_when_th
     craft.write_text("sound again", encoding="utf-8")
     run_unreadable_pass(persona)
     assert shown() == [] and "voicecraft.md" not in question_notice.read(persona)["files"]
+
+
+def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    persona = tmp_path / "personas" / "bob"
+    persona.mkdir(parents=True)
+    craft = persona / "voicecraft.md"
+    craft.write_bytes(b"caf\xe9")
+    walk_persona(persona)
+
+    real = io.open
+
+    def refused(file, *args, **kwargs):
+        if str(file) == str(craft):
+            raise PermissionError(13, "Permission denied")
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", refused)
+    monkeypatch.setattr("builtins.open", refused)
+    run_unreadable_pass(persona)
+
+    notice = question_notice.read(persona)
+    assert notice["files"]["voicecraft.md"]["question"] == "replace" and notice["info"] == []
 
 
 def test_walk_empty_voicecraft_is_not_damaged(tmp_path: Path) -> None:

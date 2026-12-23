@@ -39,7 +39,7 @@ def load_d_mode(persona_dir: Path) -> DMode:
         return "stateless"
     try:
         # Written by hand, by no code of the app: a damaged one is restored from a backup, else left as it is, never reset.
-        raw = read_json(path, default=dict, expect=dict, recover=Recovery.RESTORE, persona_dir=persona_dir)
+        raw = read_json(path, default=dict, expect=dict, recover=Recovery.RESTORE, persona_dir=persona_dir)  # json-io: ok -- 3.10
     except JsonFileError as exc:  # json-io: ok -- the read has its own row; the mode is the default until the file is put right
         logger.warning("d_mode.json cannot be used (%s); falling back to stateless", exc)
         return "stateless"

@@ -94,7 +94,7 @@ def _unread_at_a_weekly_run(persona_dir: Path, zip_path: Path) -> bool:
     once" entry of the file, marked by that run (the daily step and a put-back note it too; they are not a weekly run)."""
     try:
         entry = question_notice.read(persona_dir)["files"].get(_listed_as(persona_dir, zip_path), {})
-    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: an unreadable notice counts as no first time
+    except (OSError, ValueError) as exc:  # an unreadable notice counts as no first time
         logger.warning("weekly backup: the question notice of %s cannot be read (%s)", persona_dir, exc)
         return False
     return entry.get("weekly") is True
@@ -153,13 +153,17 @@ def _add_or_rebuild(
         )
         if rebuilt is None:  # the zip is sound: the failure was another one
             raise
-        question_notice.forget(zip_path, persona_dir)
+        if rebuilt.published:  # a stopped run leaves the mark with the zip it left
+            question_notice.forget(zip_path, persona_dir)
         return rebuilt.held
 
 
 def _set_aside(persona_dir: Path, zip_path: Path, rebuilt: Rebuilt) -> Path:
     """Keep the damaged zip in ``damaged_files/`` for its 14 days and write the row that names what the new one lacks; the kept
-    path. Called just before the new zip takes the place, so the names are logged whatever stops the run after it."""
+    path. Called just before the new zip takes the place, so the names are logged whatever stops the run after it.
+
+    Accepted edge (P4): where there is neither a hard link nor a readable copy the zip is moved, and a kill between that move
+    and the row leaves the names unsaid (the next run puts the new zip in its place; the old one is kept)."""
     stamp = _filename_safe_timestamp(datetime.now(UTC))
     try:
         kept = link_aside(zip_path, persona_dir, stamp)
@@ -167,8 +171,8 @@ def _set_aside(persona_dir: Path, zip_path: Path, rebuilt: Rebuilt) -> Path:
         if held_or_full(zip_path, exc):
             raise
         kept = move_aside(zip_path, persona_dir, stamp)  # no hard link, and a zip that cannot be read cannot be copied
-    lost = [name for name in rebuilt.lost if name not in rebuilt.held and not _intact(persona_dir, name)]
-    detail = "the zip was damaged and is made new"
+    lost = [name for name, size in rebuilt.lost.items() if name not in rebuilt.held and not _intact(persona_dir, name, size)]
+    detail = "the zip was damaged and is being made new"
     if rebuilt.list_damaged:
         detail += "; its list of members could not be read, so what only it held is lost"
     detail += f"; lost from the backup: {', '.join(lost)}" if lost else "; no member that could be named is lost"
@@ -188,9 +192,9 @@ def _set_aside(persona_dir: Path, zip_path: Path, rebuilt: Rebuilt) -> Path:
     return kept
 
 
-def _intact(persona_dir: Path, name: str) -> bool:
-    """Whether what the member ``name`` held is still on the disk: an upload under its own hash, or a conversation file (live
-    or its loose copy) whose every line reads."""
+def _intact(persona_dir: Path, name: str, size: int) -> bool:
+    """Whether what the member ``name`` of ``size`` bytes held is still on the disk: an upload under its own hash, or a
+    conversation file (live or its loose copy) at least as long whose every line reads."""
     if name.startswith(("images/", "files/")):
         try:
             return check_blob(persona_dir / name).state is BlobState.OK
@@ -201,7 +205,7 @@ def _intact(persona_dir: Path, name: str) -> bool:
             raw = read_bytes_stat(path)[0]
         except OSError:
             continue
-        if all(record is not None for _line, record in split_jsonl(raw, path)):
+        if len(raw) >= size and all(record is not None for _line, record in split_jsonl(raw, path)):
             return True
     return False
 

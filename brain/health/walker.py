@@ -51,7 +51,12 @@ def read_voicecraft(persona_dir: Path) -> BrainAnomaly | None:
     path = persona_dir / _VOICECRAFT
     anomaly = None
     if path.exists():  # optional; the text read would create a missing one
-        anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
+        try:
+            anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
+        except JsonFileError:  # it cannot be read: another problem, which takes the notice's entry and is noted (2.3)
+            question_notice.tell_while_damaged(persona_dir, _VOICECRAFT, None)
+            question_notice.note(path, persona_dir)
+            raise
     why = None
     if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
         why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
