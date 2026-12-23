@@ -7,6 +7,7 @@ repair process changes or removes it after that.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import sqlite3
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 # The note's state for a database that no retry by the timer can help: it is tried again at each start and first open.
 _CANNOT_FIX = "cannot_be_read_or_fixed"
+# The note's state while the window asks whether to salvage (spec 8.11 step 5).
+_SALVAGE_QUESTION = "salvage_question"
 # Damage found in one of these, by its path relative to the persona folder, stops the whole app (spec 8.5, S79).
 STOPPING_DATABASES = frozenset(
     {
@@ -174,10 +177,52 @@ def set_state(persona_dir: Path, state: str) -> None:
     _change(persona_dir, {"state": state})
 
 
-def set_folders_in_the_way(persona_dir: Path, folders: list[str]) -> None:
-    """Record that a database cannot be read or fixed because these folders (persona-relative) are links that lead outside the
-    persona folder (spec 8.7, 8.11 step 7); for the repair process only."""
-    _change(persona_dir, {"state": _CANNOT_FIX, "folders": folders})
+def folder_words(persona_dir: Path, folders: list[str]) -> str:
+    """Which folders are in the way and that they have to be put back (spec 8.7); ``folders`` persona-relative."""
+    # The databases the folders hold; a linked change log folder holds the pair's logs.
+    behind = [
+        name
+        for name in noted_databases(persona_dir)
+        if Path(name).parent.as_posix() in folders or (name in PAIR_DATABASES and dev_constants.CHANGE_LOG_DIRNAME in folders)
+    ]
+    return (  # wording: owner, end of build
+        f"{', '.join(str(persona_dir / folder) for folder in folders)} is a link to a place outside the "
+        f"kindled's folder and has to be put back in its place ({', '.join(behind)})."
+    )
+
+
+def unreadable_words(names: list[str]) -> str:
+    return f"{', '.join(names)} cannot be read or fixed."  # wording: owner, end of build
+
+
+def set_cannot_fix(persona_dir: Path, folders: list[str], unreadable: list[str]) -> None:
+    """Record that a database cannot be read or fixed, with the words the window and a refused open say (spec 8.11 step 7):
+    first the folders that are links leading outside the persona folder, then the databases nothing can be read of, then what
+    to try. For the repair process only."""
+    said = [folder_words(persona_dir, folders)] if folders else []
+    if unreadable:
+        said.append(unreadable_words(unreadable))
+    said.append(  # wording: owner, end of build
+        "If that does not help, reinstall the app, and if it still does not, file an issue on the project's GitHub page."
+        if folders
+        else "Reinstall the app in case the software is glitched, and if that does not help, file an issue on the project's "
+        "GitHub page so Hana or Roy can help if possible."
+    )
+    _change(persona_dir, {"state": _CANNOT_FIX, "words": " ".join(said)})
+
+
+def ask_salvage(persona_dir: Path, words: str) -> None:
+    """Put the salvage question into the note, for the window (spec 8.11 step 5); for the repair process only. ``OSError``
+    when the note did not take it: a question the user cannot see must not be waited on."""
+    _change(persona_dir, {"state": _SALVAGE_QUESTION, "words": words})
+    if noted_field(persona_dir, "words") != words:
+        raise OSError(errno.EIO, "the salvage question could not be written", str(note_path(persona_dir)))
+
+
+def drop_databases(persona_dir: Path, names: list[str]) -> None:
+    """Take databases that have been salvaged out of the note that stays for another one, so that they are not asked about
+    again; for the repair process only."""
+    _change(persona_dir, {"databases": [name for name in noted_databases(persona_dir) if name not in names]})
 
 
 def remove_note(persona_dir: Path) -> None:
@@ -187,27 +232,16 @@ def remove_note(persona_dir: Path) -> None:
 
 
 def refusal_words(persona_dir: Path) -> str:
-    """What a refused open and a start that finds the note say (spec 8.5): that a repair is pending, and of which database. With
-    a folder in the way, first which folder that is and what to do, then the suggestions of 8.11 step 7."""
-    noted = noted_databases(persona_dir)
-    names = ", ".join(noted) or "the note cannot be read"
+    """What a refused open and a start that finds the note say (spec 8.5): that a repair is pending, and of which database. A
+    database that cannot be read or fixed says the note's words instead (:func:`set_cannot_fix`)."""
     try:
         note = read_note(persona_dir)
-        folders = list(note["folders"]) if note["state"] == _CANNOT_FIX else []
+        words = note["words"] if note["state"] == _CANNOT_FIX else None
     except (OSError, ValueError, KeyError, TypeError):  # json-io: ok -- #838 spec 8.5: then the plain refusal
-        folders = []
-    if folders:
-        # The databases the folders hold; a linked change log folder holds the pair's logs.
-        behind = [
-            name
-            for name in noted
-            if Path(name).parent.as_posix() in folders or (name in PAIR_DATABASES and dev_constants.CHANGE_LOG_DIRNAME in folders)
-        ]
-        return (  # wording: owner, end of build
-            f"refused: {', '.join(str(persona_dir / folder) for folder in folders)} is a link to a place outside the "
-            f"kindled's folder and has to be put back in its place ({', '.join(behind)}). If that does not help, reinstall "
-            "the app, and if it still does not, file an issue on the project's GitHub page."
-        )
+        words = None
+    if words:
+        return f"refused: {words}"
+    names = ", ".join(noted_databases(persona_dir)) or "the note cannot be read"
     return f"refused: damaged, repair pending ({names})"  # wording: owner, end of build
 
 

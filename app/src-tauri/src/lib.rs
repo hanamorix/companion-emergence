@@ -797,6 +797,13 @@ pub struct DamageNote {
     pub databases: Vec<String>,
     /// The note's file and the system's error when it cannot be told whether there is a note (spec 8.5).
     pub unseen: Option<String>,
+    /// The brain's words when a database cannot be read or fixed (spec 8.11 step 7).
+    pub words: Option<String>,
+}
+
+/// The words the brain wrote into the note for the window while it is in `state`.
+fn note_words(note: &serde_json::Value, state: &str) -> Option<String> {
+    (note["state"] == state).then(|| note["words"].as_str().map(str::to_string)).flatten()
 }
 
 /// The damage note of a persona folder, or None when there is none. A note that is there but cannot be read or parsed still
@@ -810,6 +817,7 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
             return Some(DamageNote {
                 databases: Vec::new(),
                 unseen: Some(format!("{}: {}", path.display(), e)),
+                words: None,
             })
         }
     }
@@ -827,6 +835,7 @@ fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
     Some(DamageNote {
         databases,
         unseen: None,
+        words: note_words(&note, "cannot_be_read_or_fixed"),
     })
 }
 
@@ -849,8 +858,8 @@ pub struct QuestionInfo {
     pub why: String,
 }
 
-/// One offer with its own yes or no (a salvage of voice.md, the add-back of memories, a new link key), in the words the
-/// brain wrote.
+/// One offer with its own yes or no (a salvage of voice.md or of a database, the add-back of memories, a new link key), in
+/// the words the brain wrote.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct QuestionOffer {
     pub question: String,
@@ -859,7 +868,7 @@ pub struct QuestionOffer {
 }
 
 /// The questions whose entries are offers, each shown and answered by itself.
-const OFFER_QUESTIONS: [&str; 3] = ["voice", "add_back", "new_key"];
+const OFFER_QUESTIONS: [&str; 4] = ["voice", "add_back", "new_key", "salvage"];
 
 /// Everything about damaged files that the window shows.
 #[derive(Debug, Serialize, PartialEq)]
@@ -941,6 +950,14 @@ fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> Dama
         })
         .collect();
     offers.sort_by(|a, b| a.file.cmp(&b.file));
+    // The salvage of a damaged database is asked in the damage note itself (spec 8.11 step 5).
+    let raw_note = read_if_present(&dir.join(DAMAGE_NOTE_FILE)).ok().flatten().unwrap_or_default();
+    let note: serde_json::Value = serde_json::from_slice(&raw_note).unwrap_or_default();
+    if let Some(why) = note_words(&note, "salvage_question") {
+        if !answered.iter().any(|file| file == DAMAGE_NOTE_FILE) {
+            offers.push(QuestionOffer { question: "salvage".into(), file: DAMAGE_NOTE_FILE.into(), why });
+        }
+    }
     let info = notice["info"]
         .as_array()
         .into_iter()
@@ -3394,6 +3411,7 @@ mod damage_note_tests {
             Some(DamageNote {
                 databases: vec!["memories.db".into(), "hebbian.db".into()],
                 unseen: None,
+                words: None,
             })
         );
     }
@@ -3405,6 +3423,7 @@ mod damage_note_tests {
             Some(DamageNote {
                 databases: Vec::new(),
                 unseen: None,
+                words: None,
             })
         };
         let cases: [(Option<&str>, Option<DamageNote>); 5] = [
@@ -3417,6 +3436,7 @@ mod damage_note_tests {
                 Some(DamageNote {
                     databases: vec!["works.db".into()],
                     unseen: None,
+                    words: None,
                 }),
             ),
         ];
@@ -3487,6 +3507,28 @@ mod question_notice_tests {
                 settings: false,
             }
         );
+    }
+
+    #[test]
+    fn the_damage_note_s_words_are_shown_by_its_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |state: &str| {
+            let note = format!(r#"{{"databases": ["memories.db"], "state": "{state}", "words": "w"}}"#);
+            std::fs::write(dir.path().join(DAMAGE_NOTE_FILE), note).unwrap();
+        };
+        let read = || {
+            let notices = read_damage_notices_at(dir.path(), dir.path());
+            (notices.damage.and_then(|note| note.words), notices.offers.len())
+        };
+        write("salvage_question");
+        assert_eq!(read(), (None, 1));
+        let yes = r#"{"question": "salvage", "answer": "yes", "files": ["database_damage.json"]}"#;
+        std::fs::write(dir.path().join("question_request_0000000000001.json"), yes).unwrap();
+        assert_eq!(read(), (None, 0));
+        write("cannot_be_read_or_fixed");
+        assert_eq!(read(), (Some("w".to_string()), 0));
+        write("restoring");
+        assert_eq!(read(), (None, 0));
     }
 
     #[test]

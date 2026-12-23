@@ -7,7 +7,8 @@
  *   an answer file for the brain and closes the question; a "no" stays closed until the brain asks again. After a yes the
  *   bridge is started if there is none.
  * - The settings file's own question, with its own yes or no.
- * - Each offer (a salvage of voice.md, the memories to add back, a new link key), with its own yes or no.
+ * - Each offer (a salvage of voice.md or of a damaged database, the memories to add back, a new link key), with its own yes
+ *   or no. The database salvage's question stays after a "no".
  * - What a yes could not do, what a repair changed in the user's settings, and the chat model a start applied, each until
  *   the user closes it.
  *

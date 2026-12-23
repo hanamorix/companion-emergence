@@ -15,6 +15,8 @@ export interface DamageNote {
   databases: string[];
   /** The note's file and the system's error when it cannot be told whether there is a note (#838 spec 8.5). */
   unseen?: string | null;
+  /** The brain's words when a database cannot be read or fixed (#838 spec 8.11 step 7). */
+  words?: string | null;
 }
 
 export interface DamageNotices {
@@ -102,6 +104,8 @@ export function unsavedMessage(reason: string): string {
 
 /** PLACEHOLDER WORDING (#838, I10): the owner writes the text at the end of the build. */
 export function damageNoticeMessage(note: DamageNote): string {
+  // A database that cannot be read or fixed: no repair is under way, and the brain says what to do.
+  if (note.words) return `[placeholder] ${note.words}`;
   // No damage and no repair is claimed for a note that cannot be looked at, and no start by itself is promised.
   if (note.unseen) {
     return `[placeholder] The app cannot look at a file: ${note.unseen}. It can go on once this file can be read again.`;

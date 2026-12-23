@@ -224,7 +224,7 @@ def test_a_refused_open_spawns_unless_a_repair_holds_the_start_lock(persona, mon
 
 
 def test_the_repair_subcommand(persona, monkeypatch, _no_real_stop):
-    """It asks the bridge to exit, ends every command and repairs; with no copy to restore the note stays."""
+    """It asks the bridge to exit, ends every command and repairs; with no copy to restore and nothing to read the note stays."""
     monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
     monkeypatch.setattr(stop_everything.state_file, "bridge_liveness", lambda state, persona_dir: "alive")
     monkeypatch.setattr(
@@ -238,7 +238,7 @@ def test_the_repair_subcommand(persona, monkeypatch, _no_real_stop):
 
     assert cli.main(["supervisor", "repair", "--persona", "bob"]) == 0
 
-    assert _note(persona)["state"] == "no_verified_copy" and _note(persona)["repair"], "the finder waits for this mark"
+    assert _note(persona)["state"] == "cannot_be_read_or_fixed" and _note(persona)["repair"], "the finder waits for this mark"
     assert _no_real_stop == [("kill", 7, "a"), ("kill", 8, "b")], "no spawn"
     assert shutdown_progress.read_record(persona, shutdown_progress.REQUEST_FILENAME)["pid"] == 111
 

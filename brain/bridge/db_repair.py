@@ -10,14 +10,19 @@ changes logged after the copy are replayed onto the temp files (`sqlite_open.rep
 full the copies go back as they are, the loss is reported, the window is asked whether the newer memories may be added back,
 and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
-next open that finds no repair running spawns a new one, which starts over from the copies. A copy is only ever read.
+next open that finds no repair running spawns a new one, which starts over. A copy is changed by no step; only the salvage
+moves one away, after reading it.
+
+A database with no verified copy is salvaged (spec 8.11): what can be read is rebuilt in temp files, the note asks the user,
+and the repair waits, the start lock held, until the window's yes. A "no" leaves the question there. Then the damaged files are
+kept aside, the salvaged ones swapped in, the pair's logs moved aside and the pair record written from the files in place.
 
 Nothing is swapped before every temp file of a group has passed its checks. A failed attempt keeps the app stopped, sets the
-note's state to "failed" and is tried again at ``dev_constants.DATABASE_REPAIR_RETRY_*_S``, with no cap. A database with no
-verified copy is left as it is with the note (the salvage is a later step). Before anything of a database is changed, the repair
-asks whether all that it will move aside can be moved; behind a folder that is a link leading outside the persona folder it
-cannot, and then nothing of that database changes, the note says "cannot be read or fixed" with the folder, and the repair ends
-(the next start or first open tries again).
+note's state to "failed" and is tried again at ``dev_constants.DATABASE_REPAIR_RETRY_*_S``, with no cap. Before anything of a
+database is changed, the repair asks whether all that it will move aside can be moved; behind a folder that is a link leading
+outside the persona folder it cannot, and then nothing of that database changes. With such a folder, or a database nothing can
+be read of, the note says "cannot be read or fixed" and the repair ends (the next start or first open tries again); no new
+empty database takes the place of such a one.
 
 The temp files (``<name>.restore.tmp``) are made by the attempt and consumed by its renames. No failure removes them (only a
 folder in the way of a change log does, before anything is swapped): a temp that is left says that its group's swap is not known
@@ -26,8 +31,12 @@ to be complete, which is how a note that can no longer be read is rebuilt.
 Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
 - a second repair process spawned while the first was still waiting keeps waiting until the note is gone;
-- a note that names several groups restores the good ones again at each attempt made while another one stays (no verified
-  copy, or a folder in the way), and keeps another set of files each time;
+- a note that names several groups restores the good ones again at each attempt made while another one stays (cannot be read
+  or fixed, or a salvage not agreed to), and keeps another set of files each time;
+- a salvage killed between the swap and the removal of the note is done once more, from what it put there, and asks again;
+- each start or first open of a database that stays unreadable is a full repair attempt (S81);
+- ``hebbian.db`` gone with its copy beside a readable ``memories.db`` is made new at the next open, its links lost;
+- a salvaged database with text that was not UTF-8 holds replacement characters there;
 - a repair that replayed nothing, killed after both renames and before the logs are kept aside, together with a note that no
   longer parses, leaves the old logs, and the next open finds the database behind its log and repairs it once more;
 - a process whose run record could not be written is neither ended nor waited for (S39).
@@ -67,17 +76,18 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.bridge import daemon, shutdown, state_file, stop_everything
-from brain.health import damage_note, integrity_retry
+from brain.health import damage_note, integrity_retry, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
-from brain.health.json_io import JsonFileError, Recovery, read_json
+from brain.health.db_copy import record_entry
+from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
 from brain.utils.atomic_write import fsync_dir
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, move_aside
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, is_writable, replace_file, stat_path
+from brain.utils.file_ops import delete_file, is_writable, make_dirs, replace_file, stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     DatabaseFile,
@@ -90,6 +100,7 @@ from brain.utils.sqlite_open import (
     database_file_state,
     end_put_back_refusal,
     is_replay_retryable,
+    keep_existing_links,
     mark_repair_process,
     move_database_aside,
     open_copy_source,
@@ -97,6 +108,8 @@ from brain.utils.sqlite_open import (
     readable_counter,
     remove_database_files,
     replay_change_log,
+    salvage_database,
+    salvaged_row_counts,
     set_change_log_aside,
     stored_counter,
     strict_wal_profile,
@@ -179,7 +192,7 @@ def _repair(persona_dir: Path, sleep: Callable[[float], None]) -> bool:
     stamp = _filename_safe_timestamp(datetime.now(UTC))  # one kept-aside folder for this repair, however often it tries
     while _note_there(persona_dir, if_unseen=True):
         try:
-            return _attempt(persona_dir, stamp)
+            return _attempt(persona_dir, stamp, sleep)
         except Exception as exc:  # noqa: BLE001 - whatever failed, the app stays stopped and the repair tries again
             logger.error("repair of %s failed: %s", persona_dir.name, exc, exc_info=True)
             damage_note.set_state(persona_dir, "failed")
@@ -191,8 +204,9 @@ def _repair(persona_dir: Path, sleep: Callable[[float], None]) -> bool:
     return False
 
 
-def _attempt(persona_dir: Path, stamp: str) -> bool:
-    """One repair from the copies. False leaves the note: no verified copy (a later step), or a folder in the way."""
+def _attempt(persona_dir: Path, stamp: str, sleep: Callable[[float], None]) -> bool:
+    """One repair: from the copies, and for a database with no verified copy by the salvage, which waits for the user. False
+    leaves the note: a database that cannot be read or fixed or has a folder in the way, or the note went away meanwhile."""
     names = _noted(persona_dir)
     groups = []
     if any(name in PAIR_DATABASES for name in names):
@@ -209,27 +223,207 @@ def _attempt(persona_dir: Path, stamp: str) -> bool:
             except _FolderInTheWayError as exc:  # a change log that would have to be moved
                 folder = str(exc)
             except _NoVerifiedCopyError as exc:
-                without_copy += group
-                logger.error("repair: %s of %s is left as it is: %s", ", ".join(group), persona_dir.name, exc)
+                without_copy.append(group)
+                logger.error("repair: there is no verified copy of %s of %s: %s", ", ".join(group), persona_dir.name, exc)
                 for name in group:
                     detail = f"there is no verified copy to restore it from: {exc}"  # wording: owner, end of build
                     _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
         if folder is not None:
-            in_the_way.add(folder)
-            logger.error("repair: %s of %s is left as it is: %s is a link", ", ".join(group), persona_dir.name, folder)
-            for name in group:
-                detail = f"the folder {folder} is a link to a place outside the kindled's folder"  # wording: owner, end of build
-                _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
-    if in_the_way:  # the user has to act: this state says so, over a missing copy of another database
-        damage_note.set_folders_in_the_way(persona_dir, sorted(in_the_way))
-        return False
+            _left_for_a_folder(persona_dir, group, folder, in_the_way)
+    unreadable: list[str] = []
     if without_copy:
-        damage_note.set_state(persona_dir, "no_verified_copy")
+        salvage = _salvage(persona_dir, without_copy, stamp, in_the_way, sleep)
+        if salvage is None:
+            return False
+        unreadable, salvaged = salvage
+    if in_the_way or unreadable:  # the user has to act: this state says so
+        if without_copy:
+            damage_note.drop_databases(persona_dir, salvaged)
+        damage_note.set_cannot_fix(persona_dir, sorted(in_the_way), unreadable)
         return False
     for folder in {persona_dir, *((persona_dir / name).parent for name in names)}:
         fsync_dir(folder)  # the renames are on the disk before the note that guards them goes
     damage_note.remove_note(persona_dir)  # last: until here every other open is refused
     return True
+
+
+def _left_for_a_folder(persona_dir: Path, group: list[str], folder: str, in_the_way: set[str]) -> None:
+    """A group of which something would have to be moved aside from behind the linked ``folder``: nothing of it is changed."""
+    in_the_way.add(folder)
+    logger.error("repair: %s of %s is left as it is: %s is a link", ", ".join(group), persona_dir.name, folder)
+    for name in group:
+        detail = f"the folder {folder} is a link to a place outside the kindled's folder"  # wording: owner, end of build
+        _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
+
+
+# --- The salvage of a database with no verified copy (#838 spec 8.11) -------------------------------------------------
+
+
+def _salvage(
+    persona_dir: Path,
+    groups: list[list[str]],
+    stamp: str,
+    in_the_way: set[str],
+    sleep: Callable[[float], None],
+) -> tuple[list[str], list[str]] | None:
+    """Rebuild what can be read of ``groups`` in temp files, ask the user, and on a yes swap them in. Returns the databases
+    nothing can be read of and the ones that were swapped in; None when the note went away while the user was asked. Nothing
+    of a database changes before the yes. A repair killed here starts over: the temp folder is made anew.
+
+    A group is one unit: with one member nothing can be read of, none of it is swapped. A member with no file and no copy is
+    left to be made new at the next open, except ``memories.db``, without which no link could be kept."""
+    work = persona_dir / dev_constants.SALVAGE_DIRNAME
+    shutil.rmtree(work, ignore_errors=True)
+    try:
+        ready: list[tuple[list[str], dict[str, Path], dict[str, Path]]] = []  # (group, temp by name, source by name)
+        unreadable: list[str] = []
+        for group in groups:
+            databases = [persona_dir / name for name in group]
+            pair = group == list(PAIR_DATABASES)
+            logs = _logs_there(databases) if pair else []
+            folder = _folder_in_the_way(persona_dir, logs)
+            if folder is not None:  # found before anything is asked
+                _left_for_a_folder(persona_dir, group, folder, in_the_way)
+                continue
+            if logs and not is_writable(logs[0].parent):
+                raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
+            sources = _salvage_sources(persona_dir, group)
+            lost = [] if sources else list(group)
+            if pair and sources and group[0] not in sources:
+                lost.append(group[0])
+            found: dict[str, Path] = {}
+            if sources:
+                needed = dev_constants.SALVAGE_FILES_AT_ONCE * sum(stat_path(source).size for source in sources.values())
+                if shutil.disk_usage(persona_dir).free < needed:
+                    raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
+            for name, source in sources.items():
+                workdir = work / name  # a folder per database: two can share a file name
+                make_dirs(workdir)
+                temp = salvage_database(source, workdir)
+                if temp is None:
+                    lost.append(name)
+                else:
+                    found[name] = temp
+            if not lost and pair and PAIR_DATABASES[1] in found:
+                keep_existing_links(*(found[name] for name in group))
+                check_database_file(found[PAIR_DATABASES[1]], caller="salvage")
+            if lost:
+                unreadable += dict.fromkeys(lost)
+                for name in dict.fromkeys(lost):
+                    detail = "nothing can be read of it"  # wording: owner, end of build
+                    # no throttle: the row above, of the missing copy, has this file's place, and no timer repeats this one
+                    _report(persona_dir, name, "database_unfixable", detail)
+            else:
+                ready.append((group, found, sources))
+        if not ready:
+            return unreadable, []
+        asked = [name for _, found, _ in ready for name in found]
+        if not _ask_to_salvage(persona_dir, asked, _findings(persona_dir, ready, unreadable, in_the_way), sleep):
+            return None
+        for group, found, sources in ready:
+            _swap_salvaged(persona_dir, group, found, sources, stamp)
+        for path, _ in _salvage_answers(persona_dir):
+            delete_file(path)
+        return unreadable, [name for group, _, _ in ready for name in group]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _salvage_sources(persona_dir: Path, group: list[str]) -> dict[str, Path]:
+    """The file each database of ``group`` is read from: itself, or its copy when it is empty or missing (spec 8.11; build
+    answer B14). A database with neither is left out."""
+    sources = {}
+    for name in group:
+        db = persona_dir / name
+        source = db if database_file_state(db) is DatabaseFile.PRESENT else database_copy_path(db)
+        if stat_path(source) is not None:
+            sources[name] = source
+    return sources
+
+
+def _findings(
+    persona_dir: Path,
+    ready: list[tuple[list[str], dict[str, Path], dict[str, Path]]],
+    unreadable: list[str],
+    in_the_way: set[str],
+) -> str:
+    """The question's words: what can be read of each database, what cannot be fixed, and what a yes does."""
+    said = []
+    for _, found, _ in ready:
+        for name, temp in found.items():
+            rows = ", ".join(f"{table}: {count}" for table, count in salvaged_row_counts(temp).items())
+            said.append(f"{name} ({rows or 'no tables with rows'})")
+    words = [  # wording: owner, end of build
+        "A database is damaged and there is no good copy of it. The rows that can be read: " + "; ".join(said) + ".",
+        "SQLite says that recovered content will always be suspect: rows can be altered, deleted rows can come back and "
+        "the database's own rules can be broken.",
+    ]
+    if unreadable:
+        words.append(damage_note.unreadable_words(unreadable))
+    if in_the_way:
+        words.append(damage_note.folder_words(persona_dir, sorted(in_the_way)))
+    words.append(
+        "Until you say yes nothing is changed and the app stays stopped. Put what can be read in place of the damaged "
+        "database? The damaged one is kept for 14 days."
+    )
+    return " ".join(words)
+
+
+def _salvage_answers(persona_dir: Path) -> list[tuple[Path, str]]:
+    """The window's waiting answers to the salvage question, oldest first."""
+    return [
+        (path, request["answer"])
+        for path, request in question_notice.requests(persona_dir)
+        if request["question"] == question_notice.SALVAGE
+    ]
+
+
+def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Callable[[float], None]) -> bool:
+    """Ask the question and wait for a yes; False when the note went away. A "no" is taken and the question stays: there is
+    no other state, and nothing tries again by a timer (spec 8.11 step 5)."""
+    new = damage_note.noted_field(persona_dir, "words") != words
+    damage_note.ask_salvage(persona_dir, words)
+    if new:  # an answer that waits from before was given to other words; one given to these words is carried out
+        for path, _ in _salvage_answers(persona_dir):
+            delete_file(path)
+        for name in names:
+            _report(persona_dir, name, "salvage_offered", words)
+    while _note_there(persona_dir, if_unseen=True):
+        answers = _salvage_answers(persona_dir)
+        if answers and answers[-1][1] == "yes":  # the last press counts
+            for name in names:
+                detail = "the user agreed to the salvage"  # wording: owner, end of build
+                _report(persona_dir, name, "salvage_agreed", detail)
+            return True
+        for path, _ in answers:
+            logger.warning("the user did not agree to the salvage of %s; it can still be agreed to", persona_dir.name)
+            delete_file(path)
+        sleep(shutdown.POLL_S)
+    return False
+
+
+def _swap_salvaged(
+    persona_dir: Path, group: list[str], found: dict[str, Path], sources: dict[str, Path], stamp: str
+) -> None:
+    """Swap the salvaged databases of one group in (spec 8.11 step 6). A copy that was read is kept aside too (build answer
+    B14). No log is replayed: the pair's logs are moved aside, to be made anew, and the pair record says what is there now."""
+    copies = [source for name, source in sources.items() if source != persona_dir / name]
+    for copy in copies:  # before the swap: a repair killed after it finds the copy kept
+        link_aside(copy, persona_dir, stamp)
+    _swap(persona_dir, list(found), list(found.values()), stamp)
+    for copy in copies:  # before the record, which must not match a copy that stays
+        delete_file(copy)
+    if group != list(PAIR_DATABASES):
+        return
+    databases = [persona_dir / name for name in group]
+    logs = _logs_there(databases)
+    if logs:
+        for db in databases:
+            set_change_log_aside(db, persona_dir, stamp)
+        fsync_dir(logs[0].parent)
+    now = iso_utc(datetime.now(UTC))
+    record = {name: record_entry(persona_dir / name, now) for name in found} if len(found) == len(group) else {}
+    write_json(persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME, record)
 
 
 def _noted(persona_dir: Path) -> list[str]:
@@ -309,19 +503,7 @@ def _restore(
             raise _FolderInTheWayError(folder)
         if logs and not is_writable(logs[0].parent):  # found now, so that no attempt swaps and then cannot move them
             raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
-    for name, db in zip(names, databases, strict=True):  # all kept aside before the first rename: a failure swaps nothing
-        present = stat_path(db) is not None
-        kept = move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp)
-        if kept is None and present:
-            raise OSError(f"the damaged {db.name} could not be kept aside")
-        if name == older and kept is not None:
-            damage_note.set_older_kept(persona_dir, kept.relative_to(persona_dir).as_posix())
-        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:
-            # a sidecar of the damaged file must not meet the restored one
-            if stat_path(db.with_name(db.name + suffix)) is not None:
-                raise OSError(f"{db.name}{suffix} could not be moved aside")
-    for db, temp in zip(databases, temps, strict=True):  # memories first, then hebbian
-        replace_file(temp, db)  # atomic-write: ok -- publishes a checked copy over the damaged database by rename
+    _swap(persona_dir, names, temps, stamp, older)
     for name, db in zip(names, databases, strict=True):
         # The pair's copy time is the record's (spec 8.3); another database has no record, only its copy's own time.
         copied = record.get(name, {}).get("copied_at") or iso_utc(
@@ -350,6 +532,25 @@ def _restore(
             for db in databases:
                 set_change_log_aside(db, persona_dir, stamp)
             fsync_dir(logs[0].parent)
+
+
+def _swap(persona_dir: Path, names: list[str], temps: list[Path], stamp: str, older: object = None) -> None:
+    """Keep the databases of one group aside and rename ``temps`` over them (spec 8.7 step 3 (d)). ``older`` is the name of
+    the database whose kept file the note is to say."""
+    databases = [persona_dir / name for name in names]
+    for name, db in zip(names, databases, strict=True):  # all kept aside before the first rename: a failure swaps nothing
+        present = stat_path(db) is not None
+        kept = move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp)
+        if kept is None and present:
+            raise OSError(f"the damaged {db.name} could not be kept aside")
+        if name == older and kept is not None:
+            damage_note.set_older_kept(persona_dir, kept.relative_to(persona_dir).as_posix())
+        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:
+            # a sidecar of the damaged file must not meet the new one
+            if stat_path(db.with_name(db.name + suffix)) is not None:
+                raise OSError(f"{db.name}{suffix} could not be moved aside")
+    for db, temp in zip(databases, temps, strict=True):  # memories first, then hebbian
+        replace_file(temp, db)  # atomic-write: ok -- publishes a checked database over the damaged one by rename
 
 
 def _logs_there(databases: list[Path]) -> list[Path]:

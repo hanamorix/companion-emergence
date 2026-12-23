@@ -106,7 +106,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -129,6 +131,7 @@ from brain.utils.damaged_files import (
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, is_writable, make_dirs, stat_path
 from brain.utils.log_throttle import warn_throttled
+from brain.utils.sqlite_program import bundled_sqlite3
 from brain.utils.time import _filename_safe_timestamp
 
 if TYPE_CHECKING:
@@ -1778,3 +1781,275 @@ def move_database_aside(
         ),
     )
     return kept
+
+
+# --- The salvage of a damaged database with no verified copy (#838 spec 8.11, 8.12) ------------------------------------
+#
+# Everything here works on copies in a folder of the caller's and writes only new files there. No name of them ends in ``.db``,
+# so the walk of the databases skips the folder.
+#
+# Accepted edges (P4):
+# - a lost page of ``sqlite_master`` can leave a table's rows in ``lost_and_found`` only; they stay in the new database (where
+#   the change recording takes it for a table like any other) and are counted for the user with the rest;
+# - SQLite's program reads freed pages too, so rows that were deleted can come back, into their table or ``lost_and_found``:
+#   the line the user is asked with says so.
+
+_SALVAGE_COPY = "damaged"
+_SALVAGE_RECOVERED = "recovered"
+_SALVAGE_OUT = "salvaged"
+_LOST_AND_FOUND = "lost_and_found"  # the table ``.recover`` makes for rows it cannot place
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window flashes on Windows
+
+
+def salvage_database(source: Path, workdir: Path) -> Path | None:
+    """A new database in ``workdir`` with what can be read of ``source``, which passes the integrity check; None when nothing
+    can be read of it (no table at all, or every reading fails).
+
+    A source that passes its check is copied as it is. Otherwise SQLite's own program reads it (``.recover``), and Python's
+    reading does when the program is not there, fails, or gives no table or a file that fails the check. Each reading gets a
+    fresh copy. A held file, a full disk or a disk error raises: it says nothing about the data."""
+    out = workdir / _SALVAGE_OUT
+    for reading in (_copy_if_sound, _recover_with_program, _read_with_python):
+        copy = _fresh_copy(source, workdir)
+        remove_database_files(out)
+        if reading(copy, out) and _is_salvage(out):
+            return out
+        if shutil.disk_usage(workdir).free < stat_path(source).size:  # the program and SQLite do not say "disk full" apart
+            raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(workdir))
+    return None
+
+
+def _fresh_copy(source: Path, workdir: Path) -> Path:
+    copy = workdir / _SALVAGE_COPY
+    remove_database_files(copy)
+    for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
+        part = source.with_name(source.name + suffix)
+        if stat_path(part) is not None:
+            shutil.copyfile(part, copy.with_name(copy.name + suffix))
+    return copy
+
+
+def _about_the_data(exc: BaseException) -> bool:
+    """True when ``exc`` says that the data cannot be read, not that a file is held or the disk failed."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    if isinstance(exc, BrainIntegrityError):
+        return integrity_retry.is_damage(exc)
+    return not (isinstance(exc, sqlite3.Error) and is_replay_retryable(exc))
+
+
+def _is_salvage(out: Path) -> bool:
+    """True when ``out`` passes the integrity check and holds a table: a schema was read."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    try:
+        check_database_file(out, caller="salvage")
+        with closing(sqlite3.connect(out)) as conn:
+            names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    except (BrainIntegrityError, sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+        if not _about_the_data(exc):
+            raise
+        return False
+    return any(name != _LOST_AND_FOUND and not name.startswith("sqlite_") for name in names)
+
+
+def _copy_if_sound(copy: Path, out: Path) -> bool:
+    from brain.health.anomaly import BrainIntegrityError
+
+    try:
+        check_database_file(copy, caller="salvage")
+        with closing(open_copy_source(copy)) as conn:
+            copy_database(conn, out)
+    except (BrainIntegrityError, sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+        if not _about_the_data(exc):
+            raise
+        return False
+    return True
+
+
+def _recover_with_program(copy: Path, out: Path) -> bool:
+    """SQLite's program: ``.recover`` of ``copy`` into a new file by the same program, which is then read into ``out`` as
+    Python reads (that builds the search indexes anew). The program gets bare file names and runs in their folder, so no path
+    of the user's is an argument; it runs for a limited time and can write a limited number of pages."""
+    program = bundled_sqlite3()
+    if program is None:
+        return False
+    recovered = copy.with_name(_SALVAGE_RECOVERED)
+    remove_database_files(recovered)
+    cap = max(
+        dev_constants.SALVAGE_PROGRAM_CAP_MULTIPLE * stat_path(copy).size, dev_constants.SALVAGE_PROGRAM_CAP_FLOOR_BYTES
+    )
+    common = [str(program), "-safe", "-init", os.devnull]  # -init: no ~/.sqliterc changes what it prints
+    # "defensive off": without it some builds refuse to put the virtual tables back
+    into = ["-cmd", ".dbconfig defensive off", "-cmd", f"PRAGMA max_page_count={cap // 4096};", recovered.name]
+    run = partial(subprocess.Popen, cwd=copy.parent, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+    deadline = time.monotonic() + dev_constants.SALVAGE_PROGRAM_TIMEOUT_S
+    try:
+        with run([*common, copy.name, ".recover"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as read:
+            try:
+                with run([*common, *into], stdin=read.stdout, stdout=subprocess.DEVNULL) as load:
+                    read.stdout.close()  # so that the reader ends when the loader does
+                    try:
+                        load.wait(deadline - time.monotonic())
+                        read.wait(deadline - time.monotonic())
+                    finally:
+                        load.kill()  # nothing for a process that has ended
+            finally:
+                read.kill()
+    except subprocess.TimeoutExpired:
+        logger.warning("salvage: SQLite's program passed its time limit; using Python's reading")
+        return False
+    except OSError as exc:
+        logger.warning("salvage: SQLite's program could not be run (%s); using Python's reading", exc)
+        return False
+    if read.returncode or load.returncode:
+        logger.warning(
+            "salvage: SQLite's program failed (%s, %s; it may write %d bytes); using Python's reading",
+            read.returncode,
+            load.returncode,
+            cap,
+        )
+        return False
+    return _read_with_python(recovered, out)
+
+
+def _read_with_python(source: Path, out: Path) -> bool:
+    """Read ``source`` table by table into the new file ``out``, each table up to its first unreadable page. Text that is not
+    UTF-8 gets replacement characters: as it was, every read of its row would raise."""
+    try:
+        with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(out)) as dst:
+            src.text_factory = lambda raw: raw.decode("utf-8", "replace")
+            _read_into(src, dst)
+            dst.commit()
+    except (sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+        if not _about_the_data(exc):
+            raise
+        logger.warning("salvage: %s cannot be read (%s)", source.name, exc)
+        return False
+    return True
+
+
+def _shadows(name: str, virtual: dict[str, str]) -> bool:
+    """True for a table that holds a virtual table's own data."""
+    return any(name.startswith(f"{table}_") for table in virtual)
+
+
+def _read_into(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
+    from brain.memory.store import MemoryStore
+
+    dst.execute(f"PRAGMA user_version = {int(src.execute('PRAGMA user_version').fetchone()[0])}")
+    schema = src.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
+    virtual = {name: sql for _, name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
+    tables = {
+        name: sql
+        for kind, name, sql in schema
+        if kind == "table" and name not in virtual and not name.startswith("sqlite_") and not _shadows(name, virtual)
+    }
+    for sql in [*tables.values(), *virtual.values()]:
+        _create(dst, sql)
+    for name, sql in tables.items():
+        # NOT INDEXED: an index that holds every column must not be read in the table's place, it may be what is damaged.
+        if "WITHOUT ROWID" in sql.upper():
+            _copy_rows(src, dst, f"SELECT * FROM {_quoted(name)} NOT INDEXED", name)  # noqa: S608
+        else:  # the rowid goes along: the search index and the emotion state go by it
+            _copy_rows(src, dst, f"SELECT rowid, * FROM {_quoted(name)} NOT INDEXED", name, first="rowid")  # noqa: S608
+    for name, sql in virtual.items():
+        lowered = sql.lower()
+        if "fts5vocab" in lowered:  # a view of another index, with no rows of its own
+            continue
+        if "content=" in lowered:  # the memories' index, built from the memories
+            if name == "memories_fts":
+                try:
+                    MemoryStore.fts_rebuild(dst)
+                except sqlite3.DatabaseError as exc:  # no memories table was read: the store makes it anew
+                    if not _about_the_data(exc):
+                        raise
+            continue
+        # An index with its own copy of the text (works.db): read from the table that holds the text, never the index.
+        columns = [row[1] for row in dst.execute(f"PRAGMA table_info({_quoted(name)})").fetchall()]
+        stored = ", ".join(["id", *(f"c{i}" for i in range(len(columns)))])
+        _copy_rows(src, dst, f"SELECT {stored} FROM {_quoted(f'{name}_content')}", name, names=["rowid", *columns])
+    if any(name == "sqlite_sequence" for _, name, _ in schema):  # ids that were given out are not given out again
+        dst.execute("DELETE FROM sqlite_sequence")
+        _copy_rows(src, dst, "SELECT * FROM sqlite_sequence", "sqlite_sequence")
+    for kind, _, sql in schema:
+        if kind in ("index", "trigger", "view"):
+            _create(dst, sql)
+
+
+def _create(dst: sqlite3.Connection, sql: str) -> None:
+    try:
+        dst.execute(sql)
+    except sqlite3.Error as exc:  # a garbled or doubled entry of the schema: its store makes what it needs at the next open
+        if not _about_the_data(exc):
+            raise
+        logger.warning("salvage: a part of the schema is left out (%s)", exc)
+
+
+def _copy_rows(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    query: str,
+    table: str,
+    *,
+    first: str | None = None,
+    names: list[str] | None = None,
+) -> None:
+    """Put the rows of ``query`` into ``table`` of ``dst``, up to the first that cannot be read. ``names`` are the columns
+    the values go to, else the query's own, with ``first`` in place of the first."""
+    try:
+        cursor = src.execute(query)
+        if names is None:
+            names = [column[0] for column in cursor.description]
+            if first is not None:
+                names[0] = first
+        marks = ", ".join("?" * len(names))
+        insert = f"INSERT OR IGNORE INTO {_quoted(table)} ({', '.join(map(_quoted, names))}) VALUES ({marks})"  # noqa: S608
+        while (row := cursor.fetchone()) is not None:
+            try:
+                dst.execute(insert, row)
+            except sqlite3.DatabaseError as exc:  # a row that damage made no row of this table
+                if not _about_the_data(exc):
+                    raise
+                logger.warning("salvage: a row of %s is left out (%s)", table, exc)
+    except (sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+        if not _about_the_data(exc):
+            raise
+        logger.warning("salvage: %s is read only up to %s", table, exc)
+
+
+def keep_existing_links(memories: Path, hebbian: Path) -> None:
+    """In the salvaged ``hebbian``, keep the links whose two memories are in the salvaged ``memories``, and hold each weight
+    to the range ``HebbianMatrix`` keeps: damage can alter a row."""
+    from brain.memory.hebbian import MAX_WEIGHT
+
+    ids: set[object] = set()
+    with closing(sqlite3.connect(memories)) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'memories'").fetchone() is not None:
+            ids = {row[0] for row in conn.execute("SELECT id FROM memories")}
+    with closing(sqlite3.connect(hebbian)) as conn, conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'hebbian_edges'").fetchone() is None:
+            return
+        conn.create_function("is_memory", 1, ids.__contains__, deterministic=True)
+        conn.execute("DELETE FROM hebbian_edges WHERE NOT is_memory(memory_a) OR NOT is_memory(memory_b)")
+        conn.execute(
+            "UPDATE hebbian_edges SET weight = CASE WHEN typeof(weight) IN ('integer', 'real') "
+            "THEN max(0, min(weight, :top)) ELSE 0 END "
+            "WHERE typeof(weight) NOT IN ('integer', 'real') OR weight < 0 OR weight > :top",
+            {"top": MAX_WEIGHT},
+        )
+
+
+def salvaged_row_counts(path: Path) -> dict[str, int]:
+    """The rows of each table of a salvaged database, without SQLite's, the search indexes' and the change counter."""
+    with closing(sqlite3.connect(path)) as conn:
+        schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall()
+        virtual = {name: sql for name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
+        return {
+            name: conn.execute(f"SELECT COUNT(*) FROM {_quoted(name)}").fetchone()[0]  # noqa: S608
+            for name, _ in schema
+            if name not in virtual
+            and not _shadows(name, virtual)
+            and not name.startswith("sqlite_")
+            and name != _COUNTER_TABLE
+        }

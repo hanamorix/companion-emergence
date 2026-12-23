@@ -18,6 +18,9 @@ Besides ``replace`` there are three offers, each put at ``ask`` by the code that
 window's words in ``why``: ``voice`` (``voice.md``), ``add_back`` (under the kept-aside folder of a restore) and ``new_key``
 (the link key). The looks drop an offer whose problem is gone.
 
+A fourth question, ``salvage``, is not listed here: its words are in the damage note, the window writes its answer as a request
+like any other, and the repair process reads it (``brain.bridge.db_repair``).
+
 Accepted edge (#838 6.5, P4): a Close names the file, so it drops every entry of that file, also one that arrived between
 the press and the carry-out.
 
@@ -69,9 +72,11 @@ REPLACE = "replace"
 VOICE = "voice"
 ADD_BACK = "add_back"
 NEW_KEY = "new_key"
+#: The salvage of a damaged database (8.11) is asked in the damage note, not here, and the repair process reads its answers.
+SALVAGE = "salvage"
 #: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
 _ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "sqlite_integrity_fail", NEW_KEY: "key_invalid"}
-QUESTIONS = tuple(_ROW_KINDS)
+QUESTIONS = (*_ROW_KINDS, SALVAGE)
 
 _muted: ContextVar[bool] = ContextVar("question_notice_muted", default=False)
 

@@ -219,11 +219,11 @@ def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_st
     db_repair.run_repair(persona, sleep=_no_sleep)
 
     assert {name: (persona / name).read_bytes() for name in PAIR} == live
-    assert _note(persona)["state"] == "no_verified_copy" and starts == []
+    assert _note(persona)["state"] == "cannot_be_read_or_fixed" and starts == [], "nothing of memories.db reads"
     assert not _kept(persona, "memories.db")
     assert {r["file"] for r in _rows(persona) if r["action"] == "alarmed_unrecoverable"} == set(PAIR)
     _new_process()
-    with pytest.raises(BrainIntegrityError, match="repair pending"):
+    with pytest.raises(BrainIntegrityError, match="memories.db cannot be read or fixed"):
         MemoryStore(persona / "memories.db")
 
 
@@ -243,7 +243,7 @@ def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts
     db_repair.run_repair(persona, sleep=_no_sleep)
 
     assert path.read_bytes() == GARBAGE and starts == []
-    assert _note(persona)["state"] == "no_verified_copy"
+    assert _note(persona)["state"] == "cannot_be_read_or_fixed", "nothing of it reads: nothing is asked"
 
 
 # ---- failures and kills ------------------------------------------------------------------------------------------------------
@@ -577,8 +577,7 @@ def test_a_database_behind_a_linked_folder_is_left_until_the_folder_is_back(
 
     assert _files(outside) == before and not _kept(persona, name), "nothing of it changed"
     assert _old_rows(persona / "crystallizations.db") == [("old",)], "the other one is restored"
-    note = _note(persona)
-    assert (note["state"], note["folders"], starts) == ("cannot_be_read_or_fixed", [folder], [])
+    assert (_note(persona)["state"], starts) == ("cannot_be_read_or_fixed", [])
     words = damage_note.refusal_words(persona)
     assert str(persona / folder) in words.split(". ")[0]
     assert name in words and "reinstall" in words and "GitHub" in words and "cannot be read" not in words
@@ -593,14 +592,14 @@ def test_a_database_behind_a_linked_folder_is_left_until_the_folder_is_back(
         restored = [r["detail"] for r in _rows(persona) if r["action"] == "database_restored" and r["file"] == name]
         assert restored and "restored from the copy of " in restored[0]
     else:
-        assert _note(persona)["state"] == "no_verified_copy"
+        assert _note(persona)["state"] == "cannot_be_read_or_fixed" and "folders" not in _note(persona)["words"]
 
 
 @pytest.mark.parametrize(
     ("spoil", "state"),
     [
         pytest.param(lambda p: _damage(p / "change_log" / "hebbian_changes.db"), "cannot_be_read_or_fixed", id="no-replay"),
-        pytest.param(lambda p: (p / "hebbian.db.bak1").unlink(), "no_verified_copy", id="no-copy"),
+        pytest.param(lambda p: (p / "hebbian.db.bak1").unlink(), "cannot_be_read_or_fixed", id="no-copy"),
         pytest.param(lambda p: None, None, id="replayed"),
     ],
 )

@@ -218,6 +218,18 @@ DATABASE_REPAIR_RETRY_1_S: float = 30.0
 DATABASE_REPAIR_RETRY_2_S: float = 60.0
 DATABASE_REPAIR_RETRY_3_S: float = 300.0
 DATABASE_REPAIR_RETRY_4_S: float = 600.0
+# The salvage of a damaged database with no verified copy (#838 spec 8.11, `brain.bridge.db_repair`, `brain.utils.sqlite_open`):
+# the folder in the persona folder that it works in, removed when it ends.
+SALVAGE_DIRNAME: str = "salvage.tmp"
+# Files of a database's size that the salvage holds at once: the copy, what SQLite's program recovered and the new database.
+SALVAGE_FILES_AT_ONCE: int = 3
+# The bounds of SQLite's program, so that a damaged file cannot make it run or write for ever; past either, Python's reading is
+# used. The time is far above what a large database takes. The new file may grow to this many times the damaged one (rows it
+# cannot place carry extra columns), and for a very small one to the floor, which the tables and indexes alone need.
+# Tracked on #645.
+SALVAGE_PROGRAM_TIMEOUT_S: float = 600.0
+SALVAGE_PROGRAM_CAP_MULTIPLE: int = 4
+SALVAGE_PROGRAM_CAP_FLOOR_BYTES: int = 32 * 1024 * 1024
 # The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
 # backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.
 HEARTBEAT_LOG_NAME: str = "heartbeats.log.jsonl"
