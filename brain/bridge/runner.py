@@ -369,6 +369,11 @@ def main(argv: list[str] | None = None) -> int:
     if fd is None:
         return 2  # another starter holds the lock — lose cleanly, no second bridge
     try:
+        from brain.bridge.daemon import _READINESS_BUDGET_S
+        from brain.health.unreadable import start_look
+
+        # Before the bridge reads anything (#838 6.5); skipped when the start command that spawned this has looked.
+        start_look(args.persona_dir, marked_within_s=_READINESS_BUDGET_S)
         return run_bridge_foreground(
             args.persona_dir,
             client_origin=args.client_origin,

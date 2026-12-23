@@ -13,6 +13,7 @@ import pytest
 from brain.bridge.chat import ChatMessage, ChatResponse
 from brain.bridge.provider import LLMProvider
 from brain.engines.consolidation import Decision, run_consolidation
+from brain.health import question_notice
 from brain.health.json_io import append_jsonl
 from brain.ingest import pipeline
 from brain.ingest.buffer import (
@@ -38,7 +39,6 @@ from brain.ingest.types import VALID_LABELS
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.pending import PendingQueue
 from brain.memory.store import MemoryStore
-from brain.utils import unreadable_marks
 
 # memory-consolidation migration: gated ingest labels (fact/observation/…) are
 # enqueued as candidates, not written to memories.db. Promote them through the
@@ -1862,21 +1862,24 @@ def test_the_ghost_unlink_runs_under_the_append_lock(
     assert append_jsonl(buf, probe, lock="try") is not None
 
 
-def test_a_poison_file_that_cannot_be_written_is_reported_and_noted_for_the_maintenance_pass(tmp_path: Path) -> None:
+def test_a_poison_file_that_cannot_be_written_is_reported_and_noted_for_the_maintenance_pass(tmp_path: Path, monkeypatch) -> None:
     """#838 B22: the error reaches the caller, the alarm log names the file, and the unreadable pass will read it again."""
     sid = "sess_poison"
     ingest_turn(tmp_path, {"session_id": sid, "speaker": "user", "text": "x"})
     write_backoff(tmp_path, sid, failures=3, first_failure_at=datetime.now(UTC).isoformat())
     span = tmp_path / "active_conversations" / "poison" / f"{sid}.span.jsonl"
-    span.mkdir(parents=True)  # the append to it fails
+    span.parent.mkdir(parents=True)
+    span.write_text('{"speaker": "user"}\n', encoding="utf-8")
 
-    try:
-        with pytest.raises(OSError):
-            pipeline.poison_unextracted_span(tmp_path, sid)
+    def refused(*_args, **_kwargs):
+        raise PermissionError(13, "locked")
 
-        assert span in unreadable_marks.noted()
-        rows = [json.loads(line) for line in (tmp_path / "heartbeats.log.jsonl").read_text().splitlines()]
-        assert [(a["file"], a["kind"]) for row in rows for a in row["anomalies"]] == [(span.name, "io_fault")]
-        assert read_cursor(tmp_path, sid) is None
-    finally:
-        unreadable_marks.forget(span)
+    monkeypatch.setattr(pipeline, "append_jsonl", refused)
+
+    with pytest.raises(OSError):
+        pipeline.poison_unextracted_span(tmp_path, sid)
+
+    assert span in question_notice.noted(tmp_path)
+    rows = [json.loads(line) for line in (tmp_path / "heartbeats.log.jsonl").read_text().splitlines()]
+    assert [(a["file"], a["kind"]) for row in rows for a in row["anomalies"]] == [(span.name, "io_fault")]
+    assert read_cursor(tmp_path, sid) is None

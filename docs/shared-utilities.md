@@ -167,17 +167,18 @@ The one writer of a persona's alarm log, `heartbeats.log.jsonl` (name: `dev_cons
 | `report_io_fault` | brain/health/report.py | The one builder of the `io_fault` row of a file that could not be read or moved (throttled per file; the detail cut to json_io's anomaly cap; named by `path.name` or by the `file` the caller gives, a database by its persona-relative path); never raises. |
 | `reporting_io_fault` | brain/health/report.py | Context manager around a plain read or write of a saved file: an `OSError` inside it is reported with `report_io_fault` and raised again (a missing file is not reported). |
 
-### `brain/health/unreadable.py` and `brain/utils/unreadable_marks.py`
+### `brain/health/unreadable.py` and `brain/health/question_notice.py`
 
-A file whose bytes cannot be read is noted by whoever meets the fault and dealt with at the next maintenance pass, by its class.
+A file whose bytes cannot be read is noted in the question notice by whoever meets the fault and dealt with at the next look (a bridge start or a maintenance pass), by its class. A data-loss file is replaced only on a yes.
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `note`, `noted`, `forget` | brain/utils/unreadable_marks.py | This process's set of files that could not be read: a reader notes, the maintenance pass takes. `json_io`'s readers and `report_io_fault` note already. |
+| `note`, `noted`, `forget`, `read`, `update` | brain/health/question_notice.py | The notice file of the window's questions: a reader notes, the looks settle. `json_io`'s readers and `report_io_fault` note already. A new question uses this file and the same request files. |
+| `run_unreadable_pass`, `answer_requests`, `start_look` | brain/health/unreadable.py | One look at the noted files, the window's answers, and the look of a bridge start. |
 | `classify`, `FileClass` (class) | brain/health/unreadable.py | The one list of what each saved file is (data that would be lost, restorable, rebuildable, left alone): class a new saved-file kind here. |
 | `read_fault` | brain/health/unreadable.py | One read of a whole file (a database through SQLite): None when it reads or is gone, else the error. |
-| `move_queue_aside` | brain/health/unreadable.py | Rename a queue's files beside themselves when one cannot be read, so that work goes on with a fresh one; the caller holds the queue's lock. |
-| `queue_leftovers`, `leftover_path` | brain/health/unreadable.py | The set-aside files of a queue, by tag, and the name one gets. |
+| `move_queue_aside` | brain/health/unreadable.py | Move a queue's files into one `damaged_files/<stamp>/` folder when one cannot be read, so that work goes on with a fresh one; the caller holds the queue's lock. |
+| `queue_leftovers` | brain/health/unreadable.py | A queue file's copies in `damaged_files/`, oldest first. |
 
 ### `brain/health/parse_failures.py`
 

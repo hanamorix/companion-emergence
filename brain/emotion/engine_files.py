@@ -1044,7 +1044,8 @@ class LoadedState(NamedTuple):
 
 
 def read_state(persona_dir: Path) -> LoadedState:
-    """Read the state through the no-heal walk, every time, into fresh objects. Takes no lock and writes nothing."""
+    """Read the state through the no-heal walk, every time, into fresh objects. Takes no lock of the state and writes nothing but
+    the question notice of an unreadable file."""
     path = state_path(persona_dir)
     walk = read_json_walk(path, expect=dict, validate=validate_state)
     if walk.problem == "unreadable":

@@ -740,6 +740,20 @@ class BridgeReadiness:
     auth_token: str | None
 
 
+def _look_before_start(persona_dir: Path) -> bool | None:
+    """``start_look`` under the start lock, taken for the look alone; True when it was made. None when the lock is held (a repair,
+    a rebuild or another start): this start is refused then, before it reads anything."""
+    from brain.health.unreadable import start_look
+
+    fd = acquire_lock(persona_dir)
+    if fd is None:
+        return None
+    try:
+        return start_look(persona_dir)
+    finally:
+        release_lock(persona_dir, fd)
+
+
 def cmd_start(args, *, out: dict | None = None) -> int:
     """Spawn the bridge daemon. Returns 0 on success, 2 on already-running, 1 on error.
 
@@ -765,11 +779,17 @@ def cmd_start(args, *, out: dict | None = None) -> int:
     running = state_file.is_running(persona_dir)
     if running and getattr(args, "attach", False):
         return _refuse_already_running(persona_dir, out)
+    # The look at the question notice comes before this command reads any of the kindled's files (#838 6.5, B29).
+    looked = False if running else _look_before_start(persona_dir)
+    if looked is None:
+        print(_LOCK_HELD_MSG, file=sys.stderr)
+        return 2
     needed = _rebuild_needed(persona_dir, running)
     if needed and running:
         stop_rc = _stop_for_rebuild(persona_dir, args)
         if stop_rc != 0:
             return stop_rc
+        looked = _look_before_start(persona_dir)
     elif running:
         return _refuse_already_running(persona_dir, out)
 
@@ -840,6 +860,10 @@ def cmd_start(args, *, out: dict | None = None) -> int:
         # by the comment above (the runner could not take it). The same gap already exists for a second `cmd_start`
         # (`_rotate_bridge_log`).
         release_lock(persona_dir, fd)
+    if looked:  # the bridge started here does not look again: the command and its bridge are one look
+        from brain.health.unreadable import mark_looked
+
+        mark_looked(persona_dir)
     # #456 (D20, S-h): a persona whose service is installed starts through its manager, so the manager owns the bridge
     # (and a later stop goes the service way); the readiness wait gets what is left of the same 50 s budget.
     if _service_installed(args.persona):
@@ -1090,6 +1114,10 @@ def cmd_run(args) -> int:
             print("not starting: the running bridge was stopped on request", file=sys.stderr)
             logger.info("not starting: the bridge this run waited for was stopped on request")
             return 0
+        from brain.health.unreadable import start_look
+
+        # Before the rebuild check reads the kindled's files (#838 6.5); skipped when the start command that started this has looked.
+        start_look(persona_dir, marked_within_s=_READINESS_BUDGET_S)
         if _rebuild_needed(persona_dir, False):
             # The rebuild step (S107, HS6 (b)), the one a service start makes because it does not pass through cmd_start. A failed
             # step counts as a start the back-off must see: start_backoff counts only noted starts, and without this systemd's

@@ -18,7 +18,8 @@ Three families accumulate in the persona folder and nothing reaped them (the fir
   repair event, dated by its NAME (the stamp), never by a file's modified time: a hard link, a ``copystat`` copy and a
   rename keep the damaged file's old time, so a modified-time rule would delete a file just set aside. A subfolder is
   deleted whole when its date is more than ``MAX_AGE_DAYS`` before ``now``; a name that is not a stamp, or a stamp dated
-  ahead of ``now``, is left alone and logged.
+  ahead of ``now``, is left alone and logged. An unreadable queue file waits there to be taken in (#838 2.3) and goes with its
+  folder like the rest (owner S159).
 
 Both older families are forensic residue with a shelf life. Live ``<file>.lock`` sidecars
 are NOT touched: ``brain.utils.file_lock`` documents that removing them

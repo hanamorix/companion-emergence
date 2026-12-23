@@ -101,7 +101,7 @@ from brain.health.soul_candidate_repair import (
 from brain.health.soul_candidate_repair import (
     should_run_soul_candidate_repair as _soul_candidate_repair_should_run,
 )
-from brain.health.unreadable import run_unreadable_pass
+from brain.health.unreadable import answer_requests, run_unreadable_pass
 from brain.health.vocab_repair import (
     run_vocab_repair as _vocab_repair_run,
 )
@@ -912,6 +912,12 @@ def run_folded(
             # and logs its own failures and never raises. Accepted edge (E5.16, section 6): a day that ends closes at the next
             # drain, so the rollover can lag until the next supervisor pass or the next reply.
             _apply_queued_emotion_changes(persona_dir)
+
+            # The window's answers to the questions about damaged files (#838 6.5): carried out within one tick.
+            try:
+                answer_requests(persona_dir)
+            except Exception:
+                logger.exception("supervisor answer to a question raised")
 
             # Wait for the next tick or for stop_event, whichever comes first.
             stop_event.wait(timeout=tick_interval_s)

@@ -25,8 +25,8 @@ AnomalyKind = Literal[
 # lists (names are the builder's, spec 6.5): `kept_aside` (damaged lines kept aside, 4.1, and a damaged database set kept aside by
 # `sqlite_open.move_database_aside`, 8.1, which writes it under kind `sqlite_integrity_fail`), the database actions (8.5 to 8.11), the
 # `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside and put-back (9.2), the key restore (9.3) and the
-# records put back from a file's daily copy (7.7, 7.8). Nothing emits the
-# new names until the step that builds the thing they name.
+# records put back from a file's daily copy (7.7, 7.8) and the replace offer
+# and its answer (6.5). Nothing emits the new names until the step that builds the thing they name.
 AnomalyAction = Literal[
     "restored_from_bak1",
     "restored_from_bak2",
@@ -57,6 +57,8 @@ AnomalyAction = Literal[
     "key_restored",
     "records_put_back",
     "restored_from_copy",
+    "replace_offered",
+    "replace_answered",
 ]
 LikelyCause = Literal["user_edit", "disk", "unknown"]
 
@@ -106,6 +108,8 @@ LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
                 "restored_from_bak3",
                 "restored_from_copy",
                 "reset_to_default",
+                "replace_offered",
+                "replace_answered",
             }
         ),
         "blob_mismatch": frozenset({"blob_moved_aside", "blob_put_back", "alarmed_unrecoverable"}),

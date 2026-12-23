@@ -13,13 +13,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from brain.bridge import events
-from brain.health import unreadable
 from brain.initiate import audit, emit, gates, review
 from brain.initiate.compose import DecisionResult
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.reflection import DDecision, DReflectionResult
 from brain.initiate.schemas import SemanticContext
-from brain.utils import log_throttle, unreadable_marks
+from brain.utils import damaged_files, log_throttle
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run
 
 
@@ -31,8 +30,6 @@ def _setup(monkeypatch):
     monkeypatch.setattr(review, "compose_subject", lambda *_a, **_k: "subject")
     monkeypatch.setattr(review, "compose_tone", lambda *_a, **_k: "body")
     yield
-    for path in unreadable_marks.noted():
-        unreadable_marks.forget(path)
 
 
 @pytest.fixture
@@ -128,12 +125,11 @@ def test_an_entry_the_review_cannot_use_is_reported_and_kept_and_the_others_are_
 
 def test_a_mark_survives_a_later_take_in_so_three_faults_send_nothing_twice(tmp_path, monkeypatch, decision, sent) -> None:
     _emit(tmp_path)
-    first = unreadable.leftover_path(_queue(tmp_path), "20261201T000000Z-aaaa")
-    _queue(tmp_path).replace(first)
+    first = damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-01T00-00-00Z")
     with monkeypatch.context() as held:
         held.setattr(emit, "delete_file", _full_disk)  # fault 1: the first file cannot be deleted
         emit.take_in_leftover_candidates(tmp_path)
-    _queue(tmp_path).replace(unreadable.leftover_path(_queue(tmp_path), "20261202T000000Z-bbbb"))  # fault 2: set aside again
+    damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-02T00-00-00Z")  # fault 2: moved again
     real = emit.iter_jsonl_raw
 
     def first_unreadable(path, **kwargs):
@@ -286,8 +282,7 @@ def test_after_three_gate_failures_one_entry_that_fails_does_not_stop_the_others
 
 def test_a_twin_the_review_cannot_use_does_not_stand_in_for_a_set_aside_entry(tmp_path) -> None:
     _emit(tmp_path)
-    aside = unreadable.leftover_path(_queue(tmp_path), "20261201T000000Z-aaaa")
-    _queue(tmp_path).replace(aside)
+    aside = damaged_files.move_aside(_queue(tmp_path), tmp_path, "2026-12-01T00-00-00Z")
     row = json.loads(_lines(aside)[0]) | {"candidate_id": "unusable", "ts": 5}
     _queue(tmp_path).write_text(json.dumps(row) + "\n")
 
@@ -297,11 +292,11 @@ def test_a_twin_the_review_cannot_use_does_not_stand_in_for_a_set_aside_entry(tm
 
 
 def test_of_two_entries_for_the_same_outreach_the_newer_one_stays(tmp_path, decision, sent) -> None:
-    for tag in ("20261201T000000Z-aaaa", "20261202T000000Z-bbbb"):
-        _emit(tmp_path, candidate_id=tag)
-        _queue(tmp_path).replace(unreadable.leftover_path(_queue(tmp_path), tag))
+    for stamp in ("2026-12-01T00-00-00Z", "2026-12-02T00-00-00Z"):
+        _emit(tmp_path, candidate_id=stamp)
+        damaged_files.move_aside(_queue(tmp_path), tmp_path, stamp)
 
     emit.take_in_leftover_candidates(tmp_path)
 
-    assert [c.candidate_id for c in read_candidates(tmp_path)] == ["20261202T000000Z-bbbb"]
-    assert list(tmp_path.glob("*.unreadable-*")) == []
+    assert [c.candidate_id for c in read_candidates(tmp_path)] == ["2026-12-02T00-00-00Z"]
+    assert list(tmp_path.glob("damaged_files/*/initiate_candidates.jsonl")) == []
