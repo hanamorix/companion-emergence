@@ -45,6 +45,24 @@ _LAUNCHER = (
 )
 # The persona folders this process has already spawned a repair for.
 _spawned: set[str] = set()
+# Set by the test session alone (tests/conftest.py), and inherited by the real child processes the tests start: a child that
+# meets a damaged database must not end processes, start a repair or ask a bridge to exit, because the process it would end is
+# the test runner. Read in `_stop_is_off` and nowhere else; every time it takes effect the log says so.
+STOP_OFF_ENV = "KINDLED_TEST_STOP_OFF"
+STOP_OFF_VALUE = "the-test-suite"
+
+
+def _stop_is_off(persona_dir: Path) -> bool:
+    """True in a test session: what the stop would have done is logged instead of done."""
+    if os.environ.get(STOP_OFF_ENV) != STOP_OFF_VALUE:
+        return False
+    logger.error(
+        "%s is set: the app is NOT stopped and no repair is started for the damaged database of %s. This setting is only for "
+        "the test suite; remove it.",
+        STOP_OFF_ENV,
+        persona_dir,
+    )
+    return True
 
 
 def stop_for_damage(persona_dir: Path, databases: list[str], finder: str) -> None:
@@ -73,6 +91,8 @@ def stop_for_damage(persona_dir: Path, databases: list[str], finder: str) -> Non
                     detail="the database is damaged: the app is stopped until it is repaired",  # wording: owner, end of build
                 ),
             )
+    if _stop_is_off(persona_dir):
+        return
     bridge = _bridge_to_end(persona_dir)
     chain = _own_chain()
     under_bridge = bridge is not None and bridge.pid in chain
@@ -102,7 +122,7 @@ def spawn_repair_if_needed(persona_dir: Path, end: tuple[int, ...] | list[int] =
 
 def end_for_repair(persona_dir: Path, pids: list[int]) -> None:
     """The repair process's part of the stop: end the commands the finder could not (its own ancestors)."""
-    if not pids:
+    if not pids or _stop_is_off(persona_dir):
         return
     bridge = _bridge_to_end(persona_dir)
     if bridge is not None:
@@ -121,6 +141,8 @@ def spawn_repair(persona_dir: Path, end: tuple[int, ...] | list[int] = ()) -> No
     """
     from brain.paths import get_persona_dir
 
+    if _stop_is_off(persona_dir):
+        return
     try:
         is_persona = get_persona_dir(persona_dir.name).resolve() == persona_dir.resolve()
     except (ValueError, OSError):

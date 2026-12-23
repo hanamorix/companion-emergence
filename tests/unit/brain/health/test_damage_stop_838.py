@@ -22,6 +22,7 @@ import pytest
 
 from brain import cli, dev_constants
 from brain.bridge import daemon, shutdown_progress, stop_everything
+from brain.bridge.stop_everything import _stop_is_off as real_stop_is_off
 from brain.bridge.stop_everything import spawn_repair as real_spawn_repair
 from brain.emotion import engine_files
 from brain.emotion.engine_files import register_command_run as real_register
@@ -313,6 +314,33 @@ def test_the_launched_process_is_no_descendant_of_the_one_that_spawned_it(tmp_pa
             assert launched.environ()["__PYVENV_LAUNCHER__"] == sys.executable
     finally:
         launched.kill()
+
+
+# ---- the test session's switch -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "off"),
+    [pytest.param("the-test-suite", True, id="set"), pytest.param("1", False, id="any-other-value"), pytest.param(None, False)],
+)
+def test_the_test_sessions_switch_stops_nothing_and_says_so(persona, monkeypatch, _no_real_stop, caplog, value, off):
+    """A real child process of the suite inherits the switch: its stop must end nothing, or it ends the test runner."""
+    monkeypatch.setattr(stop_everything, "_stop_is_off", real_stop_is_off)
+    monkeypatch.setattr(stop_everything, "spawn_repair", real_spawn_repair)
+    monkeypatch.setattr(stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}])
+    spawned: list = []
+    monkeypatch.setattr(stop_everything.subprocess, "run", lambda argv, **kw: spawned.append(argv) or SimpleNamespace(returncode=0))
+    if value is None:
+        monkeypatch.delenv("KINDLED_TEST_STOP_OFF", raising=False)
+    else:
+        monkeypatch.setenv("KINDLED_TEST_STOP_OFF", value)
+
+    stop_everything.stop_for_damage(persona, PAIR, "test")
+    stop_everything.end_for_repair(persona, [7])
+
+    assert _note(persona)["databases"] == PAIR, "the note is written either way: every open is refused"
+    assert (not _no_real_stop and not spawned) is off
+    assert ("KINDLED_TEST_STOP_OFF" in caplog.text) is off
 
 
 # ---- the run record ----------------------------------------------------------------------------------------------------------

@@ -28,6 +28,11 @@ from tests.claude_spawn_guard import (
 # tests.shard: `--shard i/N` splits the suite across CI runners (#746); without the option it does nothing.
 pytest_plugins = ["pytester", "tests.shard"]
 
+# #838: the real child processes the tests start inherit this. A child that meets a damaged database then ends no process and
+# starts no repair; without it, it ends the test runner, which holds a run record for the database it made
+# (`brain.bridge.stop_everything.STOP_OFF_ENV`). `_no_real_stop` turns it off in this process, where the acts are recorded.
+os.environ["KINDLED_TEST_STOP_OFF"] = "the-test-suite"
+
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Refuse a ``no_base_failure`` or ``slow`` mark that gives no reason or sits on a module or class (tests/no_base_failure.py)."""
@@ -568,6 +573,7 @@ def _no_real_stop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[Any, .
     monkeypatch.setattr(stop_everything, "_kill_command", _kill)
     monkeypatch.setattr(stop_everything, "_hard_exit", lambda persona_dir: calls.append(("hard_exit", persona_dir)))
     monkeypatch.setattr(stop_everything, "_spawned", set())
+    monkeypatch.setattr(stop_everything, "_stop_is_off", lambda persona_dir: False, raising=False)
     monkeypatch.setattr(sqlite_open, "_repair_process", False)
     monkeypatch.setattr(sqlite_open, "_put_back_pending", set())
     monkeypatch.setattr(sqlite_open, "_run_recorded", set())
