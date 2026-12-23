@@ -271,14 +271,22 @@ def test_only_a_file_of_which_nothing_reads_goes_to_the_replay_or_the_cold_start
     assert path.read_bytes() == b"\0" * 40  # left where it is for the next save to set aside
 
 
-def test_a_main_file_that_cannot_be_read_does_not_replay(tmp_path: Path):
-    path = _write(tmp_path, None, (_with(BAK, "anchors", "dream", value=_BAD_DREAM),))
+@pytest.mark.parametrize(
+    ("backups", "age"),
+    [
+        ((_with(BAK, "anchors", "dream", value=_BAD_DREAM),), 100.0),
+        ((_with(LIVE, "anchors", "dream", value=_BAD_DREAM), _bytes(BAK)), 500.0),
+    ],
+    ids=["one-backup-with-a-bad-entry", "newer-bad-entry-over-an-older-whole-one"],
+)
+def test_a_main_file_that_cannot_be_read_does_not_replay(tmp_path: Path, backups: tuple[bytes, ...], age: float):
+    path = _write(tmp_path, None, backups)
     path.mkdir()  # reading it fails as a disk fault does, not as damage
     _dream_log(tmp_path)
 
     state, recovered = load_or_recover(tmp_path)
 
-    assert (state.lived_age_hours, state.replayed, recovered) == (100.0, False, True)
+    assert (state.lived_age_hours, state.replayed, recovered) == (age, False, True)
     assert read_energy_level(tmp_path) == 8.0
 
 
