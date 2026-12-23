@@ -1133,7 +1133,7 @@ def _repair_blocks(live: bytes | None, backups: Mapping[int, bytes], shape: Bloc
     if not good and (not sources or newest_healthy):
         return None
     merged = list(good)
-    put_back: list[tuple[str, int]] = []
+    taken: list[tuple[str, int]] = []  # (block, the backup it came from)
     for n, theirs in sources:
         at = 0
         for block in theirs:
@@ -1142,7 +1142,10 @@ def _repair_blocks(live: bytes | None, backups: Mapping[int, bytes], shape: Bloc
                 continue
             merged.insert(at, block)
             at += 1
-            put_back.append((block.split("\n", 1)[0][:60], n))
+            taken.append((block, n))
+    # A block is reported by its place, never its words: the row goes into a log people send along with a report (#838 B37).
+    # The number is its place in the repaired file, counted once everything is back; text before the first start is block 1.
+    put_back = [(f"block {merged.index(block) + 1}", n) for block, n in taken]
     left = bad - len(put_back)
     return Repair(
         "".join(f"{block}\n\n" for block in merged),

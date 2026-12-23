@@ -35,6 +35,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -46,6 +47,9 @@ from brain.memory.reranker import _available_ram_headroom_bytes
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, move_aside
 from brain.utils.file_ops import delete_file
 from brain.utils.time import _filename_safe_timestamp
+
+if TYPE_CHECKING:
+    from brain.memory.judge_lora import PointerRead
 
 logger = logging.getLogger(__name__)
 
@@ -502,7 +506,7 @@ def _select_retrain(tune_grade: str, start: str, staged: Path) -> Callable[..., 
 
 
 def _run_weight_retrain(
-    store, now: datetime, persona_dir: Path, row_ids: list[int], tune_grade: str, info: dict
+    store, now: datetime, persona_dir: Path, row_ids: list[int], tune_grade: str, info: dict, pointer: PointerRead
 ) -> tuple[bool | None, bool]:
     """The LoRA/full-FT weight-retrain lifecycle (spec §4/§5, AC5/6/12/13) for
     a mid/beefy ACCEPT-or-REVERT tick. ONE model lineage per persona (F2c
@@ -512,8 +516,9 @@ def _run_weight_retrain(
     tier (`tune_grade`) only picks this week's method (`_select_retrain`).
     Returns `(accepted, checkpoint_persisted)` — `accepted` is `None` when the
     DEGENERATE FLOOR fell through to a plain knob-refit. `info` receives the
-    H4 observability fields (`current`, `start`). Raises on any fault (the
-    caller leaves `row_ids` unconsumed).
+    H4 observability fields (`current`, `start`). `pointer` is the tick's one
+    read of the `current` pointer. Raises on any fault (the caller leaves
+    `row_ids` unconsumed).
 
     DURABLE HAIKU-ORACLE NOTE (spec §6): the champion/challenger below scores
     both judges against the accumulated HAIKU tie-break labels as the oracle,
@@ -550,7 +555,7 @@ def _run_weight_retrain(
         "judge_selftune.eval_min_test_n", judge_eval.JUDGE_EVAL_MIN_TEST_N_DEFAULT
     )
 
-    current = judge_lora.resolve_current_checkpoint(persona_dir)
+    current = judge_lora.resolve_current_checkpoint(persona_dir, read=pointer)
     start = _training_start(current)
     info["current"] = current.name if current is not None else "base"
     info["start"] = current.name if current is not None else "base"
@@ -569,7 +574,7 @@ def _run_weight_retrain(
     root = judge_lora.champion_dir(persona_dir)
     # The pointer's raw name (even an unusable legacy one): after the swap its
     # knob row is deleted; `current` above is what it resolves to.
-    prior_name = judge_lora.read_pointer_name(root, persona_dir=persona_dir)
+    prior_name = pointer[1]
 
     # Champion = the model currently SERVING this persona (spec §1: serving is
     # tier-independent): its own checkpoint, else the base judge.
@@ -681,14 +686,19 @@ def _run_weight_retrain(
 # ---------------------------------------------------------------------------
 
 
-def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None = None) -> dict:
+def _run_judge_selftune_tick(
+    *, store, now: datetime, persona_dir: Path | None = None, pointer: PointerRead | None = None
+) -> dict:
     """One weekly judge self-tune tick (F2c inc2 cadence/gate + inc3 knob-refit
     + inc5b-2/inc6/inc7 weight-retrain lifecycle). Caller owns cadence +
     throttle — mirrors `interest_sweep.run_sweep_tick`'s contract exactly.
     Never raises.
 
-    First (before the gate, when `persona_dir` is given) it rebuilds a damaged
-    pointer (`repair_judge_pointer`), then reaps stored
+    First (before the gate, when `persona_dir` is given) it takes the `current`
+    pointer's read (`pointer`, the caller's, or its own), rebuilding a damaged
+    one (`repair_judge_pointer`) and reading again. One that cannot be read
+    ends the tick there, with nothing done (`pointer_unreadable`, #838 B37):
+    the skip and the current checkpoint come from that one read. Then it reaps stored
     checkpoint dirs the pointer does not name (`judge_lora.reap_unreferenced`):
     the retry path for a previous checkpoint whose post-swap delete the OS
     refused, and the cleanup for a crash-orphaned staged dir (F2c inc7, ruling
@@ -725,8 +735,8 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
 
     Returns ``{"fired", "tune_grade", "method", "new_decisions", "current",
     "start", "accepted", "adapter_persisted", "error", "cleared",
-    "clear_error"}`` (caller-facing; the
-    `supervisor.run_folded` wiring ignores it). `method` = the update method
+    "clear_error", "pointer_unreadable"}`` (caller-facing; the
+    `supervisor.run_folded` wiring reads only the last). `method` = the update method
     that ran (`knob_refit` / `lora` / `full_ft`); `current` / `start` = the
     checkpoint name serving before the tick and the one this week trained
     from (`"base"` = the shared base judge); `adapter_persisted` (historical
@@ -744,12 +754,18 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
         "error": None,
         "cleared": 0,
         "clear_error": None,
+        "pointer_unreadable": False,
     }
     if persona_dir is not None:
-        repair_judge_pointer(store, persona_dir)
-        try:
-            from brain.memory import judge_lora
+        from brain.memory import judge_lora
 
+        if pointer is None or pointer[0] == "damaged":
+            repair_judge_pointer(store, persona_dir)
+            pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
+        if pointer[0] == "unreadable":
+            result["pointer_unreadable"] = True
+            return result
+        try:
             judge_lora.reap_unreferenced(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
         except Exception:  # noqa: BLE001 — reaping is best-effort; never blocks the tick
             logger.warning("judge self-tune: leftover-checkpoint reap faulted", exc_info=True)
@@ -800,9 +816,7 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
 
             cur = None
             if persona_dir is not None:
-                from brain.memory import judge_lora
-
-                cur = judge_lora.resolve_current_checkpoint(persona_dir)
+                cur = judge_lora.resolve_current_checkpoint(persona_dir, read=pointer)
                 result["current"] = cur.name if cur is not None else "base"
                 # A knob week tunes (only the knob of) the serving model itself.
                 result["start"] = result["current"]
@@ -814,7 +828,7 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
             info: dict = {}
             try:
                 accepted, persisted = _run_weight_retrain(
-                    store, now, persona_dir, row_ids, tune_grade, info
+                    store, now, persona_dir, row_ids, tune_grade, info, pointer
                 )
             finally:
                 result["current"] = info.get("current")
