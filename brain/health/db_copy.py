@@ -9,8 +9,9 @@ one unit in ``dev_constants.DB_PAIR_RECORD_FILENAME``.
 
 Before any connection each database is looked at (``sqlite_open.database_file_state``). One that is missing or zero bytes is never
 connected to: with a copy it is damaged, reported (``sqlite_integrity_fail``), and its copy is left as it is, and for the pair
-neither copy is replaced; with no copy it is a database not filled yet. The job only reports: the stop and the repair are a later
-build step.
+neither copy is replaced; with no copy it is a database not filled yet. Damage in a database that stops the app then runs the stop
+(``brain.bridge.stop_everything``); a rebuildable one is only refused (spec 8.5). A copy that fails its check is a report and no
+finding of damage.
 
 Once the pair and its record are published, each of the two change logs is cleared up to the counter stored in that database's
 new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported there and the copy stands.
@@ -43,6 +44,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from brain import dev_constants
+from brain.bridge import stop_everything
+from brain.health import damage_note
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.json_io import write_json
 from brain.health.report import report_anomaly, report_io_fault
@@ -58,6 +61,7 @@ from brain.utils.sqlite_open import (
     database_copy_path,
     database_file_state,
     open_copy_source,
+    refuse_until_put_back,
     remove_database_files,
     stored_counter,
 )
@@ -150,7 +154,17 @@ def _look(persona_dir: Path, db: Path) -> DatabaseFile | None:
             ),
             failure_of=db,
         )
+        _act_on_emptied(persona_dir, db, relative)
     return state
+
+
+def _act_on_emptied(persona_dir: Path, db: Path, relative: str) -> None:
+    """The job's finding goes where any detector's goes (spec 8.3, 8.5): the stop for a database that stops the app, the refusal
+    of its opens for a rebuildable one."""
+    if relative in damage_note.REBUILDABLE_DATABASES:
+        refuse_until_put_back(db)
+    elif relative in damage_note.STOPPING_DATABASES:
+        stop_everything.stop_for_damage(persona_dir, damage_note.databases_to_note(relative), "hourly copy")
 
 
 def _temp(db: Path) -> Path:

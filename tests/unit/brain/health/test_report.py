@@ -335,6 +335,7 @@ _WRITER_HOMES = ("brain/health/report.py", "brain/health/json_io.py")  # the one
 # and the yearly-archive repair (#838 step 16: the one `kept_aside` row of a damaged archive and the I/O-fault row of a repair that failed, spec 9.1)
 # and the hourly database copy (#838 step 20: the I/O-fault row of a copy that failed or was discarded, spec 8.3, 6.1)
 _MAY_IMPORT_REPORT = (
+    "brain/bridge/stop_everything.py",
     "brain/forgetting/graveyard.py",
     "brain/health/daily_copy.py",
     "brain/health/db_copy.py",

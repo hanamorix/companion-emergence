@@ -41,6 +41,7 @@
   "COST_SERIES_WINDOW_S": "86400",
   "DAMAGED_BLOB_MOVE_LOCK_NAME": "'damaged_blob.move'",
   "DAMAGED_FILES_DIRNAME": "'damaged_files'",
+  "DAMAGE_NOTE_FILENAME": "'database_damage.json'",
   "DATABASE_SIDECAR_SUFFIXES": "('-journal', '-wal', '-shm')",
   "DB_PAIR_RECORD_FILENAME": "'db_pair_copy.json'",
   "DEFAULT_SCAN_CAP": "500",

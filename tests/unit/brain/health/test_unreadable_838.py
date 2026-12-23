@@ -19,8 +19,9 @@ from pathlib import Path
 import pytest
 
 from brain.health import unreadable
+from brain.health.damage_note import REBUILDABLE_DATABASES
 from brain.health.json_io import Recovery, read_json, read_jsonl
-from brain.health.unreadable import REBUILDABLE_DATABASES, FileClass, classify, run_unreadable_pass
+from brain.health.unreadable import FileClass, classify, run_unreadable_pass
 from brain.utils import unreadable_marks
 from brain.utils.file_lock import file_lock
 from tests.source_tree import brain_trees

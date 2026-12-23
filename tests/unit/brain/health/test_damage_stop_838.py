@@ -1,0 +1,486 @@
+"""#838 step 23 (spec 8.5, 8.3, 2.3; A-42, A-43, A-62; build answers B14, B22): the damage note, the refusal in the shared open,
+the stop with its spawn of the repair process, the run records and the detectors.
+
+Synthetic persona "bob" only. The stop's three acts are recorded by ``tests/conftest.py::_no_real_stop``: no test starts a repair,
+ends another process or exits.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import psutil
+import pytest
+
+from brain import cli, dev_constants
+from brain.bridge import daemon, shutdown_progress, stop_everything
+from brain.bridge.stop_everything import spawn_repair as real_spawn_repair
+from brain.emotion import engine_files
+from brain.emotion.engine_files import register_command_run as real_register
+from brain.health import damage_note, db_copy, integrity_retry, walker
+from brain.health.anomaly import BrainIntegrityError
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.store import MemoryStore
+from brain.utils import log_throttle, sqlite_open
+from brain.utils.sqlite_open import OpenProfile, open_store_connection
+
+NOTE = dev_constants.DAMAGE_NOTE_FILENAME
+PAIR = ["memories.db", "hebbian.db"]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_throttle(monkeypatch):
+    monkeypatch.setattr(log_throttle, "_last", {})
+
+
+@pytest.fixture
+def persona(tmp_path, monkeypatch) -> Path:
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    folder = tmp_path / "personas" / "bob"
+    folder.mkdir(parents=True)
+    return folder
+
+
+def _make(path: Path, rows: int = 1) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS t(x TEXT)")
+        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 500,)] * rows)
+        conn.commit()
+
+
+def _not_a_database(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"not a database " * 400)
+
+
+def _bad_page(path: Path) -> None:
+    """A real database with one of its table pages overwritten."""
+    _make(path, rows=200)
+    with path.open("r+b") as fh:
+        fh.seek(4096 * 3)
+        fh.write(b"\xff" * 4096)
+
+
+def _open(path: Path, *, check: bool = True, profile: OpenProfile | None = None) -> None:
+    open_store_connection(path, caller="test", integrity_check=check, profile=profile).close()
+
+
+def _note(persona: Path) -> dict | None:
+    path = persona / NOTE
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _rows(persona: Path) -> list[dict]:
+    log = persona / dev_constants.HEARTBEAT_LOG_NAME
+    if not log.exists():
+        return []
+    return [a for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
+
+
+def _write_note(persona: Path, text: str = '{"databases": ["memories.db", "hebbian.db"]}') -> None:
+    (persona / NOTE).write_text(text, encoding="utf-8")
+
+
+# ---- the refusal -------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "opener"),
+    [
+        pytest.param("memories.db", lambda p: MemoryStore(p), id="memory-checked"),
+        pytest.param("memories.db", lambda p: MemoryStore(p, integrity_check=False), id="memory-unchecked"),
+        pytest.param("hebbian.db", lambda p: HebbianMatrix(p), id="hebbian"),
+        pytest.param("kindled_link/kindled_link.db", _open, id="subfolder-with-memories-missing"),
+        pytest.param("memory_activation_baseline.db", _open, id="baseline"),
+    ],
+)
+def test_no_database_opens_while_there_is_a_note(persona, _no_real_stop, name, opener):
+    (persona / "kindled_link").mkdir()
+    _write_note(persona)
+    for _ in range(2):
+        with pytest.raises(BrainIntegrityError, match=r"repair pending \(memories\.db, hebbian\.db\)"):
+            opener(persona / name)
+    assert not (persona / name).exists(), "nothing connected"
+    assert _no_real_stop == [("spawn", persona, [])], "one spawn per process"
+
+
+def test_a_note_that_cannot_be_read_counts_as_a_note(persona):
+    _write_note(persona, "{ not json")
+    with pytest.raises(BrainIntegrityError, match="the note cannot be read"):
+        _open(persona / "memories.db")
+
+
+@pytest.mark.parametrize(
+    ("holder", "spawns"),
+    [(None, 1), ("own", 1), ("bridge", 1), ("another", 0)],
+)
+def test_a_refused_open_spawns_unless_a_repair_holds_the_start_lock(persona, monkeypatch, _no_real_stop, holder, spawns):
+    pids = {None: None, "own": os.getpid(), "bridge": 111, "another": 222}
+    monkeypatch.setattr(daemon, "lock_holder", lambda persona_dir: pids[holder])
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token=None))
+    _write_note(persona)
+    with pytest.raises(BrainIntegrityError):
+        _open(persona / "memories.db")
+    assert len(_no_real_stop) == spawns
+
+
+@pytest.mark.parametrize("lock_free", [True, False])
+def test_the_repair_subcommand(persona, monkeypatch, _no_real_stop, lock_free):
+    """It ends the commands it was handed, asks the bridge to exit, passes the note only with the start lock, and leaves it."""
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
+    monkeypatch.setattr(
+        stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}, {"pid": 8, "pid_token": "b"}]
+    )
+    if not lock_free:
+        monkeypatch.setattr(daemon, "acquire_lock", lambda persona_dir, **kwargs: None)
+    _write_note(persona)
+
+    assert cli.main(["supervisor", "repair", "--persona", "bob", "--end-command", "8"]) == 0
+
+    assert _note(persona) is not None
+    assert _no_real_stop == [("kill", 8, "b")], "no spawn, no other command ended"
+    assert shutdown_progress.read_record(persona, shutdown_progress.REQUEST_FILENAME)["pid"] == 111
+    if lock_free:
+        _open(persona / "memories.db")
+    else:
+        with pytest.raises(BrainIntegrityError):
+            _open(persona / "memories.db")
+
+
+# ---- the stop ----------------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def stop(persona, monkeypatch, _no_real_stop):
+    """A bridge (pid 111) and three running commands: 5 is the bridge's own record, 7 another, 9 an ancestor of the finder."""
+    calls = _no_real_stop
+    state = SimpleNamespace(bridge=111, chain={os.getpid(), 9})
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=state.bridge, pid_token=None))
+    monkeypatch.setattr(stop_everything, "_own_chain", lambda: state.chain)
+    monkeypatch.setattr(
+        stop_everything,
+        "_records",
+        lambda persona_dir: [{"pid": state.bridge, "pid_token": "b"}, {"pid": 7, "pid_token": "a"}, {"pid": 9, "pid_token": "c"}],
+    )
+    monkeypatch.setattr(
+        stop_everything, "_end_bridge", lambda persona_dir, bridge, *, under_bridge: calls.append(("ask_bridge", bridge.pid))
+    )
+    return SimpleNamespace(persona=persona, calls=calls, state=state, names=lambda: [call[0] for call in calls])
+
+
+@pytest.mark.parametrize(
+    ("finder", "order"),
+    [
+        pytest.param("outside", ["ask_bridge", "kill", "spawn"], id="outside-the-bridge"),
+        pytest.param("under", ["kill", "spawn", "ask_bridge"], id="under-the-bridge"),
+        pytest.param("bridge", ["kill", "spawn", "hard_exit"], id="the-bridge"),
+    ],
+)
+def test_the_stop_ends_everything_and_spawns_the_repair(stop, finder, order):
+    if finder == "under":
+        stop.state.chain = {os.getpid(), 9, 111}
+    elif finder == "bridge":
+        stop.state.bridge = os.getpid()
+
+    stop_everything.stop_for_damage(stop.persona, PAIR, "test")
+
+    note = _note(stop.persona)
+    assert (note["databases"], note["finder"], note["state"]) == (PAIR, "test", "waiting")
+    assert stop.names() == order
+    assert ("kill", 7, "a") in stop.calls and ("spawn", stop.persona, [9]) in stop.calls
+    assert [(r["action"], r["file"]) for r in _rows(stop.persona)] == [("app_stopped", name) for name in PAIR]
+
+
+@pytest.mark.parametrize(
+    ("repair_holds_the_lock", "second"),
+    [(True, []), (False, ["ask_bridge", "kill"])],
+)
+def test_a_second_finder_writes_nothing_and_ends_only_what_no_repair_is_waiting_for(stop, monkeypatch, repair_holds_the_lock, second):
+    stop_everything.stop_for_damage(stop.persona, PAIR, "first")
+    before, rows = _note(stop.persona), _rows(stop.persona)
+    stop.calls.clear()
+    monkeypatch.setattr(stop_everything, "_repair_running", lambda persona_dir: repair_holds_the_lock)
+
+    stop_everything.stop_for_damage(stop.persona, ["works.db"], "second")
+
+    assert (_note(stop.persona), _rows(stop.persona)) == (before, rows)
+    assert stop.names() == second, "the repair was spawned once already"
+
+
+@pytest.mark.parametrize(
+    ("under", "acts"),
+    [
+        pytest.param(False, [("kill", 111, "t"), ("kill", 7, "a"), ("spawn", [9])], id="outside"),
+        pytest.param(True, [("kill", 7, "a"), ("spawn", [9]), ("kill_process", 111, "t")], id="under"),
+    ],
+)
+def test_on_a_full_disk_the_stop_still_ends_everything(persona, monkeypatch, _no_real_stop, under, acts):
+    """Neither the note nor the hard-exit request can be written: the bridge is ended by its process."""
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(damage_note, "write_json", full)
+    monkeypatch.setattr(shutdown_progress, "write_record", full)
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: SimpleNamespace(pid=111, pid_token="t"))
+    monkeypatch.setattr(stop_everything, "_own_chain", lambda: {os.getpid(), 9, *([111] if under else [])})
+    monkeypatch.setattr(
+        stop_everything, "_records", lambda persona_dir: [{"pid": 7, "pid_token": "a"}, {"pid": 9, "pid_token": "c"}]
+    )
+    monkeypatch.setattr(stop_everything, "_kill_process", lambda pid, token: _no_real_stop.append(("kill_process", pid, token)))
+
+    stop_everything.stop_for_damage(persona, PAIR, "test")
+
+    assert [(c[0], c[2]) if c[0] == "spawn" else c for c in _no_real_stop] == acts
+    assert _note(persona) is None
+
+
+@pytest.mark.parametrize("state", [None, SimpleNamespace(pid=None, pid_token=None)], ids=["no-file", "healed-file"])
+def test_a_bridge_that_finds_damage_ends_itself_without_a_readable_bridge_file(persona, monkeypatch, _no_real_stop, state):
+    """The bridge holds the start lock all its life: that says who it is."""
+    monkeypatch.setattr(stop_everything, "_bridge", lambda persona_dir: state)
+    fd = daemon.acquire_lock(persona)
+    try:
+        stop_everything.stop_for_damage(persona, PAIR, "test")
+    finally:
+        daemon.release_lock(persona, fd)
+    assert [call[0] for call in _no_real_stop] == ["spawn", "hard_exit"]
+
+
+def test_a_database_in_a_linked_subfolder_is_still_found_damaged(persona, tmp_path, requires_symlinks):
+    (tmp_path / "moved").mkdir()
+    (persona / "kindled_link").symlink_to(tmp_path / "moved", target_is_directory=True)
+    path = persona / "kindled_link" / "kindled_link.db"
+    _not_a_database(path)
+    with pytest.raises(BrainIntegrityError):
+        _open(path)
+    assert _note(persona)["databases"] == ["kindled_link/kindled_link.db"]
+
+
+@pytest.mark.parametrize(
+    ("folder", "unit", "expected"),
+    [
+        pytest.param("personas/bob", None, ["launcher"], id="detached"),
+        pytest.param("personas/bob", 0, ["systemd-run"], id="systemd-unit"),
+        pytest.param("personas/bob", 1, ["systemd-run", "launcher"], id="systemd-refused"),
+        pytest.param("elsewhere/bob", None, [], id="not-a-persona-folder"),
+    ],
+)
+def test_how_the_repair_is_spawned(persona, tmp_path, monkeypatch, folder, unit, expected):
+    ran: list[list[str]] = []
+
+    def run(argv, **kwargs):
+        ran.append(argv)
+        return SimpleNamespace(returncode=unit if argv[0] == "systemd-run" else 0)
+
+    monkeypatch.setattr(stop_everything.subprocess, "run", run)
+    monkeypatch.setattr(stop_everything.shutil, "which", lambda name: None if unit is None else name)
+    monkeypatch.setattr(stop_everything, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setenv("INVOCATION_ID", "1")
+
+    real_spawn_repair(tmp_path / folder, [9])
+
+    assert ["systemd-run" if argv[0] == "systemd-run" else "launcher" for argv in ran] == expected
+    for argv in ran:
+        assert argv[-5:] == ["repair", "--persona", "bob", "--end-command", "9"]
+        if argv[0] == "systemd-run":
+            assert f"--setenv=KINDLED_HOME={tmp_path}" in argv
+
+
+def test_the_launched_process_is_no_descendant_of_the_one_that_spawned_it(tmp_path):
+    """The bridge's hard exit kills its descendants: the repair must not be one. A Windows venv's interpreter setting, which
+    CPython drops at its start, is handed on to it."""
+    out = tmp_path / "pid"
+    child = f"import os,time,pathlib;pathlib.Path({str(out)!r}).write_text(f'{{os.getpid()}} ');time.sleep(20)"
+    argv = [sys.executable, "-c", stop_everything._LAUNCHER, "0", sys.executable, sys.executable, "-c", child]
+    subprocess.run(argv, check=True, timeout=20)
+    deadline = time.monotonic() + 20
+    while not (out.exists() and " " in out.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    launched = psutil.Process(int(out.read_text()))
+    try:
+        assert launched.pid not in {p.pid for p in psutil.Process().children(recursive=True)}
+        if sys.platform == "linux":  # the environment the process was started with; CPython drops the entry as it starts
+            assert launched.environ()["__PYVENV_LAUNCHER__"] == sys.executable
+    finally:
+        launched.kill()
+
+
+# ---- the run record ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "repair", "recorded"),
+    [
+        ("works.db", False, True),
+        ("crystallizations.db", False, True),
+        ("kindled_link/kindled_link.db", False, True),
+        ("memory_activation_baseline.db", False, False),
+        ("works.db", True, False),
+    ],
+)
+def test_the_shared_open_writes_one_run_record(persona, monkeypatch, name, repair, recorded):
+    registered: list[Path] = []
+    monkeypatch.setattr(engine_files, "register_command_run", lambda d: (registered.append(d), real_register(d)))
+    if repair:
+        sqlite_open.mark_repair_process()
+    (persona / name).parent.mkdir(exist_ok=True)
+    _open(persona / name)
+    _open(persona / name)
+    assert registered == ([persona] if recorded else [])
+    assert engine_files.command_run_path(persona, os.getpid()).exists() is recorded
+
+
+# ---- the detectors -----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "damage", "noted"),
+    [
+        pytest.param("memories.db", _not_a_database, PAIR, id="not-a-database"),
+        pytest.param("hebbian.db", _bad_page, PAIR, id="bad-page"),
+        pytest.param("kindled_link/kindled_link.db", _not_a_database, ["kindled_link/kindled_link.db"], id="subfolder"),
+    ],
+)
+def test_damage_found_at_an_open_stops(persona, _no_real_stop, name, damage, noted):
+    damage(persona / name)
+    with pytest.raises(BrainIntegrityError):
+        _open(persona / name)
+    assert _note(persona)["databases"] == noted
+    assert _no_real_stop == [("spawn", persona, [])]
+
+
+def test_the_health_walker_finds_a_damaged_works_database(persona):
+    _not_a_database(persona / "works.db")
+    found = walker.walk_persona(persona)
+    assert "works.db" in [anomaly.file for anomaly in found]
+    assert _note(persona)["databases"] == ["works.db"]
+
+
+def _raising(code: int, message: str):
+    def check(conn, db_path, *, caller=""):
+        cause = sqlite3.OperationalError(message)
+        cause.sqlite_errorcode = code
+        raise BrainIntegrityError(str(db_path), message) from cause
+
+    return check
+
+
+def _rows_of(*rows: str):
+    return lambda conn, db_path, *, caller="": [(row,) for row in rows]
+
+
+@pytest.mark.parametrize(
+    ("check", "reported"),
+    [
+        pytest.param(_raising(sqlite3.SQLITE_IOERR | (1 << 8), "disk I/O error"), ["io_fault"], id="read-fault"),
+        pytest.param(_raising(sqlite3.SQLITE_FULL, "database or disk is full"), ["io_fault"], id="full-disk"),
+        pytest.param(_raising(sqlite3.SQLITE_CANTOPEN, "unable to open database file"), ["io_fault"], id="cannot-open"),
+        pytest.param(_raising(sqlite3.SQLITE_BUSY, "database is locked"), [], id="busy"),
+        pytest.param(_rows_of("Tree 2 page 3: unable to get the page. error code=266"), ["io_fault"], id="read-fault-in-a-row"),
+        pytest.param(_rows_of("row 1 missing from index i", "failed to get page 9"), ["io_fault"], id="unread-page-row"),
+        pytest.param(_rows_of("unable to validate the inverted index for FTS5 table main.f: x"), ["io_fault"], id="fts"),
+    ],
+)
+def test_a_check_that_could_not_be_made_is_no_damage(persona, monkeypatch, _no_real_stop, check, reported):
+    _make(persona / "memories.db")
+    monkeypatch.setattr(integrity_retry, "run_integrity_check_with_retry", check)
+    with pytest.raises(BrainIntegrityError):
+        _open(persona / "memories.db")
+    assert _note(persona) is None and _no_real_stop == []
+    assert [(r["kind"], r["file"]) for r in _rows(persona)] == [(kind, "memories.db") for kind in reported]
+
+
+@pytest.mark.parametrize(
+    "prepare",
+    [
+        pytest.param(_make, id="healthy"),
+        pytest.param(lambda path: None, id="new"),
+        pytest.param(lambda path: path.write_bytes(b""), id="empty-no-copy"),
+    ],
+)
+def test_a_healthy_or_new_database_opens_without_a_stop(persona, _no_real_stop, prepare):
+    prepare(persona / "memories.db")
+    _open(persona / "memories.db")
+    assert (_note(persona), _no_real_stop, _rows(persona)) == (None, [], [])
+
+
+@pytest.mark.parametrize("made", [True, False], ids=["locked", "being-created"])
+def test_a_database_another_connection_holds_is_no_damage(persona, _no_real_stop, made):
+    path = persona / "memories.db"
+    if made:
+        _make(path)
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("BEGIN EXCLUSIVE")
+        other.execute("CREATE TABLE u(x)")
+        with pytest.raises(BrainIntegrityError, match="locked"):
+            _open(path, profile=OpenProfile(0.0, journal_mode=None, wal_fallback=False))
+    assert (_note(persona), _no_real_stop, _rows(persona)) == (None, [], [])
+
+
+def test_damage_outside_the_set_and_in_a_copy_stops_nothing(persona, _no_real_stop):
+    for path in (persona / "scratch.db", persona / "sub" / "other.db", persona / "memories.db.bak1.tmp"):
+        _not_a_database(path)
+    for path in (persona / "scratch.db", persona / "sub" / "other.db"):
+        with pytest.raises(BrainIntegrityError):
+            _open(path)
+    with pytest.raises(BrainIntegrityError):
+        sqlite_open.check_database_file(persona / "memories.db.bak1.tmp", caller="test")
+    assert _note(persona) is None and _note(persona / "sub") is None and _no_real_stop == []
+
+
+def test_a_damaged_baseline_is_refused_and_stops_nothing(persona, _no_real_stop):
+    path = persona / "memory_activation_baseline.db"
+    _not_a_database(path)
+    with pytest.raises(BrainIntegrityError, match="put-back pending"):
+        _open(path)
+    assert _note(persona) is None and _no_real_stop == []
+
+
+@pytest.mark.parametrize(
+    ("name", "noted"),
+    [("memories.db", PAIR), ("known_names.db", ["known_names.db"]), ("memory_activation_baseline.db", None)],
+)
+def test_the_copy_jobs_finding(persona, _no_real_stop, name, noted):
+    _make(persona / name)
+    _make(persona / f"{name}.bak1")
+    (persona / name).unlink()
+
+    db_copy.copy_databases(persona)
+
+    if noted is None:
+        assert _note(persona) is None and _no_real_stop == []
+        with pytest.raises(BrainIntegrityError, match="put-back pending"):
+            _open(persona / name, check=False)
+    else:
+        assert _note(persona)["databases"] == noted
+        assert [call[0] for call in _no_real_stop] == ["spawn"]
+
+
+@pytest.mark.parametrize(("code", "rows"), [(sqlite3.SQLITE_IOERR, ["memories.db"]), (sqlite3.SQLITE_BUSY, [])])
+def test_a_disk_fault_at_an_open_is_reported(persona, monkeypatch, code, rows):
+    def fail(*args, **kwargs):
+        exc = sqlite3.OperationalError("fault")
+        exc.sqlite_errorcode = code
+        raise exc
+
+    monkeypatch.setattr(sqlite_open, "_set_up", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        _open(persona / "memories.db")
+    assert [r["file"] for r in _rows(persona)] == rows
+
+
+def test_every_database_of_the_set_stops_the_app_or_is_rebuildable():
+    from tests.unit.brain.health.test_db_copy_838 import EVERY_DATABASE
+
+    assert set(EVERY_DATABASE) == damage_note.STOPPING_DATABASES | damage_note.REBUILDABLE_DATABASES
+    assert damage_note.REBUILDABLE_DATABASES == {"memory_activation_baseline.db"}

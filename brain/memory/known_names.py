@@ -85,6 +85,7 @@ from pathlib import Path
 from typing import Literal
 
 from brain import dev_constants
+from brain.health.anomaly import BrainIntegrityError
 from brain.memory.name_rules import (
     WORD_RE,
     followed_by_apostrophe_t,
@@ -537,7 +538,7 @@ def _read_rows(path: Path) -> KnownNames:
         if "no such table" in str(exc).lower():
             return EMPTY
         raise _TransientError(str(exc), busy=sqlite_open.is_lock_error(exc)) from exc
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, BrainIntegrityError) as exc:  # the second: refused while a damage note is there
         logger.warning(
             "known names: %s is not a readable database (%s); reading as empty", path, exc
         )
@@ -851,7 +852,7 @@ def admit_names(
     try:
         with file_lock(path):
             refused = _write_rows(path, rows)
-    except (OSError, sqlite3.Error, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError, BrainIntegrityError) as exc:
         logger.warning("known names: could not write %s (%s); write skipped", path, exc)
         return []
     if refused is None:
@@ -910,7 +911,7 @@ def remove_names(
             if not path.exists():
                 return []
             ok, removed = _with_recovery(path, lambda: _transact(path, _op))
-    except (OSError, sqlite3.Error, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError, BrainIntegrityError) as exc:
         logger.warning("known names: could not remove from %s (%s); nothing removed", path, exc)
         return []
     return list(removed) if ok and removed else []

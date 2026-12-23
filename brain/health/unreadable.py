@@ -74,11 +74,9 @@ class FileClass(enum.Enum):
     LEAVE = "leave"
 
 
-#: A database on this list is rebuilt, not offered (2.3, S79). Its put-back needs the database swap and is its own step (15, row 37):
-#: until then it is reported and left. Every other database is in ``PERSONA_FILES`` as ``OFFER``.
-REBUILDABLE_DATABASES: tuple[str, ...] = ("memory_activation_baseline.db",)
-
-#: The first pattern that matches wins.
+#: The first pattern that matches wins. A database in ``REBUILDABLE_DATABASES`` (``damage_note``, the one list) is rebuilt, not
+#: offered (2.3, S79): its put-back needs the database swap and is its own step (15, row 37), so until then it is on no list here
+#: and is reported and left. Every other database is ``OFFER``.
 PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
     (
         FileClass.LEAVE,
@@ -91,6 +89,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "bridge_stop_intent.json",
             "bridge_hard_exit_request.json",
             "command_runs/*.json",
+            dev_constants.DAMAGE_NOTE_FILENAME,  # it counts as present while unreadable; only the repair changes it (8.5)
         ),
     ),
     (

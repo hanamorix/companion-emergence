@@ -1155,6 +1155,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/engines/_interests.py",
         "brain/engines/reflex.py",
         "brain/health/daily_copy.py",  # #838 step 29 (2.3): a `rolled_to` pointer that cannot be read stops that buffer's step
+        "brain/health/damage_note.py",  # #838 step 23 (8.5): an unreadable damage note counts as a note
         "brain/health/log_rotation.py",
         "brain/ingest/buffer.py",
         "brain/initiate/audit.py",  # #838 step 28 (4.1): a failed keep-aside has reported itself; the state change is not written
