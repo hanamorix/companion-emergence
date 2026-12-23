@@ -109,7 +109,7 @@ def run_sweep_tick(
                         result["retired"] += 1
                     else:
                         updated.append(i)
-                interests = InterestSet(interests=tuple(updated))
+                interests = dataclasses.replace(interests, interests=tuple(updated))
 
             if result["spawned"] or result["retired"]:
                 interests.save(interests_path, persona_dir=interests_path.parent)

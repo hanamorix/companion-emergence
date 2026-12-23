@@ -631,7 +631,7 @@ class ResearchEngine:
                 )
                 if current.interests:
                     return False
-                InterestSet(interests=tuple(new_interests)).save(
+                dataclasses.replace(current, interests=tuple(new_interests)).save(
                     self.interests_path, persona_dir=self.interests_path.parent
                 )
             logger.info(

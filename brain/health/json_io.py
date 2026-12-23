@@ -87,6 +87,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, NoReturn
 
 from brain import dev_constants
+from brain.health import entries as entry_repair
 from brain.health.anomaly import BrainAnomaly
 from brain.health.jsonl_reader import (
     JsonlLineError,
@@ -112,7 +113,7 @@ from brain.utils.damaged_files import (
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, open_read, read_bytes_stat, replace_file, stat_path
 from brain.utils.log_throttle import warn_throttled
-from brain.utils.time import _filename_safe_timestamp
+from brain.utils.time import _filename_safe_timestamp, iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -376,10 +377,27 @@ class _Kind(NamedTuple):
     install: Callable[[Path, str], None]  # put this text over the file atomically, no chain (a reset or an installed fallback)
     reset: bool = True  # False: with no valid copy the file is left as it is and the default is used in memory
     fallback_text: Callable[[bytes, Any], str] = _raw_text  # the text a valid fallback is installed as: (its bytes, what check returned)
+    shape: entry_repair.Shape | None = None  # the declared entries of a file that is repaired entry by entry (#838 3.13)
 
 
-def _json_kind(expect: type | tuple[type, ...] | None, validate: Callable[[Any], None] | None) -> _Kind:
+def _json_kind(
+    expect: type | tuple[type, ...] | None,
+    validate: Callable[[Any], None] | None,
+    shape: entry_repair.Shape | None = None,
+    path: Path | None = None,
+) -> _Kind:
+    """Whole-file JSON; with ``shape`` (declared entries, ``path`` then given) the check is the entries' own, and ``expect`` and
+    ``validate`` are not asked."""
+
+    def newest_backup() -> bytes | None:
+        try:
+            return read_bytes_stat(_backups(path)[0])[0]
+        except OSError:
+            return None
+
     def check(raw: bytes) -> Any:
+        if shape is not None:
+            return entry_repair.check(raw, shape, newest_backup)
         return _check(raw, expect, validate)
 
     def encode(data: Any) -> str:
@@ -388,7 +406,7 @@ def _json_kind(expect: type | tuple[type, ...] | None, validate: Callable[[Any],
     def install(path: Path, text: str) -> None:
         save_with_backup_text(path, text, keep_backups=False, newline="\n")
 
-    return _Kind(check, encode, install)
+    return _Kind(check, encode, install, shape=shape)
 
 
 def _text_kind(default: Callable[[], str], reset: bool) -> _Kind:
@@ -423,6 +441,7 @@ def read_json(
     fallbacks: Iterable[Path] = (),
     persona_dir: Path | str | None = None,
     dry_reads: DryRunReads | None = None,
+    entries: entry_repair.Shape | None = None,
 ) -> Any:
     """The data of ``path``; see :func:`read_json_result` for the arguments."""
     return read_json_result(
@@ -434,6 +453,7 @@ def read_json(
         fallbacks=fallbacks,
         persona_dir=persona_dir,
         dry_reads=dry_reads,
+        entries=entries,
     ).data
 
 
@@ -447,8 +467,15 @@ def read_json_result(
     fallbacks: Iterable[Path] = (),
     persona_dir: Path | str | None = None,
     dry_reads: DryRunReads | None = None,
+    entries: entry_repair.Shape | None = None,
 ) -> JsonRead:
     """Read a whole JSON file under a recovery policy and say what happened.
+
+    ``entries`` declares the file's entries (``brain.health.entries``, #838 3.13): where they sit, what names one, its check and the
+    parts the app always writes. A file read with it counts as damaged when any entry or part is, and its heal keeps the good
+    entries, takes a damaged one from the newest backup that has it, and leaves it out only when none does; the whole file is
+    restored or reset only when nothing in it can be read. ``expect`` and ``validate`` are not asked then. Every reader of such a
+    file passes the same declaration (a reader without it that met the damage first would put back a whole backup).
 
     ``dry_reads`` is the per-call read-only argument of a ``--dry-run`` command (#838 S99): with it the read is :func:`read_json_walk`'s
     walk whatever ``recover`` says (the first valid of the main and its backups, else ``default()``), nothing is written or kept
@@ -477,6 +504,7 @@ def read_json_result(
     if recover is not Recovery.RAISE and default is _NO_DEFAULT:
         raise TypeError(f"read_json: recover={recover.name} needs a default factory")
     _check_fallbacks(path, fallbacks)
+    kind = _json_kind(expect, validate, entries, path)
     if dry_reads is not None:
         repair = partial(
             read_json_result,
@@ -487,14 +515,15 @@ def read_json_result(
             validate=validate,
             fallbacks=fallbacks,
             persona_dir=dry_reads.persona_dir,
+            entries=entries,
         )
         heals = recover in (Recovery.HEAL, Recovery.RESTORE)
-        return _read_dry(path, default, _json_kind(expect, validate), dry_reads, repair, heals)
+        return _read_dry(path, default, kind, dry_reads, repair, heals)
     return _read(
         path,
         default,
         recover,
-        _json_kind(expect, validate),
+        kind,
         fallbacks,
         waited=False,
         persona_dir=None if persona_dir is None else _as_path(persona_dir),
@@ -874,7 +903,8 @@ class DamagedRead:
     """One file a dry run's read found with a present main it could not use (#838 S99, B11 Q2).
 
     ``state`` is ``"damaged"`` (the main's bytes were read and its kind's check rejected them) or ``"unreadable"`` (an I/O fault).
-    ``copy`` is the copy the walk read instead (``"bak1"``..), or None when none was valid and the caller's default stood in.
+    ``copy`` is the copy the walk read instead (``"bak1"``..), ``"merged"`` for a file with declared entries whose good entries
+    were put together with the backups', or None when none was valid and the caller's default stood in.
     ``repair`` is what a yes does: the repairing read of that file, as its own reader makes it, or None when nothing a yes can do
     (an unreadable main). ``heals`` says the repair is the file's own heal read (a reader's CONTENT or DEFAULT read is recorded too,
     but a later heal read of the same file replaces it, so a yes resets to the loader's own default, never a raw-keys default)."""
@@ -971,10 +1001,23 @@ def _read_dry(
     path: Path, default: Callable[[], Any], kind: _Kind, reads: DryRunReads, repair: Callable[[], Any], heals: bool
 ) -> JsonRead:
     """A read that writes nothing: the walk's answer (#838 S5Q5, B11 Q2). A present main that was not usable is recorded in
-    ``reads`` (never a missing one: a missing file is not damage). Nothing is kept aside, rotated or reported to the alarm log."""
+    ``reads`` (never a missing one: a missing file is not damage). Nothing is kept aside, rotated or reported to the alarm log.
+    For a file with declared entries a damaged main, or a set with no healthy copy, is merged in memory as the repair would (3.6)."""
     walk = _walk(path, kind)
+    merged = None
+    if kind.shape is not None and (walk.main == "damaged" or walk.source is None):
+        live = None
+        if walk.main == "damaged":
+            try:
+                live = read_bytes_stat(path)[0]
+            except OSError as exc:  # it was read a moment ago; the backups serve
+                _report(path, "io", exc, "read-only walk: merging the backups")
+        merged = entry_repair.repair(live, _backup_bytes(path), kind.shape)
     if walk.main in ("damaged", "unreadable"):
-        reads.record(path, walk.main, walk.source, repair if walk.main == "damaged" else None, heals=heals)
+        copy = "merged" if merged is not None and walk.main == "damaged" else walk.source
+        reads.record(path, walk.main, copy, repair if walk.main == "damaged" else None, heals=heals)
+    if merged is not None:
+        return JsonRead(merged.data, "ok")
     if walk.source is not None:
         return JsonRead(walk.data, "ok", sig=walk.signature if walk.source == "main" else None)
     if walk.main == "missing" and walk.problem == "missing":
@@ -1044,6 +1087,72 @@ def anomaly_kind_for(read_kind: str) -> str:
     return "json_parse_error" if read_kind in ("encoding", "empty", "malformed") else "schema_mismatch"
 
 
+def _backup_bytes(path: Path) -> dict[int, bytes]:
+    """The bytes of each backup of ``path`` that can be read, by its number (1 is the newest)."""
+    out: dict[int, bytes] = {}
+    for n, bak in enumerate(_backups(path), 1):
+        try:
+            out[n] = read_bytes_stat(bak)[0]
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _report(bak, "io", exc, "trying the next backup")
+    return out
+
+
+def _damaged_backups(path: Path, consulted: set[int], shape: entry_repair.Shape) -> list[tuple[Path, tuple[int, int, int]]]:
+    """The backups an entry repair read that hold a damaged place of their own: moved aside once the merged file is in place, as
+    the whole-file heal moves the corrupt backups it walks past."""
+    out: list[tuple[Path, tuple[int, int, int]]] = []
+    for n in sorted(consulted):
+        bak = _backups(path)[n - 1]
+        try:
+            raw, sig = read_bytes_stat(bak)
+        except OSError:
+            continue
+        if entry_repair.damaged(raw, shape):
+            out.append((bak, sig))
+    return out
+
+
+def _saved_at(bak: Path) -> str:
+    """When the content of a backup was saved (its modified time, 16 S123 note 6)."""
+    try:
+        st = stat_path(bak)
+    except OSError:
+        st = None
+    return "at an unknown time" if st is None else iso_utc(datetime.fromtimestamp(st.key[1] / 1e9, UTC))
+
+
+_NOT_KNOWN = "what stood in the damaged part is not known"
+_MAYBE_NEWER = "something newer than that backup may be missing"
+
+
+def _whole_note(chosen_bak: tuple[int, Path] | None) -> str:
+    """The report's sentence for a file with declared entries of which nothing read: restored whole, or reset."""
+    if chosen_bak is None:
+        return _NOT_KNOWN
+    return f"nothing in the file reads; bak{chosen_bak[0]} saved {_saved_at(chosen_bak[1])} restored whole; {_MAYBE_NEWER}"
+
+
+def _entries_detail(path: Path, merged: entry_repair.Repair, cause: str) -> str:
+    """What the row of an entry repair says (#838 6.1): what was put back, from which backup and when it was made, what was not,
+    and whether something may be missing. Not cut: the row is where the lost entries are named."""
+    used = sorted({n for _, n in merged.put_back}) or ([] if merged.backup is None else [merged.backup])
+    said = [cause]
+    if used:
+        said.append("backups: " + ", ".join(f"bak{n} saved {_saved_at(_backups(path)[n - 1])}" for n in used))
+    if merged.put_back:
+        said.append("put back: " + ", ".join(f"{name} (bak{n})" for name, n in merged.put_back))
+    else:
+        said.append("nothing put back")
+    if merged.left_out:
+        said.append("not put back: " + ", ".join(merged.left_out))
+    if merged.maybe_missing:
+        said.append(_NOT_KNOWN if merged.backup is None else _MAYBE_NEWER)
+    return " | ".join(said)
+
+
 def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_root: Path | None = None) -> JsonRead:
     """Heal under the lock. ``keep_root`` is the persona folder the damaged bytes and the corrupt backups are kept under
     (``keep_aside_decision`` said ``PERSONA``); None keeps nothing aside and moves no backup (#838 5.1). ``kind`` says what a valid
@@ -1053,9 +1162,43 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
     likely_cause = _classify_cause(path)
     anomaly_kind = anomaly_kind_for(bad.kind)
     detail = _short_detail(bad.cause)
-    chosen_bak, chosen_fallback, walked_corrupt = _pick(path, kind, fallbacks)
-
-    nothing_valid = chosen_bak is None and chosen_fallback is None
+    merged: entry_repair.Repair | None = None
+    merged_text = ""
+    if kind.shape is not None:
+        try:
+            raw, now_sig = read_bytes_stat(path)
+        except FileNotFoundError:
+            raise _ChangedError(f"{path} vanished") from None
+        except OSError as exc:
+            raise _io_fault(path, exc, keep_root) from exc
+        if now_sig != sig:
+            raise _ChangedError(f"{path} changed")
+        merged = entry_repair.repair(raw, _backup_bytes(path), kind.shape)
+    if merged is None:
+        chosen_bak, chosen_fallback, walked_corrupt = _pick(path, kind, fallbacks)
+        nothing_valid = chosen_bak is None and chosen_fallback is None
+        if kind.shape is not None:
+            # nothing of the live file reads, so it did not parse: what the whole-file path says of it (#838 6.1)
+            detail = f"{detail} | {_whole_note(chosen_bak)}"
+    else:
+        chosen_bak, chosen_fallback, nothing_valid = None, None, False
+        walked_corrupt = _damaged_backups(path, merged.consulted, kind.shape)
+        try:  # the merged file passes the file's whole check before anything is replaced (#838 3.15)
+            merged_text = kind.encode(merged.data)
+            merged_data = kind.check(merged_text.encode("utf-8"))
+        except (BadContentError, ValueError, TypeError) as exc:  # a fault in the code: nothing is written
+            failed = BrainAnomaly(
+                timestamp=now,
+                file=path.name,
+                kind=anomaly_kind,  # type: ignore[arg-type]
+                action="alarmed_unrecoverable",
+                quarantine_path=None,
+                likely_cause=likely_cause,  # type: ignore[arg-type]
+                detail=_short_detail(f"the merged entries fail the file's check: {exc}"),
+            )
+            logger.error("%s: %s", path, failed.detail)
+            _write_row(keep_root, failed, failure_of=path)
+            raise JsonFileError(path, bad.kind, failed.detail) from exc
     if nothing_valid and (recover is Recovery.RESTORE or not kind.reset):
         # No valid copy and the file may not be reset: the live file stays where it is, nothing is written over it or kept aside.
         # The failure is an alarm-log row (throttled per kind and file, spec 6.1).
@@ -1108,7 +1251,12 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
     try:
         _seam("before_install", path)
         _expect_unchanged(path, sig)
-        if nothing_valid:
+        if merged is not None:
+            data = merged_data
+            kind.install(path, merged_text)  # no rotation of the backups
+            action = "entries_left_out" if merged.left_out or (merged.maybe_missing and not merged.put_back) else "entries_put_back"
+            outcome, detail_out = "restored", _entries_detail(path, merged, detail)
+        elif nothing_valid:
             data = reset_data
             kind.install(path, reset_text)
             action, outcome, detail_out = "reset_to_default", "reset", detail

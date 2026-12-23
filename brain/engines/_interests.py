@@ -10,11 +10,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from brain.health.entries import Items, Parts, Value
 from brain.health.json_io import DryRunReads, Recovery, read_json, read_json_result, write_json
 from brain.utils.file_lock import file_lock
 from brain.utils.time import iso_utc, parse_iso_utc
@@ -30,6 +31,15 @@ DEFAULT_INTERESTS_PATH = Path(__file__).parent / "default_interests.json"
 
 _VALID_SCOPES = ("internal", "external", "either")
 Scope = Literal["internal", "external", "either"]
+
+# The member names an entry and the file have that this app knows. Any other is carried through a save as it was read.
+_ENTRY_KEYS = frozenset(
+    {
+        "id", "topic", "pull_score", "scope", "related_keywords", "notes", "first_seen", "last_fed", "last_researched_at",
+        "feed_count", "source_types", "status", "origin",
+    }
+)
+_FILE_KEYS = frozenset({"version", "interests"})
 
 
 @contextmanager
@@ -59,6 +69,7 @@ class Interest:
     source_types: tuple[str, ...]
     status: str = "active"  # "active" | "dormant"
     origin: str = "bootstrap"  # bootstrap | conversation | side_quest | sweep
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
 
     @classmethod
     def from_dict(cls, data: dict) -> Interest:
@@ -107,10 +118,12 @@ class Interest:
             source_types=tuple(str(s) for s in data["source_types"]),
             status=status,
             origin=str(data.get("origin", "bootstrap")),
+            extra=tuple((k, v) for k, v in data.items() if k not in _ENTRY_KEYS),
         )
 
     def to_dict(self) -> dict:
         return {
+            **dict(self.extra),
             "id": self.id,
             "topic": self.topic,
             "pull_score": self.pull_score,
@@ -129,11 +142,27 @@ class Interest:
         }
 
 
+def _check_version(value: object) -> None:
+    if type(value) is not int:
+        raise ValueError(f"interests version must be a number, got {value!r}")
+
+
+# The entries of interests.json (#838 3.13, 3.16): each item of `interests`, named by its `id`, and the two parts every version
+# of the app wrote. Every read of the file goes through `InterestSet`, which passes this.
+_ENTRIES = Parts(
+    {
+        "version": Value(_check_version, default=lambda: 1),
+        "interests": Items(Interest.from_dict, name=lambda raw: raw["id"]),
+    }
+)
+
+
 @dataclass(frozen=True)
 class InterestSet:
     """Loaded set of Interest records, with atomic save + helper queries."""
 
     interests: tuple[Interest, ...] = field(default_factory=tuple)
+    extra: tuple[tuple[str, object], ...] = ()  # the file's members this app does not know, written back as read
 
     @classmethod
     def load_with_anomaly(
@@ -144,56 +173,43 @@ class InterestSet:
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
-          - Corrupt file → (kept under damaged_files/ of ``persona_dir``), restore from .bak1/.bak2/.bak3 or write
-            default; parse the result with existing per-entry coercion.
+          - Damaged file (a bad entry, a part missing, or bytes that do not parse) → repaired entry by entry: the good entries
+            stay, a damaged one comes from the newest backup that has it, else it is left out; the file is restored or reset
+            whole only when nothing in it can be read. The damaged file is kept under damaged_files/ of ``persona_dir``.
         """
         def _default_factory() -> dict:
             # The bundled default: an absent or corrupt package file is an install bug, so it raises.
             return read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
 
-        def _schema_validator(data: object) -> None:
-            if not isinstance(data, dict) or not isinstance(data.get("interests"), list):
-                raise ValueError("interests schema invalid: missing 'interests' list")
-
         res = read_json_result(
             path,
             default=_default_factory,
             recover=Recovery.HEAL,
-            validate=_schema_validator,
+            entries=_ENTRIES,
             dry_reads=dry_reads,
             persona_dir=persona_dir,
         )
-        data, anomaly = res.data, res.anomaly
+        return cls._from_data(res.data), res.anomaly
 
-        out: list[Interest] = []
-        for raw in data.get("interests", []):
-            try:
-                out.append(Interest.from_dict(raw))
-            except (KeyError, ValueError, TypeError) as exc:
-                logger.warning("interest %r failed to load: %s", raw.get("topic"), exc)
-                continue
-        return cls(interests=tuple(out)), anomaly
+    @classmethod
+    def _from_data(cls, data: dict) -> InterestSet:
+        return cls(
+            interests=tuple(Interest.from_dict(raw) for raw in data["interests"]),
+            extra=tuple((k, v) for k, v in data.items() if k not in _FILE_KEYS),
+        )
 
     @classmethod
     def load(
         cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> InterestSet:
-        """Load interests; on corrupt file, heal (restore or reset), log WARNING. ``dry_reads``: see ``load_with_anomaly``."""
+        """Load interests; on a damaged file, repair it (``load_with_anomaly``), log WARNING. ``dry_reads``: see there."""
         source_path = path if path.exists() else default_path
         if source_path != path:
             logger.info(
                 "interests file %s not found, using defaults (created automatically as the persona evolves)",
                 path,
             )
-            data = read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
-            out: list[Interest] = []
-            for raw in data.get("interests", []):
-                try:
-                    out.append(Interest.from_dict(raw))
-                except (KeyError, ValueError, TypeError) as exc:
-                    logger.warning("interest %r failed to load: %s", raw.get("topic"), exc)
-                    continue
-            return cls(interests=tuple(out))
+            return cls._from_data(read_json(default_path, recover=Recovery.RAISE))  # json-io: ok -- 3.12 (bundled default)
 
         instance, anomaly = cls.load_with_anomaly(
             path, default_path=default_path, dry_reads=dry_reads, persona_dir=persona_dir
@@ -211,7 +227,7 @@ class InterestSet:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
 
-        payload = {"version": 1, "interests": [i.to_dict() for i in self.interests]}
+        payload = {**dict(self.extra), "version": 1, "interests": [i.to_dict() for i in self.interests]}
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count, persona_dir=persona_dir)
 
@@ -232,8 +248,6 @@ class InterestSet:
         If the interest is dormant and its new pull_score >= revive_threshold,
         it will be revived to active status.
         """
-        from dataclasses import replace
-
         out: list[Interest] = []
         matched = False
         lower = topic.lower()
@@ -257,7 +271,7 @@ class InterestSet:
                 out.append(i)
         if not matched:
             return self
-        return InterestSet(interests=tuple(out))
+        return replace(self, interests=tuple(out))
 
     def list_eligible(
         self, *, pull_threshold: float, cooldown_hours: float, now: datetime
@@ -291,7 +305,7 @@ class InterestSet:
         """Return a new InterestSet with interest added or replaced (by id)."""
         out = [i for i in self.interests if i.id != interest.id]
         out.append(interest)
-        return InterestSet(interests=tuple(out))
+        return replace(self, interests=tuple(out))
 
 
 def spawn_interest(
@@ -330,4 +344,4 @@ def spawn_interest(
         first_seen=now, last_fed=now, last_researched_at=None,
         feed_count=0, source_types=(origin,), status="active", origin=origin,
     )
-    return InterestSet(interests=interests.interests + (new,)), True
+    return replace(interests, interests=interests.interests + (new,)), True

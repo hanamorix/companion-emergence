@@ -363,16 +363,17 @@ def test_a_failed_item_is_left_for_the_next_start_and_the_others_carry_on(tmp_pa
 
 def test_notes_interests_and_every_other_log_field_are_left_alone(tmp_path, store):
     fires = _three_interests(tmp_path)
-    (tmp_path / "interests.json").write_text("{ this interests file is corrupt", encoding="utf-8")  # must not be healed
+    (tmp_path / "interests.json").write_text("{ this interests file is corrupt", encoding="utf-8")
     before = _snapshot(tmp_path)
     original_log = (tmp_path / "research_log.json").read_bytes()
     _run_to_the_end(store)
     after = _snapshot(tmp_path)
 
     for name, data in before.items():
-        if name.startswith("research/") or name == "interests.json":
+        if name.startswith("research/"):
             assert after[name] == data, name
-    assert [p for p in after if p.startswith("interests") and p != "interests.json"] == []  # no quarantine copy
+    # the damaged interests file is repaired as by any read of it (#838 3.13): its bytes are kept, whole
+    assert [after[p] for p in after if p.startswith("damaged_files/")] == [before["interests.json"]]
     assert (tmp_path / research_recovery.PRE_RECOVERY_LOG).read_bytes() == original_log
 
     old = {(f.interest_id, f.fired_at): f for f in fires}

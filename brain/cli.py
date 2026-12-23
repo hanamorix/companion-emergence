@@ -113,6 +113,8 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
             print(f"{label}: could not be read; not repaired.", file=sys.stderr)
         elif found.copy is None:
             print(f"{label}: damaged and no backup is valid, so the default was used; not repaired.", file=sys.stderr)
+        elif found.copy == "merged":
+            print(f"{label}: damaged, so its good entries were read together with the backups'; not repaired.", file=sys.stderr)
         else:
             print(f"{label}: damaged, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
     if not any(found.repair is not None for found in damaged):

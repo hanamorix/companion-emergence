@@ -62,6 +62,7 @@ brain/felt_time/state.py::legacy:save_with_backup::1   # held: felt-time audit f
 brain/growth/crystallizers/creative_dna.py::not-file-io::4   # not-file: model-reply
 brain/growth/crystallizers/reflex.py::not-file-io::2   # not-file: model-reply
 brain/health/attempt_heal.py::write::1   # held: save_with_backup is kept byte-identical for the held felt-time files
+brain/health/entries.py::not-file-io::2   # not-file: string-codec
 brain/health/jsonl_reader.py::not-file-io::1   # legacy helper (deleted at migration)
 brain/health/vocab_repair.py::not-file-io::1   # not-file: model-reply
 brain/ingest/emotion_tagger.py::not-file-io::1   # not-file: model-reply

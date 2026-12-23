@@ -75,7 +75,7 @@ def _engine(tmp_path: Path, provider, *, reflex_arcs: Path | None = None, resear
         }
     if research:
         interests = tmp_path / "interests.json"
-        interests.write_text(json.dumps({"interests": []}))
+        interests.write_text(json.dumps({"version": 1, "interests": []}))
         kwargs.update({"interests_path": interests, "research_log_path": tmp_path / "research.log.jsonl"})
     eng = HeartbeatEngine(
         store=store,
