@@ -4,6 +4,7 @@ Real processes on a made-up persona in a temporary home, on every CI system. A f
 own stop and spawn run. The finder then ends, is killed, or loses its process group (POSIX, a session of its own), its job object
 or its console (Windows). The repair must restore from the verified copy and start the bridge, which must answer once the repair
 is gone. Another process of the test holds the start lock meanwhile, so the repair is certainly still running when the finder goes.
+On Windows a finder in a job that allows no breakaway still starts its repair, which then lives as long as the job.
 
 Every Python process of the tree records its pid, start-time token and command line through a ``sitecustomize.py`` that only this
 test puts on their path; by those records they are all ended. In the bridge it installs the hooks of ``_hooked_bridge`` (the real
@@ -37,7 +38,7 @@ from brain.paths import get_persona_dir
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NAME = "bobrepair839"  # no persona of anyone's, so that no installed service has this name
 LIMIT_S = 60.0
-CASES = ["ends", "killed", "group"] + (["console"] if sys.platform == "win32" else [])
+CASES = ["ends", "killed", "group"] + (["console", "sealed job"] if sys.platform == "win32" else [])
 _LAUNCHER_MARK = stop_everything._LAUNCHER  # noqa: SLF001 - the launcher of the repair, which carries the repair's own command line
 
 # In every Python process of the tree. Anything that goes wrong here ends the process: a bridge without the hooks would run the
@@ -171,8 +172,9 @@ kernel32.FreeConsole()
 """
 
 
-def _kill_on_close_job(handle: int) -> Callable[[], None]:
-    """Put the process of ``handle`` in a new job that dies with its handle and lets a child break away; returns its end."""
+def _kill_on_close_job(handle: int, *, breakaway: bool) -> Callable[[], None]:
+    """Put the process of ``handle`` in a new job that dies with its handle, which lets a child leave it only with
+    ``breakaway``; returns the job's end."""
     import ctypes
     from ctypes import wintypes
 
@@ -202,7 +204,7 @@ def _kill_on_close_job(handle: int) -> Callable[[], None]:
     job = kernel32.CreateJobObjectW(None, None)
     assert job, ctypes.get_last_error()  # type: ignore[attr-defined]
     limits = Extended()
-    limits.basic.flags = 0x2000 | 0x0800  # KILL_ON_JOB_CLOSE, BREAKAWAY_OK
+    limits.basic.flags = 0x2000 | (0x0800 if breakaway else 0)  # KILL_ON_JOB_CLOSE, BREAKAWAY_OK
     assert kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)), ctypes.get_last_error()  # type: ignore[attr-defined]
     assert kernel32.AssignProcessToJobObject(job, handle), ctypes.get_last_error()  # type: ignore[attr-defined]
     open_job = [job]
@@ -242,6 +244,7 @@ class Tree:
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(shim), str(REPO_ROOT), env.get("PYTHONPATH", "")]))
         self.env = env
         self.started: list[subprocess.Popen] = []
+        self.jobs: list[Callable[[], None]] = []  # each ends its Windows job object, once
         self.deadline = time.monotonic() + LIMIT_S
 
     def start(self, label: str, code: str, *args: object, **kwargs: Any) -> subprocess.Popen:
@@ -282,6 +285,8 @@ class Tree:
 
     def end_all(self) -> None:
         """Kill every recorded process that is still itself, the repair before what it could start, until none is left."""
+        for end_job in self.jobs:
+            end_job()
         quiet, deadline = 0, time.monotonic() + 30
         while quiet < 3 and time.monotonic() < deadline:
             live = sorted((one for one in self.records() if alive(one)), key=lambda one: "repair" not in one["argv"])
@@ -339,34 +344,32 @@ def test_the_repair_and_its_bridge_outlive_the_process_that_found_the_damage(tre
         hidden.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         hidden.wShowWindow = 0
         options.update(creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=hidden)
-    finder = tree.start("finder", FINDER, persona, work, case, SENTINEL, **options)
-    end_job = _kill_on_close_job(int(finder._handle)) if case == "group" and sys.platform == "win32" else None  # noqa: SLF001
-    try:
-        (work / "go").touch()
-        tree.wait_for("the finder's stop to return", (work / "stopped").exists)
-        sentinel = tree.wait_for("the sentinel", lambda: tree.role("import time; time.sleep(120)  # sentinel839"))
-        repair = tree.wait_for("the repair process", lambda: tree.role("repair"))
+    ends_by_itself = case in ("ends", "sealed job")
+    finder = tree.start("finder", FINDER, persona, work, "ends" if ends_by_itself else "waits", SENTINEL, **options)
+    if sys.platform == "win32" and case in ("group", "sealed job"):
+        tree.jobs.append(_kill_on_close_job(int(finder._handle), breakaway=case == "group"))  # noqa: SLF001
+    (work / "go").touch()
+    tree.wait_for("the finder's stop to return", (work / "stopped").exists)
+    sentinel = tree.wait_for("the sentinel", lambda: tree.role("import time; time.sleep(120)  # sentinel839"))
+    repair = tree.wait_for("the repair process", lambda: tree.role("repair"))
 
-        if case == "ends":
-            assert finder.wait(timeout=LIMIT_S) == 0, tree.report()
+    if ends_by_itself:
+        assert finder.wait(timeout=LIMIT_S) == 0, tree.report()
+    else:
+        assert finder.poll() is None and alive(sentinel) and alive(repair), tree.report()
+        if case == "killed":
+            finder.kill()
+        elif case == "console":
+            closer = tree.start("closer", CLOSE_CONSOLE, finder.pid, work)
+            assert closer.wait(timeout=LIMIT_S) not in (1, 3, 4, 5), tree.report()
+        elif tree.jobs:
+            tree.jobs[0]()
         else:
-            assert finder.poll() is None and alive(sentinel) and alive(repair), tree.report()
-            if case == "killed":
-                finder.kill()
-            elif case == "console":
-                closer = tree.start("closer", CLOSE_CONSOLE, finder.pid, work)
-                assert closer.wait(timeout=LIMIT_S) not in (1, 3, 4, 5), tree.report()
-            elif end_job is not None:
-                end_job()
-            else:
-                assert os.getpgid(finder.pid) == finder.pid != os.getpgrp()
-                os.killpg(finder.pid, signal.SIGKILL)
-            finder.wait(timeout=LIMIT_S)
-            if case != "killed":
-                tree.wait_for("the sentinel to die with the finder's group, job or console", lambda: not alive(sentinel))
-    finally:
-        if end_job is not None:
-            end_job()
+            assert os.getpgid(finder.pid) == finder.pid != os.getpgrp()
+            os.killpg(finder.pid, signal.SIGKILL)
+        finder.wait(timeout=LIMIT_S)
+        if case != "killed":
+            tree.wait_for("the sentinel to die with the finder's group, job or console", lambda: not alive(sentinel))
 
     time.sleep(1.0)  # time for what took the finder to take the repair too
     assert alive(repair), f"the repair went with the finder\n{tree.report()}"
