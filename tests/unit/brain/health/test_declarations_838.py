@@ -577,7 +577,7 @@ def _names(document: dict, shape) -> set:
     return {(e.path, e.name) for e in read.good}
 
 
-@pytest.mark.large_grid(reason="A-66 to A-68: each declared file, each kind of damage, positions through the whole file", ids=110)
+@pytest.mark.large_grid(reason="A-66 to A-68: each declared file, each kind of damage, positions through the whole file", ids=115)
 @pytest.mark.parametrize("kind", list(_DAMAGE))
 @pytest.mark.parametrize("name", [*_FILES, *_OTHERS])
 def test_damage_anywhere_costs_nothing_a_backup_has_and_invents_nothing(name: str, kind: str):
