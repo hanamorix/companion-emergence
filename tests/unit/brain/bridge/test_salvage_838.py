@@ -173,7 +173,7 @@ def test_a_program_that_cannot_be_used_leaves_python_s_reading(tmp_path, monkeyp
     if program == "timeout":
         program = SQLITE3
         monkeypatch.setattr(dev_constants, "SALVAGE_PROGRAM_TIMEOUT_S", 0.0)
-    elif program == "page-cap":  # it stops part way, with some rows already written
+    elif program == "page-cap":  # its load stops at the cap
         program = SQLITE3
         monkeypatch.setattr(dev_constants, "SALVAGE_PROGRAM_CAP_MULTIPLE", 0)
         monkeypatch.setattr(dev_constants, "SALVAGE_PROGRAM_CAP_FLOOR_BYTES", 16 * 4096)
