@@ -41,38 +41,64 @@ logger = logging.getLogger(__name__)
 #   _AUTO_CREATE_TEXT_FILES — auto-generated from default template if missing.
 #     Currently only voice.md (chat engine relies on it being present after
 #     first call). Walker delegates to load_voice() which owns the template.
-#   voicecraft.md — optional reference doc the persona's author writes by hand
-#     (:func:`read_voicecraft`): no auto-create, and never reset.
+#   voicecraft.md and d_mode.json — optional files the persona's author writes by hand
+#     (:func:`read_hand_written`): no auto-create, and never reset.
 _AUTO_CREATE_TEXT_FILES: tuple[str, ...] = ("voice.md",)
 _VOICECRAFT = "voicecraft.md"
+_D_MODE = "d_mode.json"
 
 
-def read_voicecraft(persona_dir: Path) -> BrainAnomaly | None:
-    """Check ``voicecraft.md`` through the shared text read; the anomaly, if any. A damaged one with no valid backup is left as
-    it is (#838 3.10 [S218]: no code of the app writes it, so nothing could make it again), and the window is told while that
-    lasts. An empty one is no damage. ``OSError`` when it cannot be read."""
-    path = persona_dir / _VOICECRAFT
+def read_hand_written(persona_dir: Path, name: str) -> BrainAnomaly | None:
+    """Check ``voicecraft.md`` or ``d_mode.json``, as ``name`` says, through that file's own read; the anomaly, if any. A damaged
+    one with no valid backup is left as it is (#838 3.10 [S218, S229]: no code of the app writes it, so nothing could make it
+    again), and the window is told while that lasts. An empty ``voicecraft.md`` is no damage. ``OSError`` when it cannot be read."""
+    path = persona_dir / name
     anomaly = None
-    if stat_path(path) is not None:  # optional; the text read would create a missing one
+    if stat_path(path) is not None:  # optional; the text read would create a missing voicecraft.md
         try:
-            anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
-        except JsonFileError:  # it cannot be read: another problem, which takes the notice's entry and is noted (2.3)
-            _tell_about_voicecraft(persona_dir, None)
-            question_notice.note(path, persona_dir)
-            raise
+            if name == _VOICECRAFT:
+                anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
+            else:
+                from brain.initiate.adaptive import read_d_mode
+
+                anomaly = read_d_mode(persona_dir).anomaly
+        except JsonFileError as exc:  # json-io: ok -- #838 spec 3.10: left as it is and told below; an I/O fault is re-raised
+            if exc.kind == "io":  # it cannot be read: another problem, which takes the notice's entry and is noted (2.3)
+                _tell_while_damaged(persona_dir, name, None)
+                question_notice.note(path, persona_dir)
+                raise
+            # The JSON read raises for a damaged file it may not reset.
+            anomaly = _not_recovered(path, exc, exc.detail)
     why = None
     if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
         why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
-    _tell_about_voicecraft(persona_dir, why)
+        if name == _D_MODE:
+            why += " Until then the app uses the standard value."  # wording: owner, end of build
+    _tell_while_damaged(persona_dir, name, why)
     return anomaly
 
 
-def _tell_about_voicecraft(persona_dir: Path, why: str | None) -> None:
-    """Bring the window's notice about ``voicecraft.md`` up to date. Never raises for a notice it cannot read or write."""
+def _tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
+    """Bring the window's notice about ``name`` up to date. Never raises for a notice it cannot read or write."""
     try:
-        question_notice.tell_while_damaged(persona_dir, _VOICECRAFT, why)
+        question_notice.tell_while_damaged(persona_dir, name, why)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next walk tells again
-        logger.warning("could not tell the user about %s (%s)", persona_dir / _VOICECRAFT, exc)
+        logger.warning("could not tell the user about %s (%s)", persona_dir / name, exc)
+
+
+def _not_recovered(path: Path, exc: Exception, detail: object) -> BrainAnomaly:
+    """The walk's anomaly for a file whose read or repair raised ``exc``."""
+    kind = exc.kind if isinstance(exc, JsonFileError) else "io"
+    return BrainAnomaly(
+        timestamp=datetime.now(UTC),
+        file=path.name,
+        kind="io_fault" if kind == "io" else anomaly_kind_for(kind),  # type: ignore[arg-type]
+        action="alarmed_unrecoverable",
+        quarantine_path=None,
+        likely_cause=_classify_cause(path),
+        detail=_short_detail(detail),
+        row_written=isinstance(exc, JsonFileError) and exc.row_written,  # else the caller writes the row (B5Q3)
+    )
 
 
 def _read_vocabulary(path: Path, *, persona_dir: Path | None = None) -> BrainAnomaly | None:
@@ -84,12 +110,10 @@ def _read_vocabulary(path: Path, *, persona_dir: Path | None = None) -> BrainAno
     """
     from brain.emotion import vocabulary_file
 
-    return _checked(
-        path, lambda: vocabulary_file.repair_and_clean(path, persona_dir=persona_dir).anomaly, persona_dir=persona_dir
-    )
+    return _checked(path, lambda: vocabulary_file.repair_and_clean(path, persona_dir=persona_dir).anomaly)
 
 
-def _checked(path: Path, check: Callable[[], BrainAnomaly | None], *, persona_dir: Path | None) -> BrainAnomaly | None:
+def _checked(path: Path, check: Callable[[], BrainAnomaly | None]) -> BrainAnomaly | None:
     """Run the check of the file at ``path``; the anomaly, if any.
 
     A file that cannot be read or repaired (an I/O fault such as a held file or no rights, a lock wait that times out, a failed
@@ -100,25 +124,14 @@ def _checked(path: Path, check: Callable[[], BrainAnomaly | None], *, persona_di
         return check()
     except (OSError, ValueError) as exc:  # JsonFileError is both; LockTimeoutError is an OSError
         logger.warning("walk_persona: %s could not be read or repaired (%s: %s)", path.name, type(exc).__name__, exc)
-        kind = exc.kind if isinstance(exc, JsonFileError) else "io"
-        return BrainAnomaly(
-            timestamp=datetime.now(UTC),
-            file=path.name,
-            kind="io_fault" if kind == "io" else anomaly_kind_for(kind),  # type: ignore[arg-type]
-            action="alarmed_unrecoverable",
-            quarantine_path=None,
-            likely_cause=_classify_cause(path),
-            detail=_short_detail(system_error(exc, path)),
-            # an I/O fault of the read has json_io's own row (B5Q3); a lock timeout or a failed repair has none
-            row_written=persona_dir is not None and isinstance(exc, JsonFileError) and exc.kind == "io",
-        )
+        return _not_recovered(path, exc, system_error(exc, path))
 
 
 def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     """Check every persona file. Heal what's healable; report anomalies.
 
     Reads each atomic-rewrite JSON file through that file's own loader (captures corruption + repairs in one shot), then the text
-    files through the shared text read, then opens each SQLite store so the constructor's PRAGMA integrity_check runs. Returns an
+    files through the shared text read (and, with the hand-written ``voicecraft.md``, ``d_mode.json``), then opens each SQLite store so the constructor's PRAGMA integrity_check runs. Returns an
     empty list when everything is healthy. Her vocabulary file (named by `VOCABULARY_FILENAME`) goes through its own accessor and is
     read first: see `_read_vocabulary`.
     """
@@ -161,7 +174,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     )
     for name, load in loaders:
         path = persona_dir / name
-        anomaly = _checked(path, partial(load, path), persona_dir=persona_dir)
+        anomaly = _checked(path, partial(load, path))
         if anomaly is not None:
             anomalies.append(anomaly)
 
@@ -173,14 +186,15 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
 
         # Missing voice.md is fine — created on first chat turn. stat_path raises for a link into a folder that cannot be
         # searched, on every Python version.
-        anomaly = _checked(path, lambda p=path: load_voice(persona_dir)[1] if stat_path(p) else None, persona_dir=persona_dir)
+        anomaly = _checked(path, lambda p=path: load_voice(persona_dir)[1] if stat_path(p) else None)
         if anomaly is not None:
             anomalies.append(anomaly)
         break  # load_voice checks voice.md by name; only one auto-create file
 
-    anomaly = _checked(persona_dir / _VOICECRAFT, partial(read_voicecraft, persona_dir), persona_dir=persona_dir)
-    if anomaly is not None:
-        anomalies.append(anomaly)
+    for name in (_VOICECRAFT, _D_MODE):
+        anomaly = _checked(persona_dir / name, partial(read_hand_written, persona_dir, name))
+        if anomaly is not None:
+            anomalies.append(anomaly)
 
     # SQLite integrity — constructors run PRAGMA integrity_check where available;
     # works.db is checked explicitly because WorksStore is optimized for hot

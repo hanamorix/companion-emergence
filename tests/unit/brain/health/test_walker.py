@@ -11,9 +11,10 @@ from pathlib import Path
 import pytest
 
 from brain import cli
-from brain.health import question_notice
+from brain.health import json_io, question_notice
 from brain.health.unreadable import run_unreadable_pass
 from brain.health.walker import walk_persona
+from brain.initiate.adaptive import load_d_mode
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
@@ -214,6 +215,120 @@ def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(tm
     assert notice["files"]["voicecraft.md"]["question"] == "replace" and notice["info"] == []
 
 
+def _bob(tmp_path: Path) -> Path:  # under the data home: the module's home fixture points it at tmp_path
+    persona = tmp_path / "personas" / "bob"
+    persona.mkdir(parents=True)
+    return persona
+
+
+def _told(persona: Path) -> dict[str, str]:
+    """The window's information entries: file -> words."""
+    return {e["file"]: e["why"] for e in question_notice.read(persona)["info"]}
+
+
+@pytest.mark.parametrize(
+    "damaged, wrong", [(b'{"mode": "\xff"}', "codec can't decode"), (b'{"mode": ', "Expecting value")], ids=["bad-byte", "unparsable"]
+)
+def test_a_damaged_d_mode_with_no_backup_is_left_reported_and_told(tmp_path, capsys, damaged, wrong) -> None:
+    """#838 3.10 [S229]: never reset; its own box says the path, what is wrong and that the standard value is used."""
+    persona = _bob(tmp_path)
+    d_mode = persona / "d_mode.json"
+    d_mode.write_bytes(damaged)
+
+    anomalies = walk_persona(persona)
+
+    assert [a.action for a in anomalies if a.file == "d_mode.json"] == ["alarmed_unrecoverable"]
+    why = _told(persona)["d_mode.json"]
+    assert why.count(str(d_mode)) == 1 and wrong in why and why.endswith("Until then the app uses the standard value.")
+    assert load_d_mode(persona) == "stateless" and d_mode.read_bytes() == damaged
+    assert "d_mode.json" in (persona / "heartbeats.log.jsonl").read_text()
+    assert cli.main(["health", "check", "--persona", "bob"]) == 2
+    assert "d_mode.json" in capsys.readouterr().out
+
+
+def test_each_hand_written_file_has_its_own_notice(tmp_path) -> None:
+    persona = _bob(tmp_path)
+    craft, d_mode = persona / "voicecraft.md", persona / "d_mode.json"
+    craft.write_bytes(b"caf\xe9")
+    d_mode.write_bytes(b"[1]")
+    walk_persona(persona)
+    assert sorted(_told(persona)) == ["d_mode.json", "voicecraft.md"]
+
+    d_mode.write_text('{"mode": "adaptive"}', encoding="utf-8")
+    run_unreadable_pass(persona)
+    assert list(_told(persona)) == ["voicecraft.md"]
+
+    d_mode.write_bytes(b"[1]")
+    walk_persona(persona)
+    (persona / "question_request_1.json").write_text(
+        json.dumps({"question": "replace", "answer": "close", "files": ["d_mode.json"]})
+    )
+    run_unreadable_pass(persona)
+    walk_persona(persona)
+    assert list(_told(persona)) == ["voicecraft.md"]
+
+    run_unreadable_pass(persona, at_start=True)
+    assert sorted(_told(persona)) == ["d_mode.json", "voicecraft.md"]
+
+    craft.write_text("sound again", encoding="utf-8")
+    run_unreadable_pass(persona)
+    assert list(_told(persona)) == ["d_mode.json"]
+
+
+@pytest.mark.parametrize(
+    "name, damaged_first", [("voicecraft.md", True), ("d_mode.json", True), ("d_mode.json", False)]
+)
+def test_an_unreadable_hand_written_file_goes_as_an_unreadable_file(tmp_path, monkeypatch, name, damaged_first) -> None:
+    persona = _bob(tmp_path)
+    target = persona / name
+    target.write_bytes(b"\xff")
+    if damaged_first:
+        walk_persona(persona)
+    (persona / "memories.db").write_bytes(b"not a database")  # read after the hand-written files
+
+    real = io.open
+
+    def refused(file, *args, **kwargs):
+        if str(file) == str(target):
+            raise PermissionError(13, "Permission denied")
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", refused)
+    monkeypatch.setattr("builtins.open", refused)
+    run_unreadable_pass(persona)
+    anomalies = walk_persona(persona)
+
+    assert [a.kind for a in anomalies if a.file == name] == ["io_fault"]
+    assert any(a.file == "memories.db" for a in anomalies)
+    assert question_notice.read(persona)["files"][name]["question"] == "replace" and _told(persona) == {}
+    assert load_d_mode(persona) == "stateless"
+
+
+@pytest.mark.parametrize(
+    "files, actions",
+    [
+        pytest.param(
+            {"d_mode.json": '{"mode": "sideways"}'},
+            [],
+            id="unknown-word",
+            marks=pytest.mark.no_base_failure(reason="pin: a sound file with an unknown word stays in the log alone (B59 Q1)"),
+        ),
+        pytest.param(
+            {"d_mode.json": "{", "d_mode.json.bak1": '{"mode": "adaptive"}'}, ["restored_from_bak1"], id="good-backup"
+        ),
+    ],
+)
+def test_a_d_mode_that_needs_no_notice(tmp_path, files, actions) -> None:
+    persona = _bob(tmp_path)
+    for name, text in files.items():
+        (persona / name).write_text(text, encoding="utf-8")
+
+    anomalies = walk_persona(persona)
+
+    assert [a.action for a in anomalies if a.file == "d_mode.json"] == actions
+    assert _told(persona) == {}
+
+
 def test_walk_empty_voicecraft_is_not_damaged(tmp_path: Path) -> None:
     """An empty file is damage only where the reader's default is not empty (#838 spec 2.2); voicecraft's default is empty."""
     persona = _setup_persona(tmp_path)
@@ -343,8 +458,9 @@ _UNREADABLE_CASES = [
         "reflex_arcs.json",
         "voice.md",
         "voicecraft.md",
+        "d_mode.json",
     )
-] + [(name, how) for name in ("user_preferences.json", "voice.md", "voicecraft.md") for how in ("no_rights", "held")]
+] +[(name, how) for name in ("user_preferences.json", "voice.md", "voicecraft.md") for how in ("no_rights", "held")]
 
 
 @pytest.mark.parametrize(("name", "how"), _UNREADABLE_CASES)
@@ -381,13 +497,29 @@ def test_an_unreadable_file_is_named_and_the_walk_goes_on(tmp_path: Path, monkey
     assert not (persona / "damaged_files").exists()
 
 
-def test_an_unreadable_voicecraft_is_reported_with_its_own_fault_beside_an_unreadable_notice(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["voicecraft.md", "d_mode.json"])
+def test_an_unreadable_hand_written_file_keeps_its_own_fault_beside_an_unreadable_notice(tmp_path: Path, name: str) -> None:
     persona = _setup_persona(tmp_path)
     (persona / "questions.json").mkdir()
-    (persona / "voicecraft.md").mkdir()
+    (persona / name).mkdir()
     [found] = walk_persona(persona)
-    assert found.file == "voicecraft.md"
-    assert "voicecraft.md" in found.detail and "questions.json" not in found.detail
+    assert found.file == name
+    assert name in found.detail and "questions.json" not in found.detail
+
+
+def test_a_repair_that_meets_a_competing_writer_is_not_marked_as_having_its_log_row(tmp_path: Path, monkeypatch) -> None:
+    persona = _setup_persona(tmp_path)
+    d_mode = persona / "d_mode.json"
+    d_mode.write_bytes(b"{")
+
+    def competing(*args, **kwargs):
+        d_mode.write_bytes(b"[")  # another writer, and its content is bad too: the repair raises and writes no row
+        raise json_io._ChangedError("someone else acted")
+
+    monkeypatch.setattr(json_io, "_heal_locked", competing)
+    found = walk_persona(persona)
+    assert [(a.file, a.row_written) for a in found] == [("d_mode.json", False)]
+    assert not (persona / "heartbeats.log.jsonl").exists()
 
 
 @pytest.mark.skipif(_NO_CHMOD, reason="chmod does not take search rights away on Windows or from root")
