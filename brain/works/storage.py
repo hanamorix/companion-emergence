@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from brain.health.report import reporting_io_fault
 from brain.utils.atomic_write import save_with_backup_text
 from brain.works import Work
 
@@ -110,7 +111,8 @@ def read_markdown(persona_dir: Path, work_id: str) -> tuple[Work, str]:
     path = _work_path(persona_dir, work_id)
     if not path.exists():
         raise FileNotFoundError(f"work not found: {path}")
-    text = path.read_text(encoding="utf-8")
+    with reporting_io_fault(persona_dir, path):
+        text = path.read_text(encoding="utf-8")
     return _parse_markdown(text)
 
 

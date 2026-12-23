@@ -29,6 +29,11 @@ The gate takes its batch with ``claim`` (not ``drain``): the batch is kept in
 claim recovers what is left. A damaged line found in either file is kept aside (raw bytes, with evidence) by
 ``json_io.read_keeping_damaged`` in ``damaged_files/<stamp>/pending_candidates.damaged.jsonl`` of the persona folder (#838 4.1),
 never skipped and rewritten away.
+
+A queue file that cannot be read (#838 2.3) must not stop the work that goes through it: the write or the gate run that meets the
+fault renames it beside the queue (``brain.health.unreadable.move_queue_aside``; the processing and settled files always together)
+and goes on with a fresh one. Each claim takes in every such leftover it can read and deletes it only once its entries are in the
+processing file.
 """
 
 from __future__ import annotations
@@ -49,6 +54,8 @@ from brain.health.json_io import (
     write_jsonl,
     write_jsonl_bytes,
 )
+from brain.health.report import report_io_fault
+from brain.health.unreadable import leftover_path, move_queue_aside, queue_leftovers, read_fault
 from brain.memory.store import (
     Memory,
     MemoryStore,
@@ -165,7 +172,27 @@ class PendingQueue:
             },
             where=f"pending candidate {mem.id}",
         )
-        append_jsonl(self.path, entry)
+        self._append(entry)
+
+    def _append(self, records: dict | list[dict]) -> None:
+        """Append to the queue file. A write that fails is tried once more under the queue's lock, after renaming the file
+        aside if it cannot be read; if that fails too, or the rename does, the first error is raised.
+
+        Accepted edge (#838 2.3, P4): while the file can neither be read nor renamed, a write in a reply waits for the rename's
+        retries before it is refused."""
+        try:
+            append_jsonl(self.path, records)
+            return
+        except OSError as first:
+            try:
+                with file_lock(self.path):
+                    # Also the second process to meet one fault: the file under the name reads now, so nothing is renamed.
+                    if move_queue_aside(self.persona_dir, [self.path]):
+                        append_jsonl(self.path, records, lock="held")
+                        return
+            except OSError as again:
+                logger.warning("pending queue: the second try to append failed too (%s: %s)", type(again).__name__, again)
+            raise first
 
     def read_recent(self, memory_type: str, *, limit: int) -> list[Memory]:
         """Return up to `limit` most-recent candidates of `memory_type`.
@@ -261,7 +288,7 @@ class PendingQueue:
             }
             for memory_id in memory_ids
         ]
-        append_jsonl(self.path, items)  # one write for the whole batch
+        self._append(items)  # one write for the whole batch
         return len(items)
 
     def drain(self) -> list[dict]:
@@ -296,10 +323,24 @@ class PendingQueue:
            the first write leaves the entries in both files (the next claim sees them twice; the gate drops an exact repeat),
            never in neither.
 
-        Leftovers come first, then the queue. A processing file left over with the queue file absent is recovered too (unlike
-        ``drain``, which returns ``[]`` when the queue file is missing). Raises on a read fault, before changing anything.
+        Oldest first: the files set aside (#838 2.3), then the unsettled entries of the processing file, then the queue. A
+        processing file left over with the queue file absent is recovered too (unlike ``drain``, which returns ``[]`` when the
+        queue file is missing).
+
+        A queue file that cannot be read is renamed aside first. If the processing and settled pair cannot be moved, this raises
+        before changing either (a returned batch with nothing in it would be closed, which deletes both). If only the queue file
+        cannot be moved, it is left untouched and the run goes on with the rest. A leftover that reads is taken in and deleted
+        after the processing file holds its entries.
+
+        Accepted edge (#838 2.3, P4): an entry of a set-aside file that was already promoted before is caught only by the exact
+        text check and the judge; a row with the same id does not stop the run (the gate's saved-row check).
         """
         with file_lock(self.path):
+            self._finish_pairs()
+            pair = [self.processing_path, self.settled_path]
+            if not move_queue_aside(self.persona_dir, pair):
+                raise OSError(f"{self.processing_path.name} or its marks cannot be read and could not be renamed")
+            queue_usable = move_queue_aside(self.persona_dir, [self.path])
             leftovers: list[dict] = []
             had_files = self.processing_path.exists() or self.settled_path.exists()
             if self.processing_path.exists():
@@ -309,37 +350,106 @@ class PendingQueue:
                     else set()
                 )
                 kept, _ = read_keeping_damaged(self.processing_path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
-                leftovers = [e for e in kept if e.get("_claim_id") not in settled]
+                leftovers = [e for e in kept if e.get("_claim_id") not in settled and not self._still_aside(e)]
             queued, queue_damaged = (
                 read_keeping_damaged(self.path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
-                if self.path.exists()
+                if queue_usable and self.path.exists()
                 else ([], False)
             )
+            aside = self._read_leftovers()
             # One re-appraise item per memory id, here and nowhere else (the hot-path enqueue only appends): an outage piles
             # them up (every recall enqueues them) and each tick would otherwise re-stamp and rewrite the whole pile. A
             # duplicate is dropped from the processing file this claim rewrites and from the queue file it empties, so it is
-            # in neither file afterwards and can hold nothing open.
+            # in neither file afterwards and can hold nothing open. The live files are looked at first, so a set-aside file
+            # that stays takes no live item with it.
             seen_ids: set = set()
-            combined = []
-            for e in [*leftovers, *queued]:
-                if e.get("_route") == "reappraise_importance":
-                    if e.get("memory_id") in seen_ids:
-                        continue
-                    seen_ids.add(e.get("memory_id"))
-                combined.append(e)
-            entries = [{**e, "_claim_id": uuid.uuid4().hex} for e in combined]
+
+            def stamped(rows: list[dict]) -> list[dict]:
+                kept_rows = []
+                for e in rows:
+                    if e.get("_route") == "reappraise_importance":
+                        if e.get("memory_id") in seen_ids:
+                            continue
+                        seen_ids.add(e.get("memory_id"))
+                    kept_rows.append({**e, "_claim_id": uuid.uuid4().hex})
+                return kept_rows
+
+            live = stamped([*leftovers, *queued])
+            aside = [(files, stamped(rows)) for files, rows in aside]
+            entries = [*(e for _, rows in aside for e in rows), *live]
             if not entries:
                 if had_files:  # everything in them was settled: clear the stale files
                     self.processing_path.unlink(missing_ok=True)
                     self.settled_path.unlink(missing_ok=True)
                 if queue_damaged:  # only damaged lines: kept aside above, so empty the file or the next tick keeps them again
                     write_jsonl(self.path, [], fsync=False)
+                self._delete_leftovers([files for files, _ in aside])
                 return ClaimedBatch(self, [])
             write_jsonl(self.processing_path, entries, nonfinite="null")  # durable BEFORE the queue is emptied
             write_jsonl(self.settled_path, [], fsync=False)
             if queued or queue_damaged:
                 write_jsonl(self.path, [], fsync=False)  # empty the data file (the lock sidecar is separate)
+            self._delete_leftovers([files for files, _ in aside])  # only now: their entries are in the processing file
+            here = [e for e in entries if not self._still_aside(e)]
+            if len(here) < len(entries):
+                entries = here
+                write_jsonl(self.processing_path, entries, nonfinite="null")
         return ClaimedBatch(self, entries)
+
+    def _finish_pairs(self) -> None:
+        """Finish a pair of renames a stop (or a failed rename) left half done, before anything writes either file (the caller
+        holds the lock): a tag with only one half, whose other half is still under its live name, takes that file too. The newest
+        such tag is the interrupted one. A rename that fails raises."""
+        processing = queue_leftovers(self.processing_path)
+        settled = queue_leftovers(self.settled_path)
+        for have, missing, lone in (
+            (self.processing_path, self.settled_path, processing.keys() - settled.keys()),
+            (self.settled_path, self.processing_path, settled.keys() - processing.keys()),
+        ):
+            if lone and file_ops.stat_path(missing) is not None and file_ops.stat_path(have) is None:
+                try:
+                    file_ops.replace_file(missing, leftover_path(missing, max(lone)))  # atomic-write: ok -- a rename of a whole file
+                except OSError as exc:
+                    report_io_fault(self.persona_dir, missing, exc)
+                    raise
+
+    def _read_leftovers(self) -> list[tuple[list[Path], list[dict]]]:
+        """``(files, entries)`` of each set-aside file that reads, oldest first (the caller holds the lock). A processing
+        leftover is filtered by the marks set aside with it. One that cannot be read is reported and stays."""
+        processing = queue_leftovers(self.processing_path)
+        marks = queue_leftovers(self.settled_path)
+        for tag in marks.keys() - processing.keys():
+            self._delete_leftovers([[marks[tag]]])  # marks of a batch that no longer exists: no entries to lose
+        found = [(tag, path, marks.get(tag)) for tag, path in processing.items()]
+        found += [(tag, path, None) for tag, path in queue_leftovers(self.path).items()]
+        taken: list[tuple[list[Path], list[dict]]] = []
+        for _tag, path, mark in sorted(found, key=lambda item: item[0]):
+            try:
+                done = {r.get("id") for r in read_jsonl(mark, recover=Recovery.RAISE)} if mark else set()
+                rows, _ = read_keeping_damaged(path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
+            except OSError as exc:  # json-io: ok -- 2.3: reported; the file stays and is read again at the next claim
+                report_io_fault(self.persona_dir, getattr(exc, "path", path), exc)
+                continue
+            unsettled = [{**e, "_leftover": path.name} for e in rows if e.get("_claim_id") not in done]
+            taken.append(([path, mark] if mark else [path], unsettled))
+        return taken
+
+    def _still_aside(self, entry: dict) -> bool:
+        """Whether ``entry`` came from a set-aside file that is still there. It is worked on only once that file is gone:
+        worked on before, it would be worked on again each time the file is taken in. The file keeps it meanwhile."""
+        name = entry.get("_leftover")
+        return bool(name) and file_ops.stat_path(self.persona_dir / name) is not None
+
+    def _delete_leftovers(self, taken: list[list[Path]]) -> None:
+        """Delete set-aside files whose entries are safe (in each list the entries file first, then its marks). A failure is
+        reported and leaves the rest of that list."""
+        for files in taken:
+            for path in files:
+                try:
+                    file_ops.delete_file(path)
+                except OSError as exc:
+                    report_io_fault(self.persona_dir, path, exc)
+                    break
 
     def scale_up_small_making_candidates(self, store: MemoryStore) -> int:
         """The x10 fix of small feelings for the candidates still waiting here: returns how many entries it multiplied in the files it rewrote.
@@ -369,8 +479,10 @@ class PendingQueue:
         2. The queue's `file_lock` is taken.
         3. `store.x10_progress()` is read INSIDE the lock; when it already says started, the lock is released and the step stops,
            so a bridge and a command that start together cannot both multiply.
-        4. Both files are read with `iter_jsonl_raw` and each file's new content is built in memory. A read fault raises: a
-           start-up failure with nothing changed, retried at the next start.
+        4. Both files are read with `iter_jsonl_raw` and each file's new content is built in memory. A file that cannot be read
+           is reported and left alone: nothing is renamed here (the next claim does that), so it does not stop the start-up.
+           Accepted edge (#838 2.3, P4): its entries are never scaled. A read fault met any other way raises: a start-up
+           failure with nothing changed, retried at the next start.
         5. The number is set to started (`MemoryStore.set_x10_progress`). A failure raises with nothing written.
         6. Each file with at least one selected entry is rewritten once with `write_jsonl_bytes` (the shared writer's atomic
            replace; a line that could not be parsed is kept byte for byte). A file that is missing, empty or has nothing selected
@@ -398,7 +510,15 @@ class PendingQueue:
         with file_lock(self.path):
             if store.x10_progress() >= started:
                 return 0  # another starter did the queue step while this one waited for the lock
-            prepared = [(path, *self._scaled_x10_content(path, factor, threshold)) for path in files]
+            readable = []
+            for path in files:
+                fault = read_fault(path)
+                if fault is None:
+                    readable.append(path)
+                else:
+                    report_io_fault(self.persona_dir, path, fault)
+                    logger.warning("x10 fix: %s cannot be read; its candidates stay at the old scale", path.name)
+            prepared = [(path, *self._scaled_x10_content(path, factor, threshold)) for path in readable]
             store.set_x10_progress(started)  # raises before any file is written
             for path, data, ids in prepared:
                 if not ids:

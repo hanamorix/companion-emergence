@@ -20,7 +20,8 @@ An illegal (kind, action) pair (``anomaly.LEGAL_PAIRS``) is warned about once pe
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +29,7 @@ from typing import Any, Literal
 from brain import dev_constants
 from brain.health.anomaly import LEGAL_PAIRS, BrainAnomaly
 from brain.health.json_io import Nonfinite, _short_detail, append_jsonl
+from brain.utils import unreadable_marks
 from brain.utils.log_throttle import due_throttled, warn_throttled
 from brain.utils.time import iso_utc
 
@@ -95,6 +97,19 @@ def report_anomaly(persona_dir: Path, anomaly: BrainAnomaly, *, failure_of: Path
     return report_row(Path(persona_dir) / dev_constants.HEARTBEAT_LOG_NAME, row, failure_key=key, on_error="log")
 
 
+@contextmanager
+def reporting_io_fault(persona_dir: Path, path: Path) -> Iterator[None]:
+    """Report and note ``path`` when the plain read inside the block meets an I/O fault; the error goes on to the caller. For the
+    readers that open a saved file themselves. A missing file is not a fault."""
+    try:
+        yield
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        report_io_fault(persona_dir, path, exc)
+        raise
+
+
 def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: str | None = None, note: str | None = None) -> bool:
     """Write the row of a file that could not be read or moved (kind ``io_fault``, action ``alarmed_unrecoverable``, spec 6.1) and
     return True if a row was written. Throttled per kind and file, as :func:`report_anomaly` does for ``failure_of``; never raises.
@@ -105,7 +120,10 @@ def report_io_fault(persona_dir: Path, path: Path, exc: BaseException, *, file: 
 
     ``note`` says what follows from the fault. It stands ahead of the error in the detail, so the cut never takes it, and its row
     is throttled on its own, so another reporter's earlier row of the same file does not swallow it.
+
+    The path is also noted for the maintenance pass's second read (``brain.health.unreadable``, spec 2.3).
     """
+    unreadable_marks.note(path)
     return report_anomaly(
         persona_dir,
         BrainAnomaly(

@@ -44,7 +44,12 @@ from brain.initiate.compose import (
     compose_subject,
     compose_tone,
 )
-from brain.initiate.emit import read_candidates, remove_candidate
+from brain.initiate.emit import (
+    queue_key,
+    read_candidates,
+    remove_candidate,
+    take_in_leftover_candidates,
+)
 from brain.initiate.gates import check_send_allowed
 from brain.initiate.memory import write_initiate_memory
 from brain.initiate.reflection import (
@@ -380,9 +385,15 @@ def run_initiate_review_tick(
     processing does not block the others.
     """
     now = now or datetime.now(UTC)
+    # Before anything reads the queue: files set aside because they could not be read come back in (#838 2.3).
+    held = take_in_leftover_candidates(persona_dir)
     run_calibration_closer_tick(persona_dir, now=now)
     run_resonance_tick(persona_dir, now=now, is_rest_state=is_rest_state)
-    candidates = read_candidates(persona_dir)[:cap_per_tick]
+    candidates = [
+        c
+        for c in read_candidates(persona_dir)
+        if queue_key(c) not in held and not (c.leftover and (persona_dir / c.leftover).exists())
+    ][:cap_per_tick]
 
     if not candidates:
         return

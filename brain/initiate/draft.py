@@ -17,6 +17,7 @@ from typing import Any
 
 from brain import prompt_strings
 from brain.health.json_io import append_text, read_json, write_json
+from brain.health.report import reporting_io_fault
 from brain.utils.file_lock import file_lock
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,9 @@ def append_draft_fragment(
         # The idempotency check and the append share the file's lock, so two writers with the same header
         # cannot both pass the check; the append is fsynced (#781).
         with file_lock(path):
-            if path.exists() and header in path.read_text(encoding="utf-8"):
+            with reporting_io_fault(persona_dir, path):
+                written = path.exists() and header in path.read_text(encoding="utf-8")
+            if written:
                 return
             append_text(path, block, lock="held")
     except OSError as exc:
@@ -138,7 +141,9 @@ def read_drafts_since(persona_dir: Path, last_seen_iso: str) -> list[DraftFragme
         if hdr_dt > cutoff:
             fragments.append(DraftFragment(ts=current_ts, source=current_source or "", body=body))
 
-    for line in path.read_text(encoding="utf-8").splitlines():
+    with reporting_io_fault(persona_dir, path):
+        lines = path.read_text(encoding="utf-8").splitlines()
+    for line in lines:
         m = _HEADER_PATTERN.match(line)
         if m:
             _flush()

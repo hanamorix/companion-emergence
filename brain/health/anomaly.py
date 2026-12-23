@@ -10,8 +10,9 @@ from typing import Literal
 
 from brain.utils.time import iso_utc, parse_iso_utc
 
-# What was found. `io_fault` is a file or database whose bytes could not be read (not damage: nothing is repaired); `blob_mismatch` a
-# stored blob whose hash differs from its name; `key_invalid` the link key (#838 spec 6.1, 9.2, 9.3).
+# What was found. `io_fault` is a file or database whose bytes could not be read (not damage: only a file still unreadable at the
+# maintenance pass, and not a data-loss file, is replaced, `brain.health.unreadable`); `blob_mismatch` a stored blob whose hash
+# differs from its name; `key_invalid` the link key (#838 spec 2.3, 6.1, 9.2, 9.3).
 AnomalyKind = Literal[
     "json_parse_error",
     "schema_mismatch",
@@ -55,6 +56,7 @@ AnomalyAction = Literal[
     "blob_put_back",
     "key_restored",
     "records_put_back",
+    "restored_from_copy",
 ]
 LikelyCause = Literal["user_edit", "disk", "unknown"]
 
@@ -96,7 +98,16 @@ LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
         "json_parse_error": _FILE_ACTIONS | {"voice_offered", "voice_answered", "records_put_back"},
         "schema_mismatch": _FILE_ACTIONS,
         "sqlite_integrity_fail": frozenset({"alarmed_unrecoverable", "kept_aside"}) | _DATABASE_ACTIONS,
-        "io_fault": frozenset({"alarmed_unrecoverable"}),
+        "io_fault": frozenset(
+            {
+                "alarmed_unrecoverable",
+                "restored_from_bak1",
+                "restored_from_bak2",
+                "restored_from_bak3",
+                "restored_from_copy",
+                "reset_to_default",
+            }
+        ),
         "blob_mismatch": frozenset({"blob_moved_aside", "blob_put_back", "alarmed_unrecoverable"}),
         "key_invalid": frozenset({"key_restored", "new_key_offered", "new_key_answered", "alarmed_unrecoverable"}),
     }

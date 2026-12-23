@@ -123,6 +123,8 @@ DAILY_COPY_LOGS: dict[str, _Log] = {
     "initiate_audit.jsonl": _Log("audit_id", "initiate_audit"),
     "initiate_d_calls.jsonl": _Log("d_call_id", None),
     "d_calibration.jsonl": _Log("candidate_id", None),
+    "monologue_digest.jsonl": _Log(None, None),
+    "consolidation_quarantine.jsonl": _Log(None, None),
 }
 
 
@@ -411,7 +413,7 @@ def daily_copy(
     replaces, so only its absence from an existing file counts. Raises ``OSError`` when the file, the copy or a moved line's file
     cannot be read or written."""
     relative = _relative(persona_dir, path)
-    copy =persona_dir / dev_constants.BACKUPS_DIRNAME / relative
+    copy = persona_dir / dev_constants.BACKUPS_DIRNAME / relative
     copy_st, live_st = stat_path(copy), stat_path(path)
     if copy_st is not None and live_st is not None and (live_st.size, live_st.mtime_ns) == (copy_st.size, copy_st.mtime_ns):
         return True

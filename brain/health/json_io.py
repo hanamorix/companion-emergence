@@ -93,6 +93,7 @@ from brain.health.jsonl_reader import (
     _parse_lines,
     classify_line,
 )
+from brain.utils import unreadable_marks
 from brain.utils.atomic_write import (
     BadContentError,
     FileContent,
@@ -295,6 +296,7 @@ def _write_row(root: Path | None, anomaly: BrainAnomaly, *, failure_of: Path | N
 def _io_fault(path: Path, exc: BaseException, root: Path | None) -> JsonFileError:
     """Report ``path`` as a file that could not be read (a throttled alarm-log row when ``root`` holds it) and return the
     ``JsonFileError`` the caller raises (or ignores, under ``Recovery.DEFAULT``)."""
+    unreadable_marks.note(path)
     _write_row(
         root,
         BrainAnomaly(
@@ -853,6 +855,7 @@ def _walk(path: Path, kind: _Kind) -> JsonWalk:
             found = True
             if source == "main":
                 main = "unreadable"
+                unreadable_marks.note(candidate)  # read once more by the maintenance pass (spec 2.3)
             _report(candidate, "io", exc, "read-only walk: trying the next copy")
             continue
         found = True
@@ -1468,6 +1471,7 @@ def iter_jsonl(
 
 
 def _io_stop(path: Path, exc: BaseException, recover: Recovery) -> Iterator[dict]:
+    unreadable_marks.note(path)  # the maintenance pass reads it once more (spec 2.3); a damaged gzip stream reads and is dropped
     if recover is Recovery.RAISE:
         raise JsonFileError(path, "io", _short(exc)) from exc
     _report(path, "io", exc, "stopped reading; returning what was read")
@@ -1780,6 +1784,7 @@ def read_jsonl_tail(
     except FileNotFoundError:
         return []
     except _JSONL_IO_ERRORS as exc:
+        unreadable_marks.note(path)
         if recover is Recovery.RAISE:
             raise JsonFileError(path, "io", _short(exc)) from exc
         _report(path, "io", exc, "returning no records")
