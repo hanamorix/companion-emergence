@@ -59,7 +59,6 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 from brain import dev_constants, tunables
-from brain.chat import voice
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
@@ -71,7 +70,6 @@ from brain.health.jsonl_reader import classify_line
 from brain.health.report import report_anomaly, report_io_fault, reporting_io_fault
 from brain.kindled_link import identity as link_identity
 from brain.paths import get_home
-from brain.recovery import engine as recovery
 from brain.utils import toml_io
 from brain.utils.atomic_write import save_bytes_atomic
 from brain.utils.damaged_files import link_aside, move_aside, queue_file_of, relative_to_persona
@@ -308,11 +306,37 @@ def classify(relative: str, *, home: bool = False) -> FileClass | None:
     return None
 
 
+# ``brain.chat.voice`` and ``brain.recovery.engine`` are imported at the call: they load the chat engine, the tools and the
+# emotion engine, which import the memory queues, which import this module.
+def _look_add_back(persona_dir: Path, name: str, entry: dict) -> str | None:
+    from brain.recovery import engine as recovery
+
+    return recovery.look_add_back(persona_dir, name, entry)
+
+
+def _add_back(persona_dir: Path, name: str) -> str:
+    from brain.recovery import engine as recovery
+
+    return recovery.add_back(persona_dir, name)
+
+
+def _look_voice(persona_dir: Path, name: str, entry: dict) -> str | None:
+    from brain.chat import voice
+
+    return voice.look_offer(persona_dir, name, entry)
+
+
+def _accept_voice(persona_dir: Path, name: str) -> str:
+    from brain.chat import voice
+
+    return voice.accept_offer(persona_dir, name)
+
+
 #: Per offer: (look, accept). ``look(persona_dir, name, entry)`` gives the window's words while the problem lasts, else None;
 #: ``accept(persona_dir, name)`` carries a yes out, gives the words to tell the user ("" for none) and raises when it cannot.
 OFFERS = {
-    question_notice.VOICE: (voice.look_offer, voice.accept_offer),
-    question_notice.ADD_BACK: (recovery.look_add_back, recovery.add_back),
+    question_notice.VOICE: (_look_voice, _accept_voice),
+    question_notice.ADD_BACK: (_look_add_back, _add_back),
     question_notice.NEW_KEY: (link_identity.look_new_key, link_identity.accept_new_key),
 }
 

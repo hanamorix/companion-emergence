@@ -352,6 +352,7 @@ _MAY_IMPORT_REPORT = (
     "brain/images.py",
     "brain/utils/sqlite_open.py",
     "brain/health/unreadable.py",
+    "brain/health/question_notice.py",  # the rows of the window's questions and answers (6.5)
     # the plain reads of a saved file report their own I/O fault (spec 2.3)
     "brain/initiate/draft.py",
     "brain/kindled_link/identity.py",
