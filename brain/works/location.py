@@ -13,7 +13,6 @@ where it is, a ``RuntimeWarning`` names it, and the live path is still returned.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import warnings
 from contextlib import AbstractContextManager, nullcontext
@@ -23,6 +22,7 @@ from brain import dev_constants
 from brain.health.anomaly import BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.utils.file_lock import file_lock
+from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     OpenProfile,
     database_copy_path,
@@ -49,9 +49,14 @@ def works_db_path(persona_dir: Path) -> Path:
     persona_dir = Path(persona_dir)
     live = persona_dir / WORKS_DB_FILENAME
     legacy = persona_dir / _LEGACY_SUBDIR / WORKS_DB_FILENAME
-    # os.path.isfile: False for a folder that cannot be searched, where Path.is_file raises before Python 3.14.
-    if os.path.isfile(legacy) and str(legacy) not in _FAILED:
-        _merge_legacy(live, legacy)
+    if str(legacy) not in _FAILED:
+        try:
+            found = stat_path(legacy)
+        except OSError:
+            _merge_legacy(live, legacy)  # it cannot be looked at: the merge meets the same error and warns about it
+        else:
+            if found is not None and found.is_file:
+                _merge_legacy(live, legacy)
     return live
 
 
@@ -79,7 +84,8 @@ def _merge_legacy(live: Path, legacy: Path) -> None:
     # like any other failure here, instead of raising out of works_db_path into every caller.
     try:
         with file_lock(live):
-            if not legacy.is_file():  # another process merged it while this one waited
+            found = stat_path(legacy)  # raises for one that cannot be looked at, on every Python version
+            if found is None or not found.is_file:  # another process merged it while this one waited
                 return
             look_before_connect(legacy, "works merge")  # _copy_rows connects to it by ATTACH
             _copy_rows(live, legacy)

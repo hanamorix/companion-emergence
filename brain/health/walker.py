@@ -21,6 +21,7 @@ from brain.health.json_io import (
     read_text_result,
     system_error,
 )
+from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     check_database_file,
     check_failed,
@@ -52,7 +53,7 @@ def read_voicecraft(persona_dir: Path) -> BrainAnomaly | None:
     lasts. An empty one is no damage. ``OSError`` when it cannot be read."""
     path = persona_dir / _VOICECRAFT
     anomaly = None
-    if path.exists():  # optional; the text read would create a missing one
+    if stat_path(path) is not None:  # optional; the text read would create a missing one
         try:
             anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
         except JsonFileError:  # it cannot be read: another problem, which takes the notice's entry and is noted (2.3)
@@ -168,11 +169,11 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     # default template and the shared text read.
     for name in _AUTO_CREATE_TEXT_FILES:
         path = persona_dir / name
-        if not path.exists():
-            continue  # Missing voice.md is fine — created on first chat turn.
         from brain.chat.voice import load_voice
 
-        anomaly = _checked(path, lambda: load_voice(persona_dir)[1], persona_dir=persona_dir)
+        # Missing voice.md is fine — created on first chat turn. stat_path raises for a link into a folder that cannot be
+        # searched, on every Python version.
+        anomaly = _checked(path, lambda p=path: load_voice(persona_dir)[1] if stat_path(p) else None, persona_dir=persona_dir)
         if anomaly is not None:
             anomalies.append(anomaly)
         break  # load_voice checks voice.md by name; only one auto-create file
@@ -190,9 +191,9 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     works_name = works_db_path(persona_dir).relative_to(persona_dir).as_posix()
     for db_name in ("memories.db", "hebbian.db", "crystallizations.db", works_name):
         db_path = persona_dir / db_name
-        if not db_path.exists():
-            continue
         try:
+            if stat_path(db_path) is None:
+                continue
             if db_name == "memories.db":
                 from brain.memory.store import MemoryStore
 
@@ -218,7 +219,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                     from brain.works.store import WorksStore
 
                     WorksStore(db_path).schema_version()
-        except (BrainIntegrityError, *DATABASE_FAULTS) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
+        except (BrainIntegrityError, OSError, *DATABASE_FAULTS) as exc:  # json-io: ok -- #838 6.4, a refusal is reported at the open
             detail = exc.detail if isinstance(exc, BrainIntegrityError) else str(exc)
             fault = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
             damaged = is_damage(exc)

@@ -156,8 +156,7 @@ def test_a_damaged_voicecraft_with_no_backup_is_left_and_reported(tmp_path: Path
     assert "voicecraft.md" in (persona / "heartbeats.log.jsonl").read_text()
 
 
-def test_the_notice_about_voicecraft_stays_closed_until_a_start_and_goes_when_the_file_is_sound(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+def test_the_notice_about_voicecraft_stays_closed_until_a_start_and_goes_when_the_file_is_sound(tmp_path, capsys) -> None:
     persona = tmp_path / "personas" / "bob"
     persona.mkdir(parents=True)
     craft = persona / "voicecraft.md"
@@ -194,7 +193,6 @@ def test_the_notice_about_voicecraft_stays_closed_until_a_start_and_goes_when_th
 
 
 def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
     persona = tmp_path / "personas" / "bob"
     persona.mkdir(parents=True)
     craft = persona / "voicecraft.md"
@@ -391,11 +389,23 @@ def test_an_unreadable_voicecraft_is_reported_with_its_own_fault_beside_an_unrea
 
 
 @pytest.mark.skipif(_NO_CHMOD, reason="chmod does not take search rights away on Windows or from root")
-def test_an_old_works_folder_that_cannot_be_searched_does_not_stop_the_walk(tmp_path: Path) -> None:
+@pytest.mark.filterwarnings("ignore:works_db_path")
+@pytest.mark.parametrize(
+    ("name", "found"),
+    [("data", []), ("voice.md", ["voice.md"]), ("voicecraft.md", ["voicecraft.md"]), ("memories.db", ["memories.db"])],
+    ids=["old_works_folder", "voice_link", "voicecraft_link", "database_link"],
+)
+def test_a_folder_that_cannot_be_searched_does_not_stop_the_walk(tmp_path: Path, name: str, found: list[str]) -> None:
+    """The old works folder itself, or a file that is a link into such a folder."""
     persona = _setup_persona(tmp_path)
-    (persona / "data").mkdir()
-    (persona / "data").chmod(0)
+    closed = persona / "data" if name == "data" else tmp_path / "closed"
+    closed.mkdir()
+    if name != "data":
+        (persona / name).unlink(missing_ok=True)
+        (persona / name).symlink_to(closed / name)
+    (persona / "crystallizations.db").mkdir()  # a later check of the walk
+    closed.chmod(0)
     try:
-        assert walk_persona(persona) == []
+        assert [a.file for a in walk_persona(persona)] == [*found, "crystallizations.db"]
     finally:
-        (persona / "data").chmod(0o700)
+        closed.chmod(0o700)
