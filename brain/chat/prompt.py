@@ -1873,8 +1873,8 @@ def _build_recent_journal_block(store: MemoryStore, *, window_days: int = 7, use
     Empty state shows the contract + a "no entries" marker so the brain
     knows it hasn't been writing.
 
-    Failure-safe: if store.list_by_type raises, falls back to empty-state.
-    Chat must never break because journal failed.
+    Failure-safe: if store.list_by_type raises, returns "" and the block is
+    left out. Chat must never break because journal failed.
     """
     from datetime import UTC, datetime, timedelta
 
@@ -1893,11 +1893,12 @@ def _build_recent_journal_block(store: MemoryStore, *, window_days: int = 7, use
     try:
         entries = [m for m in store.list_by_type("journal_entry") if m.created_at >= cutoff]
     except Exception:  # noqa: BLE001
-        # If the store query fails for any reason, render the empty-state
-        # contract rather than break chat composition. Failure logged
-        # elsewhere (store layer). Per feedback_implementation_plan_discipline.md:
-        # chat must NEVER break because a self-narrative block failed.
-        return contract + "\n\n(no journal entries this week)"
+        # Leave the block out (#428): "no entries this week" would be a false
+        # statement when the store could not be read. Per
+        # feedback_implementation_plan_discipline.md: chat must NEVER break
+        # because a self-narrative block failed.
+        _note_failure("recent journal")
+        return ""
 
     if not entries:
         return contract + "\n\n(no journal entries this week)"

@@ -257,3 +257,23 @@ def test_the_image_path_warns_for_the_blocks_it_assembles_itself(
     counts = {b: len(_warnings(caplog, b)) for b in ("outbound recall", "maker awareness", "research awareness")}
     assert counts == {"outbound recall": 1, "maker awareness": 1, "research awareness": 1}
     assert "── visible reply" in message
+
+
+def test_an_unreadable_journal_is_not_reported_as_an_empty_week(
+    template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(log_throttle, "_last", {})
+    empty = tmp_path / "empty" / "nell"
+    shutil.copytree(template, empty)
+    _sql("memories.db", "DELETE FROM memories WHERE memory_type = 'journal_entry'")(empty)
+    _sql("memories.db", "UPDATE memories SET created_at = 'never' WHERE memory_type = 'journal_entry'")(template)
+
+    assert "\n\n(no journal entries this week)" in assemble(empty)  # a journal that reads fine and is empty still says so
+    assert not _warnings(caplog, "recent journal")
+
+    turns = [assemble(template), assemble(template)]
+
+    assert not [t for t in turns if "── recent journal" in t or "no journal entries" in t]
+    assert all("── recent growth" in t for t in turns)
+    found = _warnings(caplog, "recent journal")
+    assert len(found) == 1 and found[0].exc_info
