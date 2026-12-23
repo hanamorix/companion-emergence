@@ -1916,23 +1916,73 @@ _LOST_AND_FOUND = "lost_and_found"  # the table ``.recover`` makes for rows it c
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window flashes on Windows
 
 
-def salvage_database(source: Path, workdir: Path, *, needs: str | None = None) -> Path | None:
+def salvage_database(
+    source: Path, workdir: Path, *, needs: str | None = None, in_part: list[str] | None = None
+) -> Path | None:
     """A new database in ``workdir`` with what can be read of ``source``, which passes the integrity check; None when nothing
     can be read of it (no table at all, or every reading fails). ``needs`` names a table without which it is not the database
-    at all: a file without it is no salvage (``memories`` of ``memories.db``, or a yes would start the kindled empty).
+    at all, and which a damaged file has to give a row of (``memories`` of ``memories.db``, or a yes would start the kindled
+    empty; a file that passes its check and holds none had none, build answer B53). ``in_part`` gets the source's name when a
+    damaged file that was read could not be read to the end.
 
     A source that passes its check is copied as it is. Otherwise SQLite's own program reads it (``.recover``), and Python's
     reading does when the program is not there, fails, or gives no table or a file that fails the check. Each reading gets a
-    fresh copy. A held file, a full disk or a disk error raises: it says nothing about the data."""
+    fresh copy. A held file, a full disk or a disk error raises: it says nothing about the data.
+
+    Accepted edges (P4): a program that is there and does not finish (its time limit, a kill) with Python's reading giving
+    nothing counts as nothing readable; a loss that no read of the damaged file's tables runs into is not told."""
     out = workdir / _SALVAGE_OUT
-    for reading in (_copy_if_sound, _recover_with_program, _read_with_python):
-        copy = _fresh_copy(source, workdir)
-        remove_database_files(out)
-        if reading(copy, out) and _is_salvage(out, needs):
-            return out
-        if shutil.disk_usage(workdir).free < stat_path(source).size:  # the program and SQLite do not say "disk full" apart
-            raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(workdir))
-    return None
+    try:
+        for reading in (_copy_if_sound, _recover_with_program, _read_with_python):
+            copy = _fresh_copy(source, workdir)
+            remove_database_files(out)
+            sound = reading is _copy_if_sound
+            if reading(copy, out) and _is_salvage(out, needs, sound=sound):
+                if in_part is not None and not sound and not _reads_to_the_end(_fresh_copy(source, workdir)):
+                    in_part.append(source.name)
+                return out
+            if shutil.disk_usage(workdir).free < stat_path(source).size:  # the program and SQLite do not say "disk full" apart
+                raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(workdir))
+        return None
+    finally:  # the next database's reading needs the room
+        for name in (_SALVAGE_COPY, _SALVAGE_RECOVERED):
+            remove_database_files(workdir / name)
+
+
+def database_holds_no_table(source: Path, workdir: Path) -> bool:
+    """True when ``source`` opens cleanly and holds no table, which is what a refused open leaves behind (build answer B53).
+    A held file, a full disk or a disk error raises."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    copy = _fresh_copy(source, workdir)
+    try:
+        check_database_file(copy, caller="salvage")
+        with closing(sqlite3.connect(copy)) as conn:
+            return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'").fetchone() is None
+    except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
+        if not _about_the_data(exc):
+            raise
+        return False
+    finally:
+        remove_database_files(copy)
+
+
+def _reads_to_the_end(copy: Path) -> bool:
+    """True when every row of every table of ``copy`` can be read; the search indexes, which are built anew, are left out."""
+    try:
+        with closing(sqlite3.connect(copy)) as conn:
+            conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
+            schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
+            virtual = {name: sql for name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
+            for name, _ in schema:
+                if name not in virtual and (not _shadows(name, virtual) or name.endswith("_content")):
+                    for _row in conn.execute(f"SELECT * FROM {_quoted(name)} NOT INDEXED"):  # noqa: S608
+                        pass
+    except integrity_retry.DATABASE_FAULTS as exc:
+        if not _about_the_data(exc):
+            raise
+        return False
+    return True
 
 
 def _fresh_copy(source: Path, workdir: Path) -> Path:
@@ -1954,20 +2004,23 @@ def _about_the_data(exc: BaseException) -> bool:
     return not (isinstance(exc, sqlite3.Error) and is_not_the_files_fault(exc))
 
 
-def _is_salvage(out: Path, needs: str | None) -> bool:
-    """True when ``out`` passes the integrity check and holds a table (a schema was read), the one ``needs`` names among them."""
+def _is_salvage(out: Path, needs: str | None, *, sound: bool) -> bool:
+    """True when ``out`` passes the integrity check and holds a table (a schema was read), the one ``needs`` names among them,
+    with a row in it unless ``out`` is the copy of a ``sound`` file."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
         check_database_file(out, caller="salvage")
         with closing(sqlite3.connect(out)) as conn:
             names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            if needs is not None:
+                if needs not in names:
+                    return False
+                return sound or conn.execute(f"SELECT 1 FROM {_quoted(needs)}").fetchone() is not None  # noqa: S608
     except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
         return False
-    if needs is not None:
-        return needs in names
     return any(name != _LOST_AND_FOUND and not name.startswith("sqlite_") for name in names)
 
 

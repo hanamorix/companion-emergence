@@ -7,6 +7,7 @@ it is where the test is the user, so no test waits.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -393,7 +394,7 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
     db_repair.run_repair(persona, sleep=_user(look("no"), lambda: None, look("yes")))
 
     assert [state for state, _ in seen] == ["salvage_question"] * 2
-    assert "memories: 5" in seen[0][1] and "hebbian_edges: 4" in seen[0][1] and "suspect" in seen[0][1]
+    assert "5 memories" in seen[0][1] and "4 links" in seen[0][1] and "suspect" in seen[0][1]
     assert _note(persona) is None and starts == ["bob"] and other.exists()
     assert [p.name for p in persona.glob("question_request*")] == [other.name]
     assert _content(persona) == (original[0], wanted)
@@ -553,5 +554,276 @@ def test_an_emptied_database_is_salvaged_from_its_copy_which_is_kept(persona, st
 
     assert _note(persona) is None and _content(persona) == original and not list(persona.glob("*.restore.tmp"))
     assert copy in [kept.read_bytes() for kept in _kept(persona, "memories.db.bak1")]
-    # A repair killed after the swap reads the new file next, and the copy it kept is overwritten by the next hourly one.
-    assert (persona / "memories.db.bak1").exists() == killed
+    assert not list(persona.glob("*.bak1")), "a repair killed after the swap moves the copy it still finds"
+
+
+# ---- the hourly copy and a hebbian.db that is gone (build answer B53) --------------------------------------------------------
+
+
+def _ask(persona: Path, before: dict | None = None) -> str | None:
+    """Run the repair up to the salvage question and leave it there; the question's words, None when nothing was asked.
+    Nothing of a database may have changed."""
+    files = {path.name: path.read_bytes() for path in persona.glob("*.db*") if not path.name.endswith(("-shm", "-wal"))}
+    _write_note(persona)
+    try:
+        db_repair.run_repair(persona, sleep=_user())
+    except Killed:
+        pass
+    assert {name: (persona / name).read_bytes() for name in files} == files, "nothing before the yes"
+    note = _note(persona)
+    _new_process()
+    return note["words"] if note["state"] == "salvage_question" else None
+
+
+def _agree(persona: Path) -> None:
+    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 9)))
+    assert _note(persona) is None
+    _new_process()
+
+
+def _opens(persona: Path) -> None:
+    """Both stores open, twice, and find no damage."""
+    for _ in range(2):
+        MemoryStore(persona / "memories.db").close()
+        HebbianMatrix(persona / "hebbian.db").close()
+        assert _note(persona) is None
+        _new_process()
+
+
+def _copies(persona: Path) -> None:
+    assert db_copy.copy_databases(persona)
+    _new_process()
+
+
+@pytest.mark.parametrize(
+    ("shape", "log", "record", "copy"),
+    [
+        pytest.param("missing", True, False, None, id="missing-log"),
+        pytest.param("zero", False, True, None, id="zero-record"),
+        pytest.param("tableless", True, True, GARBAGE, id="tableless-both-copy-unreadable"),
+        pytest.param("tableless", False, False, None, id="tableless-neither"),
+        pytest.param("missing", False, False, None, id="missing-neither"),
+    ],
+)
+def test_a_hebbian_db_that_is_gone_gets_the_question_and_no_links(persona, starts, _no_real_stop, shape, log, record, copy):
+    _pair(persona)
+    memories = _content(persona)[0]
+    if record:
+        _copies(persona)
+        for name in PAIR:
+            (persona / f"{name}.bak1").unlink()
+    if not log:
+        shutil.rmtree(persona / "change_log")
+    for suffix in ("", "-wal", "-shm"):
+        (persona / f"hebbian.db{suffix}").unlink(missing_ok=True)
+    if shape == "zero":
+        (persona / "hebbian.db").write_bytes(b"")
+    elif shape == "tableless":
+        _run(persona / "hebbian.db", "CREATE TABLE t(x)", "DROP TABLE t")
+    if copy:
+        (persona / "hebbian.db.bak1").write_bytes(copy)
+
+    words = _ask(persona)
+
+    assert "5 memories" in words and ("links between memories are gone" in words) == (log or record)
+    assert ("nothing can be read of it" in words) == bool(copy)
+    _agree(persona)
+    assert starts == ["bob"] and _content_of_memories(persona) == memories
+    assert [kept.read_bytes() for kept in _kept(persona, "hebbian.db.bak1")] == ([copy] if copy else [])
+    _opens(persona)
+    assert _content(persona) == (memories, [])
+
+
+def _content_of_memories(persona: Path) -> list:
+    return _query(persona / "memories.db", "SELECT id, content, rowid FROM memories NOT INDEXED ORDER BY id")
+
+
+def _empty_damaged_memories(persona: Path) -> None:
+    """The memories table is there and gives no memory, and the file fails its check."""
+    _run(persona / "memories.db", "DELETE FROM memories")
+    _bad_index(persona / "memories.db", "idx_memories_domain")
+
+
+@pytest.mark.parametrize(
+    ("live", "copy", "offered"),
+    [
+        pytest.param(_no_memories_table, "holds", "5 memories", id="no-table-beside-a-copy"),
+        pytest.param(_empty_damaged_memories, "holds", "5 memories", id="no-memory-beside-a-copy"),
+        pytest.param(_empty_damaged_memories, None, None, id="no-memory-no-copy"),
+        pytest.param(_no_memories_table, "garbage", None, id="no-table-copy-unreadable"),
+        pytest.param(_garbage("memories.db"), "empty", "0 memories", id="the-kindled-had-none"),
+        pytest.param(lambda p: _run(p / "memories.db", "DELETE FROM memories"), None, "0 memories", id="sound-and-empty"),
+    ],
+)
+def test_a_memories_db_that_gives_no_memory_counts_as_unreadable(persona, starts, _no_real_stop, live, copy, offered):
+    _pair(persona, links=False)
+    if copy == "empty":
+        _run(persona / "memories.db", "DELETE FROM memories")
+    if copy:
+        _copies(persona)
+        (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
+    if copy == "garbage":
+        (persona / "memories.db.bak1").write_bytes(GARBAGE)
+    live(persona)
+
+    words = _ask(persona)
+
+    if offered is None:
+        assert words is None and _note(persona)["state"] == "cannot_be_read_or_fixed"
+        assert (persona / "memories.db.bak1").exists() == bool(copy), "a group that cannot be fixed keeps its copies"
+        assert not (persona / dev_constants.DAMAGED_FILES_DIRNAME).exists()
+    else:
+        assert f"memories.db ({offered})" in words
+
+
+@pytest.mark.parametrize(
+    "cause",
+    ["record-empty", "record-gone", "record-not-matching", "other-copy-gone", "copy-fails-its-check"],
+)
+def test_a_readable_copy_is_offered_when_nothing_can_be_read_of_the_file(persona, starts, _no_real_stop, cause):
+    _pair(persona)
+    original = _content(persona)
+    _copies(persona)
+    record = persona / dev_constants.DB_PAIR_RECORD_FILENAME
+    if cause == "record-empty":
+        record.write_text("{}", encoding="utf-8")
+    elif cause == "record-gone":
+        record.unlink()
+    elif cause == "record-not-matching":
+        entries = json.loads(record.read_text(encoding="utf-8"))
+        entries["memories.db"]["counter"] += 1
+        record.write_text(json.dumps(entries), encoding="utf-8")
+    elif cause == "other-copy-gone":
+        (persona / "hebbian.db.bak1").unlink()
+    else:
+        _bad_index(persona / "memories.db.bak1", "idx_memories_domain")
+    copy = (persona / "memories.db.bak1").read_bytes()
+    (persona / "memories.db").write_bytes(GARBAGE)
+
+    words = _ask(persona)
+
+    assert "memories.db comes from the hourly copy" in words and "after the copy is missing" in words
+    said = words.split("comes from the hourly copy")[1].split("SQLite says")[0]
+    own_date = cause in ("record-empty", "record-gone", "record-not-matching")
+    assert ("by the file's own date" in said.split("There is also")[0]) == own_date
+    _agree(persona)
+    assert [row[:2] for row in _content(persona)[0]] == [row[:2] for row in original[0]]
+    assert [kept.read_bytes() for kept in _kept(persona, "memories.db")] == [GARBAGE]
+    assert copy in [kept.read_bytes() for kept in _kept(persona, "memories.db.bak1")]
+
+
+@pytest.mark.parametrize("reading", READINGS)
+def test_a_file_read_in_part_is_offered_and_its_copy_named_and_kept(persona, starts, _no_real_stop, monkeypatch, reading):
+    _use(monkeypatch, reading)
+    _pair(persona)
+    with closing(sqlite3.connect(persona / "memories.db")) as conn, conn:
+        conn.execute("CREATE TEMP TABLE one AS SELECT * FROM memories LIMIT 1")
+        for i in range(300):
+            conn.execute("UPDATE one SET id = ?, content = ?", (f"m{i:05d}", f"row {i:05d} " + "x" * 200))
+            conn.execute("INSERT INTO memories SELECT * FROM one")
+    _copies(persona)
+    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
+    original = _content_of_memories(persona)
+    lost = _spoil_pages(persona / "memories.db", [b"row 00150 "])
+    kept = [row for row in original if row[1].encode() not in lost]
+
+    words = _ask(persona)
+
+    assert f"memories.db ({len(kept)} memories)" in words and "Not all of memories.db could be read" in words
+    assert "Not all of hebbian.db" not in words and "comes from the hourly copy" not in words
+    assert "305 memories can be read of it" in words and "4 links can be read of it" in words and "14 days" in words
+    _agree(persona)
+    assert _content_of_memories(persona) == kept and 250 < len(kept) < 305
+    assert all(_kept(persona, f"{name}.bak1") for name in PAIR) and not list(persona.glob("*.bak1"))
+
+
+def _held() -> sqlite3.OperationalError:
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    return exc
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [OSError(errno.ENOSPC, "No space left on device"), PermissionError(errno.EACCES, "held"), _held()],
+    ids=["full-disk", "held-file", "locked"],
+)
+def test_a_full_disk_or_a_held_file_never_leads_to_the_older_copy(persona, starts, _no_real_stop, monkeypatch, fault):
+    _pair(persona)
+    _copies(persona)
+    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
+    _bad_index(persona / "memories.db", "idx_memories_domain")
+    before = _bytes(persona)
+    fresh = sqlite_open._fresh_copy
+
+    def failing(source, workdir):
+        if source == persona / "memories.db":
+            raise fault
+        return fresh(source, workdir)
+
+    monkeypatch.setattr(sqlite_open, "_fresh_copy", failing)
+
+    assert _ask(persona) is None and _note(persona)["state"] == "failed" and _bytes(persona) == before
+
+
+class _KillAt:
+    """Lets the repair's ``at``-th file step happen and kills it right after."""
+
+    def __init__(self, patch: pytest.MonkeyPatch, at: int) -> None:
+        self.left = at
+        for name in ("link_aside", "move_database_aside", "replace_file", "delete_file", "set_change_log_aside", "write_json"):
+            patch.setattr(db_repair, name, self._counted(getattr(db_repair, name)))
+
+    def _counted(self, step):
+        def run(*args, **kwargs):
+            result = step(*args, **kwargs)
+            self.left -= 1
+            if self.left == 0:
+                raise Killed
+            return result
+
+        return run
+
+
+def _gone_links(persona: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        (persona / f"hebbian.db{suffix}").unlink(missing_ok=True)
+    (persona / "hebbian.db").write_bytes(b"")
+
+
+@pytest.mark.parametrize("damage", [_gone_links, _garbage("memories.db")], ids=["gone-links", "copy-offered"])
+def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, starts, _no_real_stop, monkeypatch, damage):
+    _pair(persona)
+    _copies(persona)
+    memories = [row[:2] for row in _content_of_memories(persona)]
+    record = persona / dev_constants.DB_PAIR_RECORD_FILENAME
+    record.write_text("{}", encoding="utf-8")
+    if damage is _gone_links:
+        (persona / "hebbian.db.bak1").unlink()
+    damage(persona)
+    start = persona.parent / "start"
+    shutil.copytree(persona, start)
+
+    for at in range(1, 60):
+        shutil.rmtree(persona)
+        shutil.copytree(start, persona)
+        _new_process()
+        _write_note(persona)
+        press = iter(range(1, 9))
+        yes = _user(*[lambda: _press(persona, "yes", next(press))] * 3)
+        with monkeypatch.context() as patch:
+            killer = _KillAt(patch, at)
+            try:
+                db_repair.run_repair(persona, sleep=yes)
+            except Killed:
+                pass
+        _new_process()
+        if _note(persona) is not None:
+            db_repair.run_repair(persona, sleep=yes)
+        _new_process()
+        assert _note(persona) is None, at
+        assert [row[:2] for row in _content_of_memories(persona)] == memories, at
+        assert _kept(persona, "memories.db.bak1") and not list(persona.glob("*.bak1")), at
+        if killer.left > 0:
+            break
+    assert 6 < at < 59

@@ -11,12 +11,12 @@ full the copies go back as they are, the loss is reported, the window is asked w
 and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. When the note
 names one as older than the app's own records of it, the window is also told so and how to go back. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
-next open that finds no repair running spawns a new one, which starts over. A copy is changed by no step; only the salvage
-moves one away, after reading it.
+next open that finds no repair running spawns a new one, which starts over.
 
-A database with no verified copy is salvaged (spec 8.11): what can be read is rebuilt in temp files, the note asks the user,
-and the repair waits, the start lock held, until the window's yes. A "no" leaves the question there. Then the damaged files are
-kept aside, the salvaged ones swapped in, the pair's logs moved aside and the pair record written from the files in place.
+A database with no verified copy is salvaged (spec 8.11): what can be read of it, or of its hourly copy when nothing can, is
+rebuilt in temp files, the note asks the user, and the repair waits, the start lock held, until the window's yes. A "no" leaves
+the question there. Then the damaged files and the copies are kept aside, the salvaged ones swapped in, the pair's logs moved
+aside and the pair record written from the files in place.
 
 Nothing is swapped before every temp file of a group has passed its checks. A failed attempt keeps the app stopped, sets the
 note's state to "failed" and is tried again at ``dev_constants.DATABASE_REPAIR_RETRY_*_S``, with no cap. Before anything of a
@@ -27,7 +27,8 @@ empty database takes the place of such a one.
 
 The temp files (``<name>.restore.tmp``) are made by the attempt and consumed by its renames. No failure removes them (only a
 folder in the way of a change log does, before anything is swapped): a temp that is left says that its group's swap is not known
-to be complete, which is how a note that can no longer be read is rebuilt.
+to be complete, which is how a note that can no longer be read is rebuilt. A copy is changed by no step but the salvage's
+swap, which moves it away.
 
 Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
@@ -36,7 +37,8 @@ Accepted edges (#838 step 24, P4):
   or fixed, or a salvage not agreed to), and keeps another set of files each time;
 - a salvage killed between the swap and the removal of the note is done once more, from what it put there, and asks again;
 - each start or first open of a database that stays unreadable is a full repair attempt (S81);
-- ``hebbian.db`` gone with its copy beside a readable ``memories.db`` is made new at the next open, its links lost;
+- ``hebbian.db`` gone with its copy, and with neither a change log nor a pair record, is made new without a word of links:
+  nothing says that there ever were any (S120);
 - nothing looks at the damaged files again between their reading and the yes, however long that takes: every open is refused
   by the note, and what another program put there meanwhile is kept aside with them;
 - a salvaged database with text that was not UTF-8 holds replacement characters there;
@@ -84,7 +86,7 @@ from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityErro
 from brain.health.db_copy import record_entry
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.health.report import report_anomaly, report_io_fault
-from brain.health.sidecar_sweep import kept_until
+from brain.health.sidecar_sweep import MAX_AGE_DAYS, kept_until
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
@@ -109,6 +111,7 @@ from brain.utils.sqlite_open import (
     copy_database,
     database_copy_path,
     database_file_state,
+    database_holds_no_table,
     end_put_back_refusal,
     is_not_the_files_fault,
     keep_existing_links,
@@ -280,12 +283,12 @@ def _salvage(
     nothing can be read of and the ones that were swapped in; None when the note went away while the user was asked. Nothing
     of a database changes before the yes. A repair killed here starts over: the temp folder is made anew.
 
-    A group is one unit: with one member nothing can be read of, none of it is swapped. A member with no file and no copy is
-    left to be made new at the next open, except ``memories.db``, without which no link could be kept."""
+    A group is one unit: with one member nothing can be read of, none of it is swapped. A ``hebbian.db`` that is gone is not
+    such a one (build answer B53): the pair is offered without links, and the next open makes the file new."""
     work = persona_dir / dev_constants.SALVAGE_DIRNAME
     delete_tree(work)
     try:
-        ready: list[tuple[list[str], dict[str, Path], dict[str, Path]]] = []  # (group, temp by name, source by name)
+        ready: list[tuple[list[str], dict[str, Path], list[str]]] = []  # (group, temp by name, the question's sentences)
         unreadable: list[str] = []
         for group in groups:
             databases = [persona_dir / name for name in group]
@@ -297,41 +300,35 @@ def _salvage(
                 continue
             if logs and not is_writable(logs[0].parent):
                 raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
-            sources = _salvage_sources(persona_dir, group)
-            lost = [] if sources else list(group)
-            if pair and sources and group[0] not in sources:
-                lost.append(group[0])
+            _check_room(persona_dir, databases)
             found: dict[str, Path] = {}
-            if sources:
-                sizes = sum(  # with the side files, which are copied with their database
-                    found_file.size
-                    for source in sources.values()
-                    for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES)
-                    if (found_file := stat_path(source.with_name(source.name + suffix))) is not None
-                )
-                needed = dev_constants.SALVAGE_FILES_AT_ONCE * sizes
-                if shutil.disk_usage(persona_dir).free < needed:
-                    raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
-            for name, source in sources.items():
+            said: list[str] = []
+            lost: list[str] = []
+            for name, db in zip(group, databases, strict=True):
                 workdir = work / name  # a folder per database: two can share a file name
-                make_dirs(workdir)
-                needs = "memories" if name == PAIR_DATABASES[0] else None
-                temp = salvage_database(source, workdir, needs=needs)
-                if temp is None:
-                    lost.append(name)
-                else:
+                temp, words = _read_member(persona_dir, name, workdir)
+                if temp is not None:
                     found[name] = temp
-            if not lost and pair and PAIR_DATABASES[1] in found:
-                keep_existing_links(*(found[name] for name in group))
-                check_database_file(found[PAIR_DATABASES[1]], caller="salvage")
+                elif name == PAIR_DATABASES[1] and (
+                    database_file_state(db) is not DatabaseFile.PRESENT or database_holds_no_table(db, workdir)
+                ):
+                    # gone: with neither a change log nor a pair record nothing says that there ever were links (S120)
+                    if logs or stat_path(persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME) is not None:
+                        words.insert(0, "The links between memories are gone and start anew.")  # wording: owner, end of build
+                else:
+                    lost.append(name)
+                said += words
             if lost:
-                unreadable += dict.fromkeys(lost)
-                for name in dict.fromkeys(lost):
+                unreadable += lost
+                for name in lost:
                     detail = "nothing can be read of it"  # wording: owner, end of build
                     # no throttle: the row above, of the missing copy, has this file's place, and no timer repeats this one
                     _report(persona_dir, name, "database_unfixable", detail)
-            else:
-                ready.append((group, found, sources))
+                continue
+            if pair and PAIR_DATABASES[1] in found:
+                keep_existing_links(*(found[name] for name in group))
+                check_database_file(found[PAIR_DATABASES[1]], caller="salvage")
+            ready.append((group, found, said))
         if not ready:
             return unreadable, []
         asked = [name for _, found, _ in ready for name in found]
@@ -340,8 +337,8 @@ def _salvage(
         # The kept files are dated from the swap, not from the start of a repair that may have waited for days: the 14 days
         # they are kept (spec 5.3) go by the folder's name.
         stamp = _filename_safe_timestamp(datetime.now(UTC))
-        for group, found, sources in ready:
-            _swap_salvaged(persona_dir, group, found, sources, stamp)
+        for group, found, _ in ready:
+            _swap_salvaged(persona_dir, group, found, stamp)
         for path, _ in _salvage_answers(persona_dir):
             delete_file(path)
         return unreadable, [name for group, _, _ in ready for name in group]
@@ -349,32 +346,94 @@ def _salvage(
         delete_tree(work)
 
 
-def _salvage_sources(persona_dir: Path, group: list[str]) -> dict[str, Path]:
-    """The file each database of ``group`` is read from: itself, or its copy when it is empty or missing (spec 8.11; build
-    answer B14). A database with neither is left out."""
-    sources = {}
-    for name in group:
-        db = persona_dir / name
-        source = db if database_file_state(db) is DatabaseFile.PRESENT else database_copy_path(db)
-        if stat_path(source) is not None:
-            sources[name] = source
-    return sources
+def _check_room(persona_dir: Path, databases: list[Path]) -> None:
+    """``OSError`` unless there is room to read every file of ``databases`` and their copies: each keeps its result, and one
+    reading at a time has its working files besides (``dev_constants.SALVAGE_FILES_AT_ONCE``)."""
+    sizes = [
+        sum(  # with the side files, which are copied with their database
+            found.size
+            for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES)
+            if (found := stat_path(source.with_name(source.name + suffix))) is not None
+        )
+        for db in databases
+        for source in (db, database_copy_path(db))
+    ]
+    if shutil.disk_usage(persona_dir).free < sum(sizes) + (dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
+        raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
+
+
+def _read_member(persona_dir: Path, name: str, workdir: Path) -> tuple[Path | None, list[str]]:
+    """What can be read of one database, as a temp file (None when nothing can), and the question's sentences about it. Its
+    hourly copy, verified or not, is read too wherever there is one: it is offered when nothing can be read of the database
+    itself (spec 8.11; build answers B14, B53), and else named, because a yes keeps it aside and the next hourly copying would
+    have written over it. The two are not compared: more rows do not mean the better file.
+
+    Accepted edges (P4): a copy that cannot be read for a held file or a failing disk fails the attempt, although the
+    database itself was read; a link database read beside an older copy of the memories loses the links to newer ones."""
+    db = persona_dir / name
+    copy = database_copy_path(db)
+    needs = "memories" if name == PAIR_DATABASES[0] else None
+    temp, in_part, words = None, [], []
+    if database_file_state(db) is DatabaseFile.PRESENT:
+        make_dirs(workdir / "live")
+        temp = salvage_database(db, workdir / "live", needs=needs, in_part=in_part)
+    if stat_path(copy) is not None:
+        make_dirs(workdir / "copy")
+        copy_in_part: list[str] = []
+        of_copy = salvage_database(copy, workdir / "copy", needs=needs, in_part=copy_in_part)
+        made = _copy_time(persona_dir, name, of_copy)
+        if temp is None and of_copy is not None:
+            temp, in_part = of_copy, copy_in_part
+            words.append(  # wording: owner, end of build
+                f"What is offered for {name} comes from the hourly copy and not from the damaged file: everything written "
+                f"after the copy is missing. The copy is {made}."
+            )
+        else:
+            of_it = "nothing" if of_copy is None else _counted(name, of_copy)
+            words.append(  # wording: owner, end of build
+                f"There is also an hourly copy of {name}, {made}; {of_it} can be read of it. It is kept in "
+                f"{dev_constants.DAMAGED_FILES_DIRNAME}/ for {MAX_AGE_DAYS} days."
+            )
+    if temp is not None and in_part:
+        words.append(f"Not all of {name} could be read, so some of it is missing.")  # wording: owner, end of build
+    return temp, words
+
+
+def _copy_time(persona_dir: Path, name: str, of_copy: Path | None) -> str:
+    """When the copy of ``name`` was made: the pair record's time when its entry is this copy's by size and counter (read
+    from ``of_copy``, what was read of it), else the date the file itself carries, named as that (spec 8.3, 8.11)."""
+    copy = stat_path(database_copy_path(persona_dir / name))
+    counter = None if of_copy is None else readable_counter(of_copy)
+    if name in PAIR_DATABASES and counter is not None:
+        path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
+        entry = read_json(path, default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=persona_dir).get(name)
+        if isinstance(entry, dict) and (entry.get("size"), entry.get("counter")) == (copy.size, counter):
+            return f"from {local_display(str(entry.get('copied_at')))}"
+    own = iso_utc(datetime.fromtimestamp(copy.mtime_ns / 1e9, UTC))
+    return f"from {local_display(own)} by the file's own date"  # wording: owner, end of build
+
+
+def _counted(name: str, temp: Path) -> str:
+    """How much a reading holds, as the question says it: of the pair the memories and the links, else each table's rows."""
+    rows = salvaged_row_counts(temp)
+    if name == PAIR_DATABASES[0]:
+        return f"{rows.get('memories', 0)} memories"  # wording: owner, end of build
+    if name == PAIR_DATABASES[1]:
+        return f"{rows.get('hebbian_edges', 0)} links"  # wording: owner, end of build
+    return ", ".join(f"{table}: {count}" for table, count in rows.items()) or "no tables with rows"
 
 
 def _findings(
     persona_dir: Path,
-    ready: list[tuple[list[str], dict[str, Path], dict[str, Path]]],
+    ready: list[tuple[list[str], dict[str, Path], list[str]]],
     unreadable: list[str],
     in_the_way: set[str],
 ) -> str:
     """The question's words: what can be read of each database, what cannot be fixed, and what a yes does."""
-    said = []
-    for _, found, _ in ready:
-        for name, temp in found.items():
-            rows = ", ".join(f"{table}: {count}" for table, count in salvaged_row_counts(temp).items())
-            said.append(f"{name} ({rows or 'no tables with rows'})")
+    counts = [f"{name} ({_counted(name, temp)})" for _, found, _ in ready for name, temp in found.items()]
     words = [  # wording: owner, end of build
-        "A database is damaged and there is no good copy of it. The rows that can be read: " + "; ".join(said) + ".",
+        "A database is damaged and there is no good copy of it. What can be read: " + "; ".join(counts) + ".",
+        *(sentence for _, _, said in ready for sentence in said),
         "SQLite says that recovered content will always be suspect: rows can be altered, deleted rows can come back and "
         "the database's own rules can be broken.",
     ]
@@ -422,14 +481,20 @@ def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Call
     return False
 
 
-def _swap_salvaged(
-    persona_dir: Path, group: list[str], found: dict[str, Path], sources: dict[str, Path], stamp: str
-) -> None:
-    """Swap the salvaged databases of one group in (spec 8.11 step 6). A copy that was read is kept aside too (build answer
-    B14). No log is replayed: the pair's logs are moved aside, to be made anew, and the pair record says what is there now."""
-    copies = [source for name, source in sources.items() if source != persona_dir / name]
+def _swap_salvaged(persona_dir: Path, group: list[str], found: dict[str, Path], stamp: str) -> None:
+    """Swap the salvaged databases of one group in (spec 8.11 step 6). Every hourly copy of the group is kept aside too, read
+    or not (build answers B14, B53), and so is what lies at a ``hebbian.db`` that is gone, which the next open makes new. No
+    log is replayed: the pair's logs are moved aside, to be made anew, and the pair record says what is there now."""
+    copies = [copy for name in group if stat_path(copy := database_copy_path(persona_dir / name)) is not None]
     for copy in copies:  # before the swap: a repair killed after it finds the copy kept
         link_aside(copy, persona_dir, stamp)
+    for name in group:
+        if name not in found:
+            db = persona_dir / name
+            move_database_aside(db, persona_dir, replacement_follows=False, stamp=stamp)
+            for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
+                if stat_path(db.with_name(db.name + suffix)) is not None:
+                    raise OSError(f"{db.name}{suffix} could not be moved aside")
     _swap(persona_dir, list(found), list(found.values()), stamp)
     for copy in copies:  # before the record, which must not match a copy that stays
         delete_file(copy)
