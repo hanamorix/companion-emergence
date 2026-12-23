@@ -57,9 +57,8 @@ is held for a bridge's whole life (``bridge.json.lock``) and for a whole heartbe
 
 This module is now the only whole-file heal, JSON and text (the legacy ``attempt_heal`` JSON heal with its fifteen callers and the
 text heal ``attempt_heal_text`` are gone); beside it, :func:`read_json_walk` is the one READ-ONLY walk of a file and its backups,
-for a reader that must not heal. Two legacy helpers remain for the held felt-time files only: ``attempt_heal.save_with_backup``
-and ``jsonl_reader.iter_jsonl_skipping_corrupt``; ``jsonl_reader`` also still owns the line parser this module
-imports. ``Recovery.CONTENT`` is for a caller that lets an I/O fault propagate.
+for a reader that must not heal. ``jsonl_reader`` owns the line parser this module imports. ``Recovery.CONTENT`` is for a
+caller that lets an I/O fault propagate.
 """
 
 from __future__ import annotations
@@ -1337,7 +1336,8 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
 
 
 def _restore_missing(path, default, recover, kind: _Kind, fallbacks, *, persona_dir: Path | None = None) -> JsonRead | None:
-    """RESTORE only: the file is absent; install a valid backup or fallback if there is one, else None.
+    """RESTORE only: the file is absent; install a valid backup or fallback if there is one (for a file with declared entries,
+    the merge of its backups when the newest readable one is damaged), else None.
 
     Nothing is damaged here, so nothing is kept aside; the restore is still a repair, so 5.1's root order runs once, after the
     no-backup exit and before the heal lock and any install (B5Q1): a file under neither the persona folder nor the data home is
@@ -1363,11 +1363,25 @@ def _restore_missing_locked(path, kind: _Kind, fallbacks, keep_root: Path | None
     if os.path.lexists(path):
         return None, True  # someone put it back while we waited for the lock
     chosen_bak, chosen_fallback, _walked = _pick(path, kind, fallbacks)
-    if chosen_bak is None and chosen_fallback is None:
+    # A file with declared entries whose newest readable backup is itself damaged is merged from the backups, as for a live file
+    # of which nothing reads (#838 3.15): None when that backup is healthy, and it is then installed whole.
+    merged = None if kind.shape is None else entry_repair.repair(None, _backup_bytes(path), kind.shape)
+    if merged is None and chosen_bak is None and chosen_fallback is None:
         return None, False
     try:
         _expect_absent(path)
-        data, action, detail = _install(path, chosen_bak, chosen_fallback, kind, "live file missing")
+        if merged is None:
+            data, action, detail = _install(path, chosen_bak, chosen_fallback, kind, "live file missing")
+        else:
+            try:  # the merged file passes the file's whole check before it is written (#838 3.15)
+                text = kind.encode(merged.data)
+                data = kind.check(text.encode("utf-8"))
+            except (BadContentError, ValueError, TypeError) as exc:  # a fault in the code: nothing is written
+                logger.error("%s: the merged entries fail the file's check: %s", path, _short_detail(exc))
+                raise JsonFileError(path, "schema", _short(exc)) from exc
+            kind.install(path, text)
+            action = "entries_left_out" if merged.left_out else "entries_put_back"
+            detail = _entries_detail(path, merged, "live file missing")
     except _ChangedError:
         return None, True
     except OSError as exc:

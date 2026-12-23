@@ -79,7 +79,7 @@ def write_markdown(persona_dir: Path, work: Work, *, content: str) -> Path:
     """Write a work as <persona_dir>/data/works/<id>.md with frontmatter.
 
     Returns the absolute path written. Creates the works/ subdir if missing.
-    Atomic via the same pattern as brain.health.save_with_backup —
+    Atomic with a backup chain (``save_with_backup_text``) —
     concurrent writes won't tear and the prior version is preserved as .bak1.
     """
     dest = _work_path(persona_dir, work.id)

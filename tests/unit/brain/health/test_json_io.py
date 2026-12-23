@@ -1476,24 +1476,6 @@ def _norm_crlf(b: bytes) -> bytes:
     return b.replace(b"\r\n", b"\n")
 
 
-@pytest.mark.parametrize("backups", [1, 3])
-@pytest.mark.parametrize("data", [{"é": "ü", "n": [1, 2, {"k": None}]}, 7])
-def test_cw1_write_json_matches_save_with_backup_byte_for_byte(
-    tmp_path: Path, backups: int, data
-) -> None:
-    from brain.health.attempt_heal import save_with_backup
-
-    legacy, new = tmp_path / "legacy.json", tmp_path / "new.json"
-    for n in range(4):
-        payload = {"v": n, "d": data}
-        save_with_backup(legacy, payload, backup_count=backups)
-        assert jio.write_json(new, payload, backups=backups) is True
-    assert _norm_crlf(new.read_bytes()) == _norm_crlf(legacy.read_bytes())
-    for i in range(1, backups + 1):
-        a, b = tmp_path / f"legacy.json.bak{i}", tmp_path / f"new.json.bak{i}"
-        assert _norm_crlf(b.read_bytes()) == _norm_crlf(a.read_bytes())
-
-
 @pytest.mark.slow(reason='2.2 s of CPU in its call phase on a 4-core dev VM, 2.2 s wall (serial run for #540, J12)')
 def test_cw2_concurrent_writers_raise_nothing_and_leave_a_whole_file_and_no_temps(
     tmp_path: Path,

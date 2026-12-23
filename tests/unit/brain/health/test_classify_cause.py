@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,18 +17,7 @@ NOW = 1_800_000_000.0
 
 def test_classify_cause_is_json_ios_and_every_importer_holds_that_object():
     assert json_io._classify_cause.__module__ == "brain.health.json_io"
-    assert walker._classify_cause is json_io._classify_cause  # attempt_heal no longer uses it (its text heal is json_io's)
-
-
-def test_json_io_does_not_import_attempt_heal():
-    tree = ast.parse(Path(json_io.__file__).read_text(encoding="utf-8"))
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module)
-        elif isinstance(node, ast.Import):
-            imported.update(alias.name for alias in node.names)
-    assert "brain.health.attempt_heal" not in imported
+    assert walker._classify_cause is json_io._classify_cause
 
 
 def _file(tmp_path, content: bytes, age_s: float, monkeypatch) -> Path:
