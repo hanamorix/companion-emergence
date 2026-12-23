@@ -10,12 +10,14 @@ import builtins
 import contextlib
 import io
 import json
+import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from brain.emotion import nudge_scale_fix
 from brain.engines.consolidation import Decision, UnusableClassifierReply, run_consolidation
 from brain.health import unreadable
 from brain.health.jsonl_nul_repair import run_jsonl_nul_repair
@@ -397,6 +399,68 @@ def test_an_entry_that_cannot_be_set_aside_waits_alone_and_the_ones_behind_it_ar
     (line,) = quarantine.read_text().splitlines()
     assert ("bravo boats" if kind == "memory" else row.id) in line
     assert _stored(store).count("cedar cones") == 1 and not queue.processing_path.exists()
+
+
+def _making(feelings: dict[str, float]) -> Memory:
+    return Memory.create_new(content="a small song", memory_type="making", domain="interior", emotions=feelings)
+
+
+@pytest.mark.parametrize(
+    ("feelings", "steps", "expected"),
+    [
+        ({"pride": 0.12, "tenderness": 0.08}, "aside fix claim claim", {"pride": 1.2, "tenderness": 0.8}),
+        ({"pride": 0.12, "tenderness": 0.08}, "lock fix unlock claim claim", {"pride": 1.2, "tenderness": 0.8}),
+        ({"pride": 0.22}, "fix claim claim", {"pride": 2.2}),
+        ({"tenderness": 0.08}, "fix claim claim", {"tenderness": 0.8}),
+        ({"tenderness": 0.8}, "fix claim", {"tenderness": 0.8}),
+        ({"pride": 0.12}, "claim", {"pride": 0.12}),
+        ({}, "fix claim claim", {}),
+    ],
+    ids=[
+        "set-aside file that reads again",
+        "live file that reads again",
+        "second claim",
+        "one feeling of 0.08",
+        "at the limit",
+        "claim before the fix has run",
+        "no feelings",
+    ],
+)
+def test_a_waiting_making_is_scaled_exactly_once(persona, store, faults, feelings, steps, expected):
+    queue = PendingQueue(persona)
+    queue.enqueue(_making(feelings), source="maker")
+    entry = None
+    for step in steps.split():
+        if step == "aside":
+            queue.path.replace(leftover_path(queue.path, "20261201T000000Z-aaaa"))
+        elif step == "lock":
+            faults.lock(queue.path)
+        elif step == "unlock":
+            faults.clear()
+        elif step == "fix":
+            nudge_scale_fix.scale_up_small_feelings(persona)
+        else:
+            (entry,) = queue.claim(store).entries  # never settled: the next claim takes it again
+
+    assert entry["emotions"] == pytest.approx(expected)
+    assert entry["score"] == pytest.approx(sum(expected.values()))
+
+
+def test_the_gate_promotes_a_making_the_start_up_fix_skipped_at_its_new_size(persona, store, faults, caplog):
+    caplog.set_level(logging.INFO, logger="brain.memory.pending")
+    queue = PendingQueue(persona)
+    making = _making({"pride": 0.12})
+    queue.enqueue(making, source="maker")
+    faults.lock(queue.path)
+    nudge_scale_fix.scale_up_small_feelings(persona)
+    faults.clear()
+
+    _gate(store, persona)
+
+    (row,) = store.list_by_type("making")
+    assert row._stored_emotions == pytest.approx({"pride": 1.2}) and row._stored_score == pytest.approx(1.2)
+    (line,) = [r.getMessage() for r in caplog.records if "claimed candidate" in r.getMessage()]
+    assert making.id in line
 
 
 def test_the_damaged_line_pass_leaves_a_set_aside_file_alone(persona):

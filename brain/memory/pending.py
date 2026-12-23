@@ -112,6 +112,46 @@ SALIENCE_ELIGIBLE_TYPES: frozenset[str] = frozenset(
 # The one type of the x10 fix (`dev_constants.NUDGE_SCALE_FIX_MEMORY_TYPES`) that waits in this queue: `initiate_outbound` is a
 # gate-bypass type and `kindled_peer` rows are written straight to the database, so only a `making` can be a candidate.
 _X10_QUEUED_TYPE = "making"
+# Waiting entries `claim` asked `_scaled_candidate` about and got no scaled entry back for: not asked again in this process, so
+# its warning does not come back at every run.
+_REFUSED_AT_CLAIM: set[str] = set()
+
+
+def _queue_limit() -> float:
+    """A waiting `making` whose largest feeling is below this is still on the old scale: the smallest value the maker gives,
+    multiplied by the fix's factor. One already multiplied, or made on the 0-10 scale, is never below it."""
+    from brain.maker.wiring import smallest_making_value
+
+    return smallest_making_value() * dev_constants.NUDGE_SCALE_FIX_FACTOR
+
+
+def _scale_at_claim(entries: list[dict]) -> tuple[list[dict], set[str]]:
+    """`entries` with every `making` still on the old scale multiplied, and the claim ids of those.
+
+    For the makings the start-up step could not reach (a file it could not read or rewrite, one set aside before it). It goes
+    with the other leftovers of the change of scale (issue 388). An entry whose feelings the multiply does not change (none, or
+    all zero) is left as it was, so its score is not multiplied again at each claim.
+
+    Accepted edge (P4): a largest feeling above 0 and below a tenth of `_queue_limit` would be multiplied again at the next
+    claim. No code writes one.
+    """
+    factor = dev_constants.NUDGE_SCALE_FIX_FACTOR
+    limit = _queue_limit()
+    out: list[dict] = []
+    multiplied: set[str] = set()
+    for entry in entries:
+        emotions = entry.get("emotions", {})
+        if entry.get("memory_type") == _X10_QUEUED_TYPE and not has_feeling_at_or_above(emotions, limit):
+            seen = repr((entry.get("id"), emotions, entry.get("score"), entry.get("metadata")))
+            if seen not in _REFUSED_AT_CLAIM:
+                scaled = _scaled_candidate(entry, factor, limit)
+                if scaled is None:
+                    _REFUSED_AT_CLAIM.add(seen)
+                elif scaled["emotions"] != emotions:
+                    entry = scaled
+                    multiplied.add(entry["_claim_id"])
+        out.append(entry)
+    return out, multiplied
 
 
 def _scaled_candidate(entry: dict, factor: float, threshold: float) -> dict | None:
@@ -310,7 +350,7 @@ class PendingQueue:
         return rows
 
 
-    def claim(self) -> ClaimedBatch:
+    def claim(self, store: MemoryStore | None = None) -> ClaimedBatch:
         """Take the whole queue for processing, crash-safely (#459).
 
         ``drain`` empties the queue BEFORE any item is processed, so a kill, or an exception, during the slow per-item work
@@ -331,6 +371,10 @@ class PendingQueue:
         before changing either (a returned batch with nothing in it would be closed, which deletes both). If only the queue file
         cannot be moved, it is left untouched and the run goes on with the rest. A leftover that reads is taken in and deleted
         after the processing file holds its entries.
+
+        Once the x10 fix's start-up step has begun its queue part, a `making` still on the old small scale is multiplied here,
+        before the processing file is written (`_scale_at_claim`); `store` is the persona's open `MemoryStore`, which holds
+        that progress. With no `store` nothing is multiplied: the gate passes its own.
 
         Accepted edge (#838 2.3, P4): an entry of a set-aside file that was already promoted before is caught only by the exact
         text check and the judge; a row with the same id does not stop the run (the gate's saved-row check).
@@ -385,6 +429,14 @@ class PendingQueue:
                     write_jsonl(self.path, [], fsync=False)
                 self._delete_leftovers([files for files, _ in aside])
                 return ClaimedBatch(self, [])
+            multiplied: set[str] = set()
+            if store is not None and any(e.get("memory_type") == _X10_QUEUED_TYPE for e in entries):
+                from brain.emotion.write_scale import writes_engine_scale
+
+                # Asked inside the lock: the start-up step records its progress under it. A claim before that would hand a
+                # multiplied entry to a database whose rows the fix has still to multiply.
+                if writes_engine_scale(self.persona_dir, store, cut=dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED):
+                    entries, multiplied = _scale_at_claim(entries)  # goes with issue 388
             write_jsonl(self.processing_path, entries, nonfinite="null")  # durable BEFORE the queue is emptied
             write_jsonl(self.settled_path, [], fsync=False)
             if queued or queue_damaged:
@@ -394,6 +446,12 @@ class PendingQueue:
             if len(here) < len(entries):
                 entries = here
                 write_jsonl(self.processing_path, entries, nonfinite="null")
+        ids = [str(e.get("id")) for e in entries if e["_claim_id"] in multiplied]
+        if ids:
+            logger.info(
+                "pending queue: multiplied by %s the feelings of %d claimed candidate(s) still on the old scale (ids: %s)",
+                dev_constants.NUDGE_SCALE_FIX_FACTOR, len(ids), ", ".join(ids),
+            )
         return ClaimedBatch(self, entries)
 
     def _finish_pairs(self) -> None:
@@ -461,9 +519,10 @@ class PendingQueue:
         (the one `enqueue` and `claim` take), so the queue keeps one writer. `store` is the persona's open `MemoryStore`: the
         fix's progress note lives in its database (`MemoryStore.x10_progress`, read and written only through its methods).
 
-        An entry is selected when its type is `making` and the largest of its emotion values is below the threshold (the peak is
-        not carried in an entry, so it is computed here; an empty or absent emotions mapping counts as 0 and is selected, as is a
-        database row with no feelings). The whole entry's emotions are held to 0.0 or more and multiplied, and its `score` if it
+        An entry is selected when its type is `making` and the largest of its emotion values is below `_queue_limit`, not below
+        1 as for the rows: `claim` tests again (for what this step could not reach), and an entry of one small feeling is still
+        below 1 once multiplied. The peak is not carried in an entry, so it is computed here; an empty or absent emotions mapping
+        counts as 0 and is selected, as is a database row with no feelings. The whole entry's emotions are held to 0.0 or more and multiplied, and its `score` if it
         carries one, as stored (`store.scaled_small_emotions` and `store.times_if_finite`: the shared rule of the database half). No marker is written (the owner
         ruled out per-entry markers, S77). An entry that cannot be multiplied safely (feelings or metadata that are not a
         mapping of numbers, a score that is not a number, NaN) is left unchanged and logged by its id; a line that cannot be
@@ -481,25 +540,23 @@ class PendingQueue:
            so a bridge and a command that start together cannot both multiply.
         4. Both files are read with `iter_jsonl_raw` and each file's new content is built in memory. A file that cannot be read
            is reported and left alone: nothing is renamed here (the next claim does that), so it does not stop the start-up.
-           Accepted edge (#838 2.3, P4): its entries are never scaled. A read fault met any other way raises: a start-up
-           failure with nothing changed, retried at the next start.
+           Its makings are multiplied when `claim` takes them; in a file that never reads again they stay as they are. A read
+           fault met any other way raises: a start-up failure with nothing changed, retried at the next start.
         5. The number is set to started (`MemoryStore.set_x10_progress`). A failure raises with nothing written.
         6. Each file with at least one selected entry is rewritten once with `write_jsonl_bytes` (the shared writer's atomic
            replace; a line that could not be parsed is kept byte for byte). A file that is missing, empty or has nothing selected
            is not created or rewritten. A failed write is logged (P9b) and start-up goes on.
         7. The lock is released.
 
-        The number is set before any file is rewritten, so 2 means "queue step started", not "queue done". Accepted edges (P4):
-        a crash or a failed write after the number is set leaves that file's selected entries at the old, faint scale, never
-        multiplied twice (the alternative order, rewrite first and record after, would multiply a rewritten file again at the
-        retry); and, as for the database half (owner S77), an entry or row written by something else while the app is down
-        between the steps of a start-up is missed.
+        The number is set before any file is rewritten, so 2 means "queue step started", not "queue done". This step is not
+        run again: what a crash or a failed write after the number is set leaves at the old scale, and a `making` queued by
+        something else after the files were read, is multiplied when `claim` takes it.
 
         The lock (`file_lock`) waits without a timeout, so a stuck holder delays start-up: existing behaviour of every queue
         writer, unchanged here.
         """
         factor = dev_constants.NUDGE_SCALE_FIX_FACTOR
-        threshold = dev_constants.NUDGE_SCALE_FIX_THRESHOLD
+        threshold = _queue_limit()
         started = dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED
         files = (self.path, self.processing_path)
         if all(file_ops.stat_path(p) is None for p in files):
@@ -517,7 +574,7 @@ class PendingQueue:
                     readable.append(path)
                 else:
                     report_io_fault(self.persona_dir, path, fault)
-                    logger.warning("x10 fix: %s cannot be read; its candidates stay at the old scale", path.name)
+                    logger.warning("x10 fix: %s cannot be read; its candidates are multiplied when the gate claims them", path.name)
             prepared = [(path, *self._scaled_x10_content(path, factor, threshold)) for path in readable]
             store.set_x10_progress(started)  # raises before any file is written
             for path, data, ids in prepared:
@@ -527,7 +584,7 @@ class PendingQueue:
                     write_jsonl_bytes(path, data)  # atomic and durable: the file is the old one or the new one
                 except OSError as exc:  # the writer's one failure (its other error, a missing final newline, cannot happen: every line ends with one)
                     logger.warning(
-                        "x10 fix: could not rewrite %s (%s: %s); its %d selected candidate(s) stay at the old scale and will not be retried (ids: %s)",
+                        "x10 fix: could not rewrite %s (%s: %s); its %d selected candidate(s) stay at the old scale until the gate claims them (ids: %s)",
                         path.name, type(exc).__name__, exc, len(ids), ", ".join(ids),
                     )
                     continue

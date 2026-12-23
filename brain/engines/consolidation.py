@@ -348,7 +348,7 @@ def _run_locked(
     pending = PendingQueue(persona_dir)
     # Claimed, not drained: the batch stays in a processing file until each item is settled, so an exception or a kill
     # during the slow per-item work below cannot lose it (#459).
-    claim = pending.claim()
+    claim = pending.claim(store)
     batch = claim.entries
 
     # Change 3: split out existing-memory re-appraise items BEFORE the normal

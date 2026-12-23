@@ -29,11 +29,12 @@ Dev personas made by the marker build that never left the branch (rows marked, n
 test data to recreate.
 
 Accepted edges (the commit that adds this file names them):
-- Owner S77 (P4): a row or queue entry written by something else while the app is down between the steps of a start-up is
-  missed (a row written after the database step, an entry appended after the queue step read its files).
-- Owner S84 (P4): the number 2 is set before the queue files are rewritten, so a crash or a failed write after it leaves that
-  file's selected entries at the old, faint scale, never multiplied twice (the other order would multiply a rewritten file
-  again at the retry). A failed write is logged and start-up goes on; it is not retried.
+- Owner S77 (P4): a row written by something else while the app is down after the database step of a start-up is missed.
+- Owner S84 (P4): the number 2 is set before the queue files are rewritten (the other order would multiply a rewritten file
+  again at the retry), and the queue half is not run again. What it did not reach (a crash or a failed write after the number,
+  a file it could not read, one set aside before it, an entry queued after it read the files) is multiplied when the gate
+  claims it (`PendingQueue.claim`, Planning B25 of #838), where a `making` is still told by its value: its largest feeling is
+  below the maker's smallest value times the factor. An entry in a file that never reads again stays as it is.
 - E5 (owner 2026-10-21): a row whose strongest value is below 1 only because it faded there, not because it was written small,
   is multiplied once. One odd day for the kindled, then it sinks back.
 - E6: a feeling the old decay pass deleted at 0.01 stays deleted; multiplying the rest does not bring it back.
@@ -44,10 +45,10 @@ Accepted edges (the commit that adds this file names them):
   not switched and the start-up goes on to the first rebuild, which records a later `switch_over_at`. This fix multiplies nothing
   on that re-run: its progress note in `memories.db` is already 2.
 - The fix runs outside the engine lock, before the first rebuild takes it. A writer that has not been updated (another process
-  on old code) can write a small row, or queue a small candidate, after the fix and before the state records the switch-over.
-  If this start goes on to record it, that row stays small: the fix has no cutoff date and no second pass after the switch-over.
-  (If the start fails before the number reaches 1 for the rows, or before it reaches 2 for the queue, the next start catches
-  it; after that it does not.)
+  on old code) can write a small row after the fix and before the state records the switch-over. If this start goes on to
+  record it, that row stays small: the fix has no cutoff date and no second pass after the switch-over. (If the start fails
+  before the number reaches 1 for the rows, the next start catches it; after that it does not.) A small candidate queued then
+  is multiplied at the claim.
 - A candidate that an old-code process has already claimed into memory (the gate's batch, read before the fix and promoted after
   it) is promoted at its old size, the same window. An old-code process that finishes its batch while the queue half runs can
   delete the processing file (`ClaimedBatch.close` takes no queue lock) after the fix has read it; the fix's rewrite then puts

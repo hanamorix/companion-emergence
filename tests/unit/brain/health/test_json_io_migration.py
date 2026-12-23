@@ -173,7 +173,7 @@ def test_bc15_an_append_between_a_rewriters_read_and_replace_is_not_lost(tmp_pat
         )
     target = emit.read_candidates(tmp_path)[0].candidate_id
     started, finish = threading.Event(), threading.Event()
-    real = emit.iter_jsonl
+    real = emit.iter_jsonl_raw
 
     def slow_read(path, **kwargs):
         out = list(real(path, **kwargs))
@@ -182,7 +182,7 @@ def test_bc15_an_append_between_a_rewriters_read_and_replace_is_not_lost(tmp_pat
             finish.wait()
         return out
 
-    emit.iter_jsonl = slow_read
+    emit.iter_jsonl_raw = slow_read
     threads: list[threading.Thread] = []
     try:
         remover = threading.Thread(target=emit.remove_candidate, args=(tmp_path, target))
@@ -202,7 +202,7 @@ def test_bc15_an_append_between_a_rewriters_read_and_replace_is_not_lost(tmp_pat
     finally:
         finish.set()  # whatever assert ended the test early, no thread stays parked on the gate
         finish_threads(*threads)
-        emit.iter_jsonl = real
+        emit.iter_jsonl_raw = real
     kept = emit.read_candidates(tmp_path)
     assert "late" in {c.source_id for c in kept} and target not in {c.candidate_id for c in kept}
 

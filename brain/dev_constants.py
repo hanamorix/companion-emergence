@@ -201,9 +201,10 @@ BACKUP_COPIES: int = 3
 # the one-time fix (`brain/emotion/nudge_scale_fix.py`) multiplies the feelings, the score and the
 # peak of those rows by the factor, but only for a row whose stored peak and every stored feeling are below the threshold (a
 # row with any value of 1 or more is not multiplied; a negative value is held to 0.0 first). It also multiplies the `making`
-# candidates still waiting in the pending queue the same way. No row or candidate carries a marker: the fix's progress is one
-# number in `memories.db`'s `PRAGMA user_version` (rows done, then queue step started), so a start-up that fails part way
-# and is run again never multiplies twice. The list comes from a survey of every
+# candidates still waiting in the pending queue, where the limit is not the threshold but the maker's smallest value times the
+# factor (`brain.memory.pending`), and where the gate's claim tests them again. No row or candidate carries a marker: the
+# fix's progress is one number in `memories.db`'s `PRAGMA user_version` (rows done, then queue step started), so a start-up
+# that fails part way and is run again never multiplies twice. The list comes from a survey of every
 # writer of feelings in `brain/`; `tests/unit/brain/emotion/test_nudge_scale_types.py` drives each known writer against it.
 # They are separate named constants on purpose: the factor is the scale change itself, not the engine's value cap
 # (`EMOTION_VALUE_CAP`); "below 1" is the owner's rule for what counts as a small row; the two progress numbers are a stored

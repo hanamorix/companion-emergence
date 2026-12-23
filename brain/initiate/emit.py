@@ -23,6 +23,8 @@ from brain.health.json_io import (
     keep_lines_aside,
     write_jsonl,
 )
+from brain.health.jsonl_nul_repair import decide_lines
+from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
 from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import move_queue_aside, queue_leftovers
 from brain.initiate.schemas import (
@@ -33,6 +35,7 @@ from brain.initiate.schemas import (
     SemanticContext,
     make_candidate_id,
 )
+from brain.utils.damaged_files import is_fail_closed_jsonl
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, stat_path
 
@@ -242,19 +245,26 @@ def remove_candidate(persona_dir: Path, candidate_id: str) -> bool:
 
     Rewrites the queue file without the target row, every other row as it was read. False, with the fault reported, when the
     queue cannot be read, locked or rewritten, or the entry or the file is no longer there: the caller then sends nothing
-    (#838 B24).
-
-    Side effect: damaged lines already in the queue are dropped during the rewrite. iter_jsonl warns on each at read time.
+    (#838 B24). Damaged lines the rewrite would drop or replace are kept aside first (#838 4.1), as the JSONL pass handles
+    them (``decide_lines``); if that fails nothing is rewritten.
     """
     queue = persona_dir / "initiate_candidates.jsonl"
     try:
         # The file lock makes read-and-rewrite one step against emit_initiate_candidate's append: an append
         # landing between the read and the replace used to be lost.
         with file_lock(queue):
-            rows = list(iter_jsonl(queue, recover=Recovery.RAISE))
+            lines = iter_jsonl_raw(queue, recover=Recovery.RAISE, bad_lines=True)
+            plan = decide_lines([(text, row is not None) for text, row in lines], is_fail_closed_jsonl((queue.name,)))
+            rows = []
+            for text in plan.out:
+                verdict = classify_line(text)
+                if verdict.data is None:  # #646: a line left in place stops the rewrite, which would drop it
+                    raise UnloadableJsonlLineError(None, verdict.reason or "", queue)
+                rows.append(verdict.data)
             surviving = [row for row in rows if row.get("candidate_id") != candidate_id]
             if len(surviving) == len(rows):
                 raise OSError(f"the entry is no longer in {queue.name}")
+            keep_lines_aside(queue, persona_dir, plan.kept)
             write_jsonl(queue, surviving, nonfinite="null")  # synced: a power cut must not bring a sent entry back
     except OSError as exc:  # json-io: ok -- B24: reported; the caller sends nothing
         logger.warning("initiate queue: entry %s was not taken out: %s", candidate_id, exc)

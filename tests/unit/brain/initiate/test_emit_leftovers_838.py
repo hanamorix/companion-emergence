@@ -209,3 +209,28 @@ def test_a_record_that_is_no_candidate_is_kept_aside_and_the_others_are_sent(tmp
     assert _leftovers(tmp_path) == []
     (kept,) = (tmp_path / "damaged_files").rglob("initiate_candidates.damaged.jsonl")
     assert len(kept.read_text().splitlines()) == 3
+
+
+@pytest.mark.parametrize("keeping", ["works", "fails"])
+def test_taking_an_entry_out_keeps_a_damaged_line_aside_first(tmp_path, monkeypatch, keeping):
+    _emit(tmp_path, "a")
+    _emit(tmp_path, "b")
+    with _queue(tmp_path).open("a", encoding="utf-8") as fh:
+        fh.write("not json\n")
+    before = _queue(tmp_path).read_bytes()
+    taken, stays = read_candidates(tmp_path)
+    if keeping == "fails":
+
+        def refused(*_args, **_kwargs):
+            raise PermissionError(13, "held")
+
+        monkeypatch.setattr(emit, "keep_lines_aside", refused)
+
+    out = emit.remove_candidate(tmp_path, taken.candidate_id)
+
+    kept = list((tmp_path / "damaged_files").rglob("initiate_candidates.damaged.jsonl"))
+    if keeping == "fails":
+        assert not out and _queue(tmp_path).read_bytes() == before and kept == []
+    else:
+        assert out and [c.candidate_id for c in read_candidates(tmp_path)] == [stays.candidate_id]
+        assert [json.loads(line)["raw"] for line in kept[0].read_text().splitlines()] == ["not json"]
