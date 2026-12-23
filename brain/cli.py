@@ -32,6 +32,7 @@ from brain.engines.reflex import ReflexEngine
 from brain.engines.research import ResearchEngine
 from brain.health import question_notice
 from brain.health.alarm import compute_pending_alarms
+from brain.health.anomaly import BrainIntegrityError
 from brain.health.json_io import (
     DamagedRead,
     DryRunReads,
@@ -108,7 +109,9 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
     # wording: owner, end of build
     for found in damaged:
         label = _damaged_label(found, persona_dir)
-        if found.state == "unreadable" and found.copy is not None:
+        if found.state == "lost_changes":
+            print(f"{label}: has lost saved changes (damaged); not repaired.", file=sys.stderr)
+        elif found.state == "unreadable" and found.copy is not None:
             print(f"{label}: could not be read, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
         elif found.state == "unreadable":
             print(f"{label}: could not be read; not repaired.", file=sys.stderr)
@@ -133,6 +136,8 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path) -> None:
         label = _damaged_label(found, persona_dir)
         if isinstance(result, OSError):
             print(f"{label}: could not be repaired ({result}).", file=sys.stderr)  # wording: owner, end of build
+        elif found.state == "lost_changes":
+            print(f"{label}: the repair has been started.", file=sys.stderr)  # wording: owner, end of build
         else:
             print(f"{label}: repaired.", file=sys.stderr)  # wording: owner, end of build
 
@@ -148,8 +153,15 @@ def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[ar
             return handler(args)
         persona_dir = get_persona_dir(args.persona)
         args.dry_reads = DryRunReads(persona_dir)
-        with question_notice.muted():  # a dry run writes nothing, so it notes no unreadable file either
-            code = handler(args)
+        try:
+            with question_notice.muted():  # a dry run writes nothing, so it notes no unreadable file either
+                code = handler(args)
+        except BrainIntegrityError as exc:
+            # A database that lost changes refuses its open (#838 spec 8.6); the dry run still reports it and offers the repair.
+            if not any(found.state == "lost_changes" for found in args.dry_reads.damaged):
+                raise
+            print(str(exc), file=sys.stderr)
+            code = 1
         offer_dry_run_repairs(args.dry_reads, persona_dir)
         return code
 
@@ -1150,7 +1162,7 @@ def _dream_handler(args: argparse.Namespace) -> int:
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
         if refused is not None:
             return refused
-        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db")
+        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db", dry_reads=reads)
         soul_store = SoulStore(str(persona_dir / "crystallizations.db"))
         try:
             provider = get_provider(provider_name)
@@ -1265,7 +1277,7 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
         if refused is not None:
             return refused
-        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db")
+        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db", dry_reads=reads)
         try:
             provider = get_provider(provider_name)
             engine = HeartbeatEngine(

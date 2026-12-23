@@ -5,7 +5,10 @@ In order: wait until nothing uses the databases (no command's run record, a free
 exit and ending every command with a run record, the finder and its parents included, for as long as it waits; take the start
 lock without waiting and hold it to the end; let this process open past the damage note; restore each database the note names
 from its verified hourly copy, through temp files, keeping the damaged set in ``damaged_files/``; remove the note LAST; release
-the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged. While the note
+the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged, and the
+changes logged after the copy are replayed onto the temp files (`sqlite_open.replay_change_log`). When the replay cannot run in
+full the copies go back as they are, the loss is reported and the pair's logs are moved aside, so that the next open makes new
+ones that agree with the restored counters. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
 next open that finds no repair running spawns a new one, which starts over from the copies. A copy is only ever read.
 
@@ -16,20 +19,17 @@ asks whether all that it will move aside can be moved; behind a folder that is a
 cannot, and then nothing of that database changes, the note says "cannot be read or fixed" with the folder, and the repair ends
 (the next start or first open tries again).
 
-This step restores the copy alone: :func:`_replay` is where the changes logged after the copy go in. Until then a restored
-pair's change logs are kept aside with the damaged files, so that the next open makes new ones that agree with the restored
-counters.
-
-The temp files (``<name>.restore.tmp``) are made by the attempt and consumed by its renames. No failure removes them: a temp
-that is left says that its group's swap is not known to be complete, which is how a note that can no longer be read is rebuilt.
+The temp files (``<name>.restore.tmp``) are made by the attempt and consumed by its renames. No failure removes them (only a
+folder in the way of a change log does, before anything is swapped): a temp that is left says that its group's swap is not known
+to be complete, which is how a note that can no longer be read is rebuilt.
 
 Accepted edges (#838 step 24, P4):
 - a repair killed after the note is removed and before the bridge is up leaves the app stopped until it is started again;
 - a second repair process spawned while the first was still waiting keeps waiting until the note is gone;
 - a note that names several groups restores the good ones again at each attempt made while another one stays (no verified
   copy, or a folder in the way), and keeps another set of files each time;
-- a repair killed after both renames and before the logs are kept aside, together with a note that no longer parses, leaves the
-  old logs, and the next open reports the database as behind its log once;
+- a repair that replayed nothing, killed after both renames and before the logs are kept aside, together with a note that no
+  longer parses, leaves the old logs, and the next open finds the database behind its log and repairs it once more;
 - a process whose run record could not be written is neither ended nor waited for (S39).
 
 Accepted edges of ending the commands (build answer B35, P4):
@@ -45,9 +45,8 @@ Accepted edges of a link (build answer B35, P4; the app makes none):
 - when ``damaged_files/`` itself is a link to another disk, a repair that has side files or a change log to move fails and is
   tried again;
 - a single database FILE that is a link is repaired: the damaged content is kept aside, the link becomes a plain file and the
-  outside file is left as it was (the exception to S177: the app cannot run without the database);
-- with a linked ``change_log/`` and a copy of the pair that then fails its check, the folder is named first; the missing
-  verified copy shows once the folder is back.
+  outside file is left as it was (the exception to S177: the app cannot run without the database). A linked member of the pair
+  is restored like that when the other member is the damaged one.
 
 Accepted edge of the restart (build answer B35, P4): a stop the user gives while no bridge runs is not seen by the retries, so
 the app can still come up by itself.
@@ -55,6 +54,7 @@ the app can still come up by itself.
 
 from __future__ import annotations
 
+import errno
 import logging
 import shutil
 import sqlite3
@@ -71,24 +71,31 @@ from brain.health import damage_note, integrity_retry
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
 from brain.health.json_io import JsonFileError, Recovery, read_json
 from brain.health.report import report_anomaly, report_io_fault
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.store import MemoryStore
 from brain.utils.atomic_write import fsync_dir
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, replace_file, stat_path
+from brain.utils.file_ops import delete_file, is_writable, replace_file, stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     DatabaseFile,
+    OpenProfile,
+    ReplayImpossibleError,
     _change_log_path,
     check_database_file,
     copy_database,
     database_copy_path,
     database_file_state,
     end_put_back_refusal,
+    is_replay_retryable,
     mark_repair_process,
     move_database_aside,
     open_copy_source,
     open_store_connection,
+    readable_counter,
     remove_database_files,
+    replay_change_log,
     set_change_log_aside,
     stored_counter,
     strict_wal_profile,
@@ -102,6 +109,10 @@ _TEMP_SUFFIX = ".restore.tmp"  # ends in neither .db nor .db.bak1, so the walk o
 
 class _NoVerifiedCopyError(Exception):
     """A group has no copy that can be restored: nothing of it is swapped."""
+
+
+class _FolderInTheWayError(Exception):
+    """A change log that would have to be moved aside is behind a folder that is a link; the error is that folder."""
 
 
 def run_repair(persona_dir: Path, *, sleep: Callable[[float], None] = time.sleep) -> None:
@@ -179,22 +190,25 @@ def _attempt(persona_dir: Path, stamp: str) -> bool:
     groups += [[name] for name in names if name not in PAIR_DATABASES]
     without_copy, in_the_way = [], set()
     for group in groups:
-        folder = _folder_in_the_way(persona_dir, group)  # before anything of the group is changed
+        # before anything of the group is changed
+        folder = _folder_in_the_way(persona_dir, [persona_dir / name for name in group])
+        if folder is None:
+            damage_note.set_state(persona_dir, "restoring")
+            try:
+                _restore(persona_dir, group, stamp)
+            except _FolderInTheWayError as exc:  # a change log that would have to be moved
+                folder = str(exc)
+            except _NoVerifiedCopyError as exc:
+                without_copy += group
+                logger.error("repair: %s of %s is left as it is: %s", ", ".join(group), persona_dir.name, exc)
+                for name in group:
+                    detail = f"there is no verified copy to restore it from: {exc}"  # wording: owner, end of build
+                    _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
         if folder is not None:
             in_the_way.add(folder)
             logger.error("repair: %s of %s is left as it is: %s is a link", ", ".join(group), persona_dir.name, folder)
             for name in group:
                 detail = f"the folder {folder} is a link to a place outside the kindled's folder"  # wording: owner, end of build
-                _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
-            continue
-        damage_note.set_state(persona_dir, "restoring")
-        try:
-            _restore(persona_dir, group, stamp)
-        except _NoVerifiedCopyError as exc:
-            without_copy += group
-            logger.error("repair: %s of %s is left as it is: %s", ", ".join(group), persona_dir.name, exc)
-            for name in group:
-                detail = f"there is no verified copy to restore it from: {exc}"  # wording: owner, end of build
                 _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
     if in_the_way:  # the user has to act: this state says so, over a missing copy of another database
         damage_note.set_folders_in_the_way(persona_dir, sorted(in_the_way))
@@ -252,18 +266,9 @@ def _temp(db: Path) -> Path:
     return db.with_name(db.name + _TEMP_SUFFIX)
 
 
-def _folder_in_the_way(persona_dir: Path, names: list[str]) -> str | None:
-    """The folder (persona-relative) that keeps something this repair will move aside from being kept aside, or None (spec 8.7,
-    5.1). Asked of each database (its side files share its folder) and, when a copy of both of the pair is there to restore, of
-    each change log there is: with no copy no log is moved."""
-    databases = [persona_dir / name for name in names]
-    paths = list(databases)
-    if names == list(PAIR_DATABASES) and all(stat_path(database_copy_path(db)) is not None for db in databases):
-        paths += [
-            log
-            for log in map(_change_log_path, databases)
-            if any(stat_path(log.with_name(log.name + s)) is not None for s in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES))
-        ]
+def _folder_in_the_way(persona_dir: Path, paths: list[Path]) -> str | None:
+    """The folder (persona-relative) that keeps one of ``paths``, which this repair will move aside, from being kept aside, or
+    None (spec 8.7, 5.1). Asked of each database (its side files share its folder) and of each change log that is to be moved."""
     for path in paths:
         if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
             return path.parent.relative_to(persona_dir).as_posix()
@@ -278,7 +283,19 @@ def _restore(persona_dir: Path, names: list[str], stamp: str, action: AnomalyAct
     that links out of the persona folder it fails and is tried again at the next maintenance pass, the app on."""
     databases = [persona_dir / name for name in names]
     temps, record = _verified_temps(persona_dir, databases)
-    replayed = _replay(persona_dir, temps)
+    pair = names == list(PAIR_DATABASES)
+    lost = _replay(databases, temps) if pair else None  # why the logged changes could not be replayed
+    logs: list[Path] = []  # to be moved aside below
+    if lost is not None:
+        temps, record = _verified_temps(persona_dir, databases)  # the copies as they are: nothing half replayed
+        logs = _logs_there(databases)
+        folder = _folder_in_the_way(persona_dir, logs)
+        if folder is not None:
+            for temp in temps:  # nothing of the group is swapped
+                remove_database_files(temp)
+            raise _FolderInTheWayError(folder)
+        if logs and not is_writable(logs[0].parent):  # found now, so that no attempt swaps and then cannot move them
+            raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
     for db in databases:  # every damaged file is kept aside before the first rename, so a failure here swaps nothing
         present = stat_path(db) is not None
         if move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp) is None and present:
@@ -289,16 +306,34 @@ def _restore(persona_dir: Path, names: list[str], stamp: str, action: AnomalyAct
                 raise OSError(f"{db.name}{suffix} could not be moved aside")
     for db, temp in zip(databases, temps, strict=True):  # memories first, then hebbian
         replace_file(temp, db)  # atomic-write: ok -- publishes a checked copy over the damaged database by rename
-    if not replayed and names == list(PAIR_DATABASES):
-        for db in databases:
-            set_change_log_aside(db, persona_dir, stamp)
     for name, db in zip(names, databases, strict=True):
         # The pair's copy time is the record's (spec 8.3); another database has no record, only its copy's own time.
         copied = record.get(name, {}).get("copied_at") or iso_utc(
             datetime.fromtimestamp(stat_path(database_copy_path(db)).mtime_ns / 1e9, UTC)
         )
-        usual: AnomalyAction = "restored_without_replay" if names == list(PAIR_DATABASES) else "database_restored"
-        _report(persona_dir, name, action or usual, f"restored from the copy of {copied}")  # wording: owner, end of build
+        usual: AnomalyAction = "database_restored" if lost is None else "restored_without_replay"
+        detail = f"restored from the copy of {copied}"  # wording: owner, end of build
+        if lost is not None:
+            detail += f"; the changes made after it could not be replayed: {lost}"  # wording: owner, end of build
+        _report(persona_dir, name, action or usual, detail)
+    if lost is not None:
+        # The old log's numbers would be ahead of the restored counter, which the next open would call damage (spec 8.7): the log
+        # is made anew, after the loss is reported and before the note goes.
+        # Accepted edge (P4): a repair killed between the swap and here runs again from the copy. What showed the loss can be
+        # gone then (the damaged file's counter): the recorded changes are replayed and the loss is not reported again.
+        if logs:
+            for db in databases:
+                set_change_log_aside(db, persona_dir, stamp)
+            fsync_dir(logs[0].parent)
+
+
+def _logs_there(databases: list[Path]) -> list[Path]:
+    """The change logs of ``databases`` that have a file; none when a file stands where their folder belongs."""
+    logs = [_change_log_path(db) for db in databases]
+    if not logs[0].parent.is_dir():
+        return []
+    suffixes = ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES)
+    return [log for log in logs if any(stat_path(log.with_name(log.name + s)) is not None for s in suffixes)]
 
 
 def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path], dict]:
@@ -346,10 +381,43 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
     return temps, record
 
 
-def _replay(persona_dir: Path, temps: list[Path]) -> bool:
-    """Where the changes logged after the copy are replayed onto the temp files (spec 8.7 step 3 (b)); True when they were.
-    This step replays nothing."""
-    return False
+def _replay(databases: list[Path], temps: list[Path]) -> str | None:
+    """Replay the changes logged after the copy onto the temp files of the pair (spec 8.7 step 3 (b)); None when they were, else
+    why not. Both or neither: each file's transaction is committed only once both have applied. The temps then pass the
+    integrity check again (step (c)). A held file, a full disk or a disk error raises: a failed attempt."""
+    counters = [readable_counter(db) for db in databases]
+    # each temp gets its store's own layout step first, so that a column or table a newer version added is there
+    setups = [MemoryStore.layout_setup(temps[0]), HebbianMatrix.layout_setup(temps[1])]
+    opened: list[sqlite3.Connection] = []
+    try:
+        for db, temp, setup, counter in zip(databases, temps, setups, counters, strict=True):
+            profile = OpenProfile(dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S, autocommit=True)  # records nothing
+            opened.append(
+                open_store_connection(temp, caller="replay", integrity_check=False, profile=profile, setup=setup)
+            )
+            replay_change_log(opened[-1], db, counter)
+        for conn in opened:
+            conn.commit()
+    except ReplayImpossibleError as exc:  # json-io: ok -- #838 spec 8.7: the restore reports the reason
+        return str(exc)
+    except sqlite3.Error as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; reported as above
+        if is_replay_retryable(exc):
+            raise
+        return f"the change log cannot be applied: {exc}"
+    finally:
+        for conn in opened:
+            conn.close()  # which rolls back what was not committed
+    for temp in temps:
+        for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
+            if stat_path(temp.with_name(temp.name + suffix)) is not None:
+                raise OSError(f"{temp.name}{suffix} was left after the replay")
+        try:
+            check_database_file(temp, caller="replay")
+        except BrainIntegrityError as exc:
+            if not integrity_retry.is_damage(exc):
+                raise
+            return f"{temp.name} failed its check after the replay"
+    return None
 
 
 def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *, failed: bool = False) -> None:

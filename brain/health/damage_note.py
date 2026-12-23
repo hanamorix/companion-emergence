@@ -60,7 +60,8 @@ def _there(path: Path) -> bool:
 
 
 def databases_to_note(relative: str) -> list[str]:
-    """The databases a note names for damage in ``relative``: the two of the pair are restored together (S14)."""
+    """The databases a note names for damage in ``relative``: the two of the pair are restored together (S14). The other member
+    is noted whether or not it is a link: the repair treats a linked database file as any other (build answer B35)."""
     return list(PAIR_DATABASES) if relative in PAIR_DATABASES else [relative]
 
 

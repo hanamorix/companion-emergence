@@ -313,8 +313,8 @@ def run_case(kind, target, integrity, tmp_path, monkeypatch, *, configure=None, 
     # store shares, so it is left out here (`test_change_log_838.py` covers it). So is a process's first-open check of a
     # persona database (`test_first_open_838.py`).
     monkeypatch.setattr(sqlite_open, "_is_covered", lambda path: False)
-    monkeypatch.setattr(sqlite_open, "_start_change_recording", lambda conn, db_path: None)
-    monkeypatch.setattr(sqlite_open, "_install_change_recording", lambda conn, db_path: None)
+    monkeypatch.setattr(sqlite_open, "_start_change_recording", lambda conn, db_path, **kwargs: None)
+    monkeypatch.setattr(sqlite_open, "_install_change_recording", lambda conn, db_path, **kwargs: None)
     monkeypatch.setattr(sqlite_open, "_schema_version", lambda conn: None)
     rec, conn, error = open_store(kind, path, integrity, getter)
     return rec, conn, error
