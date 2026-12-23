@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ensureBridgeRunning } from "../../appConfig";
 import { fetchPersonaState } from "../../bridge";
 import { Divider, WButton, WizardShell } from "../components";
+import { DamageNotice } from "../../components/DamageNotice";
 import { errString } from "../../lib/errString";
 
 interface Props {
@@ -162,6 +163,9 @@ export function StepReady({ step, totalSteps, persona, onDone, avatar, cliNotice
       {stages.map((s, i) => (
         <Row key={s.key} stage={s} last={i === stages.length - 1} />
       ))}
+
+      {/* #838: the start waits while a damaged database is repaired */}
+      <DamageNotice persona={persona} />
 
       {cliNotice !== null && (
         <>

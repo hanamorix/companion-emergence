@@ -33,6 +33,7 @@ import {
   shutdownBridge,
 } from "../bridge";
 import { ensureBridgeRunning } from "../appConfig";
+import { readDamageNote } from "../lib/damageNote";
 import { alongside, waitForHealth, type EngineProgressCallback } from "../lib/engineProgress";
 import { errString } from "../lib/errString";
 import { HEALTH_POLL_INTERVAL_MS, HEALTH_WAIT_MS, REQUEST_TIMEOUT_MS, STATUS_POLL_MS } from "../lib/requestTimeout";
@@ -407,6 +408,8 @@ async function forced(persona: string, skipHardExitRequest: boolean, start = tru
       // Review S8: the watched bridge is already gone and another one runs; nothing was killed.
       return start ? startFresh(persona) : true;
     }
+    // #838: Rust's own start failed on a damaged database: the normal start waits for the repair.
+    if (start && (await readDamageNote(persona))) return startFresh(persona);
     setShared({ errorDetail: errString(e) || FAILED_USER_MESSAGE });
     return false;
   }
@@ -430,12 +433,15 @@ async function awaitHealth(persona: string): Promise<boolean> {
     await pollHealth(persona, showEngineProgress);
     healthy = true;
   } catch {
-    setShared({ errorDetail: FAILED_USER_MESSAGE });
-    return false;
+    // #838: the service's start ends at once on a damaged database: then the normal start, which waits for the repair.
+    if (!(await readDamageNote(persona))) {
+      setShared({ errorDetail: FAILED_USER_MESSAGE });
+      return false;
+    }
   } finally {
     endEngineProgress(healthy);
   }
-  return true;
+  return healthy || startFresh(persona);
 }
 
 async function startFresh(persona: string): Promise<boolean> {

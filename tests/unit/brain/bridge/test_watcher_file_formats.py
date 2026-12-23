@@ -1,7 +1,7 @@
 """One golden fixture set for the watcher files and `status --json` (C48).
 
 tests/fixtures/bridge_watcher_files/ holds the progress record, the hard-exit request, the stop intent (pending and
-committed) and `nell supervisor status --json`. The Python writers' output must equal them; the Rust and TypeScript
+committed) and `nell supervisor status --json`; tests/fixtures/damage_note/ holds the damage note. The Python writers' output must equal them; the Rust and TypeScript
 readers parse the same files in CI. A format change is made here and in every reader together.
 """
 
@@ -15,6 +15,7 @@ import pytest
 from brain import process_identity
 from brain.bridge import daemon, shutdown_progress, state_file
 from brain.emotion import engine_files
+from brain.health import damage_note
 
 FIX = Path(__file__).resolve().parents[3] / "fixtures" / "bridge_watcher_files"
 TOKEN = "linux:0b9c2f4e-1111-2222-3333-444455556666:4242:123456"
@@ -22,6 +23,15 @@ TOKEN = "linux:0b9c2f4e-1111-2222-3333-444455556666:4242:123456"
 
 def _fixture(name: str) -> dict:
     return json.loads((FIX / name).read_text(encoding="utf-8"))
+
+
+def test_the_damage_note_the_app_reads_matches_the_fixture(tmp_path):
+    """The app's Rust reader reads tests/fixtures/damage_note/ (#838 spec 8.5); the file name and shape are the brain's."""
+    assert damage_note.write_note_once(tmp_path, ["memories.db", "hebbian.db"], "hourly copy")
+    written = damage_note.note_path(tmp_path)
+    rec = json.loads(written.read_text(encoding="utf-8"))
+    fixture = json.loads((FIX.parent / "damage_note" / written.name).read_text(encoding="utf-8"))
+    assert rec | {"found_at": fixture["found_at"]} == fixture
 
 
 def test_progress_record_matches_the_fixture(tmp_path):

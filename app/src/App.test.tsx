@@ -148,6 +148,7 @@ vi.mock("./hooks/useRestartBridge", async (importOriginal) => {
 });
 
 // ── Import App after all mocks are in place ───────────────────────────────────
+import { invoke } from "@tauri-apps/api/core";
 import App from "./App";
 import { NOTICE_ROLLED_BACK } from "./brainRecovery";
 
@@ -479,6 +480,44 @@ describe("App rebuild notice (HRF)", () => {
 
     const el = await screen.findByTestId("rebuild-notice");
     expect(within(el).queryAllByRole("button")).toHaveLength(0);
+  });
+});
+
+describe("App database repair notice (#838)", () => {
+  let noted = true;
+
+  beforeEach(() => {
+    noted = true;
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === "read_damage_note" && noted ? { databases: ["memories.db"] } : undefined,
+    );
+    readAppConfig.mockReset().mockResolvedValue(baseConfig("nell"));
+    writeAppConfig.mockReset().mockResolvedValue(undefined);
+    listPersonas.mockReset();
+    ensureBridgeCurrent.mockReset().mockResolvedValue("ok");
+    setAlwaysOnTop.mockReset().mockResolvedValue(undefined);
+    brainLoginStatus.mockReset().mockResolvedValue({ authorized: true });
+    fetchPersonaState.mockReset().mockRejectedValue(new Error("bridge down"));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.mocked(invoke).mockImplementation(async () => undefined);
+  });
+
+  it.each([
+    ["the launch screen", () => new Promise<undefined>(() => undefined)],
+    ["the main screen", async () => undefined],
+  ])("shows on %s while the note exists, and goes with it", async (_name, start) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ensureBridgeRunning.mockReset().mockImplementation(start);
+    render(<App />);
+    expect(await screen.findByTestId("damage-notice")).toHaveTextContent("memories.db");
+
+    noted = false;
+    await vi.advanceTimersByTimeAsync(6000);
+    await waitFor(() => expect(screen.queryByTestId("damage-notice")).toBeNull());
   });
 });
 

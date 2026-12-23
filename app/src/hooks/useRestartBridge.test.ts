@@ -10,6 +10,7 @@ import { renderHook, act, waitFor, cleanup } from "@testing-library/react";
 import * as bridge from "../bridge";
 import type { EngineProgress } from "../bridge";
 import * as appConfig from "../appConfig";
+import * as damageNote from "../lib/damageNote";
 import {
   _resetRestartBridgeForTests,
   awaitStoppingBridge,
@@ -448,6 +449,45 @@ describe("useRestartBridge: a new bridge (#456)", () => {
     await expect(run.done()).resolves.toBe(true);
     expect(m.start).toHaveBeenCalledTimes(1);
     expect(result.current.state).toBe("reconnecting");
+  });
+
+  it("(#838) a forced restart whose start finds a damaged database goes on to the normal start, which waits", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    w.health = false;
+    const m = mocks();
+    vi.spyOn(damageNote, "readDamageNote").mockResolvedValue({ databases: ["memories.db"] });
+    m.force.mockImplementation(async () => {
+      w = { ...fresh(), alive: "gone", health: false };
+      throw "supervisor start failed (exit 2): a database repair is under way";
+    });
+    const { result } = renderHook(() => useRestartBridge(PERSONA, "bridge_down"));
+    const run = startRestart(() => result.current.restart());
+    await advance(10_000);
+    expect(m.start).toHaveBeenCalledTimes(1);
+    await expect(run.done()).resolves.toBe(true);
+    expect(result.current.errorDetail).toBeNull();
+  });
+
+  it("(#838) a service whose start ends on a damaged database is not a failed restart", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    w.alive = "gone";
+    const m = mocks();
+    vi.spyOn(damageNote, "readDamageNote").mockResolvedValue({ databases: ["memories.db"] });
+    let p: Promise<{ stopped: boolean; error: string | null }> = Promise.resolve({ stopped: false, error: null });
+    act(() => {
+      p = stopBridgeThen(
+        PERSONA,
+        async () => {
+          w = { ...fresh(), alive: "gone", health: false }; // the service's start found the note and ended
+        },
+        { start: true },
+      );
+    });
+    await advance(TIMEOUT_HEALTH_MS + 10_000);
+    await expect(p).resolves.toEqual({ stopped: true, error: null });
+    expect(m.start).toHaveBeenCalledTimes(1);
   });
 
   it("(m) a forced kill that errors (e.g. force_restart_timeout) shows the error and fails", async () => {

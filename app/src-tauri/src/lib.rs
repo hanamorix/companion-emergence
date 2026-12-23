@@ -749,6 +749,51 @@ fn request_bridge_hard_exit(
     write_hard_exit_request_at(&persona_dir(&persona)?, pid.map(|p| (p, pid_token)))
 }
 
+// ── #838: the damage note (spec 8.5) ──
+//
+// While a database is damaged the bridge is off, so the app reads the note itself (written by
+// brain/health/damage_note.py; the fixture in tests/fixtures/damage_note/ ties the two).
+
+const DAMAGE_NOTE_FILE: &str = "database_damage.json";
+
+/// The shared read for a file the app only reads: None when there is no file.
+fn read_if_present(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the window shows of the damage note.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct DamageNote {
+    /// The damaged databases by name; empty when the note cannot be read.
+    pub databases: Vec<String>,
+}
+
+/// The damage note of a persona folder, or None when there is none. A note that is there but cannot be read or parsed still
+/// counts (spec 8.5), with no database names.
+fn read_damage_note_at(dir: &std::path::Path) -> Option<DamageNote> {
+    let raw = match read_if_present(&dir.join(DAMAGE_NOTE_FILE)) {
+        Ok(None) => return None,
+        Ok(Some(raw)) => raw,
+        Err(_) => Vec::new(),
+    };
+    let note: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let databases = note
+        .get("databases")
+        .and_then(|v| v.as_array())
+        .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Some(DamageNote { databases })
+}
+
+#[tauri::command]
+fn read_damage_note(persona: String) -> Result<Option<DamageNote>, String> {
+    Ok(read_damage_note_at(&persona_dir(&persona)?))
+}
+
 /// `nell supervisor status --persona <p> --json` (files and process checks only, no HTTP). A timeout or a failure is
 /// reported as `{"alive": "unknown"}` (the caller keeps waiting).
 #[tauri::command]
@@ -2328,6 +2373,7 @@ pub fn run() {
             force_restart_bridge,
             read_bridge_shutdown,
             request_bridge_hard_exit,
+            read_damage_note,
             bridge_status,
             run_init,
             run_migrate,
@@ -3134,6 +3180,52 @@ mod kindled_home_tests {
 // ────────────────────────────────────────────────────────────────────────────
 // #456 — the stop watched from the app: golden fixtures (C48), the record checks (C43 a), the forced path (C35)
 // ────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod damage_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_note_the_brain_writes_is_read_by_name_and_shape() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("damage_note");
+        assert_eq!(
+            read_damage_note_at(&dir),
+            Some(DamageNote { databases: vec!["memories.db".into(), "hebbian.db".into()] })
+        );
+    }
+
+    #[test]
+    fn no_note_reads_as_none_and_any_note_that_is_there_counts() {
+        // (what is at the note's path, what is read)
+        let nameless = || Some(DamageNote { databases: Vec::new() });
+        let cases: [(Option<&str>, Option<DamageNote>); 5] = [
+            (None, None),
+            (Some("not json"), nameless()),
+            (Some("{}"), nameless()),
+            (Some(r#"{"databases": "memories.db"}"#), nameless()),
+            (
+                Some(r#"{"databases": ["works.db", 7]}"#),
+                Some(DamageNote { databases: vec!["works.db".into()] }),
+            ),
+        ];
+        for (content, expected) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            if let Some(content) = content {
+                std::fs::write(dir.path().join(DAMAGE_NOTE_FILE), content).unwrap();
+            }
+            assert_eq!(read_damage_note_at(dir.path()), expected, "{:?}", content);
+        }
+        // Something at the note's path that cannot be read as a file.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(DAMAGE_NOTE_FILE)).unwrap();
+        assert_eq!(read_damage_note_at(dir.path()), nameless());
+    }
+}
 
 #[cfg(test)]
 mod bridge_stop_tests {

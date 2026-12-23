@@ -796,8 +796,12 @@ ALLOW: tuple[tuple[str, str, str, tuple[str, ...], str], ...] = (
     ("APP-R3", "app/src/components/ChatPanel.tsx", "number 20971520", _UPLOAD_CAPS,
      "real copy of the 20 MiB upload cap (MAX_BYTES, applied to every staged file) that cannot read the setting: the "
      "TypeScript cannot import the Python tunable; tracked in #560"),
+    # The app reads the damage note while the bridge is off (#838 spec 8.5).
+    ("APP-R3", "app/src-tauri/src/lib.rs", "string 'database_damage.json'", ("dev_constants.DAMAGE_NOTE_FILENAME",),
+     "real copy of the damage note's file name that cannot read the setting: Rust cannot import the Python constant and no "
+     "bridge runs to ask; tests/fixtures/damage_note/ ties the two (a Rust test and a Python test)"),
 )
-ALLOW_SIZE = 4
+ALLOW_SIZE = 5
 
 
 @pytest.fixture(scope="module")
