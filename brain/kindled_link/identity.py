@@ -323,7 +323,9 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
     Accepted edges of the date rule (#838 9.3, B55, P4): a key file put back with its old date (most copying keeps it), or
     rotated while the clock was set back, loses against the second copy; a kindled's folder copied without its files' dates,
     with a byte flipped in the key file before the first load, takes the damaged key; a rotate killed after both files and
-    before anybody is told leaves the others with the old key, as before."""
+    before anybody is told leaves the others with the old key, as before. A key file dated ahead of the present clock (written
+    while the clock ran ahead) rightly wins, but the record stays dated before it: it is written again at every load, and
+    until that date has passed a flipped byte in the key file wins over the second copy, which is then kept aside."""
     sibling = sibling_path(key_path)
     try:
         raw = read_key(key_path, check=check_key, fallback=sibling, persona_dir=persona_dir)
@@ -371,6 +373,7 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
         if other_id is not None and recorded == other_id and not _key_is_newer(key_path):
             raw = read_key(key_path, check=_equals(other), fallback=sibling, persona_dir=persona_dir)
         elif other_id is None or recorded in (_key_id(raw), other_id):
+            make_private(key_path)  # the key file that stays may be one a person put back, readable by others
             try:
                 read_key(sibling, check=_equals(raw), fallback=key_path, persona_dir=persona_dir)
             except OSError:  # reported by the read; the key is good, so a second copy never stops it
@@ -441,7 +444,7 @@ class KindledIdentity:
         """Generate a new keypair, write it atomically. Returns (new, old).
 
         The caller MUST use `old` to sign rotation notices before discarding it.
-        The key, its second copy and the record are overwritten through :func:`write_key`,
+        The second copy, the key file and the record are overwritten through :func:`write_key`,
         as at creation. `old` remains valid in memory
         throughout the caller's lifetime — only the on-disk files change."""
         old = cls.load_or_create(persona_dir)  # before the lock: file_lock is not re-entrant

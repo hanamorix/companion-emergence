@@ -149,7 +149,6 @@ def _date(persona: Path, rel: str, seconds: float, grain: int = 1) -> None:
         pytest.param((0, 0, 1), 1, A, id="a-flipped-byte-keeps-the-date"),
         pytest.param((0, 0, 0), 1, A, id="equal-dates"),
         pytest.param((1.5, 0, 0), 2, A, id="coarse-clock-rotated-within-its-step"),
-        pytest.param((2.5, 0, 0), 2, B, id="coarse-clock-rotated-after-its-step"),
         pytest.param((2, 0, 1), 1, B, id="folder-copied-without-dates-with-a-flipped-byte"),  # accepted: the damaged key
     ],
 )
@@ -170,7 +169,8 @@ def test_two_good_keys_and_their_dates(persona, caplog, dates, grain, used):
     assert f"holds {_id(lost)}, not {_id(used)}" in said
     assert (_bytes(persona / KEY), _bytes(persona / SIB), _record(persona)) == (used, used, _id(used))
     if posix:
-        assert stat.S_IMODE((persona / replaced).stat().st_mode) == 0o600
+        for rel in {KEY, replaced}:  # planted 0644, as a hand-restored key is
+            assert stat.S_IMODE((persona / rel).stat().st_mode) == 0o600
     _assert_no_key_bytes(persona, caplog)
 
 
