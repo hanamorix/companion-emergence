@@ -137,11 +137,8 @@ def test_refused_delete_is_logged_not_raised(tmp_path: Path, monkeypatch: pytest
     assert leftover.exists()
 
 
-def test_read_pointer_name_and_discard(tmp_path: Path) -> None:
-    root = judge_lora.champion_dir(tmp_path)
-    assert judge_lora.read_pointer_name(root) is None
-    d = _place(root)
-    assert judge_lora.read_pointer_name(root) == d.name
+def test_discard_a_stored_dir(tmp_path: Path) -> None:
+    d = _place(judge_lora.champion_dir(tmp_path))
     judge_lora.discard_stored_dir(d)
     assert not d.exists()
     judge_lora.discard_stored_dir(d)  # idempotent

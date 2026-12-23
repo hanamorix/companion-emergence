@@ -1573,17 +1573,26 @@ def _build_gated_jobs(
     if judge_selftune_interval_s is not None:
 
         def _selftune_run() -> JobOutcome:
+            from brain.memory import judge_lora
+
+            # #838 B37: while the judge pointer cannot be read the step does nothing and is tried again at the next quiet moment.
+            # Looked at before memories.db is opened, since a skipped step comes again about once a minute while the app is idle.
+            # A lasting fault keeps the training off as long as it lasts (accepted). This read is handed to the step.
+            pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
+            if pointer[0] == "unreadable":
+                return JobOutcome.SKIPPED
             with ExitStack() as stack, cli_throttle.background_slot() as slot:
                 if not slot:
                     return JobOutcome.SKIPPED
                 selftune_store = MemoryStore(persona_dir / "memories.db")
                 stack.callback(selftune_store.close)
-                _run_judge_selftune_tick(
+                result = _run_judge_selftune_tick(
                     store=selftune_store,
                     now=datetime.now(UTC),
                     persona_dir=persona_dir,
+                    pointer=pointer,
                 )
-            return JobOutcome.COMPLETED
+            return JobOutcome.SKIPPED if result and result["pointer_unreadable"] else JobOutcome.COMPLETED
 
         jobs.append(
             GatedJob(

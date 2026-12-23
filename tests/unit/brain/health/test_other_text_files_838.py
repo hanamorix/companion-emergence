@@ -13,6 +13,9 @@ from pathlib import Path
 
 import pytest
 
+from brain import dev_constants
+from brain.bridge import supervisor
+from brain.bridge.central_cadence import JobOutcome
 from brain.bridge.model_tier import MODEL_RELEVANCE_JUDGE
 from brain.engines import research_notes, research_recovery
 from brain.health import json_io
@@ -25,6 +28,7 @@ from brain.utils import file_ops
 from brain.works import Work, storage
 from brain.works.location import works_db_path
 from brain.works.store import WorksStore
+from tests.unit.brain.bridge.test_central_cadence import _granting_slot, _real_jobs
 
 SID = "sess_bob"
 WORK_ID = "0123456789ab"
@@ -249,31 +253,90 @@ def test_a_damaged_pointer_with_no_checkpoint_is_kept_aside_and_removed(persona:
     assert _kept(persona) == [pointer]
 
 
-@pytest.mark.parametrize("fault", ["read", "stat"])
-def test_a_pointer_that_cannot_be_read_deletes_nothing(
-    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
-    root = _layout(store, persona, b"adapter-0", "ur")
-    rows = store.list_judge_knob_keys()
-    module, name = (json_io, "read_bytes_stat") if fault == "read" else (file_ops.os, "stat")
+def _decisions(store: MemoryStore) -> None:
+    """Enough new Haiku decisions for the weekly step to train. Too few to retrain weights, so on any machine it refits the knob."""
+    for i in range(dev_constants.JUDGE_SELFTUNE_GATE_HANDFUL_DECISIONS + 1):
+        store.log_calibration_sample(query=f"q{i}", candidate_ids=["m"], reranker_scores=[1.0], reranker_model_id="m")
+        row = store._conn.execute("SELECT max(id) FROM calibration_log").fetchone()[0]
+        store.write_calibration_labels(row, ["relevant"], ["relevant"], local_judge_raw_score=[2.0])
+
+
+def _untrained(store: MemoryStore) -> int:
+    return store.count_new_haiku_decisions(now=datetime.now(UTC))[0]
+
+
+def _refuse(monkeypatch: pytest.MonkeyPatch, fault: str, after: int = 0) -> None:
+    """An I/O fault on reading or looking at the pointer, or on listing its folder, from the call after the first ``after``."""
+    module, name, hit = {
+        "read": (json_io, "read_bytes_stat", "current"),
+        "stat": (file_ops.os, "stat", "current"),
+        "list": (file_ops.os, "listdir", "relevance_judge"),
+    }[fault]
     real = getattr(module, name)
+    calls = []
 
     def refuse(path, *args, **kwargs):
-        if Path(path).name == "current":
-            raise OSError(errno.EIO, "bad sector")
+        if Path(path).name == hit:
+            calls.append(path)
+            if len(calls) > after:
+                raise OSError(errno.EIO, "bad sector")
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(module, name, refuse)
-    _weekly(store, persona)
-    monkeypatch.undo()
-    assert (root / "current").read_bytes() == b"adapter-0"
+
+
+@pytest.mark.large_grid(reason="A-80 (2): each way the pointer cannot be read, and a folder that cannot be listed", ids=6)
+@pytest.mark.parametrize(
+    ("fault", "pointer"),
+    [("read", b"adapter-0"), ("stat", b"adapter-0"), ("list", b"adapter-0"), ("list", None), ("list", b""), ("list", BAD)],
+    ids=["read", "stat", "list", "list-no-pointer", "list-empty", "list-bad-bytes"],
+)
+def test_while_the_pointer_cannot_be_read_the_weekly_job_is_skipped_and_then_trains(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    fault: str, pointer: bytes | None,
+) -> None:
+    root = _layout(store, persona, pointer or b"", "ur")
+    if pointer is None:
+        (root / "current").unlink()
+    _decisions(store)
+    rows = store.list_judge_knob_keys()
+    monkeypatch.setattr(supervisor.cli_throttle, "background_slot", _granting_slot)
+    job = next(j for j in _real_jobs(persona) if j.name == "weekly_selftune")
+
+    def opened(*_a, **_k):
+        raise AssertionError("memories.db was opened for a skipped step")
+
+    with monkeypatch.context() as faulty:  # its own context: undoing it leaves the suite's own patches in place
+        _refuse(faulty, fault)
+        faulty.setattr(supervisor, "MemoryStore", opened)
+        assert [job.run(), job.run()] == [JobOutcome.SKIPPED] * 2
+    assert len([r for r in caplog.records if r.levelname == "WARNING" and "read_pointer" in r.getMessage()]) == 1
+    assert [r["kind"] for r in _rows(persona) if r["kind"] == "io_fault"] == ["io_fault"]
+    assert ((root / "current").read_bytes() if pointer is not None else None) == pointer
     assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
-    assert store.list_judge_knob_keys() == rows
+    assert store.list_judge_knob_keys() == rows and _untrained(store) > 0
+
+    assert job.run() == JobOutcome.COMPLETED
+    if pointer in (b"", BAD):  # damaged once it reads: rebuilt from the one checkpoint that was in use
+        assert (root / "current").read_bytes() == b"adapter-0"
+    assert _untrained(store) == 0
+
+
+def test_the_skip_and_the_current_checkpoint_come_from_one_read(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fault that starts right after the job's look: the step still tunes the checkpoint that look named, not the base."""
+    _layout(store, persona, b"adapter-0", "r")
+    _decisions(store)
+    monkeypatch.setattr(supervisor.cli_throttle, "background_slot", _granting_slot)
+    job = next(j for j in _real_jobs(persona) if j.name == "weekly_selftune")
+    _refuse(monkeypatch, "read", after=1)
+    assert job.run() == JobOutcome.COMPLETED
+    assert _key("adapter-0") in store.list_judge_knob_keys()
+    assert _key(None) not in store.list_judge_knob_keys()
 
 
 def test_the_daily_step_rebuilds_the_pointer(persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    from brain.bridge import supervisor
-
     root = _layout(store, persona, b"", "u")
     monkeypatch.setattr(relevance_judge, "label_calibration_sample", lambda *a, **k: 0)
     supervisor._run_calibration_tick(persona, provider=object())
@@ -325,6 +388,38 @@ def test_a_damaged_note_keeps_its_good_blocks_and_takes_the_rest_from_the_backup
     expected = [b for n, b in enumerate(_BLOCKS) if backup and n < 3 or n not in hurt]
     assert got == "".join(expected)
     assert _kept(persona) == [live]
+
+
+#: the notes' blocks each copy holds with a damaged byte (``backups`` newest first), and what the row says was put back
+_PLACES = {
+    "leading-text-is-block-1": ({0}, [set()], "put back: block 1 (bak1)"),
+    "two-blocks": ({1, 2}, [set()], "put back: block 2 (bak1), block 3 (bak1)"),
+    # the older backup's block goes in ahead of the newest one's: the numbers are counted after both are back
+    "from-two-backups": ({1, 2}, [{1}, set()], "put back: block 3 (bak1), block 2 (bak2)"),
+}
+
+
+@pytest.mark.large_grid(reason="B37 Q2: the number a row gives, for leading text, two blocks and two backups", ids=3)
+@pytest.mark.parametrize("case", list(_PLACES))
+def test_a_repair_row_names_a_block_by_its_place_and_never_its_words(
+    persona: Path, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    hurt, backups, said = _PLACES[case]
+
+    def damaged(blocks: set[int]) -> bytes:
+        return b"".join(b.encode("utf-8")[:-6] + (b"\xff" if n in blocks else b"") + b.encode("utf-8")[-6:] for n, b in enumerate(_BLOCKS))
+
+    path = research_notes.notes_path(persona, "tides")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(damaged(hurt))
+    for n, theirs in enumerate(backups, 1):
+        path.with_name(f"{path.name}.bak{n}").write_bytes(damaged(theirs))
+    caplog.set_level("DEBUG")
+    assert research_notes.read_notes(path, persona) == "".join(_BLOCKS)
+    row = json.dumps(_rows(persona), ensure_ascii=False)
+    assert said in row
+    for words in ("intro written", "first notes", "the same day", "newest notes", "## Session"):
+        assert words not in row and words not in caplog.text
 
 
 def test_a_note_in_which_nothing_reads_is_restored_whole_or_emptied(persona: Path) -> None:
