@@ -62,10 +62,14 @@ def _dir_size_bytes(p: Path) -> int:
 
 
 def _count_rows(db: Path, table: str) -> int:
-    """The rows of ``table``: 0 for a database that is empty or not there; sqlite3.DatabaseError, or OSError when the look at
-    the file fails, when they cannot be counted."""
+    """The rows of ``table``: 0 for a database that is new (empty or not there, with no copy); sqlite3.DatabaseError, or
+    OSError when the look at the file fails, when they cannot be counted (also an empty or missing one that has a copy)."""
     # another persona's folder: an empty or missing database is not connected to, and nothing there is moved (#838 8.5)
-    if database_file_state(db) is not DatabaseFile.PRESENT:
+    state = database_file_state(db)
+    if state is DatabaseFile.EMPTIED:
+        # PLACEHOLDER WORDING (#838): the final text is the owner's.
+        raise sqlite3.DatabaseError("the database is empty or missing while a copy of it is there")
+    if state is not DatabaseFile.PRESENT:
         return 0
     # This only reads: a mode=ro open, outside the shared open (#838 spec 8.5).
     # memdb-single-writer reader exception: only a SELECT COUNT(*) of a SOURCE persona's

@@ -9,9 +9,10 @@ files of no persona::
 
 A read that could not get a file's bytes calls :func:`note`, which adds it as ``found_once``. The bridge's looks
 (``brain.health.unreadable``) make it ``ask``, the only state the window asks about. A "no" makes it ``no`` until the next
-start. ``info`` entries tell the user what a yes could not do or did, which settings of theirs a repair changed, and which chat
-model a start applied (``brain.model_migration``); they stay until closed. ``looked_at`` is left by a start command for the
-bridge it starts, so that the two make one look.
+start. The tuned judge's one entry (``brain.memory.judge_lora``) is never asked about: the looks make it ``lasting`` instead,
+and the next judge step rebuilds (#838 B45). ``info`` entries tell the user what a yes could not do or did, which settings of
+theirs a repair changed, and which chat model a start applied (``brain.model_migration``); they stay until closed.
+``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
 
 Besides ``replace`` there are three offers, each put at ``ask`` by the code that finds the problem (:func:`offer`), with the
 window's words in ``why``: ``voice`` (``voice.md``), ``add_back`` (under the kept-aside folder of a restore) and ``new_key``
@@ -63,6 +64,7 @@ _NOT_THE_USERS = frozenset({"last_opened_at", "legacy_model_settings", "extra"})
 FOUND_ONCE = "found_once"
 ASK = "ask"
 NO = "no"
+LASTING = "lasting"
 REPLACE = "replace"
 VOICE = "voice"
 ADD_BACK = "add_back"

@@ -383,7 +383,8 @@ def _from_copies(
     A copy is treated as `catch_up` treats a backup after a clock set forward and then corrected (#660): its future days are
     rewound to `now` (read under the lock), and nothing dated later than `now` is replayed onto it, since it has usually counted
     that already (the accepted edges are those of `catch_up`). A feeling rebuilt from the memories starts empty, so it takes
-    every row.
+    every row. When the newest copy was saved open on no later than the day after `now`, the clock is taken as right for the others:
+    one whose days are all later than `now` is rewound too, so the open day follows a copy no further than that.
     """
 
     def forward(state: EngineState, after: datetime, *, until: datetime | None = None) -> EngineState:
@@ -404,13 +405,17 @@ def _from_copies(
         state.rows_through = larger_rowid(state.rows_through, _highest_rowid(window.rows))
         return state
 
-    def brought(copy: engine_files.StateCopy) -> EngineState:
+    def brought(copy: engine_files.StateCopy, *, clock_is_right: bool = False) -> EngineState:
         held = copy_state(copy.state)
-        rewind_future_day(held, now)
+        rewind_future_day(held, now, clock_is_right=clock_is_right)
         return forward(held, min(copy.state.saved_at, now), until=now)
 
     base = copies[0]
     state = brought(base)
+    # judged on the day the newest copy was saved with: one with no snapshot day is rewound to any clock, a set-back one too.
+    # Accepted edge (P4): a newest copy saved ahead by a wrong clock leaves the others protected, so their day is still followed
+    saved_day = base.state.active_day
+    clock_is_right = saved_day is None or saved_day <= day_of(now + timedelta(days=1))
     bad = set(base.bad)
     if not base.whole:
         bad |= {name for copy in copies[1:] for name in copy.state.emotions} - set(base.state.emotions)
@@ -424,7 +429,7 @@ def _from_copies(
             sources[index] = (
                 forward(EngineState(), now - timedelta(days=dev_constants.EMOTION_LONG_HALF_LIFE_D))
                 if index is None
-                else brought(copies[index])
+                else brought(copies[index], clock_is_right=clock_is_right)
             )
         source = sources[index]
         if name not in source.emotions:

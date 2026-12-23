@@ -885,8 +885,8 @@ class JsonWalk:
 
 def read_copies(path: Path) -> list[tuple[str, bytes]]:
     """``(label, bytes)`` of ``path`` ("main") and then of ``.bak1``..``.bak3``, newest first, those that can be read.
-    Read-only. For the two readers that put a file together from its copies themselves: the emotion state's recovery
-    rebuild (#838 3.8) and felt time's read behind a main file it cannot read (#838 10.2)."""
+    Read-only. For the reader that puts a file together from its copies itself: the emotion state's recovery rebuild
+    (#838 3.8)."""
     path = _as_path(path)
     out: list[tuple[str, bytes]] = []
     for label, candidate in (("main", path), *((bak.name.rsplit(".", 1)[1], bak) for bak in _backups(path))):
@@ -1081,12 +1081,12 @@ def _read_dry(
 ) -> JsonRead:
     """A read that writes nothing: the walk's answer (#838 S5Q5, B11 Q2). A present main that was not usable is recorded in
     ``reads`` (never a missing one: a missing file is not damage). Nothing is kept aside, rotated or reported to the alarm log.
-    For a file with declared entries a damaged main, or a set with no healthy copy, is merged in memory as the repair would (3.6)."""
+    For a file with declared entries, a main that did not serve (damaged, unreadable or missing) is merged in memory with its
+    backups as the repair merges them, newest first (3.6)."""
     with question_notice.muted():
         walk = _walk(path, kind)
         merged = None
-        # no merge for a main that could not be read: a real run reports the fault and repairs nothing
-        if kind.shape is not None and walk.main != "unreadable" and (walk.main == "damaged" or walk.source is None):
+        if kind.shape is not None and walk.main != "ok":
             live = None
             if walk.main == "damaged":
                 try:
@@ -1095,7 +1095,7 @@ def _read_dry(
                     _report(path, "io", exc, "read-only walk: merging the backups")
             merged = entry_repair.repair(live, _backup_bytes(path), kind.shape)
     if walk.main in ("damaged", "unreadable"):
-        copy = "merged" if merged is not None and walk.main == "damaged" else walk.source
+        copy = "merged" if merged is not None else walk.source
         reads.record(path, walk.main, copy, repair if walk.main == "damaged" else None, heals=heals)
     if merged is not None:
         return JsonRead(merged.data, "ok")
@@ -2192,8 +2192,8 @@ def append_text(
 ) -> int | None:
     """Append ``text`` (encoded as UTF-8) to a text file in ONE write; return the bytes written, or None if nothing was.
 
-    The text counterpart of :func:`append_jsonl`, for append-only files that are not JSONL (``draft_space.md``, the
-    CLI crash log) (#781). Same lock, torn-tail newline, fsync and ``on_error`` rules: an unclean machine stop can
+    The text counterpart of :func:`append_jsonl`, for append-only files that are not JSONL (the CLI crash log) (#781).
+    Same lock, torn-tail newline, fsync and ``on_error`` rules: an unclean machine stop can
     leave a just-appended block as NUL bytes (#618), so appends are fsynced unless the caller passes ``fsync=False``
     with a ``# fsync off:`` comment giving the reason.
     """

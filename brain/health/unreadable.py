@@ -14,6 +14,10 @@ reads it once more. Only if it still cannot be read does the file's class decide
 * ``LEAVE``: the engine's own files (its owner repairs them), the live process records, the tuned judge's pointer and a rolled
   conversation's pointer to the one that follows it.
 
+The tuned judge's entry, listed under its pointer's path, stands for a fault on the pointer, its folder or the checkpoint it
+names (3.10): the pass makes the judge's own second look and marks a fault still there as lasting, for the next judge step to
+rebuild; a start does neither.
+
 The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
 write or the gate run that meets the fault moves the file straight into ``damaged_files/``, under its own name with the date
 behind it (:func:`move_queue_aside`), and goes on with a fresh one. The queue's own code takes it in from there once it reads;
@@ -680,6 +684,15 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
 
 def _handle(persona_dir: Path, path: Path, at_start: bool) -> bool:
     """Apply the rule to one noted path; True when it is a data-loss file that still cannot be read."""
+    # here, not at the top: judge_lora reads its files through this module
+    from brain.memory import judge_lora
+
+    # the judge's entry, as it is spelled (a linked folder resolves elsewhere), and ahead of the reads below: the fault may lie
+    # on the checkpoint while the pointer reads
+    if path == judge_lora.pointer_file(judge_lora.champion_dir(persona_dir)):
+        if not at_start:  # the look at a start marks nothing, and reads no checkpoint
+            judge_lora.second_look(persona_dir)
+        return False
     home = linked = False
     try:
         relative = relative_to_persona(persona_dir, path).as_posix()
