@@ -68,6 +68,7 @@ from brain.utils.damaged_files import link_aside, move_aside, relative_to_person
 from brain.utils.file_lock import file_lock, locked_within
 from brain.utils.file_ops import (
     delete_file,
+    is_link,
     list_dir,
     open_read,
     read_bytes_stat,
@@ -822,7 +823,7 @@ def move_queue_aside(persona_dir: Path, files: Sequence[Path]) -> bool:
     faults = {path: fault for path in files if (fault := read_fault(path)) is not None}
     if not faults:
         return True
-    if any(path.is_symlink() for path in files):  # B33: a move would turn the user's link into a plain file
+    if any(is_link(path) for path in files):  # B33: a move would turn the user's link into a plain file
         for path, fault in faults.items():
             report_io_fault(persona_dir, path, fault)
         return False

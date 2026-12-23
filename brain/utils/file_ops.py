@@ -183,6 +183,11 @@ class PathStat(NamedTuple):
         return self[:3]
 
 
+def is_link(path: str | Path) -> bool:
+    """True when ``path`` itself is a symbolic link; :func:`stat_path` follows links and cannot say."""
+    return os.path.islink(path)
+
+
 def stat_path(path: str | Path) -> PathStat | None:
     """One ``os.stat`` of ``path`` (symbolic links followed). A missing path is ``None``; any other ``OSError`` raises.
 

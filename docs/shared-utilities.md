@@ -67,6 +67,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `replace_file` | brain/utils/file_ops.py:95 | `os.replace` of a file or folder with the transient-failure retry. |
 | `delete_file` | brain/utils/file_ops.py:100 | Delete a file with the retry; a missing file is not an error, a failure that persists raises, a folder raises IsADirectoryError at once on every system (never retried). |
 | `delete_tree` | brain/utils/file_ops.py:121 | Delete a folder and its content with the retry; a missing folder is not an error; a file or a symbolic link is refused, never followed. |
+| `is_link` | brain/utils/file_ops.py | Whether a path is itself a symbolic link (`stat_path` follows links). |
 | `make_dirs` | brain/utils/file_ops.py | Make a folder and its missing parents if it is not there; a file in the way raises. |
 | `is_writable` | brain/utils/file_ops.py | Whether this process may write a path (True when it is not there); for a caller that must know before SQLite opens a file read-only. |
 | `list_dir` | brain/utils/file_ops.py:131 | The sorted names of the entries in a folder; a missing folder is `[]` and is not created. |
