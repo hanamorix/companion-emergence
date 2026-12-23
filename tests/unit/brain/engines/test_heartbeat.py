@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -528,6 +530,39 @@ def test_hebbian_gc_prunes_weak_edges(live_engine: HeartbeatEngine) -> None:
     assert result.edges_pruned >= 1
     assert live_engine.hebbian.weight("a", "b") == 0.0
     assert live_engine.hebbian.weight("c", "d") > 0.0
+
+
+def test_a_tick_whose_decay_cannot_be_written_still_cleans_up_and_saves_its_time(live_engine: HeartbeatEngine) -> None:
+    links = live_engine.state_path.parent / "hebbian.db"
+    live_engine.hebbian = HebbianMatrix(links)
+    live_engine.hebbian.strengthen("a", "b", delta=0.005)
+    live_engine.hebbian.strengthen("c", "d", delta=0.5)
+    live_engine.run_tick(trigger="open")
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_tick_at = state.last_tick_at - timedelta(hours=48)
+    state.save(live_engine.state_path)
+    live_engine.hebbian._conn.execute("PRAGMA busy_timeout = 50")
+    holder = sqlite3.connect(links, isolation_level=None)
+
+    class Release(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            holder.rollback()  # free again once the decay gave up
+
+    release = Release(level=logging.WARNING)
+    logging.getLogger("brain.memory.hebbian").addHandler(release)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        result = live_engine.run_tick(trigger="close")
+    finally:
+        logging.getLogger("brain.memory.hebbian").removeHandler(release)
+        holder.close()
+
+    assert result.edges_pruned == 1
+    assert live_engine.hebbian.weight("c", "d") == 0.5
+    saved = HeartbeatState.load(live_engine.state_path)
+    assert saved is not None and saved.tick_count == 1 and saved.last_tick_at > state.last_tick_at
+    live_engine.hebbian.close()
 
 
 def test_research_always_deferred(live_engine: HeartbeatEngine) -> None:
