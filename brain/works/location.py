@@ -13,6 +13,7 @@ where it is, a ``RuntimeWarning`` names it, and the live path is still returned.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import warnings
 from contextlib import AbstractContextManager, nullcontext
@@ -48,7 +49,8 @@ def works_db_path(persona_dir: Path) -> Path:
     persona_dir = Path(persona_dir)
     live = persona_dir / WORKS_DB_FILENAME
     legacy = persona_dir / _LEGACY_SUBDIR / WORKS_DB_FILENAME
-    if legacy.is_file() and str(legacy) not in _FAILED:
+    # os.path.isfile: False for a folder that cannot be searched, where Path.is_file raises before Python 3.14.
+    if os.path.isfile(legacy) and str(legacy) not in _FAILED:
         _merge_legacy(live, legacy)
     return live
 

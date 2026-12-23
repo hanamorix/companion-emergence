@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+from tests.unit.brain.health.test_unreadable_838 import Locked
 
 pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
@@ -305,17 +308,18 @@ def test_the_walker_calls_each_loader_once_in_the_old_order_with_the_bundled_def
     persona = _setup_persona(tmp_path)
     calls: list[tuple[str, Path, Path | None]] = []
 
-    def spy(cls, label: str):
-        real = cls.load_with_anomaly
+    def spy(cls, label: str, method: str = "load_with_anomaly"):
+        real = getattr(cls, method)
 
         def wrapper(path, *args, **kwargs):
             calls.append((label, Path(path), kwargs.get("default_path")))
             return real(path, *args, **kwargs)
 
-        monkeypatch.setattr(cls, "load_with_anomaly", staticmethod(wrapper))
+        monkeypatch.setattr(cls, method, staticmethod(wrapper))
 
-    for cls in (UserPreferences, PersonaConfig, HeartbeatConfig, HeartbeatState, InterestSet, ReflexArcSet):
+    for cls in (UserPreferences, PersonaConfig, HeartbeatState, InterestSet, ReflexArcSet):
         spy(cls, cls.__name__)
+    spy(HeartbeatConfig, "HeartbeatConfig", "_load_internal_with_anomaly")  # its own file, without the preferences merge
     assert walk_persona(persona) == []
     assert calls == [
         ("UserPreferences", persona / "user_preferences.json", None),
@@ -325,3 +329,73 @@ def test_the_walker_calls_each_loader_once_in_the_old_order_with_the_bundled_def
         ("InterestSet", persona / "interests.json", DEFAULT_INTERESTS_PATH),
         ("ReflexArcSet", persona / "reflex_arcs.json", DEFAULT_ARCS_PATH),
     ]
+
+
+_NO_CHMOD = sys.platform == "win32" or os.geteuid() == 0
+
+
+@pytest.mark.parametrize("how", ["folder", "no_rights", "held"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "user_preferences.json",
+        "persona_config.json",
+        "heartbeat_config.json",
+        "heartbeat_state.json",
+        "interests.json",
+        "reflex_arcs.json",
+        "voice.md",
+        "voicecraft.md",
+    ],
+)
+def test_an_unreadable_file_is_named_and_the_walk_goes_on(tmp_path: Path, monkeypatch, name: str, how: str) -> None:
+    if how == "no_rights" and _NO_CHMOD:
+        pytest.skip("chmod does not take read rights away on Windows or from root")
+    persona = _setup_persona(tmp_path)
+    (persona / "hebbian.db").unlink()
+    (persona / "hebbian.db").mkdir()  # a later check of the walk: it must still be made
+    path = persona / name
+    content = b'{"dream_every_hours": 5}'  # for the preferences file: a key the heartbeat config's merge would read
+    if how == "folder":
+        path.mkdir()
+    else:
+        path.write_bytes(content)
+    locked = Locked(monkeypatch)
+    if how == "held":
+        locked.lock(path)
+    elif how == "no_rights":
+        path.chmod(0)
+
+    anomalies = walk_persona(persona)
+
+    locked.unlock()
+    assert [(a.file, a.kind, a.action) for a in anomalies] == [
+        (name, "io_fault", "alarmed_unrecoverable"),
+        ("hebbian.db", "io_fault", "alarmed_unrecoverable"),
+    ]
+    if how == "folder":
+        assert list(path.iterdir()) == []
+    else:
+        path.chmod(0o600)
+        assert path.read_bytes() == content
+    assert not (persona / "damaged_files").exists()
+
+
+def test_an_unreadable_voicecraft_is_reported_with_its_own_fault_beside_an_unreadable_notice(tmp_path: Path) -> None:
+    persona = _setup_persona(tmp_path)
+    (persona / "questions.json").mkdir()
+    (persona / "voicecraft.md").mkdir()
+    [found] = walk_persona(persona)
+    assert found.file == "voicecraft.md"
+    assert "voicecraft.md" in found.detail and "questions.json" not in found.detail
+
+
+@pytest.mark.skipif(_NO_CHMOD, reason="chmod does not take search rights away on Windows or from root")
+def test_an_old_works_folder_that_cannot_be_searched_does_not_stop_the_walk(tmp_path: Path) -> None:
+    persona = _setup_persona(tmp_path)
+    (persona / "data").mkdir()
+    (persona / "data").chmod(0)
+    try:
+        assert walk_persona(persona) == []
+    finally:
+        (persona / "data").chmod(0o700)

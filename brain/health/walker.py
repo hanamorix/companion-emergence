@@ -4,7 +4,9 @@ and triggered automatically when a heartbeat tick produces >=2 anomalies."""
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
@@ -54,31 +56,47 @@ def read_voicecraft(persona_dir: Path) -> BrainAnomaly | None:
         try:
             anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
         except JsonFileError:  # it cannot be read: another problem, which takes the notice's entry and is noted (2.3)
-            question_notice.tell_while_damaged(persona_dir, _VOICECRAFT, None)
+            _tell_about_voicecraft(persona_dir, None)
             question_notice.note(path, persona_dir)
             raise
     why = None
     if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
         why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
+    _tell_about_voicecraft(persona_dir, why)
+    return anomaly
+
+
+def _tell_about_voicecraft(persona_dir: Path, why: str | None) -> None:
+    """Bring the window's notice about ``voicecraft.md`` up to date. Never raises for a notice it cannot read or write."""
     try:
         question_notice.tell_while_damaged(persona_dir, _VOICECRAFT, why)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next walk tells again
-        logger.warning("could not tell the user about %s (%s)", path, exc)
-    return anomaly
+        logger.warning("could not tell the user about %s (%s)", persona_dir / _VOICECRAFT, exc)
 
 
 def _read_vocabulary(path: Path, *, persona_dir: Path | None = None) -> BrainAnomaly | None:
     """Check her vocabulary file; the anomaly, if any.
 
     Any process hands a damaged file to its accessor (`vocabulary_file.repair_and_clean`: restore a backup or reset, and in the owner
-    the clean-up after it), and the anomaly says what was done (#838 spec 3.9, S99). A file that cannot be read or repaired (an I/O
-    fault, a lock wait that times out, a failed repair) is logged and returned as `alarmed_unrecoverable`, so it is not reported as
-    healthy or healed and the walk goes on to every other check.
+    the clean-up after it), and the anomaly says what was done (#838 spec 3.9, S99). One that cannot be read or repaired is
+    reported as `_checked` says.
     """
     from brain.emotion import vocabulary_file
 
+    return _checked(
+        path, lambda: vocabulary_file.repair_and_clean(path, persona_dir=persona_dir).anomaly, persona_dir=persona_dir
+    )
+
+
+def _checked(path: Path, check: Callable[[], BrainAnomaly | None], *, persona_dir: Path | None) -> BrainAnomaly | None:
+    """Run the check of the file at ``path``; the anomaly, if any.
+
+    A file that cannot be read or repaired (an I/O fault such as a held file or no rights, a lock wait that times out, a failed
+    repair) is logged and returned as `alarmed_unrecoverable`, so it is not reported as healthy or healed and the walk goes on
+    to every other check.
+    """
     try:
-        return vocabulary_file.repair_and_clean(path, persona_dir=persona_dir).anomaly
+        return check()
     except (OSError, ValueError) as exc:  # JsonFileError is both; LockTimeoutError is an OSError
         logger.warning("walk_persona: %s could not be read or repaired (%s: %s)", path.name, type(exc).__name__, exc)
         kind = exc.kind if isinstance(exc, JsonFileError) else "io"
@@ -115,9 +133,9 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
         anomalies.append(anomaly)
 
     # Imported here: `brain.engines.heartbeat` imports this module, and the loaders import json_io, the health package and the
-    # engines. `heartbeat_config.json` comes after `user_preferences.json` because `HeartbeatConfig.load_with_anomaly` merges the
-    # preferences file through `UserPreferences.load` (a read that repairs, like every read), and the walk's
-    # own read of that file must be the first one, so it is the one that reports. The loaders also log their own per-file lines on
+    # engines. `heartbeat_config.json` is read by the loader's own read of that file, without the merge of the preferences file
+    # that `HeartbeatConfig.load_with_anomaly` adds: each file is reported under its own name, and a preferences file that cannot
+    # be read must not be reported as this one. The loaders also log their own per-file lines on
     # every walk (an arc whose trigger names her vocabulary lacks, a reflex file not found at INFO): the walk runs at each `/health`
     # poll and each heartbeat walk, and none of these lines is throttled here.
     from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
@@ -129,7 +147,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     loaders = (
         ("user_preferences.json", lambda p: UserPreferences.load_with_anomaly(p, persona_dir=persona_dir)[1]),
         ("persona_config.json", lambda p: PersonaConfig.load_with_anomaly(p, persona_dir=persona_dir)[1]),
-        ("heartbeat_config.json", lambda p: HeartbeatConfig.load_with_anomaly(p, persona_dir=persona_dir)[1]),
+        ("heartbeat_config.json", lambda p: HeartbeatConfig._load_internal_with_anomaly(p, persona_dir=persona_dir)[1]),
         ("heartbeat_state.json", lambda p: HeartbeatState.load_with_anomaly(p, persona_dir=persona_dir)[1]),
         (
             "interests.json",
@@ -141,7 +159,8 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
         ),
     )
     for name, load in loaders:
-        anomaly = load(persona_dir / name)
+        path = persona_dir / name
+        anomaly = _checked(path, partial(load, path), persona_dir=persona_dir)
         if anomaly is not None:
             anomalies.append(anomaly)
 
@@ -153,12 +172,12 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
             continue  # Missing voice.md is fine — created on first chat turn.
         from brain.chat.voice import load_voice
 
-        _, anomaly = load_voice(persona_dir)
+        anomaly = _checked(path, lambda: load_voice(persona_dir)[1], persona_dir=persona_dir)
         if anomaly is not None:
             anomalies.append(anomaly)
         break  # load_voice checks voice.md by name; only one auto-create file
 
-    anomaly = read_voicecraft(persona_dir)
+    anomaly = _checked(persona_dir / _VOICECRAFT, partial(read_voicecraft, persona_dir), persona_dir=persona_dir)
     if anomaly is not None:
         anomalies.append(anomaly)
 
