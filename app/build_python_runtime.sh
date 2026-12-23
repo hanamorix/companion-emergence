@@ -230,6 +230,11 @@ print('[build] sha3-256 verified:', actual[:16])
     fi
     install -m 755 "$(basename "$SQLITE_BIN")" "$SQLITE_BIN"
   )
+  # The ready-made macOS program contains linenoise, whose licence wants its notice
+  # shipped. scripts/check_bundled_sqlite3.py fails when one needs it and has none.
+  if [ "$SQLITE_ZIP" = "tools-osx-arm64" ]; then
+    install -m 644 "$REPO_ROOT/app/sqlite3-NOTICE.txt" "$(dirname "$SQLITE_BIN")/"
+  fi
 fi
 
 # 3. Build the brain wheel from the source tree

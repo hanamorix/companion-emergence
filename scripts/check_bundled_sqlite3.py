@@ -7,6 +7,7 @@ Run it with the built runtime's own Python, because the program is looked up bes
 
 A small made-up database is damaged in four ways. Each time `.recover` writes SQL, the same program loads that SQL into a new
 file, Python runs an integrity check on the file, and its rows are compared with the original's. Exits 1 on the first failure.
+It also fails when the program contains linenoise and linenoise's copyright notice is not beside it.
 Everything happens in a temporary folder.
 """
 
@@ -59,6 +60,13 @@ def _run(program: Path, *args: str, stdin: bytes = b"") -> bytes:
     return done.stdout
 
 
+def check_notice(program: Path) -> None:
+    """linenoise's licence wants its copyright notice shipped with a program that contains it (sqlite.org's macOS one does)."""
+    notice = program.with_name("sqlite3-NOTICE.txt")
+    if b"linenoise" in program.read_bytes().lower() and not (notice.is_file() and "Salvatore Sanfilippo" in notice.read_text(encoding="utf-8")):
+        raise SystemExit(f"FAIL: {program.name} contains linenoise, but its copyright notice is not in {notice}")
+
+
 def check(program: Path) -> None:
     print("  version:", _run(program, "-version").decode().strip())
     with tempfile.TemporaryDirectory(prefix="check-sqlite3-") as folder:
@@ -86,6 +94,7 @@ def main() -> None:
     if program is None:
         raise SystemExit(f"FAIL: no sqlite3 program beside {sys.executable}")
     print("  program:", program)
+    check_notice(program)
     check(program)
 
 

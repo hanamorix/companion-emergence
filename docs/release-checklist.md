@@ -41,7 +41,8 @@ Run these commands locally — same shape as CI runs on every PR (`uv`
   with <https://sqlite.org/download.html>. To bump it, change the version, `SQLITE_YEAR` and the three
   SHA3-256 values together (macOS `tools-osx-arm64`, Windows `tools-win-x64`, Linux `amalgamation`), in
   a PR of its own: `runtime-build` and `macos-app-check` then run the new program on all three systems
-  before a tag exists.
+  before a tag exists. The ready-made programs contain other people's code: linenoise on macOS, whose
+  notice is `app/sqlite3-NOTICE.txt`, and zlib on Windows. Look for new ones when you bump.
 - Review `docs/roadmap.md` and confirm known stubs/incomplete surfaces are documented.
 - Build the wheel/sdist only after tests and lint pass.
 - **Run `bash scripts/smoke_test_wheel.sh`** — builds the wheel + sdist,
