@@ -82,7 +82,7 @@ def test_a_file_that_does_not_read_ok_never_replaces_the_copy(home, monkeypatch,
 
 
 @pytest.mark.parametrize("failing", ["copy-raises", "copy-unparsable", "replace-raises"])
-def test_a_copy_that_fails_keeps_the_old_one_and_the_pass_goes_on(home, monkeypatch, failing):
+def test_a_copy_that_fails_keeps_the_old_one_and_the_pass_goes_on(home, monkeypatch, caplog, failing):
     (home / _COPY).write_bytes(b'"area.old" = 1\n')
     (home / _FILE).write_bytes(_USER)
 
@@ -110,6 +110,7 @@ def test_a_copy_that_fails_keeps_the_old_one_and_the_pass_goes_on(home, monkeypa
     assert (home / _COPY).read_bytes() == b'"area.old" = 1\n'
     assert b"area.added" in (home / _FILE).read_bytes()
     assert _leftovers(home) == []
+    assert any("start-up copy stays" in r.getMessage() for r in caplog.records)
 
 
 def test_the_old_json_fold_does_not_remake_the_copy(home):

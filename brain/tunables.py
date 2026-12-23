@@ -537,7 +537,8 @@ def _copy_at_startup(path: Path, raw: bytes) -> None:
     if toml_io.read_toml_result(copy).raw == raw:
         return
     try:
-        copy_checked(path, copy, _reads_ok)
+        if not copy_checked(path, copy, _reads_ok):
+            logger.warning("tunables: the copy of %s did not read back; the earlier start-up copy stays", path)
     except OSError:
         logger.warning("tunables: could not copy %s to %s; the earlier start-up copy stays", path, copy, exc_info=True)
 
