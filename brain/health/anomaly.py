@@ -117,6 +117,7 @@ LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
                 "reset_to_default",
                 "replace_offered",
                 "replace_answered",
+                "kept_aside",  # the tuned judge rebuilt after a lasting fault (3.10)
             }
         ),
         "blob_mismatch": frozenset({"blob_moved_aside", "blob_put_back", "alarmed_unrecoverable"}),

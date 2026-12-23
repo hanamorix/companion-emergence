@@ -46,7 +46,7 @@ def run_self_test(persona_dir: Path, *, http: httpx.Client, now: datetime | None
     b_client: RelayClient | None = None
 
     try:
-        # Persona identity (real, read-only) on a TEMP store; ephemeral peer identity.
+        # Persona identity (real; the self-test never rotates it) on a TEMP store; ephemeral peer identity.
         a_idn = KindledIdentity.load_or_create(persona_dir)
         b_idn = KindledIdentity.load_or_create(b_dir)
         a_store = KindledLinkStore(a_dir / "k.db")

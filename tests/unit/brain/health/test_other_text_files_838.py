@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import errno
 import json
-from datetime import UTC, datetime
+import os
+import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,16 +20,18 @@ from brain.bridge import supervisor
 from brain.bridge.central_cadence import JobOutcome
 from brain.bridge.model_tier import MODEL_RELEVANCE_JUDGE
 from brain.engines import research_notes, research_recovery
-from brain.health import json_io, question_notice
+from brain.health import json_io, question_notice, sidecar_sweep, unreadable
 from brain.health.json_io import DryRunReads
 from brain.ingest import buffer, extraction_backfill
 from brain.memory import judge_lora, judge_selftune, relevance_judge
 from brain.memory.store import MemoryStore
 from brain.tools.impls.read_work import read_work
-from brain.utils import file_ops
+from brain.utils import damaged_files, file_ops
+from brain.utils.time import _filename_safe_timestamp
 from brain.works import Work, storage
 from brain.works.location import works_db_path
 from brain.works.store import WorksStore
+from tests.judge_checkpoint import safetensors_bytes, write_checkpoint
 from tests.unit.brain.bridge.test_central_cadence import _granting_slot, _real_jobs
 
 SID = "sess_bob"
@@ -202,7 +206,10 @@ def test_a_damaged_page_comes_from_its_backup_or_is_left(persona: Path, damage: 
 
 
 @pytest.fixture
-def store(persona: Path):
+def store(persona: Path, monkeypatch: pytest.MonkeyPatch):
+    # these tests are about files; every judge step ends by freeing a model's memory, and in a CI process that has trained one
+    # that garbage collection alone costs most of a test's CPU budget
+    monkeypatch.setattr(relevance_judge, "release_judge", lambda: None)
     s = MemoryStore(persona / "memories.db", integrity_check=False)
     yield s
     s.close()
@@ -221,7 +228,7 @@ def _layout(store: MemoryStore, persona: Path, pointer: bytes, stored: str) -> P
     root = judge_lora.champion_dir(persona)
     root.mkdir(parents=True)
     for n, kind in enumerate(stored):
-        (root / f"adapter-{n}").mkdir()
+        write_checkpoint(root / f"adapter-{n}")
         if kind == "u":
             store.write_judge_knob_calibration(_key(f"adapter-{n}"), slope=1.0, intercept=0.0)
     store.write_judge_knob_calibration(_key("adapter-gone"), slope=1.0, intercept=0.0)
@@ -285,11 +292,14 @@ def _untrained(store: MemoryStore) -> int:
 
 
 def _refuse(monkeypatch: pytest.MonkeyPatch, fault: str, after: int = 0) -> None:
-    """An I/O fault on reading or looking at the pointer, or on listing its folder, from the call after the first ``after``."""
+    """An I/O fault on reading or looking at the pointer, on listing its folder, or on looking at the checkpoint it names or into
+    it, from the call after the first ``after``."""
     module, name, hit = {
         "read": (json_io, "read_bytes_stat", "current"),
         "stat": (file_ops.os, "stat", "current"),
         "list": (file_ops.os, "listdir", "relevance_judge"),
+        "checkpoint": (file_ops.os, "stat", "adapter_config.json"),
+        "checkpoint-folder": (file_ops.os, "stat", "adapter-0"),
     }[fault]
     real = getattr(module, name)
     calls = []
@@ -298,17 +308,22 @@ def _refuse(monkeypatch: pytest.MonkeyPatch, fault: str, after: int = 0) -> None
         if Path(path).name == hit:
             calls.append(path)
             if len(calls) > after:
-                raise OSError(errno.EIO, "bad sector")
+                raise OSError(errno.EIO, "bad sector", str(path))  # a failed stat or listing names its path
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(module, name, refuse)
 
 
-@pytest.mark.large_grid(reason="A-80 (2): each way the pointer cannot be read, and a folder that cannot be listed", ids=6)
+@pytest.mark.large_grid(
+    reason="A-80 (2): each way the pointer or its checkpoint cannot be read, and a folder that cannot be listed", ids=8
+)
 @pytest.mark.parametrize(
     ("fault", "pointer"),
-    [("read", b"adapter-0"), ("stat", b"adapter-0"), ("list", b"adapter-0"), ("list", None), ("list", b""), ("list", BAD)],
-    ids=["read", "stat", "list", "list-no-pointer", "list-empty", "list-bad-bytes"],
+    [
+        ("read", b"adapter-0"), ("stat", b"adapter-0"), ("list", b"adapter-0"), ("list", None), ("list", b""), ("list", BAD),
+        ("checkpoint", b"adapter-0"), ("checkpoint-folder", b"adapter-0"),
+    ],
+    ids=["read", "stat", "list", "list-no-pointer", "list-empty", "list-bad-bytes", "checkpoint", "checkpoint-folder"],
 )
 def test_while_the_pointer_cannot_be_read_the_weekly_job_is_skipped_and_then_trains(
     persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -329,8 +344,11 @@ def test_while_the_pointer_cannot_be_read_the_weekly_job_is_skipped_and_then_tra
         _refuse(faulty, fault)
         faulty.setattr(supervisor, "MemoryStore", opened)
         assert [job.run(), job.run()] == [JobOutcome.SKIPPED] * 2
-    assert len([r for r in caplog.records if r.levelname == "WARNING" and "read_pointer" in r.getMessage()]) == 1
-    assert [(r["file"], r["kind"]) for r in _rows(persona) if r["kind"] == "io_fault"] == [("current", "io_fault")]
+        assert judge_lora.resolve_current_checkpoint(persona) is None  # the base judge serves meanwhile
+    named = "adapter-0" if fault.startswith("checkpoint") else "current"
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "read_pointer" in r.getMessage()]
+    assert len(warned) == 1 and warned[0].endswith(named)
+    assert [r["file"] for r in _rows(persona) if r["kind"] == "io_fault"] == [named]
     assert ((root / "current").read_bytes() if pointer is not None else None) == pointer
     assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
     assert store.list_judge_knob_keys() == rows and _untrained(store) > 0
@@ -360,6 +378,534 @@ def test_the_daily_step_rebuilds_the_pointer(persona: Path, store: MemoryStore, 
     monkeypatch.setattr(relevance_judge, "label_calibration_sample", lambda *a, **k: 0)
     supervisor._run_calibration_tick(persona, provider=object())
     assert (root / "current").read_text(encoding="utf-8") == "adapter-0"
+
+
+# ---- a fault on the judge that lasts (#838 build answer B45) -----------------------------------------------------------------
+
+_ENTRY = "models/relevance_judge/current"
+
+
+class _Stop(BaseException):
+    """The process is killed here."""
+
+
+def _entry(persona: Path) -> str | None:
+    found = question_notice.read(persona)["files"]
+    assert set(found) <= {_ENTRY}  # one entry for the judge, whatever met the fault
+    return found[_ENTRY]["state"] if found else None
+
+
+def _judge(store: MemoryStore, persona: Path, stored: str) -> tuple[Path, dict[str, bytes]]:
+    """A pointer naming adapter-0 and ``_layout``'s checkpoints, each with weights. Returns the root and the trained weights."""
+    root = _layout(store, persona, b"adapter-0", stored)
+    trained = {}
+    for n, kind in enumerate(stored):
+        data = safetensors_bytes(f"weights of adapter-{n}".encode())
+        (root / f"adapter-{n}" / "model.safetensors").write_bytes(data)
+        if kind == "u":
+            trained[f"adapter-{n}"] = data
+    return root, trained
+
+
+def _weights(persona: Path) -> set[bytes]:
+    return {p.read_bytes() for p in persona.rglob("model.safetensors")}
+
+
+def _weekly_job(persona: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(supervisor.cli_throttle, "background_slot", _granting_slot)
+    return next(j for j in _real_jobs(persona) if j.name == "weekly_selftune")
+
+
+def _fail_reads(monkeypatch: pytest.MonkeyPatch, file_name: str) -> None:
+    """Both ways a file of the judge is read fail for ``file_name``."""
+    for module, attribute in ((json_io, "read_bytes_stat"), (unreadable, "open_read")):
+        real = getattr(module, attribute)
+
+        def refuse(path, *args, _real=real, **kwargs):
+            if Path(path).name == file_name:
+                raise OSError(errno.EIO, "bad sector", str(path))
+            return _real(path, *args, **kwargs)
+
+        monkeypatch.setattr(module, attribute, refuse)
+
+
+def _make_lasting(persona: Path) -> None:
+    """The look of a judge step meets the fault, and the pass's second look finds it still there."""
+    assert judge_lora.resolve_current_checkpoint(persona) is None
+    assert _entry(persona) == "found_once"
+    unreadable.run_unreadable_pass(persona)
+    assert _entry(persona) == "lasting"
+
+
+def _open_up(folder: Path) -> None:
+    folder.chmod(0o700)
+    for child in folder.iterdir():
+        if child.is_dir():
+            _open_up(child)
+        else:
+            child.chmod(0o600)
+
+
+def _train_stub_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The weekly step picks a weight retrain, and it fails where the checkpoint is loaded. No model is involved."""
+
+    def fail(*_a, **_k):
+        raise OSError(errno.EACCES, "cannot load")
+
+    monkeypatch.setattr(judge_selftune, "_select_tune_grade_by_ram", lambda _ram: dev_constants.JUDGE_TUNE_GRADE_LORA)
+    monkeypatch.setattr(judge_selftune, "_downgrade_for_oom_safety", lambda grade, _headroom: grade)
+    monkeypatch.setattr(judge_selftune, "_run_weight_retrain", fail)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0, reason="needs POSIX rights that are enforced"
+)
+@pytest.mark.parametrize(
+    ("taken", "stored", "outcome"),
+    [
+        (f"{_ENTRY}", "ur", "pointer-rewritten"),
+        (f"{_ENTRY}", "uu", "set-aside"),
+        ("models/relevance_judge/adapter-0/model.safetensors", "ur", "set-aside"),
+        ("models/relevance_judge/adapter-0", "ur", "set-aside"),
+        ("models/relevance_judge", "ur", "renamed-beside"),
+    ],
+    ids=["pointer", "pointer-two-in-use", "file-in-checkpoint", "checkpoint-folder", "judge-folder"],
+)
+def test_a_right_taken_for_good_rebuilds_the_judge_and_deletes_nothing(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, taken: str, stored: str, outcome: str
+) -> None:
+    root, trained = _judge(store, persona, stored)
+    _decisions(store)
+    job = _weekly_job(persona, monkeypatch)
+    (persona / taken).chmod(0)
+    try:
+        if taken.endswith("safetensors"):  # the look does not open it: the training meets it
+            with monkeypatch.context() as training:
+                _train_stub_fails(training)
+                assert job.run() == JobOutcome.COMPLETED
+        else:
+            assert job.run() == JobOutcome.SKIPPED
+        assert _entry(persona) == "found_once"
+        unreadable.run_unreadable_pass(persona, at_start=True)  # a restart between the two looks: its look marks nothing
+        assert _entry(persona) == "found_once"
+        unreadable.run_unreadable_pass(persona)
+        assert _entry(persona) == "lasting" and _untrained(store) > 0
+
+        assert job.run() == JobOutcome.COMPLETED
+        assert _entry(persona) is None and _untrained(store) == 0  # the week trains again
+    finally:
+        _open_up(persona)
+    assert set(trained.values()) <= _weights(persona)
+    [row] = [r for r in _rows(persona) if r["action"] == "kept_aside"]
+    if outcome == "pointer-rewritten":
+        assert (root / "current").read_bytes() == b"adapter-0" and row["quarantine_path"] is None
+        return
+    aside = persona / row["quarantine_path"]
+    assert not root.exists() and (aside / "current").read_bytes() == b"adapter-0"
+    assert "earlier weeks" in row["detail"] and row["quarantine_path"] in row["detail"]
+    assert (aside.parent == root.parent) == (outcome == "renamed-beside")
+    assert store.list_judge_knob_keys() == [_key(None)]  # as when no judge was ever trained
+
+
+@pytest.mark.parametrize("case", ["gone-at-the-second-look", "gone-before-the-rebuild", "start-look"])
+def test_a_fault_that_does_not_last_changes_nothing(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root, trained = _judge(store, persona, "uu")
+    with monkeypatch.context() as faulty:
+        _fail_reads(faulty, "current")
+        if case == "gone-before-the-rebuild":
+            _make_lasting(persona)
+        else:
+            assert judge_lora.resolve_current_checkpoint(persona) is None
+        if case == "start-look":
+            unreadable.run_unreadable_pass(persona, at_start=True)
+            assert _entry(persona) == "found_once"
+            return
+    if case == "gone-at-the-second-look":
+        unreadable.run_unreadable_pass(persona)
+    else:  # the step's look still meets it, and it has passed when the rebuild reads the pointer
+        _refuse_once(monkeypatch)
+        judge_selftune.repair_judge_pointer(store, persona)
+    assert judge_lora.resolve_current_checkpoint(persona) == root / "adapter-0"
+    assert _entry(persona) is None and not (persona / "damaged_files").exists()
+    assert set(trained.values()) <= _weights(persona)
+
+
+def _refuse_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    real, calls = json_io.read_bytes_stat, []
+
+    def refuse(path, *args, **kwargs):
+        if Path(path).name == "current" and not calls:
+            calls.append(path)
+            raise OSError(errno.EIO, "bad sector", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(json_io, "read_bytes_stat", refuse)
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["the-named-one", "one-not-named"])
+def test_only_a_fault_on_the_named_checkpoint_skips_the_step(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, named: bool
+) -> None:
+    _judge(store, persona, "uu")
+    _decisions(store)
+    job = _weekly_job(persona, monkeypatch)
+    _refuse(monkeypatch, "checkpoint-folder") if named else _fail_stat(monkeypatch, "adapter-1")
+    assert job.run() == (JobOutcome.SKIPPED if named else JobOutcome.COMPLETED)
+    assert _entry(persona) == ("found_once" if named else None)
+
+
+def _fail_stat(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    real = file_ops.os.stat
+
+    def refuse(path, *args, **kwargs):
+        if Path(path).name == name:
+            raise OSError(errno.EIO, "bad sector", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(file_ops.os, "stat", refuse)
+
+
+@pytest.mark.parametrize("loads", [True, False], ids=["files-read", "a-file-does-not"])
+def test_a_failed_training_is_the_judges_fault_only_when_the_checkpoint_does_not_read(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, loads: bool
+) -> None:
+    root, _trained = _judge(store, persona, "u")
+    (root / "adapter-0" / "modules").mkdir()
+    (root / "adapter-0" / "modules" / "deep.bin").write_bytes(b"deep")
+    _decisions(store)
+    _train_stub_fails(monkeypatch)
+    if not loads:
+        _fail_reads(monkeypatch, "deep.bin")  # a file in a folder inside the checkpoint
+    _weekly(store, persona)
+    assert _entry(persona) == (None if loads else "found_once")
+    if not loads:  # while the entry stands the look reads the files, though the pointer reads
+        assert judge_lora.resolve_current_checkpoint(persona) is None
+        unreadable.run_unreadable_pass(persona)
+        assert _entry(persona) == "lasting"
+
+
+#: what is linked, and where to: the judge folder inside and outside the persona folder, and ``models/`` outside
+_LINKS = {
+    "linked-inside": ("models/relevance_judge", "Bob/judge-moved"),
+    "linked-outside": ("models/relevance_judge", "elsewhere"),
+    "models-linked-outside": ("models", "elsewhere"),
+}
+
+
+@pytest.mark.parametrize("blocked", ["move", "move-and-rename", "pointer-write", *_LINKS])
+def test_what_cannot_be_rebuilt_is_left_and_tried_again(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, blocked: str
+) -> None:
+    root, trained = _judge(store, persona, "u" if blocked == "pointer-write" else "uu")
+    if blocked in _LINKS:
+        request.getfixturevalue("requires_symlinks")
+        linked, target = (persona / _LINKS[blocked][0], persona.parent / _LINKS[blocked][1])
+        linked.rename(target)
+        linked.symlink_to(target, target_is_directory=True)
+    job = _weekly_job(persona, monkeypatch)
+
+    def refuse(*_a, **_k):
+        raise PermissionError(errno.EACCES, "held by another program")
+
+    with monkeypatch.context() as faulty:
+        _fail_reads(faulty, "current")
+        _make_lasting(persona)
+        if blocked.startswith("move"):
+            faulty.setattr(damaged_files, "replace_file", refuse)
+        if blocked == "move-and-rename":
+            faulty.setattr(judge_selftune, "replace_file", refuse)
+        if blocked == "pointer-write":
+            faulty.setattr(judge_lora, "save_with_backup_text", refuse)
+        outcomes = [job.run(), job.run()]
+    if blocked == "move":
+        assert outcomes[0] == JobOutcome.COMPLETED and not root.exists()
+        [beside] = root.parent.glob("relevance_judge.*")
+        assert (beside / "adapter-0" / "model.safetensors").read_bytes() == trained["adapter-0"]
+        return
+    assert outcomes == [JobOutcome.SKIPPED] * 2 and _entry(persona) == "lasting"
+    assert (root / "current").read_bytes() == b"adapter-0"
+    if blocked in _LINKS:
+        assert (persona / _LINKS[blocked][0]).is_symlink()
+    assert set(trained.values()) <= _weights(root) and list(root.parent.glob("relevance_judge.*")) == []
+    assert [p for p in (persona / "damaged_files").rglob("*") if p.is_file()] == []
+
+
+@pytest.mark.parametrize(
+    ("stored", "stop_at"),
+    [("uu", "before-the-move"), ("uu", "after-the-move"), ("u", "before-the-pointer-write"), ("u", "after-the-pointer-write")],
+)
+def test_a_rebuild_stopped_in_the_middle_loses_nothing(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, stored: str, stop_at: str
+) -> None:
+    _root, trained = _judge(store, persona, stored)
+    current = trained["adapter-0"]  # the other one is a superseded checkpoint, which the weekly reap takes once all reads
+    job = _weekly_job(persona, monkeypatch)
+
+    def stop(*_a, **_k):
+        raise _Stop
+
+    with monkeypatch.context() as faulty:
+        _fail_reads(faulty, "current")
+        _make_lasting(persona)
+        module, attribute = {
+            "before-the-move": (damaged_files, "replace_file"),
+            "before-the-pointer-write": (judge_lora, "save_with_backup_text"),
+        }.get(stop_at, (judge_selftune, "report_anomaly"))
+        faulty.setattr(module, attribute, stop)
+        with pytest.raises(_Stop):
+            judge_selftune.repair_judge_pointer(store, persona)
+        assert set(trained.values()) <= _weights(persona)
+    assert job.run() == JobOutcome.COMPLETED
+    assert _entry(persona) is None and current in _weights(persona)
+
+
+@pytest.mark.parametrize(
+    ("stored", "files"),
+    [("uu", ["current"]), ("ur", ["current", "model.safetensors"])],
+    ids=["two-in-use", "the-one-in-use-does-not-read"],
+)
+def test_the_daily_step_sets_aside_a_judge_whose_pointer_cannot_be_written_anew(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, stored: str, files: list[str]
+) -> None:
+    root, trained = _judge(store, persona, stored)
+    monkeypatch.setattr(relevance_judge, "label_calibration_sample", lambda *a, **k: 0)
+    for name in files:
+        _fail_reads(monkeypatch, name)
+    _make_lasting(persona)
+    supervisor._run_calibration_tick(persona, provider=object())
+    assert not root.exists() and set(trained.values()) <= _weights(persona / "damaged_files")
+
+
+def test_a_checkpoint_that_cannot_be_looked_at_is_not_taken_for_none_stored(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _layout(store, persona, b"", "u")
+    _fail_stat(monkeypatch, "adapter-0")
+    judge_selftune.repair_judge_pointer(store, persona)
+    assert (root / "current").read_bytes() == b"adapter-0"  # not removed, which would let the clean-up delete it
+
+
+@pytest.mark.parametrize("case", ["files-read", "a-file-does-not", "the-report-fails"])
+def test_the_daily_step_that_cannot_load_the_checkpoint_looks_at_its_files(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    store.log_calibration_sample(query="q", candidate_ids=["m"], reranker_scores=[0.5], reranker_model_id="m")
+    asked = []
+
+    def no_load(full_model_dir: str | None = None):
+        asked.append(full_model_dir)
+        (root / "current").write_bytes(b"adapter-1")  # the report names what was loaded, whatever the pointer says by now
+        raise RuntimeError("cannot load")
+
+    monkeypatch.setattr(relevance_judge, "build_judge_provider", no_load)
+    if case != "files-read":
+        _fail_reads(monkeypatch, "model.safetensors")
+    if case == "the-report-fails":
+        monkeypatch.setattr(judge_lora, "report_io_fault", lambda *_a: 1 / 0)
+    assert supervisor._run_calibration_tick(persona, provider=object()) is True
+    assert asked == [str(root / "adapter-0")]
+    assert len(store.sample_unlabeled_calibration_rows(limit=5, cosine=False)) == 1
+    assert _entry(persona) == ("found_once" if case == "a-file-does-not" else None)
+    assert [r["file"] for r in _rows(persona) if r["kind"] == "io_fault"] == (["adapter-0"] if case == "a-file-does-not" else [])
+
+
+# ---- a checkpoint that reads but is damaged (#838 build answer B50) -----------------------------------------------------------
+
+_NAMED_JSON = (
+    "config.json", "tokenizer.json", "tokenizer_config.json", "modules.json", "sentence_bert_config.json",
+    "config_sentence_transformers.json",
+)
+_BREAKS = {"cut": lambda good: good[:-2], "empty": lambda _good: b"", "zeroed": lambda good: b"\0" * len(good)}
+_DAMAGED = [(name, "missing") for name in ("config.json", "model.safetensors", "tokenizer.json")] + [
+    (name, how) for name in (*_NAMED_JSON, "model.safetensors") for how in _BREAKS
+]
+
+
+def _todays_checkpoint(folder: Path) -> None:
+    """Every named file beside the three needed ones."""
+    for name in _NAMED_JSON[2:]:
+        (folder / name).write_bytes(b'[{"idx": 0}]' if name == "modules.json" else b'{"a": 1}')
+
+
+def _damage(folder: Path, name: str, how: str) -> None:
+    path = folder / name
+    if how == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(_BREAKS[how](path.read_bytes()))
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _daily_loads(store: MemoryStore, monkeypatch: pytest.MonkeyPatch, error: type[BaseException] = RuntimeError) -> list:
+    """The daily step's load: what it was asked for, and it fails with ``error``. No model is involved."""
+    store.log_calibration_sample(query="q", candidate_ids=["m"], reranker_scores=[0.5], reranker_model_id="m")
+    asked: list[str | None] = []
+
+    def no_load(full_model_dir: str | None = None):
+        asked.append(full_model_dir)
+        raise error("cannot load")
+
+    monkeypatch.setattr(relevance_judge, "build_judge_provider", no_load)
+    return asked
+
+
+def _set_aside(persona: Path, root: Path, found: str) -> Path:
+    """The judge folder was set aside whole for the damaged file ``found``; returns where it is."""
+    [row] = [r for r in _rows(persona) if r["action"] == "kept_aside"]
+    assert row["kind"] == "json_parse_error" and not root.exists()
+    for words in (f"was damaged ({found})", "earlier weeks", row["quarantine_path"]):
+        assert words in row["detail"]
+    return persona / row["quarantine_path"]
+
+
+@pytest.mark.large_grid(reason="A-80: each needed file missing, each named JSON file and the weights cut, empty and zeroed", ids=24)
+@pytest.mark.parametrize(("name", "how"), _DAMAGED, ids=[f"{name}-{how}" for name, how in _DAMAGED])
+def test_a_damaged_checkpoint_is_set_aside_and_never_loaded_again(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, name: str, how: str
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    _todays_checkpoint(root / "adapter-0")
+    _damage(root / "adapter-0", name, how)
+    before = _tree(root)
+    asked = _daily_loads(store, monkeypatch)
+    supervisor._run_calibration_tick(persona, provider=object())
+    if how != "missing":  # found when the load fails; the next step rebuilds, with no second look
+        assert asked == [str(root / "adapter-0")] and _entry(persona) == "found_once" and _tree(root) == before
+        supervisor._run_calibration_tick(persona, provider=object())
+    assert asked[-1] is None and len(asked) == (1 if how == "missing" else 2)  # the base judge
+    assert _tree(_set_aside(persona, root, f"adapter-0/{name}")) == before
+    assert _entry(persona) is None
+
+
+#: nothing here is damage
+_SOUND = [
+    "no-memory", "no-library", "safetensors-not-importable", "safetensors-no-memory", "json-no-memory", "fewer-files",
+    "several-weight-files", "bin-weights", "other-broken-files", "adapter-layout",
+]
+
+
+@pytest.mark.large_grid(reason="A-80, B50: every way a load fails, or a layout differs, that must set nothing aside", ids=10)
+@pytest.mark.parametrize("case", _SOUND)
+def test_a_sound_judge_is_never_set_aside(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    folder = root / "adapter-0"
+    if case != "fewer-files":  # what an older library saved: the three needed files alone
+        _todays_checkpoint(folder)
+    weights = folder / "model.safetensors"
+    if case == "several-weight-files":
+        (folder / "model-00002-of-00002.safetensors").write_bytes(weights.read_bytes())
+        weights.rename(folder / "model-00001-of-00002.safetensors")
+    elif case == "bin-weights":
+        weights.rename(folder / "pytorch_model.bin")
+    elif case == "other-broken-files":
+        (folder / "trainer_state.json").write_bytes(b"{")
+        (folder / "optimizer.safetensors").write_bytes(b"")
+    elif case == "adapter-layout":
+        (folder / "adapter_config.json").write_bytes(b"{}")
+        (folder / "tokenizer.json").unlink()
+        question_notice.note(judge_lora.pointer_file(root), persona)  # an entry left by an I/O fault that has passed
+    elif case == "safetensors-not-importable":
+        monkeypatch.setitem(sys.modules, "safetensors", None)
+
+    def no_memory(*_a, **_k):
+        raise MemoryError
+
+    if case == "safetensors-no-memory":
+        monkeypatch.setattr(judge_lora, "safetensors_damage", no_memory)
+    elif case == "json-no-memory":
+        monkeypatch.setattr(judge_lora, "parse_json_bytes", no_memory)
+    before = _tree(root)
+    _daily_loads(store, monkeypatch, {"no-memory": MemoryError, "no-library": ImportError}.get(case, RuntimeError))
+    for _step in range(2):
+        supervisor._run_calibration_tick(persona, provider=object())
+    assert _tree(root) == before and _entry(persona) is None
+    assert not (persona / "damaged_files").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "how", "movable"),
+    [("tokenizer.json", "missing", True), ("tokenizer.json", "missing", False), ("config.json", "cut", False)],
+    ids=["rebuilt", "missing-cannot-move", "damaged-cannot-move"],
+)
+def test_a_damaged_checkpoint_is_not_trained_from(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, name: str, how: str, movable: bool
+) -> None:
+    root, _trained = _judge(store, persona, "uu")
+    _decisions(store)
+    _damage(root / "adapter-0", name, how)
+    if how != "missing":
+        question_notice.note(judge_lora.pointer_file(root), persona)  # a load has failed
+    before = _tree(root)
+    trained_from: list[Path | None] = []
+
+    def train(_store, _now, persona_dir, _row_ids, _grade, _info, pointer):
+        trained_from.append(judge_lora.resolve_current_checkpoint(persona_dir, read=pointer))
+        return False, False
+
+    monkeypatch.setattr(judge_selftune, "_select_tune_grade_by_ram", lambda _ram: dev_constants.JUDGE_TUNE_GRADE_LORA)
+    monkeypatch.setattr(judge_selftune, "_downgrade_for_oom_safety", lambda grade, _headroom: grade)
+    monkeypatch.setattr(judge_selftune, "_run_weight_retrain", train)
+    if not movable:
+
+        def refuse(*_a, **_k):
+            raise PermissionError(errno.EACCES, "held by another program")
+
+        monkeypatch.setattr(damaged_files, "replace_file", refuse)
+        monkeypatch.setattr(judge_selftune, "replace_file", refuse)
+    job = _weekly_job(persona, monkeypatch)
+    if movable:
+        assert job.run() == JobOutcome.COMPLETED and trained_from == [None]  # as when no judge was ever trained
+        assert _tree(_set_aside(persona, root, f"adapter-0/{name}")) == before
+        return
+    assert job.run() == JobOutcome.SKIPPED and trained_from == []
+    asked = _daily_loads(store, monkeypatch)
+    supervisor._run_calibration_tick(persona, provider=object())
+    assert asked == [None] and _tree(root) == before
+
+
+@pytest.mark.parametrize(("name", "how"), [("tokenizer.json", "missing"), ("config.json", "cut")])
+def test_the_pointer_is_not_written_anew_with_a_damaged_checkpoint(
+    persona: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch, name: str, how: str
+) -> None:
+    root, _trained = _judge(store, persona, "ur")
+    monkeypatch.setattr(relevance_judge, "label_calibration_sample", lambda *a, **k: 0)
+    _fail_reads(monkeypatch, "current")
+    _make_lasting(persona)
+    _damage(root / "adapter-0", name, how)
+    supervisor._run_calibration_tick(persona, provider=object())
+    aside = _set_aside(persona, root, f"adapter-0/{name}")
+    assert (aside / "current").read_bytes() == b"adapter-0"
+
+
+def test_a_judge_folder_renamed_beside_itself_is_deleted_after_14_days_or_reported(
+    persona: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 9, 30, tzinfo=UTC)
+    models = persona / "models"
+    young, old, held = (
+        models / f"relevance_judge.{_filename_safe_timestamp(now - timedelta(days=days))}" for days in (13, 15, 16)
+    )
+    for folder in (young, old, held, models / "relevance_judge"):
+        folder.mkdir(parents=True)
+    real = sidecar_sweep.delete_tree
+
+    def delete(path):
+        if Path(path) == held:
+            raise PermissionError(errno.EACCES, "no right")
+        real(path)
+
+    monkeypatch.setattr(sidecar_sweep, "delete_tree", delete)
+    assert sidecar_sweep.sweep_stale_sidecars(persona, now=now) == [old]
+    assert sorted(models.iterdir()) == sorted([held, young, models / "relevance_judge"])
+    assert [(r["kind"], r["file"]) for r in _rows(persona)] == [("io_fault", held.name)]
 
 
 # ---- research notes, block by block ------------------------------------------------------------------------------------------

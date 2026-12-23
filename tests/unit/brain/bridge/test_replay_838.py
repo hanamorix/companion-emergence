@@ -11,7 +11,9 @@ import json
 import random
 import shutil
 import sqlite3
+import sys
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -19,9 +21,11 @@ import pytest
 from brain import dev_constants
 from brain.bridge import db_repair
 from brain.health import db_copy
+from brain.health.anomaly import BrainIntegrityError
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import sqlite_open
+from brain.utils.time import _filename_safe_timestamp
 from tests.unit.brain.bridge.test_db_repair_838 import (
     PAIR,
     Killed,
@@ -213,6 +217,95 @@ def test_a_restore_with_replay_equals_the_database_that_was_never_damaged(person
 
 def _no_store_method(*args, **kwargs):
     raise AssertionError("the replay is plain SQL")
+
+
+@pytest.mark.parametrize(
+    ("log_kept", "killed"),
+    [(True, False), (False, False), (True, True)],
+    ids=["behind-its-log", "behind-the-newest-copy", "repair-killed-after-the-swap"],
+)
+def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so(
+    persona, starts, _no_real_stop, monkeypatch, log_kept, killed
+):
+    _remember(persona, "old")
+    _new_process()
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    expected = _copy(persona)
+    for suffix in ("-wal", "-shm"):
+        (persona / f"memories.db{suffix}").unlink(missing_ok=True)
+    (persona / "memories.db").write_bytes(older)
+    if not log_kept:
+        shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+    _new_process()
+
+    with pytest.raises(BrainIntegrityError):
+        MemoryStore(persona / "memories.db")
+    assert _note(persona)["older"] == "memories.db"
+    if killed:  # the run that follows keeps the restored file aside too, and must still name the older one
+        with monkeypatch.context() as patch:
+            _stage(patch, db_repair, "_report", 1, Killed())
+            with pytest.raises(Killed):
+                _repair(persona)
+    _repair(persona)
+
+    action = "database_restored" if log_kept else "restored_without_replay"
+    details = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == action}
+    head = "the database was older than the app's own records of it; the older file is kept at "
+    assert details["memories.db"].startswith(head)
+    assert "; restored from the copy of " in details["memories.db"]
+    assert (", with the changes logged after it" in details["memories.db"]) == log_kept
+    assert (persona / details["memories.db"].removeprefix(head).split(";")[0]).read_bytes() == older
+    assert details["hebbian.db"].startswith("restored from the copy of ")
+    assert _state(persona) == expected
+
+
+def test_what_an_older_version_wrote_is_lost_and_reported_as_a_full_restore(persona, starts, _no_real_stop):
+    """S196, an accepted edge: a version without the change log moves neither the counter nor the log."""
+    _remember(persona, "old")
+    expected = _copy(persona)
+    _sql(persona / "memories.db", "UPDATE memories SET content = 'written by the older version'")
+    _new_process()
+    MemoryStore(persona / "memories.db").close()
+    assert _note(persona) is None, "nothing is seen"
+    _damage(persona / "memories.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert _state(persona) == expected
+    assert "database_restored" in _actions(persona) and "restored_without_replay" not in _actions(persona)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a held file cannot be moved on Windows, so the log is not set aside")
+def test_writes_into_a_log_that_was_moved_aside_are_undone_without_a_word(persona, starts, _no_real_stop):
+    """S191, an accepted edge: a process that held the damaged log goes on writing into the moved file, in turns with the app."""
+    _remember(persona, "held")
+    _remember(persona, "app")
+    _copy(persona)
+    _new_process()
+
+    def write(store: MemoryStore, content: str, value: float) -> None:
+        store._conn.execute("UPDATE memories SET importance = ? WHERE content = ?", (value, content))  # one row change
+        store._conn.commit()
+
+    with closing(MemoryStore(persona / "memories.db")) as held:
+        stamp = _filename_safe_timestamp(datetime.now(UTC))
+        sqlite_open.set_change_log_aside(persona / "memories.db", persona, stamp)
+        with closing(MemoryStore(persona / "memories.db")) as app:
+            for value in (0.25, 0.75):
+                write(app, "app", value)
+                write(held, "held", value)
+    before = _sql(persona / "memories.db", "SELECT importance FROM memories WHERE content = 'held'")
+    assert before == [(0.75,)]
+    _damage(persona / "memories.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert "database_restored" in _actions(persona) and "restored_without_replay" not in _actions(persona)
+    found = dict(_sql(persona / "memories.db", "SELECT content, importance FROM memories"))
+    assert found["app"] == 0.75 and found["held"] != 0.75
 
 
 def _state_of_copies(persona: Path) -> dict:

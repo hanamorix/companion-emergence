@@ -120,7 +120,17 @@ def test_claude_config_dir_refused_wherever_it_lives(env, monkeypatch, where):
 
 
 @pytest.mark.parametrize("persona", ["canary", "other"])
-@pytest.mark.parametrize("rel", ["bridge.json", "kindled_link/identity_ed25519.key"])
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "bridge.json",
+        "kindled_link/identity_ed25519.key",
+        pytest.param(
+            "kindled_link/identity_ed25519.copy.key",
+            marks=pytest.mark.no_base_failure(reason="a guard: the folder is refused by place on the old code too"),
+        ),
+    ],
+)
 def test_persona_secrets_refused(env, persona, rel):
     f = _plant(env["kh"] / "personas" / persona / rel)
     assert _refused(read_file(path=str(f), persona_dir=env["persona"]))

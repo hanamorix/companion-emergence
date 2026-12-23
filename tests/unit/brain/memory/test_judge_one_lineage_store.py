@@ -16,6 +16,7 @@ import pytest
 
 from brain.health import json_io
 from brain.memory import judge_lora, judge_selftune
+from tests.judge_checkpoint import write_checkpoint
 
 
 def _place(root: Path, *, adapter_layout: bool = False, point: bool = True) -> Path:
@@ -24,7 +25,7 @@ def _place(root: Path, *, adapter_layout: bool = False, point: bool = True) -> P
     if adapter_layout:
         (d / "adapter_config.json").write_text("{}", encoding="utf-8")
     else:
-        (d / "model.safetensors.txt").write_text("x", encoding="utf-8")
+        write_checkpoint(d)
     if point:
         judge_lora.swap_champion_pointer(root, d)
     return d

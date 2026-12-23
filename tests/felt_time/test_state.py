@@ -271,8 +271,12 @@ def test_load_seeds_arc_anchors_from_existing_arc_anchor(tmp_path):
 # --- body energy fields (#650 step 2, spec 1.1, 1.3, 1.6) ---------------------------------------------------------------------
 
 
+# The keys every version of the app wrote: without them a file is damaged (#838 10.2), so the hand-made files below carry them.
+_CORE = {"lived_age_hours": 0.0, "anchors": {}, "pressure": {}, "last_tick_ts": None, "weather_baselines": {}}
+
+
 def _write_state_file(persona_dir, data):
-    (persona_dir / "felt_time_state.json").write_text(json.dumps(data))
+    (persona_dir / "felt_time_state.json").write_text(json.dumps({**_CORE, **data}))
 
 
 def test_energy_fields_start_at_the_baseline_with_no_long_average_and_no_saved_feelings():
@@ -416,7 +420,7 @@ def test_read_energy_level_is_the_baseline_for_an_unsound_field(tmp_path, bad):
 
 
 def _write_backup(persona_dir, n, data):
-    (persona_dir / f"felt_time_state.json.bak{n}").write_text(json.dumps(data))
+    (persona_dir / f"felt_time_state.json.bak{n}").write_text(json.dumps({**_CORE, **data}))
 
 
 _GOOD_BACKUP = {"lived_age_hours": 5.0, "energy_level": 3.0}
@@ -424,7 +428,13 @@ _GOOD_BACKUP = {"lived_age_hours": 5.0, "energy_level": 3.0}
 
 @pytest.mark.parametrize(
     "main_text",
-    [None, "not json", "[1, 2]", json.dumps({"lived_age_hours": "9", "energy_level": 8.0}), json.dumps({"anchors": [1]})],
+    [
+        None,
+        "not json",
+        "[1, 2]",
+        json.dumps({**_CORE, "lived_age_hours": "9", "energy_level": 8.0}),
+        json.dumps({"anchors": [1]}),
+    ],
     ids=["missing", "unparseable", "wrong-top-level", "wrong-typed-lived-age", "wrong-shaped-anchors"],
 )
 def test_read_energy_level_comes_from_the_same_copy_as_load_or_recover(tmp_path, main_text):
@@ -450,21 +460,19 @@ def test_read_energy_level_walks_past_a_corrupt_backup_to_the_next_good_one(tmp_
 
 
 # Every energy number goes through one reader (_finite_number), whose seven bad kinds are pinned on energy_level above. Each
-# field has its own call site and its own exclusion from the walk's validator, so each field gets one bad value here, plus
+# field has its own call site and its own exclusion from the file's entry check, so each field gets one bad value here, plus
 # the oversized int on the level and on a value inside the feelings map (the two paths that reach the OverflowError branch).
 @pytest.mark.parametrize(
     ("field", "bad"),
     [
         ("energy_level", "7.5"),
         ("energy_level", 10**400),
-        ("energy_long_avg", float("nan")),
-        ("energy_long_weight", float("inf")),
         ("energy_feelings", [7.5]),
         ("energy_feelings", {"calm": 10**400}),
     ],
-    ids=["level-string", "level-oversized", "avg-nan", "weight-inf", "feelings-not-a-map", "feelings-oversized-value"],
+    ids=["level-string", "level-oversized", "feelings-not-a-map", "feelings-oversized-value"],
 )
-@pytest.mark.no_base_failure(reason="the old reader also kept main; this pins that the walk's validator does not treat energy values as corrupt")
+@pytest.mark.no_base_failure(reason="the old reader also kept main; this pins that the entry check does not treat energy values as corrupt")
 def test_a_bad_energy_value_in_main_keeps_main_and_never_walks_to_a_backup(tmp_path, field, bad):
     from brain.felt_time.state import read_energy_level
 
@@ -479,13 +487,12 @@ def test_a_bad_energy_value_in_main_keeps_main_and_never_walks_to_a_backup(tmp_p
 def test_read_energy_level_is_the_baseline_when_no_copy_is_valid(tmp_path):
     from brain.felt_time.state import read_energy_level
 
-    _write_state_file(tmp_path, {"lived_age_hours": "x", "energy_level": 3.0})
-    _write_backup(tmp_path, 1, {"lived_age_hours": -1.0, "energy_level": 4.0})
-    (tmp_path / "felt_time_state.json.bak2").write_text("not json")
+    for name in ("", ".bak1", ".bak2"):
+        (tmp_path / f"felt_time_state.json{name}").write_text("not json")
     assert read_energy_level(tmp_path) == 6.5
 
 
-def test_read_energy_level_never_rewrites_the_file_or_its_backups(tmp_path, monkeypatch):
+def test_read_energy_level_repairs_without_the_full_loader(tmp_path, monkeypatch):
     from brain.felt_time import state as state_module
     from brain.felt_time.state import read_energy_level
 
@@ -497,9 +504,8 @@ def test_read_energy_level_never_rewrites_the_file_or_its_backups(tmp_path, monk
     path = tmp_path / "felt_time_state.json"
     path.write_text("not json")
     _write_backup(tmp_path, 1, _GOOD_BACKUP)
-    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     assert read_energy_level(tmp_path) == 3.0
-    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert json.loads(path.read_text())["lived_age_hours"] == 5.0
 
 
 def test_the_baseline_default_is_read_at_call_time(monkeypatch):
@@ -640,13 +646,15 @@ _WRONG_TYPED = [
 
 @pytest.mark.parametrize("bad", _WRONG_TYPED, ids=lambda b: next(iter(b)) + "=" + repr(next(iter(b.values())))[:12])
 def test_wrong_typed_field_is_corrupt_not_a_raise(tmp_path, bad):
-    """A parseable file with a wrong-typed field takes the corrupt path: good .bak wins."""
+    """A parseable file with a wrong-typed field is damaged: a wrong part of the clock takes the whole clock from .bak1, a
+    wrong anchor or baseline keeps the live file's clock (#838 10.2)."""
     _persist_generations(tmp_path, [5.0, 7.0])
     data = json.loads((tmp_path / "felt_time_state.json").read_text())
     data.update(bad)
     (tmp_path / "felt_time_state.json").write_text(json.dumps(data))
-    loaded, _ = load_or_recover(tmp_path)  # must not raise
-    assert loaded.lived_age_hours == 5.0
+    loaded, recovered = load_or_recover(tmp_path)  # must not raise
+    clock = next(iter(bad)) not in ("anchors", "arc_anchors", "weather_baselines")
+    assert (loaded.lived_age_hours, recovered) == (5.0 if clock else 7.0, True)
 
 
 @pytest.mark.parametrize("exc", [AttributeError, KeyError])
@@ -668,18 +676,6 @@ def test_a_bug_in_the_state_builder_raises_not_resets(tmp_path, monkeypatch, exc
         load_or_recover(tmp_path)
 
 
-def test_wrong_typed_field_without_baks_falls_back_to_logs_or_cold_start(tmp_path):
-    persist(FeltTimeState(lived_age_hours=7.0), tmp_path)
-    data = json.loads((tmp_path / "felt_time_state.json").read_text())
-    data["lived_age_hours"] = None
-    (tmp_path / "felt_time_state.json").write_text(json.dumps(data))
-    loaded, recovered = load_or_recover(tmp_path)  # no raise, no logs -> cold start
-    assert (loaded.lived_age_hours, recovered) == (0.0, True)
-    _dream_log(tmp_path)
-    loaded, recovered = load_or_recover(tmp_path)  # with logs -> replay
-    assert loaded.replayed is True and recovered is True
-
-
 @pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
 def test_wrong_typed_field_with_newer_log_row_does_not_raise(tmp_path):
     """The regression the #384 fix would otherwise introduce: before it, a newer log
@@ -692,28 +688,6 @@ def test_wrong_typed_field_with_newer_log_row_does_not_raise(tmp_path):
     _dream_log(tmp_path)
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is True and loaded.lived_age_hours == 0.0
-
-
-@pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
-def test_corrupt_paths_write_nothing(tmp_path):
-    """C13 extended: the .bak walk and the replay fallback are read-only. Every file,
-    including the corrupt ones and the backups, is byte-identical afterwards."""
-    from brain.felt_time import FeltTime
-    from brain.felt_time.tool import felt_time_now
-
-    _persist_generations(tmp_path, [3.0, 5.0, 7.0])
-    _corrupt(tmp_path / "felt_time_state.json")
-    _corrupt(tmp_path / "felt_time_state.json.bak1")
-    _dream_log(tmp_path)
-
-    def snapshot():
-        return {p.name: p.read_bytes() for p in sorted(tmp_path.iterdir())}
-
-    before = snapshot()
-    load_or_recover(tmp_path)
-    FeltTime(persona_dir=tmp_path).get_state()
-    felt_time_now(persona_dir=tmp_path)
-    assert snapshot() == before
 
 
 def test_newest_good_backup_wins_over_older_ones(tmp_path):
@@ -766,13 +740,12 @@ def test_tolerant_reader_still_loads_unknown_and_missing_fields(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Missing state file: same read-only backup walk (the save-time rotation window)
+# Missing state file: it comes back from its backups
 # ---------------------------------------------------------------------------
 
 
 def test_missing_state_uses_good_bak1(tmp_path):
-    """save_with_backup renames live -> .bak1 before the new file lands, so a reader in
-    that window finds no main file and a good .bak1."""
+    """A main file that is gone (a crash, a hand delete) with a good .bak1 beside it."""
     _persist_generations(tmp_path, [5.0, 7.0])  # main=7, .bak1=5
     (tmp_path / "felt_time_state.json").unlink()
     _dream_log(tmp_path)  # logs exist too: the backup must still win over replay
@@ -811,25 +784,6 @@ def test_brand_new_persona_without_backups_is_unchanged(tmp_path):
     loaded, recovered = load_or_recover(tmp_path)
     assert recovered is True and loaded.replayed is True
     assert loaded.anchors == {}  # a rebuild stores only arc anchors; the next tick fills the rest (#676 D16)
-
-
-@pytest.mark.no_base_failure(reason=_LOAD_HOLDS_ON_BASE)
-def test_missing_state_walk_writes_nothing(tmp_path):
-    from brain.felt_time import FeltTime
-    from brain.felt_time.tool import felt_time_now
-
-    _persist_generations(tmp_path, [5.0, 7.0])
-    (tmp_path / "felt_time_state.json").unlink()
-
-    def snapshot():
-        return {p.name: p.read_bytes() for p in sorted(tmp_path.iterdir())}
-
-    before = snapshot()
-    load_or_recover(tmp_path)
-    FeltTime(persona_dir=tmp_path).get_state()
-    felt_time_now(persona_dir=tmp_path)
-    assert snapshot() == before
-    assert not (tmp_path / "felt_time_state.json").exists()
 
 
 def test_weather_shift_is_not_an_anchor_type():

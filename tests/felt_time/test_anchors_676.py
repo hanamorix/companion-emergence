@@ -874,8 +874,9 @@ def test_the_persisted_shape_is_unchanged_and_an_old_file_loads_and_ticks(tmp_pa
     from brain.felt_time.state import Anchor, FeltTimeState
 
     # The anchor work (#676) adds no field of its own; the three energy fields and the saved feelings are body energy's (#650).
-    assert [f.name for f in dataclasses.fields(FeltTimeState)] == [*_OLD_STATE_FILE, *_ENERGY_FIELDS]
-    assert [f.name for f in dataclasses.fields(Anchor)] == ["type", "ts", "label", "source_ref", "event_type"]
+    # `extra` holds what a newer version wrote (#838) and is never a key of the file.
+    assert [f.name for f in dataclasses.fields(FeltTimeState)] == [*_OLD_STATE_FILE, *_ENERGY_FIELDS, "extra"]
+    assert [f.name for f in dataclasses.fields(Anchor)] == ["type", "ts", "label", "source_ref", "event_type", "extra"]
 
     (tmp_path / "felt_time_state.json").write_text(json.dumps(_OLD_STATE_FILE), encoding="utf-8")
     _growth(tmp_path, "emotion_added", "tenderness", datetime(2026, 9, 20, 8, tzinfo=UTC))

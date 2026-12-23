@@ -122,7 +122,7 @@ def test_bridge_json_includes_pid_field(persona_dir: Path):
 
 
 def test_bridge_json_pid_field_atomic(persona_dir: Path):
-    """save_with_backup writes via tmpfile+rename — every read sees a parseable file with pid."""
+    """The shared save writes via tmpfile+rename — every read sees a parseable file with pid."""
     from datetime import UTC, datetime
 
     from brain.bridge import state_file

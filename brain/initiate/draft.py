@@ -1,7 +1,7 @@
 """Draft space — between-session scratch for failed-to-promote events.
 
-Single file per persona: <persona_dir>/draft_space.md, append-only,
-timestamped markdown blocks. No audit, no acknowledgement, no
+Single file per persona: <persona_dir>/draft_space.md, timestamped
+markdown blocks that are only ever added. No audit, no acknowledgement, no
 decision tick. One cheap LLM call per fragment with deterministic
 template fallback.
 """
@@ -16,13 +16,48 @@ from pathlib import Path
 from typing import Any
 
 from brain import prompt_strings
-from brain.health.json_io import append_text, read_json, write_json
+from brain.health import entries
+from brain.health.json_io import read_json, read_text_result, write_json
 from brain.health.report import reporting_io_fault
+from brain.utils.atomic_write import save_with_backup_text
 from brain.utils.file_lock import file_lock
+from brain.utils.file_ops import stat_path
 
 logger = logging.getLogger(__name__)
 
 _HEADER_PATTERN = re.compile(r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \((\w+)\)$")
+
+#: The blocks of draft_space.md, for its repair (#838 3.10): one per fragment heading (``_HEADER_PATTERN``, any character of it
+#: possibly damaged) and one per demoted candidate, which has no heading. Accepted edges (#838 N32, N34, P4): without a backup that
+#: has them, both blocks at a start too damaged to be certain are left out, and so is a block whose very next byte is damaged.
+_BLOCKS = entries.Blocks(
+    (
+        entries.Start(
+            re.compile(
+                entries.loose("## ")
+                + entries.LOOSE_DIGIT * 4
+                + entries.loose("-")
+                + entries.LOOSE_DIGIT * 2
+                + entries.loose("-")
+                + entries.LOOSE_DIGIT * 2
+                + entries.loose(" ")
+                + entries.LOOSE_DIGIT * 2
+                + entries.loose(":")
+                + entries.LOOSE_DIGIT * 2
+                + entries.loose(" (")
+                + rf"[\w{entries.DAMAGE}]+"
+                + entries.loose(")")
+                + rf"(?=\n|{entries.DAMAGE}|$)"
+            ),
+            sign="##",
+            witness=r"\d",
+            whole=r"\d{4}-\d{2}-\d{2}",
+        ),
+        entries.Start(
+            re.compile(entries.loose("---\ndemoted_by: ")), sign="---", witness="[a-z]", whole="demoted_by:"
+        ),
+    )
+)
 
 # Text externalized to prompt_strings.toml [initiate.draft] (issue #129 stage 2a).
 _DRAFT_FRAGMENT_PROMPT_SEGMENTS = prompt_strings.register_segments(
@@ -33,6 +68,35 @@ _DRAFT_FRAGMENT_FALLBACK_SEGMENTS = prompt_strings.register_segments(
 )
 
 
+def read_draft_space(persona_dir: Path) -> str:
+    """The text of draft_space.md, a damaged one repaired block by block first; ``""`` when there is none (and none is written)."""
+    path = persona_dir / "draft_space.md"
+    with reporting_io_fault(persona_dir, path):
+        if stat_path(path) is None:
+            return ""
+    return read_text_result(path, default=str, persona_dir=persona_dir, entries=_BLOCKS).data
+
+
+def add_draft_block(persona_dir: Path, block: str, *, unless: str | None = None) -> None:
+    """Add ``block`` to draft_space.md, unless the file already holds ``unless``. An ``OSError`` goes to the caller, which logs it
+    and drops the block."""
+    path = persona_dir / "draft_space.md"
+    # Read, add one block, replace: under the file's lock, so two appenders cannot drop a block (#838 7.5). The file's lock is
+    # taken first (it makes the folder); a read that finds damage takes the heal's lock inside it. [#838 7.5, P4] On a
+    # filesystem that refuses locks a fragment that comes from no queue is not written unlocked: on Linux and macOS it is
+    # dropped with a line in the log, on Windows the write waits for the lock for ever (a defect with its own issue). A demoted
+    # candidate does not get here on such a filesystem: the review stops at its first queue lock, before it takes one out.
+    # Accepted edge (P4): a demoted draft that cannot be written after its candidate is out of the queue (a full disk, a
+    # missing right) is lost with a line in the log. The order stays, out of the queue first (B24).
+    with file_lock(path):
+        existing = read_draft_space(persona_dir)
+        if unless is not None and unless in existing:
+            return
+        # The writer keeps the chain, the file as it was before this block. [#838 7.5, P4, R2] A damaged last block is therefore
+        # the one that can be lost; the damaged file is kept aside for 14 days.
+        save_with_backup_text(path, existing + block, newline="\n", persona_dir=persona_dir)
+
+
 def append_draft_fragment(
     persona_dir: Path,
     *,
@@ -41,8 +105,6 @@ def append_draft_fragment(
     body: str,
 ) -> None:
     """Append a draft fragment to draft_space.md. Idempotent on (date_time, source)."""
-    persona_dir.mkdir(parents=True, exist_ok=True)
-    path = persona_dir / "draft_space.md"
     try:
         dt = datetime.fromisoformat(timestamp)
     except ValueError:
@@ -51,16 +113,9 @@ def append_draft_fragment(
 
     block = f"\n\n{header}\n\n{body}\n"
     try:
-        # The idempotency check and the append share the file's lock, so two writers with the same header
-        # cannot both pass the check; the append is fsynced (#781).
-        with file_lock(path):
-            with reporting_io_fault(persona_dir, path):
-                written = path.exists() and header in path.read_text(encoding="utf-8")
-            if written:
-                return
-            append_text(path, block, lock="held")
+        add_draft_block(persona_dir, block, unless=header)
     except OSError as exc:
-        logger.warning("draft fragment append failed for %s: %s", path, exc)
+        logger.warning("draft fragment append failed for %s: %s", persona_dir / "draft_space.md", exc)
 
 
 def compose_draft_fragment(
@@ -109,13 +164,11 @@ def read_drafts_since(persona_dir: Path, last_seen_iso: str) -> list[DraftFragme
     - Missing file → ``[]``.
     - Malformed cutoff → treat as ``datetime.min`` (surface all).
     - Tz-aware cutoff is coerced to naive so the comparison never raises.
-    - Multi-line bodies are captured in full (lines between two headers, stripped
-      of leading/trailing blank lines).
+    - Multi-line bodies are captured in full (the rest of the header's block, stripped
+      of leading/trailing blank lines). Blocks start where ``_BLOCKS`` says, so a
+      demoted candidate's block, which has no header, is no part of the fragment
+      before it.
     """
-    path = persona_dir / "draft_space.md"
-    if not path.exists():
-        return []
-
     # Parse the cutoff datetime.
     try:
         cutoff = datetime.fromisoformat(last_seen_iso)
@@ -124,36 +177,18 @@ def read_drafts_since(persona_dir: Path, last_seen_iso: str) -> list[DraftFragme
     if cutoff.tzinfo is not None:
         cutoff = cutoff.replace(tzinfo=None)
 
-    # Walk the file collecting header-delimited blocks.
     fragments: list[DraftFragment] = []
-    current_ts: str | None = None
-    current_source: str | None = None
-    current_body_lines: list[str] = []
-
-    def _flush() -> None:
-        if current_ts is None:
-            return
-        body = "\n".join(current_body_lines).strip()
+    for block in entries.split_blocks(read_draft_space(persona_dir), _BLOCKS):
+        header, _, body = block.partition("\n")
+        m = _HEADER_PATTERN.match(header)
+        if m is None:
+            continue
         try:
-            hdr_dt = datetime.strptime(current_ts, "%Y-%m-%d %H:%M")
+            hdr_dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M")
         except ValueError:
-            return
+            continue
         if hdr_dt > cutoff:
-            fragments.append(DraftFragment(ts=current_ts, source=current_source or "", body=body))
-
-    with reporting_io_fault(persona_dir, path):
-        lines = path.read_text(encoding="utf-8").splitlines()
-    for line in lines:
-        m = _HEADER_PATTERN.match(line)
-        if m:
-            _flush()
-            current_ts = m.group(1)
-            current_source = m.group(2)
-            current_body_lines = []
-        elif current_ts is not None:
-            current_body_lines.append(line)
-
-    _flush()
+            fragments.append(DraftFragment(ts=m.group(1), source=m.group(2), body=body.strip()))
     return fragments
 
 

@@ -14,8 +14,9 @@ beforeEach(() => {
 });
 
 describe("readDamageNotices", () => {
-  const full = { damage: { databases: ["works.db"] }, ask: ["soul.json"], info: [{ file: "a.json", why: "w" }], settings: true };
-  const none = { damage: null, ask: [], info: [], settings: false };
+  const offers = [{ question: "voice", file: "voice.md", why: "w" }];
+  const full = { damage: { databases: ["works.db"] }, ask: ["soul.json"], offers, info: [{ file: "a.json", why: "w" }], settings: true };
+  const none = { damage: null, ask: [], offers: [], info: [], settings: false };
 
   it.each([
     ["everything", async () => full, full],
@@ -52,5 +53,11 @@ describe("damageNoticeMessage", () => {
   it("names the damaged databases, and reads without names", () => {
     expect(damageNoticeMessage({ databases: ["memories.db", "hebbian.db"] })).toContain("memories.db, hebbian.db");
     expect(damageNoticeMessage({ databases: [] })).toMatch(/repair is under way\.$/);
+  });
+
+  it("names the file and the error of a note that cannot be looked at, and claims no repair", () => {
+    const message = damageNoticeMessage({ databases: [], unseen: "/k/database_damage.json: permission denied" });
+    expect(message).toContain("/k/database_damage.json: permission denied");
+    expect(message).not.toMatch(/repair|damaged/i);
   });
 });

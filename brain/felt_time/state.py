@@ -6,12 +6,23 @@ Spec §2 `state.py` + §3 recovery model.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from brain import dev_constants
-from brain.health.attempt_heal import save_with_backup
-from brain.health.json_io import read_json_walk
+from brain.health.entries import Items, Members, Parts, Value, writable
+from brain.health.json_io import (
+    DryRunReads,
+    JsonFileError,
+    JsonRead,
+    Recovery,
+    dry_kwargs,
+    read_json_result,
+    write_json,
+)
 from brain.state_compat import from_known_fields
 
 ANCHOR_TYPES = ("dream", "growth", "soul", "arc")
@@ -26,6 +37,8 @@ class Anchor:
     label: str
     source_ref: str  # e.g. "dreams.log.jsonl:42" or "growth.log.jsonl:128"
     event_type: str = ""  # populated for arc anchors: "arc_opened" | "arc_closed"
+    # Fields of a saved anchor this version does not know (a newer version's): saved back as they were.
+    extra: dict = field(default_factory=dict, hash=False)
 
 
 @dataclass
@@ -69,6 +82,8 @@ class FeltTimeState:
     # The recent averages of the lift-list and drain-list feelings as the previous heartbeat saw them (spec 1.10). None means
     # the field is absent from the file ("missing": the next heartbeat's feeling effect is 0 and it then writes the values).
     energy_feelings: dict[str, float] | None = None
+    # Top-level names of the file this version does not know: saved back as they were.
+    extra: dict = field(default_factory=dict)
 
     @classmethod
     def cold_start(cls) -> FeltTimeState:
@@ -77,14 +92,37 @@ class FeltTimeState:
 
 STATE_FILENAME = "felt_time_state.json"
 
+_ANCHOR_FIELDS = ("type", "ts", "label", "source_ref", "event_type")
+_COUNTER_FIELDS = ("heartbeats", "chat_turns", "reflex_firings", "wall_clock_s")
+# What moves on together at a tick: one entry of the file, taken whole from one copy (#838 10.2), because the next tick counts
+# on from that copy's `last_tick_ts`.
+_CLOCK_KEYS = (
+    "lived_age_hours",
+    "last_tick_ts",
+    "first_tick_ts",
+    "pressure",
+    "horizon_pressure",
+    "replayed",
+    "energy_level",
+    "energy_long_avg",
+    "energy_long_weight",
+    "energy_feelings",
+)
+_CLOCK_REQUIRED = ("lived_age_hours", "last_tick_ts", "pressure")  # written by every version of the app
+_STATE_KEYS = (*_CLOCK_KEYS, "anchors", "arc_anchors", "weather_baselines")
+
+
+def _anchor_payload(anchor: Anchor) -> dict:
+    return {**{name: getattr(anchor, name) for name in _ANCHOR_FIELDS}, **anchor.extra}
+
 
 def persist(state: FeltTimeState, persona_dir: Path) -> None:
-    """Atomic save via .bak rotation (save_with_backup) — same pattern as persona_config + user_preferences."""
+    """Atomic save with the three-copy backup chain (`write_json`)."""
     persona_dir.mkdir(parents=True, exist_ok=True)
     target = persona_dir / STATE_FILENAME
     payload = {
         "lived_age_hours": state.lived_age_hours,
-        "anchors": {k: asdict(v) for k, v in state.anchors.items()},
+        "anchors": {k: _anchor_payload(v) for k, v in state.anchors.items()},
         "pressure": asdict(state.pressure),
         "last_tick_ts": state.last_tick_ts,
         "first_tick_ts": state.first_tick_ts,
@@ -98,14 +136,15 @@ def persist(state: FeltTimeState, persona_dir: Path) -> None:
             }
             for k, v in state.horizon_pressure.items()
         },
-        "arc_anchors": [asdict(a) for a in state.arc_anchors],
+        "arc_anchors": [_anchor_payload(a) for a in state.arc_anchors],
         "energy_level": state.energy_level,
         "energy_long_avg": state.energy_long_avg,
         "energy_long_weight": state.energy_long_weight,
     }
     if state.energy_feelings is not None:  # absent from the file means "missing" (spec 1.10)
         payload["energy_feelings"] = state.energy_feelings
-    save_with_backup(target, payload)
+    payload.update(state.extra)
+    write_json(target, payload, backups=dev_constants.BACKUP_COPIES, persona_dir=persona_dir)
 
 
 def _finite_number(value: object) -> float | None:
@@ -147,21 +186,6 @@ def _energy_level_of(data: dict) -> float:
     return dev_constants.BODY_ENERGY_BASELINE if level is None else level
 
 
-def read_energy_level(persona_dir: Path) -> float:
-    """The saved energy level, unrounded, read from `felt_time_state.json` (spec 1.6).
-
-    Readers use this, not `load_or_recover` (which scans four log files on a miss). It reads through the same backup walk
-    with the same validator as `load_or_recover` (main, then `.bak1`..`.bak3`), so on a corrupt main file the level and the
-    lived age come from the same copy. Energy values are not part of that validator: a bad energy value never makes a copy
-    corrupt, it only gives the baseline. Keeps no copy of the file and writes nothing to it. No valid copy at all, or a field that
-    is absent or not a finite number, gives the baseline.
-    """
-    walk = read_json_walk(persona_dir / STATE_FILENAME, expect=dict, validate=_validate_state_data)
-    if walk.source is None:
-        return dev_constants.BODY_ENERGY_BASELINE
-    return _energy_level_of(walk.data)
-
-
 def _logs_hold_an_anchor(persona_dir: Path) -> bool:
     """Whether the anchor logs hold any counting row (#676 D15): the rebuild trigger reads the
     one source map (`anchors._SOURCES`, each source under its own counting rules and with
@@ -172,26 +196,26 @@ def _logs_hold_an_anchor(persona_dir: Path) -> bool:
     return bool(extract_all(persona_dir))
 
 
-def _is_real(x: object) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+def _check_lived_age(value: object) -> None:
+    number = _finite_number(value)
+    if number is None or number < 0:
+        raise TypeError("lived_age_hours is not a finite non-negative number")
 
 
 def _check_counters(pc: PressureCounters) -> None:
-    for name in ("heartbeats", "chat_turns", "reflex_firings", "wall_clock_s"):
-        if not _is_real(getattr(pc, name)):
+    for name in _COUNTER_FIELDS:
+        if _finite_number(getattr(pc, name)) is None:
             raise TypeError(f"pressure counter {name} is not a finite number")
 
 
 def _check_anchor(a: Anchor) -> None:
-    for name in ("type", "ts", "label", "source_ref", "event_type"):
+    for name in _ANCHOR_FIELDS:
         if not isinstance(getattr(a, name), str):
             raise TypeError(f"anchor field {name} is not a string")
 
 
 def _check_iso(value: object, key: str) -> None:
     """None or an ISO-8601 string that datetime.fromisoformat accepts (tick() parses it)."""
-    from datetime import datetime
-
     if value is None:
         return
     if not isinstance(value, str):
@@ -199,11 +223,15 @@ def _check_iso(value: object, key: str) -> None:
     datetime.fromisoformat(value)
 
 
+def _check_period_start(value: object) -> None:
+    if value is not None and not isinstance(value, str):
+        raise TypeError("period_start_ts is not a string")
+
+
 def _validate_state(state: FeltTimeState) -> None:
     """Raise TypeError/ValueError if any leaf of a deserialised state has the wrong type
     or an impossible value (a wrong-typed field counts as corrupt). Pure."""
-    if not _is_real(state.lived_age_hours) or state.lived_age_hours < 0:
-        raise TypeError("lived_age_hours is not a finite non-negative number")
+    _check_lived_age(state.lived_age_hours)
     _check_iso(state.last_tick_ts, "last_tick_ts")
     _check_iso(state.first_tick_ts, "first_tick_ts")
     _check_counters(state.pressure)
@@ -212,8 +240,7 @@ def _validate_state(state: FeltTimeState) -> None:
     for bucket in state.horizon_pressure.values():
         _check_counters(bucket.counters)
         _check_counters(bucket.prev_counters)
-        if bucket.period_start_ts is not None and not isinstance(bucket.period_start_ts, str):
-            raise TypeError("period_start_ts is not a string")
+        _check_period_start(bucket.period_start_ts)
 
 
 def _object(value: object, key: str) -> dict:
@@ -221,6 +248,118 @@ def _object(value: object, key: str) -> dict:
     if not isinstance(value, dict):
         raise TypeError(f"{key} is not an object")
     return value
+
+
+def _anchor_of(raw: Any) -> Anchor:
+    anchor = from_known_fields(Anchor, raw)  # TypeError for a non-object or a missing field
+    return replace(anchor, extra={k: v for k, v in raw.items() if k not in _ANCHOR_FIELDS})
+
+
+# --------------------------------------------------------------------------------------------------
+# The file's entries (#838 10.2): each anchor, each arc anchor, each weather baseline, and the clock
+# --------------------------------------------------------------------------------------------------
+
+
+def _check_counter_map(value: object) -> None:
+    _check_counters(from_known_fields(PressureCounters, value or {}))
+
+
+def _check_horizon(value: object) -> None:
+    for bucket in _object(value or {}, "horizon_pressure").values():
+        bucket = _object(bucket, "horizon bucket")
+        _check_counter_map(bucket.get("counters"))
+        _check_counter_map(bucket.get("prev_counters"))
+        _check_period_start(bucket.get("period_start_ts"))
+
+
+# The energy values and `replayed` have no check: the loader reads them leniently (a bad energy value takes the baseline) and
+# so they never make a copy wrong. A number that is not finite is the exception, for any key: the strict writer cannot write it,
+# so the clock that holds one is wrong (16, S123 note 4).
+_CLOCK_CHECKS = {
+    "lived_age_hours": _check_lived_age,
+    "last_tick_ts": partial(_check_iso, key="last_tick_ts"),
+    "first_tick_ts": partial(_check_iso, key="first_tick_ts"),
+    "pressure": _check_counter_map,
+    "horizon_pressure": _check_horizon,
+}
+
+
+def _check_clock(value: Any) -> None:
+    # Accepted edge (#838 3.14, P4): a key a later version added (first_tick_ts, horizon_pressure, the energy fields) that is
+    # misnamed in a file that still parses reads as absent; the newest-backup rule works on parts, not on keys inside one.
+    for key in _CLOCK_REQUIRED:
+        value[key]  # KeyError: a part every version wrote is gone
+    for key, check in _CLOCK_CHECKS.items():
+        if key in value:
+            check(value[key])
+
+
+def _default_clock() -> dict:
+    return {"lived_age_hours": 0.0, "last_tick_ts": None, "pressure": asdict(PressureCounters())}
+
+
+def _sound_counters(value: Any) -> Any:
+    """``value`` without its bad counters, each of which then takes its default."""
+    if not isinstance(value, dict):
+        return value
+    return {k: v for k, v in value.items() if k not in _COUNTER_FIELDS or _finite_number(v) is not None}
+
+
+def _sound_bucket(bucket: dict) -> dict:
+    period = bucket.get("period_start_ts")
+    return {
+        **bucket,
+        "counters": _sound_counters(bucket.get("counters") or {}),
+        "prev_counters": _sound_counters(bucket.get("prev_counters") or {}),
+        "period_start_ts": period if isinstance(period, str) else None,
+    }
+
+
+def _salvage_clock(copies: list[dict]) -> dict:
+    """The clock when no copy holds it whole: the parts that read are kept and only a bad one takes its default. All of it
+    comes from one copy, the first whose lived age reads, so that its tick time belongs to its lived age."""
+    ages = ((c, _finite_number(c.get("lived_age_hours"))) for c in copies)
+    parts = next((c for c, age in ages if age is not None and age >= 0), copies[0])
+    out = _default_clock()
+    for key, value in parts.items():
+        if key == "pressure":
+            value = _sound_counters(value)
+        elif key == "horizon_pressure" and isinstance(value, dict):
+            value = {name: _sound_bucket(b) for name, b in value.items() if isinstance(b, dict)}
+        if not writable(value):
+            continue
+        try:
+            _CLOCK_CHECKS.get(key, lambda _: None)(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        out[key] = value
+    return out
+
+
+def _check_anchor_entry(raw: object) -> None:
+    _check_anchor(_anchor_of(raw))
+
+
+def _check_baseline(value: object) -> None:
+    # nothing has ever written one; asking for a mean keeps an anchor or a counter map from reading as a baseline
+    if _finite_number(_object(value, "weather baseline").get("mean")) is None:
+        raise TypeError("a weather baseline has no mean")
+
+
+_ENTRIES = Parts(
+    {
+        "clock": Value(
+            _check_clock,
+            keys=_CLOCK_KEYS,
+            may_lack=("energy_feelings",),
+            default=_default_clock,
+            salvage=_salvage_clock,
+        ),
+        "anchors": Members(_check_anchor_entry),
+        "arc_anchors": Items(_check_anchor_entry, name=lambda a: a["source_ref"], always=False),
+        "weather_baselines": Members(_check_baseline),
+    }
+)
 
 
 def _state_from_data(data: object) -> FeltTimeState:
@@ -246,10 +385,10 @@ def _state_from_data(data: object) -> FeltTimeState:
     raw_arcs = data.get("arc_anchors") or []
     if not isinstance(raw_arcs, list):
         raise TypeError("arc_anchors is not a list")
-    arc_anchors = [from_known_fields(Anchor, a) for a in raw_arcs]
+    arc_anchors = [_anchor_of(a) for a in raw_arcs]
 
     raw_anchors = _object(data.get("anchors") or {}, "anchors")
-    anchors = {k: from_known_fields(Anchor, v) for k, v in raw_anchors.items()}
+    anchors = {k: _anchor_of(v) for k, v in raw_anchors.items()}
 
     # Seed arc_anchors from anchors["arc"] when upgrading from old state format.
     if not arc_anchors and "arc" in anchors:
@@ -258,6 +397,8 @@ def _state_from_data(data: object) -> FeltTimeState:
     state = FeltTimeState(
         lived_age_hours=data.get("lived_age_hours", 0.0),
         anchors=anchors,
+        # Accepted edge (#838 3.13, P4): a field inside `pressure` or a horizon bucket that this version does not know is
+        # dropped at the next tick.
         pressure=from_known_fields(PressureCounters, data.get("pressure") or {}),
         last_tick_ts=data.get("last_tick_ts"),
         first_tick_ts=data.get("first_tick_ts"),
@@ -266,51 +407,71 @@ def _state_from_data(data: object) -> FeltTimeState:
         horizon_pressure=horizon_pressure,
         arc_anchors=arc_anchors,
         # The four energy fields are read leniently and are NOT part of the shape checks below: a bad energy value
-        # defaults only that field and never sends the file to an older backup.
+        # defaults only that field (see `_CLOCK_CHECKS` for a number that is not finite).
         energy_level=_energy_level_of(data),
         energy_long_avg=_finite_number(data.get("energy_long_avg")) or 0.0,
         energy_long_weight=_energy_weight_of(data.get("energy_long_weight")),
         energy_feelings=_energy_feelings_of(data.get("energy_feelings")),
+        extra={k: v for k, v in data.items() if k not in _STATE_KEYS},
     )
     _validate_state(state)
     state.lived_age_hours = float(state.lived_age_hours)
     return state
 
 
-def _validate_state_data(data: object) -> None:
-    """`read_json_walk`'s validator: raise ValueError/TypeError unless `data` builds a well-typed state.
+def read_state_file(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> JsonRead:
+    """The one read of `felt_time_state.json`: a damaged file is repaired entry by entry, a missing one comes back from its
+    backups. ``{}`` with outcome "missing" when there is no file and no copy; raises ``JsonFileError`` when nothing reads.
+    ``dry_reads`` makes it the shared read-only form."""
+    path, dry = persona_dir / STATE_FILENAME, dry_kwargs(dry_reads)
+    return read_json_result(path, default=dict, recover=Recovery.RESTORE, entries=_ENTRIES, persona_dir=persona_dir, **dry)  # json-io: ok -- 10.2
 
-    The walk counts only those two as "this copy is bad" and lets anything else propagate as a validator
-    bug. `_state_from_data` checks every shape itself, so only the two errors a wrong value can still
-    raise there (an int too large for a float, nesting too deep) are converted here. An AttributeError
-    or KeyError is a bug in the builder and must propagate: converting it would reject main and every
-    backup alike and replay from lived age 0.0 (#384).
-    """
+
+def _read_state(persona_dir: Path) -> tuple[dict, bool] | None:
+    """(the saved state's data, whether it is the live file as it stood); None when nothing can be read."""
+    live = True
     try:
-        _state_from_data(data)
-    except (OverflowError, RecursionError) as exc:
-        raise TypeError(f"felt-time state has the wrong shape: {exc!r}") from exc
+        result = read_state_file(persona_dir)
+    except JsonFileError as exc:
+        if exc.kind != "io":
+            # Accepted edge (P4): also a writer that keeps changing the file under the repair ends here.
+            return None
+        # A disk fault is not damage, and the backups may well read (10.2: the replay runs only when nothing can be read).
+        live = False
+        result = read_state_file(persona_dir, dry_reads=DryRunReads(persona_dir))
+    if result.outcome in ("missing", "defaulted"):
+        return None
+    return result.data, live and result.outcome == "ok"
+
+
+def read_energy_level(persona_dir: Path) -> float:
+    """The saved energy level, unrounded, read from `felt_time_state.json` (spec 1.6).
+
+    Readers use this, not `load_or_recover` (which scans four log files on a miss). It reads the file as `load_or_recover`
+    does, so the level and the lived age come from the same copy. A value that is absent or not a number gives the baseline;
+    so does a file of which nothing reads. Never raises for a damaged or unreadable file.
+    """
+    read = _read_state(persona_dir)
+    if read is None:
+        return dev_constants.BODY_ENERGY_BASELINE
+    return _energy_level_of(read[0])
 
 
 def load_or_recover(persona_dir: Path) -> tuple[FeltTimeState, bool]:
     """Returns (state, recovered). recovered is False only for a clean load of the
-    live state file. Read-only: nothing here writes (only FeltTime.tick persists).
+    live state file.
 
-    - State file parses and is well-typed: loaded as-is. Newer anchor-log rows are
-      NOT a reason to discard it; the next FeltTime.tick folds them in (#384).
-    - State file missing or corrupt (unparseable or a wrong-typed field): walk .bak1,
-      .bak2, .bak3 without touching them; the first good one is used as saved.
-    - No good state file or backup, anchor logs exist: replayed from the logs (lived
-      age 0.0, the recovery honesty contract).
+    - State file reads: loaded as-is. Newer anchor-log rows are NOT a reason to
+      discard it; the next FeltTime.tick folds them in (#384).
+    - State file damaged: repaired entry by entry from its backups (`read_state_file`).
+      Missing: it comes back from its backups.
+    - Nothing can be read, anchor logs exist: replayed from the logs (lived age 0.0,
+      the recovery honesty contract).
     - Nothing to recover from (a brand-new persona): cold start.
     """
-    # The walk treats a missing main file like a corrupt one. A missing main file is not "no
-    # state": save_with_backup renames live -> .bak1 just before the new file lands, so a
-    # reader in that window must still find the backups. It reads bytes as UTF-8 (BOM
-    # allowed), writes nothing, and logs each copy it skips.
-    walk = read_json_walk(persona_dir / STATE_FILENAME, expect=dict, validate=_validate_state_data)
-    if walk.source is not None:
-        return _state_from_data(walk.data), walk.source != "main"
+    read = _read_state(persona_dir)
+    if read is not None:
+        return _state_from_data(read[0]), not read[1]
 
     if _logs_hold_an_anchor(persona_dir):
         from brain.felt_time import _replay_from_logs  # local import avoids cycle

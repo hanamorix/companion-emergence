@@ -755,22 +755,32 @@ def _look_before_start(persona_dir: Path) -> bool | None:
 
 
 def _noted(persona_dir: Path) -> bool:
+    """True when the damage note keeps a start off: there is one, or it cannot be told whether there is (spec 8.5). Either way
+    a failed start says nothing about the brain, and there is no service start to wait for."""
     from brain.health import damage_note
 
-    return damage_note.note_exists(persona_dir)
+    try:
+        return damage_note.note_exists(persona_dir)
+    except OSError:
+        return True
 
 
 def _stopped_for_repair(persona_dir: Path) -> bool:
-    """True when the persona folder holds a damage note: a start then starts no bridge. It starts the repair if none runs and
-    says what a refused open says (#838 spec 8.5, build answer B27). Nothing is recorded as a crash.
+    """True when the persona folder holds a damage note, or it cannot be told whether it does: a start then starts no bridge.
+    With a note it starts the repair if none runs and says what a refused open says (#838 spec 8.5, build answer B27); without
+    that certainty it starts no repair and says which file cannot be looked at. Nothing is recorded as a crash.
 
     Accepted edge (P4): a repair process that is killed leaves the app off until the next start, command or opening of the
     window, which starts the repair again."""
-    if not _noted(persona_dir):
-        return False
     from brain.bridge import stop_everything
     from brain.health import damage_note
 
+    try:
+        if not damage_note.note_exists(persona_dir):
+            return False
+    except OSError as exc:
+        print(damage_note.report_unseen(persona_dir, exc), file=sys.stderr)
+        return True
     stop_everything.spawn_repair_if_needed(persona_dir)
     print(damage_note.refusal_words(persona_dir), file=sys.stderr)
     return True
@@ -1420,8 +1430,8 @@ def status_dict(persona_dir: Path) -> dict:
         "stop_requested_at": s.stop_requested_at if s else None,
         "client_origin": s.client_origin if s else None,
         "recovery_needed": state_file.recovery_needed(persona_dir),
-        # #838: a damaged database stopped the app and its repair has not finished; the app's brain-update recovery takes
-        # nothing back for a start that ended for that.
+        # #838: a damaged database stopped the app and its repair has not finished, or it cannot be told whether there is a
+        # damage note; the app's brain-update recovery takes nothing back for a start that ended for either.
         "repair_pending": _noted(persona_dir),
         # #456 (plan I9, S7-g, C48): the stop intent with its state, what is still running in a stop of THIS bridge,
         # the service install state, the supervisor's state and the kill helper's stated bound.

@@ -19,6 +19,7 @@ Use these for every JSON/JSONL read or write; do not call json.load/open/os.repl
 | `JsonFileNotFound` (class) | brain/health/json_io.py:195 | The `kind == "missing"` JsonFileError; also a FileNotFoundError. |
 | `JsonRead` (class) | brain/health/json_io.py:204 | Result record of read_json_result: `data`, `outcome` (ok, missing, defaulted, restored, reset), `kind` and any `anomaly`. |
 | `read_json` | brain/health/json_io.py:273 | Read a whole JSON file under a Recovery policy (default factory, expected type, validator, fallback files, and `persona_dir=` the persona folder that holds the file) and return its data. |
+| `read_key` | brain/health/json_io.py | The private-key read under the one heal: a damaged key is kept aside owner-only and replaced by its other copy, a missing one restored from it, the other copy stays; used by `kindled_link/identity.py` (#838 9.3). |
 | `read_json_result` | brain/health/json_io.py:293 | Same read as read_json but returns a JsonRead, so the caller can see whether the file was missing, defaulted or restored; with `persona_dir=` a heal keeps the damaged bytes under `damaged_files/<stamp>/` and writes a row of the persona's alarm log. |
 | `write_json` | brain/health/json_io.py:766 | Atomically write data as JSON: strict encoding (no NaN), optional .bak1..N chain, file mode, read-back verify, create-only, and log-instead-of-raise; returns True if written. |
 | `encode_jsonl` | brain/health/json_io.py:884 | The one JSONL encoder: dict records to ASCII lines (newline terminated) as bytes; raises before anything is written. |
@@ -64,8 +65,10 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `handle_key` | brain/utils/file_ops.py | `stat_key` of the file an open handle holds, so the key of bytes just read compares with `stat_path(path).key` (used by `read_bytes_stat` and the blob check). |
 | `read_bytes_stat` | brain/utils/file_ops.py:75 | Read a whole file and return its bytes with the stat key taken from the open handle; retries a Windows sharing violation. |
 | `open_read` | brain/utils/file_ops.py:85 | Open a file for reading bytes (for a caller that streams it) with the read retry: a Windows sharing violation is retried, one attempt elsewhere; the caller closes it. |
+| `safetensors_damage` | brain/utils/file_ops.py | What the safetensors library's own reader says is wrong with a file (header and size, nothing loaded), or None when it opens; the library is imported only when called, and any other error raises. |
 | `replace_file` | brain/utils/file_ops.py:95 | `os.replace` of a file or folder with the transient-failure retry. |
 | `delete_file` | brain/utils/file_ops.py:100 | Delete a file with the retry; a missing file is not an error, a failure that persists raises, a folder raises IsADirectoryError at once on every system (never retried). |
+| `make_private` | brain/utils/file_ops.py | Best-effort owner-only mode (0o600) for a file that holds a secret; never raises; no effect on who may read it on Windows. |
 | `delete_tree` | brain/utils/file_ops.py:121 | Delete a folder and its content with the retry; a missing folder is not an error; a file or a symbolic link is refused, never followed. |
 | `is_link` | brain/utils/file_ops.py | Whether a path is itself a symbolic link (`stat_path` follows links). |
 | `make_dirs` | brain/utils/file_ops.py | Make a folder and its missing parents if it is not there; a file in the way raises. |

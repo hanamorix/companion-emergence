@@ -21,7 +21,6 @@ until then, mode is binary.
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from datetime import UTC, datetime
@@ -290,19 +289,18 @@ def _build_embedding_download_notice() -> dict[str, Any] | None:
 def _felt_time_recovered(persona_dir: Path) -> bool:
     """True iff felt-time state was rebuilt from logs and no tick has run since.
 
-    Reads the persisted state file directly to avoid the side effect of
-    constructing a FeltTime instance just for this read. Once the
+    Reads the state file through felt time's own repairing read, not
+    `load_or_recover`, whose replay this flag is not about. Once the
     supervisor's heartbeat-tick runs, replayed is cleared and the
     banner naturally drops on the next /persona/state poll.
 
-    Fail-soft: returns False on any read or parse error so a half-booted
+    Fail-soft: returns False when the read raises so a half-booted
     brain doesn't pin the banner on permanently.
     """
-    state_file = persona_dir / "felt_time_state.json"
-    if not state_file.exists():
-        return False
     try:
-        return bool(json.loads(state_file.read_text(encoding="utf-8")).get("replayed", False))
+        from brain.felt_time.state import read_state_file
+
+        return bool(read_state_file(persona_dir).data.get("replayed", False))
     except Exception:  # noqa: BLE001
         return _flag_failed("felt_time_recovered")
 

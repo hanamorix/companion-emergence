@@ -42,6 +42,7 @@ def extract_crystallizations_from_og(
       - 'malformed'          (missing required field, bad timestamp, etc.)
       - 'revoked'            (entry has revoked_at — skip; the new framework
                               has its own revoke flow, we don't import history)
+      - 'crystallizations is not a list' (the whole list is left out)
 
     Missing nell_soul.json file → ([], []) silently. Caller decides whether
     that's an anomaly.
@@ -55,7 +56,7 @@ def extract_crystallizations_from_og(
 
     crystals_raw = data.get("crystallizations") or []
     if not isinstance(crystals_raw, list):
-        return [], []
+        return [], [{"id": "?", "reason": "crystallizations is not a list"}]
 
     active: list[Crystallization] = []
     skipped: list[dict] = []

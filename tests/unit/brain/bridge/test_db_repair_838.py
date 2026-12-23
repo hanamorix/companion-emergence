@@ -421,6 +421,60 @@ def test_the_repair_waits_until_nothing_uses_the_databases(persona, starts, _no_
     assert starts == [] and (persona / "memories.db").read_bytes() == GARBAGE
 
 
+def _unlookable(monkeypatch) -> list[bool]:
+    """While the list holds True, the note's file cannot be looked at."""
+    on = [True]
+    real = damage_note.stat_path
+
+    def look(target):
+        if on[0] and Path(target).name == NOTE:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real(target)
+
+    monkeypatch.setattr(damage_note, "stat_path", look)
+    return on
+
+
+def test_a_running_repair_waits_through_a_note_it_cannot_look_at(persona, starts, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    monkeypatch.setattr(daemon, "lock_holder", lambda persona_dir: 1)
+    on = _unlookable(monkeypatch)
+    waited: list = []
+
+    def sleep(seconds: float) -> None:
+        waited.append(seconds)
+        if len(waited) == 3:
+            on[0] = False
+            (persona / NOTE).unlink()
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert len(waited) == 3 and starts == []
+
+
+def test_the_retry_of_the_start_goes_on_while_the_note_cannot_be_looked_at(persona, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _write_note(persona)
+    _damage(persona / "memories.db")
+    results = [2, 0]
+    on = _unlookable(monkeypatch)
+    on[0] = False
+
+    def start(args, **kwargs):
+        on[0] = True
+        monkeypatch.setattr(state_file, "is_running", lambda persona_dir: False)
+        return results.pop(0)
+
+    monkeypatch.setattr(daemon, "cmd_start", start)
+    seen: list = []
+
+    db_repair.run_repair(persona, sleep=seen.append)
+
+    assert seen == [30.0] and results == []
+
+
 @pytest.mark.parametrize(
     ("results", "running", "stopped_by_user", "waited", "rows", "left"),
     [

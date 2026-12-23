@@ -9,8 +9,14 @@ files of no persona::
 
 A read that could not get a file's bytes calls :func:`note`, which adds it as ``found_once``. The bridge's looks
 (``brain.health.unreadable``) make it ``ask``, the only state the window asks about. A "no" makes it ``no`` until the next
-start. ``info`` entries tell the user what a yes could not do, which settings of theirs a repair changed, and which chat model
-a start applied (``brain.model_migration``); they stay until closed. ``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
+start. The tuned judge's one entry (``brain.memory.judge_lora``) is never asked about: the looks make it ``lasting`` instead,
+and the next judge step rebuilds (#838 B45). ``info`` entries tell the user what a yes could not do or did, which settings of
+theirs a repair changed, and which chat model a start applied (``brain.model_migration``); they stay until closed.
+``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
+
+Besides ``replace`` there are three offers, each put at ``ask`` by the code that finds the problem (:func:`offer`), with the
+window's words in ``why``: ``voice`` (``voice.md``), ``add_back`` (under the kept-aside folder of a restore) and ``new_key``
+(the link key). The looks drop an offer whose problem is gone.
 
 Accepted edge (#838 6.5, P4): a Close names the file, so it drops every entry of that file, also one that arrived between
 the press and the carry-out.
@@ -20,8 +26,9 @@ temporary name, then renamed) and deleted here once carried out::
 
     {"question": "replace", "answer": "yes" | "no" | "close", "files": ["<path inside the persona folder>", ...]}
 
-Names sort in the order of the presses (``question_request_<milliseconds since 1970, 13 digits>.json``); for one file the last
-"yes" or "no" wins. "close" drops the ``info`` entries of the files it names. A request for another question is left in place.
+``question`` is that of the entry the press answers. Names sort in the order of the presses
+(``question_request_<milliseconds since 1970, 13 digits>.json``); for one file the last "yes" or "no" wins. "close" drops the
+``info`` entries of the files it names. A request for an unknown question is left in place.
 
 Several processes write the notice, so each change is a read, change and write under the notice's own lock, held for nothing
 else.
@@ -57,7 +64,14 @@ _NOT_THE_USERS = frozenset({"last_opened_at", "legacy_model_settings", "extra"})
 FOUND_ONCE = "found_once"
 ASK = "ask"
 NO = "no"
+LASTING = "lasting"
 REPLACE = "replace"
+VOICE = "voice"
+ADD_BACK = "add_back"
+NEW_KEY = "new_key"
+#: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
+_ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "sqlite_integrity_fail", NEW_KEY: "key_invalid"}
+QUESTIONS = tuple(_ROW_KINDS)
 
 _muted: ContextVar[bool] = ContextVar("question_notice_muted", default=False)
 
@@ -103,6 +117,42 @@ def update(folder: Path, change: Callable[[dict[str, Any]], object]) -> None:
         change(data)
         if repr(data) != before:
             write_json(path, data)
+
+
+def record(persona_dir: Path, question: str, name: str, verb: str, detail: str) -> None:
+    """The alarm-log row of a question (#838 6.5): ``verb`` is ``offered`` or ``answered``."""
+    from brain.health.anomaly import BrainAnomaly
+    from brain.health.report import report_anomaly
+
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=name.rsplit("/", 1)[-1],
+            kind=_ROW_KINDS[question],  # type: ignore[arg-type]
+            action=f"{question}_{verb}",  # type: ignore[arg-type]
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=detail,
+        ),
+    )
+
+
+def offer(persona_dir: Path, question: str, name: str, why: str, **extra: str | None) -> None:
+    """Ask ``why`` about ``name``: a new entry at ``ask``, with its row. A file already listed is left as it is, and a dry run
+    writes nothing. ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
+    if _muted.get():
+        return
+    made: list[str] = []
+
+    def change(data: dict[str, Any]) -> None:
+        if name not in data["files"]:
+            data["files"][name] = {"question": question, "state": ASK, "why": why, **extra}
+            made.append(name)
+
+    update(persona_dir, change)
+    if made:
+        record(persona_dir, question, name, "offered", "the user is asked")  # wording: owner, end of build
 
 
 def add_info(folder: Path, name: str, why: str, *, repaired: bool = False) -> None:
@@ -217,19 +267,20 @@ def forget(path: Path, persona_dir: Path | None = None) -> None:
 
 
 def noted(persona_dir: Path) -> list[Path]:
-    """The files listed in the persona's notice and in the home's, sorted. A notice that cannot be read is logged and lists
-    nothing, so that the other one is still looked at."""
+    """The files listed to be replaced in the persona's notice and in the home's, sorted; the offers are not among them. A
+    notice that cannot be read is logged and lists nothing, so that the other one is still looked at."""
     found: list[Path] = []
     for folder in {Path(persona_dir), get_home()}:
         try:
-            found.extend(folder / name for name in read(folder)["files"])
+            files = read(folder)["files"]
+            found.extend(folder / name for name, entry in files.items() if entry.get("question", REPLACE) == REPLACE)
         except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: an unreadable notice is read again at the next look
             logger.warning("the question notice of %s cannot be read (%s)", folder, exc)
     return sorted(found)
 
 
 def requests(persona_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
-    """The waiting requests of the question this code carries out, oldest first. A request that is not one (not an object, an
+    """The waiting requests of the questions this code carries out, oldest first. A request that is not one (not an object, an
     unknown answer, no list of files) is deleted; one that cannot be read, or asks about something else, is left."""
     from brain.health.json_io import JsonFileError, Recovery, read_json
 
@@ -245,7 +296,7 @@ def requests(persona_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
                 logger.warning("a damaged answer %s is deleted (%s)", path, exc)
                 delete_file(path)
             continue
-        if not data or data.get("question") != REPLACE:
+        if not data or data.get("question") not in QUESTIONS:
             continue
         files = data.get("files")
         if data.get("answer") not in ("yes", "no", "close") or not isinstance(files, list):

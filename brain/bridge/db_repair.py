@@ -7,8 +7,8 @@ lock without waiting and hold it to the end; let this process open past the dama
 from its verified hourly copy, through temp files, keeping the damaged set in ``damaged_files/``; remove the note LAST; release
 the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged, and the
 changes logged after the copy are replayed onto the temp files (`sqlite_open.replay_change_log`). When the replay cannot run in
-full the copies go back as they are, the loss is reported and the pair's logs are moved aside, so that the next open makes new
-ones that agree with the restored counters. While the note
+full the copies go back as they are, the loss is reported, the window is asked whether the newer memories may be added back,
+and the pair's logs are moved aside, so that the next open makes new ones that agree with the restored counters. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
 next open that finds no repair running spawns a new one, which starts over from the copies. A copy is only ever read.
 
@@ -73,6 +73,7 @@ from brain.health.json_io import JsonFileError, Recovery, read_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.recovery import engine as recovery
 from brain.utils.atomic_write import fsync_dir
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
 from brain.utils.file_lock import file_lock
@@ -115,6 +116,15 @@ class _FolderInTheWayError(Exception):
     """A change log that would have to be moved aside is behind a folder that is a link; the error is that folder."""
 
 
+def _note_there(persona_dir: Path, *, if_unseen: bool) -> bool:
+    """``damage_note.note_exists``, with what it counts as here when it cannot be told (spec 8.5). A repair that already runs
+    waits and tries on (True); the retry of the app's start goes on too (False)."""
+    try:
+        return damage_note.note_exists(persona_dir)
+    except OSError:
+        return if_unseen
+
+
 def run_repair(persona_dir: Path, *, sleep: Callable[[float], None] = time.sleep) -> None:
     """Repair what the damage note of ``persona_dir`` names and start the app again. Returns at once when there is no note."""
     fd = _wait_for_the_databases(persona_dir, sleep)
@@ -133,7 +143,7 @@ def _wait_for_the_databases(persona_dir: Path, sleep: Callable[[float], None]) -
     """End what uses the databases until no command's run record is left and the start lock is free, then take it; None when the
     note is gone or the lock was taken by another meanwhile."""
     told: set[object] = set()  # what has been logged, so that a long wait says each thing once
-    while damage_note.note_exists(persona_dir):
+    while _note_there(persona_dir, if_unseen=True):
         if not stop_everything.end_for_repair(persona_dir, told):
             holder = daemon.lock_holder(persona_dir)
             if holder is None:
@@ -167,7 +177,7 @@ def _repair(persona_dir: Path, sleep: Callable[[float], None]) -> bool:
     """Restore and remove the note; True when the app is to be started. Failed attempts are retried here, the lock held."""
     failures = 0
     stamp = _filename_safe_timestamp(datetime.now(UTC))  # one kept-aside folder for this repair, however often it tries
-    while damage_note.note_exists(persona_dir):
+    while _note_there(persona_dir, if_unseen=True):
         try:
             return _attempt(persona_dir, stamp)
         except Exception as exc:  # noqa: BLE001 - whatever failed, the app stays stopped and the repair tries again
@@ -195,7 +205,7 @@ def _attempt(persona_dir: Path, stamp: str) -> bool:
         if folder is None:
             damage_note.set_state(persona_dir, "restoring")
             try:
-                _restore(persona_dir, group, stamp)
+                _restore(persona_dir, group, stamp, older=damage_note.noted_field(persona_dir, "older"))
             except _FolderInTheWayError as exc:  # a change log that would have to be moved
                 folder = str(exc)
             except _NoVerifiedCopyError as exc:
@@ -275,9 +285,12 @@ def _folder_in_the_way(persona_dir: Path, paths: list[Path]) -> str | None:
     return None
 
 
-def _restore(persona_dir: Path, names: list[str], stamp: str, action: AnomalyAction | None = None) -> None:
+def _restore(
+    persona_dir: Path, names: list[str], stamp: str, action: AnomalyAction | None = None, *, older: object = None
+) -> None:
     """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap. ``action``
-    replaces the action of the rows.
+    replaces the action of the rows. The row of the database named ``older`` also says that it was older than the app's own
+    records of it and where that file is kept (spec 8.6), as the note records it before anything is swapped.
 
     Accepted edge (P4): the put-back of a rebuildable database does not ask :func:`_folder_in_the_way` first; behind a folder
     that links out of the persona folder it fails and is tried again at the next maintenance pass, the app on."""
@@ -300,10 +313,13 @@ def _restore(persona_dir: Path, names: list[str], stamp: str, action: AnomalyAct
         for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
             if stat_path(temp.with_name(temp.name + suffix)) is not None:
                 raise OSError(f"{temp.name}{suffix} was left beside the restored copy")
-    for db in databases:  # every damaged file is kept aside before the first rename, so a failure here swaps nothing
+    for name, db in zip(names, databases, strict=True):  # all kept aside before the first rename: a failure swaps nothing
         present = stat_path(db) is not None
-        if move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp) is None and present:
+        kept = move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp)
+        if kept is None and present:
             raise OSError(f"the damaged {db.name} could not be kept aside")
+        if name == older and kept is not None:
+            damage_note.set_older_kept(persona_dir, kept.relative_to(persona_dir).as_posix())
         for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:
             # a sidecar of the damaged file must not meet the restored one
             if stat_path(db.with_name(db.name + suffix)) is not None:
@@ -317,9 +333,18 @@ def _restore(persona_dir: Path, names: list[str], stamp: str, action: AnomalyAct
         )
         usual: AnomalyAction = "database_restored" if lost is None else "restored_without_replay"
         detail = f"restored from the copy of {copied}"  # wording: owner, end of build
+        if name == older:
+            where = damage_note.noted_field(persona_dir, "older_kept") or dev_constants.DAMAGED_FILES_DIRNAME
+            replayed = ", with the changes logged after it" if pair and lost is None else ""
+            detail = (  # wording: owner, end of build
+                f"the database was older than the app's own records of it; the older file is kept at {where}; "
+                f"{detail}{replayed}"
+            )
         if lost is not None:
             detail += f"; the changes made after it could not be replayed: {lost}"  # wording: owner, end of build
         _report(persona_dir, name, action or usual, detail)
+        if lost is not None and name == "memories.db":
+            recovery.offer_add_back(persona_dir, stamp, copied, lost)  # before the logs go and before the note does
     if lost is not None:
         # The old log's numbers would be ahead of the restored counter, which the next open would call damage (spec 8.7): the log
         # is made anew, after the loss is reported and before the note goes.
@@ -515,7 +540,7 @@ def _start_the_app(persona_dir: Path, sleep: Callable[[float], None]) -> None:
             running = state_file.is_running(persona_dir)
         except Exception as exc:  # noqa: BLE001 - a record that cannot be read ends no retry: taken as no bridge
             logger.warning("repair: could not tell whether a bridge of %s is running (%s)", persona_dir.name, exc)
-        if running or damage_note.note_exists(persona_dir):
+        if running or _note_there(persona_dir, if_unseen=False):
             return  # someone else started it, or damage was found again and another repair has it
         if code is not None:  # a row of the start, not of a database
             failed = RuntimeError(f"the start of the app after the repair ended with {code}")

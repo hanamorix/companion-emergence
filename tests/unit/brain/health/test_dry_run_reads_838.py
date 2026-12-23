@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from brain.cli import offer_dry_run_repairs
 from brain.emotion import persona_loader, vocabulary, vocabulary_file
+from brain.health import entries
 from brain.health.json_io import (
     DryRunReads,
     Recovery,
@@ -67,6 +69,29 @@ def test_a_read_with_a_collector_walks_writes_nothing_and_records_a_present_unus
         (found,) = reads.damaged
         assert (found.path, found.state, found.copy) == (path, "unreadable" if copy == "unreadable" else "damaged", None if copy == "unreadable" else copy)
         assert (found.repair is None) == (copy == "unreadable")  # a yes cannot fix an I/O fault
+
+
+@pytest.mark.parametrize("state", ["missing", "unreadable"])
+def test_without_a_usable_main_the_walk_takes_a_bad_entry_from_the_next_backup(state: str, tmp_path: Path, capsys) -> None:
+    def text(value: object) -> None:
+        if not isinstance(value, str):
+            raise ValueError("not text")
+
+    shape = entries.Parts({"items": entries.Members(text)})
+    path = tmp_path / "thing.json"
+    if state == "unreadable":
+        path.mkdir()
+    path.with_name("thing.json.bak1").write_text(json.dumps({"items": {"a": "new", "b": 5}}), encoding="utf-8")
+    path.with_name("thing.json.bak2").write_text(json.dumps({"items": {"a": "old", "b": "old"}}), encoding="utf-8")
+    reads = DryRunReads(tmp_path)
+    before = folder_listing(tmp_path)
+
+    assert read_json(path, default=dict, entries=shape, dry_reads=reads) == {"items": {"a": "new", "b": "old"}}
+    assert folder_listing(tmp_path) == before
+    assert [f.copy for f in reads.damaged] == (["merged"] if state == "unreadable" else [])
+    offer_dry_run_repairs(reads, tmp_path, ask=False)
+    said = capsys.readouterr().err
+    assert ("backups" in said, "copy merged" in said) == (state == "unreadable", False)
 
 
 @pytest.mark.parametrize("recover", [Recovery.CONTENT, Recovery.RAISE, Recovery.RESTORE])

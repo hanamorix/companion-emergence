@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from brain import cli, dev_constants
+from brain.bridge import stop_watch
 from brain.health import damage_note
 from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
@@ -164,12 +165,33 @@ def test_a_dry_run_names_a_damaged_database_and_changes_nothing(
     ({**_KINDS, "search-index": _bad_search_index}[kind])(persona / db)
     before = _files(persona)
     monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: bool(answer))
 
     assert _run(mode) == 1
 
     assert _files(persona) == before
     assert _no_real_stop == []
-    assert f"{db}: is damaged; not repaired. The app may be running on it." in capsys.readouterr().err
+    said = capsys.readouterr()
+    assert f"{db}: is damaged; not repaired. The app may be running on it." in said.err
+    assert ("Repair the damaged files now?" in said.out) == bool(answer), "no terminal, no question"
+
+
+@pytest.mark.parametrize(
+    ("flags", "terminal"), [(["--json"], True), ([], False)], ids=["json-in-a-terminal", "no-terminal"]
+)
+def test_json_output_ends_with_the_line_that_names_the_damaged_database(
+    persona, _no_real_stop, monkeypatch, capsys, flags, terminal
+):
+    """The window reads the last line of ``nell recover --dry-run --json``."""
+    _bad_pages(persona / "memories.db")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: terminal)
+
+    assert cli.main(["recover", "--persona", "bob", "--dry-run", *flags]) == 1
+
+    out = capsys.readouterr().out
+    assert json.loads(out.splitlines()[-1]) == {"kind": "DamagedReport", "damaged": ["memories.db"]}
+    assert "Repair the damaged files now?" not in out and _no_real_stop == []
 
 
 _STARTED, _MENDED = "the repair has been started.", "repaired."
@@ -195,6 +217,7 @@ _YES = [
 def test_a_yes_does_what_any_other_open_does(persona, _no_real_stop, monkeypatch, capsys, mode, db, kind, said):
     ({**_KINDS, "search-index": _bad_search_index}[kind])(persona / db)
     monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: True)
 
     _run(mode)
 
@@ -222,6 +245,7 @@ def test_a_yes_that_cannot_open_the_database_says_so_and_starts_nothing(persona,
         return True
 
     monkeypatch.setattr(cli, "_prompt_yes_no", yes)
+    monkeypatch.setattr(stop_watch, "_interactive", lambda: True)
 
     _run("reflex")
 

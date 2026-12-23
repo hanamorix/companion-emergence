@@ -14,13 +14,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from brain.memory import judge_lora
+from tests.judge_checkpoint import write_checkpoint
 
 
 def _make_adapter(champion_root: Path, name_suffix: str = "") -> Path:
     """Create a fresh staged adapter subdir with a dummy file in it (stands
     in for a real saved adapter — these helpers never load a model)."""
     staged = judge_lora.staged_adapter_path(champion_root)
-    staged.mkdir(parents=True, exist_ok=True)
+    write_checkpoint(staged)
     (staged / f"adapter_model{name_suffix}.txt").write_text("dummy", encoding="utf-8")
     return staged
 

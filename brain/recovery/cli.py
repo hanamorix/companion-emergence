@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from brain.bridge.state_file import pid_is_alive
-from brain.health.json_io import DryRunReads, read_json
+from brain.health.anomaly import BrainIntegrityError
+from brain.health.json_io import DATABASE_STATES, DryRunReads, read_json
 from brain.paths import get_persona_dir
 from brain.recovery.engine import run_recovery
 from brain.recovery.report import format_report
@@ -70,8 +72,18 @@ def run_recover_cli(args: RecoverArgs) -> int:
             "Bridge appears to be running — stop it or pass --force "
             "(recovery must not race the forgetting pass)."
         )
-    report = run_recovery(persona_dir, source_dir=args.source_dir, dry_run=args.dry_run, dry_reads=args.dry_reads)
-    if args.json_out or not sys.stdout.isatty():
+    as_json = args.json_out or not sys.stdout.isatty()
+    try:
+        report = run_recovery(persona_dir, source_dir=args.source_dir, dry_run=args.dry_run, dry_reads=args.dry_reads)
+    except BrainIntegrityError:
+        # A dry run whose database refused its open has no report: its JSON output names the damaged ones (#838 spec 3.6).
+        reads = args.dry_reads
+        damaged = [found for found in reads.damaged if found.state in DATABASE_STATES] if reads else []
+        if as_json and damaged:
+            names = [found.path.relative_to(persona_dir).as_posix() for found in damaged]
+            print(json.dumps({"kind": "DamagedReport", "damaged": names}))  # json-io: ok -- a line on stdout, no file
+        raise
+    if as_json:
         print(report.to_json())
     else:
         print(format_report(report))

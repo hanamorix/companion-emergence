@@ -18,6 +18,7 @@ from brain.chat import pass2_queue, reflection_gate
 from brain.creative import dna
 from brain.emotion import vocabulary_file
 from brain.engines import daemon_state, heartbeat, reflex, research
+from brain.felt_time import state as felt_state
 from brain.files import protected_memory
 from brain.health import entries as entry_repair
 from brain.health import json_io
@@ -103,6 +104,11 @@ def _section(theme: str) -> dict:
 
 
 _LATER = {"a newer version": ["wrote", "this"]}
+
+
+def _moment(kind: str) -> dict:
+    ref = f"{kind}.log.jsonl:1"
+    return {"type": kind, "ts": _T, "label": "tides", "source_ref": ref, "event_type": "", "mood": "unknown field"}
 
 
 def _gap(day: str) -> dict:
@@ -314,6 +320,26 @@ _FILES: dict[str, tuple[dict, tuple, object, object]] = {
         {**_target("s2"), "rows": "many"},
         ...,
     ),
+    "felt_time_state.json": (
+        {
+            "lived_age_hours": 500.5,
+            "anchors": {"dream": _moment("dream"), "soul": _moment("soul"), "arc": _moment("arc")},
+            "pressure": {"heartbeats": 5, "chat_turns": 2, "reflex_firings": 1, "wall_clock_s": 4500.0},
+            "last_tick_ts": _T,
+            "first_tick_ts": _T,
+            "weather_baselines": {"joy": {"mean": 0.4}},
+            "replayed": False,
+            "horizon_pressure": {},
+            "arc_anchors": [_moment("arc")],
+            "energy_level": 8.0,
+            "energy_long_avg": 7.0,
+            "energy_long_weight": 1.0,
+            "later": _LATER,
+        },
+        ("anchors", "dream"),
+        {"type": "dream"},
+        ...,
+    ),
     # its "last pass" is null: a repair writes it so (the arcs' log is then replayed)
     "arcs_state.json": (
         {"open": {"a1": _arc_of("a1"), "a2": _arc_of("a2")}, "recently_closed": [], "last_pass_ts_iso": None, "later": _LATER},
@@ -327,6 +353,8 @@ _FILES: dict[str, tuple[dict, tuple, object, object]] = {
 def _load(name: str, persona: Path, **kwargs):
     """The file's own loader."""
     path = persona / name
+    if name == "felt_time_state.json":
+        return felt_state.load_or_recover(persona)[0]
     if name == "emotion_vocabulary.json":
         return vocabulary_file.read(path, persona_dir=persona, **kwargs).data
     if name == "reflex_arcs.json":
@@ -369,7 +397,9 @@ def _load(name: str, persona: Path, **kwargs):
 def _save(name: str, persona: Path, loaded) -> None:
     """The loader's own save of what it loaded."""
     path = persona / name
-    if name == "emotion_vocabulary.json":
+    if name == "felt_time_state.json":
+        felt_state.persist(loaded, persona)
+    elif name == "emotion_vocabulary.json":
         vocabulary_file.add(path, [("newfeeling", None)], persona_dir=persona)
     elif name == "reflex_arcs.json":
         return  # nothing saves a loaded arc set
@@ -478,6 +508,7 @@ _NO_DRY_RUN = (  # their loaders are reached by no dry-run mode and take no coll
     "self_model_audit.json",
     "extraction_backfill_state.json",
     "arcs_state.json",
+    "felt_time_state.json",
 )
 
 
@@ -504,6 +535,7 @@ def test_a_dry_run_reads_the_merge_and_writes_nothing(tmp_path: Path, name: str)
 # --------------------------------------------------------------------------------------------------
 
 _SHAPES = {
+    "felt_time_state.json": felt_state._ENTRIES,
     "emotion_vocabulary.json": vocabulary_file._ENTRIES,
     "reflex_arcs.json": reflex._ARC_ENTRIES,
     "reflex_log.json": reflex._FIRE_ENTRIES,
@@ -545,7 +577,7 @@ def _names(document: dict, shape) -> set:
     return {(e.path, e.name) for e in read.good}
 
 
-@pytest.mark.large_grid(reason="A-66 to A-68: each declared file, each kind of damage, positions through the whole file", ids=110)
+@pytest.mark.large_grid(reason="A-66 to A-68: each declared file, each kind of damage, positions through the whole file", ids=115)
 @pytest.mark.parametrize("kind", list(_DAMAGE))
 @pytest.mark.parametrize("name", [*_FILES, *_OTHERS])
 def test_damage_anywhere_costs_nothing_a_backup_has_and_invents_nothing(name: str, kind: str):

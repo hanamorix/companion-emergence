@@ -22,8 +22,11 @@ def _make_v012_persona(root: Path, name: str = "canary") -> Path:
     conn.execute("INSERT INTO memories VALUES ('m1','hello',7,'fact','test','2026-01-01T00:00:00Z','{}','[]',1)")
     conn.commit()
     conn.close()
-    sqlite3.connect(persona_dir / "hebbian.db").close()
-    sqlite3.connect(persona_dir / "crystallizations.db").close()
+    for db_name, table in (("hebbian.db", "hebbian_edges"), ("crystallizations.db", "crystallizations")):
+        conn = sqlite3.connect(persona_dir / db_name)
+        conn.execute(f"CREATE TABLE {table} (id TEXT)")
+        conn.commit()
+        conn.close()
     (persona_dir / "persona_config.json").write_text(json.dumps({
         "persona_name": name, "user_name": "bob",
         "voice_template": "nell-example", "provider": "claude-cli", "model": "sonnet",

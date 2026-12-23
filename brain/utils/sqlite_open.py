@@ -272,7 +272,11 @@ def database_file_state(db_path: str | Path) -> DatabaseFile:
 
     [#838 s20 E5] Accepted edges (P4): a person who deletes one database file by hand to start it afresh is told it is damaged
     unless they delete its copy too, and for ``memories.db`` or ``hebbian.db`` its change log as well, which would otherwise be
-    ahead of the new file; before the first copy exists an emptied file reads as new."""
+    ahead of the new file; before the first copy exists an emptied file reads as new.
+
+    Accepted edge (#838 B42 case 6, S197): a hand-made link of a database to a disk that is not there counts as missing, so the
+    copy takes its place; the file on the other disk stays as it is and the app does not go back to it. The app makes no such
+    link."""
     main = stat_path(db_path)
     if main is not None and main.size > 0:
         return DatabaseFile.PRESENT
@@ -385,7 +389,12 @@ def _refuse_or_record(db_path: Path, *, dry_refuse: Callable[..., NoReturn] | No
     if _repair_process:
         return
     persona_dir = damage_note.persona_dir_of(db_path)
-    if damage_note.note_exists(persona_dir):
+    try:
+        there = damage_note.note_exists(persona_dir)
+    except OSError as exc:  # no damage is claimed and no repair is started (spec 8.5); a dry run writes no row
+        words = damage_note.unseen_words if dry_refuse is not None else damage_note.report_unseen
+        raise damage_note.NoteUnseenError(words(persona_dir, exc)) from exc
+    if there:
         if dry_refuse is not None:
             noted = [persona_dir / name for name in damage_note.noted_databases(persona_dir)]
             dry_refuse(damage_note.refusal_words(persona_dir), noted or [db_path])
@@ -439,11 +448,12 @@ def _is_there(path: Path) -> bool:
         return True
 
 
-def check_failed(db_path: str | Path, exc: BaseException, *, finder: str) -> None:
+def check_failed(db_path: str | Path, exc: BaseException, *, finder: str, older: bool = False) -> None:
     """What a failed integrity check of a persona database leads to; the caller has closed its connection and raises ``exc``
     afterwards. Damage in a database that stops the app: the stop (this does not return in the bridge). Damage in a rebuildable
     one: the put-back refusal is raised in place of ``exc``. A check that could not be made is no damage: a disk fault is one
-    ``io_fault`` row, a held database nothing."""
+    ``io_fault`` row, a held database nothing. ``older`` says that the database was older than the app's own records of it
+    (spec 8.6), which the note carries to the repair's row."""
     from brain.health import damage_note
 
     db_path = Path(db_path)
@@ -457,7 +467,8 @@ def check_failed(db_path: str | Path, exc: BaseException, *, finder: str) -> Non
     elif relative in damage_note.STOPPING_DATABASES:
         from brain.bridge import stop_everything
 
-        stop_everything.stop_for_damage(persona_dir, damage_note.databases_to_note(relative), finder)
+        noted = damage_note.databases_to_note(relative)
+        stop_everything.stop_for_damage(persona_dir, noted, finder, older=relative if older else None)
     elif relative in damage_note.REBUILDABLE_DATABASES:
         refuse_until_put_back(db_path)  # a later open that asks for no check must not reach the damaged file
         raise _refusal(db_path, _PUT_BACK_PENDING) from exc
@@ -1082,18 +1093,19 @@ def _hand_over(
     if dry_reads is None:
         _report_lost_changes(db_path, finding)
         conn.close()  # before the stop, which may end this process
-        check_failed(db_path, refusal, finder=finder)
+        check_failed(db_path, refusal, finder=finder, older=True)
     else:
         from brain.bridge import stop_everything
         from brain.health import damage_note
 
         conn.close()
         persona_dir = damage_note.persona_dir_of(db_path)
+        older = damage_note.relative_name(persona_dir, db_path)
         dry_reads.record(
             db_path,
             "lost_changes",
             None,
-            lambda: stop_everything.stop_for_damage(persona_dir, list(PAIR_DATABASES), "dry run"),
+            lambda: stop_everything.stop_for_damage(persona_dir, list(PAIR_DATABASES), "dry run", older=older),
         )
     raise refusal
 
@@ -1391,7 +1403,12 @@ def _finding(database: int, log: int | None, copy: int | None) -> str | None:
     cannot be read. The unrecorded changes made meanwhile raise the counter past the log's highest number, so when the log can be
     read again it looks behind, not ahead, and the changes it held are cleared after the next copy, unseen. It takes both faults
     at once, and one event can cause both: a failing disk, or an older database file copied in by hand with permissions that
-    leave the log unreadable. Nothing is built for it."""
+    leave the log unreadable. Nothing is built for it.
+
+    Accepted edge (#838 B42 case 4, S196): after a step back to a version of the app without the change log, what that
+    version wrote moves neither the counter nor the log, so nothing is seen here and no copy is made due. Real damage after the
+    upgrade and before the first copy then loses what the older version wrote (the damaged file is kept 14 days), and the
+    repair's report calls it a full restore."""
     if log is not None and log > database:
         return "log_ahead"
     if copy is not None and database < copy:

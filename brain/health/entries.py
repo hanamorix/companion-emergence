@@ -50,7 +50,9 @@ class Value:
     object of them. ``always``: every version of the app wrote it (else its absence is damage only when the newest backup has it);
     ``sometimes``: written only at times, filled from a backup in a repair and never itself damage. ``written`` lists the JSON types
     the app writes here: where ``check`` converts more than that (a flag takes anything), an unknown name is read as this part
-    (3.14, "content fits") only when it holds one of them."""
+    (3.14, "content fits") only when it holds one of them. For a group of ``keys``: ``may_lack`` names the keys a healthy file
+    need not hold, and ``salvage`` builds the value, when no copy holds the group whole, from the keys that read: it is given
+    one dict per copy that has any, the copy being repaired first, then the older backups (#838 10.2)."""
 
     check: Callable[[Any], object]
     written: tuple[type, ...] = ()
@@ -61,6 +63,8 @@ class Value:
     keys: tuple[str, ...] = ()
     always: bool = True
     sometimes: bool = False
+    may_lack: tuple[str, ...] = ()
+    salvage: Callable[[list[dict]], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -196,6 +200,7 @@ class _Read:
     stretch: bool = False  # not parsing: a damaged stretch was met
     parsed: bool = True
     order: list[str] = field(default_factory=list)  # parsing: the file's own member names
+    partial: dict[Path_, dict] = field(default_factory=dict)  # a wrong group with a ``salvage``: the keys of it that read
 
     @property
     def damaged(self) -> bool:
@@ -204,7 +209,7 @@ class _Read:
     @property
     def reads(self) -> bool:
         """Whether any entry of the copy can be read (a parsing file of the right type always can)."""
-        return self.parsed or bool(self.good)
+        return self.parsed or bool(self.good) or bool(self.partial)
 
 
 def _walk(value: Any, shape: Any, path: Path_, out: _Read, theirs: set[Path_], had: set[Path_], strict: bool) -> None:
@@ -290,6 +295,8 @@ def _walk(value: Any, shape: Any, path: Path_, out: _Read, theirs: set[Path_], h
             out.good.append(Entry((*path, name), _name_of(part, item, name), item))
         else:
             out.named.append(((*path, name), _name_of(part, item, name)))
+            if isinstance(part, Value) and part.salvage and item:
+                out.partial[(*path, name)] = item
     out.carried += [Entry((*path, k), k, v) for k, v in unknown.items()]
 
 
@@ -838,10 +845,12 @@ def _regroup(read: _Read, shape: Shape, path: Path_ = ()) -> None:
         wrong = any(p in places for p, _ in read.named)
         read.good = [e for e in read.good if e.path not in places]
         read.named = [(p, n) for p, n in read.named if p not in places]
-        if not wrong and len(group) == len(part.keys) and _accept(part, group):
+        if not wrong and all(k in group for k in part.keys if k not in part.may_lack) and _accept(part, group):
             read.good.append(Entry((*path, name), name, group))
         elif group or wrong:
             read.named.append(((*path, name), name))
+            if part.salvage and group:
+                read.partial[(*path, name)] = group
 
 
 def _read(raw: bytes, shape: Shape, theirs: set[Path_], had: set[Path_]) -> _Read:
@@ -1099,10 +1108,8 @@ class Blocks:
     starts: tuple[Start, ...]
 
 
-def _blocks(raw: bytes, shape: Blocks) -> tuple[list[str], int]:
-    """(the good blocks of ``raw`` without the empty lines around them, the number of damaged blocks). One damaged byte in the empty
-    lines after a block costs nothing."""
-    text = _UNREADABLE.sub(DAMAGE, raw.decode("utf-8", "surrogateescape")).replace("\r\n", "\n").replace("\r", "\n")
+def split_blocks(text: str, shape: Blocks) -> list[str]:
+    """``text`` (with ``\\n`` line ends) cut where each block starts: the pieces join back into it."""
     cuts = {0}
     # a start is looked for after every line break, and after a damaged byte, since the line break itself can be what was damaged
     for i in [0, *(m.end() for m in re.finditer(f"[\n{DAMAGE}]", text))]:
@@ -1111,7 +1118,14 @@ def _blocks(raw: bytes, shape: Blocks) -> tuple[list[str], int]:
             if found and start.certain(found.group()):
                 cuts.add(i)
     places = sorted(cuts) + [len(text)]
-    out = [re.sub(rf"\n\n*{DAMAGE}?\n*$", "", text[a:b]).strip("\n") for a, b in zip(places, places[1:], strict=False)]
+    return [text[a:b] for a, b in zip(places, places[1:], strict=False)]
+
+
+def _blocks(raw: bytes, shape: Blocks) -> tuple[list[str], int]:
+    """(the good blocks of ``raw`` without the empty lines around them, the number of damaged blocks). One damaged byte in the empty
+    lines after a block costs nothing."""
+    text = _UNREADABLE.sub(DAMAGE, raw.decode("utf-8", "surrogateescape")).replace("\r\n", "\n").replace("\r", "\n")
+    out = [re.sub(rf"\n\n*{DAMAGE}?\n*$", "", piece).strip("\n") for piece in split_blocks(text, shape)]
     return [b for b in out if b and DAMAGE not in b], sum(DAMAGE in b for b in out)
 
 
@@ -1194,6 +1208,16 @@ def repair(live: bytes | None, backups: Mapping[int, bytes], shape: Shape | Bloc
             return None
         number, raw = newest, backups[newest]
     merged = merger.merge(raw, number)
+    # No copy holds such a group whole: it is built from what reads of one copy. Only here, never inside the merge of an older
+    # copy, so a group taken from a backup above is always a whole one.
+    for name, (parent, part) in _known(shape).items():
+        at = (*parent, name)
+        if not (isinstance(part, Value) and part.salvage) or any(e.path == at for e, _ in merged.entries):
+            continue
+        older = [merger.copy(n) for n in sorted(backups) if n > number]
+        partial_groups = [read.partial[at] for read in (merged.read, *older) if at in read.partial]
+        if partial_groups:
+            merged.entries.append((Entry(at, name, part.salvage(partial_groups)), number))
     data = merger.build(shape, (), merged.entries, merged.unknown, merged.read, number)
     if isinstance(shape, Parts) and shape.unset is not None:
         data[shape.unset] = None
