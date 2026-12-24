@@ -26,6 +26,13 @@ _counts: dict[str, int] = {}
 _lock = threading.Lock()
 
 
+class PrivateMessageError(Exception):
+    """Never raised: stands in a log record for an exception whose message is private, and prints as its shortened trace."""
+
+    def __str__(self) -> str:
+        return f"\n{self.args[0]}"
+
+
 def _trace_without_messages(exc: BaseException | None) -> str:
     """The traceback of ``exc`` and of what led to it, oldest first: places and types only, no message and no notes."""
     parts: list[str] = []
@@ -59,9 +66,9 @@ def warn_throttled(
     exception's type, not its message. SQLite quotes the text of a row that is not UTF-8 in its error."""
     with _lock:
         warn = _due("warn:" + key, INTERVAL_S)
-    if exc_info and not exc_message:
-        msg, args, exc_info = msg + "\n%s", (*args, _trace_without_messages(sys.exception())), False
-    (logger.warning if warn else logger.debug)(msg, *args, exc_info=exc_info)
+    # Handed over as the record's exception, so a terminal that shows only the message (#611) stays at one line.
+    exc = PrivateMessageError(_trace_without_messages(sys.exception())) if exc_info and not exc_message else exc_info
+    (logger.warning if warn else logger.debug)(msg, *args, exc_info=exc)
 
 
 def count_throttled(

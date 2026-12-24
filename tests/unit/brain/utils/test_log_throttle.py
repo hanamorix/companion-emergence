@@ -58,20 +58,24 @@ def test_exc_message_false_keeps_the_places_and_types_of_the_chain_but_no_messag
         raise ValueError(texts[0])
 
     with caplog.at_level(logging.DEBUG, logger=LOG.name):
-        for _ in range(2):  # the second one logs at DEBUG
+        for explicit in (True, False):  # the second one logs at DEBUG
             try:
                 try:
                     inner()
                 except ValueError as exc:
                     exc.add_note("private note")
-                    raise RuntimeError(texts[1]) from exc
+                    if explicit:
+                        raise RuntimeError(texts[1]) from exc
+                    raise RuntimeError(texts[1])  # noqa: B904 - the chain Python makes by itself
             except RuntimeError:
                 log_throttle.warn_throttled(LOG, "k", "thing %s failed", "x", exc_message=False)
     assert _levels(caplog) == [logging.WARNING, logging.DEBUG]
     assert "private" not in caplog.text
-    text = caplog.records[0].getMessage()
-    assert text.startswith("thing x failed\n") and "in inner" in text
-    assert text.index("\nValueError") < text.index("\nRuntimeError")
+    for rec in caplog.records:
+        assert rec.getMessage() == "thing x failed"  # one line: a terminal shows only this (#611)
+        trace = logging.Formatter().format(rec)
+        assert "in inner" in trace
+        assert trace.index("\nValueError") < trace.index("\nRuntimeError")
 
 
 def test_count_throttled_counts_every_firing_and_logs_loudly_once_per_interval(monkeypatch, caplog):

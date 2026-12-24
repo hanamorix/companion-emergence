@@ -216,7 +216,7 @@ def test_a_block_that_cannot_be_read_is_left_out_and_warned_about_once(
             return
         for block, heading in expected.items():
             found = _warnings(caplog, block)
-            if len(found) != 1 or "Traceback" not in found[0].getMessage():
+            if len(found) != 1 or not found[0].exc_info:
                 problems.append(f"{block}: {len(found)} warning(s) over two turns, wanted one with its traceback")
             if heading and heading not in healthy:
                 problems.append(f"{block}: {heading!r} is missing from the healthy prompt, so its absence proves nothing")
@@ -276,7 +276,7 @@ def test_an_unreadable_journal_is_not_reported_as_an_empty_week(
     assert not [t for t in turns if "── recent journal" in t or "no journal entries" in t]
     assert all("── recent growth" in t for t in turns)
     found = _warnings(caplog, "recent journal")
-    assert len(found) == 1 and "Traceback" in found[0].getMessage()
+    assert len(found) == 1 and found[0].exc_info
 
 
 def test_a_badly_encoded_row_does_not_put_its_text_in_the_log(
@@ -294,6 +294,6 @@ def test_a_badly_encoded_row_does_not_put_its_text_in_the_log(
     assert not [t for t in turns if "── recent journal" in t or "soul:\n" in t]
     for block in ("recent journal", "soul highlights"):
         (found,) = _warnings(caplog, block)
-        assert "OperationalError" in found.getMessage()
-        assert "store.py" in found.getMessage()  # where it failed
+        trace = logging.Formatter().format(found)
+        assert "OperationalError" in trace and "store.py" in trace  # what failed, and where
     assert "secret line" not in caplog.text

@@ -78,7 +78,7 @@ def test_a_failed_read_warns_once_and_the_tick_goes_on(
             r for r in caplog.records
             if r.levelno >= logging.WARNING and r.name == supervisor.__name__ and f"{what} read failed" in r.getMessage()
         ]
-        if len(found) != 1 or not (found[0].exc_info or "Traceback" in found[0].getMessage()):
+        if len(found) != 1 or not found[0].exc_info:
             problems.append(f"{what}: {len(found)} warning(s) over two runs, wanted one with its traceback")
     assert not problems, "\n".join(problems)
 
@@ -109,5 +109,6 @@ def test_a_badly_encoded_row_does_not_put_its_text_in_the_log(
 
     for what in ("recent crystallizations", "recent dreams"):
         (found,) = [r for r in caplog.records if r.levelno >= logging.WARNING and f"{what} read failed" in r.getMessage()]
-        assert "OperationalError" in found.getMessage() and "store.py" in found.getMessage()
+        trace = logging.Formatter().format(found)
+        assert "OperationalError" in trace and "store.py" in trace
     assert "secret line" not in caplog.text
