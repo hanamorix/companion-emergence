@@ -593,7 +593,7 @@ def read_text_result(
     blocks are kept, a damaged one comes from the backups, and it is left out when none has it.
 
     ``persona_dir`` is as for :func:`read_json_result`. Accepted edges (#838 P4, R2): a blank backup is a valid copy for a reader whose default is empty, so it is chosen
-    ahead of a real older one (no brain code writes ``voicecraft.md`` or keeps a chain for it); a competing writer that leaves bad
+    ahead of a real older one (brain code writes ``voicecraft.md`` only on a yes to its salvage, and keeps no chain for it); a competing writer that leaves bad
     content while a restore runs raises ``JsonFileError`` (the JSON heal's edge, ``_after_change``), which ``load_voice`` does not
     catch; the root order refuses a damaged file under neither root with ``JsonFileError`` kind ``io`` (production personas sit
     under the data home).

@@ -18,10 +18,9 @@ from brain.health.json_io import (
     _classify_cause,
     _short_detail,
     anomaly_kind_for,
-    read_text_result,
     system_error,
 )
-from brain.utils.file_ops import stat_path
+from brain.utils.file_ops import is_link, stat_path
 from brain.utils.sqlite_open import (
     check_database_file,
     check_failed,
@@ -42,7 +41,7 @@ logger = logging.getLogger(__name__)
 #     Currently only voice.md (chat engine relies on it being present after
 #     first call). Walker delegates to load_voice() which owns the template.
 #   voicecraft.md and d_mode.json — optional files the persona's author writes by hand
-#     (:func:`read_hand_written`): no auto-create, and never reset.
+#     (:func:`read_hand_written`): no auto-create. A damaged one is repaired as its own read says (#838 3.10).
 _AUTO_CREATE_TEXT_FILES: tuple[str, ...] = ("voice.md",)
 _VOICECRAFT = "voicecraft.md"
 _D_MODE = "d_mode.json"
@@ -50,31 +49,37 @@ _D_MODE = "d_mode.json"
 
 def read_hand_written(persona_dir: Path, name: str) -> BrainAnomaly | None:
     """Check ``voicecraft.md`` or ``d_mode.json``, as ``name`` says, through that file's own read; the anomaly, if any. A damaged
-    one with no valid backup is left as it is (#838 3.10 [S218, S229]: no code of the app writes it, so nothing could make it
-    again), and the window is told while that lasts. An empty ``voicecraft.md`` is no damage. ``OSError`` when it cannot be read."""
+    ``voicecraft.md`` with no valid backup is asked about like ``voice.md``; an empty one is no damage. ``d_mode.json`` is put back
+    or reset, and told (#838 3.10, B69). ``OSError`` when it cannot be read.
+
+    One file is left as it is and only told: a ``voicecraft.md`` that is a link, behind which nothing is changed (#838 B33)."""
     path = persona_dir / name
+    linked = name == _VOICECRAFT and is_link(path)
+    if not linked:
+        # An entry that only told of the damage goes before the read: it would keep the question out, and an unreadable file
+        # from being listed. It does nothing to any other entry.
+        _tell_while_damaged(persona_dir, name, None)
     anomaly = None
     if stat_path(path) is not None:  # optional; the text read would create a missing voicecraft.md
         try:
             if name == _VOICECRAFT:
-                anomaly = read_text_result(path, default=lambda: "", reset=False, persona_dir=persona_dir).anomaly
+                from brain.chat.voice import load_voice
+
+                anomaly = load_voice(persona_dir, name)[1]
             else:
                 from brain.initiate.adaptive import read_d_mode
 
                 anomaly = read_d_mode(persona_dir).anomaly
-        except JsonFileError as exc:  # json-io: ok -- #838 spec 3.10: left as it is and told below; an I/O fault is re-raised
-            if exc.kind == "io":  # it cannot be read: another problem, which takes the notice's entry and is noted (2.3)
+        except JsonFileError as exc:  # json-io: ok -- #838 spec 2.3: an I/O fault is noted, and raised on
+            if linked and exc.kind == "io":  # it cannot be read: another problem, which takes the notice's entry
                 _tell_while_damaged(persona_dir, name, None)
                 question_notice.note(path, persona_dir)
-                raise
-            # The JSON read raises for a damaged file it may not reset.
-            anomaly = _not_recovered(path, exc, exc.detail)
-    why = None
-    if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
-        why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
-        if name == _D_MODE:
-            why += " Until then the app uses the standard value."  # wording: owner, end of build
-    _tell_while_damaged(persona_dir, name, why)
+            raise
+    if linked:
+        why = None
+        if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
+            why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
+        _tell_while_damaged(persona_dir, name, why)
     return anomaly
 
 
