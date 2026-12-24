@@ -525,6 +525,7 @@ def test_compaction_refusal_stores_no_fold_or_stand_in(persona, monkeypatch, kin
             compaction.cascade_conversation(persona, sid, provider=prov, min_keep_tail=0)
         else:
             import brain.bridge.supervisor as sup
+            import brain.chat.rollover  # noqa: F401 -- first: imported during the patch below, it would keep the fake for good
 
             monkeypatch.setattr("brain.chat.compaction._ROLLOVER_QUIET_GAP", timedelta(days=365))
             monkeypatch.setattr(compaction, "cascade_conversation", lambda *a, **k: compaction.compact_conversation(

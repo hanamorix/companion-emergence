@@ -36,6 +36,8 @@ export interface UseBrainUpdate {
   state: BrainUpdateState;
   /** What the running bridge uses (from /health.overlay); null = the release brain. */
   overlay: BridgeOverlay | null;
+  /** The running brain's build (/health.build, #594); null from a bridge too old to say. */
+  build: string | null;
   check: () => Promise<void>;
   apply: () => Promise<void>;
   useReleaseBrain: () => Promise<void>;
@@ -85,6 +87,7 @@ export function useBrainUpdate(
 ): UseBrainUpdate {
   const state = useSyncExternalStore(subscribe, () => shared.state);
   const [overlay, setOverlay] = useState<BridgeOverlay | null>(null);
+  const [build, setBuild] = useState<string | null>(null);
   const overlayRef = useRef<BridgeOverlay | null>(null);
   const { restart } = useRestartBridge(persona, mode);
 
@@ -94,6 +97,7 @@ export function useBrainUpdate(
       const health = await fetchHealth(persona);
       overlayRef.current = health.overlay ?? null;
       setOverlay(overlayRef.current);
+      setBuild(health.build ?? null);
     } catch {
       // Bridge not reachable right now — keep what we had.
     }
@@ -198,5 +202,5 @@ export function useBrainUpdate(
     }
   }, [restart, refreshOverlay]);
 
-  return { state, overlay, check, apply, useReleaseBrain };
+  return { state, overlay, build, check, apply, useReleaseBrain };
 }

@@ -9,6 +9,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
+import capability from "../../../src-tauri/capabilities/default.json";
 
 // ── mocks ──────────────────────────────────────────────────────────
 
@@ -388,6 +389,12 @@ describe("ConnectionPanel — install shape gating (Phase 2)", () => {
       expect(screen.getByRole("link", { name: /releases page/i })).toBeInTheDocument();
     });
     expect(screen.queryByRole("button", { name: /download/i })).not.toBeInTheDocument();
+
+    // The address is readable without a browser, and the app is allowed to open exactly this one.
+    const { href } = screen.getByRole<HTMLAnchorElement>("link", { name: /releases page/i });
+    expect(screen.getByText(href)).toBeVisible();
+    const allowed = capability.permissions.flatMap((p) => (typeof p === "string" ? [] : p.allow.map((a) => a.url)));
+    expect(allowed).toContain(href);
   });
 
   it("shows Download & Install button when shape is appimage", async () => {
@@ -429,6 +436,7 @@ vi.mock("./ModelPicker", () => ({
       data-choice={String(choice)}
     >
       <button onClick={() => onClose("opus")}>Apply opus</button>
+      <button onClick={() => onClose("sonnet")}>Apply sonnet</button>
       <button onClick={() => onClose("claude-sonnet-5", { checked: false })}>Apply unchecked</button>
       <button onClick={() => onClose()}>Cancel</button>
     </div>
@@ -526,6 +534,136 @@ describe("ConnectionPanel — rejected and unchecked models (#440)", () => {
     const line = screen.getByText(/Claude rejected the model "claude-sonnet-5", which is the default model/);
     expect(line).toHaveTextContent(/Chat keeps failing until Claude Code is updated/);
     expect(line.textContent).not.toContain("—");
+  });
+
+  it("names the jobs a rejected default leaves unable to run (#539)", () => {
+    render(
+      <ConnectionPanel
+        state={effective({
+          model_rejections: [{ ...rec("claude-sonnet-5"), failing_jobs: ["interactive-chat"] }],
+        })}
+        persona="test"
+      />,
+    );
+    expect(screen.getByText(/the default for chat, so it can't run/)).toHaveTextContent("use change");
+    expect(screen.queryByText(/which is the default model/)).not.toBeInTheDocument();
+  });
+
+  it("does not say a job moved to a default that was rejected too (#539)", () => {
+    render(
+      <ConnectionPanel
+        state={effective({
+          model_rejections: [
+            { ...rec("claude-sonet-5"), failing_jobs: [] },
+            { ...rec("claude-sonnet-5"), failing_jobs: ["interactive-chat"] },
+          ],
+          model_fallbacks: [CHAT_FALLBACK],
+        })}
+        persona="test"
+      />,
+    );
+    expect(screen.getByText(/the default for chat, so it can't run/)).toBeInTheDocument();
+    expect(screen.queryByText(/default model instead/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/job is using/)).not.toBeInTheDocument();
+  });
+
+  const DEFAULT_REJECTED = { ...rec("claude-sonnet-5"), failing_jobs: ["interactive-chat", "background-generative"] };
+  const onModel = (model: string, extra: Partial<PersonaState> = {}) =>
+    baseState({ connection: { provider: "claude-cli", model, last_heartbeat_at: null }, ...extra });
+  const apply = (name: RegExp) => {
+    fireEvent.click(screen.getByRole("button", { name: /change model/i }));
+    fireEvent.click(screen.getByRole("button", { name }));
+  };
+
+  it("keeps a failing default's line when every job that fell back to it is stuck (#539)", () => {
+    render(
+      <ConnectionPanel
+        state={effective({
+          model_rejections: [DEFAULT_REJECTED, { ...rec("haiku"), failing_jobs: ["compaction"] }],
+          model_fallbacks: [{ job: "compaction", configured: "claude-sonnet-5", using: "haiku" }],
+        })}
+        persona="test"
+      />,
+    );
+    expect(screen.getByText(/the default for chat and the background generative job/)).toBeInTheDocument();
+    expect(screen.getByText(/the default for the compaction job/)).toBeInTheDocument();
+    expect(screen.queryByText(/job is using/)).not.toBeInTheDocument();
+  });
+
+  it("still speaks of the jobs that did move when another on the same rejected model is stuck (#539)", () => {
+    render(
+      <ConnectionPanel
+        state={effective({
+          model_rejections: [
+            { ...rec("claude-sonet-5"), failing_jobs: [] },
+            { ...rec("claude-sonnet-5"), failing_jobs: ["interactive-chat"] },
+          ],
+          model_fallbacks: [CHAT_FALLBACK, { job: "compaction", configured: "claude-sonet-5", using: "haiku" }],
+        })}
+        persona="test"
+      />,
+    );
+    expect(screen.getByText(/Some background jobs now run the default model instead/)).toBeInTheDocument();
+    expect(screen.queryByText(/Chat now runs/)).not.toBeInTheDocument();
+    expect(screen.getByText(/The compaction job is using "haiku"/)).toBeInTheDocument();
+    expect(screen.queryByText(/The interactive chat job is using/)).not.toBeInTheDocument();
+  });
+
+  it("shows the failing default after a pick that was rejected too, on the polls that follow (#539)", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<ConnectionPanel state={effective()} persona="test" />);
+      apply(/apply opus/i);
+      // Opus is rejected and so is the default it falls back to, which the bridge still reports as the chat model.
+      const after = () =>
+        effective({
+          model_rejections: [{ ...rec("claude-opus-5"), failing_jobs: [] }, DEFAULT_REJECTED],
+          model_fallbacks: [{ job: "interactive-chat", configured: "claude-opus-5", using: "claude-sonnet-5" }],
+        });
+      rerender(<ConnectionPanel state={after()} persona="test" />);
+      expect(screen.getByText(/the default for chat and the background generative job/)).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      rerender(<ConnectionPanel state={after()} persona="test" />);
+      expect(screen.getByText(/the default for chat and the background generative job/)).toBeInTheDocument();
+      expect(screen.getAllByText(/Currently/)[0]).toHaveTextContent("claude-sonnet-5");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forgets the pick once a poll reports the new model, so its later rejection shows (#539)", () => {
+    const { rerender } = render(<ConnectionPanel state={onModel("claude-opus-5")} persona="test" />);
+    apply(/apply sonnet/i);
+    rerender(<ConnectionPanel state={onModel("claude-sonnet-5")} persona="test" />);
+    expect(screen.getAllByText(/Currently/)[0]).toHaveTextContent("claude-sonnet-5");
+    // A record without `failing_jobs` (an older bridge): only the forgotten pick lets it through.
+    rerender(
+      <ConnectionPanel state={onModel("claude-sonnet-5", { model_rejections: [rec("claude-sonnet-5")] })} persona="test" />,
+    );
+    expect(screen.getByText(/which is the default model/)).toBeInTheDocument();
+    rerender(
+      <ConnectionPanel state={onModel("claude-sonnet-5", { model_rejections: [DEFAULT_REJECTED] })} persona="test" />,
+    );
+    expect(screen.getByText(/the default for chat and the background generative job/)).toBeInTheDocument();
+  });
+
+  it("forgets the pick when the bounded time ends, if no poll reports a new model (#539)", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<ConnectionPanel state={effective()} persona="test" />);
+      apply(/apply opus/i);
+      const after = () => effective({ model_rejections: [rec("claude-sonnet-5")] });
+      rerender(<ConnectionPanel state={after()} persona="test" />);
+      expect(screen.queryByText(/Claude rejected/)).not.toBeInTheDocument(); // may be a poll from before the pick
+      act(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      expect(screen.getByText(/which is the default model/)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows nothing when there are no rejections (or the field is missing)", () => {

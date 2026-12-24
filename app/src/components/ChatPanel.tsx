@@ -363,10 +363,35 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
     };
   }, [persona]);
 
+  // Whether the newest message should stay in view: until the user scrolls up, and again once they are back at the end.
+  const followsEndRef = useRef(true);
+
   // Auto-scroll on new message or chunk
   useEffect(() => {
+    followsEndRef.current = true;
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, streaming]);
+
+  // The messages box changes height when something appears above the chat, or a card or staged file inside it (#945).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastTop = el.scrollTop;
+    const onScroll = () => {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop < 8) followsEndRef.current = true;
+      else if (el.scrollTop < lastTop) followsEndRef.current = false;
+      lastTop = el.scrollTop;
+    };
+    const observer = new ResizeObserver(() => {
+      if (followsEndRef.current) el.scrollTop = el.scrollHeight;
+    });
+    el.addEventListener("scroll", onScroll);
+    observer.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+    };
+  }, []);
 
   // ── Bridge /events subscription — initiate_delivered banners ───────────
   // When an injected stream is provided (tests), use it as-is. Otherwise
@@ -392,14 +417,22 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
 
       // Branch: voice_edit_proposal → inline VoiceEditPanel; all others → InitiateBanner.
       if (event.kind === "voice_edit_proposal") {
-        const diff = typeof event.diff === "string" ? event.diff : "";
-        const oldText = (diff.match(/^- (.*)$/m)?.[1] ?? "").trim();
-        const newText = (diff.match(/^\+ (.*)$/m)?.[1] ?? "").trim();
-        setActiveVoiceEdits((prev) =>
-          prev.some((v) => v.auditId === auditId)
-            ? prev
-            : [...prev, { auditId, oldText, newText, rationale: body, evidence: [], voiceTemplate: "" }],
-        );
+        // #907: the brain says what Accept would change and whether it can; the app never reads that out of the diff.
+        // A brain older than these fields can't say it, so its proposal is shown but not offered.
+        const known = typeof event.old_text === "string" && typeof event.new_text === "string";
+        const proposal: VoiceEditProposal = {
+          auditId,
+          oldText: typeof event.old_text === "string" ? event.old_text : "",
+          newText: typeof event.new_text === "string" ? event.new_text : "",
+          rationale: body,
+          evidence: [],
+          voiceTemplate: "",
+          diff: typeof event.diff === "string" ? event.diff : "",
+          cannotApply: typeof event.cannot_apply === "string"
+            ? event.cannot_apply
+            : known ? null : "The brain didn't say exactly what it would change.",
+        };
+        setActiveVoiceEdits((prev) => (prev.some((v) => v.auditId === auditId) ? prev : [...prev, proposal]));
         return;
       }
 
@@ -915,7 +948,7 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
         ref={scrollRef}
         data-testid="chat-messages"
         style={{
-          flex: "1 1 auto",
+          flex: "1 1 72px",
           minHeight: "0",
           overflowY: "auto",
           padding: "16px 16px 10px",
@@ -1007,22 +1040,37 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               key={p.auditId}
               proposal={p}
               persona={persona}
-              onAccept={(id, withEdits) => {
-                void acceptVoiceEdit(persona, id, withEdits)
+              onAccept={(id, withEdits) =>
+                acceptVoiceEdit(persona, id, withEdits)
+                  .then((res) =>
+                    setActiveVoiceEdits((prev) =>
+                      res.ok
+                        ? prev.filter((v) => v.auditId !== id)
+                        : prev.map((v) => (v.auditId === id ? { ...v, cannotApply: res.cannotApply } : v)),
+                    ),
+                  )
+                  .catch((e) => {
+                    console.error("voice-edit accept failed", e);
+                    throw e; // the panel tells the user
+                  })
+              }
+              onReject={(id) =>
+                rejectVoiceEdit(persona, id)
                   .then(() => setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== id)))
-                  .catch((e) => console.error("voice-edit accept failed", e));
-              }}
-              onReject={(id) => {
-                void rejectVoiceEdit(persona, id)
-                  .then(() => setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== id)))
-                  .catch((e) => console.error("voice-edit reject failed", e));
-              }}
+                  .catch((e) => {
+                    console.error("voice-edit reject failed", e);
+                    throw e;
+                  })
+              }
             />
           ))}
         </div>
       )}
       {stagedFiles.length > 0 && (
-        <div style={{ padding: "0 16px" }}>
+        <div
+          data-testid="staged-files"
+          style={{ flex: "0 1 auto", minHeight: 0, overflowY: "auto", padding: "0 16px" }}
+        >
           {stagedFiles.map((f) => (
             <StagedFileRow
               key={f.previewUrl}
@@ -1113,7 +1161,6 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               fontSize: 13.5,
               resize: "none",
               minHeight: 18,
-              maxHeight: 192,
               overflowY: "auto",
               outline: "none",
             }}
