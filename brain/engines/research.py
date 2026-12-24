@@ -34,6 +34,7 @@ from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import Memory, MemoryStore
 from brain.search.base import WebSearcher
 from brain.utils.emotion import format_emotion_summary
+from brain.utils.file_lock import file_lock
 from brain.utils.llm_output import extract_json_object
 from brain.utils.memory import days_since_human
 from brain.utils.spline import monotone_spline
@@ -215,10 +216,10 @@ class ResearchEngine:
         now = datetime.now(UTC)
 
         interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
-        # Load existing log so new fires append cumulatively (rather than
-        # clobbering prior fire history on save). Cooldown logic is driven by
-        # Interest.last_researched_at, not this log — the log is audit-trail only.
-        log = ResearchLog.load(self.research_log_path)
+        # An early check only: a log that can't be read stops the tick here, before the model call. The append below reads
+        # it again under its lock (#604). Cooldown logic is driven by Interest.last_researched_at, not this log — the log
+        # is audit-trail only.
+        ResearchLog.load(self.research_log_path)
 
         if not interests.interests:
             if self._seed_interests_from_voice():
@@ -365,17 +366,17 @@ class ResearchEngine:
                     )
             session = parse_session_output(reply)
 
-            # A reply with notes but no memory or no verdict is a layout the parser did not read (the prompt asks for
-            # all three every time): the memory, the close and the spawned topics of the fire are lost without a trace
-            # unless it is recorded (#591). The fire itself carries on unchanged.
-            if session.notes and session.missing:
+            # A reply with no memory or no verdict, with notes or without (#604), is a layout the parser did not read (the
+            # prompt asks for all three every time): the memory, the close and the spawned topics of the fire are lost
+            # without a trace unless it is recorded (#591). The fire itself carries on unchanged.
+            if session.missing:
                 record_parse_failure(
                     self.interests_path.parent,
                     site="research_session",
                     raw=raw,
                     error=(
                         "no NOTES marker, reply kept as notes"
-                        if session.degraded
+                        if session.degraded and session.notes
                         else "no readable " + " or ".join(session.missing) + " section in the reply"
                     ),
                 )
@@ -454,7 +455,11 @@ class ResearchEngine:
                 web_result_count=len(web_results),
                 output_memory_id=mem_id,
             )
-            log.appended(fire).save(self.research_log_path)
+            # On a fresh read under the log's lock, as for the interests above: the recovery job (which links old fires
+            # under the same lock) or another process's tick may have saved the log during the model call (#604).
+            with file_lock(self.research_log_path):
+                log = ResearchLog.load(self.research_log_path)
+                log.appended(fire).save(self.research_log_path)
 
             # The session ran, so the memories in its prompt were in front of her: one recall each (#587). After the
             # writes above and fail-soft, so a store error here can't cost the fire it follows.

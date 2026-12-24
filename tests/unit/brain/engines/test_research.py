@@ -1046,6 +1046,22 @@ def test_a_reply_the_parser_could_not_read_is_recorded_as_a_parse_failure(tmp_pa
         assert error == "no NOTES marker, reply kept as notes"
 
 
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ("notes:\n__MEMORY:__\nVerdict: close\nprose", "no readable MEMORY section in the reply"),
+        ("\n", "no readable MEMORY or VERDICT section in the reply"),
+    ],
+    ids=["empty-notes", "blank-reply"],
+)
+def test_a_reply_with_empty_notes_and_a_missing_section_is_recorded_too(tmp_path: Path, reply: str, error: str):
+    _engine, result, memory = _fire_with_reply(tmp_path, reply)
+    assert result.fired is not None and memory is None
+    assert _session_rows(tmp_path) == [reply]
+    assert _session_errors(tmp_path) == [error]
+    assert read_notes_tail(tmp_path, "i1") == ""  # nothing to keep, so no notes were written
+
+
 def test_the_parse_failure_error_names_the_missing_section(tmp_path: Path):
     _fire_with_reply(tmp_path, "NOTES:\nfound stuff\n\nVERDICT:\ncontinue")
     assert _session_errors(tmp_path) == ["no readable MEMORY section in the reply"]
