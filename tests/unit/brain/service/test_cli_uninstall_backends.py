@@ -38,18 +38,25 @@ def _backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str) -> 
     return getattr(backend.paths_for_persona("nell"), attr), calls
 
 
-@pytest.mark.parametrize("keep", [False, True])
-@pytest.mark.parametrize("platform", BACKENDS)
 def test_uninstall_runs_on_every_real_backend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], platform: str, keep: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config, calls = _backend(monkeypatch, tmp_path, platform)
-    config.parent.mkdir(parents=True)
-    config.write_text("installed", encoding="utf-8")
-
-    rc = cli.main(["service", "uninstall", "--persona", "nell", *(["--keep-plist"] if keep else [])])
-
-    assert rc == 0
-    assert calls  # the service manager was told to stop or delete the service
-    assert config.exists() is keep
-    assert f"config {'kept' if keep else 'removed'} at {config}" in capsys.readouterr().out
+    failures: list[str] = []
+    for platform in BACKENDS:
+        config, calls = _backend(monkeypatch, tmp_path / platform, platform)
+        config.parent.mkdir(parents=True)
+        config.write_text("installed", encoding="utf-8")
+        # Keep first: the file must still be there for the run that removes it.
+        for keep in (True, False):
+            calls.clear()
+            try:
+                rc = cli.main(["service", "uninstall", "--persona", "nell", *(["--keep-plist"] if keep else [])])
+            except TypeError as exc:
+                failures.append(f"{platform} keep={keep}: {exc}")
+                continue
+            out = capsys.readouterr().out
+            expected = f"config {'kept' if keep else 'removed'} at {config}"
+            # calls: the service manager was told to stop or delete the service
+            if rc != 0 or not calls or config.exists() is not keep or expected not in out:
+                failures.append(f"{platform} keep={keep}: rc={rc} calls={calls} exists={config.exists()} out={out!r}")
+    assert not failures, failures
