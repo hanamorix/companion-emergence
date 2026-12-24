@@ -232,7 +232,19 @@ def test_a_commit_the_log_refuses_counts_as_done_when_the_change_stands(tmp_path
         assert _log_rows(tmp_path)[-1] == (counter + moved + 2, "decay", RATE)
 
 
-@pytest.mark.parametrize("case", ["landed", "nothing-landed", "interrupt", "counter-unreadable", "callers-transaction"])
+_RAISED_AS_BEFORE = pytest.mark.no_base_failure(reason="a guard of the new rule: the error is raised, as it was before")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "landed",
+        *(
+            pytest.param(name, marks=_RAISED_AS_BEFORE)
+            for name in ("nothing-landed", "interrupt", "counter-unreadable", "callers-transaction")
+        ),
+    ],
+)
 def test_a_refused_commit_is_raised_unless_the_change_is_seen_to_stand(tmp_path, case) -> None:
     with closing(_links(tmp_path)) as matrix:
         before, real = _weights(matrix), matrix._conn
