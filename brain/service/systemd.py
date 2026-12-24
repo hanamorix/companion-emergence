@@ -387,6 +387,8 @@ def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     disabled = run_systemctl(["disable", "--now", paths.unit_name])
     if disabled.returncode != 0 and paths.unit_path.exists():
         # #924: e.g. no user bus (su, some SSH logins). The service may still be running.
+        if keep_config:  # then nothing has changed
+            raise SystemdCommandError(_format_systemctl_error("disable --now", disabled))
         logger.warning(
             "systemctl could not stop or disable %s (%s); if it is still running, stop it with: "
             "systemctl --user stop %s",

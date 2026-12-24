@@ -742,7 +742,7 @@ function StatusBanner({
     kind = "warning";
     headline = "LLM provider unreachable.";
     detail =
-      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the background service.";
+      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the brain.";
   } else if (supervisor?.state === "failed") {
     kind = "warning";
     headline = "Background work stopped.";

@@ -160,13 +160,14 @@ def test_windows_uninstall_does_not_claim_success_when_the_task_is_still_there(
     # case -> (query of the task, listing of all tasks, is it gone?)
     cases = {
         "still registered": ((0, ""), (0, listed), False),
+        "its own query finds it, the listing does not": ((0, ""), (0, other), False),
         "listed although its own query fails": ((1, ""), (0, listed), False),
         "cannot be checked": ((1, ""), (1, ""), False),
         "already gone": ((1, ""), (0, other), True),
     }
     failures: list[str] = []
     for case, (query, listing, gone) in cases.items():
-        config, _calls = _backend(monkeypatch, tmp_path / case.replace(" ", "-"), "win32")
+        config, _calls = _backend(monkeypatch, tmp_path / case.replace(" ", "-").replace(",", ""), "win32")
         config.parent.mkdir(parents=True)
         config.write_text("installed", encoding="utf-8")
 
@@ -187,7 +188,7 @@ def test_windows_uninstall_does_not_claim_success_when_the_task_is_still_there(
 
 
 def test_linux_uninstall_says_when_systemctl_could_not_stop_the_service(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config, _calls = _backend(monkeypatch, tmp_path, "linux")
     config.parent.mkdir(parents=True)
@@ -195,6 +196,11 @@ def test_linux_uninstall_says_when_systemctl_could_not_stop_the_service(
     monkeypatch.setattr(
         systemd, "run_systemctl", lambda args: subprocess.CompletedProcess(args, 1, "", "Failed to connect to bus")
     )
+
+    # With the unit file kept, nothing at all would have changed.
+    assert cli.main(["service", "uninstall", "--persona", "nell", "--keep-plist"]) == 1
+    out, err = capsys.readouterr()
+    assert "uninstalled" not in out and "Failed to connect to bus" in err and config.exists()
 
     assert cli.main(["service", "uninstall", "--persona", "nell"]) == 0
 

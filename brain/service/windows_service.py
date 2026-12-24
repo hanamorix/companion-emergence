@@ -559,7 +559,8 @@ def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     deleted = run_schtasks(["/Delete", "/TN", paths.task_name, "/F"])
     listing = run_schtasks(["/Query", "/FO", "CSV", "/NH"]) if deleted.returncode != 0 else None
     # A failed query of one task reads the same whether it is missing or refused (and its text is translated), so
-    # only a full list that answers and does not have the task shows it is gone (#924).
+    # a full list that answers and does not have the task is the best sign that it is gone (#924). Not checked on a real
+    # Windows: whether that list leaves out a task this user may not read.
     if listing is not None and (
         run_schtasks(["/Query", "/TN", paths.task_name]).returncode == 0
         or listing.returncode != 0

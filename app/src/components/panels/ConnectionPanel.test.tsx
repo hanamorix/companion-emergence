@@ -453,7 +453,7 @@ describe("ConnectionPanel — supervisor install in an AppImage (#924)", () => {
   it("does not name launchd when the provider is unreachable", async () => {
     render(<ConnectionPanel state={baseState({ mode: "provider_down" })} persona="test" />);
 
-    expect(await screen.findByText(/on PATH for the background service/i)).not.toHaveTextContent(/launchd/i);
+    expect(await screen.findByText(/on PATH for the brain/i)).not.toHaveTextContent(/launchd/i);
   });
 });
 
