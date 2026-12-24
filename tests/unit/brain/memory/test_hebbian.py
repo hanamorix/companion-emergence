@@ -201,13 +201,14 @@ def _log_without_room(matrix: HebbianMatrix):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="no file-size limit on Windows")
-def test_a_process_killed_between_the_two_files_of_the_commit_leaves_a_break_that_is_reported(tmp_path) -> None:
+def test_a_process_killed_between_the_two_files_of_the_commit_leaves_a_break_that_is_reported(tmp_path, caplog) -> None:
     with closing(_links(tmp_path)) as matrix:
         before, counter, rows = _weights(matrix), _counter(matrix), _log_rows(tmp_path)
     assert _in_a_child(_KILLED_IN_THE_COMMIT, str(tmp_path / "hebbian.db")) == -signal.SIGXFSZ
     with closing(HebbianMatrix(tmp_path / "hebbian.db")) as matrix:
         assert (_weights(matrix), _counter(matrix), _log_rows(tmp_path)) == (_lowered(before), counter + 2, rows)
-    due = persisted_cadence.load_cadence(tmp_path, dev_constants.DB_COPY_CADENCE_FILE)
+    assert any("log_behind" in r.getMessage() for r in caplog.records)  # the next open reports the short log
+    due =persisted_cadence.load_cadence(tmp_path, dev_constants.DB_COPY_CADENCE_FILE)
     assert due.next_at is not None  # the short log makes the copy due
 
 

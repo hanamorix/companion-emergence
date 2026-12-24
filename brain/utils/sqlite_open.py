@@ -1037,10 +1037,10 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
                 # not touch, and then damage to the database before a good copy that holds those writes is made; the gap comes
                 # again after every copy for as long as the old connection writes. A repair then undoes that process's changes
                 # since the last good copy, without a word when, counting from the copy, it never made two changes in a row
-                # before or between the app's and made at most one at the end (a decay of the links counts as two), or, however many it made at the end, when the damaged
-                # database's counter cannot be read: a decay of the links is then left out like any other change, and the links
-                # keep that span's weakening too much. Otherwise the replay says that changes are missing (8.7). One failing
-                # disk can damage both files. Nothing is built for it.
+                # before or between the app's and made at most one at the end (a decay of the links counts as two), or, however
+                # many it made at the end, when the damaged database's counter cannot be read: a decay of the links is then left
+                # out like any other change, and the links keep that span's weakening too much. Otherwise the replay says that
+                # changes are missing (8.7). One failing disk can damage both files. Nothing is built for it.
                 logger.warning("the change log %s is damaged (%s); setting it aside", log_path, exc)
                 try:
                     set_change_log_aside(db_path, db_path.parent, _filename_safe_timestamp(datetime.now(UTC)))
@@ -1468,8 +1468,9 @@ def _newest_copy_counter(db_path: Path, dry_reads: DryRunReads | None = None) ->
 
 def _finding(database: int, log: int | None, copy: int | None) -> str | None:
     """Spec 8.6 and build answer B17, by direction; ``log`` is None for a connection that cannot record. A database ahead by
-    exactly one is a crash between the two commits (two, when the commit was a decay of the links: reported as short). How far it is ahead is measured from the larger of the log's stored highest
-    number and the newest copy's counter: a break the copy already covers is none.
+    exactly one is a crash between the two commits (two, when the commit was a decay of the links: reported as short). How far
+    it is ahead is measured from the larger of the log's stored highest number and the newest copy's counter: a break the copy
+    already covers is none.
 
     Accepted edge (#838 B18 Q2, S42, S137), where the two numbers are compared: a database that lost saved changes while its log
     cannot be read. The unrecorded changes made meanwhile raise the counter past the log's highest number, so when the log can be
@@ -1700,7 +1701,7 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
         if conn.execute(f"SELECT 1 FROM {_LOG_SCHEMA}.sqlite_master WHERE name = ?", (log,)).fetchone() is None:
             raise ReplayImpossibleError("the change log holds no record")
         copy = database_counter(conn)
-        rows =conn.execute(f"SELECT seq, op, layout FROM {source} WHERE seq > ? ORDER BY seq", (copy,)).fetchall()
+        rows = conn.execute(f"SELECT seq, op, layout FROM {source} WHERE seq > ? ORDER BY seq", (copy,)).fetchall()
         last = copy
         for seq, op, _ in rows:
             if seq - last > (3 if op == "decay" else 2):  # a decay's row stands for its two numbers (B64)
