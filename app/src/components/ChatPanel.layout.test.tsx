@@ -70,17 +70,21 @@ describe("ChatPanel layout", () => {
 
   describe("when the chat gets shorter or taller", () => {
     let resized: () => void;
+    let observed: Element[];
     let list: HTMLElement;
     let clientHeight: number;
 
     beforeEach(() => {
+      observed = [];
       vi.stubGlobal(
         "ResizeObserver",
         class {
           constructor(callback: () => void) {
             resized = callback;
           }
-          observe() {}
+          observe(element: Element) {
+            observed.push(element);
+          }
           disconnect() {}
         },
       );
@@ -105,6 +109,7 @@ describe("ChatPanel layout", () => {
     it("keeps the newest message in view", () => {
       scrollTo(600);
       resizeTo(150);
+      expect(observed).toEqual([list]);
       expect(list.scrollTop).toBe(1000);
     });
 

@@ -262,7 +262,7 @@ html[data-reduced-motion="true"] *::after {
 
 /* The chat with what is shown above it: file writes to approve, the sign-in offer, notices. The column never gets
  * taller than the window (the row centres it, so its top would be out of reach). The chat gives way first, down to a
- * height that still holds the tallest text box, then everything above it scrolls together (#945). */
+ * height that still works, then everything above it scrolls together (#945). */
 .chat-column {
   display: flex;
   flex-direction: column;
@@ -288,6 +288,13 @@ html[data-reduced-motion="true"] *::after {
 }
 .chat-column__above > * {
   flex-shrink: 0;
+}
+.chat-input {
+  max-height: 192px;
+}
+/* Leaves a shorter chat room for a staged file next to a long text. */
+.chat-column__above:not(:empty) + .chat-panel .chat-input {
+  max-height: 130px;
 }
 /* The one visible scroll bar: a file write waiting for an answer must not be out of sight without a hint. */
 .chat-column__above::-webkit-scrollbar {

@@ -1141,7 +1141,6 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               fontSize: 13.5,
               resize: "none",
               minHeight: 18,
-              maxHeight: 192,
               overflowY: "auto",
               outline: "none",
             }}
