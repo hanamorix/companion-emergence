@@ -60,7 +60,7 @@ from brain.initiate.reflection import (
 from brain.initiate.resonance import run_resonance_tick
 from brain.initiate.schemas import AuditRow, InitiateCandidate, make_audit_id
 from brain.initiate.user_pattern import UserPresence
-from brain.initiate.voice_edit import why_not_applicable, without_blank_edges
+from brain.initiate.voice_edit import whole_lines, why_not_applicable, without_blank_edges
 from brain.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -268,6 +268,7 @@ def _process_one_candidate(
         # A missing or malformed text is never guessed at: "" and None are what `why_not_applicable` refuses.
         old_text = without_blank_edges(old_text) if isinstance(old_text, str) else ""
         new_text = without_blank_edges(new_text) if isinstance(new_text, str) else None
+        old_text, new_text = whole_lines(old_text, new_text, diff_payload, current_voice)
 
     row = AuditRow(
         audit_id=audit_id,

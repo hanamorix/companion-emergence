@@ -7,8 +7,10 @@ is shown is what is applied.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from brain.initiate.schemas import AuditRow
+from brain.soul.store import SoulStore, VoiceEvolution
 
 # Why an edit can't be applied. The accept route answers with these and the app shows them, so they are plain sentences.
 NAMES_NO_PASSAGE = "It doesn't say which existing text it would replace."
@@ -16,6 +18,8 @@ NAMES_NO_REPLACEMENT = "It doesn't say what the new text would be."
 PASSAGE_NOT_FOUND = "The text it would replace isn't in the voice file."
 PASSAGE_REPEATED = "The text it would replace appears more than once in the voice file."
 ALREADY_THERE = "The new text is already in the voice file."
+APPLIED_WITH_OTHER_TEXT = "It was already applied, with other text."
+MAYBE_APPLIED = "An earlier Accept may have applied it already."
 
 
 def without_blank_edges(text: str) -> str:
@@ -26,15 +30,17 @@ def without_blank_edges(text: str) -> str:
 def why_not_applicable(row: AuditRow, voice: str, with_edits: str | None = None) -> str | None:
     """The reason the edit in `row` can't be made in `voice`, or None when it can. `with_edits` is the user's own new text."""
     old_text, new_text = proposed_texts(row)
-    new_text = with_edits or new_text
+    return _refusal(old_text, with_edits or new_text, row.diff, voice)
+
+
+def _refusal(old_text: str, new_text: str | None, diff: str | None, voice: str, part_of_line: bool = False) -> str | None:
     if not old_text.strip():
         return NAMES_NO_PASSAGE
     # An empty new text removes the passage, unless the model's diff puts text there: then the answer contradicts itself.
-    if new_text is None or (not new_text.strip() and (new_text or _adds_text(row.diff or ""))):
+    if new_text is None or (not new_text.strip() and (new_text or _adds_text(diff or ""))):
         return NAMES_NO_REPLACEMENT
     at = voice.find(old_text)
-    # A diff is about whole lines. Part of one can match by accident when its signs or spaces were misread.
-    if at == -1 or (row.old_text is None and f"\n{old_text}\n" not in f"\n{voice}\n"):
+    if at == -1:
         return PASSAGE_NOT_FOUND
     if voice.find(old_text, at + 1) != -1:  # not count(): it misses overlapping matches
         return PASSAGE_REPEATED
@@ -42,7 +48,22 @@ def why_not_applicable(row: AuditRow, voice: str, with_edits: str | None = None)
     # proposal for something the file has. Applying it would put the added part in twice.
     if old_text in new_text and new_text in voice:
         return ALREADY_THERE
+    # The app shows whole lines. Matching part of one would change a line that has grown since, or that a misread diff names.
+    if not part_of_line and f"\n{old_text}\n" not in f"\n{voice}\n":
+        return PASSAGE_NOT_FOUND
     return None
+
+
+def whole_lines(old_text: str, new_text: str | None, diff: str | None, voice: str) -> tuple[str, str | None]:
+    """An applicable edit's two texts with the rest of their lines round them; any other edit's as they are. The app shows
+    an edit line by line, so part of a line would be shown as something other than what gets applied."""
+    if new_text is None or _refusal(old_text, new_text, diff, voice, part_of_line=True) is not None:
+        return old_text, new_text
+    at = voice.index(old_text)
+    before = voice[voice.rfind("\n", 0, at) + 1 : at]
+    after = voice[at + len(old_text) :].split("\n", 1)[0]
+    new_text = before + new_text + after
+    return before + old_text + after, new_text if new_text.strip() else ""  # only spaces left: the edit removes the line
 
 
 def proposed_texts(row: AuditRow) -> tuple[str, str | None]:
@@ -50,6 +71,20 @@ def proposed_texts(row: AuditRow) -> tuple[str, str | None]:
     if row.old_text is not None:
         return row.old_text, row.new_text
     return _texts_from_diff(row.diff or "")  # a row written before #907, or rewritten by an older brain
+
+
+def applied_edit(persona_dir: Path, audit_id: str) -> VoiceEvolution | None:
+    """The voice evolution saved when this proposal was applied, or None. A store that can't be read raises: then nobody
+    knows, and neither accept nor reject may go on.
+
+    The audit state can't answer this: accept writes it before the file, and a retry after a failed file write must go
+    through.
+    """
+    store = SoulStore(str(persona_dir / "crystallizations.db"))
+    try:
+        return next((v for v in store.list_voice_evolution() if v.id == f"ve_{audit_id}"), None)
+    finally:
+        store.close()
 
 
 def _adds_text(diff: str) -> bool:

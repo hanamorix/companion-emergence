@@ -1018,12 +1018,18 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
                         : prev.map((v) => (v.auditId === id ? { ...v, cannotApply: res.cannotApply } : v)),
                     ),
                   )
-                  .catch((e) => console.error("voice-edit accept failed", e))
+                  .catch((e) => {
+                    console.error("voice-edit accept failed", e);
+                    throw e; // the panel tells the user
+                  })
               }
               onReject={(id) =>
                 rejectVoiceEdit(persona, id)
                   .then(() => setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== id)))
-                  .catch((e) => console.error("voice-edit reject failed", e))
+                  .catch((e) => {
+                    console.error("voice-edit reject failed", e);
+                    throw e;
+                  })
               }
             />
           ))}

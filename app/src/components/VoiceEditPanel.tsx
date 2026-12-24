@@ -18,7 +18,7 @@ const capitalize = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 type Props = {
   proposal: VoiceEditProposal;
   persona: string;
-  /** Both settle when the request is done, failed or not; the panel's buttons wait for that. */
+  /** Both settle when the request is done and reject when it failed; the panel's buttons wait for that. */
   onAccept: (auditId: string, withEdits: string | null) => void | Promise<void>;
   onReject: (auditId: string) => void | Promise<void>;
 };
@@ -28,9 +28,11 @@ export function VoiceEditPanel({ proposal, persona, onAccept, onReject }: Props)
   const [editedText, setEditedText] = useState(proposal.newText);
   // One request at a time: a second Accept could apply the edit twice (#907).
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   const send = (request: void | Promise<void>) => {
     setBusy(true);
-    void Promise.resolve(request).finally(() => setBusy(false));
+    setFailed(false);
+    void Promise.resolve(request).catch(() => setFailed(true)).finally(() => setBusy(false));
   };
 
   // A refused accept takes away the button that had the focus, so the reason gets it. A proposal that arrives with a
@@ -89,6 +91,11 @@ export function VoiceEditPanel({ proposal, persona, onAccept, onReject }: Props)
       {proposal.cannotApply && (
         <p className="voice-edit-panel__blocked" role="status" ref={reasonRef} tabIndex={-1}>
           {`This edit can't be applied. ${proposal.cannotApply}`}
+        </p>
+      )}
+      {failed && (
+        <p className="voice-edit-panel__notice" role="alert">
+          Something went wrong, and the brain didn't confirm it. You can try again.
         </p>
       )}
       <div className="voice-edit-panel__actions">

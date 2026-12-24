@@ -142,6 +142,28 @@ describe("VoiceEditPanel", () => {
     expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Reject"]);
   });
 
+  it("a proposal that arrives refused leaves the focus where the user is typing (#907)", () => {
+    const panel = (cannotApply: string | null) => (
+      <>
+        <input aria-label="chat" />
+        {cannotApply && (
+          <VoiceEditPanel
+            proposal={{ ...several, newText: "", cannotApply }}
+            persona="nell"
+            onAccept={vi.fn()}
+            onReject={vi.fn()}
+          />
+        )}
+      </>
+    );
+    const { rerender } = render(panel(null));
+    screen.getByRole("textbox", { name: "chat" }).focus();
+    rerender(panel("The text is gone."));
+    expect(screen.getByRole("textbox", { name: "chat" })).toHaveFocus();
+    // Nor does it say that the text is removed: nothing will be.
+    expect(screen.queryByText(/this removes the text/i)).toBeNull();
+  });
+
   it("can't confirm an emptied edit box, which would apply the proposed text instead (#907)", () => {
     render(<VoiceEditPanel proposal={several} persona="nell" onAccept={vi.fn()} onReject={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: /accept with edits/i }));

@@ -1105,6 +1105,41 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
     for (const b of buttons) expect(b).toBeEnabled();
   });
 
+  it("Confirm and Cancel wait too while an edited text is on the way (#907)", async () => {
+    mockedAcceptVoiceEdit.mockReturnValue(new Promise(() => undefined));
+    const stream = makeStream();
+    await renderWithProposal("ve_slow_edit", stream);
+    const dialog = within(screen.getByRole("dialog", { name: /voice edit proposal/i }));
+    fireEvent.click(dialog.getByRole("button", { name: /accept with edits/i }));
+    fireEvent.click(dialog.getByRole("button", { name: /confirm/i }));
+    expect(dialog.getAllByRole("button").map((b) => b.textContent)).toEqual(["Confirm", "Cancel"]);
+    for (const b of dialog.getAllByRole("button")) expect(b).toBeDisabled();
+  });
+
+  it("a request that fails says so and keeps the buttons and the user's text (#907)", async () => {
+    mockedAcceptVoiceEdit.mockRejectedValue(new Error("/initiate/voice-edit/accept 500"));
+    mockedRejectVoiceEdit.mockRejectedValue(new Error("/initiate/voice-edit/reject 500"));
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const failed = "Something went wrong, and the brain didn't confirm it. You can try again.";
+    const stream = makeStream();
+    await renderWithProposal("ve_500", stream);
+    const dialog = within(screen.getByRole("dialog", { name: /voice edit proposal/i }));
+    const press = (name: RegExp) => act(async () => { fireEvent.click(dialog.getByRole("button", { name })); });
+
+    await press(/^reject$/i);
+    expect(dialog.getByText(failed)).toBeInTheDocument();
+    await press(/accept with edits/i);
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "my own words" } });
+    await press(/confirm/i);
+    expect(dialog.getByText(failed)).toBeInTheDocument();
+    expect(dialog.getByRole("textbox")).toHaveValue("my own words");
+    expect(dialog.getByRole("button", { name: /confirm/i })).toBeEnabled();
+
+    mockedAcceptVoiceEdit.mockResolvedValue({ ok: false, cannotApply: "The text is gone." });
+    await press(/confirm/i);
+    expect(dialog.queryByText(failed)).toBeNull();
+  });
+
   it("an accept the brain refuses says why and stops offering Accept (#907)", async () => {
     mockedAcceptVoiceEdit.mockResolvedValue({ ok: false, cannotApply: "The text is gone." });
     const stream = makeStream();

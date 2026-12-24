@@ -18,6 +18,7 @@ from brain.initiate.audit import append_audit_row, iter_initiate_audit_full
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import AuditRow
 from brain.initiate.voice_reflection import run_voice_reflection_tick
+from brain.memory.store import MemoryStore
 from brain.soul.store import SoulStore
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run
 
@@ -110,10 +111,12 @@ def test_the_app_gets_the_whole_edit_and_accept_applies_it(persona: Path, diff: 
         ({"diff": "", "old_text": "one", "new_text": "  "}, _NO_REPLACEMENT),
         ({"diff": "", "old_text": "again\nagain", "new_text": "once"}, _REPEATED),
         ({"diff": "", "old_text": "one"}, _NO_REPLACEMENT),
+        ({"diff": "", "old_text": "aga", "new_text": "x"}, _REPEATED),
+        ({"diff": "", "old_text": "tar", "new_text": "start"}, _ALREADY_THERE),
     ],
     ids=[
         "only-added", "new-text-missing", "old-text-not-in-voice", "new-text-only-in-the-diff", "new-text-blank",
-        "repeated", "new-text-missing-and-no-diff",
+        "repeated", "new-text-missing-and-no-diff", "part-of-a-line-repeated", "part-of-a-line-already-there",
     ],
 )
 def test_an_edit_accept_would_refuse_reaches_the_app_with_the_reason(
@@ -138,8 +141,9 @@ def test_an_edit_accept_would_refuse_reaches_the_app_with_the_reason(
         ("\none\n  \n","ONE\r\nTWO\r\n", "one", "ONE\nTWO"),
         ("  - nested", "    - NESTED  ", "  - nested", "    - NESTED  "),
         ("one", "", "one", ""),
+        ("one", "end", "one", "end"),
     ],
-    ids=["newline-on-one-side", "blank-edges-and-crlf", "indentation-is-kept", "removal"],
+    ids=["newline-on-one-side", "blank-edges-and-crlf", "indentation-is-kept", "removal", "new-text-also-elsewhere"],
 )
 def test_the_edges_of_both_texts_never_join_lines(
     persona: Path, old_text: str, new_text: str, shown_old: str, shown_new: str
@@ -163,12 +167,58 @@ def test_accepting_twice_applies_the_edit_once(persona: Path) -> None:
     assert _evolutions(persona) == [("two", "two\nmy line")]
 
 
+def test_other_words_for_an_edit_already_applied_are_refused_not_dropped(persona: Path) -> None:
+    """An "ok" would close the panel with the user's own words in it, as if they had been saved."""
+    event = _propose(persona, diff="", old_text="two", new_text="TWO")
+    assert _accept(persona, event["audit_id"]).status_code == 200
+    r = _accept(persona, event["audit_id"], with_edits="my own words")
+    assert (r.status_code, r.json().get("detail")) == (409, "It was already applied, with other text.")
+    assert _accept(persona, event["audit_id"], with_edits="TWO").status_code == 200
+    assert _voice(persona) == _VOICE.replace("two", "TWO")
+    assert _evolutions(persona) == [("two", "TWO")]
+
+
+def test_reject_after_an_edit_was_applied_changes_nothing(persona: Path) -> None:
+    """The edit is in the voice file, so the memory must not say it was turned away."""
+    event = _propose(persona, diff="", old_text="two", new_text="TWO")
+    _accept(persona, event["audit_id"])
+
+    def recorded() -> tuple[object, list[str]]:
+        row = next(r for r in iter_initiate_audit_full(persona) if r.audit_id == event["audit_id"])
+        store = MemoryStore(persona / "memories.db")
+        try:
+            return row.delivery, [m.content for m in store.list_active()]
+        finally:
+            store.close()
+
+    before = recorded()
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        r = client.post("/initiate/voice-edit/reject", json={"audit_id": event["audit_id"]})
+    assert r.json() == {"ok": True}
+    assert recorded() == before
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_nothing_is_changed_when_the_saved_evolutions_cannot_be_read(persona: Path, action: str) -> None:
+    """Then nobody knows whether the edit was applied before. The app tells the user that it failed."""
+    event = _propose(persona, diff="", old_text="two", new_text="TWO")
+    (persona / "crystallizations.db").write_bytes(b"not a database" * 100)
+    app = build_app(persona_dir=persona, client_origin="tests")
+    with TestClient(app, raise_server_exceptions=False) as client:
+        r = client.post(f"/initiate/voice-edit/{action}", json={"audit_id": event["audit_id"]})
+    assert r.status_code == 500
+    assert _voice(persona) == _VOICE
+    row = next(r for r in iter_initiate_audit_full(persona) if r.audit_id == event["audit_id"])
+    assert row.delivery is not None and row.delivery["current_state"] == "delivered"
+
+
+@pytest.mark.parametrize("new_text", ["two\nadded line", "TWO"], ids=["old-text-still-there", "old-text-gone"])
 def test_an_edit_whose_evolution_was_never_saved_is_not_applied_twice(
-    persona: Path, monkeypatch: pytest.MonkeyPatch
+    persona: Path, monkeypatch: pytest.MonkeyPatch, new_text: str
 ) -> None:
     """What a crash (or a failed save) after the file write leaves: the edit in the file and no evolution. The next accept
-    is refused, because the new text is already there."""
-    event = _propose(persona, diff="", old_text="two", new_text="two\nadded line")
+    is refused, and the reason says the edit may be in already: nothing on disk proves that this edit put it there."""
+    event = _propose(persona, diff="", old_text="two", new_text=new_text)
 
     def fail(self: SoulStore, ev: object) -> None:
         raise OSError("not saved")
@@ -177,12 +227,72 @@ def test_an_edit_whose_evolution_was_never_saved_is_not_applied_twice(
         m.setattr(SoulStore, "save_voice_evolution", fail)
         _accept(persona, event["audit_id"])
     assert _evolutions(persona) == []
-    once = _VOICE.replace("two", "two\nadded line")
+    once = _VOICE.replace("two", new_text)
     assert _voice(persona) == once
 
     r = _accept(persona, event["audit_id"])
-    assert (r.status_code, r.json()["detail"]) == (409, _ALREADY_THERE)
+    assert (r.status_code, r.json()["detail"]) == (409, "An earlier Accept may have applied it already.")
     assert _voice(persona) == once
+
+
+@pytest.mark.parametrize(
+    ("old_text", "new_text", "shown_old", "shown_new"),
+    [
+        ("tar", "- TAR", "start", "s- TARt"),
+        ("ne\nt", "X", "one\ntwo", "oXwo"),
+        ("- nested", "", "  - nested", ""),
+    ],
+    ids=["one-line", "two-lines", "only-the-indentation-would-be-left"],
+)
+def test_part_of_a_line_is_shown_and_replaced_as_the_whole_line(
+    persona: Path, old_text: str, new_text: str, shown_old: str, shown_new: str
+) -> None:
+    """Shown as `- tar` / `+ - TAR`, the first edit would read as two whole lines and give `s- TARt`."""
+    event = _propose(persona, diff="", old_text=old_text, new_text=new_text)
+    assert (event["old_text"], event["new_text"], event["cannot_apply"]) == (shown_old, shown_new, None)
+    r = _accept(persona, event["audit_id"])
+    assert r.status_code == 200, r.text
+    assert _voice(persona) == _VOICE.replace(shown_old, shown_new)
+    assert _evolutions(persona) == [(shown_old, shown_new)]
+
+
+def test_part_of_the_last_line_of_a_file_with_windows_line_ends(persona: Path) -> None:
+    (persona / "voice.md").write_bytes(b"first\r\nthe last")
+    event = _propose(persona, diff="", old_text="last", new_text="LAST\r\nmore")
+    assert (event["old_text"], event["new_text"], event["cannot_apply"]) == ("the last", "the LAST\nmore", None)
+    assert _accept(persona, event["audit_id"]).status_code == 200
+    assert _voice(persona) == "first\nthe LAST\nmore"
+
+
+def test_an_edit_is_refused_when_the_voice_file_is_gone(persona: Path) -> None:
+    event = _propose(persona, diff="", old_text="one", new_text="ONE")
+    (persona / "voice.md").unlink()
+    r = _accept(persona, event["audit_id"])
+    assert (r.status_code, r.json().get("detail")) == (409, _NOT_FOUND)
+    assert not (persona / "voice.md").exists()
+
+
+def test_an_edit_is_refused_when_its_line_has_grown_since_it_was_shown(persona: Path) -> None:
+    """The user agreed to `one` becoming `ONE`, not to `ONE and more`."""
+    event = _propose(persona, diff="", old_text="one", new_text="ONE")
+    grown = _VOICE.replace("one", "one and more")
+    (persona / "voice.md").write_text(grown, encoding="utf-8")
+    r = _accept(persona, event["audit_id"])
+    assert (r.status_code, r.json().get("detail")) == (409, _NOT_FOUND)
+    assert _voice(persona) == grown
+
+
+def test_the_users_own_words_are_not_put_in_twice_after_a_crash(
+    persona: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check looks for the words that would be written, not for the proposed ones."""
+    event = _propose(persona, diff="", old_text="two", new_text="two\nadded line")
+    with monkeypatch.context() as m:
+        m.setattr(SoulStore, "save_voice_evolution", MagicMock(side_effect=OSError("not saved")))
+        _accept(persona, event["audit_id"], with_edits="two\nmy line")
+    r = _accept(persona, event["audit_id"], with_edits="two\nmy line")
+    assert r.status_code == 409, r.text
+    assert _voice(persona) == _VOICE.replace("two", "two\nmy line")
 
 
 def _seed_old_row(persona: Path, diff: str) -> str:
@@ -214,14 +324,25 @@ def _seed_old_row(persona: Path, diff: str) -> str:
         ("- two\n-\n- - a bullet\n+ TWO\n+\n+ - b bullet", "two\n\n- a bullet", "TWO\n\n- b bullet"),
         ("- one\n  two\n+ ONE", "one\ntwo", "two\nONE"),
         ("-end\n\\ No newline at end of file\n+END\n", "end", "END"),
+        ("-one\r\n-two\r\n+ONE\r\n", "one\ntwo", "ONE"),
     ],
-    ids=["several-lines", "standard-diff", "headers", "context-and-bullet", "spaced-blank-line", "spaced-context", "no-newline"],
+    ids=[
+        "several-lines", "standard-diff", "headers", "context-and-bullet", "spaced-blank-line", "spaced-context", "no-newline",
+        "windows-line-ends",
+    ],
 )
 def test_an_old_row_with_only_a_diff_is_applied_whole(persona: Path, diff: str, old_text: str, new_text: str) -> None:
     r = _accept(persona, _seed_old_row(persona, diff))
     assert r.status_code == 200, r.text
     assert _voice(persona) == _VOICE.replace(old_text, new_text, 1)
     assert _evolutions(persona) == [(old_text, new_text)]
+
+
+def test_a_removed_line_that_starts_with_dashes_is_not_read_as_a_header(persona: Path) -> None:
+    (persona / "voice.md").write_text("start\n-- a dash\nend\n", encoding="utf-8")
+    r = _accept(persona, _seed_old_row(persona, "--- a dash\n-end\n+END"))
+    assert r.status_code == 200, r.text
+    assert _voice(persona) == "start\nEND\n"
 
 
 @pytest.mark.parametrize(
