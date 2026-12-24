@@ -1921,7 +1921,9 @@ def build_app(
             "pending_alarms": len(alarms),
             "anomalies": len(anomalies),
             "parse_failures_24h": parse_failures,
-            # #501: work a cap or gate dropped, per site. In memory only: it covers this process's uptime_s, not a day.
+            # #501: how often each `count_throttled` site fired: mostly work a cap or gate dropped, but also lock waits, files
+            # that could not be read and faults of the call counter, so a count is not always lost work. In memory only: it
+            # covers this process's uptime_s, not a day.
             "cap_counts_since_start": counts_since_start(),
             # #246: the brain's CLI login state — "expired" means background LLM
             # calls are backed off and the app should offer re-authorisation.

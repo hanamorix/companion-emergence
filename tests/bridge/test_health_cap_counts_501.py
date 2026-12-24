@@ -50,19 +50,48 @@ def test_health_counts_an_attunement_pass_dropped_by_the_daily_budget(persona_di
     assert _cap_counts(persona_dir) == {"attunement:daily_budget": 1}
 
 
-def test_health_counts_a_saved_pass2_queue_lost_to_a_damaged_file(persona_dir: Path) -> None:
-    """The damaged file reads as empty and the next save replaces it: that is where its items are lost. A queue that is
-    missing or was saved empty has lost nothing."""
-    probe = {"id": "p", "kind": "test_probe"}
-    pass2_queue.enqueue(probe, persona_dir=persona_dir)  # no file yet
-    pass2_queue.reset(persona_dir)  # saved empty
-    pass2_queue.enqueue(probe, persona_dir=persona_dir)
-    assert log_throttle.counts_since_start() == {}
+_PROBE = {"id": "p", "kind": "test_probe"}
 
-    (persona_dir / "pass2_queue.json").write_text('[{"id": "x", "kind": "mono', encoding="utf-8")
-    pass2_queue.enqueue(probe, persona_dir=persona_dir)
+
+@pytest.mark.parametrize("damaged", [b"", b"[", b"[{", b"{}\n", b'[{"id": "x", "kind": "mono'], ids=["empty", "1", "2", "object", "cut"])
+def test_health_counts_a_saved_pass2_queue_lost_to_a_damaged_file(persona_dir: Path, damaged: bytes) -> None:
+    """The damaged file reads as empty every time, and the next save replaces it: that is where its items are lost."""
+    (persona_dir / "pass2_queue.json").write_bytes(damaged)
+    assert pass2_queue.queue_length(persona_dir) == 0  # a read alone loses nothing
+    assert log_throttle.counts_since_start() == {}
+    pass2_queue.enqueue(_PROBE, persona_dir=persona_dir)
     pass2_queue.reset(persona_dir)
     assert _cap_counts(persona_dir) == {"pass2_queue:damaged_file": 1}
+
+
+def test_health_counts_a_pass2_queue_damaged_while_an_item_ran(persona_dir: Path) -> None:
+    """Taking the finished item off saves the queue too, so what stood behind it is lost there."""
+    pass2_queue.register_test_side_effect("p", lambda: (persona_dir / "pass2_queue.json").write_bytes(b""))
+    pass2_queue.enqueue(_PROBE, persona_dir=persona_dir)
+    pass2_queue.enqueue({"id": "behind", "kind": "test_probe"}, persona_dir=persona_dir)
+    pass2_queue.drain_pending(persona_dir)
+    assert _cap_counts(persona_dir) == {"pass2_queue:damaged_file": 1}
+
+
+@pytest.mark.parametrize("saved", [None, b"[]\n", b"[]\r\n", b"\xef\xbb\xbf[]\n"], ids=["missing", "lf", "crlf", "bom"])
+def test_a_pass2_queue_that_is_missing_or_empty_has_lost_nothing(persona_dir: Path, saved: bytes | None) -> None:
+    if saved is not None:
+        (persona_dir / "pass2_queue.json").write_bytes(saved)
+    pass2_queue.enqueue(_PROBE, persona_dir=persona_dir)
+    assert pass2_queue.drain_pending(persona_dir) == 1
+    assert log_throttle.counts_since_start() == {}
+
+
+def test_health_counts_an_item_a_full_pass2_queue_dropped(persona_dir: Path, monkeypatch, caplog) -> None:
+    """Once per item dropped; the log keeps its one warning per drop, which names the item."""
+    monkeypatch.setattr(pass2_queue, "_MAX_QUEUE", 2)
+    with caplog.at_level("INFO", logger="brain.chat.pass2_queue"):
+        for i in range(4):
+            pass2_queue.enqueue({"id": f"i{i}", "kind": "test_probe"}, persona_dir=persona_dir)
+    lines = [r.getMessage() for r in caplog.records if r.name == "brain.chat.pass2_queue"]
+    assert lines == [f"pass2_queue overflow (cap=2); dropped oldest (id=i{i}, kind=test_probe)" for i in range(2)]
+    pass2_queue.reset(persona_dir)
+    assert _cap_counts(persona_dir) == {"pass2_queue:full": 2}
 
 
 def test_health_counts_a_turn_whose_prompt_was_cut_to_the_budget(persona_dir: Path) -> None:
