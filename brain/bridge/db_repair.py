@@ -7,7 +7,9 @@ lock without waiting and hold it to the end; let this process open past the dama
 still damaged, and remove the note with nothing changed when none of it is; restore each database that is from its verified
 hourly copy, through temp files, keeping the damaged set in ``damaged_files/``; remove the note LAST; release
 the lock and start the bridge. The memories and hebbian databases are restored together, whichever of the two is damaged, and the
-changes logged after the copy are replayed onto the temp files (`sqlite_open.replay_change_log`). When the replay cannot run in
+changes logged after the copy are replayed onto the temp files (`sqlite_open.replay_change_log`). After a full replay the
+damaged pair in place is compared with the finished copies (`recovery.compare_with_copy`, B65): what only the damaged file
+holds, whatever left it out of the log, is told and offered back. When the replay cannot run in
 full the window is asked, before any file is moved, whether the newer memories may be added back (`_HeldOffer`), the copies go
 back as they are, the loss is reported, and the pair's logs are moved aside, so that the next open makes new ones that agree
 with the restored counters.
@@ -210,13 +212,32 @@ class _HeldOffer:
         self._persona_dir = persona_dir
         self._sleep = sleep
         self._decided = False  # a later attempt finds the repair's own copy in place of the damaged file
+        self._found: recovery.Found | None = None  # of the comparison, for the same reason
         self._held: recovery.AddBack | None = None
         self._seen = False  # the kept memories.db has been there: gone now means gone for good
         self._left = 0.0  # seconds still to sleep before the next try
         self._failures = 0
 
-    def make(self, stamp: str, copied: str, lost: str) -> None:
-        """Before the first file of the pair is moved; none when there was no damaged ``memories.db``, or an empty one."""
+    def compare(self, temps: list[Path], begun: bool) -> recovery.Found:
+        """What only the damaged pair in place holds, against the replayed ``temps`` (B65), before anything is moved. A result
+        that found something, or is sure, is kept for this process's later attempts, which can find the repair's own copy in
+        place. ``begun`` (the note said so before this attempt): then "nothing" is not told as sure, for the same reason.
+
+        Accepted edge (P4): a process killed after it had found something, before its rows, leaves a new one, which says that
+        it cannot be told when it finds nothing itself."""
+        if self._found is not None:
+            return self._found
+        links = temps[1] if _passes_the_look(self._persona_dir / PAIR_DATABASES[1]) else None
+        found = recovery.compare_with_copy(self._persona_dir, temps[0], links)
+        if begun and not (found.memories or found.links):
+            found = found._replace(unsure=True)
+        if found.memories or found.links or not found.unsure:
+            self._found = found
+        return found
+
+    def make(self, stamp: str, copied: str, lost: str | None) -> None:
+        """Before the first file of the pair is moved; none when there was no damaged ``memories.db``, or an empty one.
+        ``lost``: see `recovery.add_back_offer`."""
         if self._decided:
             return
         self._decided = True
@@ -868,6 +889,10 @@ def _restore(
     says before the first move that the repair has begun on these files, and the add-back offer is made before it too. A
     put-back writes no note.
 
+    The four databases without a change log say in their row what is not in the copy and where the damaged file is kept. As a
+    rule that is about an hour of writes; after a step back to an older version, which makes no copies, it can be all that was
+    written there until the first copy after the return (accepted, S15; B65, P4).
+
     Accepted edges of "begun" (build answer B55, P4): a repair that was stopped, or failed, after it had begun, whether or not
     a file was moved, still puts the copy over what an older version of the app wrote after a step back, or over a file that
     was mended by hand meanwhile; the files are kept for 14 days.
@@ -895,9 +920,13 @@ def _restore(
         or iso_utc(datetime.fromtimestamp(stat_path(database_copy_path(db)).mtime_ns / 1e9, UTC))
         for name, db in zip(names, databases, strict=True)
     }
+    found = None
     if offer is not None:
+        if pair and lost is None:
+            begun = damage_note.begun_of(damage_note.read_note(persona_dir))
+            found = offer.compare(temps, bool(begun.intersection(names)))
         damage_note.set_begun(persona_dir, names)  # nothing is moved when this cannot be written
-        if lost is not None:
+        if lost is not None or (found is not None and (found.memories or found.links)):
             offer.make(stamp, times["memories.db"], lost)
     _swap(persona_dir, names, temps, stamp, older)
     for name in names:
@@ -913,6 +942,15 @@ def _restore(
             )
         if lost is not None:
             detail += f"; the changes made after it could not be replayed: {lost}"  # wording: owner, end of build
+        elif pair and name != older:  # the older row has said it
+            detail += "; the changes recorded after it were made again"  # wording: owner, end of build
+        if found is not None:
+            detail += _found_words(found)
+        if not pair and action is None:  # one of the four without a change log
+            detail += "; what was written after that time is not in it"  # wording: owner, end of build
+            kept = f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}/{name}"
+            if stat_path(persona_dir / kept) is not None:
+                detail += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
         _report(persona_dir, name, action or usual, detail)
         if name == older:
             _tell_of_older(persona_dir, name, where, copied, lost)  # before the logs go and before the note does
@@ -926,6 +964,29 @@ def _restore(
             for db in databases:
                 set_change_log_aside(db, persona_dir, stamp)
             fsync_dir(logs[0].parent)
+
+
+def _passes_the_look(db: Path) -> bool:
+    """Whether ``db`` passes the repair's look with nothing mended: present and sound, and not behind its change log or its
+    copy. One that cannot be looked at does not pass. The comparison counts links only from a ``hebbian.db`` that passes: a link
+    that weakened away is not in it any more, while an older or damaged file can still show it (B65)."""
+    try:
+        return not _fails_check(db, leave=True) and lost_changes(db, _is_held) is None
+    except Exception as exc:  # noqa: BLE001 - a comparison that fails never stops the repair
+        logger.warning("repair: %s could not be looked at (%s)", db.name, exc)
+        return False
+
+
+def _found_words(found: recovery.Found) -> str:
+    """What a row says of the comparison before a restore (B65)."""
+    words = ""
+    if found.memories or found.links or not found.unsure:
+        words = (  # wording: owner, end of build
+            f"; only the replaced file holds {found.memories} memories and {found.links} links"
+        )
+    if found.unsure:
+        words += "; it cannot be told whether unrecorded changes are lost with it"  # wording: owner, end of build
+    return words
 
 
 def _swap(persona_dir: Path, names: list[str], temps: list[Path], stamp: str, older: object = None) -> None:

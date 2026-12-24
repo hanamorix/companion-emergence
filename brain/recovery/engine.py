@@ -5,6 +5,7 @@ import logging
 import shutil
 import sqlite3
 import time
+from collections.abc import Iterator
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,7 +21,7 @@ from brain.health import damage_note, question_notice
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
-from brain.memory.store import Memory, MemoryStore
+from brain.memory.store import Memory, MemoryStore, _coerce_utc
 from brain.recovery.report import RecoveryReport
 from brain.recovery.source_reader import read_source_edges, read_source_memories
 from brain.utils.damaged_files import until_words
@@ -29,10 +30,12 @@ from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     RowTally,
     copy_database,
+    decoded_text,
     look_before_connect,
     mended_words,
     open_copy_source,
     remove_database_files,
+    untouched_uri_options,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,6 +50,8 @@ class RestorePlan:
     source_edges: list = field(default_factory=list)
     graveyard_neighbors: dict = field(default_factory=dict)
     skipped_no_timestamp: int = 0
+    accessed: dict = field(default_factory=dict)  # the source's last access of each row read, as stored
+    unmade: bool = False  # a row read from the source that the copy lacks makes no memory (set by a comparison)
 
 
 def _build_restore_plan(
@@ -57,16 +62,26 @@ def _build_restore_plan(
     read_only: bool = False,
     unread: list[str] | None = None,
     tally: RowTally | None = None,
+    restored: tuple[Path, Path | None] | None = None,
 ) -> RestorePlan:
     """``dry_reads`` is a dry run's collector; ``read_only`` (the wizard's preflight) writes no alarm-log row, as a dry run
     does not either. ``unread`` (a damaged ``source_dir``) is the source readers', and so is ``tally``, which is left with the
-    rows of the memories this plan adds, and of those left out that the persona does not have."""
+    rows of the memories this plan adds, and of those left out that the persona does not have.
+
+    ``restored`` (the comparison before a restore, B65; with ``source_dir`` and ``unread``): the (memories, links) files that
+    stand for the persona's, the finished copies; ``source_dir`` then holds the damaged files in place and nothing of the
+    persona's own databases is opened. ``missing`` leaves out what does not count (deleted, or held under another id), and
+    ``source_edges`` is only the links the copy lacks whose two memories are in the copy or in ``missing``; with no links file
+    (the links are not to be counted) it is empty."""
     read_only = read_only or dry_reads is not None
-    store = MemoryStore(persona_dir / "memories.db", dry_reads=dry_reads)
-    try:
-        rows = store._conn.execute("SELECT id, state FROM memories").fetchall()
-    finally:
-        store.close()
+    if restored is None:
+        store = MemoryStore(persona_dir / "memories.db", dry_reads=dry_reads)
+        try:
+            rows = store._conn.execute("SELECT id, state FROM memories").fetchall()
+        finally:
+            store.close()
+    else:
+        rows = _finished_rows(restored[0], "SELECT id, state, created_at, content FROM memories")
     current_ids = {r["id"] for r in rows}
     faded_ids = {r["id"] for r in rows if r["state"] == "fading"}
     if source_dir is None:
@@ -103,8 +118,13 @@ def _build_restore_plan(
             ]
         return plan
     plan = RestorePlan(mode="source")
-    plan.source_edges = read_source_edges(source_dir, unread=unread)
-    for mid, mem in read_source_memories(source_dir, unread=unread, tally=tally).items():
+    comparing = restored is not None
+    if not comparing:
+        plan.source_edges = read_source_edges(source_dir, unread=unread)
+    memories = read_source_memories(
+        source_dir, unread=unread, tally=tally, accessed=plan.accessed, comparing=comparing
+    )
+    for mid, mem in memories.items():
         if mid not in current_ids:
             plan.missing[mid] = mem
         elif mid in faded_ids:
@@ -112,7 +132,119 @@ def _build_restore_plan(
     if tally is not None:
         tally.replaced[:] = [row for row in tally.replaced if row[1] in plan.missing]
         tally.left_out[:] = [row for row in tally.left_out if row[1] not in current_ids]
+    if comparing:
+        plan.unmade = any(mid not in current_ids and mid not in memories for mid in plan.accessed)
+        _leave_out_twins(plan, rows)
+        _leave_out_deleted(persona_dir, plan)
+        if restored[1] is not None:
+            present = {tuple(r) for r in _finished_rows(restored[1], "SELECT memory_a, memory_b FROM hebbian_edges")}
+            valid = current_ids | plan.missing.keys()
+            plan.source_edges = [
+                (a, b, w)
+                for a, b, w in read_source_edges(source_dir, unread=unread, comparing=True)
+                if (a, b) not in present and a != b and a in valid and b in valid
+            ]
     return plan
+
+
+def _finished_rows(path: Path, query: str) -> list[sqlite3.Row]:
+    """The rows of a finished copy, read so that no file is left beside it: the swap refuses then."""
+    with closing(open_copy_source(path, untouched_uri_options(path))) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.text_factory = decoded_text
+        return conn.execute(query).fetchall()
+
+
+def _leave_out_twins(plan: RestorePlan, rows: list[sqlite3.Row]) -> None:
+    """A memory that the copy holds with the same time and text under another id does not count: the fault changed its id."""
+    wanted = {mem.content for mem in plan.missing.values()}
+    held = set()
+    for row in rows:
+        if row["content"] in wanted:
+            try:
+                held.add((_coerce_utc(row["created_at"]), row["content"]))
+            except (ValueError, TypeError):
+                pass
+    plan.missing = {mid: m for mid, m in plan.missing.items() if (m.created_at, m.content) not in held}
+
+
+def _leave_out_deleted(persona_dir: Path, plan: RestorePlan, tally: RowTally | None = None) -> None:
+    """Take out of ``plan.missing`` what the app's own records show as deleted (B65): a line in the list of forgotten memories,
+    or in the dedup sweep's archive, later than the memory's last access in the damaged file. One that came back since was
+    accessed later: every way back under the old id sets the last access. So an empty one, of a memory never recalled, counts as
+    deleted with any line. A date that cannot be read, on either side, counts as not deleted; so does a list that cannot be
+    read.
+
+    Accepted edge (P4): a memory forgotten a second time has only its first line in the list (`graveyard.append`), and is then
+    offered."""
+    from brain.engines.dedup_sweep import removed_lines  # loads the consolidation engine
+
+    deleted: dict[str, datetime] = {}
+
+    def forgotten() -> Iterator[tuple[object, object]]:
+        for entry in graveyard.read_all(persona_dir, read_only=True):
+            yield entry.get("memory_id"), entry.get("forgotten_at_iso")
+
+    for lines in (forgotten(), removed_lines(persona_dir)):
+        try:
+            for mid, when in lines:
+                if mid in plan.missing:
+                    try:
+                        at = _coerce_utc(when)
+                    except (ValueError, TypeError):
+                        continue
+                    deleted[mid] = max(at, deleted.get(mid, at))
+        except Exception as exc:  # noqa: BLE001 - a list that cannot be read counts as empty
+            logger.warning("a list of deleted memories of %s cannot be read (%s)", persona_dir.name, exc)
+
+    def is_deleted(mid: str) -> bool:
+        if mid not in deleted:
+            return False
+        accessed = plan.accessed.get(mid)
+        if accessed is None or accessed == "":
+            return True
+        try:
+            return deleted[mid] > _coerce_utc(accessed)
+        except (ValueError, TypeError):
+            return False
+
+    gone = {mid for mid in plan.missing if is_deleted(mid)}
+    plan.missing = {mid: m for mid, m in plan.missing.items() if mid not in gone}
+    if tally is not None:
+        tally.replaced[:] = [row for row in tally.replaced if row[1] not in gone]
+
+
+class Found(NamedTuple):
+    """What only the damaged file in place holds (B65). ``unsure``: it cannot be told whether unrecorded changes are lost."""
+
+    memories: int
+    links: int
+    unsure: bool
+
+
+def compare_with_copy(persona_dir: Path, memories: Path, links: Path | None) -> Found:
+    """Compare the damaged pair in place with the finished copies ``memories`` and ``links`` (None: the links in place do not
+    pass the repair's look and are not counted), by the add-back's own comparison. The files are only read; nothing is raised.
+
+    What it cannot find, lost when no record holds it (accepted, S15, S26; P4): a change of a memory that both files hold, a
+    deletion, a change of a link's weight, the links of a damaged ``hebbian.db``, the tuning results in other tables of
+    ``memories.db``, and what stood only in a part that cannot be read. The reading gives up at the first fault that is not the
+    file's; nothing more is done for a failing disk (S173)."""
+    unread: list[str] = []
+    try:
+        plan = _build_restore_plan(
+            persona_dir,
+            source_dir=persona_dir,
+            read_only=True,
+            unread=unread,
+            restored=(memories, links),
+        )
+    except Exception as exc:  # noqa: BLE001 - a comparison that fails never stops the repair
+        logger.warning("repair: %s could not be compared with its copy (%s)", persona_dir.name, exc)
+        return Found(0, 0, True)
+    if unread:
+        logger.warning("repair: comparing %s, %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
+    return Found(len(plan.missing), len(plan.source_edges), bool(unread) or plan.unmade or links is None)
 
 
 def _repair_edges(persona_dir: Path, plan: RestorePlan) -> tuple[int, int]:
@@ -179,7 +311,8 @@ def _create_missing(store: MemoryStore, plan: RestorePlan, unread: list[str] | N
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# The add-back offer after a restore whose replay could not run (#838 spec 6.5, 8.7 step 3)
+# The add-back offer of a restore (#838 spec 6.5, 8.7 step 3): when the replay could not run, or when the damaged file holds
+# what the replayed copy lacks
 # ---------------------------------------------------------------------------------------------------------------
 
 
@@ -189,24 +322,34 @@ class AddBack(NamedTuple):
     name: str  # the kept-aside folder of the damaged originals, persona-relative
     why: str
     found_at: str | None
+    compared: bool  # made from the comparison after a full replay: its yes leaves out what was deleted
 
 
-def add_back_offer(persona_dir: Path, stamp: str, copied: str, lost: str) -> AddBack:
+def add_back_offer(persona_dir: Path, stamp: str, copied: str, lost: str | None) -> AddBack:
     """The offer to add the memories of the damaged ``memories.db`` back, made before the repair moves it, so its words hold
     before and after the swap. ``stamp`` is the repair's kept-aside folder, ``copied`` the copy's time, ``lost`` why the
-    logged changes cannot be redone."""
+    logged changes cannot be redone; None when they were, and the comparison found what only the damaged file holds."""
     name = f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}"
     try:
         found_at = damage_note.read_note(persona_dir).get("found_at")
     except (OSError, ValueError):  # json-io: ok -- #838 spec 8.5: then this is taken for new damage
         found_at = None
+    if lost is None:
+        what = (  # wording: owner, end of build
+            f"The database is put back from the copy of {copied}, with the changes recorded after it. The file that is replaced "
+            "holds memories or links which the repaired database does not have. Add them back from the kept damaged file? "
+        )
+    else:
+        what = (  # wording: owner, end of build
+            f"The database is put back from the copy of {copied}: the changes made after it could not be redone ({lost}). "
+            "What was saved after that time may be missing, more if the app was busy or off. Add back the newer memories from "
+            "the kept damaged file? "
+        )
     why = (  # wording: owner, end of build
-        f"The database is put back from the copy of {copied}: the changes made after it could not be redone ({lost}). "
-        "What was saved after that time may be missing, more if the app was busy or off. Add back the newer memories from the "
-        "kept damaged file? An added memory can carry damage that no check catches. "
+        f"{what}An added memory can carry damage that no check catches. "
         f"The damaged file is kept{until_words(name)}, and this question goes with it."
     )
-    return AddBack(name, why, found_at)
+    return AddBack(name, why, found_at, lost is None)
 
 
 def write_add_back(persona_dir: Path, offer: AddBack) -> None:
@@ -219,6 +362,7 @@ def write_add_back(persona_dir: Path, offer: AddBack) -> None:
         offer.why,
         stands=lambda name: stat_path(persona_dir / name / "memories.db") is not None,
         found_at=offer.found_at,
+        **({"compared": "yes"} if offer.compared else {}),  # which of the two kinds a yes answers
     )
 
 
@@ -229,15 +373,20 @@ def look_add_back(persona_dir: Path, name: str, entry: dict[str, Any]) -> str | 
 
 def add_back(persona_dir: Path, name: str) -> str:
     """A yes: add the memories of the kept-aside database that the restored one lacks, and the links between memories that
-    exist. Nothing held is changed or un-faded, and nothing is pruned.
+    exist. Nothing held is changed or un-faded, and nothing is pruned. A yes to the offer of a comparison also leaves out the
+    memories that count as deleted (B65, `_leave_out_deleted`).
 
-    Accepted edge (#838 6.5, S26, B47 Q4): a memory forgotten since the restore comes back, because the kept file still holds
-    it; the owner chose "Add only" knowing that, and it can fade again."""
+    Accepted edges (P4): after a replay that could not run, a memory forgotten since the restore comes back, because the kept
+    file still holds it (#838 6.5, S26, B47 Q4); the owner chose "Add only" knowing that, and it can fade again. A memory whose
+    id the fault changed is added under the changed one, so it is there twice until the dedup sweep merges it."""
     if look_add_back(persona_dir, name, {}) is None:
         return ""
+    compared = question_notice.read(persona_dir)["files"].get(name, {}).get("compared") is not None
     unread: list[str] = []
     tally = RowTally.new()
     plan = _build_restore_plan(persona_dir, source_dir=persona_dir / name, unread=unread, tally=tally)
+    if compared:
+        _leave_out_deleted(persona_dir, plan, tally)
     store = MemoryStore(persona_dir / "memories.db")
     try:
         added = sum(_create_missing(store, plan, unread).values())
@@ -247,13 +396,15 @@ def add_back(persona_dir: Path, name: str) -> str:
         vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked
     hebbian = HebbianMatrix(persona_dir / "hebbian.db")
     try:
-        _link(hebbian, plan, valid)
+        linked = _link(hebbian, plan, valid)
     finally:
         hebbian.close()
     # a mended memory that the store did not take was not added: it was left out
     tally.left_out.extend(row for row in tally.replaced if row[1] not in valid)
     tally.replaced[:] = [row for row in tally.replaced if row[1] in valid]
     words = f"{added} memories were added back"  # wording: owner, end of build
+    if compared:  # links alone can be what was offered
+        words = f"{added} memories and {linked} links were added back"  # wording: owner, end of build
     if unread:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
         words += (  # wording: owner, end of build

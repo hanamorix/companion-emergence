@@ -23,9 +23,12 @@ from brain.utils.sqlite_open import (
     database_copy_path,
     database_file_state,
     decoded_text,
+    is_not_the_files_fault,
     mend_row,
+    open_copy_source,
     readable_rows,
     table_as_made,
+    untouched_uri_options,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,7 +72,12 @@ def _has_data(db: Path) -> bool:
 
 
 def read_source_memories(
-    source_dir: Path, *, unread: list[str] | None = None, tally: RowTally | None = None
+    source_dir: Path,
+    *,
+    unread: list[str] | None = None,
+    tally: RowTally | None = None,
+    accessed: dict | None = None,
+    comparing: bool = False,
 ) -> dict[str, Memory]:
     """Map id -> Memory for every row in the source memories.db.
 
@@ -81,11 +89,17 @@ def read_source_memories(
     Without it any such fault raises. A damaged value in a row is treated as the salvage treats it (`sqlite_open.mend_row`),
     with the hourly copy beside the source; ``tally`` gets those rows. A table that is not as the app makes it gives
     nothing, and ``unread`` says so (`sqlite_open.table_as_made`, S235).
+
+    ``accessed`` gets each row's ``last_accessed_at`` by its id, both as stored: of every row read, one that makes no memory
+    included. ``comparing`` (the comparison before a restore, B65; always with ``unread``): the file is the damaged one in place,
+    so it is opened as the files beside it allow (`untouched_uri_options`); a row that makes no memory is not told in
+    ``unread`` (the caller sees it in ``accessed``); and the first fault that is not the file's (a disk error, a held file)
+    ends the reading instead of being met again row by row.
     """
     db = source_dir / "memories.db"
     if not _has_data(db):
         return {}
-    conn = _ro_connect(db)
+    conn = _open_source(db, comparing)
     try:
         if unread is not None:
             conn.text_factory = decoded_text
@@ -97,7 +111,7 @@ def read_source_memories(
             rows = []
         else:
             before = len(unread)
-            rows = _readable_rows(conn, "memories", "*", unread)
+            rows = _readable_rows(conn, "memories", "*", unread, comparing)
             if unread[before:] and not rows:  # ``unread`` can already hold the link reader's faults
                 raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
     finally:
@@ -107,6 +121,8 @@ def read_source_memories(
     with closing(CopyRows(database_copy_path(db))) as hourly:
         for row in rows:
             values = {k: row[k] for k in info}
+            if accessed is not None:
+                accessed[values.get("id")] = values.get("last_accessed_at")
             if unread is not None:
                 values = {k: value for k, value in values.items() if k in _ADDED}
                 mended, damaged, key = mend_row("memories", info, values, hourly.row)
@@ -127,19 +143,37 @@ def read_source_memories(
             except (ValueError, TypeError) as exc:
                 if unread is None:
                     raise
-                unread.append(str(exc))
+                if not comparing:
+                    unread.append(str(exc))
                 continue
             if memory is not None:
                 out[memory.id] = memory
-            elif unread is not None:
+            elif unread is not None and not comparing:
                 unread.append("a memory with no id, text or time that reads")
     return out
 
 
-def _readable_rows(conn: sqlite3.Connection, table: str, columns: str, unread: list[str]) -> list[sqlite3.Row]:
+def _open_source(db: Path, comparing: bool) -> sqlite3.Connection:
+    """A source database to read; see ``comparing`` in :func:`read_source_memories`."""
+    if not comparing:
+        return _ro_connect(db)
+    conn = open_copy_source(db, untouched_uri_options(db))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _readable_rows(
+    conn: sqlite3.Connection, table: str, columns: str, unread: list[str], comparing: bool
+) -> list[sqlite3.Row]:
     """The rows of ``table`` that can be read (the salvage's reader, `sqlite_open.readable_rows`); every fault is noted in
-    ``unread`` and none ends the reading."""
-    return list(readable_rows(conn, table, lambda exc: unread.append(str(exc)), columns))
+    ``unread`` and, unless ``comparing``, none ends the reading."""
+
+    def on_fault(exc: Exception) -> None:
+        if comparing and is_not_the_files_fault(exc):
+            raise exc
+        unread.append(str(exc))
+
+    return list(readable_rows(conn, table, on_fault, columns))
 
 
 def _memory_of(d: dict) -> Memory | None:
@@ -177,11 +211,13 @@ def _memory_of(d: dict) -> Memory | None:
     )
 
 
-def read_source_edges(source_dir: Path, *, unread: list[str] | None = None) -> list[tuple[str, str, float]]:
+def read_source_edges(
+    source_dir: Path, *, unread: list[str] | None = None, comparing: bool = False
+) -> list[tuple[str, str, float]]:
     """Return (a, b, weight) for every edge in the source hebbian.db.
 
     With ``unread`` (as :func:`read_source_memories`) every edge that can be read is kept, past a fault; one with no usable
-    weight is left out and the others are held to the link-weight range (#838 S27)."""
+    weight is left out and the others are held to the link-weight range (#838 S27). ``comparing``: as there."""
     db = source_dir / "hebbian.db"
     if unread is None:
         if not _has_data(db):
@@ -199,13 +235,13 @@ def read_source_edges(source_dir: Path, *, unread: list[str] | None = None) -> l
     try:
         if not _has_data(db):
             return []
-        conn = _ro_connect(db)
+        conn = _open_source(db, comparing)
         try:
             rows = []
             if column_info(conn, "hebbian_edges") and not table_as_made(conn, "hebbian.db", "hebbian_edges"):
                 unread.append("the links table is not as the app makes it")
             else:
-                rows = _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread)
+                rows = _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread, comparing)
             for row in rows:
                 try:
                     weight = float(row["weight"])
