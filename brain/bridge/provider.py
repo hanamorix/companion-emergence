@@ -1361,6 +1361,7 @@ class ClaudeCliProvider(LLMProvider):
 
             return ChatResponse(
                 content=_truncate_at_role_leak(content),
+                uncut_content=content,
                 tool_calls=(),
                 raw=None,
             )
@@ -1966,6 +1967,7 @@ class ClaudeCliProvider(LLMProvider):
             )
             return ChatResponse(
                 content=_truncate_at_role_leak(content),
+                uncut_content=content,
                 tool_calls=(),
                 dispatched_invocations=tuple(dispatched),
                 raw=None,
@@ -3048,6 +3050,7 @@ class OllamaProvider(LLMProvider):
 
         return ChatResponse(
             content=_truncate_at_role_leak(content),
+            uncut_content=content,
             tool_calls=tuple(parsed_tool_calls),
             raw=data,
         )
