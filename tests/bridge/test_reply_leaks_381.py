@@ -175,12 +175,13 @@ def test_a_failing_classifier_never_costs_the_turn(persona_dir, store, hebbian, 
     from brain.chat import reply_leaks
 
     def boom(*_a, **_k):
-        raise RuntimeError("classifier broke")
+        raise RuntimeError(f"classifier broke on {_a[1]}")
 
     monkeypatch.setattr(reply_leaks, "leak_kinds", boom)
     result = _respond(persona_dir, store, hebbian, _Provider("fine.</s>"))
     assert result.content == "fine.</s>" and result.metadata["persistence_ok"] is True
-    assert "scaffold" in caplog.text
+    assert "scaffold" in caplog.text and "in boom" in caplog.text
+    assert "fine." not in caplog.text  # an error can quote what it failed on; the reply is private text (#428)
 
 
 def test_the_log_line_does_not_say_the_reply_failed_to_parse(persona_dir, store, hebbian, caplog) -> None:
