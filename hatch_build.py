@@ -24,7 +24,11 @@ def _build_identity(root: Path):
     spec = importlib.util.spec_from_file_location("_ce_build_identity", root / "brain" / "build_identity.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclasses look their module up there
-    spec.loader.exec_module(module)
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # a new __pycache__ could read as a change
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
     return module
 
 
