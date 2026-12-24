@@ -11,6 +11,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import sys
 import tempfile
 from datetime import UTC, datetime
@@ -372,3 +373,137 @@ def test_a_reset_vocabulary_skips_the_saved_state_names_as_the_bridge_does(mod, 
     assert code == 0, out
     assert "reset_to_default" in out
     assert "statewhim" not in out
+
+
+def _scratch(tmp_path: Path, monkeypatch) -> Path:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    return scratch
+
+
+def test_ctrl_c_while_a_bad_entry_is_handled_prints_no_traceback(mod, tmp_path, monkeypatch, capsys):
+    path = _outside(tmp_path, monkeypatch, [_entry("plainname", "d", 3.0)])
+    scratch = _scratch(tmp_path, monkeypatch)
+
+    def interrupted(*args, **kwargs):
+        try:
+            float("secretdays")
+        except ValueError:
+            raise KeyboardInterrupt  # noqa: B904 - the chain is the point: its traceback would quote the value
+
+    monkeypatch.setattr(mod, "compare", interrupted)
+
+    try:
+        code, out, err = _run(mod, capsys, str(path), "--shapes-only")
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C was not caught")
+
+    assert (code, out, err) == (130, "", "report_vocabulary_changes: stopped\n")
+    assert not list(scratch.iterdir())
+
+
+def test_a_second_signal_cannot_interrupt_the_clean_up(mod, tmp_path, monkeypatch, capsys):
+    path = _outside(tmp_path, monkeypatch, [_entry("plainname", "d", 3.0)])
+    scratch = _scratch(tmp_path, monkeypatch)
+    wanted = [signal.SIGTERM, signal.SIGINT]
+    before = [signal.getsignal(s) for s in wanted]
+    real_rmtree = mod.shutil.rmtree
+    during_clean_up: list = []
+
+    def stop(*args, **kwargs):
+        assert signal.getsignal(signal.SIGTERM) is not before[0]  # never raise it unhandled
+        signal.raise_signal(signal.SIGTERM)
+
+    def rmtree(folder):
+        during_clean_up.extend(signal.getsignal(s) for s in wanted)
+        real_rmtree(folder)
+
+    monkeypatch.setattr(mod, "compare", stop)
+    monkeypatch.setattr(mod.shutil, "rmtree", rmtree)
+
+    with pytest.raises(SystemExit):
+        mod.main([str(path)])
+
+    assert during_clean_up == [signal.SIG_IGN, signal.SIG_IGN]
+    assert not list(scratch.iterdir())
+    assert [signal.getsignal(s) for s in wanted] == before
+
+
+def test_a_file_without_read_permission_is_left_out_and_said_so(mod, tmp_path, monkeypatch, capsys, register_feelings):
+    path = _persona(tmp_path, monkeypatch, register_feelings)
+    (path.parent / "state").mkdir()
+    (path.parent / "state" / "emotion_state.json").write_text("{}", encoding="utf-8")
+    (path.parent / "emotion_vocabulary.json.bak1").write_text("{}", encoding="utf-8")
+    denied = {"memories.db", "emotion_state.json", "emotion_vocabulary.json.bak1"}
+    real_copyfile = mod.shutil.copyfile
+
+    def copyfile(source, target):
+        if Path(source).name in denied:  # faked, so the test means the same on Windows and as root
+            raise PermissionError(13, "Permission denied", str(source))
+        return real_copyfile(source, target)
+
+    monkeypatch.setattr(mod.shutil, "copyfile", copyfile)
+
+    code, out, err = _run(mod, capsys, str(path), "--live", "--shapes-only")
+
+    assert code == 0, out + err
+    assert "memories.db: not checked, it could not be read (PermissionError)" in out
+    assert "could not read state/emotion_state.json: left out" in out
+    assert "could not read emotion_vocabulary.json.bak1: left out" in out
+    assert str(tmp_path) not in out + err
+
+    denied.add("emotion_vocabulary.json")  # the file the report is about: nothing to report without it
+    code, out, err = _run(mod, capsys, str(path), "--live", "--shapes-only")
+    assert code == 1
+    assert "FAILED: PermissionError" in err and str(tmp_path) not in out + err
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="Windows has no SIGHUP")
+def test_a_hang_up_still_removes_the_private_copy(mod, tmp_path, monkeypatch, capsys):
+    path = _outside(tmp_path, monkeypatch, [_entry("plainname", "d", 3.0)])
+    scratch = _scratch(tmp_path, monkeypatch)
+    before = signal.getsignal(signal.SIGHUP)
+
+    def hang_up(*args, **kwargs):
+        assert signal.getsignal(signal.SIGHUP) not in (signal.SIG_DFL, signal.SIG_IGN, before)  # never raise it unhandled
+        signal.raise_signal(signal.SIGHUP)
+
+    monkeypatch.setattr(mod, "compare", hang_up)
+
+    with pytest.raises(SystemExit) as stopped:
+        mod.main([str(path)])
+
+    assert stopped.value.code == 128 + signal.SIGHUP
+    assert not list(scratch.iterdir())
+
+
+def test_a_database_error_message_stays_out_of_the_header(mod, tmp_path, monkeypatch, capsys, register_feelings):
+    path = _persona(tmp_path, monkeypatch, register_feelings)
+
+    def broken(*args, **kwargs):
+        raise sqlite3.DatabaseError("secretdberror in a row")
+
+    monkeypatch.setattr(mod, "MemoryStore", broken)
+
+    code, out, err = _run(mod, capsys, str(path), "--live", "--shapes-only")
+
+    assert code == 0, err
+    assert "memories.db: not checked, it could not be read (DatabaseError)\n" in out
+    assert "secret" not in out + err
+
+
+def test_a_copy_that_cannot_be_removed_is_reported_without_its_path(mod, tmp_path, monkeypatch, capsys):
+    path = _outside(tmp_path, monkeypatch, [_entry("plainname", "d", 3.0)])
+    scratch = _scratch(tmp_path, monkeypatch)
+
+    def stuck(folder):
+        raise OSError(f"secret reason at {folder}")
+
+    monkeypatch.setattr(mod.shutil, "rmtree", stuck)
+
+    code, out, err = _run(mod, capsys, str(path), "--shapes-only")
+
+    assert code == 0, out
+    assert "remove the private copy by hand, a report-vocabulary-* folder" in err
+    assert str(scratch) not in out + err and "secret" not in out + err

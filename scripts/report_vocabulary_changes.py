@@ -15,11 +15,16 @@ What it does. It copies the file into a fresh temporary directory, with what the
 backups, the repair's state file, the memory heal's marker, `state/emotion_state.json` and `memories.db`), and runs the app's
 own steps on the copy, in the app's order: the bridge's owner load, the check of the names in the saved emotion state, the
 placeholder and twin repair, then the next explicit load. It compares the file before and after and removes the copy. It also
-counts unusual values in the file as written (which loading leaves alone). Nothing in the original folder is written. No model
-is called (the repair runs with no provider, so descriptions the model would write are only counted) and no network is used.
+counts unusual values in the file as written: loading does not rewrite such a value, though the entry holding it can still be
+dropped (a core feeling, a twin). Nothing in the original folder is written. No model is called (the repair runs with no
+provider, so descriptions the model would write are only counted) and no network is used.
 
 `memories.db` is used only when it can be read and its `-wal` file is absent or empty: close the app first, or the names the
-load would add from memories are not reported.
+load would add from memories are not reported. A backup, state file or database without read permission is left out, and the
+report says so.
+
+Ctrl-C, SIGTERM and SIGHUP remove the copy before the script stops. SIGQUIT (Ctrl-\\) and SIGKILL (or a forced kill on
+Windows) leave it: delete the `report-vocabulary-*` folder in your temporary directory by hand. It holds private data.
 
 Cost: a few seconds, mostly copying `memories.db`. No LLM quota.
 """
@@ -80,8 +85,10 @@ class _Capture(logging.Handler):
 # ------------------------------------------------------------------------------------------------
 
 
-def _copy_inputs(source: Path, scratch: Path) -> str:
-    """Copy what the load reads into the folder `scratch` (reads only on the original); return why memories.db is left out, or ""."""
+def _copy_inputs(source: Path, scratch: Path) -> tuple[str, list[str]]:
+    """Copy what the load reads into the folder `scratch` (reads only on the original). Returns why memories.db is left out, or
+    "", and the other files left out as unreadable (by their name in the folder, never a path). The vocabulary file itself
+    unreadable is an error."""
     target = vocabulary_file.vocabulary_path(scratch)
     state = engine_files.state_path(scratch)
     pairs = []
@@ -105,10 +112,19 @@ def _copy_inputs(source: Path, scratch: Path) -> str:
     else:
         pairs.append((db, scratch / db.name))
 
+    unreadable: list[str] = []
     for original, copy in pairs:
-        if original.is_file():
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(original, copy)  # streamed: memories.db can be large
+        try:
+            if original.is_file():
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(original, copy)  # streamed: memories.db can be large
+        except PermissionError as exc:
+            if original == source:
+                raise
+            if original == db:
+                skipped = f"it could not be read ({type(exc).__name__})"
+            else:
+                unreadable.append(copy.relative_to(scratch).as_posix())
     if not skipped:
         try:  # opened as the bridge opens it, and scanned as the memory heal scans it
             store = MemoryStore(scratch / db.name, integrity_check=False)
@@ -118,7 +134,7 @@ def _copy_inputs(source: Path, scratch: Path) -> str:
                 store.close()
         except Exception as exc:  # noqa: BLE001 - the rest of the report does not need the memories
             skipped = f"it could not be read ({type(exc).__name__})"
-    return skipped
+    return skipped, unreadable
 
 
 def _raw(path: Path) -> dict | None:
@@ -386,12 +402,17 @@ def report(
 
 @contextmanager
 def _stops_as_exit() -> Iterator[None]:
-    """A request to stop (SIGTERM; SIGHUP where there is one) exits through the `finally` blocks, so the copy is removed."""
+    """A request to stop (Ctrl-C, SIGTERM; SIGHUP where there is one) exits through the `finally` blocks, so the copy is
+    removed; after the first, further ones are ignored until the handlers are restored."""
 
     def stop(signum: int, _frame: object) -> None:
+        for other in wanted:
+            signal.signal(other, signal.SIG_IGN)
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
         raise SystemExit(128 + signum)
 
-    wanted = [s for s in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]  # Windows has no SIGHUP
+    wanted = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]  # Windows has no SIGHUP
     previous = {s: signal.signal(s, stop) for s in wanted}
     try:
         yield
@@ -414,7 +435,7 @@ def run(source: Path, *, shapes: bool) -> list[str]:
     try:
         persona_dir = scratch / "personas" / "copy"
         persona_dir.mkdir(parents=True)
-        no_memories = _copy_inputs(source, persona_dir)
+        no_memories, unreadable = _copy_inputs(source, persona_dir)
         path = vocabulary_file.vocabulary_path(persona_dir)
         data, damage = _raw(path), _damage(path)
         before = [] if data is None else data["emotions"]
@@ -425,6 +446,7 @@ def run(source: Path, *, shapes: bool) -> list[str]:
         if not shapes:
             out.append(f"file: {source}")
         out.append(f"memories.db: {f'not checked, {no_memories}' if no_memories else 'checked (a copy)'}")
+        out += [f"could not read {name}: left out" for name in unreadable]
         if damage:
             out.append(f"the file is damaged ({damage}); loading would do: {repaired_as or 'nothing'}.")
         if data is None:
@@ -494,6 +516,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{PROG}: this file is a live persona's (under the brain's home directory); pass --live", file=sys.stderr)
             return 1
         lines = run(source, shapes=args.shapes_only)
+    except KeyboardInterrupt:  # its traceback would carry whatever error was being handled, values included
+        print(f"{PROG}: stopped", file=sys.stderr)
+        return 130
     except Exception as exc:  # noqa: BLE001 - a traceback could print the file's contents
         print(f"{PROG}: FAILED: {type(exc).__name__}" + ("" if args.shapes_only else f": {exc}"), file=sys.stderr)
         return 1
