@@ -73,11 +73,9 @@ def test_the_built_task_restarts_every_minute_up_to_the_scheduler_maximum(env):
 
 def test_every_other_task_setting_is_as_before(env):
     body = windows_service.build_task_xml(persona="nell", nell_path=env)
-    old = body.replace("<Interval>PT1M</Interval>", "<Interval>PT2M</Interval>").replace(
-        "<Count>255</Count>", "<Count>3</Count>"
-    )
-    assert _restart(old) == ("PT2M", "3")
-    assert body.replace("PT1M", "PT2M").replace("255", "3") == old
+    # By element: the text also holds the temp folder's path, whose number may contain 255.
+    values = [node.text for node in ET.fromstring(body.encode("utf-16")).iter()]
+    assert (values.count("PT1M"), values.count("255")) == (1, 1)
 
 
 # ---- (d) the in-place refresh of an installed task -------------------------------------------------------------------
