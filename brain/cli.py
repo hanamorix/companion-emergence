@@ -3582,7 +3582,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--env-path",
             default=DEFAULT_LAUNCHD_PATH,
-            help="PATH value launchd should provide to the service.",
+            help="PATH value launchd should provide to the service (ignored on Windows).",
         )
 
     svc_print = svc_actions.add_parser(

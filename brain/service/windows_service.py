@@ -591,13 +591,33 @@ def service_status(*, persona: str) -> ServiceStatus:
     )
 
 
+def task_path() -> str:
+    """The PATH the installed task gets (#924). It sets none of its own, so Task Scheduler gives it the logged-on
+    user's: the machine Path, then the user Path, from the registry. Off Windows, this process's PATH."""
+    try:
+        import winreg
+    except ImportError:
+        return os.environ.get("PATH", "")
+    parts: list[str] = []
+    for root, sub_key in (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+    ):
+        try:
+            with winreg.OpenKey(root, sub_key) as key:
+                parts.append(winreg.QueryValueEx(key, "Path")[0])
+        except OSError:  # no such value: an account with no Path of its own
+            pass
+    return os.pathsep.join(parts)
+
+
 def doctor_checks(
     *,
     persona: str,
     nell_path: str | None = None,
-    env_path: str = DEFAULT_WINDOWS_PATH,
+    env_path: str | None = None,
 ) -> list[DoctorCheck]:
-    """Non-mutating preflight before installing."""
+    """Non-mutating preflight before installing. ``env_path`` is ignored: the task sets no PATH (``task_path``)."""
     import sys as _sys
 
     checks: list[DoctorCheck] = []
@@ -669,7 +689,8 @@ def doctor_checks(
         log_detail = str(exc)
     checks.append(DoctorCheck("log_dir", log_ok, log_detail))
 
-    claude_path = _which_in_path("claude.exe", env_path) or _which_in_path("claude", env_path)
+    search_path = task_path()
+    claude_path = _which_in_path("claude.exe", search_path) or _which_in_path("claude", search_path)
     checks.append(
         DoctorCheck(
             "claude_cli",

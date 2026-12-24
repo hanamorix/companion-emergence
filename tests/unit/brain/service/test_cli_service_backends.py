@@ -1,4 +1,4 @@
-"""#924: ``nell service uninstall`` calls the real backend module of each OS.
+"""#924: ``nell service`` against the real backend module of each OS.
 
 Only the service manager (``launchctl``/``systemctl``/``schtasks``) and the config folder are replaced, so a parameter
 name that differs between the handler and a backend fails here. These run on every OS.
@@ -7,7 +7,9 @@ name that differs between the handler and a backend fails here. These run on eve
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,3 +62,37 @@ def test_uninstall_runs_on_every_real_backend(
             if rc != 0 or not calls or config.exists() is not keep or expected not in out:
                 failures.append(f"{platform} keep={keep}: rc={rc} calls={calls} exists={config.exists()} out={out!r}")
     assert not failures, failures
+
+
+def test_windows_doctor_looks_for_claude_where_the_task_will(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The task sets no PATH of its own, so it gets the machine's and the user's Path from the registry.
+    _backend(monkeypatch, tmp_path, "win32")
+    bin_dir = tmp_path / "user-bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude.exe"
+    claude.write_text("", encoding="utf-8")
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "shell-only"))
+    paths = {"machine": str(tmp_path / "system"), "user": str(bin_dir)}
+
+    class Key(str):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    fake_winreg = SimpleNamespace(
+        HKEY_LOCAL_MACHINE="machine",
+        HKEY_CURRENT_USER="user",
+        OpenKey=lambda root, _sub_key: Key(root),
+        QueryValueEx=lambda key, _name: (paths[key], 2),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    cli.main(["service", "doctor", "--persona", "nell"])
+
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if "claude_cli" in ln)
+    assert line.startswith("ok") and str(bin_dir) in line, line
