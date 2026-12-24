@@ -451,7 +451,7 @@ def _cpu_of_appends(persona_dir: Path, count: int) -> float:
 def test_the_cost_of_appends_does_not_grow_with_the_depth_of_the_queue(tmp_path: Path) -> None:
     """Ten times the appends cost about ten times the time (the old whole-file rewrite cost about a hundred times).
 
-    One good measurement is enough: a busy runner can spoil one, but a cost that really grows spoils all three.
+    One good measurement is enough: a busy runner can spoil one, but a cost well past the limit spoils all three.
     """
     measured = []
     for attempt in range(3):
