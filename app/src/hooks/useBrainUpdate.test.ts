@@ -79,6 +79,14 @@ afterEach(() => {
 });
 
 describe("useBrainUpdate", () => {
+  it("mount stores the running build from health (#594)", async () => {
+    vi.mocked(bridge.fetchHealth).mockResolvedValue({ ...health(), build: "0.0.42+g1a2b3c4d5e6f" });
+
+    const { result } = renderHook(() => useBrainUpdate(PERSONA, "live"));
+
+    await waitFor(() => expect(result.current.build).toBe("0.0.42+g1a2b3c4d5e6f"));
+  });
+
   it("mount fetches health and stores the overlay", async () => {
     const overlay = { commit: "a", brain_version: "0.0.43" };
     vi.mocked(bridge.fetchHealth).mockResolvedValue(health(overlay));

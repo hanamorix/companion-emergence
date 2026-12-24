@@ -54,7 +54,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool
 
 from brain import __version__ as _brain_version
-from brain import tunables
+from brain import build_identity, tunables
 from brain.bridge import (
     call_counter,
     cli_throttle,
@@ -1908,6 +1908,7 @@ def build_app(
         return {
             "liveness": "ok",
             "version": _brain_version,
+            "build": str(build_identity.current()),  # #594; `version` stays bare: the app's handshake parses it
             "persona": s.persona,
             "uptime_s": int(uptime),
             "pid": os.getpid(),
