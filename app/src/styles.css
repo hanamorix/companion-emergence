@@ -248,10 +248,9 @@ html[data-reduced-motion="true"] *::after {
   transition: none !important;
 }
 
-/* Chat card (DESIGN-SPEC §6) — fixed 398x566 glass card, not a
- * stretching flex child. flex: 0 0 auto so it holds its own dimensions
- * inside the main-app row's flex layout (avatar column | chat card)
- * instead of growing to fill leftover vertical space (the pre-glass
+/* Chat card (DESIGN-SPEC §6) — 398x566 glass card, not a stretching
+ * flex child: it never grows, and shrinks only in .chat-column below.
+ * flex: 0 0 auto so it holds its own dimensions instead of growing to fill leftover vertical space (the pre-glass
  * layout was full-bleed and needed to flex-grow; the card layout does
  * not). Width/height/radius/etc. are inline on the component per the
  * "explicit height so messages scroll, not the panel" invariant. */
@@ -259,6 +258,26 @@ html[data-reduced-motion="true"] *::after {
   display: flex;
   flex-direction: column;
   flex: 0 0 auto;
+}
+
+/* The chat with what is shown above it: file writes to approve, the sign-in offer, notices. The column never gets
+ * taller than the window (the row centres it, so its top would be out of reach). The chat gives way first, down to a
+ * height that still works, then the things above it scroll, each by itself (#945). */
+.chat-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 398px;
+  max-height: calc(100% - 16px);
+}
+.chat-column > * {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.chat-column > .chat-panel {
+  flex-shrink: 1000;
+  min-height: 320px;
 }
 
 /* ── InitiateBanner — soft-rose reach-out card ── */

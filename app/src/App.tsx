@@ -584,7 +584,7 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
         </div>
         <PresenceIdentity persona={persona} state={state} isSpeaking={isSpeaking} />
       </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="chat-column">
         {pendingWrites.length > 0 && (
           <div
             className="pending-write-list"
