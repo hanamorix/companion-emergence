@@ -27,7 +27,6 @@ import type { Update } from "@tauri-apps/plugin-updater";
 import { BrainUpdateRow } from "./BrainUpdateRow";
 
 const RELEASES_URL = "https://github.com/hanamorix/companion-emergence/releases";
-
 /** How long the pre-Apply poll guard holds when no poll ever reports a different chat model. */
 const GUARD_RELEASE_MS = 15_000;
 
@@ -82,6 +81,8 @@ export function ConnectionPanel({
   const [cliInstall, setCliInstall] = useState<InstallState>({ kind: "idle" });
   const [upd, setUpd] = useState<UpdateStatus>({ kind: "idle" });
   const [shape, setShape] = useState<InstallShape | null>(null);
+  // #924: a service install from an AppImage is always refused (#411), so no button is offered there.
+  const inAppImage = platform === "linux" && shape === "appimage";
   const [brainCheck, setBrainCheck] = useState(0);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   useEffect(() => {
@@ -264,11 +265,23 @@ export function ConnectionPanel({
         }}
       >
         {platform === "macos" && "Install the brain as a launchd LaunchAgent so it stays alive when you close the app. Idempotent — safe to click again."}
-        {platform === "linux" && "Install the brain as a systemd --user service so it stays alive when you close the app. Idempotent — safe to click again."}
+        {platform === "linux" && !inAppImage && "Install the brain as a systemd --user service so it stays alive when you close the app. Idempotent — safe to click again."}
         {platform === "windows" && "Install the brain as a per-user Task Scheduler task so it stays alive when you close the app. Idempotent — safe to click again."}
         {!supervisorSupported && `Persistent supervisor installation is not supported on this platform. On ${currentPlatformLabel}, Companion will use the app-managed supervisor lifecycle instead.`}
+        {inAppImage && (
+          <>
+            In the AppImage the app starts the brain itself when you open it, so there is no service to install. On
+            Debian or Ubuntu, the .deb has the background service. If an earlier AppImage version installed a service,
+            it can keep the brain from starting. To remove it, run in a terminal:
+            <pre style={{ margin: "6px 0 0", whiteSpace: "pre-wrap", wordBreak: "break-all", userSelect: "text" }}>
+              {`systemctl --user disable --now companion-emergence-${persona}.service\n` +
+                `rm ~/.config/systemd/user/companion-emergence-${persona}.service\n` +
+                "systemctl --user daemon-reload"}
+            </pre>
+          </>
+        )}
       </div>
-      {supervisorSupported ? (
+      {inAppImage ? null : supervisorSupported ? (
         <InstallActionButton
           state={install}
           onClick={onInstallSupervisor}

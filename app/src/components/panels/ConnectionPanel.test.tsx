@@ -408,6 +408,33 @@ describe("ConnectionPanel — install shape gating (Phase 2)", () => {
   });
 });
 
+describe("ConnectionPanel — supervisor install in an AppImage (#924)", () => {
+  beforeEach(() => {
+    vi.mocked(getClientPlatform).mockReturnValue("linux");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.mocked(detectInstallShape).mockResolvedValue("native");
+    vi.mocked(getClientPlatform).mockReturnValue("macos");
+  });
+
+  it("replaces the install button with a note and the way to remove an old service", async () => {
+    vi.mocked(detectInstallShape).mockResolvedValue("appimage");
+    render(<ConnectionPanel state={baseState()} persona="test" />);
+
+    expect(await screen.findByText(/the app starts the brain itself/i)).toHaveTextContent(
+      /on Debian or Ubuntu, the \.deb has the background service/i,
+    );
+    // The commands are shown, not linked: they need neither `nell` on PATH nor a link that opens.
+    const commands = screen.getByText(/systemctl --user disable --now/);
+    expect(commands).toHaveTextContent("systemctl --user disable --now companion-emergence-test.service");
+    expect(commands).toHaveTextContent("rm ~/.config/systemd/user/companion-emergence-test.service");
+    expect(commands).toHaveTextContent("systemctl --user daemon-reload");
+    expect(screen.queryByRole("button", { name: /install systemd supervisor/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/install the brain as a systemd/i)).not.toBeInTheDocument();
+  });
+});
+
 // ── Model section (Phase 8.3) ─────────────────────────────────────
 
 vi.mock("./ModelPicker", () => ({
