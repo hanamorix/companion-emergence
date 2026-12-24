@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from brain.bridge.server import build_app
 from brain.chat import pass2_queue
+from brain.emotion import engine, vocabulary_access
 from brain.utils import log_throttle
 
 
@@ -20,6 +21,7 @@ from brain.utils import log_throttle
 def _fresh_counts(monkeypatch):
     monkeypatch.setattr(log_throttle, "_last", {})
     monkeypatch.setattr(log_throttle, "_counts", {})
+    monkeypatch.setattr(vocabulary_access, "_ADD_RETRY_AFTER", {})
 
 
 def _extract(persona_dir: Path, monkeypatch, answer: dict) -> None:
@@ -76,3 +78,27 @@ def test_a_new_emotion_channel_is_counted_as_dropped_where_no_bridge_can_add_it(
     """``nell chat --no-bridge``: the name is discarded there, and the count is that process's own."""
     _extract(persona_dir, monkeypatch, {"emotion_delta": {"joy": 0.1, "quietly amused": 0.1}})
     assert _extractor_counts(log_throttle.counts_since_start()) == {"extractor:dropped_emotion": 1}
+
+
+@pytest.mark.parametrize("spelling,outcome", [("quietly amused", "used"), (None, "cannot_write")])
+def test_a_name_the_fold_kept_is_not_counted_and_is_asked_about_once(persona_dir: Path, monkeypatch, spelling, outcome) -> None:
+    """In a process that is not the bridge the name check adds a new name through the bridge, so a count must not ask again.
+    A name that could not be written just now is folded all the same."""
+    asked = []
+
+    def bridge(_persona_dir, route, body, *, timeout):
+        asked.append((route, [item["name"] for item in body["items"]]))
+        return {"results": [{"name": "quietly amused", "spelling": spelling, "outcome": outcome, "changed": outcome == "used"}]}
+
+    monkeypatch.setattr(vocabulary_access, "post_to_bridge", bridge)
+    _extract(persona_dir, monkeypatch, {"emotion_delta": {"joy": 0.1, "quietly amused": 0.1}})
+    assert _extractor_counts(log_throttle.counts_since_start()) == {}
+    assert asked == [(vocabulary_access.ADD_ROUTE, ["quietly amused"])]
+
+
+def test_the_fold_says_how_many_names_it_dropped_and_counts_none_itself(persona_dir: Path) -> None:
+    """The self-read tool folds too: what it loses is not the extractor's."""
+    emotions = {"joy": 0.5, "quietly amused": 0.5, "not a feeling " * 20: 0.5, "calm": float("nan")}
+    outcome = engine.engine_for(persona_dir).fold_change(emotions, None, "self_model_reconcile")
+    assert (outcome.queued, outcome.dropped_names) == (True, 2)  # a value that is not a number is not a dropped name
+    assert _extractor_counts(log_throttle.counts_since_start()) == {}

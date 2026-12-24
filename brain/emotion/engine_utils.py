@@ -555,7 +555,9 @@ def source_modifier(memory: Memory, trust: float) -> float:
 Check = Path | Literal["registry", "tidy"]
 
 
-def resolve_emotions(raw: Mapping[str, object], *, signed: bool = False, check: Check) -> dict[str, float]:
+def resolve_emotions(
+    raw: Mapping[str, object], *, signed: bool = False, check: Check, dropped: list[str] | None = None
+) -> dict[str, float]:
     """The one step that turns an emotion map into the names and values the engine folds.
 
     First the check on her vocabulary (spec section 6), by `check`: a persona folder asks her vocabulary for that persona
@@ -564,7 +566,7 @@ def resolve_emotions(raw: Mapping[str, object], *, signed: bool = False, check: 
     become canonical (`vocabulary.canonical_name`; the result is keyed by the tidied name); two spellings of one name become one
     entry whose value is the average of the two (this is not the reader's "keep the larger"); then each value is held to 0-10.
     A value that is not a finite number is dropped with a log line. `signed=True` is for a change's amounts: the sign is kept and
-    nothing is held.
+    nothing is held. A caller that passes `dropped` gets the names the check discarded added to it, so it need not ask again (#426).
     """
     used: dict[str, str | None] | None = None
     if check != "tidy":
@@ -577,6 +579,8 @@ def resolve_emotions(raw: Mapping[str, object], *, signed: bool = False, check: 
             logger.warning("dropping an emotion whose name %r is not text", name)
             continue
         if used is not None and used.get(name) is None:
+            if dropped is not None:
+                dropped.append(name)
             continue
         try:
             number = None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)

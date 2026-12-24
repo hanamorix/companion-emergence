@@ -445,18 +445,8 @@ def _apply_emotion_delta(delta: dict[str, float], persona_dir: Path) -> None:
 
     changes = signed_change_values(delta)
     if changes:
-        engine.engine_for(persona_dir).fold_change(changes, None, "monologue_emotion")
-        _count_dropped_channels(changes, persona_dir)
-
-
-def _count_dropped_channels(changes: Mapping[str, float], persona_dir: Path) -> None:
-    """Count the channels the fold just left out (#426): the same name check, asked again only for a name that is still not in
-    this process's vocabulary, so in the bridge it does no file work. The count carries no name."""
-    from brain.emotion import vocabulary, vocabulary_access
-
-    unknown = [name for name in changes if vocabulary.get(name) is None]
-    for used in vocabulary_access.names_used(persona_dir, unknown).values():
-        if used is None:
+        outcome = engine.engine_for(persona_dir).fold_change(changes, None, "monologue_emotion")
+        for _ in range(outcome.dropped_names):  # #426: the fold's own answer; a count must not ask about a name again
             count_throttled(
                 logger, "extractor:dropped_emotion", logging.INFO,
                 "extractor: an emotion_delta channel is not in her vocabulary and was dropped",

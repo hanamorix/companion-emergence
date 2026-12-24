@@ -178,12 +178,16 @@ class HookOutcome:
     traceback); `file` is the file a queue append that RETURNED False was appending to (the append swallows its own error
     and says only "False"; the cause is in the engine's own log line, which can be throttled). Neither takes part in
     equality, so two outcomes are equal when `queued` and `failure` are.
+
+    `dropped_names` is how many of the change's names the name check discarded (a count, never a name; #426). It takes no part in
+    equality either, and is 0 after a swallowed failure: then the whole change is lost and `failure` says so.
     """
 
     queued: bool
     failure: type[BaseException] | None = None
     error: BaseException | None = field(default=None, compare=False)
     file: Path | None = field(default=None, compare=False)
+    dropped_names: int = field(default=0, compare=False)
 
 
 def _never_raises(hook: Callable[..., Any]) -> Callable[..., Any]:
@@ -197,7 +201,7 @@ def _never_raises(hook: Callable[..., Any]) -> Callable[..., Any]:
 
     The guard returns what the hook returned, and after a swallowed failure a `HookOutcome(False, <the class of the
     outcome above>, <the exception>)`: `LockTimeoutError`, `OSError` or `Exception`. Only `fold_change` has a caller that reads it
-    (`reconcile_self_read`); the other three hooks and the extractor's call ignore it.
+    (`reconcile_self_read`); the other three hooks' callers and the extractor ignore it.
     """
 
     @functools.wraps(hook)
@@ -311,15 +315,17 @@ class EmotionEngine:
         Names go through `vocabulary_access.names_used`: in the bridge a name she does not have is added as a placeholder entry and
         folded; with no bridge (a command process) it is dropped. A change left with no name is dropped whole: `HookOutcome(False)`, nothing failed. A queue append
         that returned False is `HookOutcome(False, OSError, file=<the queue file>)` (the append logged why). A failure the
-        guard swallows is its outcome, carrying the exception itself. The kindled-facing tool (`reconcile_self_read`) reads this; the extractor's call ignores it.
+        guard swallows is its outcome, carrying the exception itself. The kindled-facing tool (`reconcile_self_read`) reads this; the
+        extractor reads only `dropped_names`.
         """
-        amounts = resolve_emotions(emotions, signed=True, check=self.persona_dir)
+        dropped: list[str] = []
+        amounts = resolve_emotions(emotions, signed=True, check=self.persona_dir, dropped=dropped)
         if not amounts:  # an empty change folds nothing
-            return HookOutcome(False)
+            return HookOutcome(False, dropped_names=len(dropped))
         queued = self._queue(Event(kind="change", at=at if at is not None else self._now(), emotions=amounts, source=source))
         if queued:
-            return HookOutcome(True)
-        return HookOutcome(False, OSError, file=engine_files.queue_path(self.persona_dir))
+            return HookOutcome(True, dropped_names=len(dropped))
+        return HookOutcome(False, OSError, file=engine_files.queue_path(self.persona_dir), dropped_names=len(dropped))
 
     @_never_raises
     def on_memory_shown(self, memory: Memory, at: datetime | None) -> None:
