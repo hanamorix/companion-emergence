@@ -55,10 +55,9 @@ _PROBE = {"id": "p", "kind": "test_probe"}
 
 @pytest.mark.parametrize("damaged", [b"", b"[", b"[{", b"{}\n", b'[{"id": "x", "kind": "mono'], ids=["empty", "1", "2", "object", "cut"])
 def test_health_counts_a_saved_pass2_queue_lost_to_a_damaged_file(persona_dir: Path, damaged: bytes) -> None:
-    """The damaged file reads as empty every time, and the next save replaces it: that is where its items are lost."""
+    """One loss is one count, however often the damaged file is read before the next save replaces it."""
     (persona_dir / "pass2_queue.json").write_bytes(damaged)
-    assert pass2_queue.queue_length(persona_dir) == 0  # a read alone loses nothing
-    assert log_throttle.counts_since_start() == {}
+    assert [pass2_queue.queue_length(persona_dir) for _ in range(3)] == [0, 0, 0]
     pass2_queue.enqueue(_PROBE, persona_dir=persona_dir)
     pass2_queue.reset(persona_dir)
     assert _cap_counts(persona_dir) == {"pass2_queue:damaged_file": 1}
