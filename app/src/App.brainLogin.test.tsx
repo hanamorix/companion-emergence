@@ -226,7 +226,7 @@ describe("App brain-login banner", () => {
   });
 
   // #945: jsdom has no layout, so this pins the rules that were measured in a browser. The chat gives way first and
-  // keeps a usable height; what is above it scrolls by itself; the column never gets taller than the window.
+  // keeps a usable height; everything above it scrolls together; the column never gets taller than the window.
   it("lets the chat give way to what is shown above it", async () => {
     const style = document.createElement("style");
     style.textContent = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "styles.css"), "utf-8");
@@ -234,16 +234,21 @@ describe("App brain-login banner", () => {
     try {
       brainLoginStatus.mockResolvedValue({ authorized: false });
       render(<App />);
-      const banner = getComputedStyle(await screen.findByTestId("brain-login-banner"));
+      const banner = await screen.findByTestId("brain-login-banner");
       const panel = screen.getByTestId("chat-messages").closest<HTMLElement>(".chat-panel")!;
+      const above = getComputedStyle(banner.parentElement!);
       const chat = getComputedStyle(panel);
       const column = getComputedStyle(panel.parentElement!);
 
+      expect(banner.parentElement!.nextElementSibling).toBe(panel);
+      expect([column.display, column.flexDirection]).toEqual(["flex", "column"]);
       expect(column.maxHeight).toBe("calc(100% - 16px)");
       expect(column.width).toBe(chat.width);
-      expect(Number(chat.flexShrink)).toBeGreaterThan(100 * Number(banner.flexShrink));
-      expect(chat.minHeight).toBe("320px");
-      expect([banner.flexShrink, banner.minHeight, banner.overflowY]).toEqual(["1", "0px", "auto"]);
+      expect(Number(chat.flexShrink)).toBeGreaterThan(100 * Number(above.flexShrink));
+      expect(chat.minHeight).toBe("310px");
+      expect([above.display, above.flexDirection]).toEqual(["flex", "column"]);
+      expect([above.flexShrink, above.minHeight, above.overflowY]).toEqual(["1", "0px", "auto"]);
+      expect(getComputedStyle(banner).flexShrink).toBe("0");
     } finally {
       style.remove();
     }
