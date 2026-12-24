@@ -799,14 +799,17 @@ def test_a_channel_gone_before_the_fold_is_an_error_and_the_gap_is_put_back(tmp_
 
     _live_with_a_word_of_her_own(tmp_path)
     _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0}, **previous)
+    earlier = Gap(per_channel={"grief": 2.0}, magnitude=2.0, unnamed_pressure=0.0, status="resolved", first_seen_ts="2026-11-01T10:00:00+00:00")
+    save(tmp_path, SelfModelState(current_gap=load_or_recover(tmp_path)[0].current_gap, gap_history=[earlier]))
     before, _ = load_or_recover(tmp_path)
+    assert before.gap_history == [earlier]
     queued = len(engine_files.read_queue(tmp_path, from_line=0).events)
     _after_the_state_change(monkeypatch, lambda: _write_vocabulary(tmp_path))
 
     result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
 
     assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}
-    assert load_or_recover(tmp_path)[0] == before  # status, cooldowns and last_seen_ts exactly as they were
+    assert load_or_recover(tmp_path)[0] == before  # status, cooldowns, last_seen_ts and the history exactly as they were
     assert load_audit(tmp_path)["reconciles_called"] == 0
     assert len(engine_files.read_queue(tmp_path, from_line=0).events) == queued
 
@@ -873,6 +876,28 @@ def test_an_undo_that_cannot_get_the_lock_says_the_gap_is_still_acknowledged(tmp
     assert result == {"error": _LOCK_MESSAGES[3].replace("5 seconds", "0.2 seconds")}
     gap = load_or_recover(tmp_path)[0].current_gap
     assert gap is not None and gap.status == "acknowledged" and "zorblesque" in gap.channel_cooldowns  # as the text says
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_an_undo_whose_save_fails_returns_an_error_instead_of_raising(tmp_path: Path, monkeypatch) -> None:
+    from brain.self_model.resolve import load_audit
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        monkeypatch.setattr("brain.self_model.reconcile.save", full_disk)  # from here on: only the undo saves
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert result == {"error": f"{_CHANGE_STEM}: something could not be read or saved."}
+    gap = load_or_recover(tmp_path)[0].current_gap
+    assert gap is not None and gap.status == "acknowledged"  # the undo could not be saved
     assert load_audit(tmp_path)["reconciles_called"] == 0
 
 

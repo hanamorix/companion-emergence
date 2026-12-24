@@ -15,7 +15,9 @@ Actions:
                      refuses, or one no bridge can add, returns an error and
                      changes nothing (no acknowledged status, no cooldown).
                      A channel that leaves her vocabulary after that check
-                     and before the fold returns an error too, and the gap is
+                     and before the fold is checked again by the fold: with a
+                     bridge it is added again and folded; when nothing can add
+                     it back, the call returns an error too, and the gap is
                      put back as it was (#875).
                      Accepted limit (#875): the check adds the placeholder
                      before the wait for the state lock, so a wait that gives
@@ -369,8 +371,8 @@ def reconcile_self_read(
     """Self-authored reconciliation of the current gap. See module docstring.
 
     Always fail-soft: a malformed call, an accept/revise channel her vocabulary cannot hold (checked before the state change,
-    #816, so nothing is changed; or gone by the fold, #875, so the gap is put back), a state lock that never came, and a step after the state change that
-    failed (the growth tick for ``name`` raised; the fold of the delta for accept/revise raised, or the engine swallowed a
+    #816, so nothing is changed; or gone by the fold with nothing to add it back, #875, so the gap is put back when it can be),
+    a state lock that never came, and a step after the state change that failed (the growth tick for ``name`` raised; the fold of the delta for accept/revise raised, or the engine swallowed a
     failure and the change did not reach its queue) each return an ``{"error": ...}`` dict, with a plain reason for the
     class of the error, rather than raising into the chat turn. A change already saved stays saved and the audit counter
     is not incremented for a call that returned an error. ``delta_written`` is True only when the change reached the queue.
@@ -421,8 +423,9 @@ def reconcile_self_read(
             # the call again straight away: a retry is not refused, and with nothing queued it cannot write the change twice.
             return _step_failed(_CHANGE_UNFINISHED, "change", outcome=outcome)
         if not outcome.queued and signed_change_values({channel: _clamp_delta(delta if delta is not None else 0.0)}):
-            # Her vocabulary lost the channel between the check and the fold, so a real change was dropped (#875): put the gap
-            # back and say so, with no count. A zero change folds nothing by design and stays ok below.
+            # Her vocabulary lost the channel between the check and the fold, and nothing could add it back at the fold (a
+            # bridge would have), so a real change was dropped (#875): put the gap back and say so, with no count. A zero change
+            # folds nothing by design and stays ok below.
             if before is not None and acknowledged is not None:
                 kept = _undo_acknowledgement(persona_dir, before, acknowledged)
                 if kept is not None:
@@ -503,8 +506,10 @@ def _undo_acknowledgement(persona_dir: Path, before: Gap, acknowledged: Gap) -> 
 
     Only while the current gap is still exactly the one this call saved (`acknowledged`): a gap another writer replaced or
     changed since is theirs and stays. When the gap can't be put back, the error result for the tool is returned instead, one
-    that doesn't say nothing was changed. A lock wait that gives up leaves the gap acknowledged with its cooldown, and the
-    change step's lock text says exactly that.
+    that doesn't say nothing was changed. A lock wait that gives up leaves the gap acknowledged with its cooldown, which is
+    what the last part of the change step's lock text says (its first part gives the busy file as the reason the change was
+    not applied, though the channel was dropped first). Accepted, very rare: two overlapping calls on one channel that are
+    both dropped, or a tick that replaces the gap in between, can leave the channel in cooldown with nothing folded.
     """
     try:
         with locked(persona_dir):
