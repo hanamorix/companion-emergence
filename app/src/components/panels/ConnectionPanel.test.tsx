@@ -541,6 +541,24 @@ describe("ConnectionPanel — rejected and unchecked models (#440)", () => {
     expect(screen.queryByText(/which is the default model/)).not.toBeInTheDocument();
   });
 
+  it("does not say a job moved to a default that was rejected too (#539)", () => {
+    render(
+      <ConnectionPanel
+        state={effective({
+          model_rejections: [
+            { ...rec("claude-sonet-5"), failing_jobs: [] },
+            { ...rec("claude-sonnet-5"), failing_jobs: ["interactive-chat"] },
+          ],
+          model_fallbacks: [CHAT_FALLBACK],
+        })}
+        persona="test"
+      />,
+    );
+    expect(screen.getByText(/the default for chat, so it can't run/)).toBeInTheDocument();
+    expect(screen.queryByText(/default model instead/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/job is using/)).not.toBeInTheDocument();
+  });
+
   it("shows nothing when there are no rejections (or the field is missing)", () => {
     const { rerender } = render(<ConnectionPanel state={sonnetState({ model_rejections: [] })} persona="test" />);
     expect(screen.queryByText(/Claude rejected/)).not.toBeInTheDocument();

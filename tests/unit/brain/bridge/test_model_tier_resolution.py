@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -486,6 +487,18 @@ def test_the_notice_lists_the_jobs_whose_rejected_default_leaves_them_nothing_to
             TIER_ATTUNEMENT_DETECTOR,
         ]
     }
+
+
+def test_a_job_retrying_its_own_rejected_setting_is_not_listed_as_having_nothing_to_run(
+    persona_dir, capture_claude_argv
+) -> None:
+    """#539: a rewrite of the settings file gives a rejected id another try. It is not that job's default, so the job
+    still has a default to fall back to and must not be listed."""
+    _reject_x_and_fall_back(capture_claude_argv)
+    later = time.time() + 60
+    os.utime(tunables._file_path(), (later, later))
+    assert model_for_tier(TIER_INTERACTIVE_CHAT) == _X
+    assert _failing_jobs(persona_dir) == {_X: []}
 
 
 def test_a_rejected_default_reached_by_fallback_is_shown_though_no_job_is_set_to_it(

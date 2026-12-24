@@ -130,9 +130,12 @@ export function ConnectionPanel({
   // `model_fallbacks` says which jobs run their shipped default now because of it; a record with no fallback
   // names the shipped default itself, which keeps failing until Claude Code is updated. `failing_jobs` says which
   // jobs that leaves with nothing to run (#539); an older bridge sends no such field.
+  // A job whose default was rejected too did not get anywhere by falling back, so nothing says that it did.
+  const stuck = new Set((state?.model_rejections ?? []).flatMap((rec) => rec.failing_jobs ?? []));
   const rejectionLines = (state?.model_rejections ?? []).flatMap((rec) => {
     const jobs = fallbacks.filter((f) => f.configured === rec.model);
     const chosen = rec.model === displayModel || jobs.some((f) => f.job === "interactive-chat");
+    if (jobs.length > 0 && jobs.every((f) => stuck.has(f.job))) return [];
     if (rec.model !== displayModel && rec.model === conn?.model && localModel !== null) return [];
     if (rec.failing_jobs?.length) return [modelDefaultRejectedMessage(rec.model, rec.failing_jobs)];
     return [modelRejectedNowMessage(rec.model, chosen, jobs.length > 0)];
@@ -141,7 +144,7 @@ export function ConnectionPanel({
   // model here; the bridge's next poll then reports null.
   const unsupportedModel = localModel === null ? (state?.model_unsupported ?? null) : null;
   const unsupportedLine = unsupportedModel ? modelUnsupportedMessage(unsupportedModel) : null;
-  const fallbackLines = fallbacks.map(modelFallbackMessage);
+  const fallbackLines = fallbacks.filter((f) => !stuck.has(f.job)).map(modelFallbackMessage);
   // The picker is for a Claude persona only (another provider runs its own model), and only once the model is known.
   const claudePersona = conn?.provider === "claude-cli";
   const pickerChoice =

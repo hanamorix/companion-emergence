@@ -383,11 +383,6 @@ def shipped_default(tier: str) -> str:
     return _CLAUDE_JOBS[tier][1]
 
 
-def is_shipped_default(model: str) -> bool:
-    """True when ``model`` is the shipped default of at least one Claude job."""
-    return any(default == model for _key, default in _CLAUDE_JOBS.values())
-
-
 # ---------------------------------------------------------------------------
 # The words the UI offers, and writing the settings file
 # ---------------------------------------------------------------------------
