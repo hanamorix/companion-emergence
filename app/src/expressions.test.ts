@@ -76,6 +76,13 @@ describe("expression picker, feels_high present", () => {
       pickExpressionCategory({ emotions: { creative_hunger: 9 }, body: null, feelsHigh: [] }),
     ).toBe("happy");
   });
+
+  it("follows the list the server sends in the state snapshot", () => {
+    expect(pickExpressionFromState(state({ body: body(), feels_high: ["arousal", "desire"] }))).toBe("arousal");
+    expect(
+      pickExpressionFromState(state({ emotions: { creative_hunger: 3 }, feels_high: ["creative_hunger"] })),
+    ).toBe("intent");
+  });
 });
 
 describe("expression picker, feels_high null or absent: nothing counts as high", () => {

@@ -4154,6 +4154,9 @@ def _log_crash(exc: BaseException, argv: list[str] | None) -> None:
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Hardens std streams (pythonw) + logs crashes to a file."""
     _harden_std_streams()
+    from brain import cli_logging
+
+    cli_logging.install()  # logged warnings: one line each on stderr, tracebacks in cli.log (#611)
     try:
         return _run_main(argv)
     except SystemExit:

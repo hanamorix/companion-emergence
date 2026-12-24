@@ -27,6 +27,28 @@ If you're running the AppImage and update still hangs:
   another package manager)
 - Run from a writable location (typically `~/Downloads/` or `~/Applications/`)
 
+## The background service will not install from an AppImage
+
+An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. **install systemd supervisor** in the Connection panel refuses for that reason and leaves any installed service as it was. So does `nell service install` when the `nell` it would use is inside that folder. Typed through the AppImage's `nell` terminal shortcut, when `~/.local/bin/nell` is the first `nell` on your PATH, it is not refused: the service then runs the shortcut script (`~/.local/bin/nell`).
+
+Install the `.deb` package to run the brain as a background service. With the AppImage you do not need the service: with none installed, the app starts the brain itself when you open it.
+
+An earlier version could install a service that points into the temporary folder. **While that service is installed, the app may not be able to start the brain**, because it starts an installed service only through systemd. To check (replace `<persona>` with your companion's name):
+
+```sh
+grep ExecStart ~/.config/systemd/user/companion-emergence-<persona>.service
+```
+
+The service is broken if that line contains `.mount_` or `appimage_extracted_`. A line that names another path is not this problem. To remove a broken one:
+
+```sh
+systemctl --user disable --now companion-emergence-<persona>.service
+rm ~/.config/systemd/user/companion-emergence-<persona>.service
+systemctl --user daemon-reload
+```
+
+Use these commands rather than `nell service uninstall`, which currently fails on Linux.
+
 ## Where are the logs?
 
 On macOS: `~/Library/Logs/companion-emergence/`
@@ -42,6 +64,8 @@ Key files to look at:
 - `<persona>/dreams.log.jsonl` — every dream (offline reflection)
 - `<persona>/soul_audit.jsonl` — soul-review decisions (kept forever)
 - `bridge-<persona>.log` — bridge daemon stdout / stderr (in the log dir above)
+- `cli.log` — the details behind the `WARNING: …` and `ERROR: …` lines a `nell` command prints in a terminal, tracebacks included (in the log dir above). The terminal shows one line per warning. When the file passes 5 MB it is compressed to `cli.log.1.gz`, and three of those are kept. Two things don't go here: what a running bridge logs (that is in `runtime-<persona>.log`) and a command that stopped on an unexpected error (next line)
+- `cli-crash.log` — the traceback of a `nell` command that stopped on an unexpected error (in the log dir above)
 
 ## Which build is running, and which one was?
 

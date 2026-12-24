@@ -397,6 +397,11 @@ SELF_MODEL_LOCK_WAIT_S: float = SETTINGS_FILE_LOCK_WAIT_S
 # the check itself still decides with the identities it read.
 PROTECTED_IDENTITIES_LOCK_WAIT_S: float = 0.5
 
+# --- CLI log lock wait (#611) -------------------------------------------------
+# How long a `nell` command waits for cli.log's lock (`brain.cli_logging`) before it goes on without saving details. A
+# holder appends one record or, rarely, first compresses a full log (5 MB), well under a second on an ordinary disk.
+NELL_CLI_LOG_LOCK_WAIT_S: float = 2.0
+
 # --- embedding backfill scan cap (moved here, #531) --------------------------
 # Bounds how many candidate rows are even *examined* (read from `memories`)
 # in one tick: cheap (an indexed WHERE-clause row), independent of
