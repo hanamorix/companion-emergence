@@ -18,6 +18,8 @@ from unittest.mock import MagicMock
 import pytest
 
 import brain.bridge.supervisor as sup
+import brain.narrative_memory as narrative_memory
+import brain.narrative_memory.state as narrative_state
 from brain.felt_time.state import Anchor, FeltTimeState
 from brain.felt_time.state import load_or_recover as load_felt
 from brain.felt_time.state import persist as save_felt
@@ -132,28 +134,97 @@ def test_a_dream_with_no_label_opens_nothing_and_still_feeds_an_open_arc(ready: 
     assert load_or_recover(ready).anchor_cursor_iso > now
 
 
-def _growth(persona_dir: Path, type_: str, name: str, seeds: tuple[str, ...]) -> None:
-    event = GrowthLogEvent(datetime.now(UTC), type_, name, "d", None, "r", seeds, 0.9, None)
+def _growth(persona_dir: Path, type_: str, name: str, seeds: tuple[str, ...], at: datetime | None = None) -> None:
+    event = GrowthLogEvent(at or datetime.now(UTC), type_, name, "d", None, "r", seeds, 0.9, None)
     append_growth_event(persona_dir / "emotion_growth.log.jsonl", event)
 
 
 def _soul(persona_dir: Path, text: str, seeds: list[str], *, crystallization_id: str | None = "cr") -> None:
     decision = Decision(candidate_id="c1", decision="accept", confidence=8, reasoning="r")
     append_audit_entry(
-        persona_dir, decision, {"text": text}, seeds, "calm", crystallization_id=crystallization_id, dry_run=False
+        persona_dir, decision, {"text": text, "memory_id": seeds[0] if seeds else None}, ["we sat in the garden"], "calm",
+        crystallization_id=crystallization_id, dry_run=False, related_memory_ids=seeds[1:],
     )
 
 
 def test_growth_and_soul_rows_from_their_writers_open_arcs(ready: Path) -> None:
     _growth(ready, "emotion_added", "tenderness", ("g1", "g2"))
     _growth(ready, "arc_pruned_by_brain", "pruned", ("g3",))
-    _soul(ready, "the kitchen light", ["s1"])
+    _soul(ready, "the kitchen light", ["s1", "s2"])
     _soul(ready, "names no memory", [])
-    _soul(ready, "deferred", ["s2"], crystallization_id=None)
+    _soul(ready, "deferred", ["s3"], crystallization_id=None)
     _arcs_pass(ready)
     assert [(a.seed_anchor_type, a.title, _members(a)) for a in _open(ready)] == [
-        ("growth", "tenderness", ["g1", "g2"]), ("soul", "the kitchen light", ["s1"]),
+        ("growth", "tenderness", ["g1", "g2"]), ("soul", "the kitchen light", ["s1", "s2"]),
     ]
+
+
+def test_wherever_a_pass_dies_the_next_one_ends_with_the_same_arcs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every write to the arc log and the state fails in turn, before and after it reached the disk. Two feelings of one
+    growth tick share their time (and a memory), and the second also belongs to an arc that is already open."""
+    append = narrative_state.append_jsonl
+    save = narrative_memory.save_state
+
+    def run(folder: Path, fail_at: int | None, *, after: bool) -> tuple[int, dict[str, list[str]], int]:
+        folder.mkdir()
+        save_felt(FeltTimeState(lived_age_hours=500.0, last_tick_ts=_CURSOR), folder)
+        later = _memory(folder, love=9.0)
+        held, stale = (
+            Arc(
+                id=name, state="open", seed_anchor_type="soul", seed_anchor_ref=name, seed_memory_ids=(f"{name}1",), title=name,
+                opened_at_iso=_CURSOR, lived_age_at_open=age, last_extended_at_iso=_CURSOR, closed_at_iso=None,
+                lived_age_at_close=None, members=(ArcMember(f"{name}1", _CURSOR, age, 0.0), *more),
+            )
+            for name, age, more in (("held", 499.0, ()), ("stale", 100.0, (ArcMember(later, _CURSOR, 100.0, 0.0),)))
+        )
+        save_state(folder, ArcsState(open={"held": held, "stale": stale}, last_pass_ts_iso=_CURSOR, anchor_cursor_iso=_CURSOR))
+        for arc in (held, stale):
+            narrative_state.append_event(folder, {
+                "event": "arc_opened", "arc_id": arc.id, "seed_anchor_type": "soul", "seed_anchor_ref": arc.id,
+                "seed_memory_ids": list(arc.seed_memory_ids), "title": arc.title, "ts_iso": _CURSOR,
+                "lived_age_hours": arc.lived_age_at_open,
+            })
+        narrative_state.append_event(folder, {
+            "event": "member_added", "arc_id": "stale", "memory_id": later, "ts_iso": _CURSOR, "lived_age_hours": 100.0,
+        })
+        at = datetime(2026, 12, 20, 11, tzinfo=UTC)
+        _growth(folder, "emotion_added", "stillness", ("a", "b"), at)
+        _growth(folder, "emotion_added", "tide", ("held1", "a"), at)
+        _growth(folder, "emotion_added", "drift", ("c",), at)
+        writes = 0
+
+        def failing(real):  # noqa: ANN001, ANN202
+            def write(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+                nonlocal writes
+                writes += 1
+                if writes == fail_at and not after:
+                    raise OSError("disk full")
+                out = real(*args, **kwargs)
+                if writes == fail_at:
+                    raise OSError("killed")
+                return out
+            return write
+
+        with monkeypatch.context() as patch:
+            patch.setattr(narrative_state, "append_jsonl", failing(append))
+            patch.setattr(narrative_memory, "save_state", failing(save))
+            try:
+                _arcs_pass(folder)
+            except OSError:
+                pass
+        for _ in range(3):
+            _arcs_pass(folder)
+        return writes, {a.title: _members(a) for a in _open(folder)}, len(_grief(folder))
+
+    writes, whole, grief = run(tmp_path / "whole", None, after=False)
+    assert whole == {"held": ["held1", "a"], "stillness": ["a", "b"], "drift": ["c"]} and grief == 1
+    assert writes == 3, "the moments in one write, the close, the state"
+    for after in (False, True):
+        for n in range(1, writes + 1):
+            _, arcs, grieved = run(tmp_path / f"{after}-{n}", n, after=after)
+            assert arcs == whole, f"write {n}, {'after' if after else 'before'} it"
+            # a pass that dies between the close and its grief loses the grief (#953)
+            assert grieved == (0 if (n, after) == (2, True) else 1), (n, after)
 
 
 def test_an_older_dream_is_not_looked_up(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -188,6 +259,7 @@ def test_an_unreadable_moment_log_fails_the_pass_and_loses_no_moment(ready: Path
 def test_with_the_store_down_the_pass_still_takes_moments(ready: Path, monkeypatch: pytest.MonkeyPatch, caplog) -> None:
     seed = _memory(ready, love=9.0)
     _dream(ready, seed_id=seed, dream_id="pending")
+    _growth(ready, "emotion_added", "longing", (seed, "later"), datetime(2026, 12, 20, 11, 30, tzinfo=UTC))  # it grows
     _felt_dream(ready, "the long stair")
 
     def down(*_args: object, **_kwargs: object) -> None:
@@ -282,6 +354,9 @@ def test_a_dream_becomes_an_arc_weighs_on_time_and_is_grieved(persona: Path, dre
     shown = f'open thread: "{arc.title[:30]}' if dream_is == "pending" else '"the kitchen light" since'  # it shows the newest two
     assert shown in block
 
+    _growth(persona, "emotion_added", "longing", (seed, _memory(persona, love=9.0)))  # it grows, so there is something to lose
+    _arcs_pass(persona)
+    assert len(_members({a.title: a for a in _open(persona)}[arc.title])) == 3
     _live_on(persona, 72.0)
     _arcs_pass(persona)
     assert _open(persona) == []

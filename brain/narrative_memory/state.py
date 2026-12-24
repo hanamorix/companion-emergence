@@ -10,6 +10,7 @@ newest log event, replay arcs.log.jsonl from beginning to rebuild state.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -137,7 +138,15 @@ def append_event(persona_dir: Path, event: dict[str, Any]) -> None:
     Mirrors the brain.growth.arc_storage.append_removed_arc precedent —
     file_lock for cross-process safety, fsync for durability.
     """
-    append_jsonl(persona_dir / LOG_FILENAME, clamp_nonfinite(event, where=f"arc log event {event.get('event')}"), fsync=True)  # replay float()s these
+    append_events(persona_dir, [event])
+
+
+def append_events(persona_dir: Path, events: Sequence[dict[str, Any]]) -> None:
+    """Append several events in ONE write, so a pass that dies leaves all of them or none (#676 D27)."""
+    if not events:
+        return
+    finite = [clamp_nonfinite(e, where=f"arc log event {e.get('event')}") for e in events]  # replay float()s these
+    append_jsonl(persona_dir / LOG_FILENAME, finite, fsync=True)
 
 
 def load_or_recover(persona_dir: Path) -> ArcsState:
@@ -262,16 +271,17 @@ def _replay_from_log(log_path: Path) -> ArcsState:
         if kind == "arc_opened" and isinstance(arc_id, str):
             # An arc opens with exactly its seeds. Taken from this event, not only from the member_added events after
             # it: a pass that died between them would leave an arc with no members, closed at once as all lost.
+            logged = event.get("seed_memory_ids")
+            seed_ids = tuple(dict.fromkeys(i for i in logged if isinstance(i, str))) if isinstance(logged, list) else ()
             seeds = tuple(
-                ArcMember(sid, event.get("ts_iso", ""), float(event.get("lived_age_hours", 0.0)), 0.0)
-                for sid in dict.fromkeys(event.get("seed_memory_ids", []))
+                ArcMember(sid, event.get("ts_iso", ""), float(event.get("lived_age_hours", 0.0)), 0.0) for sid in seed_ids
             )
             state.open[arc_id] = Arc(
                 id=arc_id,
                 state="open",
                 seed_anchor_type=event.get("seed_anchor_type", "dream"),
                 seed_anchor_ref=event.get("seed_anchor_ref", ""),
-                seed_memory_ids=tuple(event.get("seed_memory_ids", [])),
+                seed_memory_ids=seed_ids,
                 title=event.get("title", ""),
                 opened_at_iso=event.get("ts_iso", ""),
                 lived_age_at_open=float(event.get("lived_age_hours", 0.0)),

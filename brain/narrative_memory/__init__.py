@@ -34,6 +34,7 @@ from brain.narrative_memory.policy import arc_title, arc_to_extend, should_close
 from brain.narrative_memory.state import (
     RECENTLY_CLOSED_CAP,
     append_event,
+    append_events,
     load_or_recover,
     save_state,
 )
@@ -122,13 +123,16 @@ def run_pass(
     else:
         cursor_move = "moved"
         timed = [(_parse_ts(m.ts_iso), m) for m in anchor_sweep(persona_dir, state.anchor_cursor_iso)]
-        # A rebuilt cursor is the time of the last moment the log shows taken. Another moment can share that time (one
-        # growth tick stamps every feeling alike) and not be taken yet, so those are read again: a taken one finds
-        # its own arc by its seeds and adds nothing.
-        fresh = [(at, m) for at, m in timed if at is not None and (at > cursor or (state.replayed and at == cursor))]
+        # One dated later than this pass (a clock ran ahead) waits: taken now, it would stay after the cursor.
+        until = _parse_ts(sweep_time)
+        fresh = [(at, m) for at, m in timed if at is not None and cursor < at <= until]
         moments = [m for _, m in sorted(fresh, key=lambda pair: pair[0])]
     if cursor_move != "held":
         state.anchor_cursor_iso = sweep_time
+
+    # What this pass opens, adds and evicts, logged in one write before anything grieves or closes (#676 D27). Several
+    # moments can share one time, so a rebuilt cursor cannot tell which of them a half-written log had taken.
+    events: list[dict[str, Any]] = []
 
     for anchor in moments:
         if not anchor.seed_memory_ids:
@@ -172,8 +176,7 @@ def run_pass(
             )
             state.open[arc_id] = new_arc
             touched_arc_ids.add(arc_id)
-            append_event(
-                persona_dir,
+            events.append(
                 {
                     "event": "arc_opened",
                     "arc_id": arc_id,
@@ -186,8 +189,7 @@ def run_pass(
                 },
             )
             for sm in seed_members:
-                append_event(
-                    persona_dir,
+                events.append(
                     {
                         "event": "member_added",
                         "arc_id": arc_id,
@@ -216,8 +218,7 @@ def run_pass(
                 new_members.append(new_member)
                 existing_ids.add(sid)
                 extended_now = True
-                append_event(
-                    persona_dir,
+                events.append(
                     {
                         "event": "member_added",
                         "arc_id": target_arc_id,
@@ -261,8 +262,7 @@ def run_pass(
             )
             state.open[arc_id] = arc
             touched_arc_ids.add(arc_id)
-            append_event(
-                persona_dir,
+            events.append(
                 {
                     "event": "member_added",
                     "arc_id": arc_id,
@@ -285,8 +285,7 @@ def run_pass(
         evicted = sorted_members[:evictions]
         kept = sorted(sorted_members[evictions:], key=lambda m: m.joined_at_iso)
         for ev in evicted:
-            append_event(
-                persona_dir,
+            events.append(
                 {
                     "event": "member_evicted",
                     "arc_id": arc_id,
@@ -297,6 +296,8 @@ def run_pass(
             )
             counts["evicted"] += 1
         state.open[arc_id] = _replace(arc, members=tuple(kept))
+
+    append_events(persona_dir, events)
 
     # --- Membership refresh: detect lost members in open arcs, fire grief touches ---
     # Per spec §6 Phase 9.2: when an arc member-id resolves to a graveyard entry
@@ -404,7 +405,7 @@ def run_pass(
             try:
                 from brain import grief as _grief
 
-                if store_for_grief is not None:
+                if _had_something_to_lose(closed, store_for_grief, grave_by_id):
                     _grief.handle_arc_close(
                         arc=closed, persona_dir=persona_dir, store=store_for_grief
                     )
@@ -452,6 +453,17 @@ def run_pass(
         _LOG.exception("arc-update pass event_bus publish raised")
 
     return aggregate  # type: ignore[return-value]
+
+
+def _had_something_to_lose(arc: Arc, store: Any, grave_by_id: dict[Any, dict] | None) -> bool:
+    """Whether a closing arc may leave grief (#676 D25): it grew beyond the memories it opened with, or one of its
+    memories was forgotten. A moment that simply passed is no loss, however strongly it was felt."""
+    opened_with = set(arc.seed_memory_ids)
+    return any(
+        m.memory_id not in opened_with
+        or (m.memory_id in (grave_by_id or {}) and store.get(m.memory_id, bump=False) is None)
+        for m in arc.members
+    )
 
 
 def _weighed(arc: Arc, *, store: Any, persona_dir: Path, grave_by_id: dict[Any, dict] | None) -> Arc:

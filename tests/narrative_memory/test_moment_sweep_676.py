@@ -19,7 +19,6 @@ from brain.narrative_memory.state import (
     LOG_FILENAME,
     STATE_FILENAME,
     ArcsState,
-    append_event,
     load_or_recover,
     save_state,
 )
@@ -120,7 +119,7 @@ def test_the_first_pass_only_sets_the_cursor(tmp_path: Path, lived: float | None
     assert _open(tmp_path) == [] and result["cursor"] == "cutover" and result["moments_taken"] == 0
     assert load_or_recover(tmp_path).anchor_cursor_iso is not None
 
-    after = (datetime.now(UTC) + timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
+    after = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     result = _pass(tmp_path, [_Moment("old dream", ("m1",)), _Moment("new dream", ("m2",), ts_iso=after)])
     assert [a.title for a in _open(tmp_path)] == ["new dream"]
     assert (result["cursor"], result["moments_taken"]) == ("moved", 1)
@@ -301,7 +300,7 @@ def test_with_no_memory_store_nothing_closes_and_moments_are_still_taken(
     _hold(persona, stale)
     if how != "missing":
         seed = _memory(persona, love=9.0)
-        _hold(persona, replace(stale, seed_memory_ids=(seed,), members=(replace(stale.members[0], memory_id=seed),)))
+        _hold(persona, replace(stale, members=(replace(stale.members[0], memory_id=seed),)))  # joined after the first moment
     with monkeypatch.context() as patch:
         if how == "cannot open":
             def _down(*_args: Any, **_kwargs: Any) -> None:
@@ -321,11 +320,50 @@ def test_with_no_memory_store_nothing_closes_and_moments_are_still_taken(
 @pytest.mark.no_base_failure(reason="pins closing and grief numbers this change must leave alone (#676 D12, D14)")
 def test_when_a_quiet_arc_closes_and_what_grieves(persona: Path) -> None:
     five, four = _memory(persona, love=5.0), _memory(persona, love=4.0)
-    _hold(persona, _arc("five", five, age=100.0), _arc("four", four, title="rain", age=100.0))
+    _hold(
+        persona, _arc("five", five, age=100.0, seed_memory_ids=("m1",)),
+        _arc("four", four, title="rain", age=100.0, seed_memory_ids=("m1",)),
+    )
     assert _pass(persona, lived=171.9)["closed"] == 0
     assert _pass(persona, lived=172.0)["closed"] == 2
     assert [e["reason"] for e in _events(persona, "arc_closed")] == ["stale_72h"] * 2
     assert _grief(persona) == ["arc_close"], "the arc at 5/10 grieves, the one at 4/10 does not"
+
+
+def _forget(persona: Path, memory_id: str, *, deleted: bool = True) -> None:
+    from brain.forgetting import graveyard
+    from brain.forgetting.salience import SalienceInputs
+
+    store = MemoryStore(persona / "memories.db")
+    try:
+        graveyard.append(
+            persona, memory=store.get(memory_id, bump=False), salience_at_drop=0.1, lived_age_hours=1.0, reason="test",
+            inputs=SalienceInputs(emotion=0.5, hebbian=0.0, recall=0.0, soul=0.0, freshness=0.0),
+        )
+        if deleted:
+            store.hard_delete(memory_id)
+    finally:
+        store.close()
+
+
+def test_an_arc_grieves_only_when_there_was_something_to_lose(persona: Path) -> None:
+    """A dream that simply passes is no loss, however strongly it was felt (D25)."""
+    passed, grown, kept, gone, back = (_memory(persona, love=9.0) for _ in range(5))
+    _hold(
+        persona, _arc("passed", passed, "never stored", title="passed", age=100.0),
+        _arc("grown", "m1", grown, title="grown", age=100.0, seed_memory_ids=("m1",)),
+        _arc("lost", kept, gone, title="lost", age=100.0), _arc("back", back, title="back", age=100.0),
+    )
+    _forget(persona, gone)
+    _forget(persona, back, deleted=False)  # in the graveyard, and in the store: not lost
+    assert _pass(persona, lived=200.0)["closed"] == 4
+    store = MemoryStore(persona / "memories.db")
+    try:
+        assert store.get(back, bump=False).recall_count == 0.0, "a check, not a recall (#587)"
+        grief = {m.metadata["grief_referent_id"] for m in store.list_by_type("grief_event") if m.metadata["grief_subtype"] == "arc_close"}
+    finally:
+        store.close()
+    assert grief == {"grown", "lost"}
 
 
 def test_checking_the_members_of_an_open_arc_is_not_a_recall(persona: Path) -> None:
@@ -349,23 +387,36 @@ def test_checking_the_members_of_an_open_arc_is_not_a_recall(persona: Path) -> N
 # --- a pass that failed halfway -----------------------------------------------------------------
 
 
-def test_a_pass_that_failed_after_opening_an_arc_opens_it_once(persona: Path) -> None:
+def test_a_pass_that_failed_before_its_log_write_leaves_no_trace_and_is_run_again(persona: Path) -> None:
     def explode(_dir: Path, *, opened_at_iso: str) -> list:
         raise RuntimeError("the candidate sweep broke")
 
     moment = _Moment("dream", ("m1",))
     with pytest.raises(RuntimeError):
         _pass(persona, [moment], candidate_pool=explode)
-    state = load_or_recover(persona)
-    assert state.replayed and [a.title for a in state.open.values()] == ["dream"]
+    assert _events(persona, "arc_opened") == [] and _open(persona) == []
 
     _pass(persona, [moment])
     assert [a.title for a in _open(persona)] == ["dream"] and len(_events(persona, "arc_opened")) == 1
 
 
+def test_a_moment_at_the_very_time_of_the_pass_is_taken(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cursor moves to that time, so the next pass would skip it."""
+    monkeypatch.setattr(nm, "_now_iso", lambda: _LATER)
+    _pass(persona, [_Moment("now", ("m1",), ts_iso=_LATER)])
+    assert [a.title for a in _open(persona)] == ["now"]
+
+
+def test_a_moment_dated_later_than_the_pass_waits_for_the_clock(persona: Path) -> None:
+    """From a clock that ran ahead. Taken early it would stay after the cursor, and open an arc again and again."""
+    ahead = (datetime.now(UTC) + timedelta(hours=5)).isoformat()
+    result = _pass(persona, [_Moment("ahead", ("m1",), ts_iso=ahead), _Moment("now", ("m2",))])
+    assert [a.title for a in _open(persona)] == ["now"] and result["moments_taken"] == 1
+
+
 def test_a_pass_that_failed_after_closing_an_arc_grieves_it_once(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seed = _memory(persona, love=8.0)
-    _pass(persona, [_Moment("dream", (seed,))], lived=100.0)
+    later = _memory(persona, love=8.0)
+    _pass(persona, [_Moment("dream", ("m1",)), _Moment("again", ("m1", later))], lived=100.0)
     with monkeypatch.context() as patch:
         patch.setattr(nm, "save_state", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
         with pytest.raises(OSError):
@@ -390,57 +441,6 @@ def test_the_forgotten_memories_are_read_once_a_pass_however_many_arcs_are_open(
     _pass(persona, [_Moment(f"title {i}", (f"m{i}",), ref=f"dreams.log.jsonl:{i}") for i in range(5)])
     assert len(load_or_recover(persona).open) == 5
     assert reads == [persona]
-
-
-def test_wherever_a_pass_dies_the_next_ones_end_with_the_same_arcs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every append and the save fail in turn, before and after the write. Two moments share a time, as the feelings
-    one growth tick adds do; the third extends an arc that is already open."""
-    moments = [
-        _Moment("one", ("a1", "a2", "a3")), _Moment("two", ("b1", "b2"), ref="dreams.log.jsonl:2"),
-        _Moment("x", ("s1", "n1"), ts_iso="2026-12-20T12:00:00Z", ref="dreams.log.jsonl:3"),
-    ]
-    writes = {"append_event": nm.append_event, "save_state": nm.save_state}
-
-    def run(folder: Path, fail_at: int | None, *, after: bool) -> tuple[int, dict[str, list[str]], list[float]]:
-        folder.mkdir()
-        MemoryStore(folder / "memories.db").close()
-        append_event(folder, {
-            "event": "arc_opened", "arc_id": "held", "seed_anchor_type": "dream", "seed_anchor_ref": "h", "title": "held",
-            "seed_memory_ids": ["s1"], "ts_iso": "2026-12-19T10:00:00+00:00", "lived_age_hours": 490.0,
-        })
-        _hold(folder, _arc("held", "s1", title="held"))
-        done = 0
-
-        def failing(name: str) -> Callable:
-            def write(*args: Any) -> None:
-                nonlocal done
-                done += 1
-                if done == fail_at and not after:
-                    raise OSError("disk full")
-                writes[name](*args)
-                if done == fail_at:
-                    raise OSError("killed")
-            return write
-
-        with monkeypatch.context() as patch:
-            for name in writes:
-                patch.setattr(nm, name, failing(name))
-            try:
-                _pass(folder, moments)
-            except OSError:
-                pass
-        for _ in range(2):
-            _pass(folder, moments)
-        arcs = _open(folder)
-        return done, {a.title: [m.memory_id for m in a.members] for a in arcs}, [m.lived_age_at_join for a in arcs for m in a.members]
-
-    writes_in_a_pass, whole, _ages = run(tmp_path / "whole", None, after=False)
-    assert whole == {"held": ["s1", "n1"], "one": ["a1", "a2", "a3"], "two": ["b1", "b2"]}
-    for after in (False, True):
-        for n in range(1, writes_in_a_pass + 1):
-            _, arcs, ages = run(tmp_path / f"{after}-{n}", n, after=after)
-            assert arcs == whole, f"write {n} of {writes_in_a_pass}, {'after' if after else 'before'} it"
-            assert set(ages) <= {490.0, 500.0}, "a rebuilt member keeps the age it joined at"
 
 
 def test_an_extension_logs_the_lived_age_it_joined_at(persona: Path) -> None:

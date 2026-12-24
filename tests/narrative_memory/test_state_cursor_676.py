@@ -154,3 +154,9 @@ def test_an_event_newer_than_the_state_still_forces_a_rebuild(tmp_path: Path) ->
     append_event(tmp_path, {"event": "member_added", "arc_id": "a", "memory_id": "m2", "ts_iso": "2026-12-20T12:00:00Z", "lived_age_hours": 6.0})
     state = load_or_recover(tmp_path)
     assert state.replayed and [m.memory_id for m in state.open["a"].members] == ["m1", "m2"]
+
+
+@pytest.mark.parametrize(("seeds", "members"), [([["x"], {"i": 1}, 1, None, "m"], ["m"]), ("abc", []), (None, []), (5, [])])
+def test_a_damaged_seed_list_in_the_log_does_not_stop_the_load(tmp_path: Path, seeds: object, members: list[str]) -> None:
+    append_event(tmp_path, {**_opened("a"), "seed_memory_ids": seeds})
+    assert [m.memory_id for m in load_or_recover(tmp_path).open["a"].members] == members

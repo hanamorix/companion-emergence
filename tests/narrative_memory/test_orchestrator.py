@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -160,7 +160,7 @@ def test_orchestrator_extends_existing_arc_when_seed_already_member(tmp_path: Pa
             "growth",
             "growth_1",
             "the same theme",
-            (datetime.now(UTC) + timedelta(seconds=5)).isoformat(),  # after the first pass's cursor
+            datetime.now(UTC).isoformat(),  # after the first pass's cursor
             ("mem_seed", "mem_new"),
         ),
     ]

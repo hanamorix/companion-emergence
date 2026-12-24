@@ -16,9 +16,9 @@ from brain.narrative_memory.arc import Arc
 _SEED_FIELDS: dict[str, tuple[str, ...]] = {
     "dream": ("seed_id", "neighbour_ids", "dream_id"),
     "growth": ("evidence_memory_ids",),
-    "soul": ("related_memories",),
+    "soul": ("related_memory_ids",),  # not `related_memories`: that field holds excerpts, not ids (D24)
 }
-_SEED_LIST_FIELDS = frozenset({"neighbour_ids", "evidence_memory_ids", "related_memories"})
+_SEED_LIST_FIELDS = frozenset({"neighbour_ids", "evidence_memory_ids", "related_memory_ids"})
 
 
 def seed_ids_for(moment_type: str, row: dict[str, Any]) -> tuple[str, ...]:

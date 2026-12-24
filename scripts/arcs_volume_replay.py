@@ -3,10 +3,9 @@
 Since #676 dreams, growth and soul moments open arcs, and nothing caps how many are open at once. This script
 replays the persona's own history through the real pass, so the owner can judge the volume before it ships.
 
-It copies the logs, the vocabulary and `memories.db` (SQLite's backup, from a read-only connection) into a temp
-dir, and everything the brain opens is that copy: nothing is written under the persona dir. (While the app has the
-store open, SQLite notes this reader in the app's `memories.db-shm`, its lock table, as it does for every reader.) There
-it runs `brain.narrative_memory.run_pass` with the live moment sweep, once per estimated maintenance pass.
+It copies the logs, the vocabulary and `memories.db` with its `-wal`, as plain files, into a temp dir. SQLite opens
+only that copy, so nothing is written under the persona dir. A store the app writes to meanwhile is refused. There it
+runs `brain.narrative_memory.run_pass` with the live moment sweep, once per estimated maintenance pass.
 
 Output is counts and durations only, never titles, labels or ids. What it cannot know:
   - pass times are ESTIMATES: every 6 wall hours, at the next heartbeat in heartbeats.log.jsonl;
@@ -89,17 +88,20 @@ def copy_persona(source: Path, copy: Path) -> None:
             shutil.copyfile(source / name, copy / name)
     if (source / "state").is_dir():  # the emotion engine's state, on a persona that has been switched over
         shutil.copytree(source / "state", copy / "state")
-    # Opening a WAL database read-only still leaves its -wal and -shm files behind. With no -wal file every row is in the
-    # database file, so it can be opened as immutable, which creates nothing. That takes no lock, hence the check of the copy.
-    database = source / "memories.db"
-    mode = "mode=ro" if database.with_name("memories.db-wal").exists() else "mode=ro&immutable=1"
-    with (
-        closing(sqlite3.connect(f"{database.resolve().as_uri()}?{mode}", uri=True)) as live,
-        closing(sqlite3.connect(copy / "memories.db")) as dest,
-    ):
-        live.backup(dest)
-        if dest.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+    # Plain copies: SQLite would leave a -wal or -shm file beside a WAL database it opens, even read-only.
+    database = (source / "memories.db").resolve()  # its -wal lies beside the real file
+    files = [f for f in (database, database.with_name(database.name + "-wal")) if f == database or f.exists()]
+    before = [_stamp(f) for f in files]
+    for file, name in zip(files, ("memories.db", "memories.db-wal"), strict=False):
+        shutil.copyfile(file, copy / name)
+    unchanged = before == [_stamp(f) for f in files]
+    with closing(sqlite3.connect(copy / "memories.db")) as copied:
+        if not unchanged or copied.execute("PRAGMA integrity_check").fetchone() != ("ok",):
             raise SystemExit("memories.db changed while it was copied; run the replay again")
+
+
+def _stamp(file: Path) -> tuple[int, int] | None:
+    return ((found := file.stat()).st_size, found.st_mtime_ns) if file.exists() else None
 
 
 def pass_times(persona: Path) -> list[datetime]:
@@ -141,13 +143,17 @@ def replay(persona: Path) -> dict:
     store = MemoryStore(persona / "memories.db")
     now = times[0]
     touches = 0
-    real_touch, real_now = grief.handle_recall_touch, arcs._now_iso
+    real_touch, real_now, real_loss = grief.handle_recall_touch, arcs._now_iso, arcs._had_something_to_lose
+
+    def lost_by_now(entry: dict) -> bool:
+        """The graveyard read here is today's: a memory lost after this pass was still there."""
+        return bool((at := _parse_ts(entry.get("forgotten_at_iso"))) and at <= now)
 
     def touch_if_lost_by_now(*, graveyard_entries: list[dict], **rest) -> None:
-        """A memory lost after this pass was still there; and a touch is stamped with today's clock, which would
-        debounce every later pass, so it is moved to the pass's own time."""
+        """A touch is stamped with today's clock, which would debounce every later pass, so it is moved to the pass's
+        own time."""
         nonlocal touches
-        lost = [e for e in graveyard_entries if (at := _parse_ts(e.get("forgotten_at_iso"))) and at <= now]
+        lost = [e for e in graveyard_entries if lost_by_now(e)]
         before = {m.id for m in store.list_by_type("grief_event")}
         real_touch(graveyard_entries=lost, **rest)
         for memory in store.list_by_type("grief_event"):
@@ -159,6 +165,9 @@ def replay(persona: Path) -> dict:
     try:
         grief.handle_recall_touch = touch_if_lost_by_now
         arcs._now_iso = lambda: now.isoformat()
+        arcs._had_something_to_lose = lambda arc, store, grave: real_loss(
+            arc, store, {i: e for i, e in (grave or {}).items() if lost_by_now(e)}
+        )
         moments = sweep_moments(persona, None, store=store, felt_dream=None)
         timed = [(_parse_ts(m.ts_iso), m) for m in moments]
         # The first pass only sets the cursor (the cutover), as the first pass after the update will.
@@ -194,7 +203,7 @@ def replay(persona: Path) -> dict:
         still_open = len(load_or_recover(persona).open)
         griefs = _arc_close_griefs(store) - grief_before
     finally:
-        grief.handle_recall_touch, arcs._now_iso = real_touch, real_now
+        grief.handle_recall_touch, arcs._now_iso, arcs._had_something_to_lose = real_touch, real_now, real_loss
         store.close()
 
     wall, lived_open = _closed_durations(persona)
@@ -274,7 +283,7 @@ def write_known_persona(persona: Path) -> None:
 
     Passes run at 0, 6, ... 300 h (51). The dream at 10 h opens an arc at the 12 h pass; the dream at 20 h shares its
     seed and extends it at 24 h, so it closes 72 lived hours later, at 96 h. The growth at 31 h opens a second arc at
-    36 h, closed at 108 h. The soul moment names no memory, and the dream at 50 h has no text to be titled from.
+    36 h, closed at 108 h. The soul moment is an older row: it holds excerpts and no ids. And the dream at 50 h has no text to be titled from.
     One seed of the first arc (felt at 9) is lost at 15 h: every pass from 18 h to 96 h grieves it again.
     """
     persona.mkdir(parents=True)
@@ -303,7 +312,8 @@ def write_known_persona(persona: Path) -> None:
         {"timestamp": at(31), "type": "emotion_added", "name": "stillness", "evidence_memory_ids": [ids["stair"]]},
     ])
     write("soul_audit.jsonl", [
-        {"ts": at(40), "crystallization_id": "c", "dry_run": False, "candidate_text": "a vow", "related_memories": []},
+        {"ts": at(40), "crystallization_id": "c", "dry_run": False, "candidate_text": "a vow",
+         "related_memories": ["we sat in the garden"]},
     ])
     write("forgotten_memories.jsonl", [
         {"memory_id": "lost", "forgotten_at_iso": at(15), "lived_age_hours_at_forgetting": 15.0,
@@ -331,7 +341,7 @@ KNOWN_FIGURES = {
     "open_wall_hours_lower_bound": {"median": 81.5, "p90": 86.0, "max": 86.0},  # 10 h -> 96 h and 31 h -> 108 h
     "open_lived_hours_lower_bound": {"median": 78.0, "p90": 84.0, "max": 84.0},  # from the pass that opened them
     "arcs_closed": 2,
-    "closes_that_write_grief": 1,  # felt at 9: 0.9 x 7 >= 3; felt at 3: 2.1
+    "closes_that_write_grief": 1,  # the first arc grew and is felt at 9 (0.9 x 7 >= 3); the second did not grow
     "grief_closes_per_week_either_way": 0.56,
     "grief_for_lost_members_of_open_arcs": 14,
     "largest_arc_members_lower_bound": 4,

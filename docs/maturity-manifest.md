@@ -26,7 +26,7 @@ The shippable base. Each fires on a live supervisor/chat path, has ≥1 reader, 
 | chat engine + recall block | memory/emotion/body/ambient blocks | reply + buffer |
 | monologue (three-tier) | turn context + the emotion engine's read | `monologue_trace` memory (aged by forgetting) + ambient + feed |
 | attunement (5-category) | conversation buffer + reply | `learned_patterns` + `current_read` + ambient + feed + addressability |
-| grief | forgetting losses + closed arcs | Loss panel + ritual surface. *The arc-close leg has never fired in real use: until #676 no arc ever opened (see narrative_memory under EXPERIMENTAL-LIVE).* |
+| grief | forgetting losses + closed arcs | Loss panel + ritual surface. *The arc-close leg has never fired in real use: until #676 no arc ever opened (see narrative_memory under EXPERIMENTAL-LIVE). An arc's close grieves only when the arc had grown or lost a memory.* |
 | soul crystallisation | soul candidates | SoulStore (read by 6 sites) + feed |
 | creative_dna crystallizer | growth signals | identity DNA (prompt framing) |
 | **felt_time** | `HeartbeatResult.reflex_fired` + session-buffer chat-turn delta | `chat_activity` driver + reflex tick-context → lived-age rate → forgetting effective-fade. *Promoted to CORE in the Phase-C pass (#2 fix); previously fed hardcoded `0`. Depth-enriched in v0.0.31 felt-time depth feature: multi-horizon pressure buckets (week + month, `HorizonBucket`) accumulate per-period counters and roll over on period boundaries; concurrent arc anchor list (`arc_anchors`) accumulates the full history of opened/closed arc events with `event_type`; ambient rendering extended with contrast narrative (horizon comparison) and arc anchor lines; `felt_time_now` tool now returns `arc_anchors` list.* |

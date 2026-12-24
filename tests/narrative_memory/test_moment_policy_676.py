@@ -54,8 +54,8 @@ def test_title_edges(label: str, title: str) -> None:
         ("dream", {"seed_id": "a", "neighbour_ids": "bc", "dream_id": "d"}, ("a", "d")),
         ("growth", {"evidence_memory_ids": ["g1", "g2"], "memory_id": "other"}, ("g1", "g2")),
         ("growth", {}, ()),
-        ("soul", {"related_memories": ["s1"], "candidate_id": "c"}, ("s1",)),
-        ("soul", {"related_memories": []}, ()),
+        ("soul", {"related_memory_ids": ["s0", "s1"], "related_memories": ["we sat in the garden"]}, ("s0", "s1")),
+        ("soul", {"related_memories": ["we sat in the garden"], "candidate_id": "c"}, ()),
         ("arc", {"seed_memory_ids": ["x"]}, ()),
     ],
 )
