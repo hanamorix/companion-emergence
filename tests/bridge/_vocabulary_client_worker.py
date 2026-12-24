@@ -34,7 +34,9 @@ def _answer(answer: dict) -> None:
 
 
 def _follow(persona_dir: Path, name: str) -> None:
-    """Look the name up again and again while another process changes the file; an error in any lookup ends this process."""
+    """Look the name up again and again while another process changes the file. An error a lookup raises ends this process; a failed
+    reload of the copy is not one (`vocabulary.follow_file` and `persona_loader.reload_copy` log it and keep the old copy), so then the name never
+    appears, or appears late."""
     vocabulary_access.lookup(persona_dir, [name])
     _answer({"following": True})
     deadline = time.monotonic() + FOLLOW_LIMIT_S

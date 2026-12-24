@@ -34,7 +34,8 @@ ANSWER_LIMIT_S = 90.0  # a command that waits on a lock for good is killed, so t
 
 
 class Command:
-    """The second process: `_vocabulary_client_worker`, one JSON line each way. An error in it ends it, and the next `answer` fails."""
+    """The second process: `_vocabulary_client_worker`, one JSON line each way. An error that reaches it ends it, and the next `answer`
+    fails. A reload of its copy that fails does not reach it (the product logs it and keeps the old copy): only what it answers shows that."""
 
     def __init__(self, persona_dir: Path) -> None:
         self.proc = subprocess.Popen(
@@ -123,6 +124,15 @@ def test_a_read_only_process_matches_the_owner_after_its_repair_and_neither_rais
     # The owner holds the file's lock: the command still gives the same answers, because a read takes no lock.
     with file_lock.locked_within(damaged, dev_constants.EMOTION_VOCABULARY_LOCK_WAIT_S):
         assert [command.ask(r) for r in requests] == first
+        # The file changes under the lock, so the command has to read it now (the answers above came from its unchanged copy). The two
+        # texts differ in size, so each change is seen even where the file system's modified times are coarse; the command is idle
+        # during both writes, so it holds no handle on the file (Windows) and never reads half a text.
+        cut = damaged.read_bytes()
+        readable = json.dumps({"version": 1, "emotions": [_entry("read under lock")]}).encode("utf-8")
+        assert len(readable) != len(cut)
+        damaged.write_bytes(readable)
+        assert command.ask({"op": "copy"}) == {"copy": [_entry("read under lock")]}
+        damaged.write_bytes(cut)
 
     # The command keeps reading while the owner's load repairs the file under that lock, merges the twins and then adds a word.
     vocabulary.set_bridge_owner(True)  # the autouse registry fixture puts the flag back
