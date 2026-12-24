@@ -1046,6 +1046,22 @@ def test_a_reply_the_parser_could_not_read_is_recorded_as_a_parse_failure(tmp_pa
         assert error == "no NOTES marker, reply kept as notes"
 
 
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ("notes:\n__MEMORY:__\nVerdict: close\nprose", "no readable MEMORY section in the reply"),
+        ("\n", "no readable MEMORY or VERDICT section in the reply"),
+    ],
+    ids=["empty-notes", "blank-reply"],
+)
+def test_a_reply_with_empty_notes_and_a_missing_section_is_recorded_too(tmp_path: Path, reply: str, error: str):
+    _engine, result, memory = _fire_with_reply(tmp_path, reply)
+    assert result.fired is not None and memory is None
+    assert _session_rows(tmp_path) == [reply]
+    assert _session_errors(tmp_path) == [error]
+    assert read_notes_tail(tmp_path, "i1") == ""  # nothing to keep, so no notes were written
+
+
 def test_the_parse_failure_error_names_the_missing_section(tmp_path: Path):
     _fire_with_reply(tmp_path, "NOTES:\nfound stuff\n\nVERDICT:\ncontinue")
     assert _session_errors(tmp_path) == ["no readable MEMORY section in the reply"]
@@ -1530,5 +1546,31 @@ def test_a_declined_selection_with_no_keywords_ticks_no_memories(tmp_path: Path)
         assert "notes on marine bioluminescence" in provider.calls[0][0]  # the topic search did find it
         row = store.get(mem_id, bump=False)
         assert (row.recall_count, row.last_accessed_at) == (0.0, None)
+    finally:
+        store.close()
+
+
+def test_a_short_keyword_brings_no_unrelated_memory_into_research(tmp_path: Path):
+    """#887 review: "art" and "tea" are inside "party", "heart", "team" and "stay steady". Those memories must reach neither
+    the prompt nor a recall tick, and must not crowd out an older memory that really mentions the topic."""
+    _write_interests(tmp_path / "interests.json", [_interest_dict(topic="the art of tea", related_keywords=["art", "tea"])])
+    store = MemoryStore(":memory:")
+    try:
+        real = _seed_conversation_memory(store, "Hana brewed tea the slow way")
+        unrelated = [
+            _seed_conversation_memory(store, text)
+            for text in ("the party was loud", "the team met", "stay steady", "my heart sank", "steam on the window")
+        ]
+        provider = ScriptedProvider(
+            ['{"choice": "i1", "why": "it connects"}', "NOTES:\nfound X\n\nMEMORY:\nI liked it.\n\nVERDICT:\ncontinue"]
+        )
+        res = _build_engine(tmp_path, store, provider=provider).run_tick(trigger="manual", days_since_human_override=5.0)
+
+        assert res.fired is not None
+        prompt = provider.calls[1][0]
+        assert "Hana brewed tea the slow way" in prompt
+        assert [t for t in ("party", "team", "steady", "heart", "steam") if t in prompt] == []
+        assert store.get(real, bump=False).recall_count > 0
+        assert [store.get(m, bump=False).recall_count for m in unrelated] == [0.0] * 5
     finally:
         store.close()

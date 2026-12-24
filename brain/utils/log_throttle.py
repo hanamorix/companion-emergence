@@ -78,10 +78,30 @@ def count_throttled(
 
     For events that are expected, not failures, so there is no traceback. Counts are
     in-process only and reset on restart; firings after the last loud line show
-    only at DEBUG until the next interval. Surfacing the counts in /health is a
-    follow-up (#368)."""
+    only at DEBUG until the next interval.
+
+    ``key`` starts with ``<area>:<site>``, two fixed names: ``/health`` shows that
+    part (``counts_since_start``), so no path, name or other text of the persona may
+    be in it. Anything after a second colon (a path that gives each file its own
+    interval) stays in this process."""
     with _lock:
         n = _counts[key] = _counts.get(key, 0) + 1
         loud = _due("count:" + key, interval_s)
     logger.log(level if loud else logging.DEBUG, msg + " (%d since start)", *args, n)
     return n
+
+
+def counts_since_start() -> dict[str, int]:
+    """How often each ``count_throttled`` site has fired in this process, summed per
+    ``<area>:<site>`` (the rest of a key can hold a path or an emotion's name).
+
+    Reader: ``/health``'s ``cap_counts_since_start`` (#501). The counts are kept in
+    memory only and start at 0 with every process, by decision: ``uptime_s`` in the
+    same answer is the time they cover."""
+    with _lock:
+        counts = dict(_counts)
+    out: dict[str, int] = {}
+    for key, n in counts.items():
+        site = ":".join(key.split(":", 2)[:2])
+        out[site] = out.get(site, 0) + n
+    return out

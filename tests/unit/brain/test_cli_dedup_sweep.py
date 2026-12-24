@@ -1,8 +1,7 @@
 """#502 (from #431): `nell dedup-sweep` reports an unreadable soul-exemption set in one closing line, not a traceback.
 
-The loader's own warnings (logged with exc_info) still reach a terminal through Python's last-resort handler,
-because the CLI configures no logging; that is the separate CLI-wide issue. This pins the part #502 names: the
-fail-closed error is caught, reported in one line, and the command exits non-zero.
+This pins the part #502 names: the fail-closed error is caught, reported in one line, and the command exits non-zero.
+What a terminal shows of the loader's own warnings (logged with exc_info) is #611: ``tests/cli/test_cli_logging.py``.
 """
 
 from __future__ import annotations

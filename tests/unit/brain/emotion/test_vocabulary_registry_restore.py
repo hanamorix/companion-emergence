@@ -19,7 +19,7 @@ _REGISTRY_ID = id(vocabulary._REGISTRY)
 
 def test_a_registers():
     vocabulary.register(
-        Emotion(name="zz_leak", description="d", category="nell_specific", decay_half_life_days=None, intensity_clamp=10)
+        Emotion(name="zz_leak", description="d", category="persona_extension", decay_half_life_days=None, intensity_clamp=10)
     )
     assert vocabulary.get("zz_leak") is not None
 
