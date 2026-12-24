@@ -34,7 +34,6 @@ Fail-soft: any provider error -> return None. The gap stands without a note;
 from __future__ import annotations
 
 import logging
-import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +43,7 @@ from brain.bridge import cli_throttle
 from brain.bridge.usage_log import log_usage
 from brain.health.json_io import JsonFileError, Recovery, append_jsonl, read_json, write_json
 from brain.self_model.gap import Gap
+from brain.utils.private_text import exception_text, traceback_text
 
 log = logging.getLogger(__name__)
 
@@ -126,8 +126,8 @@ def _log_articulate_error(
         entry = {
             "ts": _now_iso(),
             "kind": kind,
-            "error": str(exc) if exc is not None else None,
-            "traceback": traceback.format_exc() if exc is not None else None,
+            "error": exception_text(exc) if exc is not None else None,
+            "traceback": traceback_text(exc) if exc is not None else None,
         }
         append_jsonl(Path(persona_dir) / _ARTICULATE_ERRORS_FILE, entry, on_error="log", nonfinite="null")
     except Exception:  # noqa: BLE001 — best-effort, never mask the real failure

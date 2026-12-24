@@ -22,6 +22,7 @@ import uvicorn
 from brain.bridge import respawn_guard, start_backoff, state_file
 from brain.bridge.server import build_app
 from brain.bridge.shutdown import BridgeShutdownController
+from brain.utils.private_text import guard_handler
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +184,7 @@ def _setup_runtime_logging(persona_dir: Path) -> None:
         handler.setFormatter(
             logging.Formatter(_RUNTIME_LOG_FORMAT, datefmt=_RUNTIME_LOG_DATEFMT)
         )
+        guard_handler(handler)  # a damaged memory's text stays out (#930)
         handler.setLevel(logging.INFO)
         if root.level == logging.NOTSET or root.level > logging.INFO:
             root.setLevel(logging.INFO)
@@ -215,6 +217,7 @@ def _attach_transient_runtime_log(persona_dir: Path) -> logging.Handler | None:
         log_dir.mkdir(parents=True, exist_ok=True)
         handler = _AppendThenCloseHandler(runtime_log_path(persona_dir.name), encoding="utf-8", delay=True)
         handler.setFormatter(logging.Formatter(_RUNTIME_LOG_FORMAT, datefmt=_RUNTIME_LOG_DATEFMT))
+        guard_handler(handler)  # as in ``_setup_runtime_logging``
         handler.setLevel(logging.INFO)
         root = logging.getLogger()
         if root.level == logging.NOTSET or root.level > logging.INFO:
@@ -308,6 +311,9 @@ def run_bridge_foreground(
         log_level="warning",
         timeout_graceful_shutdown=30,
     )
+    # uvicorn prints its records, a failed request's traceback included, to stderr itself: a file under a service (#930).
+    for handler in logging.getLogger("uvicorn").handlers:
+        guard_handler(handler)
     server = shutdown_mod.make_server_class(uvicorn.Server)(config)
     server.controller = shutdown_controller
     server_holder["server"] = server
@@ -355,6 +361,11 @@ def main(argv: list[str] | None = None) -> int:
         # refusal code, which cmd_start reports as "already running/starting".
         # Keep 2 meaning only that; a bad argv is an ordinary failure.
         return 1 if exc.code == 2 else exc.code
+
+    # This process's stderr is bridge-<persona>.log (#930). `nell supervisor run` has the same from brain.cli.main.
+    from brain.utils.private_text import guard_stderr
+
+    guard_stderr()
 
     # Mutual-exclusion (Bug 2a, v0.0.36): the detached runner — spawned by
     # cmd_start on app open — must refuse to bind a SECOND bridge for a persona

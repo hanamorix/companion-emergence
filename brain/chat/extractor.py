@@ -22,6 +22,7 @@ from brain.health.json_io import append_jsonl, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import loads_json_object_ex
 from brain.utils.log_throttle import count_throttled
+from brain.utils.private_text import exception_text
 
 logger = logging.getLogger(__name__)
 
@@ -357,7 +358,7 @@ def _safely(step_name: str, persona_dir: Path, fn) -> None:
         try:
             _append_jsonl(
                 persona_dir / EXTRACTOR_ERROR_LOG,
-                {"ts": _utcnow_iso(), "step": step_name, "error": str(exc)},
+                {"ts": _utcnow_iso(), "step": step_name, "error": exception_text(exc)},
             )
         except Exception:  # noqa: BLE001
             pass

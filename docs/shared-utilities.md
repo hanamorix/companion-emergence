@@ -247,6 +247,19 @@ Storage is UTC everywhere; local time is for display only.
 | `warn_throttled` | brain/utils/log_throttle.py:38 | Log a message at WARNING once per interval per key and at DEBUG in between; for errors that can repeat every tick. |
 | `count_throttled` | brain/utils/log_throttle.py:48 | Count one firing of an expected cap or gate under a key, log with the running count at a throttled level, and return the count. |
 
+### `brain/utils/private_text.py`
+
+SQLite quotes the text of a row that is not valid UTF-8 in its error message. These keep that text out of log text; a new log file, handler or error row goes through one of them.
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `redact` | brain/utils/private_text.py:39 | Replace the quoted row text in a string made from the given exceptions; the column, types and traceback stay. Returns the string itself when there is nothing to replace; never raises. |
+| `exception_text` | brain/utils/private_text.py:75 | `str(exc)` without row text, for an error row in a jsonl file. |
+| `traceback_text` | brain/utils/private_text.py:80 | The whole traceback of an exception without row text. |
+| `redact_record` | brain/utils/private_text.py:85 | `redact` for text made from a log record. |
+| `guard_handler` | brain/utils/private_text.py:104 | Make a logging handler write clean text only, its own report of a failed write included; call it after the handler has its formatter. |
+| `guard_stderr` | brain/utils/private_text.py:143 | At the start of a process: clean what Python prints by itself (uncaught errors, threads too, and records no handler took). |
+
 ## Process and network
 
 ### `brain/process_identity.py`

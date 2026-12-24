@@ -19,6 +19,7 @@ from brain.health.json_io import append_text
 from brain.health.log_rotation import rotate_rolling_size
 from brain.paths import RUNTIME_LOG_BACKUPS, RUNTIME_LOG_MAX_BYTES, get_log_dir
 from brain.utils.file_lock import locked_within
+from brain.utils.private_text import guard_stderr, redact_record
 
 _FILE_FORMAT = "%(asctime)s [%(process)d] %(levelname)s %(name)s: %(message)s"
 _FILE_DATEFMT = "%Y-%m-%dT%H:%M:%S%z"
@@ -40,7 +41,8 @@ class _CliHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            parts = (line.strip() for line in record.getMessage().splitlines())
+            message = redact_record(record.getMessage(), record)  # whole: once its lines are joined it is no longer found
+            parts = (line.strip() for line in message.splitlines())
             line = f"{record.levelname}: {' '.join(p for p in parts if p)}"
             with suppress(Exception):  # nobody may be reading stderr any more (`2>&1 | head -1`); still save the record
                 print(line, file=sys.stderr)
@@ -71,5 +73,7 @@ class _CliHandler(logging.Handler):
 
 
 def install() -> None:
-    """Send this process's otherwise unhandled log records to stderr (one line) and ``cli.log``."""
+    """Send this process's otherwise unhandled log records to stderr (one line) and ``cli.log``, and keep private row text
+    out of both and of an uncaught error's traceback (#930)."""
     logging.lastResort = _CliHandler()
+    guard_stderr()

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import traceback
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -47,6 +46,7 @@ from brain.tools.dispatch import dispatch
 from brain.tools.naming import fill_tool_prefix, fill_tool_result, tool_prefix_of
 from brain.tools.schemas import build_schemas
 from brain.utils.log_throttle import count_throttled
+from brain.utils.private_text import exception_text, traceback_text
 
 logger = logging.getLogger(__name__)
 
@@ -148,8 +148,8 @@ def _log_attunement_error(persona_dir: Path, turn_id: str, exc: BaseException) -
     entry = {
         "ts": _attunement_now_iso(),
         "turn_id": turn_id,
-        "error": str(exc),
-        "traceback": traceback.format_exc(),
+        "error": exception_text(exc),
+        "traceback": traceback_text(exc),
     }
     append_jsonl(persona_dir / "attunement_errors.jsonl", entry)
 

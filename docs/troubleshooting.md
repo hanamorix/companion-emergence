@@ -66,6 +66,8 @@ Key files to look at:
 - `cli.log` — the details behind the `WARNING: …` and `ERROR: …` lines a `nell` command prints in a terminal, tracebacks included (in the log dir above). The terminal shows one line per warning. When the file passes 5 MB it is compressed to `cli.log.1.gz`, and three of those are kept. Two things don't go here: what a running bridge logs (that is in `runtime-<persona>.log`) and a command that stopped on an unexpected error (next line)
 - `cli-crash.log` — the traceback of a `nell` command that stopped on an unexpected error (in the log dir above)
 
+When a memory's text in the database is damaged (not valid UTF-8), SQLite puts that text in its error message. The logs in the log dir and the `*_errors.jsonl` files leave it out: the line reads `Could not decode to UTF-8 column 'content' with text (left out)`, with the column, the kind of error and the place in the code kept. This covers new lines only. A log written by an older version can still hold such a text, so read it through before you share it. The other logs hold her own words by design (dreams, soul reviews, tool calls).
+
 ## Memories forgotten before the #362 fix
 
 Until #369, the forgetting pass treated a memory that soul review had accepted like any other. It could fade the memory, and later drop it, even though a crystallisation was built on it. #369 stops that going forward. It does not bring back what was already lost. In a read-only check of one long-lived persona, about 40% of its soul-accepted memories were already gone and none were mid-fade. The crystallisations themselves are intact. The episodic memories behind them are what went.
