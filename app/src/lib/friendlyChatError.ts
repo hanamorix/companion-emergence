@@ -40,8 +40,8 @@ export function friendlyChatError(raw: string): string {
     );
   }
   if (/session_busy/i.test(raw)) {
-    // #301: after Stop the bridge still finishes the reply, and refuses a new message until it is saved.
-    return "Your companion is still finishing the last reply. Try again in a moment.";
+    // #301: most often a stopped reply that is still being finished; also a memory pass or a close.
+    return "Your companion is still busy with this conversation. Try again in a moment.";
   }
   // #440: `model_unavailable` or `model_unavailable:<model id>`. The id alphabet matches the
   // bridge's model-id grammar, so only a valid id can ever be echoed here.
