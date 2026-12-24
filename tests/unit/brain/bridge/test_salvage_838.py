@@ -1747,6 +1747,20 @@ def test_damage_to_the_search_index_does_not_reach_the_salvaged_database(tmp_pat
     assert _query(out, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'written OR text'") == [(4,)]
 
 
+@pytest.mark.parametrize("reading", READINGS)
+def test_a_search_index_lost_from_the_list_is_made_anew(tmp_path, monkeypatch, reading):
+    """The file passes its check, and the store could not make the index beside the tables it left."""
+    _use(monkeypatch, reading)
+    path = _three(tmp_path)
+    _rewrite(path, "DELETE FROM sqlite_master WHERE name = 'memories_fts'")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    with closing(MemoryStore(out)) as store:
+        store.create(Memory.create_new(content="written after", memory_type="event", domain="d"), check_names=False)
+    assert _query(out, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'written OR text'") == [(4,)]
+
+
 def test_a_damaged_list_in_the_hourly_copy_refuses_nothing(tmp_path):
     _pair(tmp_path)
     path = tmp_path / "hebbian.db"

@@ -32,6 +32,7 @@ from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import log_throttle, sqlite_open
+from brain.works.store import WorksStore
 from tests.dry_run_support import bad_error_text
 
 PAIR = ["memories.db", "hebbian.db"]
@@ -237,13 +238,15 @@ def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_st
 
 def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts, _no_real_stop):
     path = persona / "works.db"
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("CREATE TABLE t(x)")
-        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 500,)] * 200)
-        conn.commit()
+    WorksStore(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO works (id, title, type, created_at, content_path, word_count) VALUES (?, ?, 't', 'now', 'p', 1)",
+            [(f"w{i:03d}", "x" * 500) for i in range(200)],
+        )
     assert db_copy.copy_databases(persona)
     with (persona / "works.db.bak1").open("r+b") as fh:
-        fh.seek(4096 * 3)
+        fh.seek(fh.read().index(b"w100xxx") // 4096 * 4096)  # a page of the works' rows, past the list of tables
         fh.write(b"\xff" * 4096)
     _damage(path)
     _write_note(persona, ["works.db"])

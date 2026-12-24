@@ -2298,13 +2298,16 @@ def _drop_triggers(path: Path) -> None:
 
 
 def _search_index_is_the_app_s(conn: sqlite3.Connection) -> bool:
-    """False when a statement of the memories' search index is not the one the app makes it with. The integrity check does not
-    load a search index's module, so damage there passes it; the readers then make the index anew."""
+    """False when a statement of the memories' search index is not the one the app makes it with, or the index's own tables
+    are listed without it. The integrity check does not load a search index's module, so such damage passes it; the readers
+    then make the index anew."""
     from brain.memory.store import SEARCH_TABLES
 
     made = {statement.replace("IF NOT EXISTS ", "") for statement in SEARCH_TABLES}
-    listed = conn.execute("SELECT sql FROM sqlite_master WHERE lower(name) IN ('memories_fts', 'memories_vocab')")
-    return all(sql in made for (sql,) in listed.fetchall())
+    listed = dict(conn.execute("SELECT lower(name), sql FROM sqlite_master WHERE lower(name) LIKE 'memories%'").fetchall())
+    if "memories_fts" not in listed and any(name.startswith("memories_fts_") for name in listed):
+        return False
+    return all(listed[name] in made for name in ("memories_fts", "memories_vocab") if name in listed)
 
 
 def _copy_if_sound(copy: Path, out: Path) -> bool:
@@ -2703,7 +2706,7 @@ def _read_into(
     # Nothing of the memories' search index is taken from the file, neither statement nor table: it is made anew from the
     # memories by the app's own statements below, so that damage to it cannot reach the new database.
     schema = [entry for entry in schema if not entry[1].lower().startswith(("memories_fts", "memories_vocab"))]
-    virtual ={name: sql for _, name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
+    virtual = {name: sql for _, name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
     tables = {
         name: sql
         for kind, name, sql in schema
