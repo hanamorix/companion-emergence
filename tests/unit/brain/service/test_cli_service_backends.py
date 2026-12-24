@@ -210,3 +210,35 @@ def test_linux_uninstall_says_when_systemctl_could_not_stop_the_service(
     assert "Failed to connect to bus" in caplog.text
     assert "systemctl --user stop companion-emergence-nell.service" in caplog.text
     assert not config.exists()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("command", ["uninstall", "install"])
+def test_a_failed_change_says_that_the_brain_was_stopped_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], platform: str, command: str
+) -> None:
+    """The brain is stopped before the service manager is asked; it stopped cleanly, so nothing starts it again."""
+    from brain.bridge import daemon
+    from brain.service import lifecycle
+
+    config, _calls = _backend(monkeypatch, tmp_path, platform)
+    config.parent.mkdir(parents=True)
+    config.write_text("installed", encoding="utf-8")
+    nell = tmp_path / "nell"
+    nell.write_text("#!/bin/sh\n", encoding="utf-8")
+    nell.chmod(0o755)
+    monkeypatch.setattr(BACKENDS[platform][0], BACKENDS[platform][1], lambda args, **_kw: subprocess.CompletedProcess(args, 1, "", "refused"))
+    alive = {"now": True}
+    monkeypatch.setattr(lifecycle, "bridge_running", lambda persona: alive["now"])
+    monkeypatch.setattr(lifecycle, "_interactive", lambda: True)
+    monkeypatch.setattr(daemon, "_stop_before_service_change", lambda persona, timeout: not alive.update(now=False))
+    extra = ["--keep-plist"] if command == "uninstall" else ["--nell-path", str(nell)]
+
+    assert cli.main(["service", command, "--persona", "nell", *extra]) == 1
+    err = capsys.readouterr().err
+    assert "refused" in err
+    assert "The brain was stopped for this and is not running. Start it with: nell supervisor start --persona nell" in err
+
+    alive["now"] = False  # it wasn't running before: nothing to say
+    assert cli.main(["service", command, "--persona", "nell", *extra]) == 1
+    assert "was stopped" not in capsys.readouterr().err

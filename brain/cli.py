@@ -463,6 +463,7 @@ def _service_install_handler(args: argparse.Namespace) -> int:
     from brain.service import lifecycle as _lifecycle
 
     _lifecycle.interactive_stop = lambda persona: _daemon._stop_before_service_change(persona, 180.0)
+    was_running = _lifecycle.bridge_running(args.persona)
 
     try:
         nell_path = backend.resolve_nell_path(args.nell_path)
@@ -489,9 +490,23 @@ def _service_install_handler(args: argparse.Namespace) -> int:
         )
     except _service_backend_errors(backend) as exc:
         print(f"service install: {exc}", file=sys.stderr)
+        _say_if_stopped_for_nothing(args.persona, was_running)
         return 1
     print(f"service installed: {service_path}")
     return 0
+
+
+def _say_if_stopped_for_nothing(persona: str, was_running: bool) -> None:
+    """A failed install or uninstall may have stopped the bridge first. It stopped cleanly, so nothing starts it again
+    before the next login or the next start of the app (#924)."""
+    from brain.service import lifecycle
+
+    if was_running and not lifecycle.bridge_running(persona):
+        print(
+            "The brain was stopped for this and is not running. "
+            f"Start it with: nell supervisor start --persona {persona}",
+            file=sys.stderr,
+        )
 
 
 def _service_uninstall_handler(args: argparse.Namespace) -> int:
@@ -507,7 +522,8 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
     from brain.bridge import daemon as _daemon
     from brain.service import lifecycle as _lifecycle
 
-    if _lifecycle.bridge_running(args.persona):
+    was_running = _lifecycle.bridge_running(args.persona)
+    if was_running:
         if not _daemon._stop_before_service_change(args.persona, float(getattr(args, "timeout", 180.0))):
             print("service uninstall: the bridge is still stopping; the service stays installed", file=sys.stderr)
             return 1
@@ -515,6 +531,7 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
         service_path = backend.uninstall_service(persona=args.persona, keep_config=args.keep_plist)
     except _service_backend_errors(backend) as exc:
         print(f"service uninstall: {exc}", file=sys.stderr)
+        _say_if_stopped_for_nothing(args.persona, was_running)
         return 1
     action = "kept" if args.keep_plist else "removed"
     print(f"service uninstalled: config {action} at {service_path}")

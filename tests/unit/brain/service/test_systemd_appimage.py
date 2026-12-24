@@ -220,7 +220,7 @@ def test_refusal_and_doctor_say_the_deb_is_for_debian_or_ubuntu(
 
     err = capsys.readouterr().err
     assert "On Debian or Ubuntu, install the .deb package" in err
-    assert "elsewhere there is no background service from the AppImage yet" in err
+    assert "elsewhere there is no tested background service from the AppImage yet" in err
     detail = {c.name: c for c in systemd.doctor_checks(persona="nell", nell_path=str(nell))}["nell_path_stable"].detail
     assert "on Debian or Ubuntu, install the .deb package" in detail
-    assert "elsewhere there is no background service from the AppImage yet" in detail
+    assert "elsewhere there is no tested background service from the AppImage yet" in detail

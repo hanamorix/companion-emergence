@@ -170,7 +170,7 @@ def _refusal(persona: str, reason: str) -> str:
     message = (
         f"{reason}, so the systemd service was not installed. "
         "On Debian or Ubuntu, install the .deb package to run the brain as a background service; "
-        "elsewhere there is no background service from the AppImage yet"
+        "elsewhere there is no tested background service from the AppImage yet"
     )
     if not paths.unit_path.exists():
         return f"{message}; with the AppImage, the app starts the brain itself when you open it"
@@ -387,7 +387,7 @@ def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     disabled = run_systemctl(["disable", "--now", paths.unit_name])
     if disabled.returncode != 0 and paths.unit_path.exists():
         # #924: e.g. no user bus (su, some SSH logins). The service may still be running.
-        if keep_config:  # then nothing has changed
+        if keep_config:  # then the service itself has not changed; `nell service uninstall` says if it stopped the brain
             raise SystemdCommandError(_format_systemctl_error("disable --now", disabled))
         logger.warning(
             "systemctl could not stop or disable %s (%s); if it is still running, stop it with: "
@@ -477,8 +477,8 @@ def doctor_checks(
         checks.append(DoctorCheck("nell_path", True, str(resolved_nell)))
         reason = unstable_nell_path_reason(resolved_nell)
         detail = (
-            f"{reason}; on Debian or Ubuntu, install the .deb package; elsewhere there is no background service "
-            "from the AppImage yet"
+            f"{reason}; on Debian or Ubuntu, install the .deb package; elsewhere there is no tested background "
+            "service from the AppImage yet"
             if reason
             else "systemd executable path is stable"
         )

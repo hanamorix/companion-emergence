@@ -29,9 +29,9 @@ If you're running the AppImage and update still hangs:
 
 ## The background service will not install from an AppImage
 
-An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. So the Connection panel offers no **install systemd supervisor** button in the AppImage; it shows the removal commands below instead. `nell service install` refuses for that reason and leaves any installed service as it was, with or without `--dry-run`, when the `nell` it would use is inside that folder. Typed through the AppImage's `nell` terminal shortcut, when `~/.local/bin/nell` is the first `nell` on your PATH, it is not refused: the service then runs the shortcut script (`~/.local/bin/nell`).
+An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. So the Connection panel offers no **install systemd supervisor** button in the AppImage; it shows the removal commands below instead. `nell service install` refuses for that reason and leaves any installed service as it was, with or without `--dry-run`, when the `nell` it would use is inside that folder. Typed through the AppImage's `nell` terminal shortcut, when `~/.local/bin/nell` is the first `nell` on your PATH, it is not refused: the service then runs the shortcut script (`~/.local/bin/nell`). Nobody has tested that way yet, on any Linux.
 
-On Debian or Ubuntu, install the `.deb` package to run the brain as a background service. Elsewhere, such as on Fedora or Arch, there is no background service from the AppImage yet. With the AppImage you do not need the service: with none installed, the app starts the brain itself when you open it.
+On Debian or Ubuntu, install the `.deb` package to run the brain as a background service. Elsewhere, such as on Fedora or Arch, there is no tested background service from the AppImage yet. With the AppImage you do not need the service: with none installed, the app starts the brain itself when you open it.
 
 An earlier version could install a service that points into the temporary folder. **While that service is installed, the app may not be able to start the brain**, because it starts an installed service only through systemd. To check (replace `<persona>` with your companion's name):
 
