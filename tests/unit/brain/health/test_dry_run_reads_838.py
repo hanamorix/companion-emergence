@@ -94,6 +94,17 @@ def test_without_a_usable_main_the_walk_takes_a_bad_entry_from_the_next_backup(s
     assert ("backups" in said, "copy merged" in said) == (state == "unreadable", False)
 
 
+def test_an_unreadable_file_with_entries_still_takes_its_healthy_backup(tmp_path: Path) -> None:
+    path = tmp_path / "thing.json"
+    path.mkdir()
+    kept = {"v": {"a": "backup"}}
+    path.with_name("thing.json.bak1").write_text(json.dumps(kept), encoding="utf-8")
+    reads = DryRunReads(tmp_path)
+
+    assert read_json(path, default=dict, entries=entries.Parts({"v": entries.Members(lambda _v: None)}), dry_reads=reads) == kept
+    assert [f.copy for f in reads.damaged] == ["bak1"]
+
+
 @pytest.mark.parametrize("recover", [Recovery.CONTENT, Recovery.RAISE, Recovery.RESTORE])
 def test_whatever_the_policy_the_read_walks_to_the_backup_and_records_the_damage(recover: Recovery, tmp_path: Path) -> None:
     path = _setup(tmp_path, "damaged_with_backup")
