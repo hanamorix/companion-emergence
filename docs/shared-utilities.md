@@ -102,10 +102,10 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | function | where (path:line) | what it is for |
 |---|---|---|
 | `PrivateTextConnection` (class) | brain/utils/sqlite_open.py:39 | The `factory=` of every `sqlite3.connect` in the brain: the error for a text that is not valid UTF-8 leaves the text out. A test holds every call to it. |
-| `OpenProfile` (class) | brain/utils/sqlite_open.py:60 | Settings that differ per store: busy timeout and WAL-failure policy. |
-| `close_on_error` | brain/utils/sqlite_open.py:80 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
-| `check_integrity` | brain/utils/sqlite_open.py:99 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
-| `open_store_connection` | brain/utils/sqlite_open.py:114 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
+| `OpenProfile` (class) | brain/utils/sqlite_open.py:61 | Settings that differ per store: busy timeout and WAL-failure policy. |
+| `close_on_error` | brain/utils/sqlite_open.py:81 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
+| `check_integrity` | brain/utils/sqlite_open.py:100 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
+| `open_store_connection` | brain/utils/sqlite_open.py:115 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
 
 ## File access: log files on disk
 

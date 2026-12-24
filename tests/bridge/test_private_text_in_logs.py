@@ -63,7 +63,7 @@ def test_the_error_of_a_damaged_memory_says_what_happened_without_its_text(perso
         read(persona)
     assert str(caught.value) == CLEAN
     assert caught.value.__context__ is None, "Python's own decode error holds the text"
-    assert SECRET not in "".join(traceback.format_exception(caught.value, capture_locals=False))
+    assert SECRET not in "".join(traceback.TracebackException.from_exception(caught.value, capture_locals=True).format())
 
 
 def test_a_failed_engine_start_names_what_failed_and_where_but_not_the_memory(persona: Path) -> None:
@@ -101,6 +101,10 @@ def test_every_connection_the_brain_opens_leaves_damaged_text_out() -> None:
         for node in ast.walk(ast.parse(source)):
             where = f"{path.relative_to(ROOT).as_posix()}:{getattr(node, 'lineno', 0)}"
             if isinstance(node, ast.ImportFrom) and node.module == "sqlite3" and any(a.name in ("connect", "*") for a in node.names):
+                missing.append(where)
+            if isinstance(node, ast.Import) and any(a.name == "sqlite3" and a.asname for a in node.names):
+                missing.append(where)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "sqlite3.Connection":
                 missing.append(where)
             if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("sqlite3.connect"):
                 if not any(k.arg == "factory" and ast.unparse(k.value) == "PrivateTextConnection" for k in node.keywords):

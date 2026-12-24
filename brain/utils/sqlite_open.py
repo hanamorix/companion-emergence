@@ -53,6 +53,7 @@ def _decode_text(raw: bytes) -> str:
         return str(raw, "utf-8")
     except UnicodeDecodeError:
         pass  # raised outside the handler: Python's own error holds the text too, and would be kept as the context
+    del raw  # a traceback that shows local variables would show it
     raise sqlite3.OperationalError("Could not decode to UTF-8 (text left out)")
 
 
