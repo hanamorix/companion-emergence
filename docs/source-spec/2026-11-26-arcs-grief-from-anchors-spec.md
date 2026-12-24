@@ -93,7 +93,7 @@ Note (not a decision): today's `all_members_lost` close (`not arc.members`) is l
 A memory made after an arc opened joins it when it has a strong stored connection to one of its members (`MEMBER_HEBBIAN_THRESHOLD`), read only through `HebbianView.weight` [D14, changed by #952]:
 - How new the memory is does not matter. Soul memories and memories under review stay out. The sweep used to borrow forgetting's exemption rule, whose 30-day grace is longer than an arc lives, so nothing could join.
 - Similar meaning does not count. The limit (cosine 0.6) was set for an earlier embedding model. With the current one every pair of memories measured scored above it, so each new memory would have joined every open arc.
-- A full arc (`MAX_ARC_MEMBERS`) takes a related memory only when it matters more than another related memory, which then goes. Otherwise the same memories would join and be evicted on every pass, and the arc would never close. Related memories never push out the memories a moment named; those carry no salience (0.0) and are evicted last, the oldest first.
+- A full arc (`MAX_ARC_MEMBERS`) takes a related memory only when it matters more than another related memory, which then goes. Otherwise the same memories would join and be evicted on every pass, and the arc would never close. Related memories never push out the memories a moment named; those carry no salience (0.0) and are evicted last, the oldest first. A memory that joined as a related one stays one, even when a later moment names it.
 
 Grief keeps `brain.grief.breadcrumb.write_breadcrumb` and adds no emotion representation [D15].
 
