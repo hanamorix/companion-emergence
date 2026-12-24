@@ -12,8 +12,9 @@ The kinds:
 * ``role_label_line``: a line starts with ``User:``, ``Human:`` or ``Assistant:`` (the provider's own pattern).
 * ``history_echo``: a line has the shape of a history line, ``<time> <who>: <text>``, with a name such a line can carry.
 
-Precision comes before recall: a code block, and anything the person's own message contains, is not looked at. A line that only
-starts with a name (``Mara: hello``) is dialogue, never a leak.
+Precision comes before recall: a code block, and anything the person's own message contains, is not looked at. A line that starts
+with any other name (``Mara: hello``) is dialogue and not counted. Two harmless replies are counted all the same: dialogue whose
+speaker is called ``User``, ``Human`` or ``Assistant``, and a reply that means to end in ``</s>`` (an answer about stop tokens).
 """
 
 from __future__ import annotations
@@ -73,7 +74,10 @@ def _tail_kinds(text: str, user_text: str) -> list[str]:
 
 
 def scaffold_kinds(persona_dir: Path, reply: str, *, user_text: str) -> list[str]:
-    """The kinds of leak ``reply`` shows, each at most once. Linear in the reply's length."""
+    """The kinds of leak ``reply`` shows, each at most once.
+
+    Linear in the reply's length, except that each label or history line is looked for in ``user_text``: a reply that quotes
+    many of the person's own such lines costs those lines times the length of the message."""
     lines = _outside_code_blocks(reply)
     text = "\n".join(lines)
     kinds = _tail_kinds(text, user_text)

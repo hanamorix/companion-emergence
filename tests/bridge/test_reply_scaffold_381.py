@@ -118,6 +118,15 @@ def test_a_reply_that_only_looks_like_scaffold_is_not_counted(persona_dir, store
     assert counted == {}
 
 
+def test_a_stop_token_the_person_wrote_themselves_is_not_counted(persona_dir, store, hebbian) -> None:
+    """The same reply counts after a message without the token, and not after one that has it."""
+    reply = _Provider("it ends in </s>")
+    _respond(persona_dir, store, hebbian, reply, message="what does </s> mean at the end?")
+    assert _kinds(persona_dir) == {}
+    _respond(persona_dir, store, hebbian, reply, message="how does a reply end?")
+    assert _kinds(persona_dir) == {"eos_tail": 1}
+
+
 @pytest.mark.parametrize("path", ["stream", "chat"])
 def test_health_counts_a_leak_on_both_reply_routes(persona_dir: Path, monkeypatch, path: str) -> None:
     """``WS /stream`` and ``POST /chat``: the stored reply keeps the leak and ``/health`` counts it."""
