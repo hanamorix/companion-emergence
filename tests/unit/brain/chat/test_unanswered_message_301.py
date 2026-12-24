@@ -194,6 +194,7 @@ def test_a_resend_with_the_same_file_answers_the_stored_line(persona: Path) -> N
     _send(persona, session, provider, "look", shared_files=shared)
     speakers = [speaker for speaker, _ in _rows(persona, session.session_id)]
     assert speakers == ["user", "assistant"]
+    assert provider.on_disk[0] == provider.on_disk[1] == _rows(persona, session.session_id)[:1]
     assert "seeds.txt" in _rows(persona, session.session_id)[0][1]
 
 
@@ -223,6 +224,7 @@ def test_repeating_the_last_reply_is_a_new_message(persona: Path) -> None:
     provider = _Recorder(persona, session.session_id)
     _send(persona, session, provider, "hello")
     _send(persona, session, provider, "reply 1")
+    assert provider.on_disk[1] == [("user", "hello"), ("assistant", "reply 1"), ("user", "reply 1")]
     assert _rows(persona, session.session_id)[1:] == [("assistant", "reply 1"), ("user", "reply 1"), ("assistant", "reply 2")]
 
 
@@ -278,8 +280,10 @@ def test_a_rollover_while_the_reply_is_on_its_way_keeps_message_and_reply_togeth
     def roll() -> None:
         successors.append(perform_rollover(persona, session.session_id, "nell", seed_mode="tiers_plus_tail"))
 
-    _send(persona, session, _Recorder(persona, session.session_id, during=roll), "I planted tulips")
+    rolling = _Recorder(persona, session.session_id, during=roll)
+    _send(persona, session, rolling, "I planted tulips")
     (successor,) = successors
+    assert rolling.on_disk[0][-1] == ("user", "I planted tulips"), "the rollover carried the message over"
     assert successor and _rows(persona, successor) == [
         ("user", "good morning"), ("assistant", "reply 1"), ("user", "I planted tulips"), ("assistant", "reply 1"),
     ]
@@ -303,7 +307,9 @@ def test_a_broken_last_seen_file_never_costs_the_reply(persona: Path, monkeypatc
 
     monkeypatch.setattr(presence_state, "record_inbound_turn", broken)
     session = create_session("nell")
-    result = _send(persona, session, _Recorder(persona, session.session_id), "hello")
+    provider = _Recorder(persona, session.session_id)
+    result = _send(persona, session, provider, "hello")
+    assert provider.on_disk == [[("user", "hello")]]
     assert result.metadata["persistence_ok"] is True and len(_rows(persona, session.session_id)) == 2
 
 
