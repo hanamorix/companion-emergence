@@ -221,9 +221,9 @@ def test_migrate_writes_reflex_arcs(
 
 def test_migrate_writes_emotion_vocabulary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: migrator writes emotion_vocabulary.json from OG memory
-    emotion references, with canonical entries for known nell_specific
-    and placeholders for any custom emotions."""
-    # Build a minimal OG source that references 1 nell_specific + 1 custom emotion.
+    emotion references, with canonical entries for the known personal
+    emotions and placeholders for any custom emotions."""
+    # Build a minimal OG source that references 1 canonical personal + 1 custom emotion.
     og = tmp_path / "og_data"
     og.mkdir()
     memories = [

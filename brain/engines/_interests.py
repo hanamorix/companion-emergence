@@ -8,6 +8,8 @@ inside research.py.
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -308,6 +310,100 @@ class InterestSet:
         return replace(self, interests=tuple(out))
 
 
+_KEYWORD_MAX = 5
+# Scripts written without spaces between words (Thai, Lao, Burmese, Khmer, Japanese kana, Chinese characters), and Korean,
+# which attaches its particles to the word. Their punctuation and digits are left out.
+_UNSPACED = (
+    r"\u0e01-\u0e3a\u0e40-\u0e4e"  # Thai
+    r"\u0e81-\u0ece\u0edc-\u0edf"  # Lao
+    r"\u1000-\u103f\u1050-\u108f\u109a-\u109f"  # Burmese
+    r"\u1780-\u17d3\u17dc\u17dd"  # Khmer
+    r"\u3005-\u3007\u3041-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f"  # kana and the kanji repeat mark
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"  # Chinese characters
+    r"\u1100-\u11ff\u3131-\u318e\uac00-\ud7a3"  # Korean
+)
+# Accents and vowel signs that belong to the letter before them (Hindi's are not word characters to `re`), and the two
+# zero-width joiners written inside Hindi and Persian words.
+_MARKS = "".join(c for c in map(chr, range(0x300, 0x10000)) if unicodedata.category(c).startswith("M")) + "\u200c\u200d"
+_LETTERS = rf"[^\W_{_UNSPACED}](?:[^\W_{_UNSPACED}]|[{_MARKS}])*"
+# A run of an unspaced script is one word, apart from any other letters it touches ("NASA" next to kana). Other words are
+# runs of letters and digits, split at hyphens but not at an inner apostrophe: the "s" of "maine's" or the "t" of "don't"
+# must not become a word of its own, which nearly any chat contains.
+_WORD = re.compile(rf"[{_UNSPACED}]+|{_LETTERS}(?:['\u2019]{_LETTERS})*")
+_UNSPACED_WORD = re.compile(rf"[{_UNSPACED}]+")
+
+# "don't", "we're", "I've", "they'll", "she'd", "I'm": function words, left out of derived keywords.
+_CONTRACTION_ENDINGS = ("n't", "'re", "'ve", "'ll", "'d", "'m")
+
+# Words a topic is phrased with that say nothing about what it is about, on top of the recall stopwords (articles,
+# pronouns, auxiliaries, prepositions, conjunctions). A keyword is matched against every new chat memory, so one of
+# these would bump its interest on nearly any conversation (#887 review): question words, place and time adverbs,
+# degree and quantity words, negation, and the light verbs topics are phrased with ("what happens when", "why we see").
+_TOPIC_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        "how", "when", "where", "why", "wherever", "whenever", "however",
+        "here", "there", "then", "now", "today", "ever", "never", "always", "often", "sometimes", "still", "again",
+        "once", "already", "soon", "later",
+        "more", "most", "less", "least", "much", "many", "few", "fewer", "lot", "lots", "very", "too", "also", "just",
+        "really", "quite", "rather", "even", "almost", "enough", "else", "instead", "not",
+        "thing", "things", "something", "anything", "everything", "nothing", "someone", "anyone", "everyone",
+        "way", "ways", "kind", "kinds", "sort", "one", "ones",
+        "like", "let", "get", "gets", "got", "getting", "make", "makes", "made", "making", "go", "goes", "went", "going",
+        "come", "comes", "came", "take", "takes", "took", "see", "sees", "saw", "seen",
+        "happen", "happens", "happened", "become", "becomes", "became", "seem", "seems", "use", "used", "using",
+    }
+)
+
+
+def text_words(text: str) -> tuple[str, ...]:
+    """A text's words, casefolded, in order: what `keyword_in_words` matches a keyword against."""
+    folded = unicodedata.normalize("NFC", text.casefold())  # one spelling for an accent typed as a separate character
+    return tuple(w.replace("\u2019", "'").removesuffix("'s") for w in _WORD.findall(folded))
+
+
+def _same_word(kw: str, word: str, *, plural: bool) -> bool:
+    if _UNSPACED_WORD.fullmatch(kw):
+        return kw in word  # no spaces mark where a word ends in these scripts, so anywhere in the run counts
+    return word == kw or (plural and word in (kw + "s", kw + "es"))
+
+
+def keyword_in_words(keyword: str, words: tuple[str, ...]) -> bool:
+    """True when ``keyword`` appears in ``words`` (from `text_words`) as whole words, its last word also as a plural.
+
+    Whole words, not a substring (#887 review): "star" must not hit inside "start". A keyword of several words
+    ("night sky") matches them in a row. The plural allowance is an "s"/"es" ending on the last word only. A keyword in a
+    script written without spaces matches anywhere inside a run of that script.
+    """
+    kw = text_words(keyword)
+    n = len(kw)
+    if not n:
+        return False
+    return any(
+        all(_same_word(k, words[i + j], plural=j == n - 1) for j, k in enumerate(kw)) for i in range(len(words) - n + 1)
+    )
+
+
+def derive_topic_keywords(topic: str) -> tuple[str, ...]:
+    """Keywords for an interest that was given none: the topic's content words, lowercased, in order, at most five.
+
+    Mechanical, no model call (#592). Without keywords the heartbeat's bump can never raise an interest's pull, so a
+    research tangent would sit at its seed pull, below the research threshold, for good. No length floor: the bump
+    matches whole words (`keyword_in_words`), so a short word ("sea") does not hit inside a longer one ("season").
+    """
+    from brain.memory.recall_stopwords import RECALL_STOPWORDS
+
+    out: list[str] = []
+    for word in text_words(topic):
+        if word in RECALL_STOPWORDS or word in _TOPIC_FUNCTION_WORDS or word in out:
+            continue
+        if len(word) == 1 or word.endswith(_CONTRACTION_ENDINGS):
+            continue
+        out.append(word)
+        if len(out) == _KEYWORD_MAX:
+            break
+    return tuple(out)
+
+
 def spawn_interest(
     interests: InterestSet,
     *,
@@ -339,7 +435,7 @@ def spawn_interest(
         topic=topic.strip(),
         pull_score=pull_threshold - 1.0,
         scope="either",
-        related_keywords=tuple(k.strip() for k in keywords if k.strip())[:5],
+        related_keywords=tuple(k.strip() for k in keywords if k.strip())[:_KEYWORD_MAX] or derive_topic_keywords(topic),
         notes=why.strip()[:280],
         first_seen=now, last_fed=now, last_researched_at=None,
         feed_count=0, source_types=(origin,), status="active", origin=origin,

@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: From the app's About panel, or the release you installed (e.g. v0.0.39).
+      description: The "Brain build" line under Updates in the app's Connection panel, what `nell --version` prints, or the release you installed (e.g. v0.0.39).
       placeholder: v0.0.39
     validations:
       required: true

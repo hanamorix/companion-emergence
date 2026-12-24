@@ -70,9 +70,7 @@ from brain.emotion import (
     engine_files,
     engine_rebuild,
     nudge_scale_fix,
-    persona_loader,
     vocabulary,
-    vocabulary_file,
 )
 from brain.emotion.engine_files import VocabularyHalfLives
 from brain.emotion.engine_utils import (
@@ -179,12 +177,16 @@ class HookOutcome:
     traceback); `file` is the file a queue append that RETURNED False was appending to (the append swallows its own error
     and says only "False"; the cause is in the engine's own log line, which can be throttled). Neither takes part in
     equality, so two outcomes are equal when `queued` and `failure` are.
+
+    `dropped_names` is how many of the change's names the name check discarded (a count, never a name; #426). It takes no part in
+    equality either, and is 0 after a swallowed failure: then the whole change is lost and `failure` says so.
     """
 
     queued: bool
     failure: type[BaseException] | None = None
     error: BaseException | None = field(default=None, compare=False)
     file: Path | None = field(default=None, compare=False)
+    dropped_names: int = field(default=0, compare=False)
 
 
 def _never_raises(hook: Callable[..., Any]) -> Callable[..., Any]:
@@ -197,8 +199,8 @@ def _never_raises(hook: Callable[..., Any]) -> Callable[..., Any]:
     bug in the hook: one error line with the traceback, every time.
 
     The guard returns what the hook returned, and after a swallowed failure a `HookOutcome(False, <the class of the
-    outcome above>, <the exception>)`: `LockTimeoutError`, `OSError` or `Exception`. Only `fold_change` has a caller that reads it
-    (`reconcile_self_read`); the other three hooks and the extractor's call ignore it.
+    outcome above>, <the exception>)`: `LockTimeoutError`, `OSError` or `Exception`. Only `fold_change` has callers that read
+    its outcome: `reconcile_self_read`, and the extractor for `dropped_names`. The other three hooks' callers ignore it.
     """
 
     @functools.wraps(hook)
@@ -253,7 +255,6 @@ class EmotionEngine:
         self._failure_logged_days: dict[str, str | None] = {}  # failure kind -> the local day it was last logged for (once per active day, per kind)
         self._last_queue_key: object = _UNSET  # the queue file's stat key as this instance's last clean drain left it
         self._warned_names: set[str] = set()  # unregistered emotion names `read()` already named, once per name
-        self._refresh_logged: set[str] = set()  # distinct refresh failures `read()` already logged
         self._batch = threading.local()  # `events` is a list while this thread is inside `batch()`, else absent or None
 
     # --- hooks the memory store and the extractor call ------------------------------------------------
@@ -312,15 +313,17 @@ class EmotionEngine:
         Names go through `vocabulary_access.names_used`: in the bridge a name she does not have is added as a placeholder entry and
         folded; with no bridge (a command process) it is dropped. A change left with no name is dropped whole: `HookOutcome(False)`, nothing failed. A queue append
         that returned False is `HookOutcome(False, OSError, file=<the queue file>)` (the append logged why). A failure the
-        guard swallows is its outcome, carrying the exception itself. The kindled-facing tool (`reconcile_self_read`) reads this; the extractor's call ignores it.
+        guard swallows is its outcome, carrying the exception itself. The kindled-facing tool (`reconcile_self_read`) reads this; the
+        extractor reads only `dropped_names`.
         """
-        amounts = resolve_emotions(emotions, signed=True, check=self.persona_dir)
+        dropped: list[str] = []
+        amounts = resolve_emotions(emotions, signed=True, check=self.persona_dir, dropped=dropped)
         if not amounts:  # an empty change folds nothing
-            return HookOutcome(False)
+            return HookOutcome(False, dropped_names=len(dropped))
         queued = self._queue(Event(kind="change", at=at if at is not None else self._now(), emotions=amounts, source=source))
         if queued:
-            return HookOutcome(True)
-        return HookOutcome(False, OSError, file=engine_files.queue_path(self.persona_dir))
+            return HookOutcome(True, dropped_names=len(dropped))
+        return HookOutcome(False, OSError, file=engine_files.queue_path(self.persona_dir), dropped_names=len(dropped))
 
     @_never_raises
     def on_memory_shown(self, memory: Memory, at: datetime | None) -> None:
@@ -823,14 +826,13 @@ class EmotionEngine:
         """Each present emotion's `Reading(short, long, difference, shift)`; `{}` when nothing can be read.
 
         Present: its long average has weight. Only names in the vocabulary registry appear (an unregistered name is logged
-        once per name per engine instance; the stored state keeps it, and registering it later makes it appear). `difference`
-        is `short - long`. The shift is worked out from the snapshot and the start gate once per state load and kept with the
+        once per name per engine instance; the stored state keeps it, and registering it later makes it appear). The registry
+        follows her vocabulary file, so a name another process adds there is seen. `difference` is `short - long`. The shift is worked out from the snapshot and the start gate once per state load and kept with the
         cached state. Empty while the state is missing or unreadable, while a catch-up failed (the flag), and when the read
         itself fails. A state loaded from a backup copy is read as it is (its values are older). Never writes, never recovers,
         never takes the lock.
         """
         try:
-            self._refresh_vocabulary()
             if self._catch_up_failed:
                 return {}
             loaded = self._state_cache.get()
@@ -856,23 +858,6 @@ class EmotionEngine:
         except Exception:
             warn_throttled(logger, f"engine:read:{self.persona_dir}", "emotion engine: read() failed; nothing is returned")
             return {}
-
-    def _refresh_vocabulary(self) -> None:
-        """Ask the persona loader to re-read the vocabulary file if another process changed it, so a word registered there is seen.
-
-        Its own `try`: a refresh that raises, takes another argument list, or does not exist yet is logged (once per distinct
-        failure) and `read()` goes on with the registry as it is, never with `{}`.
-        """
-        refresh = getattr(persona_loader, "refresh_if_changed", None)
-        if refresh is None:
-            return
-        try:
-            refresh(vocabulary_file.vocabulary_path(self.persona_dir))
-        except Exception as exc:
-            failure = f"{type(exc).__name__}: {exc}"
-            if failure not in self._refresh_logged:
-                self._refresh_logged.add(failure)
-                logger.warning("emotion engine: the vocabulary refresh failed (%s); read() goes on with the registry as it is", failure, exc_info=True)
 
     def status(self) -> EngineStatus:
         """`EngineStatus(caught_up, reset_at)`: False while the state is a backup copy or a catch-up failed, `reset_at` from the state.

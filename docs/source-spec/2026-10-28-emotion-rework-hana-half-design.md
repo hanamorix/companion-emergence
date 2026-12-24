@@ -122,7 +122,7 @@ The design is in `2026-11-07-emotion-rework-b1-writers-design.md`. Names used el
 2. **Row updates:** emotion backfill writes via `store.update(..., emotions=…)` (`ingest/emotion_backfill.py:479`), which a create-hook won't see. Decide whether backfilled emotions fold in.
 3. **`update_baseline`:** also drives the chat-activity baseline (`supervisor.py:1941-1944`), so C can't just delete it.
 4. **Interior-continuity block:** gets digests (≤400 chars each) instead of full monologues after the switch. Agree it, since the prompt is his.
-5. **Vocabulary freshness:** the engine's read call should call `refresh_if_changed`.
+5. **Vocabulary freshness:** done another way. `vocabulary.get` follows her vocabulary file, so the engine's read needs no refresh call; the unused hook was removed (#784).
 6. **Spelling pooling:** a one-line `canonical_name` key in `aggregate_state` (his file, deleted in C) would flip A1's spelling pin before C. Optional.
 7. **Simplification:** the new nudge scale starts exactly at the switch-over time (B1 is gated on the switch), so "record when the new nudge scale started" can reuse the switch-over time. No extra field.
 

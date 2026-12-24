@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { startBrainLogin, submitBrainLoginCode, cancelBrainLogin } from "../../appConfig";
+import { ExternalLink } from "../ExternalLink";
 
 type Phase = "idle" | "starting" | "await-code" | "verifying" | "error";
 
@@ -15,8 +16,8 @@ interface Props {
  * calls. Optional; the brain works fine without it.
  *
  * The spawned `claude auth login` process opens the browser itself, so
- * this component never opens anything — it just displays the returned
- * URL as a clickable fallback link in case the browser didn't pop.
+ * this component never opens anything on its own — it just displays the
+ * returned URL, as a link and as text, in case the browser didn't pop.
  */
 export function BrainLoginPrompt({ onAuthorized, onDismiss }: Props) {
   const [phase, setPhase] = useState<Phase>("idle");
@@ -81,11 +82,7 @@ export function BrainLoginPrompt({ onAuthorized, onDismiss }: Props) {
       </span>
       {phase === "await-code" && (
         <>
-          {url && (
-            <a href={url} target="_blank" rel="noreferrer">
-              Open sign-in page
-            </a>
-          )}
+          {url && <ExternalLink href={url}>Open sign-in page</ExternalLink>}
           <label htmlFor="brain-login-code">Paste the code from the page here:</label>
           <input id="brain-login-code" value={code} onChange={(e) => setCode(e.target.value)} />
         </>
