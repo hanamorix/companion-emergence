@@ -127,8 +127,8 @@ def _add_or_rebuild(
     try:
         return add()
     except OSError as exc:
-        # Only the rename that puts the finished zip in place names two files. The zip has passed its checks by then: it is no
-        # reason to make it new, and the next run tries what failed.
+        # Only the rename that puts the finished zip in place names two files. No damage was found up to then: a failed rename is
+        # no reason to make the zip new, and the next run tries what failed.
         if exc.filename2 is not None:
             raise
         found = stat_path(zip_path)
