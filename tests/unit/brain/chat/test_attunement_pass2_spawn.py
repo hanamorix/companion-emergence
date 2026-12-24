@@ -116,6 +116,7 @@ def test_attunement_spawn_called_from_tool_loop(tmp_path: Path):
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
         finally:
             store.close()

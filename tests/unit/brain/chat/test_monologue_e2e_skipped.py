@@ -41,6 +41,7 @@ def test_trivial_turn_no_monologue(tmp_path: Path):
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
         assert resp.content == "hi back"
 
