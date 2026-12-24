@@ -25,7 +25,7 @@ from pathlib import Path
 
 from brain.bridge.chat import ChatMessage
 from brain.bridge.provider import LLMProvider
-from brain.chat import say_vs_do
+from brain.chat import reply_scaffold, say_vs_do
 from brain.chat.budget import apply_budget
 from brain.chat.prompt import (
     _load_user_name,
@@ -400,6 +400,12 @@ def _respond_inner(
         user_ts=turn_ts,
     )
     session.append_turn(outgoing_user_text, content)
+    # #381: count prompt scaffolding in the model's own text (the blocking providers cut a role label out of `content`).
+    reply_scaffold.record(
+        persona_dir,
+        content if response.uncut_content is None else response.uncut_content,
+        user_text=outgoing_user_text,
+    )
 
     duration_ms = int((time.monotonic() - t0) * 1000)
 

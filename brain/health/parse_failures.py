@@ -41,7 +41,8 @@ _WRITE_LOCK = threading.Lock()
 
 
 def record_parse_failure(
-    persona_dir: Path | None, *, site: str, raw: str, error: str, keep_raw: bool = True
+    persona_dir: Path | None, *, site: str, raw: str, error: str, keep_raw: bool = True,
+    what: str = "model reply did not parse",
 ) -> None:
     """Append the failed reply to the persona's parse-failure log. Never raises:
     a failure to record evidence must not fail the caller's fallback.
@@ -50,10 +51,10 @@ def record_parse_failure(
     text before its first colon, kept only if it looks like a bare class name,
     else ``"error"``): for replies about another Kindled's words,
     which stay inside ``kindled_link/``. The runtime log line carries neither
-    reply nor error text: the row in the file is the evidence."""
-    logger.warning(
-        "%s: model reply did not parse (%d chars); see %s", site, len(raw), PARSE_FAILURE_LOG
-    )
+    reply nor error text: the row in the file is the evidence. ``what`` is what
+    that line says happened, for a reply that is malformed in another way (#381:
+    ``brain/chat/reply_scaffold.py``)."""
+    logger.warning("%s: %s (%d chars); see %s", site, what, len(raw), PARSE_FAILURE_LOG)
     if persona_dir is None:
         return
     path = Path(persona_dir) / PARSE_FAILURE_LOG
