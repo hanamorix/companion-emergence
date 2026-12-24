@@ -238,6 +238,10 @@ def test_the_event_and_the_arc_carry_the_cut_title(persona: Path) -> None:
     _pass(persona, [_Moment("one\ntwo " * 40, ("m1",))])
     (arc,), (event,) = _open(persona), _events(persona, "arc_opened")
     assert arc.title == event["title"] and arc.title.startswith("one two one") and len(arc.title) <= 60
+    from brain.narrative_memory.tool import list_open_arcs, recall_arc
+
+    assert [a["title"] for a in list_open_arcs(persona_dir=persona)["open"]] == [arc.title]
+    assert arc.title in json.dumps(recall_arc(query=arc.id, persona_dir=persona), ensure_ascii=False)
 
 
 # --- weight, closing and grief ------------------------------------------------------------------
@@ -363,3 +367,18 @@ def test_a_pass_that_failed_after_closing_an_arc_grieves_it_once(persona: Path, 
     assert state.open == {}
     assert [(a.max_member_emotion_normalised, a.dominant_non_grief_emotion) for a in state.recently_closed] == [(0.8, ("love", 8.0))]
     assert _pass(persona, lived=300.0)["closed"] == 0 and _grief(persona) == ["arc_close"]
+
+
+def test_the_forgotten_memories_are_read_once_a_pass_however_many_arcs_are_open(
+    persona: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file grows for ever, and since #676 every open arc is weighed at every pass."""
+    from brain.forgetting import graveyard
+
+    MemoryStore(persona / "memories.db").close()
+    reads: list[Path] = []
+    real = graveyard.read_all
+    monkeypatch.setattr(graveyard, "read_all", lambda directory: reads.append(directory) or real(directory))
+    _pass(persona, [_Moment(f"title {i}", (f"m{i}",), ref=f"dreams.log.jsonl:{i}") for i in range(5)])
+    assert len(load_or_recover(persona).open) == 5
+    assert reads == [persona]

@@ -309,6 +309,8 @@ def run_pass(
         except Exception:  # noqa: BLE001
             _LOG.warning("narrative_memory: memories.db cannot be opened; no arc closes this pass", exc_info=True)
 
+    # Read once: the file only grows, and every open arc is weighed below. None when it cannot be read.
+    grave_by_id: dict[Any, dict] | None = None
     if store_for_grief is not None and state.open:
         try:
             from brain.forgetting import graveyard as _grave
@@ -367,7 +369,7 @@ def run_pass(
                 continue
 
             closed = _replace(
-                _weighed(arc, store=store_for_grief, persona_dir=persona_dir),
+                _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id),
                 state="closed",
                 closed_at_iso=_now_iso(),
                 lived_age_at_close=lived_age_now,
@@ -410,7 +412,9 @@ def run_pass(
         # Felt time and forgetting read it from the saved state between passes.
         if store_for_grief is not None:
             for arc_id, arc in state.open.items():
-                state.open[arc_id] = _weighed(arc, store=store_for_grief, persona_dir=persona_dir)
+                state.open[arc_id] = _weighed(
+                    arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id
+                )
     finally:
         if store_for_grief is not None:
             store_for_grief.close()
@@ -447,11 +451,13 @@ def run_pass(
     return aggregate  # type: ignore[return-value]
 
 
-def _weighed(arc: Arc, *, store: Any, persona_dir: Path) -> Arc:
+def _weighed(arc: Arc, *, store: Any, persona_dir: Path, grave_by_id: dict[Any, dict] | None) -> Arc:
     """The arc with its members' strongest feeling as its weight. When that cannot be read, the arc keeps the weight it
     has: one damaged member must not fail every pass."""
     try:
-        strongest, dominant = _compute_arc_close_emotion_inputs(arc=arc, store=store, persona_dir=persona_dir)
+        strongest, dominant = _compute_arc_close_emotion_inputs(
+            arc=arc, store=store, persona_dir=persona_dir, grave_by_id=grave_by_id
+        )
     except Exception:  # noqa: BLE001
         _LOG.exception("narrative_memory: cannot read what arc_id=%s feels; it keeps its weight", arc.id)
         return arc
@@ -463,8 +469,11 @@ def _compute_arc_close_emotion_inputs(
     arc: Arc,
     store: Any,
     persona_dir: Path,
+    grave_by_id: dict[Any, dict] | None = None,
 ) -> tuple[float, tuple[str, float] | None]:
     """Compute the strongest emotional signal across an arc's members.
+
+    `grave_by_id` is the graveyard by memory id when the caller has read it; None reads it here.
 
     For each member: if a live MemoryStore record exists, use its raw [0, 10]
     emotion values directly. Otherwise, fall back to the graveyard entry's
@@ -487,8 +496,9 @@ def _compute_arc_close_emotion_inputs(
     from brain.forgetting import graveyard as _grave
 
     live_engine = engine.engine_for(persona_dir)
-    grave_entries = _grave.read_all(persona_dir)
-    grave_by_id = {e.get("memory_id"): e for e in grave_entries}
+    # The forgotten memories are read once a pass: `run_pass` hands them in, so weighing another open arc reads no file.
+    if grave_by_id is None:
+        grave_by_id = {e.get("memory_id"): e for e in _grave.read_all(persona_dir)}
 
     best_emotion_value = 0.0
     best_named: tuple[str, float] | None = None
