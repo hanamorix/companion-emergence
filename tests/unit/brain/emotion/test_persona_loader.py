@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -133,6 +134,24 @@ def test_load_per_entry_failure_skips_only_bad_entry(tmp_path: Path, caplog):
         assert any("test_bad_entry" in r.message for r in caplog.records)
     finally:
         _cleanup_emotion("test_good_entry")
+
+
+@pytest.mark.parametrize("is_owner", [True, False])
+def test_the_retired_category_of_an_older_file_reads_as_persona_extension_and_the_file_is_left_alone(tmp_path: Path, is_owner: bool):
+    """#739: an older persona file may carry the category `nell_specific`. It is no category of the framework any more, so the entry
+    registers as a `persona_extension`; the load writes nothing for it, so an older brain still reads the file as it was."""
+    path = tmp_path / "emotion_vocabulary.json"
+    entry = {"name": "old_word", "description": "an older entry", "category": "nell_specific", "decay_half_life_days": 5.0, "intensity_clamp": 10.0}
+    path.write_text(json.dumps({"version": 1, "emotions": [entry]}), encoding="utf-8")
+    before = path.read_bytes()
+    vocabulary.set_bridge_owner(is_owner)  # the autouse registry fixture puts the flag back
+
+    load_persona_vocabulary(path, read_only=not is_owner)
+
+    assert vocabulary.get("old_word") == vocabulary.Emotion("old_word", "an older entry", "persona_extension", 5.0)
+    assert vocabulary.by_category("persona_extension") == [vocabulary.get("old_word")]
+    assert "nell_specific" not in get_args(vocabulary.EmotionCategory)
+    assert path.read_bytes() == before
 
 
 # ---- Health T10: json_io HEAL wiring ----
