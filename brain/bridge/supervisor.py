@@ -3598,7 +3598,8 @@ def _read_recent_crystallizations(persona_dir: Path, days: int) -> list[dict]:
             store.close()
     except Exception:
         warn_throttled(
-            logger, "supervisor:recent_crystallizations", "supervisor voice reflection: recent crystallizations read failed; using none"
+            logger, "supervisor:recent_crystallizations", "supervisor voice reflection: recent crystallizations read failed; using none",
+            exc_message=False,  # the rows are private text
         )
         return []
 
@@ -3631,7 +3632,10 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
         finally:
             store.close()
     except Exception:
-        warn_throttled(logger, "supervisor:recent_dreams", "supervisor voice reflection: recent dreams read failed; using none")
+        warn_throttled(
+            logger, "supervisor:recent_dreams", "supervisor voice reflection: recent dreams read failed; using none",
+            exc_message=False,  # the rows are private text
+        )
         return []
 
 

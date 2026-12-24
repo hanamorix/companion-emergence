@@ -216,7 +216,7 @@ def test_a_block_that_cannot_be_read_is_left_out_and_warned_about_once(
             return
         for block, heading in expected.items():
             found = _warnings(caplog, block)
-            if len(found) != 1 or not found[0].exc_info:
+            if len(found) != 1 or "Traceback" not in found[0].getMessage():
                 problems.append(f"{block}: {len(found)} warning(s) over two turns, wanted one with its traceback")
             if heading and heading not in healthy:
                 problems.append(f"{block}: {heading!r} is missing from the healthy prompt, so its absence proves nothing")
@@ -276,4 +276,24 @@ def test_an_unreadable_journal_is_not_reported_as_an_empty_week(
     assert not [t for t in turns if "── recent journal" in t or "no journal entries" in t]
     assert all("── recent growth" in t for t in turns)
     found = _warnings(caplog, "recent journal")
-    assert len(found) == 1 and found[0].exc_info
+    assert len(found) == 1 and "Traceback" in found[0].getMessage()
+
+
+def test_a_badly_encoded_row_does_not_put_its_text_in_the_log(
+    template: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SQLite quotes the column's text in its error for a row that is not UTF-8."""
+    monkeypatch.setattr(log_throttle, "_last", {})
+    bad = "CAST('a secret line' || x'ff' AS TEXT)"
+    _sql("memories.db", f"UPDATE memories SET content = {bad} WHERE memory_type = 'journal_entry'")(template)
+    _sql("crystallizations.db", f"UPDATE crystallizations SET moment = {bad}")(template)
+
+    with caplog.at_level(logging.DEBUG):
+        turns = [assemble(template), assemble(template)]  # the second failure logs at DEBUG
+
+    assert not [t for t in turns if "── recent journal" in t or "soul:\n" in t]
+    for block in ("recent journal", "soul highlights"):
+        (found,) = _warnings(caplog, block)
+        assert "OperationalError" in found.getMessage()
+        assert "store.py" in found.getMessage()  # where it failed
+    assert "secret line" not in caplog.text

@@ -51,6 +51,29 @@ def test_the_warning_carries_the_active_traceback(caplog):
     assert rec.exc_info and rec.exc_info[0] is RuntimeError
 
 
+def test_exc_message_false_keeps_the_places_and_types_of_the_chain_but_no_message(caplog):
+    texts = ["private text", "private wrapper"]  # not on the raise lines: a traceback quotes those
+
+    def inner():
+        raise ValueError(texts[0])
+
+    with caplog.at_level(logging.DEBUG, logger=LOG.name):
+        for _ in range(2):  # the second one logs at DEBUG
+            try:
+                try:
+                    inner()
+                except ValueError as exc:
+                    exc.add_note("private note")
+                    raise RuntimeError(texts[1]) from exc
+            except RuntimeError:
+                log_throttle.warn_throttled(LOG, "k", "thing %s failed", "x", exc_message=False)
+    assert _levels(caplog) == [logging.WARNING, logging.DEBUG]
+    assert "private" not in caplog.text
+    text = caplog.records[0].getMessage()
+    assert text.startswith("thing x failed\n") and "in inner" in text
+    assert text.index("\nValueError") < text.index("\nRuntimeError")
+
+
 def test_count_throttled_counts_every_firing_and_logs_loudly_once_per_interval(monkeypatch, caplog):
     # #368: a routine cap/gate firing is counted every time; the loud line
     # (at the caller's level, no traceback) carries the running count.

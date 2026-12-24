@@ -63,8 +63,11 @@ log = logging.getLogger(__name__)
 
 def _note_failure(block: str) -> None:
     """#428: a block that fails is left out of the turn; say so in the log, with the traceback.
-    Prompt assembly runs every turn, so the warning is throttled per block."""
-    warn_throttled(log, f"prompt_block:{block}", "prompt assembly: %s failed; left out of this turn", block)
+    Prompt assembly runs every turn, so the warning is throttled per block. The blocks read private
+    text, so the exception's own message stays out of the log."""
+    warn_throttled(
+        log, f"prompt_block:{block}", "prompt assembly: %s failed; left out of this turn", block, exc_message=False
+    )
 
 
 # Direct-address framing — keeps the LLM speaking *to* the user rather than
