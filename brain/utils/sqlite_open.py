@@ -72,7 +72,8 @@ Accepted edges of change recording (#838 step 21, P4):
 - A connection that began without recording stays so until it closes.
 - A cleared log keeps its size on disk; SQLite reuses the freed pages.
 - [B41, S191] moving a damaged log aside does not move the handle of a process that already has it attached: that process's
-  later changes are logged in the moved file, and a restore can lose them without a word (`_attach_log` says when).
+  later changes are logged in the moved file, and a replay does not have them; what the replaced file still shows of them is
+  found before the restore and offered (`_attach_log`, B65).
 - A log that another process locks after the open, or that is damaged past the pages an open reads, fails the data write that
   meets it (spec 8.4: a connection that records never changes a row without its log row).
 
@@ -1031,11 +1032,13 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
                 # Accepted edge (spec 8.4, build answer B41): another process that still holds the old log goes on writing into
                 # the moved file and cannot notice. It takes damage to the log at a place that that other process's writes do
                 # not touch, and then damage to the database before a good copy that holds those writes is made; the gap comes
-                # again after every copy for as long as the old connection writes. A repair then undoes that process's changes
-                # since the last good copy, without a word when, counting from the copy, it never made two changes in a row
-                # before or between the app's and made at most one at the end, or, however many it made at the end, when the
-                # damaged database's counter cannot be read; otherwise the replay says that changes are missing (8.7). One
-                # failing disk can damage both files. Nothing is built for it.
+                # again after every copy for as long as the old connection writes. The replay does not see that process's
+                # changes when, counting from the copy, it never made two in a row before or between the app's and made at most
+                # one at the end, or, however many it made at the end, when the damaged database's counter cannot be read;
+                # otherwise it says that changes are missing (8.7). The comparison before a restore finds the memories and links
+                # among them that the replaced file still holds, and the add-back offers them (B65); a change of a memory that
+                # both files hold, a deletion and a change of weight stay lost. One failing disk can damage both files. Nothing
+                # more is built for it.
                 logger.warning("the change log %s is damaged (%s); setting it aside", log_path, exc)
                 try:
                     set_change_log_aside(db_path, db_path.parent, _filename_safe_timestamp(datetime.now(UTC)))
@@ -1073,7 +1076,8 @@ def _start_change_recording(
     The open never fails because of the log (#838 build answer B17): after the usual lock wait it goes on without recording,
     whatever the fault. While changes are made without a log row, a damaged database can be restored only from its last good
     copy, with no replay in full, so everything since that copy is at risk; and if the unrecorded changes are the last ones made
-    and the damaged file's counter cannot be read, the replay leaves them out unseen (two failures lining up, S42, accepted)."""
+    and the damaged file's counter cannot be read, the replay leaves them out (two failures lining up, S42, accepted); what the
+    replaced file still holds of them the comparison before a restore finds (8.7, B65)."""
     try:
         # reads the schema, so a file that is no database, or one held against readers, fails here
         conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_RECORDING_MARK} (x)")
@@ -1427,9 +1431,11 @@ def _finding(database: int, log: int | None, copy: int | None) -> str | None:
     leave the log unreadable. Nothing is built for it.
 
     Accepted edge (#838 B42 case 4, S196): after a step back to a version of the app without the change log, what that
-    version wrote moves neither the counter nor the log, so nothing is seen here and no copy is made due. Real damage after the
-    upgrade and before the first copy then loses what the older version wrote (the damaged file is kept 14 days), and the
-    repair's report calls it a full restore."""
+    version wrote moves neither the counter nor the log, so nothing is seen here and no copy is made due. When real damage comes
+    after the upgrade and before the first copy, the comparison before the restore finds the memories and links that the older
+    version made and the damaged file still shows, and offers them (B65). Lost stay, with the damaged file kept 14 days: its
+    changes of memories both files hold, its deletions, its changes of link weights, the links when ``hebbian.db`` itself is
+    damaged, the tuning results in other tables of ``memories.db`` and what stood in a part that cannot be read."""
     if log is not None and log > database:
         return "log_ahead"
     if copy is not None and database < copy:
