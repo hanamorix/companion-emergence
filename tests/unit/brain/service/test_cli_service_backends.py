@@ -6,6 +6,8 @@ name that differs between the handler and a backend fails here. These run on eve
 
 from __future__ import annotations
 
+import ntpath
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -75,7 +77,10 @@ def test_windows_doctor_looks_for_claude_where_the_task_will(
     claude.write_text("", encoding="utf-8")
     claude.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path / "shell-only"))
-    paths = {"machine": str(tmp_path / "system"), "user": str(bin_dir)}
+    # As Windows writes it, with a variable to expand. ntpath's expandvars is what runs on Windows.
+    monkeypatch.setenv("CE_TEST_ROOT", str(tmp_path))
+    monkeypatch.setattr(os.path, "expandvars", ntpath.expandvars)
+    paths = {"machine": str(tmp_path / "system"), "user": "%CE_TEST_ROOT%" + os.sep + "user-bin"}
 
     class Key(str):
         def __enter__(self):
@@ -122,3 +127,78 @@ def test_invalid_persona_name_is_one_error_line_for_every_action(
             if rc != 1 or not one_line or out or calls:
                 failures.append(f"{label}: rc={rc} out={out!r} err={err!r} calls={calls}")
     assert not failures, failures
+
+
+def test_task_path_skips_registry_values_that_are_not_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Key(str):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    for odd in (None, ["a", "b"], 7):
+        values = {"machine": odd, "user": "user-path"}
+        monkeypatch.setitem(
+            sys.modules,
+            "winreg",
+            SimpleNamespace(
+                HKEY_LOCAL_MACHINE="machine",
+                HKEY_CURRENT_USER="user",
+                OpenKey=lambda root, _sub_key: Key(root),
+                QueryValueEx=lambda key, _name, values=values: (values[key], 1),
+            ),
+        )
+        assert windows_service.task_path() == "user-path", odd
+
+
+def test_windows_uninstall_does_not_claim_success_when_the_task_is_still_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listed = '"\\CompanionEmergence-nell","N/A","Ready"\r\n'
+    other = '"\\SomethingElse","N/A","Ready"\r\n'
+    # case -> (query of the task, listing of all tasks, is it gone?)
+    cases = {
+        "still registered": ((0, ""), (0, listed), False),
+        "listed although its own query fails": ((1, ""), (0, listed), False),
+        "cannot be checked": ((1, ""), (1, ""), False),
+        "already gone": ((1, ""), (0, other), True),
+    }
+    failures: list[str] = []
+    for case, (query, listing, gone) in cases.items():
+        config, _calls = _backend(monkeypatch, tmp_path / case.replace(" ", "-"), "win32")
+        config.parent.mkdir(parents=True)
+        config.write_text("installed", encoding="utf-8")
+
+        def schtasks(args: list[str], query=query, listing=listing) -> subprocess.CompletedProcess[str]:
+            code, out = (1, "") if args[0] == "/Delete" else query if "/TN" in args else listing
+            return subprocess.CompletedProcess(args, code, out, "ERROR: Access is denied." if code else "")
+
+        monkeypatch.setattr(windows_service, "run_schtasks", schtasks)
+        rc = cli.main(["service", "uninstall", "--persona", "nell"])
+        out, err = capsys.readouterr()
+        if gone:
+            ok = rc == 0 and not config.exists()
+        else:
+            ok = rc == 1 and config.exists() and "uninstalled" not in out and "Access is denied" in err
+        if not ok:
+            failures.append(f"{case}: rc={rc} exists={config.exists()} out={out!r} err={err!r}")
+    assert not failures, failures
+
+
+def test_linux_uninstall_says_when_systemctl_could_not_stop_the_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    config, _calls = _backend(monkeypatch, tmp_path, "linux")
+    config.parent.mkdir(parents=True)
+    config.write_text("installed", encoding="utf-8")
+    monkeypatch.setattr(
+        systemd, "run_systemctl", lambda args: subprocess.CompletedProcess(args, 1, "", "Failed to connect to bus")
+    )
+
+    assert cli.main(["service", "uninstall", "--persona", "nell"]) == 0
+
+    # A logged warning: the CLI prints it on stderr as one line (brain/cli_logging.py).
+    assert "Failed to connect to bus" in caplog.text
+    assert "systemctl --user stop companion-emergence-nell.service" in caplog.text
+    assert not config.exists()

@@ -382,9 +382,18 @@ def start_service(*, persona: str) -> subprocess.CompletedProcess[str]:
 def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     """Disable + stop the unit, remove its file unless requested."""
     paths = paths_for_persona(persona)
-    # ``disable --now`` covers stop + disable in one call. Ignore
-    # failure here so a half-broken state can still be cleaned up.
-    run_systemctl(["disable", "--now", paths.unit_name])
+    # ``disable --now`` covers stop + disable in one call. A failure does not
+    # stop the removal, so a half-broken state can still be cleaned up.
+    disabled = run_systemctl(["disable", "--now", paths.unit_name])
+    if disabled.returncode != 0 and paths.unit_path.exists():
+        # #924: e.g. no user bus (su, some SSH logins). The service may still be running.
+        logger.warning(
+            "systemctl could not stop or disable %s (%s); if it is still running, stop it with: "
+            "systemctl --user stop %s",
+            paths.unit_name,
+            disabled.stderr.strip(),
+            paths.unit_name,
+        )
 
     if not keep_config and paths.unit_path.exists():
         paths.unit_path.unlink()

@@ -556,7 +556,19 @@ def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     paths = paths_for_persona(persona)
     # #456 (C54): no /End here. The CLI stops a running bridge first through its own request and watcher; /End is only
     # the kill path's step after an ignored hard exit (it would cut in-flight work).
-    run_schtasks(["/Delete", "/TN", paths.task_name, "/F"])
+    deleted = run_schtasks(["/Delete", "/TN", paths.task_name, "/F"])
+    listing = run_schtasks(["/Query", "/FO", "CSV", "/NH"]) if deleted.returncode != 0 else None
+    # A failed query of one task reads the same whether it is missing or refused (and its text is translated), so
+    # only a full list that answers and does not have the task shows it is gone (#924).
+    if listing is not None and (
+        run_schtasks(["/Query", "/TN", paths.task_name]).returncode == 0
+        or listing.returncode != 0
+        or f'"\\{paths.task_name}"'.casefold() in (listing.stdout or "").casefold()
+    ):
+        raise WindowsServiceCommandError(
+            f"{_format_schtasks_error('/Delete', deleted)}; the task is still registered, or that could not be "
+            "checked, so nothing was removed"
+        )
     if not keep_config and paths.xml_path.exists():
         paths.xml_path.unlink()
     return paths.xml_path
@@ -605,9 +617,11 @@ def task_path() -> str:
     ):
         try:
             with winreg.OpenKey(root, sub_key) as key:
-                parts.append(winreg.QueryValueEx(key, "Path")[0])
+                value = winreg.QueryValueEx(key, "Path")[0]
         except OSError:  # no such value: an account with no Path of its own
-            pass
+            continue
+        if isinstance(value, str):  # a registry value can be of any type
+            parts.append(value)
     return os.pathsep.join(parts)
 
 
