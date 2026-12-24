@@ -80,7 +80,7 @@ def run_pass(
       1. Load state from disk
       2. Anchor sweep — open new arcs / extend existing arcs
       3. Candidate sweep — apply is_candidate against each open arc
-      4. Member-cap enforcement — evict lowest-salience past MAX_ARC_MEMBERS
+      4. Member-cap enforcement — past MAX_ARC_MEMBERS evict related memories first, a moment's own last
       5. Close sweep — staleness + all-members-lost
       6. Persist state.json + publish event_bus aggregate
 
@@ -138,10 +138,7 @@ def run_pass(
             untitled += 1
         elif target_arc_id is None:
             arc_id = _make_arc_id(anchor.ref, anchor.ts_iso)
-            # Seed-member salience defaults to 0.0 because the seed memory
-            # hasn't been independently scored at anchor-fire time. Cap
-            # eviction can promote it on subsequent passes once its salience
-            # is computed naturally via the candidate-sweep path.
+            # A moment's own memories are never scored: 0.0 marks them, and the member cap evicts them last (#952).
             seed_members: list[ArcMember] = []
             for sid in anchor.seed_memory_ids:
                 seed_members.append(
@@ -241,9 +238,12 @@ def run_pass(
                 continue
             sal = salience_score(memory, ctx=None)
             over = len(arc.members) - dev_constants.MAX_ARC_MEMBERS
-            if over >= 0 and sal <= sorted(m.salience_at_join for m in arc.members)[over]:
-                # The cap below would evict it at once, and the next pass add it again: such an arc never closes (#952).
-                continue
+            if over >= 0:
+                # No room: it must outrank a related member that stays, or the cap below evicts one of them and the next
+                # pass adds it again. Such an arc never closes (#952).
+                related = sorted(m.salience_at_join for m in arc.members if m.salience_at_join > 0.0)
+                if over >= len(related) or sal <= related[over]:
+                    continue
             new_member = ArcMember(
                 memory_id=memory.id,
                 joined_at_iso=_now_iso(),
@@ -272,8 +272,8 @@ def run_pass(
     for arc_id, arc in list(state.open.items()):
         if len(arc.members) <= dev_constants.MAX_ARC_MEMBERS:
             continue
-        # Sort by salience ascending; drop lowest until at cap
-        sorted_members = sorted(arc.members, key=lambda m: m.salience_at_join)
+        # Related memories go first, the lowest salience before the rest; a moment's own memories (0.0) last, oldest first.
+        sorted_members = sorted(arc.members, key=lambda m: m.salience_at_join or math.inf)
         evictions = len(arc.members) - dev_constants.MAX_ARC_MEMBERS
         evicted = sorted_members[:evictions]
         kept = sorted(sorted_members[evictions:], key=lambda m: m.joined_at_iso)

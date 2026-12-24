@@ -461,7 +461,7 @@ HORIZON_IMPORTANCE_GAIN = 52.0
 
 # --- narrative memory arcs (moved here, #531) --------------------------------
 # `brain.narrative_memory.policy` (spec §2): an arc closes when its last extension was this many lived-hours ago,
-# and keeps at most this many members (the lowest-salience members are evicted past it).
+# and keeps at most this many members (past it related memories are evicted first, the lowest salience before the rest).
 ARC_STALE_LIVED_HOURS: float = 72.0
 MAX_ARC_MEMBERS: int = 50
 # The longest title an arc opened from a moment gets (`arc_title`, #676): a longer label is cut at a word and ends in an ellipsis.
