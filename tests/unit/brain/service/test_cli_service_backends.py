@@ -96,3 +96,29 @@ def test_windows_doctor_looks_for_claude_where_the_task_will(
 
     line = next(ln for ln in capsys.readouterr().out.splitlines() if "claude_cli" in ln)
     assert line.startswith("ok") and str(bin_dir) in line, line
+
+
+def test_invalid_persona_name_is_one_error_line_for_every_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failures: list[str] = []
+    for platform in BACKENDS:
+        _config, calls = _backend(monkeypatch, tmp_path / platform, platform)
+        nell = tmp_path / platform / "nell"
+        nell.parent.mkdir(parents=True, exist_ok=True)
+        nell.write_text("#!/bin/sh\n", encoding="utf-8")
+        nell.chmod(0o755)
+        calls.clear()
+        for action in (["install"], ["install", "--dry-run"], ["uninstall"], ["status"]):
+            extra = ["--nell-path", str(nell)] if action[0] == "install" else []
+            label = f"{platform} {' '.join(action)}"
+            try:
+                rc = cli.main(["service", *action, "--persona", "bad name!", *extra])
+            except ValueError as exc:
+                failures.append(f"{label}: traceback {exc}")
+                continue
+            out, err = capsys.readouterr()
+            one_line = err.startswith(f"service {action[0]}: invalid persona name") and err.count("\n") == 1
+            if rc != 1 or not one_line or out or calls:
+                failures.append(f"{label}: rc={rc} out={out!r} err={err!r} calls={calls}")
+    assert not failures, failures

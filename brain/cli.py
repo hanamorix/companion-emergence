@@ -317,6 +317,18 @@ def _service_backend(action: str):
         return None
 
 
+def _service_persona_refused(action: str, persona: str) -> bool:
+    """Print one error line for a persona name the service commands cannot use (#924)."""
+    from brain.paths import validate_persona_name
+
+    try:
+        validate_persona_name(persona)
+    except ValueError as exc:
+        print(f"service {action}: {exc}", file=sys.stderr)
+        return True
+    return False
+
+
 def _service_backend_errors(backend: object) -> tuple[type[BaseException], ...]:
     """Return the backend's configuration/command exception types."""
     names = (
@@ -438,7 +450,7 @@ def _service_doctor_handler(args: argparse.Namespace) -> int:
 def _service_install_handler(args: argparse.Namespace) -> int:
     """Install/bootstrap the OS service for one persona."""
     backend = _service_backend("install")
-    if backend is None:
+    if backend is None or _service_persona_refused("install", args.persona):
         return 1
 
     # #456 (C58 d): on a terminal, an install over a running bridge first stops it through the stop watcher.
@@ -484,7 +496,7 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
     offer on a terminal); without a terminal, a bridge still stopping after --timeout leaves the service installed.
     """
     backend = _service_backend("uninstall")
-    if backend is None:
+    if backend is None or _service_persona_refused("uninstall", args.persona):
         return 1
 
     from brain.bridge import daemon as _daemon
@@ -507,7 +519,7 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
 def _service_status_handler(args: argparse.Namespace) -> int:
     """Print service status without changing service state."""
     backend = _service_backend("status")
-    if backend is None:
+    if backend is None or _service_persona_refused("status", args.persona):
         return 1
 
     try:
