@@ -159,7 +159,10 @@ def _status_handler(args: argparse.Namespace) -> int:
     persona_dir = get_persona_dir(args.persona)
     persona_exists = persona_dir.exists()
 
+    from brain import build_identity
+
     print(f"companion-emergence {__version__}")
+    print(f"build: {build_identity.current()}")
     print(f"home: {get_home()}")
     print(f"persona: {args.persona}")
     print(f"persona_dir: {persona_dir}")
@@ -186,6 +189,8 @@ def _status_handler(args: argparse.Namespace) -> int:
         print("memories_active: missing")
 
     _print_bridge_status(state, persona_dir)
+    for at, build in build_identity.recent_starts(persona_dir, 3):
+        print(f"bridge_start: {at} {build}")
     return 0
 
 
@@ -3049,6 +3054,18 @@ def _model_clear_tier_handler(args: argparse.Namespace) -> int:
     return 0
 
 
+class _VersionAction(argparse.Action):
+    """`nell --version`. Stdout stays the one line it has always been, because copies of `scripts/update.sh` already out
+    there check it word for word; the build (#594) goes to stderr."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from brain import build_identity
+
+        print(f"companion-emergence {__version__}")
+        print(f"build: {build_identity.current()}", file=sys.stderr)
+        parser.exit()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Construct the top-level argparse parser with all subcommands."""
     parser = argparse.ArgumentParser(
@@ -3057,8 +3074,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--version",
-        action="version",
-        version=f"companion-emergence {__version__}",
+        action=_VersionAction,
+        nargs=0,
+        help="show the version (and, on stderr, the build) and exit",
     )
     subparsers = parser.add_subparsers(dest="command", title="subcommands")
 

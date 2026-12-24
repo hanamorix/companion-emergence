@@ -10,6 +10,7 @@ import { RestartBridgeButton } from "./RestartBridgeButton";
 import { ModelPicker } from "./ModelPicker";
 import {
   MODEL_UNCHECKED_MESSAGE,
+  modelDefaultRejectedMessage,
   modelFallbackMessage,
   modelRejectedNowMessage,
   modelUnsupportedMessage,
@@ -25,6 +26,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { errString } from "../../lib/errString";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { BrainUpdateRow } from "./BrainUpdateRow";
+import { ExternalLink } from "../ExternalLink";
 
 const RELEASES_URL = "https://github.com/hanamorix/companion-emergence/releases";
 
@@ -108,6 +110,8 @@ export function ConnectionPanel({
     guardTimerRef.current = null;
     guardRef.current = null;
     setPendingNotice(false);
+    // The pick stands in for the polled model only while a poll may predate it; after that the bridge is right.
+    setLocalModel(null);
   };
   useEffect(() => {
     const g = guardRef.current;
@@ -129,18 +133,25 @@ export function ConnectionPanel({
   // Models the Claude CLI rejected while in use (the bridge drops a record when the model changes or a
   // clean reply arrives). A record for the model the user has since replaced is stale until the next poll.
   // `model_fallbacks` says which jobs run their shipped default now because of it; a record with no fallback
-  // names the shipped default itself, which keeps failing until Claude Code is updated.
+  // names the shipped default itself, which keeps failing until Claude Code is updated. `failing_jobs` says which
+  // jobs that leaves with nothing to run (#539); an older bridge sends no such field.
+  // A job whose default was rejected too did not get anywhere by falling back, so nothing says that it did.
+  const stuck = new Set((state?.model_rejections ?? []).flatMap((rec) => rec.failing_jobs ?? []));
   const rejectionLines = (state?.model_rejections ?? []).flatMap((rec) => {
+    // Jobs that cannot run are said first, whatever else is true of the record.
+    if (rec.failing_jobs?.length) return [modelDefaultRejectedMessage(rec.model, rec.failing_jobs)];
     const jobs = fallbacks.filter((f) => f.configured === rec.model);
-    const chosen = rec.model === displayModel || jobs.some((f) => f.job === "interactive-chat");
+    const moved = jobs.filter((f) => !stuck.has(f.job));
+    if (jobs.length > 0 && moved.length === 0) return [];
+    const chosen = rec.model === displayModel || moved.some((f) => f.job === "interactive-chat");
     if (rec.model !== displayModel && rec.model === conn?.model && localModel !== null) return [];
-    return [modelRejectedNowMessage(rec.model, chosen, jobs.length > 0)];
+    return [modelRejectedNowMessage(rec.model, chosen, moved.length > 0)];
   });
   // #446: a hand-edited unsupported `model` value (Sonnet runs instead). Hidden at once after the user applies a
   // model here; the bridge's next poll then reports null.
   const unsupportedModel = localModel === null ? (state?.model_unsupported ?? null) : null;
   const unsupportedLine = unsupportedModel ? modelUnsupportedMessage(unsupportedModel) : null;
-  const fallbackLines = fallbacks.map(modelFallbackMessage);
+  const fallbackLines = fallbacks.filter((f) => !stuck.has(f.job)).map(modelFallbackMessage);
   // The picker is for a Claude persona only (another provider runs its own model), and only once the model is known.
   const claudePersona = conn?.provider === "claude-cli";
   const pickerChoice =
@@ -637,17 +648,7 @@ function UpdateSection({
             >
               Auto-update is only available for the AppImage build.
             </div>
-            <a
-              href={RELEASES_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{
-                fontSize: 11,
-                color: "var(--accent)",
-              }}
-            >
-              Visit releases page
-            </a>
+            <ExternalLink href={RELEASES_URL}>Visit releases page</ExternalLink>
           </>
         ) : (
           <button

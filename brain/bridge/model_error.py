@@ -162,10 +162,16 @@ def note_failure(detail: str) -> None:
                 model_tier,  # function-scoped: model_tier imports this module only inside functions
             )
 
+            stuck = ", ".join(
+                f"{job} (`nell model set <model>`)"
+                if job == model_tier.TIER_INTERACTIVE_CHAT
+                else f"{job} (`nell model set-tier {job} <model>`)"
+                for job in model_tier.jobs_on_default(model)
+            )
             consequence = (
-                "It is the shipped default of some jobs, which keep failing until the Claude CLI is updated or "
-                "the model setting is changed."
-                if model_tier.is_shipped_default(model)
+                "It is the shipped default of these jobs, which fail until the Claude CLI is updated or another "
+                f"model is set: {stuck}."
+                if stuck
                 else "Jobs set to it now run their shipped default until the model setting is changed."
             )
             log.warning(

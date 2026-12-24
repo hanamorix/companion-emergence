@@ -446,12 +446,13 @@ def test_voice_reflection_defers_when_chat_active(tmp_path):
 
     cli_throttle.mark_interactive_active()
 
-    run_voice_reflection_tick(
-        tmp_path,
-        provider=provider,
-        crystallizations=[],
-        dreams=[],
-        companion_name="Nell",
-    )
+    with pytest.raises(cli_throttle.ThrottleDeferred):  # #849: tells the supervisor this was not a run
+        run_voice_reflection_tick(
+            tmp_path,
+            provider=provider,
+            crystallizations=[],
+            dreams=[],
+            companion_name="Nell",
+        )
 
     assert provider.call_count == 0, "provider.complete must not be called while chat is active"

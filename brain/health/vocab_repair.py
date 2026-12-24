@@ -56,6 +56,7 @@ class RepairReport:
     described: int      # number of placeholder descriptions replaced
     status: str         # "complete" | "skipped"
     completed_at: str   # ISO timestamp
+    refused: bool = False  # #849: descriptions are wanted, but the background slot was refused before any call
 
 
 # ---------------------------------------------------------------------------
@@ -219,11 +220,13 @@ def run_vocab_repair(
                 "vocab_repair: Step 2 description derivation failed (kept placeholders): %s", exc
             )
 
-    return _write_and_return(
+    report = _write_and_return(
         persona_dir,
         repaired=prior_repaired + repaired,
-        described=prior_described + described,
+        described=prior_described + (described or 0),
     )
+    report.refused = described is None
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -304,10 +307,11 @@ def _describe_stubs(
     stub_names: list[str],
     store: MemoryStore,
     provider: LLMProvider,
-) -> int:
+) -> int | None:
     """Call provider in batches to derive descriptions; write them through `vocabulary_file.replace_fields`.
 
-    Returns the number of descriptions successfully replaced. A batch's descriptions that could not be written raise OSError
+    Returns the number of descriptions successfully replaced, or None when the background slot was refused before the first
+    batch, so nothing was asked. A batch's descriptions that could not be written raise OSError
     (the caller keeps the placeholders and the next start retries).
     """
     described = 0
@@ -342,6 +346,8 @@ def _describe_stubs(
                     "vocab_repair: throttle slot unavailable — "
                     "deferring remaining batches; Step 1 already landed"
                 )
+                if batch_start == 0:
+                    return None
                 break
 
             try:

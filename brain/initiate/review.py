@@ -60,6 +60,7 @@ from brain.initiate.reflection import (
 from brain.initiate.resonance import run_resonance_tick
 from brain.initiate.schemas import AuditRow, InitiateCandidate, make_audit_id
 from brain.initiate.user_pattern import UserPresence
+from brain.initiate.voice_edit import whole_lines, why_not_applicable, without_blank_edges
 from brain.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -258,8 +259,16 @@ def _process_one_candidate(
             final_reasoning = f"blocked_by_gate: {reason}"
 
     diff_payload: str | None = None
-    if candidate.kind == "voice_edit_proposal" and candidate.proposal:
-        diff_payload = candidate.proposal.get("diff", "") or None
+    old_text: str | None = None
+    new_text: str | None = None
+    if candidate.kind == "voice_edit_proposal":
+        diff = proposal.get("diff")
+        diff_payload = diff if isinstance(diff, str) and diff else None
+        old_text, new_text = proposal.get("old_text"), proposal.get("new_text")
+        # A missing or malformed text is never guessed at: "" and None are what `why_not_applicable` refuses.
+        old_text = without_blank_edges(old_text) if isinstance(old_text, str) else ""
+        new_text = without_blank_edges(new_text) if isinstance(new_text, str) else None
+        old_text, new_text = whole_lines(old_text, new_text, diff_payload, current_voice)
 
     row = AuditRow(
         audit_id=audit_id,
@@ -273,6 +282,8 @@ def _process_one_candidate(
         gate_check=gate_check,
         delivery=None,
         diff=diff_payload,
+        old_text=old_text,
+        new_text=new_text,
     )
     append_audit_row(persona_dir, row)
 
@@ -302,6 +313,11 @@ def _process_one_candidate(
                 timestamp=now.isoformat(),
                 kind=candidate.kind,
                 diff=diff_payload,
+                old_text=old_text,
+                new_text=new_text,
+                cannot_apply=(
+                    why_not_applicable(row, current_voice) if candidate.kind == "voice_edit_proposal" else None
+                ),
             )
         except Exception:
             logger.exception(

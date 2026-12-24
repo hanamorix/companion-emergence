@@ -51,10 +51,11 @@ def test_tool_loop_captures_record_monologue_args(tmp_path: Path):
         resp, invocations = run_tool_loop(
             messages=[ChatMessage(role="user", content="how is Loopy?")],
             provider=provider,
-            tools=build_tools_list(),
+            tools=build_tools_list("Nell"),
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
         assert resp.content == "hello back"
 
@@ -105,10 +106,11 @@ def test_tool_loop_rejects_malformed_record_monologue(tmp_path: Path):
         resp, invocations = run_tool_loop(
             messages=[ChatMessage(role="user", content="hi")],
             provider=provider,
-            tools=build_tools_list(),
+            tools=build_tools_list("Nell"),
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
         # Reply ships normally.
         assert resp.content == "ok"
