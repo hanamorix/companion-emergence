@@ -1297,19 +1297,18 @@ _DAMAGED_VALUES = [
 ]
 
 
-@pytest.mark.parametrize("copy", ["copy", "no-copy", "copy-damaged-too"])
+@pytest.mark.large_grid(reason="A-59: each column of the memories with the row in the hourly copy and without it", ids=48)
+@pytest.mark.parametrize("copy", ["copy", "no-copy"])
 @pytest.mark.parametrize(
     ("column", "bad", "filled"), _DAMAGED_VALUES, ids=[f"{c}-{i}" for i, (c, _, _) in enumerate(_DAMAGED_VALUES)]
 )
 def test_a_damaged_value_is_taken_from_the_copy_or_filled_in(tmp_path, column, bad, filled, copy):
     path = _three(tmp_path)
     original = _row(path, "b")
-    if copy != "no-copy":
+    if copy == "copy":
         shutil.copy(path, sqlite_open.database_copy_path(path))
         # the same row is the one with the same id, never the one with the same row number
         _run(sqlite_open.database_copy_path(path), "UPDATE memories SET rowid = 100 - rowid")
-    if copy == "copy-damaged-too":
-        _spoil(sqlite_open.database_copy_path(path), "memories", f"UPDATE memories SET {column} = ? WHERE id = 'b'", (bad,))
     _spoil(path, "memories", f"UPDATE memories SET {column} = ? WHERE id = 'b'", (bad,))
     _bad_index(path, "idx_memories_domain")
 
@@ -1389,6 +1388,7 @@ def test_two_rows_of_the_search_index_under_one_number_are_both_kept(tmp_path):
 
 
 def test_two_damaged_values_of_one_row_cost_no_memory(tmp_path):
+    """The copy's own value is damaged too for one of them: it is not taken."""
     path = _three(tmp_path)
     shutil.copy(path, sqlite_open.database_copy_path(path))
     _spoil(sqlite_open.database_copy_path(path), "memories", "UPDATE memories SET importance = NULL")
