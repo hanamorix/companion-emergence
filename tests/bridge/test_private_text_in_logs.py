@@ -98,8 +98,9 @@ def test_every_connection_the_brain_opens_leaves_damaged_text_out() -> None:
         source = path.read_text(encoding="utf-8")
         if "sqlite3" not in source:
             continue
+        name = path.relative_to(ROOT).as_posix()  # once per file: per node it was most of the test's time
         for node in ast.walk(ast.parse(source)):
-            where = f"{path.relative_to(ROOT).as_posix()}:{getattr(node, 'lineno', 0)}"
+            where = f"{name}:{getattr(node, 'lineno', 0)}"
             if isinstance(node, ast.ImportFrom) and node.module == "sqlite3" and any(a.name in ("connect", "*") for a in node.names):
                 missing.append(where)
             if isinstance(node, ast.Import) and any(a.name == "sqlite3" and a.asname for a in node.names):
