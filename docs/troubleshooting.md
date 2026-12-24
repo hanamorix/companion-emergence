@@ -63,7 +63,7 @@ Key files to look at:
 - `<persona>/dreams.log.jsonl` — every dream (offline reflection)
 - `<persona>/soul_audit.jsonl` — soul-review decisions (kept forever)
 - `bridge-<persona>.log` — bridge daemon stdout / stderr (in the log dir above)
-- `cli.log` — the details behind the `WARNING: …` and `ERROR: …` lines a `nell` command prints in a terminal, tracebacks included (in the log dir above). The terminal shows one line per warning. When the file passes 5 MB it is compressed to `cli.log.1.gz`, and three of those are kept. Two things don't go here: what a running bridge logs (that is in `runtime-<persona>.log`) and a command that stopped on an unexpected error (next line)
+- `cli.log` — the details behind the `WARNING: …` and `ERROR: …` lines a `nell` command prints in a terminal, tracebacks included (in the log dir above). The terminal shows one line per warning, and names this file after the first. When the file passes 5 MB it is compressed to `cli.log.1.gz`, and three of those are kept. Two things don't go here: what a running bridge logs (that is in `runtime-<persona>.log`) and a command that stopped on an unexpected error (next line)
 - `cli-crash.log` — the traceback of a `nell` command that stopped on an unexpected error (in the log dir above)
 
 ## Memories forgotten before the #362 fix

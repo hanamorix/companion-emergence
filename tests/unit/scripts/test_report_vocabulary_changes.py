@@ -430,6 +430,28 @@ def test_a_second_signal_cannot_interrupt_the_clean_up(mod, tmp_path, monkeypatc
     assert [signal.getsignal(s) for s in wanted] == before
 
 
+def test_a_first_signal_cannot_interrupt_the_clean_up_either(mod, tmp_path, monkeypatch, capsys):
+    path = _outside(tmp_path, monkeypatch, [_entry("plainname", "d", 3.0)])
+    scratch = _scratch(tmp_path, monkeypatch)
+    wanted = [signal.SIGTERM, signal.SIGINT]
+    before = [signal.getsignal(s) for s in wanted]
+    real_reload = mod.vocabulary_file.reload_entries
+    during_clean_up: list = []
+
+    def reload_entries(*args):
+        if list(scratch.iterdir()):  # the clean-up's first steps, the copy still there
+            during_clean_up[:] = [signal.getsignal(s) for s in wanted]
+        return real_reload(*args)
+
+    monkeypatch.setattr(mod.vocabulary_file, "reload_entries", reload_entries)
+
+    assert mod.main([str(path)]) == 0
+
+    assert during_clean_up == [signal.SIG_IGN, signal.SIG_IGN]
+    assert not list(scratch.iterdir())
+    assert [signal.getsignal(s) for s in wanted] == before
+
+
 def test_a_file_without_read_permission_is_left_out_and_said_so(mod, tmp_path, monkeypatch, capsys, register_feelings):
     path = _persona(tmp_path, monkeypatch, register_feelings)
     (path.parent / "state").mkdir()
