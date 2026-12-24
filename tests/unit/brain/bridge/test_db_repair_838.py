@@ -174,6 +174,7 @@ def test_a_damaged_pair_is_restored_from_its_copies_and_started(persona, starts,
     record = json.loads((persona / RECORD).read_text(encoding="utf-8"))
     restored = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "database_restored"}
     assert set(restored) == set(PAIR) and all(record[name]["copied_at"] in restored[name] for name in PAIR)
+    assert all("recorded after it were made again" in text and "not in it" not in text for text in restored.values())
     _assert_restored(persona)
 
 
@@ -195,7 +196,10 @@ def test_another_database_is_restored_alone(persona, starts, _no_real_stop, name
         assert conn.execute("SELECT x FROM t").fetchall() == [("old",)]
     assert [kept.read_bytes() for kept in _kept(persona, name)] == [GARBAGE]
     assert _note(persona) is None and len(starts) == 1
-    assert [r["file"] for r in _rows(persona) if r["action"] == "database_restored"] == [name]
+    ((named, detail),) = [(r["file"], r["detail"]) for r in _rows(persona) if r["action"] == "database_restored"]
+    (kept,) = _kept(persona, name)
+    assert named == name and "what was written after that time is not in it" in detail
+    assert f"the damaged file is kept at {kept.relative_to(persona).as_posix()} until " in detail
 
 
 def _edit_record(persona: Path, field: str) -> None:
