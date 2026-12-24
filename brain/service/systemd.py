@@ -171,11 +171,13 @@ def _refusal(persona: str, reason: str) -> str:
         f"{reason}, so the systemd service was not installed. "
         "Install the .deb package to run the brain as a background service"
     )
-    if not broken:
+    if not paths.unit_path.exists():
         return f"{message}; with the AppImage, the app starts the brain itself when you open it"
+    if not broken:
+        return f"{message}. The installed service was left as it was"
     return (
         f"{message}. The service installed earlier also points into a temporary folder, and while it is "
-        "installed the app cannot start the brain. Remove it with: "
+        "installed the app may not be able to start the brain. Remove it with: "
         f"systemctl --user disable --now {paths.unit_name}; "
         f'rm "{paths.unit_path}"; systemctl --user daemon-reload'
     )

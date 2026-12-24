@@ -115,11 +115,28 @@ def test_refusal_names_an_installed_unit_that_points_into_a_mount(
     assert rc == 1
     # The app starts through the installed unit only, so "the app starts the brain itself" would be false here.
     assert "starts the brain itself" not in err
-    assert "cannot start the brain" in err
+    assert "may not be able to start the brain" in err
     assert "systemctl --user disable --now companion-emergence-nell.service" in err
     assert f'rm "{unit}"' in err and "systemctl --user daemon-reload" in err
     assert unit.read_text(encoding="utf-8") == broken
     assert calls == []
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_refusal_promises_the_app_starts_the_brain_only_with_no_unit(
+    tmp_path: Path, linux, capsys: pytest.CaptureFixture[str], installed: bool
+) -> None:
+    unit, _calls = linux
+    if installed:  # stable but gone: the app still starts it only through systemd
+        unit.write_text('ExecStart="/usr/lib/Companion Emergence/nell" supervisor run\n', encoding="utf-8")
+    else:
+        unit.unlink()
+
+    assert _install("--nell-path", str(_nell(tmp_path / ".mount_CompAb12"))) == 1
+
+    err = capsys.readouterr().err
+    assert ("starts the brain itself" in err) is not installed
+    assert ("The installed service was left as it was" in err) is installed
 
 
 @pytest.mark.parametrize("by_path_lookup", [False, True])
