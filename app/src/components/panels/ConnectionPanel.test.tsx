@@ -528,6 +528,19 @@ describe("ConnectionPanel — rejected and unchecked models (#440)", () => {
     expect(line.textContent).not.toContain("—");
   });
 
+  it("names the jobs a rejected default leaves unable to run (#539)", () => {
+    render(
+      <ConnectionPanel
+        state={effective({
+          model_rejections: [{ ...rec("claude-sonnet-5"), failing_jobs: ["interactive-chat"] }],
+        })}
+        persona="test"
+      />,
+    );
+    expect(screen.getByText(/the default for chat, so it can't run/)).toHaveTextContent("nell model set <model>");
+    expect(screen.queryByText(/which is the default model/)).not.toBeInTheDocument();
+  });
+
   it("shows nothing when there are no rejections (or the field is missing)", () => {
     const { rerender } = render(<ConnectionPanel state={sonnetState({ model_rejections: [] })} persona="test" />);
     expect(screen.queryByText(/Claude rejected/)).not.toBeInTheDocument();

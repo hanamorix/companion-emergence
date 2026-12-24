@@ -179,10 +179,11 @@ export interface PersonaState {
    *  Optional so older bridge builds without the field degrade gracefully. */
   provider_auth_expired?: boolean;
   /** Models the Claude CLI rejected (unknown, or not available to this account) among the models the jobs are
-   *  CONFIGURED with (not the ones they run now); [] when none. The connection panel shows a line for each (#440);
-   *  the bridge drops a record when the model changes or a clean reply arrives for it.
+   *  configured with or run now; [] when none. The connection panel shows a line for each (#440);
+   *  the bridge drops a record when the model changes or a clean reply arrives for it. `failing_jobs` names the
+   *  jobs whose shipped default is the rejected model, so they cannot run (#539).
    *  Optional so older bridge builds degrade gracefully. */
-  model_rejections?: Array<{ model: string; since: string; last_at: string; count: number }>;
+  model_rejections?: Array<{ model: string; since: string; last_at: string; count: number; failing_jobs?: string[] }>;
   /** The chat model setting in the install's settings file that the app does not support (the bridge runs the
    *  shipped default instead), shown cut and cleaned; null when the setting is supported (or the provider ignores
    *  it). The panel shows a plain line (#446). Optional so older bridge builds degrade gracefully. */

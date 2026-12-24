@@ -95,6 +95,37 @@ export function modelRejectedNowMessage(model: string, chosen: boolean, jobsOnDe
   );
 }
 
+/**
+ * The line for a rejected model that is the shipped default of `jobs` (the bridge's `failing_jobs`, never empty):
+ * which jobs cannot run, and how to get them running again (#539).
+ */
+export function modelDefaultRejectedMessage(model: string, jobs: string[]): string {
+  const chat = jobs.includes("interactive-chat");
+  const others = jobs.filter((j) => j !== "interactive-chat");
+  const named = others.map((j) => j.replace(/-/g, " "));
+  const listed =
+    named.length === 0
+      ? ""
+      : named.length === 1
+        ? `the ${named[0]} job`
+        : `the ${named.slice(0, -1).join(", ")} and ${named[named.length - 1]} jobs`;
+  const who = [chat ? "chat" : "", listed].filter(Boolean).join(" and ");
+
+  const commands: string[] = [];
+  if (chat) commands.push("`nell model set <model>`" + (others.length ? " for chat" : ""));
+  if (others.length === 1) {
+    commands.push(`\`nell model set-tier ${others[0]} <model>\`` + (chat ? " for the other" : ""));
+  } else if (others.length > 1) {
+    commands.push(`\`nell model set-tier <job> <model>\` (write the job with dashes, like ${others[0]})`);
+  }
+  const each = others.length > 1 ? " for each" : "";
+
+  return (
+    `Claude rejected the model "${shortenModelId(model)}", the default for ${who}, so ${jobs.length > 1 ? "they" : "it"} can't run. ` +
+    `Update Claude Code, or set another model${each} with ${commands.join(" and ")}.`
+  );
+}
+
 /** One job that now runs its shipped default because the model it is set to was rejected (from the bridge). */
 export interface ModelFallbackInfo {
   job: string;

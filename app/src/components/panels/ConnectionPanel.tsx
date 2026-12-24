@@ -10,6 +10,7 @@ import { RestartBridgeButton } from "./RestartBridgeButton";
 import { ModelPicker } from "./ModelPicker";
 import {
   MODEL_UNCHECKED_MESSAGE,
+  modelDefaultRejectedMessage,
   modelFallbackMessage,
   modelRejectedNowMessage,
   modelUnsupportedMessage,
@@ -127,11 +128,13 @@ export function ConnectionPanel({
   // Models the Claude CLI rejected while in use (the bridge drops a record when the model changes or a
   // clean reply arrives). A record for the model the user has since replaced is stale until the next poll.
   // `model_fallbacks` says which jobs run their shipped default now because of it; a record with no fallback
-  // names the shipped default itself, which keeps failing until Claude Code is updated.
+  // names the shipped default itself, which keeps failing until Claude Code is updated. `failing_jobs` says which
+  // jobs that leaves with nothing to run (#539); an older bridge sends no such field.
   const rejectionLines = (state?.model_rejections ?? []).flatMap((rec) => {
     const jobs = fallbacks.filter((f) => f.configured === rec.model);
     const chosen = rec.model === displayModel || jobs.some((f) => f.job === "interactive-chat");
     if (rec.model !== displayModel && rec.model === conn?.model && localModel !== null) return [];
+    if (rec.failing_jobs?.length) return [modelDefaultRejectedMessage(rec.model, rec.failing_jobs)];
     return [modelRejectedNowMessage(rec.model, chosen, jobs.length > 0)];
   });
   // #446: a hand-edited unsupported `model` value (Sonnet runs instead). Hidden at once after the user applies a

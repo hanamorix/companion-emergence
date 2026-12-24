@@ -5,6 +5,7 @@ import {
   modelRejectionMessage,
   modelUnsupportedMessage,
   modelFallbackMessage,
+  modelDefaultRejectedMessage,
   modelRejectedNowMessage,
 } from "./friendlyChatError";
 
@@ -101,6 +102,21 @@ describe("friendlyChatError", () => {
       "keep failing until Claude Code is updated or the model setting is changed.",
     );
     expect(modelRejectedNowMessage("claude-sonnet-5", true, false)).not.toContain("default model instead");
+  });
+
+  it("names the jobs a rejected default leaves unable to run, and the command for each kind (#539)", () => {
+    expect(modelDefaultRejectedMessage("claude-sonnet-5", ["interactive-chat"])).toBe(
+      'Claude rejected the model "claude-sonnet-5", the default for chat, so it can\'t run. Update Claude Code, or set another model with `nell model set <model>`.',
+    );
+    expect(modelDefaultRejectedMessage("haiku", ["compaction"])).toBe(
+      'Claude rejected the model "haiku", the default for the compaction job, so it can\'t run. Update Claude Code, or set another model with `nell model set-tier compaction <model>`.',
+    );
+    expect(modelDefaultRejectedMessage("claude-sonnet-5", ["interactive-chat", "background-generative"])).toBe(
+      'Claude rejected the model "claude-sonnet-5", the default for chat and the background generative job, so they can\'t run. Update Claude Code, or set another model with `nell model set <model>` for chat and `nell model set-tier background-generative <model>` for the other.',
+    );
+    expect(modelDefaultRejectedMessage("haiku", ["background-classifier", "compaction", "attunement-detector"])).toBe(
+      'Claude rejected the model "haiku", the default for the background classifier, compaction and attunement detector jobs, so they can\'t run. Update Claude Code, or set another model for each with `nell model set-tier <job> <model>` (write the job with dashes, like background-classifier).',
+    );
   });
 
   it("words the unsupported-model setting plainly, naming the value and Sonnet, without an em-dash", () => {
