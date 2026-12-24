@@ -85,6 +85,7 @@ def _outcome(read, path: Path, **kw) -> object:
         return (type(exc).__name__, str(exc).replace(str(path.parent), "<folder>"))
 
 
+@pytest.mark.large_grid(reason="B70: each policy takes its own way for a missing file and for an unreadable one", ids=16)
 @pytest.mark.parametrize("state", ["missing", "unreadable"])
 @pytest.mark.parametrize("kind", list(_READS))
 def test_a_file_that_is_not_damaged_reads_in_a_dry_run_as_in_the_real_run(kind: str, state: str, tmp_path: Path) -> None:
