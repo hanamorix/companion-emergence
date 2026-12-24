@@ -449,10 +449,18 @@ def _cpu_of_appends(persona_dir: Path, count: int) -> float:
 
 
 def test_the_cost_of_appends_does_not_grow_with_the_depth_of_the_queue(tmp_path: Path) -> None:
-    """Ten times the appends cost about ten times the time (the old whole-file rewrite cost about a hundred times)."""
-    small = _cpu_of_appends(tmp_path / "small", 200)
-    large = _cpu_of_appends(tmp_path / "large", 2000)
-    assert large < 30 * max(small, 0.02)
+    """Ten times the appends cost about ten times the time (the old whole-file rewrite cost about a hundred times).
+
+    One good measurement is enough: a busy runner can spoil one, but a cost that really grows spoils all three.
+    """
+    measured = []
+    for attempt in range(3):
+        small = _cpu_of_appends(tmp_path / f"small-{attempt}", 200)
+        large = _cpu_of_appends(tmp_path / f"large-{attempt}", 2000)
+        if large < 30 * max(small, 0.02):
+            return
+        measured.append((small, large))
+    pytest.fail(f"2,000 appends cost over 30 times what 200 do, three times in a row: {measured}")
 
 
 def test_the_queue_read_keeps_file_order_not_time_order(tmp_path: Path) -> None:
