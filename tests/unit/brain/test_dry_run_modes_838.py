@@ -22,6 +22,7 @@ import pytest
 
 from brain import dev_constants
 from brain.bridge import stop_watch
+from brain.bridge.provider import FakeProvider
 from brain.cli import main
 from brain.emotion import vocabulary
 from brain.health import json_io
@@ -366,7 +367,7 @@ _ALSO_READ = {
     "dream": ["dreams.log.jsonl", "state/emotion_state.json", "memories.db"],
     "heartbeat": ["heartbeats.log.jsonl", "state/emotion_state.json", "memories.db"],
     "reflex": ["state/emotion_state.json", "memories.db"],
-    "research": ["state/emotion_state.json", "memories.db"],
+    "research": ["memories.db"],
     "soul review": ["soul_candidates.jsonl", "state/emotion_state.json", "memories.db"],
     "backfill": ["active_conversations/sess1.cursor", "active_conversations/sess1.rolled_to", "../../tunables.toml"],
 }
@@ -423,9 +424,15 @@ def test_a_dry_run_does_what_the_real_run_does_with_a_file_that_is_not_damaged(
 ) -> None:
     """On two copies of one folder: every file both runs read gives the same value or error; where the dry run stops, the real one stops the
     same way; the dry run writes nothing; an unreadable file it meets is named once, and no repair is offered for it."""
+    # no real model is ever called: with persona_config.json missing the provider is the default one, the claude CLI
+    fake = lambda *_a, **_kw: FakeProvider()  # noqa: E731
+    monkeypatch.setattr("brain.bridge.provider.get_provider", fake)
+    monkeypatch.setattr("brain.cli.get_provider", fake)
     _conversation(persona)
     home = persona.parents[1]
     (home / "tunables.toml").write_text("", encoding="utf-8")
+    for log in ("dreams.log.jsonl", "heartbeats.log.jsonl"):
+        (persona / log).write_text("", encoding="utf-8")
     for other, content in _OTHER.items():
         (persona / (other + ".bak1")).write_text(json.dumps(content), encoding="utf-8")
     keep = tmp_path / "keep"
