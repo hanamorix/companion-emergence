@@ -133,6 +133,11 @@ def test_two_messages_in_one_line_both_lose_their_text(known: tuple[int, ...]) -
     assert shown.count(CLEAN) == 2
 
 
+def test_a_text_that_quotes_the_start_of_such_a_message_is_not_taken_for_a_column_name() -> None:
+    quoting = damaged_error(b"Could not decode to UTF-8 column 'zqsecret \xff")
+    assert SECRET not in private_text.redact(f"{quoting}; {damaged_error()}")
+
+
 def test_a_long_hostile_text_is_cleaned_quickly() -> None:
     """Logging runs on the bridge's threads. This took several seconds when each backslash was tried as the name's end."""
     text = "Could not decode to UTF-8 column '" * 28 + "\\" * 100_000

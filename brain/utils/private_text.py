@@ -34,7 +34,7 @@ _PREFIX = "[ |]*"
 # another, so with any number of backslashes), or itself.
 _CHARACTER = rf"(?:(?:\r\n|[\n\r\x0b\x0c\x1c-\x1e]){_PREFIX}|\\+(?:x[0-9a-f]{{2}}|u[0-9a-f]{{4}}|.)?|.)"
 # A run of backslashes is tried from its start only: from each of them, a long run took seconds.
-_HEAD = rf"{_MARKER} column \\*'.{{0,1000}}?(?<!\\)\\*' with text \\*'"
+_HEAD = rf"{_MARKER} column \\*'(?:(?!{_MARKER}).){{0,1000}}?(?<!\\)\\*' with text \\*'"
 # The text ends where another message starts, so that one loses its text too.
 _ANY_MESSAGE = rf"{_HEAD}(?:(?!{_HEAD}){_CHARACTER}){{0,{_MAX_TEXT}}}+"
 
