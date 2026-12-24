@@ -2079,7 +2079,8 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
 
 def _expected_layout(source: Path) -> tuple[_Layout, _Layout] | None:
     """What a salvage of ``source`` is compared with (#838 S235): the tables and columns it has to hold, those of the hourly
-    copy when that reads and passes its check, and all the app knows in it. None for a file that is none of the app's.
+    copy when that reads, passes its check and is itself as the app makes it, and all the app knows in it. None for a file that
+    is none of the app's.
 
     Accepted edges (#838 S235, P17; put to the owner): a database that differs counts as giving nothing, although its rows may
     be whole. With a copy, what was written since it is then lost, and the question says so; without one nothing of the file is
@@ -2095,7 +2096,9 @@ def _expected_layout(source: Path) -> tuple[_Layout, _Layout] | None:
         try:
             check_database_file(copy, caller="salvage", read_only=True, uri_options="&immutable=1")
             with closing(open_copy_source(copy, "&immutable=1")) as conn:
-                wanted = _layout(conn)
+                held = _layout(conn)
+            if _as_the_app_makes_it(held, wanted, known):  # a copy whose own list is damaged asks nothing of the file
+                wanted = held
         except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
             if not _about_the_data(exc):
                 raise
