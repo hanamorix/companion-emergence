@@ -46,7 +46,9 @@ def test_known_rows_give_the_figures_worked_out_by_hand_and_the_persona_is_untou
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_rows_still_in_the_wal_are_copied_and_the_persona_is_untouched(tmp_path: Path, linked: bool) -> None:
+def test_rows_still_in_the_wal_are_copied_and_the_persona_is_untouched(
+    tmp_path: Path, linked: bool, request: pytest.FixtureRequest
+) -> None:
     """A persona with rows not checkpointed and no `-shm` (a restored backup): opening it in place would create one."""
     script = _load()
     live, persona = tmp_path / "live", tmp_path / "persona"
@@ -60,7 +62,8 @@ def test_rows_still_in_the_wal_are_copied_and_the_persona_is_untouched(tmp_path:
         shutil.copytree(live, persona, ignore=shutil.ignore_patterns("*-shm"))
     finally:
         app.close()
-    if linked:  # the -wal lies beside the real file, not beside the link
+    if linked:
+        request.getfixturevalue("requires_symlinks")  # the -wal lies beside the real file, not beside the link
         store = tmp_path / "elsewhere"
         store.mkdir()
         for name in ("memories.db", "memories.db-wal"):

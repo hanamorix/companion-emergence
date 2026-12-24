@@ -366,6 +366,23 @@ def test_an_arc_grieves_only_when_there_was_something_to_lose(persona: Path) -> 
     assert grief == {"grown", "lost"}
 
 
+def test_with_the_forgotten_memories_unreadable_nothing_closes(persona: Path) -> None:
+    """Whether an arc lost a memory is written there: closed without it, the arc would never grieve (D23, D25)."""
+    from brain.forgetting.graveyard import GRAVEYARD_FILENAME
+
+    kept, gone = _memory(persona, love=9.0), _memory(persona, love=9.0)
+    _hold(persona, _arc("lost", kept, gone, age=100.0))
+    _forget(persona, gone)
+    grave = persona / GRAVEYARD_FILENAME
+    readable = grave.read_bytes()
+    grave.unlink()
+    grave.mkdir()  # a read of it fails on every system
+    assert _pass(persona, lived=200.0)["closed"] == 0
+    grave.rmdir()
+    grave.write_bytes(readable)
+    assert _pass(persona, lived=200.0)["closed"] == 1 and "arc_close" in _grief(persona)
+
+
 def test_checking_the_members_of_an_open_arc_is_not_a_recall(persona: Path) -> None:
     from brain.forgetting import graveyard
     from brain.forgetting.salience import SalienceInputs

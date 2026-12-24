@@ -142,7 +142,10 @@ def append_event(persona_dir: Path, event: dict[str, Any]) -> None:
 
 
 def append_events(persona_dir: Path, events: Sequence[dict[str, Any]]) -> None:
-    """Append several events in ONE write, so a pass that dies leaves all of them or none (#676 D27)."""
+    """Append several events in ONE write, so a pass that dies leaves all of them or none (#676 D27).
+
+    A full disk or a power cut can still leave only the first lines of it (#955).
+    """
     if not events:
         return
     finite = [clamp_nonfinite(e, where=f"arc log event {e.get('event')}") for e in events]  # replay float()s these

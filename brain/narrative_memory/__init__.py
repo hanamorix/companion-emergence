@@ -353,8 +353,9 @@ def run_pass(
 
     # --- Close sweep ---
     try:
-        # With no store a close could not read what its arc felt, so it would never grieve (#676 D23): wait a pass.
-        for arc_id, arc in list(state.open.items()) if store_for_grief is not None else ():
+        # A close reads what its arc felt from the store and whether it lost a memory from the graveyard. Without either it
+        # would never grieve (#676 D23, D25): wait a pass. The graveyard is only read when the store is open.
+        for arc_id, arc in list(state.open.items()) if grave_by_id is not None else ():
             # Use lived_age_at_join of the most recent member as the "last extended" lived age
             last_ext_lived_age = max(
                 (m.lived_age_at_join for m in arc.members), default=arc.lived_age_at_open

@@ -13,6 +13,8 @@ Output is counts and durations only, never titles, labels or ids. What it cannot
   - only seeds join arcs, as live, where a related memory has to be newer than the arc and older than the 30-day
     forgetting grace (`RECENT_LIVED_HOURS`), and an arc rarely lives that long. If that rule changes, arcs will hold
     more, and these figures no longer describe them;
+  - soul decisions logged before #676 hold no memory ids, so they open no arc here, where a new one does. After many
+    soul decisions in a short time the live figures are higher than these;
   - feelings are the values stored today. Once the emotion engine is live they are read faded, at today's clock,
     so the weight and grief figures are then too low.
 

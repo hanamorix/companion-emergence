@@ -156,7 +156,9 @@ def test_an_event_newer_than_the_state_still_forces_a_rebuild(tmp_path: Path) ->
     assert state.replayed and [m.memory_id for m in state.open["a"].members] == ["m1", "m2"]
 
 
-@pytest.mark.parametrize(("seeds", "members"), [([["x"], {"i": 1}, 1, None, "m"], ["m"]), ("abc", []), (None, []), (5, [])])
-def test_a_damaged_seed_list_in_the_log_does_not_stop_the_load(tmp_path: Path, seeds: object, members: list[str]) -> None:
-    append_event(tmp_path, {**_opened("a"), "seed_memory_ids": seeds})
-    assert [m.memory_id for m in load_or_recover(tmp_path).open["a"].members] == members
+def test_a_damaged_seed_list_in_the_log_does_not_stop_the_load(tmp_path: Path) -> None:
+    damaged = {"mixed": [["x"], {"i": 1}, 1, None, "m"], "text": "abc", "none": None, "number": 5}
+    for arc_id, seeds in damaged.items():
+        append_event(tmp_path, {**_opened(arc_id), "seed_memory_ids": seeds})
+    found = {arc_id: [m.memory_id for m in arc.members] for arc_id, arc in load_or_recover(tmp_path).open.items()}
+    assert found == {"mixed": ["m"], "text": [], "none": [], "number": []}
