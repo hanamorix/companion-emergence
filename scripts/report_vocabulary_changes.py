@@ -484,19 +484,21 @@ def run(source: Path, *, shapes: bool) -> list[str]:
             out += ["", "## Warnings the app's code logged", *[f"- {line}" for line in capture.lines]]
         return out
     finally:
-        _ignore_stops()  # first: a stop in here would skip removing the copy
-        if home is None:
-            del os.environ["KINDLED_HOME"]
-        else:
-            os.environ["KINDLED_HOME"] = home
-        vocabulary_file.reload_entries(vocabulary_file.default_vocabulary())
-        logger.removeHandler(capture)
-        logger.propagate = propagate
         try:
-            shutil.rmtree(scratch)
-        except OSError as exc:
-            where = "a report-vocabulary-* folder in your temporary directory" if shapes else f"{scratch}: {exc}"
-            print(f"{PROG}: remove the private copy by hand, {where}", file=sys.stderr)
+            _ignore_stops()  # first: a stop further down would skip removing the copy
+        finally:  # a stop that came in before that ignores the next ones itself, so nothing interrupts this part
+            if home is None:
+                del os.environ["KINDLED_HOME"]
+            else:
+                os.environ["KINDLED_HOME"] = home
+            vocabulary_file.reload_entries(vocabulary_file.default_vocabulary())
+            logger.removeHandler(capture)
+            logger.propagate = propagate
+            try:
+                shutil.rmtree(scratch)
+            except OSError as exc:
+                where = "a report-vocabulary-* folder in your temporary directory" if shapes else f"{scratch}: {exc}"
+                print(f"{PROG}: remove the private copy by hand, {where}", file=sys.stderr)
 
 
 class _Parser(argparse.ArgumentParser):

@@ -87,6 +87,18 @@ def test_a_terminal_is_told_once_where_the_details_are(tmp_path: Path, monkeypat
     assert shown[True] == ["WARNING: first", f"(details in {tmp_path / 'logs' / 'cli.log'})", "WARNING: second"]
 
 
+def test_a_terminal_is_not_sent_to_a_file_that_was_not_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "logs").write_text("a file where the folder should be", encoding="utf-8")
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    stream = io.StringIO()
+    monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys, "stderr", stream)
+
+    cli_logging._CliHandler().emit(logging.LogRecord("x", logging.WARNING, __file__, 1, "first", None, None))
+
+    assert "could not write the details" in stream.getvalue() and "(details in" not in stream.getvalue()
+
+
 def test_a_closed_stderr_does_not_end_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
     stream = io.StringIO()
