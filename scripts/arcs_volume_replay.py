@@ -4,14 +4,16 @@ Since #676 dreams, growth and soul moments open arcs, and nothing caps how many 
 replays the persona's own history through the real pass, so the owner can judge the volume before it ships.
 
 It copies the logs, the vocabulary and `memories.db` (SQLite's backup, from a read-only connection) into a temp
-dir, and everything the brain opens is that copy: nothing is written under the persona dir. There it runs
-`brain.narrative_memory.run_pass` with the live moment sweep, once per estimated maintenance pass.
+dir, and everything the brain opens is that copy: nothing is written under the persona dir. (While the app has the
+store open, SQLite notes this reader in the app's `memories.db-shm`, its lock table, as it does for every reader.) There
+it runs `brain.narrative_memory.run_pass` with the live moment sweep, once per estimated maintenance pass.
 
 Output is counts and durations only, never titles, labels or ids. What it cannot know:
   - pass times are ESTIMATES: every 6 wall hours, at the next heartbeat in heartbeats.log.jsonl;
   - lived time is an ESTIMATE: wall time at the persona's current average lived rate;
-  - only seeds join arcs. Live, related memories join too, which keeps arcs open longer and can add feeling, so
-    open arcs, durations and weights are LOWER bounds; closes per week can be off either way;
+  - only seeds join arcs, as live, where a related memory has to be newer than the arc and older than the 30-day
+    forgetting grace (`RECENT_LIVED_HOURS`), and an arc rarely lives that long. If that rule changes, arcs will hold
+    more, and these figures no longer describe them;
   - feelings are the values stored today. Once the emotion engine is live they are read faded, at today's clock,
     so the weight and grief figures are then too low.
 
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import shutil
@@ -89,7 +92,7 @@ def copy_persona(source: Path, copy: Path) -> None:
     # Opening a WAL database read-only still leaves its -wal and -shm files behind. With no -wal file every row is in the
     # database file, so it can be opened as immutable, which creates nothing. That takes no lock, hence the check of the copy.
     database = source / "memories.db"
-    mode = "mode=ro" if database.with_name("memories.db-wal").exists() else "immutable=1"
+    mode = "mode=ro" if database.with_name("memories.db-wal").exists() else "mode=ro&immutable=1"
     with (
         closing(sqlite3.connect(f"{database.resolve().as_uri()}?{mode}", uri=True)) as live,
         closing(sqlite3.connect(copy / "memories.db")) as dest,
@@ -361,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.persona_dir is None:
         ap.error("--persona-dir or --self-test is required")
+    logging.disable(logging.CRITICAL)  # the brain's log reader quotes damaged lines, which are the persona's own text
     print(json.dumps(report(args.persona_dir), indent=2))
     return 0
 

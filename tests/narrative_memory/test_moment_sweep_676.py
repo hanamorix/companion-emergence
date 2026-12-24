@@ -19,6 +19,7 @@ from brain.narrative_memory.state import (
     LOG_FILENAME,
     STATE_FILENAME,
     ArcsState,
+    append_event,
     load_or_recover,
     save_state,
 )
@@ -389,3 +390,60 @@ def test_the_forgotten_memories_are_read_once_a_pass_however_many_arcs_are_open(
     _pass(persona, [_Moment(f"title {i}", (f"m{i}",), ref=f"dreams.log.jsonl:{i}") for i in range(5)])
     assert len(load_or_recover(persona).open) == 5
     assert reads == [persona]
+
+
+def test_wherever_a_pass_dies_the_next_ones_end_with_the_same_arcs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every append and the save fail in turn, before and after the write. Two moments share a time, as the feelings
+    one growth tick adds do; the third extends an arc that is already open."""
+    moments = [
+        _Moment("one", ("a1", "a2", "a3")), _Moment("two", ("b1", "b2"), ref="dreams.log.jsonl:2"),
+        _Moment("x", ("s1", "n1"), ts_iso="2026-12-20T12:00:00Z", ref="dreams.log.jsonl:3"),
+    ]
+    writes = {"append_event": nm.append_event, "save_state": nm.save_state}
+
+    def run(folder: Path, fail_at: int | None, *, after: bool) -> tuple[int, dict[str, list[str]], list[float]]:
+        folder.mkdir()
+        MemoryStore(folder / "memories.db").close()
+        append_event(folder, {
+            "event": "arc_opened", "arc_id": "held", "seed_anchor_type": "dream", "seed_anchor_ref": "h", "title": "held",
+            "seed_memory_ids": ["s1"], "ts_iso": "2026-12-19T10:00:00+00:00", "lived_age_hours": 490.0,
+        })
+        _hold(folder, _arc("held", "s1", title="held"))
+        done = 0
+
+        def failing(name: str) -> Callable:
+            def write(*args: Any) -> None:
+                nonlocal done
+                done += 1
+                if done == fail_at and not after:
+                    raise OSError("disk full")
+                writes[name](*args)
+                if done == fail_at:
+                    raise OSError("killed")
+            return write
+
+        with monkeypatch.context() as patch:
+            for name in writes:
+                patch.setattr(nm, name, failing(name))
+            try:
+                _pass(folder, moments)
+            except OSError:
+                pass
+        for _ in range(2):
+            _pass(folder, moments)
+        arcs = _open(folder)
+        return done, {a.title: [m.memory_id for m in a.members] for a in arcs}, [m.lived_age_at_join for a in arcs for m in a.members]
+
+    writes_in_a_pass, whole, _ages = run(tmp_path / "whole", None, after=False)
+    assert whole == {"held": ["s1", "n1"], "one": ["a1", "a2", "a3"], "two": ["b1", "b2"]}
+    for after in (False, True):
+        for n in range(1, writes_in_a_pass + 1):
+            _, arcs, ages = run(tmp_path / f"{after}-{n}", n, after=after)
+            assert arcs == whole, f"write {n} of {writes_in_a_pass}, {'after' if after else 'before'} it"
+            assert set(ages) <= {490.0, 500.0}, "a rebuilt member keeps the age it joined at"
+
+
+def test_an_extension_logs_the_lived_age_it_joined_at(persona: Path) -> None:
+    _hold(persona, _arc("held", "s1"))
+    _pass(persona, [_Moment("x", ("s1", "n1"))])
+    assert [(e["memory_id"], e["lived_age_hours"]) for e in _events(persona, "member_added")] == [("n1", 500.0)]

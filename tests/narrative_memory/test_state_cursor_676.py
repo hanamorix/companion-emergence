@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from brain.narrative_memory.state import (
 )
 
 _LATE = "2026-12-24T12:00:00+00:00"
+_EARLY = "2026-12-20T10:00:00.000000Z"
 
 
 def _opened(arc_id: str, ts: str = "2026-12-20T10:00:00.000000Z", title: str = "tea") -> dict:
@@ -134,3 +136,21 @@ def test_a_field_a_newer_brain_added_does_not_lose_the_state(tmp_path: Path) -> 
     (tmp_path / STATE_FILENAME).write_text(json.dumps({**raw, "from_a_newer_brain": 1}), encoding="utf-8")
     loaded = load_or_recover(tmp_path)
     assert (list(loaded.open), loaded.anchor_cursor_iso, loaded.replayed) == (["a"], _LATE, False)
+
+
+def test_a_moment_from_a_clock_that_ran_ahead_neither_forces_rebuilds_nor_moves_the_cursor(tmp_path: Path) -> None:
+    ahead = (datetime.now(UTC) + timedelta(hours=5)).isoformat()
+    append_event(tmp_path, _opened("a", ts=_EARLY))
+    append_event(tmp_path, _opened("b", ts=ahead))
+    assert load_or_recover(tmp_path).anchor_cursor_iso == _EARLY
+    save_state(tmp_path, ArcsState(open={"a": _arc("a"), "b": _arc("b")}, last_pass_ts_iso=datetime.now(UTC).isoformat()))
+    assert not load_or_recover(tmp_path).replayed
+
+
+def test_an_event_newer_than_the_state_still_forces_a_rebuild(tmp_path: Path) -> None:
+    """An extension the state never saved leaves the open arcs the same, so only its time tells."""
+    append_event(tmp_path, _opened("a", ts=_EARLY))
+    save_state(tmp_path, ArcsState(open={"a": _arc("a")}, last_pass_ts_iso="2026-12-20T11:00:00+00:00"))
+    append_event(tmp_path, {"event": "member_added", "arc_id": "a", "memory_id": "m2", "ts_iso": "2026-12-20T12:00:00Z", "lived_age_hours": 6.0})
+    state = load_or_recover(tmp_path)
+    assert state.replayed and [m.memory_id for m in state.open["a"].members] == ["m1", "m2"]

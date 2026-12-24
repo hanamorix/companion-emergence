@@ -125,10 +125,10 @@ def test_a_dream_with_no_label_opens_nothing_and_still_feeds_an_open_arc(ready: 
     )
     now = datetime.now(UTC).isoformat()
     save_state(ready, ArcsState(open={"arc_1": arc}, last_pass_ts_iso=now, anchor_cursor_iso=_CURSOR))
-    _dream(ready, seed_id="m1", dream_id="gone")
-    _dream(ready, seed_id="m5", dream_id=None)
+    _dream(ready, seed_id="m5", dream_id="gone")
+    _dream(ready, seed_id="m1", dream_id="gone too")
     _arcs_pass(ready)
-    assert [(a.title, _members(a)) for a in _open(ready)] == [("tea", ["m1", "gone"])]
+    assert [(a.title, _members(a)) for a in _open(ready)] == [("tea", ["m1", "gone too"])]
     assert load_or_recover(ready).anchor_cursor_iso > now
 
 

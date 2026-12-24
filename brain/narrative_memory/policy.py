@@ -47,6 +47,8 @@ def arc_title(label: str) -> str:
     if len(text) <= dev_constants.ARC_TITLE_MAX_CHARS:
         return text
     room = dev_constants.ARC_TITLE_MAX_CHARS - 1  # one character is the ellipsis
+    if not text[:room].strip():  # only space before the cut: start at the first word, or the title is a bare ellipsis
+        return arc_title(text.lstrip())
     kept = text[:room]
     if text[room] != " ":
         whole_words = kept.rpartition(" ")[0]

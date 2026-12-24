@@ -11,7 +11,7 @@ newest log event, replay arcs.log.jsonl from beginning to rebuild state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -208,10 +208,13 @@ class _LogScan:
 
 def _scan_log(log_path: Path) -> _LogScan:
     newest: str | None = None
+    now = datetime.now(UTC)
     ids: dict[str, set[str]] = {"arc_opened": set(), "arc_closed": set()}
     for event in iter_jsonl(log_path, recover=Recovery.RAISE):
         ts = event.get("ts_iso")
-        if isinstance(ts, str) and (newest is None or ts > newest):
+        # A time later than now came from a clock that ran ahead; counting it would rebuild the state on every load.
+        ahead = (at := _parse_ts(ts)) is not None and at > now
+        if isinstance(ts, str) and not ahead and (newest is None or ts > newest):
             newest = ts
         kind, arc_id = event.get("event"), event.get("arc_id")
         if isinstance(kind, str) and kind in ids and isinstance(arc_id, str):
@@ -247,15 +250,22 @@ def _replay_from_log(log_path: Path) -> ArcsState:
     """
     state = ArcsState(replayed=True)
     newest: datetime | None = None
+    now = datetime.now(UTC)  # a later event time came from a clock that ran ahead: a cursor there would skip real moments
 
     for event in iter_jsonl(log_path, recover=Recovery.RAISE):
         at = _parse_ts(event.get("ts_iso"))
-        if at is not None and (newest is None or at > newest):
+        if at is not None and at <= now and (newest is None or at > newest):
             newest = at
             state.anchor_cursor_iso = event["ts_iso"]
         kind = event.get("event")
         arc_id = event.get("arc_id")
         if kind == "arc_opened" and isinstance(arc_id, str):
+            # An arc opens with exactly its seeds. Taken from this event, not only from the member_added events after
+            # it: a pass that died between them would leave an arc with no members, closed at once as all lost.
+            seeds = tuple(
+                ArcMember(sid, event.get("ts_iso", ""), float(event.get("lived_age_hours", 0.0)), 0.0)
+                for sid in dict.fromkeys(event.get("seed_memory_ids", []))
+            )
             state.open[arc_id] = Arc(
                 id=arc_id,
                 state="open",
@@ -268,7 +278,7 @@ def _replay_from_log(log_path: Path) -> ArcsState:
                 last_extended_at_iso=event.get("ts_iso", ""),
                 closed_at_iso=None,
                 lived_age_at_close=None,
-                members=(),
+                members=seeds,
                 max_member_emotion_normalised=0.0,
                 dominant_non_grief_emotion=None,
             )

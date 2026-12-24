@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from brain.felt_time.anchors import extract_all, extract_moments_with_rows
+from brain.felt_time.anchors import _parse_ts, extract_all, extract_moments_with_rows
 from brain.growth.log import GrowthLogEvent, append_growth_event
 from brain.soul.audit import append_audit_entry
 from brain.soul.review import Decision
@@ -72,3 +72,7 @@ def test_an_unreadable_log_raises_instead_of_reading_as_empty(tmp_path: Path) ->
             extract_moments_with_rows(tmp_path)
     finally:
         log.chmod(0o600)
+
+
+def test_a_time_outside_the_calendar_in_utc_is_a_damaged_row_not_a_crash() -> None:
+    assert _parse_ts("0001-01-01T00:00:00+14:00") is None

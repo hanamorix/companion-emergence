@@ -35,11 +35,11 @@ def _parse_ts(text: object) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-    except ValueError:
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(UTC)
+    except (ValueError, OverflowError):  # overflow: a time whose UTC form falls outside the calendar
         return None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    return dt.astimezone(UTC)
 
 
 @dataclass(frozen=True)

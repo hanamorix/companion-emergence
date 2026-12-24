@@ -5,7 +5,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "arcs_volume_replay.py"
 
@@ -55,3 +59,29 @@ def test_a_row_the_running_app_has_not_checkpointed_is_copied(tmp_path: Path) ->
     found = copy.execute("SELECT COUNT(*) FROM memories WHERE content = 'only in the wal'").fetchone()
     copy.close()
     assert found == (1,)
+
+
+def test_a_folder_with_no_memory_store_is_refused_and_gets_none(tmp_path: Path) -> None:
+    script = _load()
+    persona = tmp_path / "persona"
+    script.write_known_persona(persona)
+    (persona / "memories.db").unlink()
+    before = _files(persona)
+    with pytest.raises(sqlite3.OperationalError):
+        script.copy_persona(persona, tmp_path / "copy")
+    assert _files(persona) == before
+
+
+def test_a_damaged_log_line_is_not_printed(tmp_path: Path) -> None:
+    """The brain's log reader warns with the start of a damaged line, which is her private text. A child process,
+    because the script switches logging off for good."""
+    script = _load()
+    persona = tmp_path / "persona"
+    script.write_known_persona(persona)
+    with (persona / "dreams.log.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"harbour lights\n')
+    run = subprocess.run(
+        [sys.executable, str(_SCRIPT), "--persona-dir", str(persona)], capture_output=True, encoding="utf-8", check=True
+    )
+    assert json.loads(run.stdout) == script.KNOWN_FIGURES
+    assert "harbour" not in run.stderr

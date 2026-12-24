@@ -34,6 +34,9 @@ def test_a_long_label_is_cut_at_a_word_and_ends_in_an_ellipsis() -> None:
         # a leading space is not a word boundary: never a bare ellipsis
         (" " + "w" * 70, " " + "w" * 58 + "…"),
         ("  kept  inner  spaces", "  kept  inner  spaces"),
+        # nothing but space before the cut: the first words, never a bare ellipsis
+        (" " * 60 + "hello", "hello"),
+        ("\n" * 61 + "tea and " + "w" * 60, "tea and…"),
         # a tab or a run of spaces inside the kept part stays, and only a space is a place to cut
         ("two  spaces\tand a tab " + "w" * 60, "two  spaces\tand a tab…"),
     ],

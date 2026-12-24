@@ -122,7 +122,10 @@ def run_pass(
     else:
         cursor_move = "moved"
         timed = [(_parse_ts(m.ts_iso), m) for m in anchor_sweep(persona_dir, state.anchor_cursor_iso)]
-        fresh = [(at, m) for at, m in timed if at is not None and at > cursor]
+        # A rebuilt cursor is the time of the last moment the log shows taken. Another moment can share that time (one
+        # growth tick stamps every feeling alike) and not be taken yet, so those are read again: a taken one finds
+        # its own arc by its seeds and adds nothing.
+        fresh = [(at, m) for at, m in timed if at is not None and (at > cursor or (state.replayed and at == cursor))]
         moments = [m for _, m in sorted(fresh, key=lambda pair: pair[0])]
     if cursor_move != "held":
         state.anchor_cursor_iso = sweep_time
