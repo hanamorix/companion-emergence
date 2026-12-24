@@ -146,8 +146,8 @@ def read(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> BridgeSt
     If the file exists but is corrupt, the heal restores from .bak rotation
     and returns the recovered data. If all backups are corrupt, returns the
     default-factory output (treated as 'not running, clean shutdown').
-    With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is healed: the read walks the file and its backups and a
-    damaged file is recorded in the collector (#838 S99).
+    With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is written or healed: a damaged file is read from its
+    backups and recorded in the collector (#838 S99).
     """
     path = _state_path(persona_dir)
     if not path.exists():

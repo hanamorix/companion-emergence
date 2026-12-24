@@ -89,7 +89,7 @@ def load_read_only(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -
     read once, not once per call (a run with no bridge asks once per name), and a changed file is read again. An absent file leaves no
     name outside the framework's own; a stat that fails reloads nothing this call.
 
-    ``dry_reads`` is a ``--dry-run`` command's collector: the file is then read by the read-only walk, a damaged one is recorded
+    ``dry_reads`` is a ``--dry-run`` command's collector: a damaged file is then read from its backups and recorded
     in the collector (a yes repairs it through ``vocabulary_file.repair``), and nothing is repaired or written.
     """
     from brain.emotion import persona_loader

@@ -488,7 +488,11 @@ def test_a_dry_run_does_what_the_real_run_does_with_a_file_that_is_not_damaged(
     real, real_values = one([a for a in argv if a != "--dry-run"])
 
     assert {k: v for k, v in dry_values.items() if k in real_values} == {k: real_values[k] for k in dry_values if k in real_values}
-    if isinstance(dry, tuple):
+    # one stops where the other does, the same way. A real run may also stop at a step a dry run skips, so then only a real stop
+    # at the file itself counts; and the backfill's real run stops to ask for --yes, so its exit status differs by design.
+    if isinstance(dry, tuple) or (isinstance(real, tuple) and name.rsplit("/", 1)[-1] in real[1]):
+        assert dry == real
+    elif mode != "backfill" and not isinstance(real, tuple):
         assert dry == real
     label = target.name
     named = [line for line in err.splitlines() if "not repaired" in line and label in line]

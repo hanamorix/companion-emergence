@@ -109,8 +109,8 @@ def read(
     """Read her vocabulary file under a recovery policy (see `json_io.read_json_result`); a missing file reads as no entries.
 
     HEAL (the default) is `repair`: the one way a damaged file of hers is repaired. Every other policy reads and writes nothing.
-    ``dry_reads`` (a ``--dry-run`` command's collector) makes the read the read-only walk whatever the policy, and a damaged file is
-    recorded in it with this module's ``repair`` as what a yes does.
+    ``dry_reads`` (a ``--dry-run`` command's collector) makes the read write nothing whatever the policy; a damaged file is read
+    from its backups and recorded in it with this module's ``repair`` as what a yes does.
     """
     if dry_reads is None and recover is Recovery.HEAL:
         return repair(path, persona_dir=persona_dir)[0]
@@ -304,9 +304,9 @@ def reload(path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Pat
     lock and then the registry lock, so there is no cycle. The registry lock is held across the file read, so on Windows a read that
     has to retry a sharing violation can make a writer's registry step wait for a moment.
 
-    ``dry_reads`` (a ``--dry-run`` command's collector): the file is read by the read-only walk instead (the first valid of the file
-    and its backups, else no entries; it never raises for bad content) and the key noted is the file's own, taken before the read,
-    never a backup's, so a changed file is read again.
+    ``dry_reads`` (a ``--dry-run`` command's collector): the read writes nothing, a damaged file is read from its backups (else no
+    entries; it never raises for bad content) and the key noted is the file's own, taken before the read, never a backup's, so a
+    changed file is read again.
     """
     with _REGISTRY_LOCK, vocabulary.suspended():
         if dry_reads is None:

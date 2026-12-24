@@ -286,7 +286,7 @@ _CHUNKED_SINCE_ENTRIES = Parts({"sessions": Members(_check_marker)})
 
 def _chunked_since(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir: Path | None = None) -> dict:
     """The file, ``{"sessions": {sid: iso}}``; no sessions when it is missing or cannot be read. A damaged file is repaired entry
-    by entry; ``dry_reads`` (a dry run's collector) makes the read the read-only walk and records a damaged file."""
+    by entry; ``dry_reads`` (a dry run's collector) makes the read write nothing and records a damaged file."""
     if not path.is_file():
         return {"sessions": {}}
     return read_json(
