@@ -30,6 +30,8 @@ def _backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str) -> 
     """Point ``nell service`` at one real backend; returns (config file path, service manager calls)."""
     backend, runner, folder, attr = BACKENDS[platform]
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "data"))
+    if not hasattr(os, "getuid"):  # launchd's domain is gui/<uid>; Windows has no os.getuid
+        monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
     monkeypatch.setattr("brain.service.current_platform", lambda: platform)
     monkeypatch.setattr(backend, folder, lambda: tmp_path / "config")
     calls: list[list[str]] = []
