@@ -6,7 +6,6 @@ import argparse
 from pathlib import Path
 
 from brain.mcp_server import run_server
-from brain.utils.private_text import guard_stderr
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,7 +22,6 @@ def main(argv: list[str] | None = None) -> int:
         help="What the client calls these tools, e.g. mcp__brain-tools__ (default: bare names).",
     )
     args = parser.parse_args(argv)
-    guard_stderr()  # the claude CLI keeps what its servers print there (#930)
     run_server(args.persona_dir, tool_prefix=args.tool_prefix)
     return 0
 

@@ -28,11 +28,32 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from brain import dev_constants
 from brain.health import integrity_retry
 
 logger = logging.getLogger(__name__)
+
+
+class PrivateTextConnection(sqlite3.Connection):
+    """The ``factory=`` of every ``sqlite3.connect`` in the brain (#930, #939).
+
+    For a text that is not valid UTF-8, the driver raises an error that quotes it. That text is a memory, and the error is
+    written to logs, `/health`, tool results and records. Here it is the same error type without the text.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.text_factory = _decode_text
+
+
+def _decode_text(raw: bytes) -> str:
+    try:
+        return str(raw, "utf-8")
+    except UnicodeDecodeError:
+        pass  # raised outside the handler: Python's own error holds the text too, and would be kept as the context
+    raise sqlite3.OperationalError("Could not decode to UTF-8 (text left out)")
 
 
 @dataclass(frozen=True)
@@ -107,7 +128,7 @@ def open_store_connection(
     """
     if profile is None:
         profile = default_profile()
-    conn = sqlite3.connect(str(db_path), timeout=profile.busy_timeout_s)
+    conn = sqlite3.connect(str(db_path), timeout=profile.busy_timeout_s, factory=PrivateTextConnection)
     with close_on_error(conn):
         if integrity_check:
             check_integrity(conn, db_path, caller=caller)

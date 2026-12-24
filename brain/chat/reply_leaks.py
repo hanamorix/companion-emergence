@@ -113,4 +113,4 @@ def record(persona_dir: Path, reply: str, *, user_text: str) -> None:
                 what="reply carries prompt scaffolding",
             )
     except Exception:  # noqa: BLE001 -- see the docstring
-        warn_throttled(logger, "reply_leaks","could not check a reply for leaked scaffolding")
+        warn_throttled(logger, "reply_leaks", "could not check a reply for leaked scaffolding", exc_message=False)

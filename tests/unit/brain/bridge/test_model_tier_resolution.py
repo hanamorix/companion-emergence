@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -461,7 +462,62 @@ def test_the_warning_for_a_rejected_shipped_default_says_the_job_keeps_failing(p
     with caplog.at_level(logging.WARNING), pytest.raises(Exception):  # noqa: B017
         ClaudeCliProvider(TIER_INTERACTIVE_CHAT).generate("tick")
     text = next(r.getMessage() for r in caplog.records if "rejected the model" in r.getMessage())
-    assert "keep failing until the Claude CLI is updated or the model setting is changed" in text and "—" not in text
+    assert "fail until the Claude CLI is updated or another model is set" in text and "—" not in text
+    assert "interactive-chat (`nell model set <model>`)" in text
+    assert "background-generative (`nell model set-tier background-generative <model>`)" in text
+
+
+def _failing_jobs(persona_dir: Path) -> dict[str, list[str]]:
+    return {r["model"]: r["failing_jobs"] for r in build_persona_state(persona_dir)["model_rejections"]}
+
+
+def test_the_notice_lists_the_jobs_whose_rejected_default_leaves_them_nothing_to_run(
+    persona_dir, capture_claude_argv
+) -> None:
+    """#539: only the jobs that run the rejected default are listed; a job set to another model is not."""
+    capture_claude_argv.reject("haiku")
+    tunables.set_values({_KEYS[TIER_COMPACTION]: "claude-sonnet-5"})
+    with pytest.raises(Exception):  # noqa: B017
+        ClaudeCliProvider(TIER_BACKGROUND_CLASSIFIER).generate("tick")
+    assert _failing_jobs(persona_dir) == {
+        "haiku": [
+            TIER_BACKGROUND_CLASSIFIER,
+            TIER_BACKGROUND_HOUSEKEEPING,
+            TIER_SELF_MODEL_ARTICULATE,
+            TIER_ATTUNEMENT_DETECTOR,
+        ]
+    }
+
+
+def test_a_job_retrying_its_own_rejected_setting_is_not_listed_as_having_nothing_to_run(
+    persona_dir, capture_claude_argv
+) -> None:
+    """#539: a rewrite of the settings file gives a rejected id another try. It is not that job's default, so the job
+    still has a default to fall back to and must not be listed."""
+    _reject_x_and_fall_back(capture_claude_argv)
+    later = time.time() + 60
+    os.utime(tunables._file_path(), (later, later))
+    assert model_for_tier(TIER_INTERACTIVE_CHAT) == _X
+    assert _failing_jobs(persona_dir) == {_X: []}
+
+
+def test_a_rejected_default_reached_by_fallback_is_shown_though_no_job_is_set_to_it(
+    persona_dir, capture_claude_argv, caplog
+) -> None:
+    """#539: chat is set to a rejected id and its default is rejected too. Both jobs that ship with that default are
+    moved off it by their settings, so only the fallback reaches it: it must still be listed, against chat."""
+    default = _DEFAULTS[TIER_INTERACTIVE_CHAT]
+    capture_claude_argv.reject(_X)
+    capture_claude_argv.reject(default)
+    tunables.set_values({_KEYS[TIER_INTERACTIVE_CHAT]: _X, _KEYS[TIER_BACKGROUND_GENERATIVE]: "haiku"})
+    provider = ClaudeCliProvider(TIER_INTERACTIVE_CHAT)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            with pytest.raises(Exception):  # noqa: B017
+                provider.generate("tick")
+    assert _failing_jobs(persona_dir) == {_X: [], default: [TIER_INTERACTIVE_CHAT]}
+    last = [r.getMessage() for r in caplog.records if "rejected the model" in r.getMessage()][-1]
+    assert "interactive-chat" in last and "background-generative" not in last
 
 
 def test_model_unconfirmed_is_keyed_on_the_chat_id_as_configured(persona_dir, capture_claude_argv) -> None:

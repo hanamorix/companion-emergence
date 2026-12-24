@@ -59,6 +59,7 @@ Run `nell paths` to see the exact resolved values on your machine, or set the `K
 
 Key files to look at:
 
+- `<persona>/bridge_starts.jsonl` — one line per bridge start: the time and the build that started (see the next section)
 - `<persona>/heartbeats.log.jsonl` — every heartbeat tick (autonomous body loop)
 - `<persona>/dreams.log.jsonl` — every dream (offline reflection)
 - `<persona>/soul_audit.jsonl` — soul-review decisions (kept forever)
@@ -66,7 +67,22 @@ Key files to look at:
 - `cli.log` — the details behind the `WARNING: …` and `ERROR: …` lines a `nell` command prints in a terminal, tracebacks included (in the log dir above). The terminal shows one line per warning. When the file passes 5 MB it is compressed to `cli.log.1.gz`, and three of those are kept. Two things don't go here: what a running bridge logs (that is in `runtime-<persona>.log`) and a command that stopped on an unexpected error (next line)
 - `cli-crash.log` — the traceback of a `nell` command that stopped on an unexpected error (in the log dir above)
 
-When a memory's text in the database is damaged (not valid UTF-8), SQLite puts that text in its error message. The logs in the log dir and the `*_errors.jsonl` files leave it out: the line reads `Could not decode to UTF-8 column 'content' with text (left out)`, with the column, the kind of error and the place in the code kept. This covers new lines only. A log written by an older version can still hold such a text, so read it through before you share it. The other logs hold her own words by design (dreams, soul reviews, tool calls).
+When a memory's text in the database is damaged (not valid UTF-8), SQLite would put that text in its error message. The brain leaves it out: the line reads `Could not decode to UTF-8 (text left out)`, and in a log the traceback shows which read failed. A log written by an older version can still hold such a text, so read it through before you share it. The other logs hold her own words by design (dreams, soul reviews, tool calls).
+
+## Which build is running, and which one was?
+
+The release version (`0.0.42`) stays the same for every build made between two releases. The build identity adds the commit: `0.0.42+g1a2b3c4d5e6f (built 2026-12-24T01:02:03Z)`.
+
+- `.modified` after the commit means the brain's files differed from that commit when it was built, or, in a checkout, when the process started.
+- `+unknown` means the commit could not be found: a build made outside a git checkout, or a checkout where git is missing or took too long.
+- A brain that runs straight from a checkout has no build date.
+
+Where to see it:
+
+- **Now:** `nell --version` (the version on stdout, the build on stderr), `nell status`, or "Brain build" under Updates in the app's Connection panel.
+- **On a given day:** find the last line in `<persona>/bridge_starts.jsonl` before that time. `nell status` prints the last three. When the file passes 128 KB it becomes `bridge_starts.jsonl.1`, replacing the older one, and a new file starts. The bridge's runtime log says the same in its `bridge starting:` line. Starts from before this record existed are not in it.
+
+It holds no path, user name or computer name, so it is safe to paste into a bug report.
 
 ## Memories forgotten before the #362 fix
 

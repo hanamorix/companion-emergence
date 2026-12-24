@@ -53,6 +53,13 @@
     ],
     "macOS": {
       "signingIdentity": "-"
+    },
+    "linux": {
+      "appimage": {
+        "files": {
+          "/usr/bin/xdg-open": "appimage/xdg-open"
+        }
+      }
     }
   }
 }

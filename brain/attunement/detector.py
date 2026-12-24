@@ -26,7 +26,6 @@ from brain.attunement.store import BufferTurn
 from brain.health.json_io import append_jsonl
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import loads_json_object_ex
-from brain.utils.private_text import exception_text, traceback_text
 
 log = logging.getLogger(__name__)
 
@@ -114,11 +113,13 @@ def _call_haiku(
         log.warning("attunement detector: claude CLI call failed: %s", exc)
         if pd is not None:
             try:
+                import traceback as _tb
+
                 entry = {
                     "ts": _now_iso(),
-                    "error": exception_text(exc),
+                    "error": str(exc),
                     "kind": "haiku_call_failed",
-                    "traceback": traceback_text(exc),
+                    "traceback": _tb.format_exc(),
                 }
                 append_jsonl(pd / "attunement_errors.jsonl", entry, on_error="log", nonfinite="null")
             except Exception:  # noqa: BLE001

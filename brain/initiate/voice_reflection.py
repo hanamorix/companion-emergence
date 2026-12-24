@@ -44,6 +44,8 @@ def run_voice_reflection_tick(
 
     Emission gate: the reflection must produce a proposal with >=3 evidence
     items. Anything weaker is dropped silently.
+
+    Raises ThrottleDeferred when the background slot is refused (#849).
     """
     voice_path = persona_dir / "voice.md"
     voice_template = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
@@ -69,7 +71,8 @@ def run_voice_reflection_tick(
 
     with cli_throttle.background_slot() as slot:
         if not slot:
-            return  # deferred — daily reflection cadence re-fires next tick
+            # #849: not a run. The supervisor leaves the cadence alone, so it re-fires next tick.
+            raise cli_throttle.ThrottleDeferred("voice reflection: no background slot")
 
         try:
             raw = provider.complete(prompt).strip()
@@ -97,8 +100,8 @@ def run_voice_reflection_tick(
             return
 
         proposal = {
-            "old_text": parsed.get("old_text", ""),
-            "new_text": parsed.get("new_text", ""),
+            # A text the model left out stays out: as "" a missing new_text would read as "remove the passage" (#907).
+            **{key: parsed[key] for key in ("old_text", "new_text") if key in parsed},
             "diff": parsed.get("diff", ""),
             "rationale": parsed.get("rationale", ""),
             "evidence": evidence,

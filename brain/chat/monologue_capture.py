@@ -17,7 +17,6 @@ from pathlib import Path
 from brain.health.json_io import append_jsonl
 from brain.memory.store import MemoryStore
 from brain.monologue.trace import MONOLOGUE_TRACE_TYPE, _is_live, write_trace_memory
-from brain.utils.private_text import exception_text
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +109,7 @@ def capture_monologue(
         try:
             _append_jsonl(
                 persona_dir / EXTRACTOR_ERROR_LOG,
-                {"ts": _utcnow_iso_z(), "step": "monologue_trace_write", "error": exception_text(exc)},
+                {"ts": _utcnow_iso_z(), "step": "monologue_trace_write", "error": str(exc)},
             )
         except Exception:  # noqa: BLE001
             pass

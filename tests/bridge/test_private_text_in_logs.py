@@ -1,39 +1,46 @@
-"""#930: a memory whose text is not valid UTF-8 is quoted by SQLite's error; its text must reach no log.
+"""#930, #939: SQLite quotes a memory whose text is not valid UTF-8 in its error; that text must reach no log, `/health`,
+tool result or record.
 
-Real damaged rows through the real set-ups: each process entry in its own process, so its stderr (a file under launchd, systemd
-and the app) and its uncaught errors are the real ones. The cleaning itself is tested in
-tests/unit/brain/utils/test_private_text.py.
+Real damaged rows, read through the real stores. The connection leaves the text out, so nothing that writes the error down has
+to know about it.
 """
 
 from __future__ import annotations
 
+import ast
 import contextlib
-import dataclasses
-import json
-import logging
 import os
 import sqlite3
 import subprocess
 import sys
+import traceback
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from brain.bridge import daemon, runner
-from brain.paths import get_home, get_log_dir, get_persona_dir, runtime_log_path
-from tests.damaged_row import DAMAGED, SECRET, select_damaged
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.store import MemoryStore
+from brain.paths import get_home, get_log_dir, get_persona_dir
+from brain.recovery.source_reader import read_source_memories
+from brain.tools.dispatch import dispatch
 from tests.unit.brain.emotion._engine_support import make_persona, row
 
 ROOT = Path(__file__).resolve().parents[2]
-CLEAN = "Could not decode to UTF-8 column 'content' with text (left out)"
+SECRET = "zqsecret"
+CLEAN = "Could not decode to UTF-8 (text left out)"
 
 
-def _run(code: str, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-c", code, *args], cwd=ROOT, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-        capture_output=True, text=True, encoding="utf-8", timeout=120,
-    )
+@pytest.fixture
+def persona() -> Path:
+    """The persona `nell` with one memory whose text is damaged."""
+    path = get_persona_dir("nell")
+    make_persona(path, [row(datetime.now(UTC), emotions={"joy": 6.0}, mid="seed")])
+    (path / "emotion_vocabulary.json").write_text('{"version": 1, "emotions": []}', encoding="utf-8")
+    with contextlib.closing(sqlite3.connect(path / "memories.db")) as conn, conn:
+        conn.execute("UPDATE memories SET content = CAST(? AS TEXT) WHERE id = 'seed'", (b"zqsecret 'one'\n\xff zqsecret",))
+    return path
 
 
 def _files_with_the_text() -> list[str]:
@@ -45,171 +52,68 @@ def _files_with_the_text() -> list[str]:
     ]
 
 
-def _read(name: str) -> str:
-    return (get_log_dir() / name).read_text(encoding="utf-8")
+def _get(persona: Path) -> object:
+    with contextlib.closing(MemoryStore(persona / "memories.db")) as store:
+        return store.get("seed", bump=False)
 
 
-@pytest.fixture
-def persona() -> Path:
-    """The persona `nell` with one memory whose text is damaged."""
-    path = get_persona_dir("nell")
-    make_persona(path, [row(datetime.now(UTC), emotions={"joy": 6.0}, mid="seed")])
-    (path / "emotion_vocabulary.json").write_text('{"version": 1, "emotions": []}', encoding="utf-8")
-    with contextlib.closing(sqlite3.connect(path / "memories.db")) as conn, conn:
-        conn.execute("UPDATE memories SET content = CAST(? AS TEXT) WHERE id = 'seed'", (DAMAGED,))
-    return path
+@pytest.mark.parametrize("read", [_get, read_source_memories], ids=["store", "read-only copy"])
+def test_the_error_of_a_damaged_memory_says_what_happened_without_its_text(persona: Path, read: Callable[[Path], object]) -> None:
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        read(persona)
+    assert str(caught.value) == CLEAN
+    assert caught.value.__context__ is None, "Python's own decode error holds the text"
+    assert SECRET not in "".join(traceback.format_exception(caught.value, capture_locals=False))
 
 
 def test_a_failed_engine_start_names_what_failed_and_where_but_not_the_memory(persona: Path) -> None:
     """The issue's case: the first rebuild meets the damaged memory; the runtime log and the crash log both get the failure."""
-    done = _run("import sys; from brain.cli import main; sys.exit(main())", "supervisor", "rebuild", "--persona", "nell")
-
+    done = subprocess.run(
+        [sys.executable, "-c", "import sys; from brain.cli import main; sys.exit(main())", "supervisor", "rebuild", "--persona", "nell"],
+        cwd=ROOT, env={**os.environ, "PYTHONIOENCODING": "utf-8"}, capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
     assert done.returncode == 1, done.stderr
-    for text in (_read("runtime-nell.log"), _read("cli-crash.log"), done.stderr):
+    logs = [(get_log_dir() / name).read_text(encoding="utf-8") for name in ("runtime-nell.log", "cli-crash.log")]
+    for text in (*logs, done.stderr):
         assert CLEAN in text, text
         assert "sqlite3.OperationalError" in text and "Traceback (most recent call last)" in text
         assert "engine_rebuild.py" in text
-    assert f"emotion engine: the first rebuild failed (OperationalError: {CLEAN}); start-up stops" in _read("runtime-nell.log")
-    assert f"EngineStartupError: the first rebuild: {CLEAN}" in _read("cli-crash.log")
     assert _files_with_the_text() == []
     assert SECRET not in done.stderr + done.stdout
 
 
-@pytest.mark.parametrize("persistent", [True, False], ids=["bridge", "waiting-start"])
-def test_both_handlers_of_the_runtime_log_leave_the_text_out(persona: Path, persistent: bool) -> None:
-    if persistent:
-        runner._setup_runtime_logging(persona)
-    with daemon._runtime_log(persona):  # adds the append-and-close handler only when the persistent one is not there
+def test_a_tool_result_leaves_the_text_out(persona: Path) -> None:
+    """What the companion reads, and what the tool audit log keeps."""
+    with contextlib.closing(MemoryStore(persona / "memories.db")) as store, contextlib.closing(HebbianMatrix(":memory:")) as hebbian:
         try:
-            select_damaged()
-        except sqlite3.OperationalError as exc:
-            logging.getLogger("brain.x").exception("could not read a memory: %s", exc)
-
-    text = runtime_log_path("nell").read_text(encoding="utf-8")
-    assert text.count(CLEAN) == 2 and "in select_damaged" in text
-    assert _files_with_the_text() == []
+            shown = str(dispatch("read_full_memory", {"memory_id": "seed"}, store=store, hebbian=hebbian, persona_dir=persona))
+        except Exception as exc:  # noqa: BLE001 - the caller writes the error down as it is
+            shown = str(exc)
+    assert CLEAN in shown and SECRET not in shown
 
 
-def test_a_command_leaves_the_text_out_of_the_terminal_line_and_of_cli_log() -> None:
-    done = _run(
-        "import logging, sys\n"
-        "from brain import cli\n"
-        "from tests.damaged_row import select_damaged\n"
-        "def body(argv):\n"
-        "    try: select_damaged()\n"
-        "    except Exception as exc: logging.getLogger('x').warning('unreadable: %s', exc, exc_info=True)\n"
-        "    return 0\n"
-        "cli._run_main = body\n"
-        "sys.exit(cli.main([]))"
-    )
-    assert done.returncode == 0, done.stderr
-    assert done.stderr == f"WARNING: unreadable: {CLEAN}\n"
-    assert _read("cli.log").count(CLEAN) == 2 and "in select_damaged" in _read("cli.log")
-    assert _files_with_the_text() == []
+def test_every_connection_the_brain_opens_leaves_damaged_text_out() -> None:
+    missing = []
+    for path in sorted((ROOT / "brain").rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if "sqlite3" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            where = f"{path.relative_to(ROOT).as_posix()}:{getattr(node, 'lineno', 0)}"
+            if isinstance(node, ast.ImportFrom) and node.module == "sqlite3" and any(a.name in ("connect", "*") for a in node.names):
+                missing.append(where)
+            if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("sqlite3.connect"):
+                if not any(k.arg == "factory" and ast.unparse(k.value) == "PrivateTextConnection" for k in node.keywords):
+                    missing.append(where)
+    assert missing == [], "pass factory=PrivateTextConnection (brain/utils/sqlite_open.py)"
 
 
-def test_the_bridge_process_leaves_the_text_out_of_its_stderr() -> None:
-    """The service's stderr file: a request that failed (uvicorn logs it through a handler of its own, not the runtime log), a
-    thread's uncaught error, and a record from before the runtime log is set up."""
-    persona = get_persona_dir("nell")
-    persona.mkdir(parents=True)
-    done = _run(
-        "import logging, sys, threading\n"
-        "from brain.bridge import runner\n"
-        "from tests.damaged_row import select_damaged\n"
-        "def fail(logger, what):\n"
-        "    try: select_damaged()\n"
-        "    except Exception: logging.getLogger(logger).exception(what)\n"
-        "def serve(self):\n"
-        "    fail('uvicorn.error', 'Exception in ASGI application')\n"
-        "    thread = threading.Thread(target=select_damaged, name='worker'); thread.start(); thread.join()\n"
-        "    self.controller.begin_stop('user_stop')\n"
-        "running = runner.state_file.is_running\n"
-        "runner.state_file.is_running = lambda d: fail('early', 'before the runtime log') or running(d)\n"
-        "runner.build_app = lambda **kw: object()\n"
-        "runner.uvicorn.Server.run = serve\n"
-        "sys.exit(runner.main(['--persona-dir', sys.argv[1]]))",
-        str(persona),
-    )
-    assert done.returncode == 0, done.stderr
-    assert SECRET not in done.stderr + done.stdout
-    assert done.stderr.count(CLEAN) == 3 and done.stderr.count("in select_damaged") == 3, done.stderr
-    for shown in ("Exception in ASGI application", "Exception in thread worker:", "before the runtime log"):
-        assert shown in done.stderr
-    assert _files_with_the_text() == []
+@pytest.mark.no_base_failure(reason="holds that ordinary text still reads as it did")
+def test_ordinary_text_reads_as_it_did(tmp_path: Path) -> None:
+    from brain.utils.sqlite_open import default_profile, open_store_connection
 
-
-def test_the_tool_server_process_leaves_the_text_out_of_its_stderr(tmp_path: Path) -> None:
-    """The claude CLI keeps what its tool servers print to stderr."""
-    done = _run(
-        "import logging, sys\n"
-        "import brain.mcp_server.__main__ as server\n"
-        "from tests.damaged_row import select_damaged\n"
-        "def serve(*args, **kw):\n"
-        "    try: select_damaged()\n"
-        "    except Exception: logging.getLogger('x').exception('tool failed')\n"
-        "    select_damaged()\n"
-        "server.run_server = serve\n"
-        "server.main(['--persona-dir', sys.argv[1]])",
-        str(tmp_path),
-    )
-    assert done.returncode == 1
-    assert SECRET not in done.stderr
-    assert done.stderr.count(CLEAN) == 2 and "tool failed" in done.stderr
-
-
-def _damaged(*_args: object, **_kwargs: object) -> None:
-    select_damaged()
-
-
-def test_the_error_rows_in_the_persona_folder_leave_the_text_out(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from brain.attunement import detector
-    from brain.bridge import provider
-    from brain.chat import extractor, monologue_capture, tool_loop
-    from brain.self_model import articulate
-
-    monkeypatch.setattr(provider.ClaudeCliProvider, "generate", _damaged)
-    assert detector._call_haiku("system", "message", persona_dir=persona) == ""
-    for log in (
-        lambda exc: tool_loop._log_attunement_error(persona, "t1", exc),
-        lambda exc: articulate._log_articulate_error(persona, "failed", exc),
-    ):
-        try:
-            select_damaged()
-        except sqlite3.OperationalError as exc:
-            log(exc)
-    extractor._safely("memory_writes", persona, select_damaged)
-    monkeypatch.setattr(monologue_capture, "write_trace_memory", _damaged)
-    monologue_capture.capture_monologue(persona_dir=persona, store=None, monologue="a thought", feed_digest="d")
-
-    rows = {
-        name: [json.loads(line) for line in (persona / name).read_text(encoding="utf-8").splitlines()]
-        for name in ("attunement_errors.jsonl", "self_model_articulate_errors.jsonl", "extractor_errors.jsonl")
-    }
-    assert [len(r) for r in rows.values()] == [2, 1, 2]
-    assert all(r["error"] == CLEAN for group in rows.values() for r in group), rows
-    traces = [r["traceback"] for group in rows.values() for r in group if "traceback" in r]
-    assert len(traces) == 3 and all("in select_damaged" in t and CLEAN in t for t in traces)
-    assert _files_with_the_text() == []
-
-
-def test_the_heartbeat_log_leaves_the_text_out_of_its_error_fields(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from brain.engines import heartbeat as hb
-    from brain.engines import reflex
-
-    engine = hb.HeartbeatEngine.__new__(hb.HeartbeatEngine)
-    engine.store = None
-    engine.interests_path = persona / "interests.json"
-    engine.reflex_arcs_path = engine.reflex_default_arcs_path = persona / "reflex_arcs.json"
-    engine.reflex_log_path = persona / "reflex_log.json"
-    engine.persona_name = engine.persona_system_prompt = "nell"
-    monkeypatch.setattr(hb, "build_tier_provider", lambda *_a: None)
-    monkeypatch.setattr(reflex.ReflexEngine, "run_tick", _damaged)
-    monkeypatch.setattr("brain.growth.scheduler.run_growth_tick", _damaged)
-    config = dataclasses.replace(hb.HeartbeatConfig(), reflex_enabled=True, growth_enabled=True, growth_every_hours=0.0)
-    state = hb.HeartbeatState.fresh("test")
-    state.last_growth_at = datetime(2026, 1, 1, tzinfo=UTC)
-
-    # Both strings go into heartbeats.log.jsonl as they are.
-    assert engine._try_fire_reflex("test", False, config)[2] == f"OperationalError: {CLEAN}"
-    assert engine._try_run_growth(state, datetime.now(UTC), config, False)[2] == f"OperationalError: {CLEAN}"
+    values = ["", "plain", "naïve 🌷 日本", "a\x00b", "line\r\nbreak"]
+    with contextlib.closing(open_store_connection(tmp_path / "x.db", caller="t", integrity_check=False, profile=default_profile())) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.executemany("INSERT INTO t VALUES (?)", [(v,) for v in [*values, b"\xff", 1, 1.5, None]])
+        assert [r[0] for r in conn.execute("SELECT v FROM t ORDER BY rowid")] == [*values, b"\xff", 1, 1.5, None]

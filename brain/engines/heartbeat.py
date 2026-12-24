@@ -34,7 +34,6 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.search.base import NoopWebSearcher, WebSearcher
 from brain.utils.file_lock import file_lock
-from brain.utils.private_text import exception_text
 from brain.utils.time import iso_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
@@ -797,7 +796,7 @@ class HeartbeatEngine:
             # JSON so operators tailing heartbeats.log.jsonl can tell
             # "nothing fired" apart from "the engine crashed."
             logger.warning("reflex tick raised; isolating: %.200s", exc)
-            return ((), 0, f"{type(exc).__name__}: {exception_text(exc)}"[:200])
+            return ((), 0, f"{type(exc).__name__}: {exc}"[:200])
         fired = tuple(f.arc_name for f in result.arcs_fired)
         return (fired, len(result.arcs_skipped), None)
 
@@ -924,7 +923,7 @@ class HeartbeatEngine:
             return (0, False, "deferred")
         except Exception as exc:
             logger.warning("growth tick raised; isolating: %.200s", exc)
-            return (0, False, f"{type(exc).__name__}: {exception_text(exc)}"[:200])
+            return (0, False, f"{type(exc).__name__}: {exc}"[:200])
 
         if not dry_run:
             state.last_growth_at = now
