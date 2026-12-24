@@ -28,7 +28,7 @@ import logging
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -172,6 +172,9 @@ class ConsolidationResult:
     reappraised: int = 0
     failed: int = 0  # items whose work raised (requeued, quarantined or already saved), #459
     quarantined: int = 0  # of those, the ones set aside in the quarantine file
+    # Ids of the rows this run wrote to memories.db (promote, correction, continuation), in order. A promoted row keeps its
+    # candidate's created_at, so the heartbeat's interest bump reads these rather than a created-since window (#592).
+    committed_ids: list[str] = field(default_factory=list)
 
     def as_log(self) -> dict:
         return {
@@ -1204,6 +1207,7 @@ def _dispatch(
     if verdict == "correction" and decision.target_id:
         cand.metadata = {**cand.metadata, "correction_of": decision.target_id}
     store.create(cand)
+    result.committed_ids.append(cand.id)
     # F1 #259 F3: embed-on-write at the pending-queue -> committed-memory
     # promotion — the steady-state embedding path (the idle backfill only
     # mops up rows this misses). The vector itself was already computed

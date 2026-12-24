@@ -275,8 +275,7 @@ SCHEMAS: dict[str, dict] = {
                     "type": "number",
                     "description": (
                         "How many hours the current session has been active. "
-                        "Pass 0.0 if you don't know — the impl falls back to a "
-                        "1-hour word-count window."
+                        "Leave this out: it is then worked out from the conversation."
                     ),
                 },
             },
