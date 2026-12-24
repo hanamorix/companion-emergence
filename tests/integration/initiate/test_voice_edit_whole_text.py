@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -14,9 +14,12 @@ from fastapi.testclient import TestClient
 
 from brain.bridge import events, shutdown_progress
 from brain.bridge.server import build_app
+from brain.initiate import presence_state
 from brain.initiate.audit import append_audit_row, iter_initiate_audit_full
+from brain.initiate.gates import check_send_allowed
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import AuditRow
+from brain.initiate.user_pattern import compute_user_presence
 from brain.initiate.voice_reflection import run_voice_reflection_tick
 from brain.memory.store import MemoryStore
 from brain.soul.store import SoulStore
@@ -499,3 +502,79 @@ def test_a_voice_file_that_cannot_be_read_does_not_take_the_state_down(persona: 
     _propose(persona, diff="", old_text="one", new_text="ONE")
     (persona / "voice.md").write_bytes(b"\xff\xfe\xff")
     assert _waiting(persona) == []
+
+
+def _seed_reply_average(persona: Path) -> None:
+    """Fifty replies after ten minutes each. The first presence read is the one that seeds from the log, so it goes first."""
+    compute_user_presence(persona)
+    for _ in range(50):
+        presence_state.fold_reply_lag(persona, 600.0)
+
+
+def _reach_out_after_90_minutes(persona: Path) -> tuple[bool, str | None]:
+    """The gate for a quiet reach-out 90 minutes after the last: open at the normal gap (1 h), closed at a widened one (2 h, 6 h)."""
+    now = datetime.now(UTC)
+    row = AuditRow(
+        audit_id="ia_last", candidate_id="ic_last", ts=(now - timedelta(minutes=90)).isoformat(), kind="message",
+        subject="hi", tone_rendered="hi", decision="send_quiet", decision_reasoning="", gate_check={},
+    )
+    append_audit_row(persona, row)
+    return check_send_allowed(persona, urgency="quiet", now=now, user_presence=compute_user_presence(persona))
+
+
+def test_accepting_an_old_edit_is_not_a_slow_reply(persona: Path) -> None:
+    """The user answered a request, months later. That says nothing about how fast they reply to her."""
+    _seed_reply_average(persona)
+    assert _accept(persona, _seed_old_row(persona, "- two\n+ TWO")).status_code == 200
+    assert compute_user_presence(persona).response_lag_p50 == 600.0
+    assert _reach_out_after_90_minutes(persona) == (True, None)
+
+
+def test_rejecting_old_edits_is_not_ignoring_her(persona: Path) -> None:
+    """Six ignored messages in a row would hold her back for six hours; six answers must not."""
+    for n in range(6):
+        assert _reject(persona, _seed_old_row(persona, "- two\n+ TWO", audit_id=f"ia_{n}")).status_code == 200
+    assert compute_user_presence(persona).ignore_streak == 0
+    assert _reach_out_after_90_minutes(persona) == (True, None)
+
+
+@pytest.mark.no_base_failure(reason="the counterpart of the two tests above: messages count as they did")
+def test_a_late_reply_and_ignored_messages_still_hold_her_back(persona: Path) -> None:
+    _seed_reply_average(persona)
+    ids = [_seed_old_row(persona, "", audit_id=f"ia_{n}", kind="message") for n in range(7)]
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        for audit_id in ids[:6]:
+            client.post("/initiate/state", json={"audit_id": audit_id, "new_state": "dismissed"})
+        assert compute_user_presence(persona).ignore_streak == 6
+        assert _reach_out_after_90_minutes(persona) == (False, "quiet_min_gap_not_met")
+        client.post("/initiate/state", json={"audit_id": ids[6], "new_state": "replied_explicit"})
+    lag = compute_user_presence(persona).response_lag_p50
+    assert lag is not None and lag > 14400
+
+
+def _write_log(persona: Path, *rows: tuple[str, str, timedelta]) -> None:
+    """One sent row an hour, oldest first: its kind, the state it ended in and how long after the send."""
+    for n, (kind, state, after) in enumerate(rows):
+        ts = datetime(2026, 5, 11, 12, 0, tzinfo=UTC) + timedelta(hours=n)
+        row = AuditRow(
+            audit_id=f"ia_{n}", candidate_id=f"ic_{n}", ts=ts.isoformat(), kind=kind,  # type: ignore[arg-type]
+            subject="", tone_rendered="", decision="send_quiet", decision_reasoning="", gate_check={},
+        )
+        row.record_transition(state, (ts + after).isoformat())  # type: ignore[arg-type]
+        append_audit_row(persona, row)
+
+
+def test_the_first_reply_average_from_the_log_leaves_accepted_edits_out(persona: Path) -> None:
+    reply = ("message", "replied_explicit", timedelta(minutes=1))
+    _write_log(persona, reply, ("voice_edit_proposal", "replied_explicit", timedelta(days=120)), reply, reply)
+    assert compute_user_presence(persona).response_lag_p50 == 60.0
+
+
+def test_a_rejected_edit_neither_adds_to_the_ignored_messages_nor_ends_them(persona: Path) -> None:
+    """An edit that was never answered counts, as before."""
+    soon = timedelta(minutes=1)
+    _write_log(
+        persona, ("message", "replied_explicit", soon), ("message", "dismissed", soon),
+        ("voice_edit_proposal", "dismissed", soon), ("message", "dismissed", soon), ("voice_edit_proposal", "unanswered", soon),
+    )
+    assert compute_user_presence(persona).ignore_streak == 3
