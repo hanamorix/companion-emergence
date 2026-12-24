@@ -44,6 +44,12 @@ def persona(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _propose(persona: Path, **answer: Any) -> dict[str, Any]:
     """Run the model's answer through the reflection and review ticks; return the event the app gets."""
+    [event] = _review(persona, '{"decision": "send_quiet", "reasoning": "yes"}', **answer)
+    return event
+
+
+def _review(persona: Path, answer_of_review: str | Exception, **answer: Any) -> list[dict[str, Any]]:
+    """The same two ticks with any review answer; the events the app gets, none when the proposal isn't sent."""
     reflection = json.dumps(
         {"should_propose": True, "rationale": "it no longer fits", "evidence": ["a", "b", "c"], **answer}
     )
@@ -58,17 +64,21 @@ def _propose(persona: Path, **answer: Any) -> dict[str, Any]:
     events.set_publisher(captured.append)  # autouse conftest resets after the test
     run_initiate_review_tick(
         persona,
-        provider=MagicMock(complete=MagicMock(return_value='{"decision": "send_quiet", "reasoning": "yes"}')),
+        provider=MagicMock(complete=MagicMock(side_effect=[answer_of_review])),
         voice_template=_VOICE,
         now=_NOON,
     )
-    [event] = [e for e in captured if e["type"] == "initiate_delivered"]
-    return event
+    return [e for e in captured if e["type"] == "initiate_delivered"]
 
 
 def _accept(persona: Path, audit_id: str, with_edits: str | None = None):
     with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
         return client.post("/initiate/voice-edit/accept", json={"audit_id": audit_id, "with_edits": with_edits})
+
+
+def _reject(persona: Path, audit_id: str):
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        return client.post("/initiate/voice-edit/reject", json={"audit_id": audit_id})
 
 
 def _voice(persona: Path) -> str:
@@ -81,6 +91,17 @@ def _evolutions(persona: Path) -> list[tuple[str, str]]:
         return [(e.old_text, e.new_text) for e in store.list_voice_evolution()]
     finally:
         store.close()
+
+
+def _recorded(persona: Path) -> tuple[object, ...]:
+    """Everything an answer can write: the voice file, the audit log, the evolutions and the memories."""
+    store = MemoryStore(persona / "memories.db")
+    try:
+        memories = [m.content for m in store.list_active()]
+    finally:
+        store.close()
+    audit = (persona / "initiate_audit.jsonl").read_text(encoding="utf-8")
+    return _voice(persona), audit, _evolutions(persona), memories
 
 
 @pytest.mark.parametrize(
@@ -183,19 +204,9 @@ def test_reject_after_an_edit_was_applied_changes_nothing(persona: Path) -> None
     event = _propose(persona, diff="", old_text="two", new_text="TWO")
     _accept(persona, event["audit_id"])
 
-    def recorded() -> tuple[object, list[str]]:
-        row = next(r for r in iter_initiate_audit_full(persona) if r.audit_id == event["audit_id"])
-        store = MemoryStore(persona / "memories.db")
-        try:
-            return row.delivery, [m.content for m in store.list_active()]
-        finally:
-            store.close()
-
-    before = recorded()
-    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
-        r = client.post("/initiate/voice-edit/reject", json={"audit_id": event["audit_id"]})
-    assert r.json() == {"ok": True}
-    assert recorded() == before
+    before = _recorded(persona)
+    assert _reject(persona, event["audit_id"]).json() == {"ok": True}
+    assert _recorded(persona) == before
 
 
 @pytest.mark.parametrize("action", ["accept", "reject"])
@@ -375,3 +386,56 @@ def test_accept_with_edits_replaces_the_whole_passage(persona: Path) -> None:
     assert r.status_code == 200 and r.json()["user_modified"] is True, r.text
     assert _voice(persona) == _VOICE.replace("one\ntwo", "uno\ndos")
     assert _evolutions(persona) == [("one\ntwo", "uno\ndos")]
+
+
+@pytest.mark.parametrize("with_edits", [None, "my own words"], ids=["as-proposed", "with-edits"])
+@pytest.mark.parametrize("later_state", [None, "read", "replied_explicit"])
+def test_a_rejected_edit_is_not_applied_by_a_later_accept(
+    persona: Path, with_edits: str | None, later_state: str | None
+) -> None:
+    """#926: a second window, or a late click. Another state recorded after the "no" doesn't take it back."""
+    event = _propose(persona, diff="", old_text="two", new_text="TWO")
+    assert _reject(persona, event["audit_id"]).status_code == 200
+    if later_state is not None:
+        with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+            client.post("/initiate/state", json={"audit_id": event["audit_id"], "new_state": later_state})
+    before = _recorded(persona)
+
+    r = _accept(persona, event["audit_id"], with_edits)
+    assert (r.status_code, r.json().get("detail")) == (409, "You already rejected it.")
+    assert _recorded(persona) == before
+
+
+@pytest.mark.parametrize(
+    ("answer", "decision"),
+    [
+        ('{"decision": "hold", "reasoning": "not now"}', "hold"),
+        ('{"decision": "drop", "reasoning": "no"}', "drop"),
+        (OSError("no answer"), "error"),
+    ],
+    ids=["held", "dropped", "failed"],
+)
+def test_an_edit_that_was_never_shown_cannot_be_answered(persona: Path, answer: Any, decision: str) -> None:
+    """#926: accept is refused. Reject has nothing to turn away, and a memory of the user dismissing it would be untrue."""
+    assert _review(persona, answer, diff="", old_text="two", new_text="TWO") == []
+    [row] = iter_initiate_audit_full(persona)
+    assert (row.decision, row.delivery) == (decision, None)
+    before = _recorded(persona)
+
+    r = _accept(persona, row.audit_id, "my own words")
+    assert (r.status_code, r.json().get("detail")) == (409, "It was never shown to you.")
+    assert _reject(persona, row.audit_id).json() == {"ok": True}
+    assert _recorded(persona) == before
+
+
+@pytest.mark.no_base_failure(reason="#926's refusals must not reach a sent proposal whose delivery was not written down")
+def test_a_sent_edit_without_a_delivery_record_can_be_accepted(persona: Path) -> None:
+    """The decision to send says that it was shown: the event goes out even when the delivery could not be written."""
+    audit_id = _seed_old_row(persona, "- two\n+ TWO")
+    path = persona / "initiate_audit.jsonl"
+    row = json.loads(path.read_text(encoding="utf-8"))
+    del row["delivery"]
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    r = _accept(persona, audit_id)
+    assert r.status_code == 200, r.text
+    assert _voice(persona) == _VOICE.replace("two", "TWO")

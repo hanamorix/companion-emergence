@@ -20,6 +20,25 @@ PASSAGE_REPEATED = "The text it would replace appears more than once in the voic
 ALREADY_THERE = "The new text is already in the voice file."
 APPLIED_WITH_OTHER_TEXT = "It was already applied, with other text."
 MAYBE_APPLIED = "An earlier Accept may have applied it already."
+NEVER_SHOWN = "It was never shown to you."
+ALREADY_REJECTED = "You already rejected it."
+
+
+def why_not_open(row: AuditRow) -> str | None:
+    """The reason the proposal in `row` can't be accepted whatever the voice file holds, or None (#926).
+
+    The decision, not the delivery record, says whether it was shown: the event goes out even when the delivery could not be
+    written. A "no" counts wherever it stands in the history, because `read` or a chat reply can be recorded after it.
+    """
+    if row.decision not in ("send_notify", "send_quiet"):
+        return NEVER_SHOWN
+    return ALREADY_REJECTED if "dismissed" in _states(row) else None
+
+
+def _states(row: AuditRow) -> set[str | None]:
+    """Every state recorded for `row`."""
+    delivery = row.delivery or {}
+    return {delivery.get("current_state"), *(t.get("to") for t in delivery.get("state_transitions") or [])}
 
 
 def without_blank_edges(text: str) -> str:
