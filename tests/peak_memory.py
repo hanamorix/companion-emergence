@@ -9,8 +9,8 @@ from collections.abc import Callable
 def lowest_peak_bytes(call: Callable[[], object], *, tries: int = 3) -> int:
     """The lowest peak of ``tries`` runs of ``call``.
 
-    tracemalloc counts the whole process, so anything another thread allocates meanwhile is in the peak too. What the
-    call itself needs is in every run's peak; an unrelated allocation is not.
+    tracemalloc counts the whole process, so one run's peak can hold something unrelated. What the call needs every
+    time is in every peak. Memory needed only on the first run (a cache being filled) is left out too.
     """
     peaks = []
     for _ in range(tries):

@@ -179,8 +179,9 @@ def test_memory_stays_bounded_on_a_large_file(tmp_path: Path) -> None:
     path = _write(tmp_path, line * count)
     size = path.stat().st_size
     assert size > 5_000_000
-    assert jio.read_jsonl_from(path, count) == jio.JsonlRead([], count)  # skips every line
-    assert lowest_peak_bytes(lambda: jio.read_jsonl_from(path, count)) < size // 10
+    reads = []
+    assert lowest_peak_bytes(lambda: reads.append(jio.read_jsonl_from(path, count))) < size // 10
+    assert reads == [jio.JsonlRead([], count)] * len(reads)  # skipped every line
     tail = jio.read_jsonl_from(path, count - 2)
     assert [r.line for r in tail.records] == [count - 1, count] and tail.end_line == count
 
