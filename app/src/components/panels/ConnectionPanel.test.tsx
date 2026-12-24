@@ -435,15 +435,25 @@ describe("ConnectionPanel — supervisor install in an AppImage (#924)", () => {
   });
 
   it.each([
-    ["appimage", /close the app and open it again/i, /service below/i],
-    ["deb", /install the background service below/i, /open it again/i],
-  ] as const)("tells an offline user in a %s install only what can help there", async (shape, shown, absent) => {
+    ["linux", "appimage", /remove an old service as described under Supervisor below/i, /install the background/i],
+    ["linux", "deb", /install the background service below/i, /open it again/i],
+    ["linux", "unknown", /install the background service below/i, /open it again/i],
+    ["windows", "native", /install the background service below/i, /open it again/i],
+    ["other", "native", /close the app and open it again/i, /below|old service/i],
+  ] as const)("tells an offline %s user (%s) only what can help there", async (platform, shape, shown, absent) => {
+    vi.mocked(getClientPlatform).mockReturnValue(platform as never);
     vi.mocked(detectInstallShape).mockResolvedValue(shape);
     render(<ConnectionPanel state={baseState({ mode: "bridge_down" })} persona="test" />);
 
     const detail = await screen.findByText(shown);
     expect(detail).not.toHaveTextContent(absent);
     expect(detail).not.toHaveTextContent(/launchd/i);
+  });
+
+  it("does not name launchd when the provider is unreachable", async () => {
+    render(<ConnectionPanel state={baseState({ mode: "provider_down" })} persona="test" />);
+
+    expect(await screen.findByText(/on PATH for the background service/i)).not.toHaveTextContent(/launchd/i);
   });
 });
 

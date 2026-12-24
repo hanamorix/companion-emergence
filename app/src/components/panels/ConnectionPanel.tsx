@@ -254,6 +254,7 @@ export function ConnectionPanel({
         stateError={stateError}
         persona={persona}
         canInstallService={supervisorSupported && !inAppImage}
+        inAppImage={inAppImage}
         supervisor={state?.supervisor ?? null}
       />
 
@@ -705,6 +706,7 @@ function StatusBanner({
   stateError,
   persona,
   canInstallService,
+  inAppImage,
   supervisor = null,
 }: {
   mode: PersonaState["mode"];
@@ -712,6 +714,8 @@ function StatusBanner({
   persona: string;
   /** Whether the panel offers the service install below the banner. */
   canInstallService: boolean;
+  /** #924: an old service pointing into a mount keeps the brain from starting there. */
+  inAppImage: boolean;
   /** #456 (Q6): the brain's background loop restarted after an error, or stopped after repeated ones. */
   supervisor?: SupervisorInfo | null;
 }) {
@@ -729,6 +733,7 @@ function StatusBanner({
     detail = canInstallService
       ? "The brain isn't reachable. Try to install the background service below, or run `nell service status` in a terminal."
       : "The brain isn't reachable. Try to restart it here, or close the app and open it again.";
+    if (inAppImage) detail += " If that doesn't help, remove an old service as described under Supervisor below.";
   } else if (mode === "offline") {
     kind = "error";
     headline = "Offline.";
@@ -737,7 +742,7 @@ function StatusBanner({
     kind = "warning";
     headline = "LLM provider unreachable.";
     detail =
-      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the launchd agent.";
+      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the background service.";
   } else if (supervisor?.state === "failed") {
     kind = "warning";
     headline = "Background work stopped.";
