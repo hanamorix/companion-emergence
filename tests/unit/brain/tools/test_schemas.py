@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 
 import pytest
 
@@ -192,15 +193,12 @@ def test_raw_schemas_name_the_companion_only_by_the_placeholder() -> None:
 
 @pytest.mark.parametrize("tool_prefix", ["", "mcp__brain-tools__"])
 def test_no_rendered_schema_keeps_an_unfilled_placeholder(tool_prefix: str) -> None:
-    """#135: walked at every depth, so a slot in a nested description build_schemas skips is caught."""
-    from brain.tools.naming import TOOL_PREFIX_SLOT
-    from brain.tools.schemas import COMPANION_NAME_SLOT, build_schemas
+    """#135: walked at every depth, so a slot in a nested description build_schemas skips is caught, and so is a
+    misspelled one."""
+    from brain.tools.schemas import build_schemas
 
-    left = [
-        text for text in _strings(build_schemas("Mara", tool_prefix=tool_prefix))
-        if COMPANION_NAME_SLOT in text or TOOL_PREFIX_SLOT in text
-    ]
-    assert left == []
+    rendered = _strings(build_schemas("Mara", tool_prefix=tool_prefix))
+    assert [text for text in rendered if re.search(r"\{\w+\}", text)] == []
 
 
 def test_tool_loop_composers_have_no_default_companion_name() -> None:
