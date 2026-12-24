@@ -25,7 +25,9 @@ _spec.loader.exec_module(_runner_loss)
 Gh = Callable[[list[str]], str]  # runs `gh <args>` and returns its stdout; raises on failure
 
 BOT = "github-actions[bot]"  # who the workflow's token writes as
-MAX_LIST = 8000  # characters of a posted list, well under GitHub's limit on a body
+# Characters of a posted list. Chosen by hand: about 80 long test names, still readable in an issue; GitHub's own limit
+# on a body is 65,536. What does not fit is counted in the post.
+MAX_LIST = 8000
 _PASSING = frozenset({"success", "skipped", "neutral"})
 _REPORT = "mutation-report-"  # mutation.yml's artifact name, before the package
 _DIGEST = re.compile(r"<!-- scheduled-run-alarm: list ([0-9a-f]{64}) -->")

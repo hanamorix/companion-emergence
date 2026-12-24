@@ -109,7 +109,7 @@ from brain.persona_config import PersonaConfig
 from brain.tools.dispatch import dispatch
 from brain.update.overlay import loaded_overlay
 from brain.utils.atomic_write import save_with_backup_text
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import counts_since_start, warn_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -1921,6 +1921,10 @@ def build_app(
             "pending_alarms": len(alarms),
             "anomalies": len(anomalies),
             "parse_failures_24h": parse_failures,
+            # #501: how often each `count_throttled` site fired: mostly work a cap or gate dropped, but also lock waits, files
+            # that could not be read and faults of the call counter, so a count is not always lost work. In memory only: it
+            # covers this process's uptime_s, not a day.
+            "cap_counts_since_start": counts_since_start(),
             # #246: the brain's CLI login state — "expired" means background LLM
             # calls are backed off and the app should offer re-authorisation.
             "provider_auth": provider_auth.state(),

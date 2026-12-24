@@ -36,7 +36,7 @@ build).
 
 ### `measure_feels_high_thresholds.py` — tier 1
 
-Copies a synthetic `memories.db` (the path is required: the database is not in the repository) into a fresh temporary directory, feeds its history through the emotion engine's own pure fold functions from an empty state, and counts, per reader condition (the body's rest need and temperature, the research gate, the reflex arcs, and the two frontend expressions), how often it fires under `engine_utils.feels_high_from`, the engine's rule, at each floor of `--floors` (default `0,0.1,0.25,0.5,1.0,2.0`; 0 is the rule without a floor). Two runs (every day active, and a fixed set of days off). It prints a host line (CPU model, architecture, AVX2, cores, RAM; the CPU model is the `model name` field of `/proc/cpuinfo` on Linux and `unknown` on any other system or when the field is missing or unreadable), the database's sha256 and the commit, then firing counts after day 30 and over all ticks, the shift part and the range part alone, the near-zero firings, the survival floor of each floor-0 firing in buckets, how many feelings ever reach each floor, and R(F), the firings the floor removes from the reflex and temperature rows, with the plateau rule's proposal. It checks its own invariants (counts never rise with the floor and the like) and exits 1 when one fails. Refuses a path under the brain's home directory, aborts on a non-empty `-wal` file, removes its copy when it ends, calls no model, no network.
+Copies a synthetic `memories.db` (the path is required: the database is not in the repository) into a fresh temporary directory, feeds its history through the emotion engine's own pure fold functions from an empty state, and counts, per reader condition (the body's rest need and temperature, the research gate, the reflex arcs, and the two frontend expressions), how often it fires under `engine_utils.feels_high_from`, the engine's rule, at each floor of `--floors` (default `0,0.1,0.25,0.5,1.0,2.0`; 0 is the rule without a floor). Two runs (every day active, and a fixed set of days off). It prints a host line (CPU model, architecture, AVX2, cores, RAM; the CPU model is the `model name` field of `/proc/cpuinfo` on Linux and `unknown` on any other system or when the field is missing or unreadable), the local time zone by name and UTC offset (days close on local time, so the counts depend on it), the database's sha256 and the commit, then firing counts after day 30 and over all ticks, the shift part and the range part alone, the near-zero firings, the survival floor of each floor-0 firing in buckets, how many feelings ever reach each floor, and R(F), the firings the floor removes from the reflex and temperature rows, with the plateau rule's proposal (none from a single floor). It checks its own invariants (counts never rise with the floor and the like) and exits 1 when one fails. Refuses a path under the brain's home directory, aborts on a non-empty `-wal` file, removes its copy when it ends, calls no model, no network.
 
 ```bash
 bash scripts/measure_feels_high_thresholds.sh <path to memories.db> [--floors 0,0.1,0.25,0.5,1.0,2.0]
@@ -54,6 +54,16 @@ is also raised in a second issue, once per list. It closes nothing. It reads `WO
 
 Not for running by hand: with a `GH_TOKEN` that can write, it opens and comments on real issues. The tests use a fake
 `gh`. Cost: a few API calls and, for a `mutation` run, its report downloads. No LLM, no live persona.
+
+### `report_vocabulary_changes.py` — tier 3 (reads a live persona with `--live`; writes nothing)
+
+Reports what loading would change in a persona's `emotion_vocabulary.json`: entries changed (each field before and after), dropped or merged, added, engine half-lives that would change, entries the loader skips, unusual values in the file as written (a half-life or clamp that is not a number above 0, a null or blank description, an unknown category), whether NaN or infinity blocks every write, and how many placeholders the running app would ask the model to describe. It runs the app's own load, saved-state name check and repair on a temporary copy (with the file's backups, the repair state, the heal marker, `state/emotion_state.json` and `memories.db`) and removes the copy; the original folder is not written. For the owner to run on their own machine: the default output holds feeling names and descriptions, so never paste it; `--shapes-only` prints counts and shapes that are safe to paste in an issue. A file under the brain's home directory needs `--live`. Close the app first: with a non-empty `memories.db-wal`, or a database that cannot be read, the names from memories are not reported (and the report says so).
+
+```bash
+uv run python scripts/report_vocabulary_changes.py <path to emotion_vocabulary.json> --live --shapes-only
+```
+
+Cost: a few seconds. No LLM calls (no provider is built), no network.
 
 ### `stress_test_image.py` — tier 2
 

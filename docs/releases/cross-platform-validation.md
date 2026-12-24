@@ -31,6 +31,7 @@ once a real machine validates it.
 | Updater `scripts/update.sh` (#179) — bash; the bundled Windows runtime ships no bash | Windows | bundled Windows installs update in the app (Check for updates → brain row, #286 — live validation pending) or with `nell update`, both into the overlay (proved by `scripts/overlay_e2e.sh` on windows-2022); `scripts/update.sh` stays bash for source/dev installs. #255 closed by #286 slice 4 | — |
 | Linux x86_64 real-machine click-through (systemd `--user` install, install-shape) | Linux (Kubuntu 26.04 validator) | code shipped v0.0.15-alpha.3; awaiting manual pass | 7 |
 | systemd install test `LoadState=loaded` + `UnitFileState=enabled` assertions (#160 / #164) | Linux with a live `systemd --user` | reasoned, not executed: self-skips on macOS and on GitHub ubuntu runners; first executes on the Kubuntu validator's run | 164 |
+| AppImage service install is refused with the reason (#411): in the AppImage, press **install systemd supervisor** in the Connection panel. Expect the message about the temporary folder and the `.deb`, no new or changed unit under `~/.config/systemd/user/`, and a brain that is running again afterwards. | Linux (AppImage) | unit-tested on macOS and CI; never clicked through on a real Linux machine | 411 |
 | Kindled-link cross-machine (peer-to-peer over a real relay) | any 2 machines | EXPERIMENTAL, unvalidated cross-machine | 51 |
 | Brain clean-login spawn/stdin flow (`start_brain_login` 40-line URL scan) | Windows/Linux | macOS-live only; 40-line cap may miss a longer banner | 65 |
 

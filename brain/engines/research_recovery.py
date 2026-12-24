@@ -45,6 +45,7 @@ from brain.health.json_io import Recovery, append_jsonl, read_json, read_jsonl, 
 from brain.memory.pending import PendingQueue, route_write
 from brain.memory.store import MemoryStore
 from brain.utils.atomic_write import save_with_backup_text
+from brain.utils.file_lock import file_lock
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -181,7 +182,8 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
             pairs = _pair(persona_dir, interest_id, fresh, log, skipped, deferred, counts)
             _write_pairs(persona_dir, store, pairs, linked, journal_path, deferred, counts, _scopes(persona_dir))
     if linked:
-        _link(persona_dir, log_path, linked)
+        with file_lock(log_path):  # the lock a research tick appends its fire under (#604)
+            _link(persona_dir, log_path, linked)
 
     remaining = [
         f for f in ResearchLog.load(log_path).fires if f.output_memory_id is None and _fire_key(f) not in skipped
