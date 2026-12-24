@@ -373,14 +373,14 @@ def unusable_setting_text(tier: str) -> str | None:
     return unsupported_display(raw)
 
 
+def jobs_on_default(model: str) -> list[str]:
+    """The jobs that ship with ``model`` and run it now. When Claude rejects ``model``, these have nothing to run (#539)."""
+    return [tier for tier in CLAUDE_TIERS if shipped_default(tier) == model and model_for_tier(tier) == model]
+
+
 def shipped_default(tier: str) -> str:
     """The job's shipped default id (the registered default, whatever the settings file holds)."""
     return _CLAUDE_JOBS[tier][1]
-
-
-def is_shipped_default(model: str) -> bool:
-    """True when ``model`` is the shipped default of at least one Claude job."""
-    return any(default == model for _key, default in _CLAUDE_JOBS.values())
 
 
 # ---------------------------------------------------------------------------

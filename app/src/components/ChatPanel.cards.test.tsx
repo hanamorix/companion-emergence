@@ -74,6 +74,9 @@ async function renderWithBothCards() {
       audit_id: "ia_ve_long",
       body: LONG,
       diff: "- I'm fine when tired\n+ I get quieter when tired",
+      old_text: "I'm fine when tired",
+      new_text: "I get quieter when tired",
+      cannot_apply: null,
     });
   });
   return view;

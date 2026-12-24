@@ -100,8 +100,8 @@ def run_voice_reflection_tick(
             return
 
         proposal = {
-            "old_text": parsed.get("old_text", ""),
-            "new_text": parsed.get("new_text", ""),
+            # A text the model left out stays out: as "" a missing new_text would read as "remove the passage" (#907).
+            **{key: parsed[key] for key in ("old_text", "new_text") if key in parsed},
             "diff": parsed.get("diff", ""),
             "rationale": parsed.get("rationale", ""),
             "evidence": evidence,

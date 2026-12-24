@@ -108,4 +108,68 @@ describe("VoiceEditPanel", () => {
     expect(screen.getByText((_, el) => el?.textContent === "- old line")).toBeInTheDocument();
     expect(screen.getByText((_, el) => el?.textContent === "+ new line")).toBeInTheDocument();
   });
+
+  const diffLines = (c: HTMLElement) =>
+    [...c.querySelectorAll(".voice-edit-panel__diff .diff-line")].map((el) => el.textContent);
+  const several = { ...proposal, oldText: "one\n\ntwo", newText: "ONE\nTWO", voiceTemplate: "" };
+
+  it("marks every line of a longer edit as removed or added (#907)", () => {
+    const { container } = render(
+      <VoiceEditPanel proposal={several} persona="nell" onAccept={vi.fn()} onReject={vi.fn()} />,
+    );
+    expect(diffLines(container)).toEqual(["- one", "- ", "- two", "+ ONE", "+ TWO"]);
+  });
+
+  it("shows no added line for an edit that only removes text (#907)", () => {
+    const { container } = render(
+      <VoiceEditPanel proposal={{ ...several, newText: "" }} persona="nell" onAccept={vi.fn()} onReject={vi.fn()} />,
+    );
+    expect(diffLines(container)).toEqual(["- one", "- ", "- two"]);
+    expect(screen.getByText("This removes the text and puts nothing in its place.")).toBeInTheDocument();
+  });
+
+  it("says why an edit can't be applied and offers only Reject (#907)", () => {
+    const { container } = render(
+      <VoiceEditPanel
+        proposal={{ ...several, oldText: "", newText: "only added", cannotApply: "It names no passage." }}
+        persona="nell"
+        onAccept={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+    expect(diffLines(container)).toEqual(["+ only added"]);
+    expect(screen.getByText("This edit can't be applied. It names no passage.")).toBeInTheDocument();
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Reject"]);
+  });
+
+  it("a proposal that arrives refused leaves the focus where the user is typing (#907)", () => {
+    const panel = (cannotApply: string | null) => (
+      <>
+        <input aria-label="chat" />
+        {cannotApply && (
+          <VoiceEditPanel
+            proposal={{ ...several, newText: "", cannotApply }}
+            persona="nell"
+            onAccept={vi.fn()}
+            onReject={vi.fn()}
+          />
+        )}
+      </>
+    );
+    const { rerender } = render(panel(null));
+    screen.getByRole("textbox", { name: "chat" }).focus();
+    rerender(panel("The text is gone."));
+    expect(screen.getByRole("textbox", { name: "chat" })).toHaveFocus();
+    // Nor does it say that the text is removed: nothing will be.
+    expect(screen.queryByText(/this removes the text/i)).toBeNull();
+  });
+
+  it("can't confirm an emptied edit box, which would apply the proposed text instead (#907)", () => {
+    render(<VoiceEditPanel proposal={several} persona="nell" onAccept={vi.fn()} onReject={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /accept with edits/i }));
+    for (const value of ["", " \n"]) {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+      expect(screen.getByRole("button", { name: /confirm/i })).toBeDisabled();
+    }
+  });
 });

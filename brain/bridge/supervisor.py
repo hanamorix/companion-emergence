@@ -148,6 +148,7 @@ from brain.self_model.resolve import (
     increment_gaps_surfaced,
 )
 from brain.soul import cadence as soul_cadence
+from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -2115,8 +2116,9 @@ def _derive_intensity_drivers(
             arc_inputs, horizon=NARRATIVE_WEIGHT_HORIZON_HOURS
         )
     except Exception:
-        logger.debug(
-            "supervisor felt-time: narrative weight read failed; using 0.0", exc_info=True
+        # Throttled (#428): at DEBUG it never reached the runtime log, whose handler is INFO.
+        warn_throttled(
+            logger, "supervisor:narrative_weight", "supervisor felt-time: narrative weight read failed; using 0.0"
         )
 
     return IntensityDrivers(
@@ -3540,7 +3542,7 @@ def _run_initiate_review_tick(
     try:
         _user_presence = compute_user_presence(persona_dir)
     except Exception:
-        logger.debug("_run_initiate_review_tick: compute_user_presence failed", exc_info=True)
+        warn_throttled(logger, "supervisor:user_presence", "supervisor initiate review: user presence read failed; using none")
         _user_presence = None
     # Soft rest gate: suppress recall-resonance when body energy is low.
     # Fail-open: a body-read error must never permanently silence her.
@@ -3551,9 +3553,8 @@ def _run_initiate_review_tick(
         # The gate reads the saved energy level, unrounded (spec 4).
         is_rest_state = _rest_state_from_energy(read_energy_level(persona_dir))
     except Exception:
-        logger.debug(
-            "body-energy rest gate read failed; not resting (fail-open)",
-            exc_info=True,
+        warn_throttled(
+            logger, "supervisor:rest_gate", "supervisor initiate review: energy level read failed; not resting (fail-open)"
         )
         is_rest_state = False  # fail-open: a body bug must never silence her permanently
     _paused_out: list[bool] = []
@@ -3614,8 +3615,8 @@ _VOICE_EVIDENCE_CHARS = 160
 def _read_recent_crystallizations(persona_dir: Path, days: int) -> list[dict]:
     """Recent crystallizations as ``{"id", "ts", "text"}`` (#202: text, not just ids).
 
-    ``text`` is the moment plus why it matters, capped. Failures swallowed —
-    reflection still fires with whatever evidence exists.
+    ``text`` is the moment plus why it matters, capped. A failure is logged
+    and gives [] — reflection still fires with whatever evidence exists.
     """
     from brain.soul.store import SoulStore
 
@@ -3633,6 +3634,10 @@ def _read_recent_crystallizations(persona_dir: Path, days: int) -> list[dict]:
         finally:
             store.close()
     except Exception:
+        warn_throttled(
+            logger, "supervisor:recent_crystallizations", "supervisor voice reflection: recent crystallizations read failed; using none",
+            exc_message=False,  # the rows are private text
+        )
         return []
 
 
@@ -3664,6 +3669,10 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
         finally:
             store.close()
     except Exception:
+        warn_throttled(
+            logger, "supervisor:recent_dreams", "supervisor voice reflection: recent dreams read failed; using none",
+            exc_message=False,  # the rows are private text
+        )
         return []
 
 

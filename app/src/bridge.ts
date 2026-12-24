@@ -179,10 +179,11 @@ export interface PersonaState {
    *  Optional so older bridge builds without the field degrade gracefully. */
   provider_auth_expired?: boolean;
   /** Models the Claude CLI rejected (unknown, or not available to this account) among the models the jobs are
-   *  CONFIGURED with (not the ones they run now); [] when none. The connection panel shows a line for each (#440);
-   *  the bridge drops a record when the model changes or a clean reply arrives for it.
+   *  configured with or run now; [] when none. The connection panel shows a line for each (#440);
+   *  the bridge drops a record when the model changes or a clean reply arrives for it. `failing_jobs` names the
+   *  jobs whose shipped default is the rejected model, so they cannot run (#539).
    *  Optional so older bridge builds degrade gracefully. */
-  model_rejections?: Array<{ model: string; since: string; last_at: string; count: number }>;
+  model_rejections?: Array<{ model: string; since: string; last_at: string; count: number; failing_jobs?: string[] }>;
   /** The chat model setting in the install's settings file that the app does not support (the bridge runs the
    *  shipped default instead), shown cut and cleaned; null when the setting is supported (or the provider ignores
    *  it). The panel shows a plain line (#446). Optional so older bridge builds degrade gracefully. */
@@ -729,6 +730,8 @@ export interface BridgeOverlay {
 export interface BridgeHealth {
   liveness: string;
   version?: string;
+  /** #594: release version + commit of the running brain, for display only (`version` is the one to compare). */
+  build?: string;
   overlay?: BridgeOverlay | null;
   /** #335: KINDLED_NO_OVERLAY is set on the bridge — any overlay is ignored on purpose. */
   overlay_disabled?: boolean;
@@ -1024,13 +1027,14 @@ export async function fetchAttunement(persona: string): Promise<AttunementPayloa
 /**
  * Accept a voice-edit proposal. Pass ``editedText`` to accept with
  * user-supplied modifications; omit (or pass null) to accept as-is.
- * Throws on non-2xx.
+ * A 409 means the edit can't be applied (the voice file changed since it was
+ * proposed, say): the brain's reason comes back. Throws on any other non-2xx.
  */
 export async function acceptVoiceEdit(
   persona: string,
   auditId: string,
   editedText?: string | null,
-): Promise<unknown> {
+): Promise<{ ok: true } | { ok: false; cannotApply: string }> {
   const r = await bridgeFetch(persona, (creds) =>
     fetch(`${creds.url}/initiate/voice-edit/accept`, {
       method: "POST",
@@ -1041,8 +1045,16 @@ export async function acceptVoiceEdit(
       }),
     }),
   );
+  if (r.status === 409) {
+    const body = (await r.json().catch(() => null)) as { detail?: unknown } | null;
+    const detail = body?.detail;
+    return {
+      ok: false,
+      cannotApply: typeof detail === "string" && detail ? detail : "The brain refused it and didn't say why.",
+    };
+  }
   if (!r.ok) throw new Error(`/initiate/voice-edit/accept ${r.status}`);
-  return await r.json();
+  return { ok: true };
 }
 
 /**

@@ -189,6 +189,9 @@ class AuditRow:
     # Voice-edit-only payload (None for kind="message").
     diff: str | None = None
     user_modified: bool = False
+    # The whole passage the edit replaces and what it puts there (#907). None on rows written before these fields.
+    old_text: str | None = None
+    new_text: str | None = None
 
     def record_transition(self, to: StateName, at: str) -> None:
         """Append a state transition; create the delivery block lazily."""
@@ -219,6 +222,10 @@ class AuditRow:
         if self.diff is not None:
             d["diff"] = self.diff
             d["user_modified"] = self.user_modified
+        if self.old_text is not None:
+            d["old_text"] = self.old_text
+        if self.new_text is not None:
+            d["new_text"] = self.new_text
         return d
 
     def to_jsonl(self) -> str:
@@ -239,6 +246,8 @@ class AuditRow:
             delivery=d.get("delivery"),
             diff=d.get("diff"),
             user_modified=d.get("user_modified", False),
+            old_text=d.get("old_text"),
+            new_text=d.get("new_text"),
         )
 
     @classmethod

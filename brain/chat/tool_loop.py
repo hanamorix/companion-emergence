@@ -265,7 +265,7 @@ def _find_monologue_text(invocations: list[dict]) -> str | None:
 
 
 def build_tools_list(
-    companion_name: str = "Nell",
+    companion_name: str,
     *,
     allowed: list[str] | None = None,
     tool_prefix: str = "",
@@ -377,7 +377,7 @@ def run_tool_loop(
     store: MemoryStore,
     hebbian: HebbianMatrix,
     persona_dir: Path,
-    companion_name: str = "Nell",
+    companion_name: str,
     recruited_allowed: list[str] | None = None,
     max_iterations: int = MAX_TOOL_ITERATIONS,
     signal=None,
