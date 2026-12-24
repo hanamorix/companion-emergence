@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -23,6 +25,7 @@ from brain.engines.heartbeat import (
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+from tests.unit.brain.memory.test_hebbian import _log_rows, _log_without_room
 
 pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
@@ -532,36 +535,55 @@ def test_hebbian_gc_prunes_weak_edges(live_engine: HeartbeatEngine) -> None:
     assert live_engine.hebbian.weight("c", "d") > 0.0
 
 
-def test_a_tick_whose_decay_cannot_be_written_still_cleans_up_and_saves_its_time(live_engine: HeartbeatEngine) -> None:
-    links = live_engine.state_path.parent / "hebbian.db"
-    live_engine.hebbian = HebbianMatrix(links)
-    live_engine.hebbian.strengthen("a", "b", delta=0.005)
-    live_engine.hebbian.strengthen("c", "d", delta=0.5)
-    live_engine.run_tick(trigger="open")
-    state = HeartbeatState.load(live_engine.state_path)
+def _links_on_disk(engine: HeartbeatEngine) -> Path:
+    """Give ``engine`` a recorded link store with one link, and take its first tick."""
+    links = engine.state_path.parent / "hebbian.db"
+    engine.hebbian = HebbianMatrix(links)
+    engine.hebbian.strengthen("c", "d", delta=0.5)
+    engine.run_tick(trigger="open")
+    return links
+
+
+def _tick_48h_late(engine: HeartbeatEngine) -> datetime:
+    """Set the saved tick 48 hours back and return it."""
+    state = HeartbeatState.load(engine.state_path)
     assert state is not None
     state.last_tick_at = state.last_tick_at - timedelta(hours=48)
-    state.save(live_engine.state_path)
+    state.save(engine.state_path)
+    return state.last_tick_at
+
+
+def test_a_tick_that_ends_in_the_decay_leaves_the_saved_time_and_the_next_takes_the_span(
+    live_engine: HeartbeatEngine,
+) -> None:
+    links = _links_on_disk(live_engine)
+    saved_at = _tick_48h_late(live_engine)
     live_engine.hebbian._conn.execute("PRAGMA busy_timeout = 0")
-    holder = sqlite3.connect(links, isolation_level=None)
-
-    class Release(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            holder.rollback()  # free again once the decay gave up
-
-    release = Release(level=logging.WARNING)
-    logging.getLogger("brain.memory.hebbian").addHandler(release)
-    try:
+    with closing(sqlite3.connect(links, isolation_level=None)) as holder:
         holder.execute("BEGIN IMMEDIATE")
-        result = live_engine.run_tick(trigger="close")
-    finally:
-        logging.getLogger("brain.memory.hebbian").removeHandler(release)
-        holder.close()
-
-    assert result.edges_pruned == 1
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            live_engine.run_tick(trigger="close")
+    assert HeartbeatState.load(live_engine.state_path).last_tick_at == saved_at
     assert live_engine.hebbian.weight("c", "d") == 0.5
-    saved = HeartbeatState.load(live_engine.state_path)
-    assert saved is not None and saved.tick_count == 1 and saved.last_tick_at > state.last_tick_at
+
+    live_engine.run_tick(trigger="close")
+
+    assert live_engine.hebbian.weight("c", "d") == pytest.approx(0.48, abs=1e-4)
+    assert [op for _, op, _ in _log_rows(links.parent)] == ["insert", "decay"]
+    live_engine.hebbian.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no file-size limit on Windows")
+def test_ticks_with_a_log_that_cannot_grow_take_one_span_off_each(live_engine: HeartbeatEngine, caplog) -> None:
+    links = _links_on_disk(live_engine)
+    with caplog.at_level(logging.DEBUG, logger="brain.memory.hebbian"), _log_without_room(live_engine.hebbian):
+        for tick in range(1, 5):
+            late = _tick_48h_late(live_engine)
+            live_engine.run_tick(trigger="close")
+            assert HeartbeatState.load(live_engine.state_path).last_tick_at > late
+            assert live_engine.hebbian.weight("c", "d") == pytest.approx(0.5 - 0.02 * tick, abs=1e-4)
+    assert sum("change log" in r.getMessage() for r in caplog.records if r.name == "brain.memory.hebbian") == 4
+    assert [op for _, op, _ in _log_rows(links.parent)] == ["insert"]
     live_engine.hebbian.close()
 
 
