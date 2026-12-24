@@ -14,7 +14,7 @@ Approved by the owner on 2026-12-24 (decision sheet v1; S11 and S12 added the sa
 - **Sending it again.** When the last line of the conversation is a user line with exactly the text being sent, that line is used: it is left out of the history, the prompt shows the message once with the time it was first sent, no second line is written, and the reply follows it [S5, S9, S10]. The text compared is the one that is stored, so it includes the lines for attached files.
 - **For how long.** The line is used again until 30 minutes after it was written, the gap that also ends a session (`_SESSION_GAP_MINUTES`). Later, or when its time cannot be read, the message gets a new line with the new time [S11]. Silence is read from the last user line, so a late resend on the old line would look like hours away.
 - **Already read by the memory pass.** When the session's extraction cursor is at or past that line, or a pass is running right now (it holds the session's extraction lock), the line is not used again. A second line is written, so the reply is never extracted without its question [S6].
-- **Stop.** The model call behind a reply cannot be cancelled. When the client has left (Stop, or a closed window), `/stream` keeps the conversation's lock until the reply has ended and is written [S12]. Until then a new message is refused with `session_busy`, and the app gives the text back; a snapshot or a close waits. Before, the lock was let go at the next frame that could not be sent, about 15 seconds later. When the bridge itself stops, it does not wait here.
+- **Stop.** The model call behind a reply cannot be cancelled. When the client has left (Stop, or a closed window), `/stream` keeps the conversation's lock until the reply has ended and is written [S12]. Until then a new message is refused with `session_busy`, and the app gives the text back; a snapshot or a close waits. Before, the lock was let go at the next frame that could not be sent, about 15 seconds later. When the bridge itself stops, it waits here until its grace time (30 seconds) is over, as it does for every open connection. The app shows a plain sentence for `session_busy` instead of the code.
 - **Last seen.** `presence_state.record_inbound_turn` runs when the message is written, whether or not the reply arrives. On a resend it gets the time of the resend [S4]. Nothing reads that field for silence today.
 
 No new file, field or setting. An older brain reads the same rows.
@@ -43,6 +43,7 @@ Through the real `respond()`, in a temp home, with a provider that fails:
 - A failure while her context is being built, before the write, still loses the message. That step makes no model call.
 - After a failed first try, the message counts as contact. A user back after three days reads as just back on the resend, where the prompt of the first try still said three days; and during any reply `get_body_state` already counts the message being answered.
 - A failed one-shot `nell chat "…"` leaves a conversation with only that line, and each new command starts another one.
+- When a disk takes the first write but fails to confirm it, the message is written again with the reply and shows twice.
 - A stopped reply that takes long keeps the conversation busy that long.
 
 ## Deferred

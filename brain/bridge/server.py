@@ -3389,7 +3389,7 @@ def build_app(
             except Exception:
                 # The client left (Stop, or a closed window), but the reply cannot be cancelled and is still written. Its
                 # message is on disk already (#301), so the turn keeps the lock until it ends: a new message, a snapshot
-                # or a close would otherwise come between the two. A cancelled handler (the bridge stopping) does not wait.
+                # or a close would otherwise come between the two. A stopping bridge cancels this wait after its grace time.
                 await asyncio.wait({respond_task})
                 if not respond_task.cancelled() and (failed := respond_task.exception()) is not None:
                     logger.error("stream failed after the client left session=%s", session_id, exc_info=failed)

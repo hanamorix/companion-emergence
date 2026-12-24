@@ -24,6 +24,13 @@ describe("friendlyChatError", () => {
     expect(out).toMatch(/connection panel/i);
   });
 
+  it("explains session_busy: a stopped reply is still being finished (#301)", () => {
+    const out = friendlyChatError("session_busy");
+    expect(out).toMatch(/still finishing/i);
+    expect(out).toMatch(/try again/i);
+    expect(out).not.toMatch(/session_busy/);
+  });
+
   it("passes other errors through unchanged", () => {
     expect(friendlyChatError("Bridge unreachable: Failed to fetch")).toBe(
       "Bridge unreachable: Failed to fetch",

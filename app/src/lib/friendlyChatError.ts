@@ -39,6 +39,10 @@ export function friendlyChatError(raw: string): string {
       "connection panel (the bridge restarts itself afterwards)."
     );
   }
+  if (/session_busy/i.test(raw)) {
+    // #301: after Stop the bridge still finishes the reply, and refuses a new message until it is saved.
+    return "Your companion is still finishing the last reply. Try again in a moment.";
+  }
   // #440: `model_unavailable` or `model_unavailable:<model id>`. The id alphabet matches the
   // bridge's model-id grammar, so only a valid id can ever be echoed here.
   const rejected = /model_unavailable(?::([a-z0-9.-]+))?/i.exec(raw);

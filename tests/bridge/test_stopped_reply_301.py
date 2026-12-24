@@ -51,8 +51,9 @@ class _Held(FakeProvider):
 
 
 class _Bridge:
-    def __init__(self, persona: Path, port: int, app) -> None:
-        self.persona, self.port, self.app = persona, port, app
+    def __init__(self, persona: Path, web: uvicorn.Server, app) -> None:
+        self.persona, self.web, self.app = persona, web, app
+        self.port = web.servers[0].sockets[0].getsockname()[1]
         self.provider = _Held()
         app.state.bridge.provider = self.provider
         self.session_id = create_session("nell").session_id
@@ -65,7 +66,7 @@ class _Bridge:
 
     async def send(self, text: str):
         """The socket and the first frame's type, or its error code."""
-        ws = await websockets.connect(f"ws://127.0.0.1:{self.port}/stream/{self.session_id}", origin="null")
+        ws = await websockets.connect(f"ws://127.0.0.1:{self.port}/stream/{self.session_id}", origin="null", proxy=None)
         with contextlib.suppress(websockets.ConnectionClosed):  # a busy conversation is refused before it reads anything
             await ws.send(json.dumps({"message": text}))
         first = json.loads(await ws.recv())
@@ -106,7 +107,7 @@ def bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Bridge]
     while not web.started:
         assert time.monotonic() < end, "the bridge did not start"
         time.sleep(0.02)
-    running = _Bridge(persona, web.servers[0].sockets[0].getsockname()[1], app)
+    running = _Bridge(persona, web, app)
     try:
         yield running
     finally:
@@ -200,3 +201,16 @@ def test_an_unanswered_message_is_remembered_and_its_resend_is_remembered_with_t
     alone, answered = bridge.provider.extractions
     assert "I planted tulips" in alone and "answer to" not in alone
     assert "I planted tulips" in answered and "answer to I planted tulips" in answered
+
+
+def test_a_stopping_bridge_waits_for_a_stopped_reply_only_as_long_as_its_grace_time(bridge: _Bridge) -> None:
+    bridge.web.config.timeout_graceful_shutdown = 1
+
+    async def scenario() -> None:
+        await bridge.send_and_stop("hello")
+        assert bridge.busy()
+        bridge.web.should_exit = True
+        await _until(lambda: not bridge.busy())
+
+    asyncio.run(scenario())
+    assert not bridge.provider.calls[0].is_set(), "the reply was still being written"

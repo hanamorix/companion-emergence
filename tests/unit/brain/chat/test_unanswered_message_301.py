@@ -20,7 +20,7 @@ from brain.chat.engine import respond
 from brain.chat.rollover import perform_rollover
 from brain.chat.session import create_session, get_or_hydrate_session, reset_registry
 from brain.file_store import save_file_bytes
-from brain.ingest.buffer import extract_lock_path, read_session, write_cursor
+from brain.ingest.buffer import extract_lock_path, ingest_turn, read_session, write_cursor
 from brain.initiate import presence_state
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
@@ -71,6 +71,11 @@ class _Recorder(FakeProvider):
         if len(self.prompts) <= self.failures:
             raise ProviderError("claude_cli_error", "login expired")
         return ChatResponse(content=f"reply {len(self.prompts)}", tool_calls=[])
+
+
+class _Summariser(FakeProvider):
+    def generate(self, prompt: str, *, system: str | None = None) -> str:
+        return "what came before"
 
 
 def _rows(persona: Path, session_id: str) -> list[tuple[str, str]]:
@@ -237,6 +242,37 @@ def test_a_line_the_memory_pass_already_read_is_not_used_again(persona: Path) ->
     assert _rows(persona, session.session_id) == [
         ("user", "I planted tulips"), ("user", "I planted tulips"), ("assistant", "reply 2"),
     ]
+
+
+def test_a_line_is_not_used_again_when_the_memory_pass_s_place_cannot_be_read(persona: Path, monkeypatch) -> None:
+    def unreadable(*_args) -> None:
+        raise OSError("locked by another program")
+
+    session = create_session("nell")
+    provider = _Recorder(persona, session.session_id, failures=1)
+    _fail(persona, session, provider, "I planted tulips")
+    monkeypatch.setattr(engine, "read_cursor", unreadable)
+    _send(persona, session, provider, "I planted tulips")
+    assert [speaker for speaker, _ in _rows(persona, session.session_id)] == ["user", "user", "assistant"]
+
+
+def test_the_emergency_fold_keeps_the_last_forty_rows_before_the_message(persona: Path, monkeypatch) -> None:
+    """The message is in the file when an over-long prompt makes the fold run; it must not push a question out of the kept
+    rows and leave its answer in."""
+    monkeypatch.setattr("brain.chat.compaction.build_compaction_provider", lambda _persona: _Summariser())
+    session = create_session("nell")
+    start = datetime.now(UTC) - timedelta(minutes=10)
+    for i in range(90):
+        stamp = (start + timedelta(seconds=i)).isoformat()
+        ingest_turn(persona, {"session_id": session.session_id, "speaker": "assistant" if i % 2 else "user",
+                              "text": f"{i} " + "word " * 1800, "ts": stamp})
+    write_cursor(persona, session.session_id, stamp)
+    provider = _Recorder(persona, session.session_id)
+    _send(persona, session, provider, "and now?")
+    rows = [(speaker, text.split()[0]) for speaker, text in _rows(persona, session.session_id)]
+    assert rows[0][0] == "summary" and rows[1:3] == [("user", "50"), ("assistant", "51")]
+    assert len(rows) == 1 + 40 + 2
+    assert provider.on_disk[0][-1] == ("user", "and now?")
 
 
 def test_a_message_that_could_not_be_written_first_is_written_with_the_reply(persona: Path, monkeypatch) -> None:
