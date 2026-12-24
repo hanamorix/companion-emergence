@@ -36,11 +36,12 @@ def _code(text: str) -> str:
     return "`" + " ".join(text.split()).replace("`", "'") + "`"
 
 
-def _pages(gh: Gh, path: str) -> Iterator[dict]:
-    """Every item of a REST list, 100 at a time."""
+def _pages(gh: Gh, path: str, key: str | None = None) -> Iterator[dict]:
+    """Every item of a REST list (under `key` when the reply is an object), 100 at a time."""
     joiner = "&" if "?" in path else "?"
     for page in itertools.count(1):
         found = json.loads(gh(["api", f"{path}{joiner}per_page=100&page={page}"]))
+        found = found[key] if key else found
         yield from found
         if len(found) < 100:
             return
@@ -94,7 +95,7 @@ def _report(gh: Gh, repo: str, marker: str, title: str, text: str, digest: str |
 
 def _excluded_tests(gh: Gh, run_id: int, repo: str) -> list[str]:
     """One line per test the run's mutation reports say was left out (`excluded-tests.txt`)."""
-    listed = json.loads(gh(["api", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"]))["artifacts"]
+    listed = _pages(gh, f"repos/{repo}/actions/runs/{run_id}/artifacts", "artifacts")
     lines = []
     for name in sorted(a["name"] for a in listed if a["name"].startswith(_REPORT) and not a["expired"]):
         with tempfile.TemporaryDirectory() as folder:
@@ -111,15 +112,21 @@ def _excluded_tests(gh: Gh, run_id: int, repo: str) -> list[str]:
 
 def raise_alarm(workflow: str, conclusion: str, run_id: int, url: str, repo: str, *, gh: Gh) -> None:
     """Report the finished scheduled run of `workflow`."""
-    if conclusion == "success":
-        lines = _excluded_tests(gh, run_id, repo) if workflow == "mutation" else []
-        if not lines:
-            print(f"run {run_id}: green, nothing to report")
-            return
-        intro = f"The scheduled `{workflow}` run passed, but left out tests that fail on the unmutated copy: {url}"
+    # the failure first: a report that cannot be downloaded must not swallow it
+    if conclusion != "success":
+        _report_failure(workflow, conclusion, run_id, url, repo, gh=gh)
+    # whatever the conclusion: in a red run the packages that passed still left their tests out
+    lines = _excluded_tests(gh, run_id, repo) if workflow == "mutation" else []
+    if lines:
+        intro = f"A scheduled `{workflow}` run left out tests that fail on the unmutated copy: {url}"
         _report(gh, repo, f"<!-- scheduled-run-alarm: {workflow} excluded-tests -->", f"The `{workflow}` run leaves tests out",
                 "\n".join([intro, "", *_bounded(lines)]), hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest())
-        return
+    elif conclusion == "success":
+        print(f"run {run_id}: green, nothing to report")
+
+
+def _report_failure(workflow: str, conclusion: str, run_id: int, url: str, repo: str, *, gh: Gh) -> None:
+    """Raise the run's jobs that did not pass."""
     jobs, notes = _runner_loss._latest_jobs(gh, run_id, repo)
     lines = [f"A scheduled run of `{workflow}` ended in `{conclusion}`: {url}", ""]
     lines += [f"- {_code(job['name'])}: {job['conclusion']}" for job in jobs if job["conclusion"] not in _PASSING]
@@ -138,7 +145,7 @@ def main() -> int:
         raise_alarm(env["WORKFLOW_NAME"], env["CONCLUSION"], int(env["RUN_ID"]), env["RUN_URL"], env["REPO"], gh=run_gh)
     except subprocess.CalledProcessError as error:
         why = " ".join(f"{error} {error.stderr or ''}".split())
-        print(f"::error::the {env['WORKFLOW_NAME']} run {env['RUN_ID']} was not reported: {why}")
+        print(f"::error::the {env['WORKFLOW_NAME']} run {env['RUN_ID']} was not fully reported: {why}")
         return 1
     return 0
 

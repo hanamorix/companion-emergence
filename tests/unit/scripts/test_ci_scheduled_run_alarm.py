@@ -35,10 +35,11 @@ class FakeGh:
     """A repository with one finished run: its `jobs`, their `notes` (annotations), its report `artifacts`
     (`{name: excluded-tests.txt text}`) and the open `issues` and their `comments`. Posting changes them."""
 
-    def __init__(self, *, jobs=(), notes=None, artifacts=None, issues=()):
+    def __init__(self, *, jobs=(), notes=None, artifacts=None, issues=(), expired=()):
         self.jobs = list(jobs)
         self.notes = notes or {}
         self.artifacts = artifacts or {}
+        self.expired = set(expired)
         self.issues = list(issues)
         self.comments: dict[int, list[dict]] = {}
         self.calls = []
@@ -47,6 +48,8 @@ class FakeGh:
         self.calls.append(args)
         if args[:2] == ["run", "download"]:
             name, dest = args[args.index("-n") + 1], Path(args[args.index("-D") + 1])
+            if self.artifacts[name] is None or name in self.expired:  # a report that cannot be fetched
+                raise subprocess.CalledProcessError(1, ["gh", *args], stderr="HTTP 500")
             dest.mkdir(parents=True, exist_ok=True)
             (dest / "results.txt").write_text("", encoding="utf-8")
             (dest / "excluded-tests.txt").write_text(self.artifacts[name], encoding="utf-8")
@@ -60,13 +63,16 @@ class FakeGh:
             else:
                 self.issues.append({"number": 100 + len(self.issues), "user": {"login": BOT}, **fields})
             return "{}"
-        page = int(dict(p.split("=") for p in query.split("&") if p).get("page", 1))
+        params = dict(p.split("=") for p in query.split("&") if p)
+        page = int(params.get("page", 1))
         if path.endswith("/annotations"):
             return json.dumps([{"message": m} for m in self.notes.get(int(path.split("/")[-2]), [])])
         if path.endswith("/jobs"):
             return json.dumps({"jobs": self.jobs})
         if path.endswith("/artifacts"):
-            return json.dumps({"artifacts": [{"name": n, "expired": False} for n in self.artifacts]})
+            size = int(params.get("per_page", 30))  # GitHub's default page
+            found = [{"name": n, "expired": n in self.expired} for n in self.artifacts]
+            return json.dumps({"artifacts": found[(page - 1) * size : page * size]})
         if path.endswith("/comments"):
             found = self.comments.get(int(path.split("/")[-2]), [])
         else:
@@ -129,8 +135,10 @@ def test_it_says_when_the_only_cause_was_that_no_runner_was_available():
 
 def test_a_green_mutation_run_that_left_tests_out_is_raised_and_the_same_list_is_not_repeated():
     alarm = _load()
-    artifacts = {"mutation-report-memory": "tests/a.py::test_one\n", "mutation-report-notes": "", "other": "nope\n"}
-    gh = FakeGh(jobs=[_job(2, "mutate brain/memory", "failure")], artifacts=artifacts)
+    # more reports than one page of 100 holds, the last listed with tests left out, and one that has expired
+    artifacts = {**{f"mutation-report-p{n}": "" for n in range(100)},
+                 "mutation-report-memory": "tests/a.py::test_one\n", "mutation-report-notes": "","mutation-report-old": "gone\n", "other": "nope\n"}
+    gh = FakeGh(jobs=[_job(2, "mutate brain/memory", "failure")], artifacts=artifacts, expired={"mutation-report-old"})
     _alarm(alarm, gh)  # an open failure issue must not take the excluded-test reports
     _alarm(alarm, gh, conclusion="success")
     failures, excluded = gh.issues
@@ -138,6 +146,12 @@ def test_a_green_mutation_run_that_left_tests_out_is_raised_and_the_same_list_is
     assert "brain/notes" not in excluded["body"] and "nope" not in excluded["body"]
     _alarm(alarm, gh, conclusion="success")
     assert len(gh.posts()) == 2  # the same list: nothing new
+    # only the bot's own marker says what was last reported; a person quoting one changes nothing
+    quoted = f"<!-- scheduled-run-alarm: list {'0' * 64} -->"
+    gh.comments[excluded["number"]] = [{"user": {"login": "someone"}, "body": quoted}]
+    _alarm(alarm, gh, conclusion="success")
+    assert len(gh.posts()) == 2
+    gh.comments.clear()
     artifacts["mutation-report-notes"] = "tests/b.py::test_two\n"
     _alarm(alarm, gh, conclusion="success")
     _alarm(alarm, gh, conclusion="success")
@@ -147,6 +161,21 @@ def test_a_green_mutation_run_that_left_tests_out_is_raised_and_the_same_list_is
     artifacts["mutation-report-notes"] = ""
     _alarm(alarm, gh, conclusion="success")
     assert len(gh.comments[excluded["number"]]) == 2 and failures["number"] not in gh.comments
+
+
+def test_a_red_mutation_run_also_reports_the_left_out_tests_even_when_a_download_then_fails():
+    alarm = _load()
+    jobs = [_job(2, "mutate brain/memory", "failure")]
+    gh = FakeGh(jobs=jobs, artifacts={"mutation-report-bridge": "tests/a.py::test_one\n"})
+    _alarm(alarm, gh)
+    failure, excluded = gh.issues
+    assert "`mutate brain/memory`: failure" in failure["body"] and "test_one" not in failure["body"]
+    assert "`tests/a.py::test_one`" in excluded["body"] and "passed" not in excluded["body"]
+    # the failure is posted before any report is read, so a download that fails cannot swallow it
+    broken = FakeGh(jobs=jobs, artifacts={"mutation-report-bridge": None})
+    with pytest.raises(subprocess.CalledProcessError):
+        _alarm(alarm, broken)
+    assert [i["body"] for i in broken.issues] == [failure["body"]]
 
 
 def test_a_long_list_is_cut_at_a_whole_line_and_a_change_past_the_cut_still_counts():

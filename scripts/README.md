@@ -48,12 +48,12 @@ Cost: about 11 seconds with the 19,406-row synthetic database on a 4-core Ryzen 
 
 Run by `.github/workflows/scheduled-run-alarm.yml` when a scheduled run of `mutation` or `timing` completes (#906). A
 run that did not succeed is raised on the one open issue for that workflow (found by a hidden marker, opened if there
-is none), naming the jobs that did not pass. A green `mutation` run whose `excluded-tests.txt` is not empty is raised
-in a second issue, once per list. It closes nothing. It reads `WORKFLOW_NAME`, `CONCLUSION`, `RUN_ID`, `RUN_URL` and
+is none), naming the jobs that did not pass. A `mutation` run, red or green, whose `excluded-tests.txt` is not empty
+is also raised in a second issue, once per list. It closes nothing. It reads `WORKFLOW_NAME`, `CONCLUSION`, `RUN_ID`, `RUN_URL` and
 `REPO` from the environment and calls `gh`.
 
 Not for running by hand: with a `GH_TOKEN` that can write, it opens and comments on real issues. The tests use a fake
-`gh`. Cost: a few API calls and, for a green `mutation` run, its report downloads. No LLM, no live persona.
+`gh`. Cost: a few API calls and, for a `mutation` run, its report downloads. No LLM, no live persona.
 
 ### `stress_test_image.py` — tier 2
 
