@@ -191,6 +191,7 @@ def test_raw_schemas_name_the_companion_only_by_the_placeholder() -> None:
     assert [text for text in raw if "Nell" in text] == []
 
 
+@pytest.mark.no_base_failure(reason="guard: the old code rendered no unfilled slot either; it catches a misspelled or skipped one")
 @pytest.mark.parametrize("tool_prefix", ["", "mcp__brain-tools__"])
 def test_no_rendered_schema_keeps_an_unfilled_placeholder(tool_prefix: str) -> None:
     """#135: walked at every depth, so a slot in a nested description build_schemas skips is caught, and so is a
