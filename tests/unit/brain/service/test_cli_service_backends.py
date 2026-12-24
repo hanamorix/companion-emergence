@@ -237,7 +237,8 @@ def test_a_failed_change_says_that_the_brain_was_stopped_for_it(
     assert cli.main(["service", command, "--persona", "nell", *extra]) == 1
     err = capsys.readouterr().err
     assert "refused" in err
-    assert "The brain was stopped for this and is not running. Open the app to start it again" in err
+    assert "The brain was stopped for this and is not running. Open the app to start it again." in err
+    assert "If that does not work, run: nell service uninstall --persona nell" in err, "a service file left behind"
 
     alive["now"] = False  # it wasn't running before: nothing to say
     assert cli.main(["service", command, "--persona", "nell", *extra]) == 1
@@ -285,3 +286,29 @@ def test_a_config_file_that_cannot_be_written_is_one_error_line(
     nell.chmod(0o755)
     assert cli.main(["service", "install", "--persona", "nell", "--nell-path", str(nell)]) == 1
     assert capsys.readouterr().err.startswith("service install: ")
+
+
+@pytest.mark.parametrize("change", ["install", "uninstall"])
+def test_a_service_manager_that_does_not_answer_is_one_error_line_and_says_the_brain_was_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    import subprocess
+
+    from brain.service import lifecycle, systemd
+
+    _backend(monkeypatch, tmp_path, "linux")
+    running = iter([True])
+    monkeypatch.setattr(lifecycle, "bridge_running", lambda persona: next(running, False))
+    monkeypatch.setattr("brain.bridge.daemon._stop_before_service_change", lambda persona, timeout: True)
+
+    def _hangs(**_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(["systemctl", "--user", "daemon-reload"], 30)
+
+    monkeypatch.setattr(systemd, f"{change}_service", _hangs)
+    nell = tmp_path / "nell"
+    nell.write_text("#!/bin/sh\n", encoding="utf-8")
+    nell.chmod(0o755)
+    extra = ["--nell-path", str(nell)] if change == "install" else []
+    assert cli.main(["service", change, "--persona", "nell", *extra]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith(f"service {change}: ") and "The brain was stopped for this" in err

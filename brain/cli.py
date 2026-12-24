@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -355,7 +356,8 @@ def _service_backend_errors(backend: object) -> tuple[type[BaseException], ...]:
     # #456: an install refused while the bridge runs is reported like any other service error.
     from brain.service.lifecycle import BridgeRunningError
 
-    return (*found, BridgeRunningError) if found else (ValueError, RuntimeError)
+    # A config file that cannot be written or removed, and a service manager that does not answer (#924).
+    return (*(found or (ValueError, RuntimeError)), BridgeRunningError, OSError, subprocess.TimeoutExpired)
 
 
 def _render_service_config(
@@ -488,7 +490,7 @@ def _service_install_handler(args: argparse.Namespace) -> int:
             env_path=args.env_path,
             nellbrain_home=args.nellbrain_home,
         )
-    except (*_service_backend_errors(backend), OSError) as exc:  # OSError: the config file cannot be written
+    except _service_backend_errors(backend) as exc:
         print(f"service install: {exc}", file=sys.stderr)
         _say_if_stopped_for_nothing(args.persona, was_running)
         return 1
@@ -504,7 +506,9 @@ def _say_if_stopped_for_nothing(persona: str, was_running: bool) -> None:
     if was_running and not lifecycle.bridge_running(persona):
         print(
             # Not `nell supervisor start`: with a service installed it asks the same service manager that just failed.
-            "The brain was stopped for this and is not running. Open the app to start it again.",
+            # A failed install can leave its config file behind; the app would then ask that manager as well.
+            "The brain was stopped for this and is not running. Open the app to start it again. "
+            f"If that does not work, run: nell service uninstall --persona {persona}",
             file=sys.stderr,
         )
 
@@ -533,7 +537,7 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
             return 1
     try:
         service_path = backend.uninstall_service(persona=args.persona, keep_config=args.keep_plist)
-    except (*_service_backend_errors(backend), OSError) as exc:  # OSError: the config file cannot be removed
+    except _service_backend_errors(backend) as exc:
         print(f"service uninstall: {exc}", file=sys.stderr)
         _say_if_stopped_for_nothing(args.persona, was_running)
         return 1
