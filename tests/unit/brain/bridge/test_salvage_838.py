@@ -1723,6 +1723,7 @@ def test_an_entry_that_disagrees_with_its_statement_is_not_handed_on(tmp_path, n
         assert _query(out, "SELECT type, name FROM sqlite_master WHERE name = 'change_counter'") == [("table", "change_counter")]
 
 
+@pytest.mark.large_grid(reason="S235: each damage to the search index's entries, with each of the two readings", ids=6)
 @pytest.mark.parametrize("reading", READINGS)
 @pytest.mark.parametrize(
     ("old", "new"),
@@ -1807,6 +1808,7 @@ def _no_search_index(path: Path) -> None:
          "DROP TABLE memories_vocab", "DROP TABLE memories_fts")  # fmt: skip
 
 
+@pytest.mark.large_grid(reason="S235: each sound layout of memories.db passes, with and without the copy", ids=8)
 @pytest.mark.parametrize(
     ("before_copy", "after_copy"),
     [
@@ -1852,6 +1854,7 @@ def _make(folder: Path, name: str) -> Path:
     return path
 
 
+@pytest.mark.large_grid(reason="S235: a sound database of each of the six kinds passes, with and without the copy", ids=12)
 @pytest.mark.parametrize(
     "name", ["memories.db", "hebbian.db", "crystallizations.db", "works.db", "known_names.db", "kindled_link.db"]
 )
