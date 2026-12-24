@@ -10,9 +10,8 @@ runs `brain.narrative_memory.run_pass` with the live moment sweep, once per esti
 Output is counts and durations only, never titles, labels or ids. What it cannot know:
   - pass times are ESTIMATES: every 6 wall hours, at the next heartbeat in heartbeats.log.jsonl;
   - lived time is an ESTIMATE: wall time at the persona's current average lived rate;
-  - only seeds join arcs, as live, where a related memory has to be newer than the arc and older than the 30-day
-    forgetting grace (`RECENT_LIVED_HOURS`), and an arc rarely lives that long. If that rule changes, arcs will hold
-    more, and these figures no longer describe them;
+  - only seeds join arcs here. Live, a memory with a strong stored connection to a member joins too (#952), but the
+    store keeps today's connections, not those of the time, so arcs may hold more than these figures say;
   - soul decisions logged before #676 hold no memory ids, so they open no arc here, where a new one does. After many
     soul decisions in a short time the live figures are higher than these;
   - feelings are the values stored today. Once the emotion engine is live they are read faded, at today's clock,
@@ -72,15 +71,12 @@ _TYPES = ("dream", "growth", "soul")
 
 
 class _Nothing:
-    """No event bus, no co-activation, no vectors: seeds only."""
+    """No event bus and no connections between memories: seeds only."""
 
     def publish(self, _event: dict) -> None: ...
 
     def weight(self, _a: str, _b: str) -> float:
         return 0.0
-
-    def get(self, _memory_id: str) -> None:
-        return None
 
 
 def copy_persona(source: Path, copy: Path) -> None:
@@ -189,7 +185,6 @@ def replay(persona: Path) -> dict:
                 salience_score=lambda _memory, *, ctx=None: 0.0,
                 is_exempt=lambda _memory: False,
                 hebbian=_Nothing(),
-                embeddings=_Nothing(),
                 felt_time_state=SimpleNamespace(lived_age_hours=lived),
             )
             totals.update({k: v for k, v in result.items() if isinstance(v, int)})

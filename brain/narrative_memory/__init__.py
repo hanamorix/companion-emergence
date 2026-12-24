@@ -4,7 +4,7 @@ Third member of the Memory & time cluster (Tier 1 #1). Public surface:
     run_pass(persona_dir, *, event_bus, ...) — ArcUpdatePass orchestrator
 
 Inherits substrate from felt-time (FeltTimeState anchors + lived_age) and
-forgetting (policy.is_exempt + salience.score). Its spec (the 2026-05-19
+forgetting (soul-linked ids + salience.score). Its spec (the 2026-05-19
 narrative-memory design) was never committed and is lost (#797).
 """
 
@@ -20,16 +20,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-import numpy as np
-
 from brain import dev_constants
 from brain.felt_time.anchors import _parse_ts
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.membership import (
-    EmbeddingsView,
-    HebbianView,
-    is_candidate,
-)
+from brain.narrative_memory.membership import HebbianView, is_candidate
 from brain.narrative_memory.policy import arc_title, arc_to_extend, should_close
 from brain.narrative_memory.state import (
     RECENTLY_CLOSED_CAP,
@@ -77,7 +71,6 @@ def run_pass(
     salience_score: Callable[..., float],
     is_exempt: Callable[[_MemoryLike], bool],
     hebbian: HebbianView,
-    embeddings: EmbeddingsView,
     felt_time_state: Any,
     store_available: bool = True,
 ) -> dict[str, int | float]:
@@ -106,7 +99,6 @@ def run_pass(
         # a missing one: every use below already handles None, and the strict state save would raise on it.
         _LOG.warning("narrative_memory: felt-time lived age is not finite (%r); treating it as unknown", lived_age_now)
         lived_age_now = None
-    centroid_cache: dict[str, np.ndarray | None] = {}
     # Arcs opened or extended in THIS pass — staleness check skips them
     # so a freshly-touched arc can't close in the same tick.
     touched_arc_ids: set[str] = set()
@@ -245,12 +237,13 @@ def run_pass(
                 continue
             if is_exempt(memory):
                 continue
-            hit, via = is_candidate(
-                memory, arc, hebbian=hebbian, embeddings=embeddings, centroid_cache=centroid_cache
-            )
-            if not hit:
+            if not is_candidate(memory, arc, hebbian=hebbian):
                 continue
             sal = salience_score(memory, ctx=None)
+            over = len(arc.members) - dev_constants.MAX_ARC_MEMBERS
+            if over >= 0 and sal <= sorted(m.salience_at_join for m in arc.members)[over]:
+                # The cap below would evict it at once, and the next pass add it again: such an arc never closes (#952).
+                continue
             new_member = ArcMember(
                 memory_id=memory.id,
                 joined_at_iso=_now_iso(),
@@ -270,7 +263,7 @@ def run_pass(
                     "ts_iso": new_member.joined_at_iso,
                     "lived_age_hours": new_member.lived_age_at_join,
                     "salience_at_join": sal,
-                    "via": via,
+                    "via": "hebbian",
                 },
             )
             counts["extended"] += 1

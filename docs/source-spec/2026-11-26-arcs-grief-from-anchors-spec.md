@@ -90,7 +90,12 @@ An arc had something to lose when it had grown beyond its first moment (it holds
 
 Note (not a decision): today's `all_members_lost` close (`not arc.members`) is left as it is. No path empties an arc's members, because lost members stay listed, so it does not fire.
 
-Membership keeps the hebbian-or-embedding test and reads hebbian only through `HebbianView.weight` [D14]. Grief keeps `brain.grief.breadcrumb.write_breadcrumb` and adds no emotion representation [D15].
+A memory made after an arc opened joins it when it has a strong stored connection to one of its members (`MEMBER_HEBBIAN_THRESHOLD`), read only through `HebbianView.weight` [D14, changed by #952]:
+- How new the memory is does not matter. Soul memories and memories under review stay out. The sweep used to borrow forgetting's exemption rule, whose 30-day grace is longer than an arc lives, so nothing could join.
+- Similar meaning does not count. The limit (cosine 0.6) was set for an earlier embedding model. With the current one every pair of memories measured scored above it, so each new memory would have joined every open arc.
+- A full arc (`MAX_ARC_MEMBERS`) takes a related memory only when it matters more than the member it would push out. Otherwise the same memories would join and be evicted on every pass, and the arc would never close.
+
+Grief keeps `brain.grief.breadcrumb.write_breadcrumb` and adds no emotion representation [D15].
 
 ### New parts and the alternatives
 
@@ -106,7 +111,7 @@ Membership keeps the hebbian-or-embedding test and reads hebbian only through `H
   - felt time's `_SOURCES` rows: `DreamEngine._log`, `append_growth_event`, `append_audit_entry`;
   - felt-time lived age;
   - `MemoryStore` (candidate pool, member feelings through the emotion engine);
-  - `HebbianView` and embeddings (membership);
+  - `HebbianView` (membership);
   - the forgetting graveyard (lost members).
 - **Feeds:**
   - `narrative_weight`, which feeds the lived-age rate and forgetting's fade gate (D9);
@@ -178,5 +183,5 @@ Every test runs in a temp `KINDLED_HOME` with the real writers. The live persona
 
 - **Volume in a soul backlog.** Soul moments open arcs from their new ids, so a backlog of soul decisions worked off in a short time can hold many arcs open at once. Time's heaviness reads the strongest open arc, not their sum, so it stays bounded; each pass does more work.
 - **Volume limits.** You decide whether to cap open arcs or change the numbers after seeing the D8 replay, before it ships [D7, D8, D12].
-- **Known states.** A pass that dies between logging a close and writing its grief loses that grief (#953). A write cut short by a full disk or a power cut, or a clock that ran ahead and was corrected, can make a pass skip moments (#955). Related memories cannot join an arc while forgetting's 30-day grace is longer than an arc lives, so today an arc grows only by later moments (#952). A dream felt time never labelled opens no arc (D21). A felt-time cold start reads as lived age 0.0, which counts as known, so a pass in that state stamps 0.0; after #385 that needs every felt-time backup to be unreadable. An unreadable moment log makes every pass raise, so no arc closes until the file is readable; the log line repeats each pass. A growth or soul row with an empty label is not a moment at all (#676's counting rules), so only a dream with an empty label can extend an arc by its seeds. While the clock runs ahead, a saved cursor lies in the future, and moments up to that time are skipped once it is corrected.
+- **Known states.** A pass that dies between logging a close and writing its grief loses that grief (#953). A write cut short by a full disk or a power cut, or a clock that ran ahead and was corrected, can make a pass skip moments (#955). Few memories have a strong stored connection, because connections fade and little builds them up again (#960), so today an arc grows mostly by later moments. A dream felt time never labelled opens no arc (D21). A felt-time cold start reads as lived age 0.0, which counts as known, so a pass in that state stamps 0.0; after #385 that needs every felt-time backup to be unreadable. An unreadable moment log makes every pass raise, so no arc closes until the file is readable; the log line repeats each pass. A growth or soul row with an empty label is not a moment at all (#676's counting rules), so only a dream with an empty label can extend an arc by its seeds. While the clock runs ahead, a saved cursor lies in the future, and moments up to that time are skipped once it is corrected.
 - **Members-only fade protection.** Holding an open arc's own members against fading, rather than all memories, is not built [D5].
