@@ -1532,3 +1532,29 @@ def test_a_declined_selection_with_no_keywords_ticks_no_memories(tmp_path: Path)
         assert (row.recall_count, row.last_accessed_at) == (0.0, None)
     finally:
         store.close()
+
+
+def test_a_short_keyword_brings_no_unrelated_memory_into_research(tmp_path: Path):
+    """#887 review: "art" and "tea" are inside "party", "heart", "team" and "stay steady". Those memories must reach neither
+    the prompt nor a recall tick, and must not crowd out an older memory that really mentions the topic."""
+    _write_interests(tmp_path / "interests.json", [_interest_dict(topic="the art of tea", related_keywords=["art", "tea"])])
+    store = MemoryStore(":memory:")
+    try:
+        real = _seed_conversation_memory(store, "Hana brewed tea the slow way")
+        unrelated = [
+            _seed_conversation_memory(store, text)
+            for text in ("the party was loud", "the team met", "stay steady", "my heart sank", "steam on the window")
+        ]
+        provider = ScriptedProvider(
+            ['{"choice": "i1", "why": "it connects"}', "NOTES:\nfound X\n\nMEMORY:\nI liked it.\n\nVERDICT:\ncontinue"]
+        )
+        res = _build_engine(tmp_path, store, provider=provider).run_tick(trigger="manual", days_since_human_override=5.0)
+
+        assert res.fired is not None
+        prompt = provider.calls[1][0]
+        assert "Hana brewed tea the slow way" in prompt
+        assert [t for t in ("party", "team", "steady", "heart", "steam") if t in prompt] == []
+        assert store.get(real, bump=False).recall_count > 0
+        assert [store.get(m, bump=False).recall_count for m in unrelated] == [0.0] * 5
+    finally:
+        store.close()
