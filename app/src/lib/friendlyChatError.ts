@@ -111,18 +111,23 @@ export function modelDefaultRejectedMessage(model: string, jobs: string[]): stri
         : `the ${named.slice(0, -1).join(", ")} and ${named[named.length - 1]} jobs`;
   const who = [chat ? "chat" : "", listed].filter(Boolean).join(" and ");
 
-  const commands: string[] = [];
-  if (chat) commands.push("`nell model set <model>`" + (others.length ? " for chat" : ""));
-  if (others.length === 1) {
-    commands.push(`\`nell model set-tier ${others[0]} <model>\`` + (chat ? " for the other" : ""));
-  } else if (others.length > 1) {
-    commands.push(`\`nell model set-tier <job> <model>\` (write the job with dashes, like ${others[0]})`);
+  // Chat can be changed in this panel; the other jobs only from the terminal.
+  const tier = others.length === 1 ? others[0] : "<job>";
+  const command = `\`nell model set-tier ${tier} <model>\``;
+  const dashes = others.length > 1 ? ` (write the job with dashes, like ${others[0]})` : "";
+  let fix: string;
+  if (!chat) {
+    fix = `set another model${others.length > 1 ? " for each" : ""} with ${command}${dashes}`;
+  } else if (others.length === 0) {
+    fix = "use change to pick another model (or run `nell model set <model>`)";
+  } else {
+    const rest = others.length > 1 ? "each of the others" : "the other";
+    fix = `set another model: use change for chat (or run \`nell model set <model>\`), and ${command} for ${rest}${dashes}`;
   }
-  const each = others.length > 1 ? " for each" : "";
 
   return (
     `Claude rejected the model "${shortenModelId(model)}", the default for ${who}, so ${jobs.length > 1 ? "they" : "it"} can't run. ` +
-    `Update Claude Code, or set another model${each} with ${commands.join(" and ")}.`
+    `Update Claude Code, or ${fix}.`
   );
 }
 

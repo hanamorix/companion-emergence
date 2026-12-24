@@ -107,6 +107,8 @@ export function ConnectionPanel({
     guardTimerRef.current = null;
     guardRef.current = null;
     setPendingNotice(false);
+    // The pick stands in for the polled model only while a poll may predate it; after that the bridge is right.
+    setLocalModel(null);
   };
   useEffect(() => {
     const g = guardRef.current;
@@ -133,12 +135,14 @@ export function ConnectionPanel({
   // A job whose default was rejected too did not get anywhere by falling back, so nothing says that it did.
   const stuck = new Set((state?.model_rejections ?? []).flatMap((rec) => rec.failing_jobs ?? []));
   const rejectionLines = (state?.model_rejections ?? []).flatMap((rec) => {
-    const jobs = fallbacks.filter((f) => f.configured === rec.model);
-    const chosen = rec.model === displayModel || jobs.some((f) => f.job === "interactive-chat");
-    if (jobs.length > 0 && jobs.every((f) => stuck.has(f.job))) return [];
-    if (rec.model !== displayModel && rec.model === conn?.model && localModel !== null) return [];
+    // Jobs that cannot run are said first, whatever else is true of the record.
     if (rec.failing_jobs?.length) return [modelDefaultRejectedMessage(rec.model, rec.failing_jobs)];
-    return [modelRejectedNowMessage(rec.model, chosen, jobs.length > 0)];
+    const jobs = fallbacks.filter((f) => f.configured === rec.model);
+    const moved = jobs.filter((f) => !stuck.has(f.job));
+    if (jobs.length > 0 && moved.length === 0) return [];
+    const chosen = rec.model === displayModel || moved.some((f) => f.job === "interactive-chat");
+    if (rec.model !== displayModel && rec.model === conn?.model && localModel !== null) return [];
+    return [modelRejectedNowMessage(rec.model, chosen, moved.length > 0)];
   });
   // #446: a hand-edited unsupported `model` value (Sonnet runs instead). Hidden at once after the user applies a
   // model here; the bridge's next poll then reports null.
