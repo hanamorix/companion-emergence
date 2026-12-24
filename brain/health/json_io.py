@@ -510,8 +510,8 @@ def read_json_result(
     walk whatever ``recover`` says (the first valid of the main and its backups, else ``default()``), nothing is written or kept
     aside, and a present main that was not usable is recorded in the collector with the copy that was read, for the command's report
     and its offer to repair. Its yes-repair is this read under ``Recovery.HEAL`` with the collector's persona folder. A caller that
-    repairs passes none. The one exception to the walk's answer: under ``Recovery.DEFAULT`` without ``entries``, a main that
-    cannot be read gives ``default()``, as the real read does.
+    repairs passes none. The one exception to the walk's answer: under ``Recovery.DEFAULT``, a main that cannot be read gives
+    ``default()``, as the real read does (a file with ``entries`` is still merged from its backups).
 
     ``default`` is a zero-argument factory (called per use). It is required for every policy but RAISE, under which it
     applies only to a missing file; a reset writes it, so it has the file's own shape. ``expect`` is a type (or tuple) the
@@ -548,7 +548,7 @@ def read_json_result(
             entries=entries,
         )
         heals = recover in (Recovery.HEAL, Recovery.RESTORE)  # a loader's own read, preferred for the yes-repair
-        as_real = recover is Recovery.DEFAULT and entries is None  # the real read takes no backup for a read fault
+        as_real = recover is Recovery.DEFAULT  # the real read takes no backup for a read fault
         return _read_dry(path, default, kind, dry_reads, repair, heals, default_if_unreadable=as_real)
     return _read(
         path,
@@ -1096,8 +1096,8 @@ def _read_dry(
     """A read that writes nothing: the walk's answer (#838 S5Q5, B11 Q2). A present main that was not usable is recorded in
     ``reads`` (never a missing one: a missing file is not damage). Nothing is kept aside, rotated or reported to the alarm log.
     For a file with declared entries, a main that did not serve (damaged, unreadable or missing) is merged in memory with its
-    backups as the repair merges them, newest first (3.6). With ``default_if_unreadable`` (a DEFAULT read of a file with no
-    declared entries) a main that cannot be read gives ``default()``, as the real read does, and no copy is named."""
+    backups as the repair merges them, newest first (3.6). With ``default_if_unreadable`` (a DEFAULT read) a main that cannot
+    be read gives ``default()``, as the real read does, and no whole copy is named; declared entries are still merged."""
     with question_notice.muted():
         walk = _walk(path, kind)
         if default_if_unreadable and walk.main == "unreadable":
