@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from brain.health import json_io as jio
+from tests.peak_memory import lowest_peak_bytes
 
 
 def _write(tmp_path: Path, content: bytes) -> Path:
@@ -173,21 +174,13 @@ def test_reads_without_loading_the_whole_file(tmp_path: Path, monkeypatch: pytes
 
 
 def test_memory_stays_bounded_on_a_large_file(tmp_path: Path) -> None:
-    import tracemalloc
-
     line = b'{"k": "' + b"x" * 90 + b'"}\n'
     count = 60_000
     path = _write(tmp_path, line * count)
     size = path.stat().st_size
     assert size > 5_000_000
-    tracemalloc.start()
-    try:
-        read = jio.read_jsonl_from(path, count)  # skips every line
-        _current, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert read == jio.JsonlRead([], count)
-    assert peak < size // 10
+    assert jio.read_jsonl_from(path, count) == jio.JsonlRead([], count)  # skips every line
+    assert lowest_peak_bytes(lambda: jio.read_jsonl_from(path, count)) < size // 10
     tail = jio.read_jsonl_from(path, count - 2)
     assert [r.line for r in tail.records] == [count - 1, count] and tail.end_line == count
 

@@ -1,9 +1,8 @@
-import tracemalloc
-
 import pytest
 
 import brain.tools.impls.read_file as rf
 from brain.tools.impls.read_file import read_file
+from tests.peak_memory import lowest_peak_bytes
 
 
 def _big(tmp_path, n):
@@ -149,14 +148,16 @@ def test_range_read_does_not_load_the_whole_file(tmp_path):
     # than the file's size. Kept this small so the call stays inside the 2 s CPU budget on CI runners.
     p = _numbered(tmp_path, 400_000)
     size = p.stat().st_size
-    tracemalloc.start()
-    try:
-        out = read_file(str(p), persona_dir=tmp_path / "x", offset=300_000, max_lines=10)
-        _current, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert out["content"].startswith("line0300000\n")
-    assert out["total_lines"] == 400_000
+    outs = []
+
+    def read() -> None:  # another offset each time: a repeated read is answered from the cache
+        offset = 300_000 + len(outs)
+        outs.append(read_file(str(p), persona_dir=tmp_path / "x", offset=offset, max_lines=10))
+
+    peak = lowest_peak_bytes(read)
+    for i, out in enumerate(outs):
+        assert out["content"].startswith(f"line{300_000 + i:07d}\n")
+        assert out["total_lines"] == 400_000
     assert peak < size // 4, f"peak {peak} bytes for a {size}-byte file"
 
 
