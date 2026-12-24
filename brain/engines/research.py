@@ -206,10 +206,10 @@ class ResearchEngine:
         now = datetime.now(UTC)
 
         interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
-        # Load existing log so new fires append cumulatively (rather than
-        # clobbering prior fire history on save); the append re-reads it. Cooldown logic is driven by
-        # Interest.last_researched_at, not this log — the log is audit-trail only.
-        log = ResearchLog.load(self.research_log_path)
+        # An early check only: a log that can't be read stops the tick here, before the model call. The append below reads
+        # it again under its lock (#604). Cooldown logic is driven by Interest.last_researched_at, not this log — the log
+        # is audit-trail only.
+        ResearchLog.load(self.research_log_path)
 
         if not interests.interests:
             if self._seed_interests_from_voice():
