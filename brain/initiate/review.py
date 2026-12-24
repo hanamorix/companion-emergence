@@ -60,7 +60,7 @@ from brain.initiate.reflection import (
 from brain.initiate.resonance import run_resonance_tick
 from brain.initiate.schemas import AuditRow, InitiateCandidate, make_audit_id
 from brain.initiate.user_pattern import UserPresence
-from brain.initiate.voice_edit import why_not_applicable
+from brain.initiate.voice_edit import why_not_applicable, without_blank_edges
 from brain.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -261,13 +261,13 @@ def _process_one_candidate(
     diff_payload: str | None = None
     old_text: str | None = None
     new_text: str | None = None
-    cannot_apply: str | None = None
     if candidate.kind == "voice_edit_proposal":
-        diff_payload = proposal.get("diff", "") or None
+        diff = proposal.get("diff")
+        diff_payload = diff if isinstance(diff, str) and diff else None
         old_text, new_text = proposal.get("old_text"), proposal.get("new_text")
-        if not (isinstance(old_text, str) and isinstance(new_text, str)):
-            old_text = new_text = ""  # the model's answer is malformed: shown as not applicable, never guessed at
-        cannot_apply = why_not_applicable(old_text, current_voice)
+        # A missing or malformed text is never guessed at: "" and None are what `why_not_applicable` refuses.
+        old_text = without_blank_edges(old_text) if isinstance(old_text, str) else ""
+        new_text = without_blank_edges(new_text) if isinstance(new_text, str) else None
 
     row = AuditRow(
         audit_id=audit_id,
@@ -314,7 +314,9 @@ def _process_one_candidate(
                 diff=diff_payload,
                 old_text=old_text,
                 new_text=new_text,
-                cannot_apply=cannot_apply,
+                cannot_apply=(
+                    why_not_applicable(row, current_voice) if candidate.kind == "voice_edit_proposal" else None
+                ),
             )
         except Exception:
             logger.exception(

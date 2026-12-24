@@ -1040,8 +1040,12 @@ export async function acceptVoiceEdit(
     }),
   );
   if (r.status === 409) {
-    const { detail } = (await r.json()) as { detail: string };
-    return { ok: false, cannotApply: detail };
+    const body = (await r.json().catch(() => null)) as { detail?: unknown } | null;
+    const detail = body?.detail;
+    return {
+      ok: false,
+      cannotApply: typeof detail === "string" && detail ? detail : "The brain refused it and didn't say why.",
+    };
   }
   if (!r.ok) throw new Error(`/initiate/voice-edit/accept ${r.status}`);
   return { ok: true };

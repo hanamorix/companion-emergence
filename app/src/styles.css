@@ -443,6 +443,7 @@ html[data-reduced-motion="true"] *::after {
 }
 .voice-edit-panel__rationale,
 .voice-edit-panel__blocked,
+.voice-edit-panel__notice,
 .voice-edit-panel__evidence {
   margin: 0;
   font-size: 13px;

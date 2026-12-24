@@ -2618,7 +2618,7 @@ def build_app(
             update_audit_state,
         )
         from brain.initiate.memory import update_initiate_memory_for_state
-        from brain.initiate.voice_edit import NAMES_NO_PASSAGE, PASSAGE_NOT_FOUND, proposed_texts
+        from brain.initiate.voice_edit import proposed_texts, why_not_applicable
         from brain.persona_config import PersonaConfig
         from brain.pronouns import resolve
         from brain.soul.store import SoulStore, VoiceEvolution
@@ -2651,27 +2651,30 @@ def build_app(
                 detail=f"no voice-edit audit row for {audit_id}",
             )
 
-        old_text, proposed_new_text = proposed_texts(matched)
-        # The two refusals below are the ones `why_not_applicable` tells the app about beforehand: same rule, same words.
-        if not old_text.strip():
-            raise HTTPException(status_code=409, detail=NAMES_NO_PASSAGE)
+        # #907: an edit already applied is not applied again (its new text can contain the old). The saved evolution says so,
+        # not the audit state: that is written before the file, and a retry after a failed file write must go through.
+        # A store that can't be read fails the request here, before anything is written.
+        soul_store = SoulStore(str(s.persona_dir / "crystallizations.db"))
+        try:
+            applied = next((v for v in soul_store.list_voice_evolution() if v.id == f"ve_{audit_id}"), None)
+        finally:
+            soul_store.close()
+        if applied is not None:
+            return {"ok": True, "applied": applied.new_text, "user_modified": applied.user_modified}
 
+        old_text, proposed_new_text = proposed_texts(matched)
         user_modified = isinstance(with_edits, str) and with_edits != ""
         new_text = with_edits if user_modified else proposed_new_text
 
-        # Pre-flight the voice template: existence + old_text presence are
-        # validated BEFORE the audit transition so we don't record a
-        # transition we can't honour. The actual file write happens after
-        # the audit update — see comment below.
+        # Pre-flight the voice template: the same check that told the app
+        # whether to offer Accept, run BEFORE the audit transition so we
+        # don't record a transition we can't honour. The actual file write
+        # happens after the audit update — see comment below.
         voice_path = s.persona_dir / "voice.md"
-        if not voice_path.exists():
-            raise HTTPException(status_code=409, detail="voice.md not found")
-        current = voice_path.read_text(encoding="utf-8")
-        if old_text not in current:
-            raise HTTPException(
-                status_code=409,
-                detail=PASSAGE_NOT_FOUND,
-            )
+        current = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+        refusal = why_not_applicable(matched, current, with_edits if user_modified else None)
+        if refusal is not None:
+            raise HTTPException(status_code=409, detail=refusal)
         new_content = current.replace(old_text, new_text, 1)
 
         # Place 1: audit row FIRST — record replied_explicit transition.

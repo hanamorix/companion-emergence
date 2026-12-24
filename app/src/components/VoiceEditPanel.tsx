@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export type VoiceEditProposal = {
   auditId: string;
@@ -18,13 +18,28 @@ const capitalize = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 type Props = {
   proposal: VoiceEditProposal;
   persona: string;
-  onAccept: (auditId: string, withEdits: string | null) => void;
-  onReject: (auditId: string) => void;
+  /** Both settle when the request is done, failed or not; the panel's buttons wait for that. */
+  onAccept: (auditId: string, withEdits: string | null) => void | Promise<void>;
+  onReject: (auditId: string) => void | Promise<void>;
 };
 
 export function VoiceEditPanel({ proposal, persona, onAccept, onReject }: Props) {
   const [editMode, setEditMode] = useState(false);
   const [editedText, setEditedText] = useState(proposal.newText);
+  // One request at a time: a second Accept could apply the edit twice (#907).
+  const [busy, setBusy] = useState(false);
+  const send = (request: void | Promise<void>) => {
+    setBusy(true);
+    void Promise.resolve(request).finally(() => setBusy(false));
+  };
+
+  // A refused accept takes away the button that had the focus, so the reason gets it. A proposal that arrives with a
+  // reason leaves the focus where the user is typing.
+  const reasonRef = useRef<HTMLParagraphElement>(null);
+  const reasonOnArrival = useRef(proposal.cannotApply);
+  useEffect(() => {
+    if (proposal.cannotApply !== reasonOnArrival.current) reasonRef.current?.focus();
+  }, [proposal.cannotApply]);
 
   const lines = proposal.voiceTemplate.split("\n");
   const targetIdx = proposal.oldText ? lines.findIndex((l) => l.trim() === proposal.oldText.trim()) : -1;
@@ -68,19 +83,25 @@ export function VoiceEditPanel({ proposal, persona, onAccept, onReject }: Props)
         </pre>
       </div>
 
+      {proposal.oldText && !proposal.newText && !proposal.cannotApply && !editMode && (
+        <p className="voice-edit-panel__notice">This removes the text and puts nothing in its place.</p>
+      )}
       {proposal.cannotApply && (
-        <p className="voice-edit-panel__blocked" role="status">
+        <p className="voice-edit-panel__blocked" role="status" ref={reasonRef} tabIndex={-1}>
           {`This edit can't be applied. ${proposal.cannotApply}`}
         </p>
       )}
       <div className="voice-edit-panel__actions">
         {proposal.cannotApply ? (
-          <button onClick={() => onReject(proposal.auditId)}>Reject</button>
+          <>
+            {editMode && <textarea value={editedText} readOnly aria-label="Your edited text, not applied" />}
+            <button disabled={busy} onClick={() => send(onReject(proposal.auditId))}>Reject</button>
+          </>
         ) : !editMode ? (
           <>
-            <button onClick={() => onAccept(proposal.auditId, null)}>Accept</button>
-            <button onClick={() => setEditMode(true)}>Accept with edits</button>
-            <button onClick={() => onReject(proposal.auditId)}>Reject</button>
+            <button disabled={busy} onClick={() => send(onAccept(proposal.auditId, null))}>Accept</button>
+            <button disabled={busy} onClick={() => setEditMode(true)}>Accept with edits</button>
+            <button disabled={busy} onClick={() => send(onReject(proposal.auditId))}>Reject</button>
           </>
         ) : (
           <>
@@ -90,8 +111,10 @@ export function VoiceEditPanel({ proposal, persona, onAccept, onReject }: Props)
               aria-label="Edit the proposed new text"
             />
             {/* An empty text is not sent as an edit: the brain would apply the proposed text instead. */}
-            <button disabled={!editedText} onClick={() => onAccept(proposal.auditId, editedText)}>Confirm</button>
-            <button onClick={() => setEditMode(false)}>Cancel</button>
+            <button disabled={busy || !editedText.trim()} onClick={() => send(onAccept(proposal.auditId, editedText))}>
+              Confirm
+            </button>
+            <button disabled={busy} onClick={() => setEditMode(false)}>Cancel</button>
           </>
         )}
       </div>

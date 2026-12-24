@@ -390,15 +390,15 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
         const known = typeof event.old_text === "string" && typeof event.new_text === "string";
         const proposal: VoiceEditProposal = {
           auditId,
-          oldText: known ? String(event.old_text) : "",
-          newText: known ? String(event.new_text) : "",
+          oldText: typeof event.old_text === "string" ? event.old_text : "",
+          newText: typeof event.new_text === "string" ? event.new_text : "",
           rationale: body,
           evidence: [],
           voiceTemplate: "",
           diff: typeof event.diff === "string" ? event.diff : "",
-          cannotApply: !known
-            ? "The brain didn't say exactly what it would change."
-            : typeof event.cannot_apply === "string" ? event.cannot_apply : null,
+          cannotApply: typeof event.cannot_apply === "string"
+            ? event.cannot_apply
+            : known ? null : "The brain didn't say exactly what it would change.",
         };
         setActiveVoiceEdits((prev) => (prev.some((v) => v.auditId === auditId) ? prev : [...prev, proposal]));
         return;
@@ -1009,8 +1009,8 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               key={p.auditId}
               proposal={p}
               persona={persona}
-              onAccept={(id, withEdits) => {
-                void acceptVoiceEdit(persona, id, withEdits)
+              onAccept={(id, withEdits) =>
+                acceptVoiceEdit(persona, id, withEdits)
                   .then((res) =>
                     setActiveVoiceEdits((prev) =>
                       res.ok
@@ -1018,13 +1018,13 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
                         : prev.map((v) => (v.auditId === id ? { ...v, cannotApply: res.cannotApply } : v)),
                     ),
                   )
-                  .catch((e) => console.error("voice-edit accept failed", e));
-              }}
-              onReject={(id) => {
-                void rejectVoiceEdit(persona, id)
+                  .catch((e) => console.error("voice-edit accept failed", e))
+              }
+              onReject={(id) =>
+                rejectVoiceEdit(persona, id)
                   .then(() => setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== id)))
-                  .catch((e) => console.error("voice-edit reject failed", e));
-              }}
+                  .catch((e) => console.error("voice-edit reject failed", e))
+              }
             />
           ))}
         </div>

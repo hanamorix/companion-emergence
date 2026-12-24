@@ -125,6 +125,7 @@ describe("VoiceEditPanel", () => {
       <VoiceEditPanel proposal={{ ...several, newText: "" }} persona="nell" onAccept={vi.fn()} onReject={vi.fn()} />,
     );
     expect(diffLines(container)).toEqual(["- one", "- ", "- two"]);
+    expect(screen.getByText("This removes the text and puts nothing in its place.")).toBeInTheDocument();
   });
 
   it("says why an edit can't be applied and offers only Reject (#907)", () => {
@@ -144,7 +145,9 @@ describe("VoiceEditPanel", () => {
   it("can't confirm an emptied edit box, which would apply the proposed text instead (#907)", () => {
     render(<VoiceEditPanel proposal={several} persona="nell" onAccept={vi.fn()} onReject={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: /accept with edits/i }));
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
-    expect(screen.getByRole("button", { name: /confirm/i })).toBeDisabled();
+    for (const value of ["", " \n"]) {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+      expect(screen.getByRole("button", { name: /confirm/i })).toBeDisabled();
+    }
   });
 });

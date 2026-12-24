@@ -5,7 +5,7 @@
 // hardcoded "Nell" doesn't sneak back in.
 
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -1053,9 +1053,13 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
   it.each([
     ["several lines", { diff: "- one\n- two\n+ ONE\n+ TWO", old_text: "one\ntwo", new_text: "ONE\nTWO", cannot_apply: null },
       "- one- two+ ONE+ TWO", null],
+    ["indented text", { diff: "", old_text: "  - one", new_text: "    - ONE  ", cannot_apply: null },
+      "-   - one+     - ONE  ", null],
     ["a standard diff", { diff: "-one\n+ONE", old_text: "one", new_text: "ONE", cannot_apply: null }, "- one+ ONE", null],
     ["only an added line", { diff: "+ only added", old_text: "", new_text: "only added", cannot_apply: "It names no passage." },
       "+ only added", "It names no passage."],
+    ["no new text", { diff: "- one\n+ ONE", old_text: "one", new_text: null, cannot_apply: "It gives no new text." },
+      "- one", "It gives no new text."],
     ["no old and new text", { diff: "-one\n+ONE" }, "-one\n+ONE", "The brain didn't say exactly what it would change."],
   ])("shows the whole edit for %s, and Accept only when it can be applied", async (_name, fields, shown, reason) => {
     const stream = makeStream();
@@ -1068,6 +1072,37 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
       reason && `This edit can't be applied. ${reason}`,
     );
     expect(screen.queryAllByRole("button", { name: /accept/i })).toHaveLength(reason ? 0 : 2);
+  });
+
+  it("a refused accept with edits keeps the user's text readable and moves focus to the reason (#907)", async () => {
+    mockedAcceptVoiceEdit.mockResolvedValue({ ok: false, cannotApply: "The text is gone." });
+    const stream = makeStream();
+    await renderWithProposal("ve_refused_edits", stream);
+    const dialog = within(screen.getByRole("dialog", { name: /voice edit proposal/i }));
+    fireEvent.click(dialog.getByRole("button", { name: /accept with edits/i }));
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "my own words" } });
+    await act(async () => {
+      fireEvent.click(dialog.getByRole("button", { name: /confirm/i }));
+    });
+    expect(dialog.getByRole("textbox")).toHaveValue("my own words");
+    expect(dialog.getByRole("textbox")).toHaveAttribute("readonly");
+    expect(dialog.getAllByRole("button").map((b) => b.textContent)).toEqual(["Reject"]);
+    expect(dialog.getByText("This edit can't be applied. The text is gone.")).toHaveFocus();
+  });
+
+  it("no button of the proposal works while its request is on the way, and all do again after a failure (#907)", async () => {
+    let fail: (e: Error) => void = () => undefined;
+    mockedAcceptVoiceEdit.mockReturnValue(new Promise((_, reject) => { fail = reject; }));
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const stream = makeStream();
+    await renderWithProposal("ve_slow", stream);
+    const buttons = within(screen.getByRole("dialog", { name: /voice edit proposal/i })).getAllByRole("button");
+    fireEvent.click(buttons[0]);
+    for (const b of buttons) expect(b).toBeDisabled();
+    fireEvent.click(buttons[0]);
+    expect(mockedAcceptVoiceEdit).toHaveBeenCalledTimes(1);
+    await act(async () => fail(new Error("network")));
+    for (const b of buttons) expect(b).toBeEnabled();
   });
 
   it("an accept the brain refuses says why and stops offering Accept (#907)", async () => {
