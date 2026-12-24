@@ -1689,7 +1689,6 @@ def _rewrites(*statements: str) -> Callable[[Path], None]:
         pytest.param(_rewrites("CREATE TABLE stray (x)"), id="unknown-table"),
     ],
 )
-@pytest.mark.skip(reason="the comparison of tables and columns: the next commit")
 def test_a_database_whose_tables_are_not_the_app_s_gives_nothing(tmp_path, spoil, copy):
     path = _three(tmp_path)
     if copy:
@@ -1709,7 +1708,6 @@ def test_a_database_whose_tables_are_not_the_app_s_gives_nothing(tmp_path, spoil
         pytest.param("memories.db", b"tablechange_counter", b"tableChange_counter", True, id="name"),
     ],
 )
-@pytest.mark.skip(reason="the comparison of tables and columns: the next commit")
 def test_an_entry_that_disagrees_with_its_statement_is_not_handed_on(tmp_path, name, old, new, rebuilt):
     """The sound file passes its check; it is read instead, which brings the table back by its statement or not at all."""
     path = _make(tmp_path, name)
@@ -1875,7 +1873,6 @@ def test_the_add_back_reads_a_kept_file_of_an_older_layout(tmp_path, newer_copy)
 
 
 @pytest.mark.parametrize("table", ["memories", "hebbian_edges"])
-@pytest.mark.skip(reason="the comparison of tables and columns: the next commit")
 def test_the_add_back_takes_nothing_from_a_table_that_is_not_as_the_app_makes_it(tmp_path, table):
     _pair(tmp_path)
     name = "memories.db" if table == "memories" else "hebbian.db"

@@ -928,6 +928,23 @@ END;
 """
 
 
+# The columns of ``memories`` that an older file lacks until the store opens it, with what each is added as. The salvage reads
+# the names too (#838 S235).
+ADDED_COLUMNS = {
+    "state": "TEXT NOT NULL DEFAULT 'active'",
+    "content_snapshot": "TEXT",
+    "recall_count": "REAL NOT NULL DEFAULT 0",
+    "peak_emotion_intensity": "REAL NOT NULL DEFAULT 0.0",  # filled too: `_add_peak_column`
+    # F1 (#259): nullable with no default; the embedding backfill picks the rows up.
+    "embedding": "BLOB",
+    "embedding_model_id": "TEXT",
+    "cluster_id": "INTEGER",
+    "cluster_model_id": "TEXT",
+}
+# Columns a file can hold that this version does not make. A table or column that a later version stops making belongs here, or
+# the salvage takes every older file for a damaged one (#838 S235).
+FORMER_COLUMNS = {"judge_selftune_state": {"consumed_through_id": "INTEGER"}}
+
 _ALLOWED_FILTER_COLUMNS = frozenset({"domain", "memory_type"})
 
 # Minimum token length fed into the FTS5 MATCH sanitizer. Default 3 keeps short
@@ -1178,29 +1195,13 @@ class MemoryStore:
         # CREATE TABLE IF NOT EXISTS leaves pre-existing tables alone, so
         # we check for missing columns + add them with their defaults.
         existing = {row[1] for row in self._conn.execute("PRAGMA table_info(memories)").fetchall()}
-        if "state" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN state TEXT NOT NULL DEFAULT 'active'"
-            )
-        if "content_snapshot" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN content_snapshot TEXT")
-        if "recall_count" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN recall_count REAL NOT NULL DEFAULT 0"
-            )
-        if "peak_emotion_intensity" not in existing:
-            self._add_peak_column(conn, seed="emotions_json" in existing)
-        # F1 (#259): embedding/cluster columns. Nullable, no default — existing
-        # rows land NULL and are picked up by the embedding backfill (a later
-        # increment); this migration step only guarantees the columns exist.
-        if "embedding" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN embedding BLOB")
-        if "embedding_model_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN embedding_model_id TEXT")
-        if "cluster_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN cluster_id INTEGER")
-        if "cluster_model_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN cluster_model_id TEXT")
+        for column, declared in ADDED_COLUMNS.items():
+            if column in existing:
+                continue
+            if column == "peak_emotion_intensity":
+                self._add_peak_column(conn, seed="emotions_json" in existing)
+            else:
+                self._conn.execute(f"ALTER TABLE memories ADD COLUMN {column} {declared}")
         # F2b (#276 §5): score_scale migration for a `calibration_log` table
         # that pre-dates this column (I9 — legacy DBs keep working; never
         # drop/rewrite). Same idempotent existing-columns-check pattern as

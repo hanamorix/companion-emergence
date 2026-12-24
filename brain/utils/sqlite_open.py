@@ -2010,6 +2010,118 @@ def _list_holds_together(conn: sqlite3.Connection) -> bool:
     return listed == {name for kind, name, _ in entries if kind in ("table", "view")}
 
 
+# --- The comparison of a salvaged database's tables and columns with the app's (#838 S235) -----------------------------------
+#
+# All of it is here, to be changed in one place: `_is_salvage` asks `_as_the_app_makes_it` with what `_expected_layout` gave, and
+# the add-back asks `table_as_made`. The columns a store adds to an older file it lists itself.
+
+# Tables no comparison looks at: SQLite's own, what a salvage could not place, and the memories' search indexes, which are
+# built anew from the memories.
+_NOT_COMPARED = re.compile(r"(sqlite_|memories_fts|memories_vocab).*|lost_and_found(_\d+)?")
+
+# Each table of a database: its columns, and what each is declared as.
+_Layout = dict[str, dict[str, str]]
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> dict[str, str]:
+    return {row[1]: row[2] for row in conn.execute(f"PRAGMA table_info({_quoted(table)})").fetchall()}
+
+
+def _layout(conn: sqlite3.Connection) -> _Layout:
+    """The tables of a database and their columns, without `_NOT_COMPARED`, by the names SQLite read from the statements."""
+    listed = [row[1] for row in conn.execute("PRAGMA table_list").fetchall() if row[0] == "main"]
+    return {name: _columns(conn, name) for name in listed if not _NOT_COMPARED.fullmatch(name)}
+
+
+def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
+    """The tables of the database ``name`` as this version's own code makes them: (those the database is for, without the
+    columns its store adds to an older file; all that the app knows in the file). None for a file that is none of the app's."""
+    from brain.kindled_link.store import ADDED_PEER_COLUMNS, KindledLinkStore
+    from brain.memory import known_names
+    from brain.memory.hebbian import HebbianMatrix
+    from brain.memory.store import ADDED_COLUMNS, FORMER_COLUMNS, MemoryStore
+    from brain.soul.store import SoulStore
+    from brain.works import store as works
+
+    memories, hebbian = PAIR_DATABASES
+    memory = ":memory:"
+    tables: tuple[str, ...] | None = None  # None: every table made
+    added: dict[str, Iterable[str]] = {}
+    former: dict[str, dict[str, str]] = {}
+    if name == memories:
+        setups = (MemoryStore.layout_setup(memory), _create_counter)
+        tables, added, former = ("memories",), {"memories": ADDED_COLUMNS}, FORMER_COLUMNS
+    elif name == hebbian:
+        setups, tables = (HebbianMatrix.layout_setup(memory), _create_counter), ("hebbian_edges",)
+    elif name == "crystallizations.db":
+        setups, tables = (SoulStore.layout_setup(memory),), ("crystallizations",)
+    elif name == "works.db":
+        setups = (lambda conn: conn.executescript(works._SCHEMA_SQL),)
+        tables, added = ("works", "works_fts"), {"works": works.ADDED_COLUMNS}
+    elif name == dev_constants.KNOWN_NAMES_DB_FILENAME:
+        setups, tables = (known_names._ensure_tables,), ("known_names",)
+    elif name == "kindled_link.db":
+        setups, added = (KindledLinkStore.layout_setup(memory),), {"peers": ADDED_PEER_COLUMNS}
+    else:
+        return None
+    with closing(sqlite3.connect(memory)) as conn:
+        for setup in setups:
+            setup(conn)
+        known = _layout(conn)
+    wanted = {
+        table: {column: declared for column, declared in known[table].items() if column not in added.get(table, ())}
+        for table in tables or known
+    }
+    for table, columns in former.items():
+        known[table] |= columns
+    return wanted, known
+
+
+def _expected_layout(source: Path) -> tuple[_Layout, _Layout] | None:
+    """What a salvage of ``source`` is compared with (#838 S235): the tables and columns it has to hold, those of the hourly
+    copy when that reads and passes its check, and all the app knows in it. None for a file that is none of the app's.
+
+    Accepted edges (#838 S235, P17; put to the owner): a database that differs counts as giving nothing, although its rows may
+    be whole. With a copy, what was written since it is then lost, and the question says so; without one nothing of the file is
+    brought back, and the notice says that it cannot be read or fixed."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    layouts = _app_layouts(source.stem if source.suffix == ".bak1" else source.name)  # a copy is that database
+    if layouts is None:
+        return None
+    wanted, known = layouts
+    copy = database_copy_path(source)
+    if stat_path(copy) is not None:
+        try:
+            check_database_file(copy, caller="salvage", read_only=True, uri_options="&immutable=1")
+            with closing(open_copy_source(copy, "&immutable=1")) as conn:
+                wanted = _layout(conn)
+        except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
+            if not _about_the_data(exc):
+                raise
+    return wanted, known
+
+
+def _known_columns(columns: dict[str, str], known: dict[str, str] | None) -> bool:
+    """True when the app knows the table and each of ``columns``, and none is declared as more than one word: damage that takes
+    a comma leaves the next column's name inside the type before it."""
+    return known is not None and columns.keys() <= known.keys() and all(len(said.split()) < 2 for said in columns.values())
+
+
+def _as_the_app_makes_it(held: _Layout, wanted: _Layout, known: _Layout) -> bool:
+    return all(table in held and columns.keys() <= held[table].keys() for table, columns in wanted.items()) and all(
+        _known_columns(columns, known.get(table)) for table, columns in held.items()
+    )
+
+
+def table_as_made(conn: sqlite3.Connection, database: str, table: str) -> bool:
+    """True when ``table`` of ``conn`` has the columns that the app's ``database`` is made with, those its store adds to an
+    older file aside, and none that the app does not know (#838 S235: the add-back's rule, which looks at no copy)."""
+    wanted, known = _app_layouts(database)
+    columns = _columns(conn, table)
+    return wanted[table].keys() <= columns.keys() and _known_columns(columns, known[table])
+
+
 
 def salvage_database(
     source: Path,
@@ -2034,7 +2146,9 @@ def salvage_database(
     A damaged value of a row is replaced from the hourly copy beside ``source``, or filled in, or the row is left out
     (`mend_row`); ``tally`` gets the rows of the reading that is returned.
 
-    The stored triggers of what is read are left out (`_drop_triggers`). An error of the content ends a reading, and the next one is tried; any other error raises.
+    A reading of one of the app's databases counts only when its tables and columns are the app's (`_expected_layout`), before
+    any store opens it: a store adds what it misses and would start it empty. Its stored triggers are left out
+    (`_drop_triggers`). An error of the content ends a reading, and the next one is tried; any other error raises.
 
     Accepted edges (P4; build answer B58): a program that is there and does not finish (its time limit, a kill) with Python's
     reading giving nothing counts as nothing readable, and it is not run a second time; a loss that no read of the damaged
@@ -2042,6 +2156,7 @@ def salvage_database(
     out = workdir / _SALVAGE_OUT
     tally = RowTally.new() if tally is None else tally
     hourly = CopyRows(database_copy_path(source))
+    expected = _expected_layout(source)  # outside every reading: a fault of the app's own code here is no damage
     try:
         for reading in (
             _copy_if_sound,
@@ -2052,7 +2167,7 @@ def salvage_database(
             remove_database_files(out)
             tally.clear()
             sound = reading is _copy_if_sound
-            if reading(copy, out) and _is_salvage(out, needs, sound=sound):
+            if reading(copy, out) and _is_salvage(out, needs, expected, sound=sound):
                 _drop_triggers(out)
                 if in_part is not None and not sound and not _reads_to_the_end(_fresh_copy(source, workdir)):
                     in_part.append(source.name)
@@ -2146,15 +2261,18 @@ def _about_the_data(exc: BaseException) -> bool:
     return not (isinstance(code, int) and code & 0xFF in _NOT_THE_CONTENT)
 
 
-def _is_salvage(out: Path, needs: str | None, *, sound: bool) -> bool:
-    """True when ``out`` passes the integrity check, its list of tables holds together, and it holds a table, the one ``needs``
-    names among them, with a row in it unless ``out`` is the copy of a ``sound`` file."""
+def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] | None, *, sound: bool) -> bool:
+    """True when ``out`` passes the integrity check, its list of tables holds together and is what ``expected`` asks
+    (`_expected_layout`), and it holds a table, the one ``needs`` names among them, with a row in it unless ``out`` is the copy
+    of a ``sound`` file."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
         check_database_file(out, caller="salvage")
         with closing(sqlite3.connect(out)) as conn:
             if not _list_holds_together(conn):
+                return False
+            if expected is not None and not _as_the_app_makes_it(_layout(conn), *expected):
                 return False
             names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
             if needs is None:

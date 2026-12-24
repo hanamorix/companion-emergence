@@ -83,6 +83,9 @@ _MIGRATIONS_V2 = [
     "ALTER TABLE works ADD COLUMN charge_sources TEXT",
     "ALTER TABLE works ADD COLUMN shared_at TEXT",
 ]
+# The columns an older file lacks until the store opens it, each with the statement that adds it (the salvage reads them too,
+# #838 S235).
+ADDED_COLUMNS = {statement.split("ADD COLUMN ")[1].split()[0]: statement for statement in _MIGRATIONS_V2}
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -98,10 +101,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     existing = {r[1] for r in conn.execute("PRAGMA table_info(works)")}
     if not existing:
         return  # no works table yet (shouldn't happen post-executescript)
-    for stmt in _MIGRATIONS_V2:
-        col = stmt.split("ADD COLUMN ")[1].split()[0]
-        if col not in existing:
-            conn.execute(stmt)
+    for column, statement in ADDED_COLUMNS.items():
+        if column not in existing:
+            conn.execute(statement)
     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
     conn.commit()
 

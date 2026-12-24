@@ -25,6 +25,7 @@ from brain.utils.sqlite_open import (
     decoded_text,
     mend_row,
     readable_rows,
+    table_as_made,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,8 @@ def read_source_memories(
     With ``unread`` (a damaged source: the add-back, #838 6.5) the rows are read one by one, what cannot be read or
     converted is left out, and ``unread`` gets one reason for each; a file of which no row can be read still raises.
     Without it any such fault raises. A damaged value in a row is treated as the salvage treats it (`sqlite_open.mend_row`),
-    with the hourly copy beside the source; ``tally`` gets those rows.
+    with the hourly copy beside the source; ``tally`` gets those rows. A table that is not as the app makes it gives
+    nothing, and ``unread`` says so (`sqlite_open.table_as_made`, S235).
     """
     db = source_dir / "memories.db"
     if not _has_data(db):
@@ -90,6 +92,9 @@ def read_source_memories(
         info = column_info(conn, "memories")
         if unread is None:
             rows = conn.execute("SELECT * FROM memories").fetchall()
+        elif info and not table_as_made(conn, "memories.db", "memories"):
+            unread.append("the memories table is not as the app makes it")
+            rows = []
         else:
             before = len(unread)
             rows = _readable_rows(conn, "memories", "*", unread)
@@ -196,7 +201,12 @@ def read_source_edges(source_dir: Path, *, unread: list[str] | None = None) -> l
             return []
         conn = _ro_connect(db)
         try:
-            for row in _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread):
+            rows = []
+            if column_info(conn, "hebbian_edges") and not table_as_made(conn, "hebbian.db", "hebbian_edges"):
+                unread.append("the links table is not as the app makes it")
+            else:
+                rows = _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread)
+            for row in rows:
                 try:
                     weight = float(row["weight"])
                 except (ValueError, TypeError) as exc:
