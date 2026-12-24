@@ -248,10 +248,9 @@ html[data-reduced-motion="true"] *::after {
   transition: none !important;
 }
 
-/* Chat card (DESIGN-SPEC §6) — fixed 398x566 glass card, not a
- * stretching flex child. flex: 0 0 auto so it holds its own dimensions
- * inside the main-app row's flex layout (avatar column | chat card)
- * instead of growing to fill leftover vertical space (the pre-glass
+/* Chat card (DESIGN-SPEC §6) — 398x566 glass card, not a stretching
+ * flex child: it never grows, and shrinks only in .chat-column below.
+ * flex: 0 0 auto so it holds its own dimensions instead of growing to fill leftover vertical space (the pre-glass
  * layout was full-bleed and needed to flex-grow; the card layout does
  * not). Width/height/radius/etc. are inline on the component per the
  * "explicit height so messages scroll, not the panel" invariant. */
@@ -259,6 +258,51 @@ html[data-reduced-motion="true"] *::after {
   display: flex;
   flex-direction: column;
   flex: 0 0 auto;
+}
+
+/* The chat with what is shown above it: file writes to approve, the sign-in offer, notices. The column never gets
+ * taller than the window (the row centres it, so its top would be out of reach). The chat gives way first, down to a
+ * height that still works, then everything above it scrolls together (#945). */
+.chat-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 398px;
+  max-height: calc(100% - 16px);
+}
+.chat-column > .chat-panel {
+  flex-shrink: 1000;
+  min-height: 310px;
+}
+.chat-column__above {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex-shrink: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: auto;
+}
+.chat-column__above:empty {
+  display: none;
+}
+.chat-column__above > * {
+  flex-shrink: 0;
+}
+.chat-input {
+  max-height: 192px;
+}
+/* Leaves a shorter chat room for a staged file next to a long text. */
+.chat-column__above:not(:empty) + .chat-panel .chat-input {
+  max-height: 130px;
+}
+/* The one visible scroll bar: a file write waiting for an answer must not be out of sight without a hint. */
+.chat-column__above::-webkit-scrollbar {
+  width: 5px;
+}
+.chat-column__above::-webkit-scrollbar-thumb {
+  background: var(--text-mute);
+  border-radius: 3px;
 }
 
 /* ── InitiateBanner — soft-rose reach-out card ── */
@@ -442,6 +486,8 @@ html[data-reduced-motion="true"] *::after {
   gap: 6px;
 }
 .voice-edit-panel__rationale,
+.voice-edit-panel__blocked,
+.voice-edit-panel__notice,
 .voice-edit-panel__evidence {
   margin: 0;
   font-size: 13px;

@@ -95,6 +95,42 @@ export function modelRejectedNowMessage(model: string, chosen: boolean, jobsOnDe
   );
 }
 
+/**
+ * The line for a rejected model that is the shipped default of `jobs` (the bridge's `failing_jobs`, never empty):
+ * which jobs cannot run, and how to get them running again (#539).
+ */
+export function modelDefaultRejectedMessage(model: string, jobs: string[]): string {
+  const chat = jobs.includes("interactive-chat");
+  const others = jobs.filter((j) => j !== "interactive-chat");
+  const named = others.map((j) => j.replace(/-/g, " "));
+  const listed =
+    named.length === 0
+      ? ""
+      : named.length === 1
+        ? `the ${named[0]} job`
+        : `the ${named.slice(0, -1).join(", ")} and ${named[named.length - 1]} jobs`;
+  const who = [chat ? "chat" : "", listed].filter(Boolean).join(" and ");
+
+  // Chat can be changed in this panel; the other jobs only from the terminal.
+  const tier = others.length === 1 ? others[0] : "<job>";
+  const command = `\`nell model set-tier ${tier} <model>\``;
+  const dashes = others.length > 1 ? ` (write the job with dashes, like ${others[0]})` : "";
+  let fix: string;
+  if (!chat) {
+    fix = `set another model${others.length > 1 ? " for each" : ""} with ${command}${dashes}`;
+  } else if (others.length === 0) {
+    fix = "use change to pick another model (or run `nell model set <model>`)";
+  } else {
+    const rest = others.length > 1 ? "each of the others" : "the other";
+    fix = `set another model: use change for chat (or run \`nell model set <model>\`), and ${command} for ${rest}${dashes}`;
+  }
+
+  return (
+    `Claude rejected the model "${shortenModelId(model)}", the default for ${who}, so ${jobs.length > 1 ? "they" : "it"} can't run. ` +
+    `Update Claude Code, or ${fix}.`
+  );
+}
+
 /** One job that now runs its shipped default because the model it is set to was rejected (from the bridge). */
 export interface ModelFallbackInfo {
   job: string;

@@ -1319,16 +1319,18 @@ def test_heartbeat_interest_bump_hook(tmp_path: Path) -> None:
         prior_state.last_tick_at = datetime.now(UTC) - timedelta(hours=1)
         prior_state.save(tmp_path / "heartbeat_state.json")
 
-        store.create(
-            Memory.create_new(
-                content="Hana sent me a passage about clarice lispector today",
-                memory_type="fact",
-                domain="brain",
-                emotions={},
-                tags=["auto_ingest", "conversation", "fact"],
-                metadata={"source_summary": "conversation:sess-bump"},
-            )
+        mem = Memory.create_new(
+            content="Hana sent me a passage about clarice lispector today",
+            memory_type="fact",
+            domain="brain",
+            emotions={},
+            tags=["auto_ingest", "conversation", "fact"],
+            metadata={"source_summary": "conversation:sess-bump"},
         )
+        # A minute before the tick: the bump's window ends at the tick's start (#887), and Windows' ~15 ms clock can
+        # give a row made just before run_tick the same timestamp as the tick, which leaves it for the next tick.
+        mem.created_at = datetime.now(UTC) - timedelta(minutes=1)
+        store.create(mem)
 
         engine = HeartbeatEngine(
             store=store,

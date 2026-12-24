@@ -276,6 +276,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "write_audit.jsonl",
             "file_access.jsonl",
             "notes_audit.jsonl",
+            "bridge_starts.jsonl",  # which build each bridge start ran (#594)
             dev_constants.RECALL_DIAGNOSTICS_LOG_FILENAME,
             "say_vs_do.jsonl",
             "chat_turns.log.jsonl",

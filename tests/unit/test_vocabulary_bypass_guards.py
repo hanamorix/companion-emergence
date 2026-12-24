@@ -207,11 +207,6 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the rebuild step's removal of core entries: the shared writer's own function (spec section 9)",
     ),
-    ("emotion/engine.py", "refresh(vocabulary_file.vocabulary_path(self.persona_dir))"): (
-        1,
-        "builds the path for `persona_loader.refresh_if_changed`, which does not exist, so `_refresh_vocabulary` is a no-op that reads nothing "
-        "(BYCATCH medium, step 15: the dead hook can go)",
-    ),
     ("emotion/vocabulary_access.py", "vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir, **dry_kwargs(dry_reads)"): (
         1,
         "the no-bridge read-only path: the loader adopts the copy of her file",

@@ -771,14 +771,6 @@ def test_ratchet_counts_findings_by_identity_without_line_numbers() -> None:
 
 # Violations that exist today: (rule, file, site, settings, reason). It is meant to shrink (see the module docstring).
 _IMAGE_TYPES = ("tunables:files.image_types",)
-# files.read_max_bytes joined these in #590: the text cap was sized to match the upload cap (equal value, so the scan
-# names it too; the ChatPanel literal below is still a copy of the upload cap, not of the text cap).
-_UPLOAD_CAPS = (
-    "tunables:files.image_max_bytes",
-    "tunables:files.pdf_max_bytes",
-    "tunables:files.read_max_bytes",
-    "tunables:files.upload_max_bytes",
-)
 ALLOW: tuple[tuple[str, str, str, tuple[str, ...], str], ...] = (
     # The four kinds of image written out beside files.image_types. Different purpose, decided from the code in #531: the
     # setting says which images the read_file tool opens and can only narrow the set (the byte sniff recognises exactly these
@@ -793,10 +785,6 @@ ALLOW: tuple[tuple[str, str, str, tuple[str, ...], str], ...] = (
     ("R3-collection", "brain/images.py", "assign _ALLOWED_MEDIA_TYPES", _IMAGE_TYPES,
      "different purpose: the kinds the image store can save (beside _MEDIA_TYPE_TO_EXT); files.image_types is the "
      "read_file viewing list"),
-    # The app mirrors the upload cap.
-    ("APP-R3", "app/src/components/ChatPanel.tsx", "number 20971520", _UPLOAD_CAPS,
-     "real copy of the 20 MiB upload cap (MAX_BYTES, applied to every staged file) that cannot read the setting: the "
-     "TypeScript cannot import the Python tunable; tracked in #560"),
     # The app reads the damage note while the bridge is off (#838 spec 8.5).
     ("APP-R3", "app/src-tauri/src/lib.rs", "string 'database_damage.json'", ("dev_constants.DAMAGE_NOTE_FILENAME",),
      "real copy of the damage note's file name that cannot read the setting: Rust cannot import the Python constant and no "
@@ -809,7 +797,7 @@ ALLOW: tuple[tuple[str, str, str, tuple[str, ...], str], ...] = (
      "real copy of the answer files' name prefix that cannot read the setting: Rust cannot import the Python constant and no "
      "bridge may be running to ask; tests/fixtures/question_notice/ ties the two (a Rust test and a Python test)"),
 )
-ALLOW_SIZE = 7
+ALLOW_SIZE = 6
 
 
 @pytest.fixture(scope="module")

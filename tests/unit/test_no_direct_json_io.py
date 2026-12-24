@@ -1103,6 +1103,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
     marked = {rel for rel, text in brain_sources().items() if "# json-io: ok --" in text}
     assert marked == {
         "brain/recovery/cli.py",  # #838 3.6: the dry run's JSON line on stdout for a refused database, no file
+        "brain/build_identity.py",  # #838 2.1: the installed package's stamp is not a saved file and is never repaired
         # #838 step 24 (6.4): store-open sites; the shared open reports a refused open
         "brain/bridge/feed.py",
         "brain/bridge/persona_state.py",

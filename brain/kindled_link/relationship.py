@@ -209,7 +209,8 @@ def run_relationship_reflection(
 ) -> PeerRelationshipState:
     """One maturation pass (parent §13). Grounded-evidence gated, ≤1-stage
     promotion, two-tier regression (gradual −1 / hard-breach reset). Tool-less,
-    throttled, cap-counted, fail-soft (any error → unchanged state).
+    throttled, cap-counted, fail-soft (any error → unchanged state). A refused
+    background slot raises ThrottleDeferred: not a run, so still due (#849).
 
     regression_signal: optional external pressure dict carrying e.g.
       {"hold_count": int, "emotion_pressure": float}. When sustained pressure
@@ -265,14 +266,15 @@ def run_relationship_reflection(
     try:
         prompt = _build_reflection_prompt(current_stage=state.stage, transcript=transcript, engine_scale=engine_scale)
         with throttle.background_slot() as granted:
-            if not granted:
-                store.release_provider_slot(peer_id, today)  # no call → refund
-                return state
-            raw = provider.complete(prompt)
+            if granted:
+                raw = provider.complete(prompt)
     except Exception:  # noqa: BLE001 — fail soft, leave state unchanged
         store.release_provider_slot(peer_id, today)  # no completed call → refund
         log.warning("relationship reflection provider error; state unchanged", exc_info=True)
         return state
+    if not granted:
+        store.release_provider_slot(peer_id, today)  # no call → refund
+        raise _default_throttle.ThrottleDeferred("relationship reflection: no background slot")
 
     try:
         data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])

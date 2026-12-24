@@ -30,6 +30,7 @@ from pathlib import Path
 from brain.bridge.chat import ChatMessage
 from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider
+from brain.utils.log_throttle import count_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,11 @@ def apply_budget(
     tail = messages[-preserve_tail_msgs:]
     if not head:
         return messages
+    count_throttled(
+        logger, "chat_budget:prompt_truncated", logging.WARNING,
+        "apply_budget: prompt over %d tokens, %d earlier messages left out session=%s",
+        max_tokens, len(head), session_id,
+    )
     summary_msg = ChatMessage(
         role="system",
         content=f"[truncated {len(head)} earlier messages]",

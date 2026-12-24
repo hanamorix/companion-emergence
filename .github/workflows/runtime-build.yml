@@ -12,6 +12,7 @@ on:
     paths:
       - app/build_python_runtime.sh
       - pyproject.toml
+      - hatch_build.py
       - uv.lock
       - .github/workflows/runtime-build.yml
       - brain/update/**

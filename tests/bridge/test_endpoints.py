@@ -1128,6 +1128,14 @@ def test_health_reports_brain_version(persona_dir: Path):
     assert r.json()["version"] == brain.__version__
 
 
+def test_health_reports_the_build(persona_dir: Path):
+    """#594: beside `version`, which the app's handshake parses and which stays as it is."""
+    from brain import build_identity
+
+    with _make_client(persona_dir) as c:
+        assert c.get("/health").json()["build"] == str(build_identity.current())
+
+
 def test_health_reports_no_overlay_for_the_release_brain(persona_dir: Path):
     """#286: the version handshake reads this — null means the release brain."""
     with _make_client(persona_dir) as c:

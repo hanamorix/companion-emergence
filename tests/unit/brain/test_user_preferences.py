@@ -6,6 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from brain.cli import offer_dry_run_repairs
+from brain.engines.heartbeat import HeartbeatConfig
+from brain.health.json_io import DryRunReads
 from brain.user_preferences import (
     DEFAULT_DREAM_EVERY_HOURS,
     UserPreferences,
@@ -111,6 +114,22 @@ def test_read_raw_keys_corrupt_json_returns_empty(tmp_path: Path) -> None:
     path = tmp_path / "user_preferences.json"
     path.write_text("not json", encoding="utf-8")
     assert read_raw_keys(path) == set()
+
+
+def test_a_dry_run_reads_an_unreadable_file_as_the_real_read_does(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "user_preferences.json"
+    path.mkdir()  # an I/O fault, not damage
+    path.with_name("user_preferences.json.bak1").write_text('{"dream_every_hours": 99}', encoding="utf-8")
+    config = tmp_path / "heartbeat_config.json"
+    reads = DryRunReads(tmp_path)
+
+    dry = HeartbeatConfig.load(config, dry_reads=reads, persona_dir=tmp_path)
+
+    assert [(found.state, found.copy) for found in reads.damaged] == [("unreadable", None)]
+    offer_dry_run_repairs(reads, tmp_path, ask=False)
+    assert "could not be read; not repaired." in capsys.readouterr().err
+    real = HeartbeatConfig.load(config, persona_dir=tmp_path)
+    assert dry.dream_every_hours == real.dream_every_hours == DEFAULT_DREAM_EVERY_HOURS
 
 
 def test_read_raw_keys_non_object_returns_empty(tmp_path: Path) -> None:
