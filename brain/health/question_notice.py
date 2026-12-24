@@ -17,9 +17,10 @@ closed.
 ``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
 
 Besides ``replace`` there are three offers, each put at ``ask`` by the code that finds the problem (:func:`offer`), with the
-window's words in ``why``: ``voice`` (``voice.md``), ``add_back`` (under the kept-aside folder of a restore) and ``new_key``
-(the link key). The looks drop an offer whose problem is gone. An entry of the question ``hand_written`` asks nothing either:
-it stands for the information notice about that damaged file and remembers its Close (:func:`tell_while_damaged`).
+window's words in ``why``: ``voice`` (``voice.md`` and ``voicecraft.md``), ``add_back`` (under the kept-aside folder of a
+restore) and ``new_key`` (the link key). The looks drop an offer whose problem is gone. An entry of the question
+``hand_written`` asks nothing either: it stands for the information notice about a damaged file that is left as it is and
+remembers its Close (:func:`tell_while_damaged`).
 
 Accepted edge (#838 6.5, P4): a Close names the file, so it drops every entry of that file, also one that arrived between
 the press and the carry-out.
@@ -72,8 +73,9 @@ REPLACE = "replace"
 VOICE = "voice"
 ADD_BACK = "add_back"
 NEW_KEY = "new_key"
-#: A file written by hand that is damaged: nothing is asked. Its entry under ``files`` only remembers a Close, as a "no" is
-#: remembered; what the window shows is an ``info`` entry (:func:`tell_while_damaged`).
+#: A damaged file written by hand that is left as it is (a linked ``voicecraft.md``): nothing is asked. Its entry under
+#: ``files`` only remembers a Close, as a "no" is remembered; what the window shows is an ``info`` entry
+#: (:func:`tell_while_damaged`).
 HAND_WRITTEN = "hand_written"
 #: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
 _ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "io_fault", NEW_KEY: "key_invalid"}
@@ -186,8 +188,8 @@ def add_info(folder: Path, name: str, why: str, *, repaired: bool = False, found
 def tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
     """Keep the information notice about the hand-written file ``name`` as long as its damage lasts, ``why`` being the words
     (#838 3.10, 6.5): shown until the user closes it, then not again before the next start (the entry's "no" becomes "ask"
-    there). ``why`` None: the file is sound or gone, and both entries go. The same words are not written again; a dry run writes
-    nothing."""
+    there). ``why`` None: the file is sound or gone, and both entries go. What a repair told of the file stays. The same words
+    are not written again; a dry run writes nothing."""
     if _muted.get() or (why is None and name not in read(persona_dir)["files"]):
         return  # nothing to take back: no lock, nothing written
 
@@ -195,7 +197,7 @@ def tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
         entry = data["files"].get(name)
         if entry is not None and entry.get("question") != HAND_WRITTEN:
             return  # the file is in the notice for another problem
-        others = [other for other in data["info"] if other.get("file") != name]
+        others = [other for other in data["info"] if other.get("file") != name or other.get("repaired")]
         if why is None:
             if entry is not None:
                 del data["files"][name]
@@ -228,18 +230,18 @@ def _settings_in_use(persona_dir: Path, path: Path) -> dict[str, Any]:
     return {f.name: getattr(config, f.name) for f in dataclasses.fields(config) if f.name not in _NOT_THE_USERS}
 
 
-def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None) -> None:
+def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None, *, said: str = "") -> None:
     """After a repair of ``path``: when it is a file of the user's settings, say which now have another value and where the
     damaged file is kept. ``merged`` is the entry repair's ``Repair``, None when nothing in the file read (restored whole or
     reset): then, as when the lost settings' names cannot be read, only the file and the kept copy are named. A repair that
-    changed nothing of the user's says nothing. Never raises: the repair stands.
+    changed nothing of the user's says nothing. A file with no declared settings (``d_mode.json``) is told when its reader
+    gives the words, ``said``. Never raises: the repair stands.
 
     Accepted edge (#838 B38): stopped between a repair and its notice, the notice is lost; the log row and the kept copy
     tell of it."""
-    if path.name not in USER_SETTINGS_FILES:
+    if path.name not in USER_SETTINGS_FILES and not said:
         return
     try:
-        said = ""
         if merged is not None:
             in_use = _settings_in_use(persona_dir, path)
             touched = dict.fromkeys([*(name for name, _backup in merged.put_back), *merged.left_out])
