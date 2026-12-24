@@ -27,6 +27,7 @@ import type { Update } from "@tauri-apps/plugin-updater";
 import { BrainUpdateRow } from "./BrainUpdateRow";
 
 const RELEASES_URL = "https://github.com/hanamorix/companion-emergence/releases";
+
 /** How long the pre-Apply poll guard holds when no poll ever reports a different chat model. */
 const GUARD_RELEASE_MS = 15_000;
 
@@ -248,7 +249,13 @@ export function ConnectionPanel({
       <Row label="Heartbeat" value={formatHeartbeat(conn?.last_heartbeat_at)} />
       <Row label="Privacy" value="Local-only" accent />
 
-      <StatusBanner mode={mode} stateError={stateError} persona={persona} supervisor={state?.supervisor ?? null} />
+      <StatusBanner
+        mode={mode}
+        stateError={stateError}
+        persona={persona}
+        canInstallService={supervisorSupported && !inAppImage}
+        supervisor={state?.supervisor ?? null}
+      />
 
       <Divider />
       <RecoverLauncher persona={persona} />
@@ -697,11 +704,14 @@ function StatusBanner({
   mode,
   stateError,
   persona,
+  canInstallService,
   supervisor = null,
 }: {
   mode: PersonaState["mode"];
   stateError: string | null;
   persona: string;
+  /** Whether the panel offers the service install below the banner. */
+  canInstallService: boolean;
   /** #456 (Q6): the brain's background loop restarted after an error, or stopped after repeated ones. */
   supervisor?: SupervisorInfo | null;
 }) {
@@ -716,8 +726,9 @@ function StatusBanner({
   } else if (mode === "bridge_down") {
     kind = "error";
     headline = "Bridge offline.";
-    detail =
-      "The brain isn't reachable. Try installing the launchd supervisor below, or run `nell service status` from terminal.";
+    detail = canInstallService
+      ? "The brain isn't reachable. Try to install the background service below, or run `nell service status` in a terminal."
+      : "The brain isn't reachable. Try to restart it here, or close the app and open it again.";
   } else if (mode === "offline") {
     kind = "error";
     headline = "Offline.";

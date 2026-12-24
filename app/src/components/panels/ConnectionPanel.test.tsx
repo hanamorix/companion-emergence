@@ -433,6 +433,18 @@ describe("ConnectionPanel — supervisor install in an AppImage (#924)", () => {
     expect(screen.queryByRole("button", { name: /install systemd supervisor/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/install the brain as a systemd/i)).not.toBeInTheDocument();
   });
+
+  it.each([
+    ["appimage", /close the app and open it again/i, /service below/i],
+    ["deb", /install the background service below/i, /open it again/i],
+  ] as const)("tells an offline user in a %s install only what can help there", async (shape, shown, absent) => {
+    vi.mocked(detectInstallShape).mockResolvedValue(shape);
+    render(<ConnectionPanel state={baseState({ mode: "bridge_down" })} persona="test" />);
+
+    const detail = await screen.findByText(shown);
+    expect(detail).not.toHaveTextContent(absent);
+    expect(detail).not.toHaveTextContent(/launchd/i);
+  });
 });
 
 // ── Model section (Phase 8.3) ─────────────────────────────────────
