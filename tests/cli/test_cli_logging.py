@@ -9,13 +9,16 @@ from __future__ import annotations
 import io
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from brain import cli_logging
+from brain.memory.store import Memory, MemoryStore
 from brain.paths import RUNTIME_LOG_MAX_BYTES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -232,6 +235,37 @@ def test_once_the_bridge_runtime_log_is_attached_records_go_only_there(tmp_path:
     runtime = (tmp_path / "logs" / "runtime-canary.log").read_text(encoding="utf-8")
     assert "before the bridge" in cli_log and "inside the bridge" not in cli_log
     assert runtime.count("inside the bridge") == 1
+
+
+def test_an_unreadable_private_row_is_one_line_on_the_terminal_and_its_text_is_in_no_log(tmp_path: Path) -> None:
+    """#428: SQLite quotes the text of a row that is not UTF-8 in its error. The terminal says which block is missing, the
+    log says where it failed, and neither holds the row. ``nell chat`` without a bridge builds its prompt in-process."""
+    db = tmp_path / "memories.db"
+    store = MemoryStore(db)
+    try:
+        store.create(Memory.create_new(content="x", memory_type="journal_entry", domain="us"))
+    finally:
+        store.close()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE memories SET content = CAST('a secret line' || x'ff' AS TEXT)")
+    read_the_journal = (
+        "import sys; from pathlib import Path; from brain import cli_logging; from brain.bridge import runner\n"
+        "from brain.chat import prompt; from brain.memory.store import MemoryStore\n"
+        "{log_setup}\n"
+        "assert prompt._build_recent_journal_block(MemoryStore(sys.argv[1])) == ''\n"
+    )
+
+    command = _python(tmp_path, read_the_journal.format(log_setup="cli_logging.install()"), str(db))
+    bridge = _python(
+        tmp_path, read_the_journal.format(log_setup="runner._setup_runtime_logging(Path('canary'))"), str(db)
+    )
+
+    assert (command.returncode, bridge.returncode, bridge.stderr) == (0, 0, ""), command.stderr + bridge.stderr
+    assert command.stderr == "WARNING: prompt assembly: recent journal failed; left out of this turn\n"
+    for name in ("cli.log", "runtime-canary.log"):
+        saved = (tmp_path / "logs" / name).read_text(encoding="utf-8")
+        assert "\nTraceback (most recent call last):\n" in saved and "store.py" in saved and "OperationalError" in saved
+        assert "secret line" not in saved
 
 
 @pytest.mark.no_base_failure(reason="guards what must stay as it was: a command that logs nothing stays quiet")

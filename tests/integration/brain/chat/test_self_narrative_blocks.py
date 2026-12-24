@@ -177,9 +177,9 @@ def test_recent_journal_block_handles_store_query_failure_gracefully(
     soul_store: SoulStore,
     daemon_state: DaemonState,
 ):
-    """If store.list_by_type raises (e.g. corrupt SQLite), the block falls
-    back to the empty-state contract — chat must NEVER break because
-    journal failed.
+    """If store.list_by_type raises (e.g. corrupt SQLite), the block is left
+    out: "no journal entries" would be false (#428). Chat must NEVER break
+    because journal failed.
     """
 
     class _BrokenStore:
@@ -211,9 +211,10 @@ def test_recent_journal_block_handles_store_query_failure_gracefully(
             soul_store=soul_store,
             store=s,
         )
-        # Falls back to empty-state contract; doesn't crash
-        assert "── recent journal" in msg
-        assert "no journal entries" in msg.lower() or "(no entries" in msg.lower()
+        # The block is left out and the rest of the turn is built
+        assert "── recent journal" not in msg
+        assert "no journal entries" not in msg.lower()
+        assert "── visible reply" in msg
     finally:
         s.close()
 

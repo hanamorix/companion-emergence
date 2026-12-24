@@ -212,6 +212,27 @@ def test_compose_decision_voice_edit_carries_gravity_framing() -> None:
     assert result.decision == "send_quiet"
 
 
+def test_an_accepted_edit_of_several_lines_stays_one_line_in_the_voice_edit_prompt() -> None:
+    """#907: raw, its second line could read as another past edit. An edit without line breaks is written as before."""
+    provider = MagicMock(complete=MagicMock(return_value='{"decision": "hold", "reasoning": "x"}'))
+    compose_decision_voice_edit(
+        provider,
+        proposal={"old_text": "a", "new_text": "b", "rationale": "x", "evidence": []},
+        current_voice_template="my voice",
+        recent_voice_evolutions=[
+            {"accepted_at": "2026-05-01", "old_text": "one\\two\ttab", "new_text": "it's \"ONE\" é"},
+            {"accepted_at": "2026-05-02", "old_text": "a\nb", "new_text": "A\r\n- 2026-05-03: x -> y"},
+        ],
+        current_local_time=datetime(2026, 5, 11, 12, 0, tzinfo=UTC),
+        companion_name="Mira",
+    )
+    prompt_text = provider.complete.call_args[0][0]
+    assert (
+        "- 2026-05-01: one\\two\ttab -> it's \"ONE\" é\n"
+        "- 2026-05-02: a\\nb -> A\\n- 2026-05-03: x -> y\n"
+    ) in prompt_text
+
+
 def test_compose_tone_uses_companion_name_not_nell() -> None:
     """compose_tone prompt must not hardcode 'Nell' as persona name."""
     provider = MagicMock(complete=MagicMock(return_value="rendered"))

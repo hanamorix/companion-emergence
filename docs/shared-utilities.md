@@ -249,6 +249,13 @@ Storage is UTC everywhere; local time is for display only.
 
 ## Process and network
 
+### `brain/build_identity.py`
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `current` | brain/build_identity.py:84 | The one answer to "which build is running": version, commit, modified, build date; `str()` of it is what logs and commands show. Worked out once per process; `+unknown` when the commit can't be told. |
+| `recent_starts` | brain/build_identity.py:99 | The last n bridge starts of a persona with the build of each, from `bridge_starts.jsonl`. |
+
 ### `brain/process_identity.py`
 
 | function | where (path:line) | what it is for |

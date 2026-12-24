@@ -187,9 +187,13 @@ def compose_decision_voice_edit(
     never use the urgent `send_notify` path. Malformed output defaults
     to `hold` to keep the bias safe.
     """
+    def one_line(text: str) -> str:
+        """#907: an edit's own line breaks are written as `\\n`, so a longer edit can't look like several past ones."""
+        return "\\n".join(text.splitlines())
+
     recent_block = (
         "\n".join(
-            f"- {e['accepted_at']}: {e['old_text']} -> {e['new_text']}"
+            f"- {e['accepted_at']}: {one_line(e['old_text'])} -> {one_line(e['new_text'])}"
             for e in recent_voice_evolutions[-5:]
         )
         or "(no recent voice edits)"

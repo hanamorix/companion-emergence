@@ -205,6 +205,7 @@ def test_in_process_tool_result_names_tools_with_the_provider_prefix(
             store=store,
             hebbian=hebbian,
             persona_dir=tmp_path,
+            companion_name=tmp_path.name,
         )
     finally:
         hebbian.close()
@@ -317,6 +318,7 @@ def test_tool_content_is_left_as_written_and_records_carry_no_slot(tmp_path: Pat
             store=MagicMock(),
             hebbian=MagicMock(),
             persona_dir=tmp_path,
+            companion_name=tmp_path.name,
         )
     read, gate = (m.content for m in provider.messages if m.role == "tool")
     assert f"literal {TOOL_PREFIX_SLOT} in a user's file" in read

@@ -11,8 +11,10 @@ failure is reported a few times a day and a later re-break warns again.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
+import traceback
 
 INTERVAL_S = 6 * 3600.0
 
@@ -22,6 +24,25 @@ INTERVAL_S = 6 * 3600.0
 _last: dict[str, float] = {}
 _counts: dict[str, int] = {}
 _lock = threading.Lock()
+
+
+class PrivateMessageError(Exception):
+    """Never raised: stands in a log record for an exception whose message is private, and prints as its shortened trace."""
+
+    def __str__(self) -> str:
+        return f"\n{self.args[0]}"
+
+
+def _trace_without_messages(exc: BaseException | None) -> str:
+    """The traceback of ``exc`` and of what led to it, oldest first: places and types only, no message and no notes."""
+    parts: list[str] = []
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        frames = "".join(traceback.format_tb(exc.__traceback__))
+        parts.append(f"Traceback (most recent call last):\n{frames}{type(exc).__name__}")
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return "\n\nwhich led to:\n\n".join(reversed(parts))
 
 
 def _due(key: str, interval_s: float) -> bool:
@@ -36,13 +57,18 @@ def _due(key: str, interval_s: float) -> bool:
 
 
 def warn_throttled(
-    logger: logging.Logger, key: str, msg: str, *args: object, exc_info: bool = True
+    logger: logging.Logger, key: str, msg: str, *args: object, exc_info: bool = True, exc_message: bool = True
 ) -> None:
     """Log ``msg % args`` (with the active exception unless ``exc_info=False``):
-    WARNING if ``key`` has not warned in the last ``INTERVAL_S``, DEBUG otherwise."""
+    WARNING if ``key`` has not warned in the last ``INTERVAL_S``, DEBUG otherwise.
+
+    ``exc_message=False`` is for reads of private text (#428): the traceback keeps where it failed and each
+    exception's type, not its message. SQLite quotes the text of a row that is not UTF-8 in its error."""
     with _lock:
         warn = _due("warn:" + key, INTERVAL_S)
-    (logger.warning if warn else logger.debug)(msg, *args, exc_info=exc_info)
+    # Handed over as the record's exception, so a terminal that shows only the message (#611) stays at one line.
+    exc = PrivateMessageError(_trace_without_messages(sys.exception())) if exc_info and not exc_message else exc_info
+    (logger.warning if warn else logger.debug)(msg, *args, exc_info=exc)
 
 
 def count_throttled(
