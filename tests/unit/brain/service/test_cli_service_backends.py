@@ -237,8 +237,51 @@ def test_a_failed_change_says_that_the_brain_was_stopped_for_it(
     assert cli.main(["service", command, "--persona", "nell", *extra]) == 1
     err = capsys.readouterr().err
     assert "refused" in err
-    assert "The brain was stopped for this and is not running. Start it with: nell supervisor start --persona nell" in err
+    assert "The brain was stopped for this and is not running. Open the app to start it again" in err
 
     alive["now"] = False  # it wasn't running before: nothing to say
     assert cli.main(["service", command, "--persona", "nell", *extra]) == 1
     assert "was stopped" not in capsys.readouterr().err
+
+
+def test_a_config_file_that_cannot_be_removed_is_one_error_line_and_says_the_brain_was_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from brain.bridge import daemon
+    from brain.service import lifecycle
+
+    config, _calls = _backend(monkeypatch, tmp_path, "linux")
+    config.mkdir(parents=True)  # unlink() of a folder raises an OSError on every system
+    alive = {"now": True}
+    monkeypatch.setattr(lifecycle, "bridge_running", lambda persona: alive["now"])
+    monkeypatch.setattr(daemon, "_stop_before_service_change", lambda persona, timeout: not alive.update(now=False))
+    assert cli.main(["service", "uninstall", "--persona", "nell"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("service uninstall: ") and "The brain was stopped for this" in err
+
+
+def test_a_brain_still_stopping_comes_with_how_to_start_it_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from brain.bridge import daemon
+    from brain.service import lifecycle
+
+    _config, calls = _backend(monkeypatch, tmp_path, "linux")
+    monkeypatch.setattr(lifecycle, "bridge_running", lambda persona: True)
+    monkeypatch.setattr(daemon, "_stop_before_service_change", lambda persona, timeout: False)
+    assert cli.main(["service", "uninstall", "--persona", "nell"]) == 1
+    err = capsys.readouterr().err
+    assert "still stopping; the service stays installed" in err and "open the app to start it again" in err
+    assert calls == []
+
+
+def test_a_config_file_that_cannot_be_written_is_one_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, _calls = _backend(monkeypatch, tmp_path, "linux")
+    config.mkdir(parents=True)  # a folder where the file goes
+    nell = tmp_path / "nell"
+    nell.write_text("#!/bin/sh\n", encoding="utf-8")
+    nell.chmod(0o755)
+    assert cli.main(["service", "install", "--persona", "nell", "--nell-path", str(nell)]) == 1
+    assert capsys.readouterr().err.startswith("service install: ")

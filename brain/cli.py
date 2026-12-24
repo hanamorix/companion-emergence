@@ -488,7 +488,7 @@ def _service_install_handler(args: argparse.Namespace) -> int:
             env_path=args.env_path,
             nellbrain_home=args.nellbrain_home,
         )
-    except _service_backend_errors(backend) as exc:
+    except (*_service_backend_errors(backend), OSError) as exc:  # OSError: the config file cannot be written
         print(f"service install: {exc}", file=sys.stderr)
         _say_if_stopped_for_nothing(args.persona, was_running)
         return 1
@@ -503,8 +503,8 @@ def _say_if_stopped_for_nothing(persona: str, was_running: bool) -> None:
 
     if was_running and not lifecycle.bridge_running(persona):
         print(
-            "The brain was stopped for this and is not running. "
-            f"Start it with: nell supervisor start --persona {persona}",
+            # Not `nell supervisor start`: with a service installed it asks the same service manager that just failed.
+            "The brain was stopped for this and is not running. Open the app to start it again.",
             file=sys.stderr,
         )
 
@@ -525,11 +525,15 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
     was_running = _lifecycle.bridge_running(args.persona)
     if was_running:
         if not _daemon._stop_before_service_change(args.persona, float(getattr(args, "timeout", 180.0))):
-            print("service uninstall: the bridge is still stopping; the service stays installed", file=sys.stderr)
+            print(
+                "service uninstall: the bridge is still stopping; the service stays installed. "
+                "Once it has stopped, open the app to start it again",
+                file=sys.stderr,
+            )
             return 1
     try:
         service_path = backend.uninstall_service(persona=args.persona, keep_config=args.keep_plist)
-    except _service_backend_errors(backend) as exc:
+    except (*_service_backend_errors(backend), OSError) as exc:  # OSError: the config file cannot be removed
         print(f"service uninstall: {exc}", file=sys.stderr)
         _say_if_stopped_for_nothing(args.persona, was_running)
         return 1

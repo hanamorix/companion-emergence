@@ -33,9 +33,10 @@ class _FakeBackend:
 
     def _record(self, name: str, kwargs: dict) -> None:
         """Every real backend must take the call too: a fake alone accepts whatever it was written for (#924)."""
+        # The real backends all draw their dry run under this one older name.
+        real_name = "build_launchd_plist_xml" if name == "render_service_config" else name
         for real in (launchd, systemd, windows_service):
-            if name != "render_service_config" or hasattr(real, name):
-                inspect.signature(getattr(real, name)).bind(**kwargs)
+            inspect.signature(getattr(real, real_name)).bind(**kwargs)
         self.calls.append((name, kwargs))
 
     def resolve_nell_path(self, explicit=None):
