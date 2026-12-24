@@ -2074,6 +2074,8 @@ def _reads_to_the_end(copy: Path) -> bool:
         with closing(sqlite3.connect(copy)) as conn:
             conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
             schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
+            if not all(isinstance(value, str) for entry in schema for value in entry):
+                return False  # an entry that damage made no text: its table's rows are not reached
             virtual = {name: sql for name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
             for name, sql in schema:
                 if name not in virtual and (not _shadows(name, virtual) or name.endswith("_content")):
@@ -2447,6 +2449,8 @@ def mend_row(
         if table != "memories" or {"content", "created_at"} & set(lacking):
             return None, damaged, key
         filled = _filled({column: value for column, value in mended.items() if column not in lacking})
+        if filled is None:
+            return None, damaged, key
         mended.update({column: filled.get(column) for column in lacking})
         # A vector without the name of its model is never read and never made again: both go, and it is made anew.
         if "embedding_model_id" in lacking and "embedding" in mended:
@@ -2454,13 +2458,16 @@ def mend_row(
     return mended, damaged, key
 
 
-def _filled(row: dict) -> dict:
-    """The columns of the memory that the add-back's reader makes of ``row``, which lacks some."""
+def _filled(row: dict) -> dict | None:
+    """The columns of the memory that the add-back's reader makes of ``row``, which lacks some; None when it makes none of
+    it (damage can rename a column in the schema, and the reader goes by the names)."""
     from brain.memory.store import _memory_columns
     from brain.recovery.source_reader import _memory_of
 
     # the reader takes no memory with an empty text, which a row may have
-    memory = _memory_of({**row, "content": row["content"] or "-"})
+    memory = _memory_of({**row, "content": row.get("content") or "-"})
+    if memory is None:
+        return None
     try:
         columns = _memory_columns(memory)
     except (TypeError, ValueError, OverflowError):  # a feeling that is no number: not what is being filled in
@@ -2495,7 +2502,8 @@ def _read_into(
     from brain.memory.store import MemoryStore
 
     dst.execute(f"PRAGMA user_version = {int(src.execute('PRAGMA user_version').fetchone()[0])}")
-    listing = "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL"
+    # an entry whose name or statement damage made no text is not one (one flipped bit can do that)
+    listing = "SELECT type, name, sql FROM sqlite_master WHERE typeof(name) = 'text' AND typeof(sql) = 'text'"
     schema = src.execute(listing).fetchall()
     if first is not None:
         try:
@@ -2765,7 +2773,8 @@ def _copy_rows(
                     if check and check[1] in info and check[1] not in refused:
                         refused.add(check[1])
                         continue
-                    if said.startswith("UNIQUE") and "rowid" in row:
+                    # a taken number or key; a search index says only "constraint failed"
+                    if isinstance(exc, sqlite3.IntegrityError) and "rowid" in row:
                         if not again:
                             doubled.append((insert, values))
                             return

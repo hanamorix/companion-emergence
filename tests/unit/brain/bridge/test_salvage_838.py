@@ -1221,7 +1221,7 @@ def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, sta
 
 def _spoil(db: Path, table: str, sql: str, values: tuple = ()) -> None:
     """Write what the table itself would refuse or convert, as damage does: run ``sql`` while ``table``'s schema holds no
-    NOT NULL, no CHECK-free text type and no key that refuses it."""
+    NOT NULL and no column type that converts a value."""
     [(schema,)] = _query(db, f"SELECT sql FROM sqlite_master WHERE name = '{table}'")
     loose = schema.replace(" NOT NULL", "").replace(" TEXT", " BLOB").replace(" REAL", " BLOB").replace(" INTEGER", " BLOB")
     for text, statement, args in ((loose, sql, values), (schema, None, ())):
@@ -1327,6 +1327,7 @@ def test_a_damaged_value_is_taken_from_the_copy_or_filled_in(tmp_path, column, b
     assert (len(tally.replaced), len(tally.left_out)) == (1, 0)
     with closing(MemoryStore(out, integrity_check=False)) as store:
         assert store.get("b").content == "text b"
+        assert "b" in {memory.id for memory in store.list_active()}  # it stays in recall
 
 
 def test_a_vector_whose_model_is_lost_is_made_anew(tmp_path):
@@ -1337,6 +1338,54 @@ def test_a_vector_whose_model_is_lost_is_made_anew(tmp_path):
     out, _ = _salvaged(path, tmp_path)
 
     assert (_row(out, "b")["embedding"], _row(out, "b")["embedding_model_id"]) == (None, None)
+    with closing(MemoryStore(out, integrity_check=False)) as store:  # the backfill takes it up
+        assert "b" in {row.memory.id for row in store.list_unembedded_since(None, limit=9, current_model_id="model", min_chars=1)}
+
+
+# one flipped bit can make an entry's name no text, or rename a column
+@pytest.mark.parametrize("reading", READINGS)
+@pytest.mark.parametrize(
+    "spoiled",
+    [
+        "UPDATE sqlite_master SET name = CAST(name AS BLOB) WHERE name = 'memories'",
+        "UPDATE sqlite_master SET sql = replace(sql, 'content TEXT', 'cbntent TEXT') WHERE name = 'memories'",
+    ],
+    ids=["entry-no-text", "column-renamed"],
+)
+def test_a_damaged_schema_ends_the_salvage_without_an_error(tmp_path, monkeypatch, reading, spoiled):
+    _use(monkeypatch, reading)
+    path = _three(tmp_path)
+    _spoil(path, "memories", "UPDATE memories SET importance = NULL WHERE id = 'b'")
+    _run(path, "PRAGMA writable_schema = ON", spoiled)
+
+    out, _ = _salvaged(path, tmp_path)
+
+    # with a renamed column the rows come back under it; an entry that is no text takes its table with it in Python's reading
+    if out is not None:
+        assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("b",), ("c",)]
+    else:
+        assert reading == "python" and "name = CAST" in spoiled
+
+
+def test_two_rows_of_the_search_index_under_one_number_are_both_kept(tmp_path):
+    path = tmp_path / "works.db"
+    WorksStore(path).close()
+    for number in (1, 2):
+        _run(
+            path,
+            f"INSERT INTO works_fts (id, title, summary, content) VALUES ('w{number}', 'title {number}', '', 'body')",
+        )
+    data = bytearray(path.read_bytes())
+    [(root,)] = _query(path, "SELECT rootpage FROM sqlite_master WHERE name = 'works_fts_content'")
+    _set_number(data, root, 1, 1)  # the second row's number reads as the first's
+    path.write_bytes(data)
+    assert _query(path, "SELECT id FROM works_fts_content NOT INDEXED") == [(1,), (1,)]
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    out = sqlite_open.salvage_database(path, workdir)
+
+    assert sorted(_query(out, "SELECT id FROM works_fts")) == [("w1",), ("w2",)]
 
 
 def test_two_damaged_values_of_one_row_cost_no_memory(tmp_path):
@@ -1458,9 +1507,10 @@ def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
     path = _three(kept)
     if copy:
         shutil.copy(path, sqlite_open.database_copy_path(path))
-    _spoil(path, "memories", "UPDATE memories SET importance = NULL, recall_count = 'abc' WHERE id IN ('a', 'b')")
+    _spoil(path, "memories", "UPDATE memories SET importance = NULL WHERE id = 'a'")  # held already: not counted
     _spoil(path, "memories", "UPDATE memories SET content = NULL WHERE id = 'c'")
-    _spoil(path, "memories", "UPDATE memories SET state = x'00' WHERE id = 'b'")
+    # not taken over, or set anew by the add-back: nothing of it is counted
+    _spoil(path, "memories", "UPDATE memories SET recall_count = 'abc', state = x'00', last_accessed_at = 'no time' WHERE id = 'b'")
     with closing(MemoryStore(persona / "memories.db")) as store:
         memory = Memory.create_new(content="held", memory_type="event", domain="d")
         memory.id = "a"
@@ -1469,9 +1519,9 @@ def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
     words = recovery.add_back(persona, name)
 
     rows = _query(persona / "memories.db", "SELECT id, content, importance FROM memories ORDER BY id")
-    added = [("b", "text b", 7.0 if copy else 0.0)] + ([("c", "text c", 7.0)] if copy else [])
+    added = [("b", "text b", 7.0)] + ([("c", "text c", 7.0)] if copy else [])
     assert [row for row in rows if row[0] != "a"] == added and rows[0][1] == "held"
-    counts = (2, 0) if copy else (1, 1)
+    counts = (1, 0) if copy else (0, 1)
     assert words.endswith(
         f"In memories.db, entries with a damaged value that was replaced: {counts[0]}. "
         f"Entries that could be read and were left out: {counts[1]}."

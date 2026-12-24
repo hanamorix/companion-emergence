@@ -169,7 +169,7 @@ def _create_missing(store: MemoryStore, plan: RestorePlan, unread: list[str] | N
             try:
                 # a restore keeps the names it had: it must not lose a feeling
                 store.create(mem, fold=False, check_names=False)
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, OverflowError) as exc:
                 if unread is None:
                     raise
                 unread.append(str(exc))
@@ -250,6 +250,9 @@ def add_back(persona_dir: Path, name: str) -> str:
         _link(hebbian, plan, valid)
     finally:
         hebbian.close()
+    # a mended memory that the store did not take was not added: it was left out
+    tally.left_out.extend(row for row in tally.replaced if row[1] not in valid)
+    tally.replaced[:] = [row for row in tally.replaced if row[1] in valid]
     words = f"{added} memories were added back"  # wording: owner, end of build
     if unread:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])

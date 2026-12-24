@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # The columns of a source memory that the add-back does not take over: what damage holds there is not looked at.
 _NOT_ADDED = frozenset(
     {
+        "last_accessed_at",  # an added memory gets the time of the add-back
         "state",
         "content_snapshot",
         "recall_count",
