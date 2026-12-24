@@ -16,8 +16,10 @@ import dataclasses
 import importlib.util
 import inspect
 import platform
+import re
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -371,3 +373,45 @@ def test_a_path_that_is_not_a_file_aborts_with_the_one_line_message(tmp_path, ca
     err = capsys.readouterr().err
     assert code == 1
     assert err.startswith("measure_feels_high_thresholds: FAILED at source: not a regular file")
+
+
+def test_a_single_floor_draws_no_conclusion_and_does_not_crash(tmp_path, capsys):
+    """`--floors 0` has no candidate floor, so there is no proposal to format (#668)."""
+    db = tmp_path / "memories.db"
+    _synthetic_db(db)
+
+    code = mod.main([str(db), "--floors", "0"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "No conclusion can be drawn from a single floor" in out
+    assert "No plateau through" not in out and "Proposal by the plateau rule" not in out
+
+
+def test_the_report_records_the_time_zone_and_says_the_counts_depend_on_it(tmp_path):
+    db = tmp_path / "memories.db"
+    _synthetic_db(db)
+
+    lines, code = mod.run(str(db), (0.0, 1.0))
+
+    assert code == 0
+    zone = [line for line in lines if line.startswith("time zone: ")]
+    assert len(zone) == 1, lines[:10]
+    assert re.search(r"UTC[+-]\d\d:\d\d", zone[0]), zone[0]
+    assert "the counts depend on it" in zone[0]
+    assert lines.index(zone[0]) == next(i for i, line in enumerate(lines) if line.startswith("host: ")) + 1
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset is Unix only")
+@pytest.mark.parametrize(
+    "tz, expected",
+    [("Asia/Kolkata", "IST, UTC+05:30"), ("America/St_Johns", "NST, UTC-03:30; NDT, UTC-02:30")],
+)
+def test_the_time_zone_line_gives_each_name_and_offset_of_the_year(monkeypatch, tz, expected):
+    monkeypatch.setenv("TZ", tz)
+    time.tzset()
+    try:
+        assert mod._zone_line(2026) == f"time zone: {expected} (days close on local time, so the counts depend on it)"
+    finally:
+        monkeypatch.undo()
+        time.tzset()

@@ -225,6 +225,9 @@ export interface PersonaState {
   embedding_download_notice?: EmbeddingDownloadNotice | null;
   /** #456 (Q6): the supervisor's state ("restarted" with its error, or "failed"); absent on older bridges. */
   supervisor?: SupervisorInfo | null;
+  /** The size cap POST /upload enforces right now, in bytes (the user's `files.upload_max_bytes` setting, #560). Optional so
+   *  older bridge builds without the field degrade to no check in the app: the bridge still refuses a larger file. */
+  upload_max_bytes?: number | null;
 }
 
 /** See `PersonaState.tunables_notice`. */

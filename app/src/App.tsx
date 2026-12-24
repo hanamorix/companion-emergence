@@ -641,6 +641,7 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
           onSpeakingChange={setIsSpeaking}
           recovering={state?.recovering ?? false}
           feltTimeRecovered={state?.felt_time_recovered ?? false}
+          uploadMaxBytes={state?.upload_max_bytes}
           mode={stateError ? "bridge_down" : (state?.mode ?? "live")}
         />
       </div>
