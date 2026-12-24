@@ -197,7 +197,6 @@ def test_exclude_ids_and_the_filter_apply_together(tmp_path: Path) -> None:
     assert _ids(_search(ctx, "quokka", mode="lexical", emotion="joy", exclude_ids=[first.id])) == [second.id]
 
 
-@pytest.mark.no_base_failure(reason="pins that a blank emotion is still no filter, which the old reordering also gave")
 @pytest.mark.parametrize("emotion", ["", "   "])
 def test_a_blank_emotion_is_no_filter(tmp_path: Path, emotion: str) -> None:
     ctx = _ctx(tmp_path)
