@@ -50,6 +50,7 @@ def test_a_memory_made_a_moment_ago_joins_the_arc_it_belongs_to(ready: Path, arc
     assert fresh in _members(arc) and unrelated not in _members(arc)
 
 
+@pytest.mark.no_base_failure(reason="before #952 the 30-day rule kept every new memory out, so this route never showed")
 def test_similar_meaning_alone_does_not_make_a_memory_part_of_an_arc(ready: Path, arc_member: str) -> None:  # noqa: F811
     """The embedding model scores any two of her memories as alike, so meaning would put every memory in every arc."""
     fresh = _memory(ready, "we went back to the harbour")
