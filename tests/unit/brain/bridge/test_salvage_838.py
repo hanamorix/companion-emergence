@@ -1663,7 +1663,7 @@ def test_an_error_of_the_content_in_one_row_costs_that_row(tmp_path, monkeypatch
 
 
 def _rewrite(path: Path, *statements: str) -> None:
-    """Change the statements of the list of tables as damage does, then break an index, so that the file is read."""
+    """Change the list of tables as damage does: the statements run with the list itself open to them."""
     _run(path, "PRAGMA writable_schema = ON", *statements)
 
 
@@ -1723,14 +1723,43 @@ def test_an_entry_that_disagrees_with_its_statement_is_not_handed_on(tmp_path, n
         assert _query(out, "SELECT type, name FROM sqlite_master WHERE name = 'change_counter'") == [("table", "change_counter")]
 
 
-def test_a_search_index_table_listed_under_a_capital_is_still_the_search_index_s(tmp_path):
+@pytest.mark.parametrize("reading", READINGS)
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        pytest.param(b"CREATE VIRTUAL TABLE memories_fts", b"CREATE VIRTUEL TABLE memories_fts", id="statement"),
+        pytest.param(b"USING fts5(\n    content", b"USING ftq5(\n    content", id="module"),
+        pytest.param(b"tablememories_fts_data", b"tableMemories_fts_data", id="capital"),
+    ],
+)
+def test_damage_to_the_search_index_does_not_reach_the_salvaged_database(tmp_path, monkeypatch, old, new, reading):
+    _use(monkeypatch, reading)
     path = _three(tmp_path)
-    _flip(path, b"tablememories_fts_data", b"tableMemories_fts_data")
+    _flip(path, old, new)
 
     out, _ = _salvaged(path, tmp_path)
 
+    if out is None:  # a statement that does not parse: the app's reader can read nothing of the file
+        assert reading == "python" and b"VIRTUEL" in new
+        return
     with closing(MemoryStore(out)) as store:
-        assert [row[0] for row in store._conn.execute("SELECT id FROM memories ORDER BY id")] == ["a", "b", "c"]
+        store.create(Memory.create_new(content="written after", memory_type="event", domain="d"), check_names=False)
+    assert _query(out, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'written OR text'") == [(4,)]
+
+
+def test_a_damaged_list_in_the_hourly_copy_refuses_nothing(tmp_path):
+    _pair(tmp_path)
+    path = tmp_path / "hebbian.db"
+    copy = sqlite_open.database_copy_path(path)
+    shutil.copy(path, copy)
+    _rewrite(copy, "ALTER TABLE hebbian_edges RENAME COLUMN weight TO weighp")
+    _bad_index(path, "idx_hebbian_a")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    out = sqlite_open.salvage_database(path, workdir)
+
+    assert _query(out, "SELECT count(*) FROM hebbian_edges") == [(4,)]
 
 
 def test_a_salvaged_database_keeps_no_stored_trigger_and_the_store_makes_them_again(tmp_path):

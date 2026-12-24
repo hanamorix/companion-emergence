@@ -2294,6 +2294,16 @@ def _drop_triggers(path: Path) -> None:
             conn.execute(f"DROP TRIGGER {_quoted(name)}")
 
 
+def _search_index_is_the_app_s(conn: sqlite3.Connection) -> bool:
+    """False when a statement of the memories' search index is not the one the app makes it with. The integrity check does not
+    load a search index's module, so damage there passes it; the readers then make the index anew."""
+    from brain.memory.store import SEARCH_TABLES
+
+    made = {statement.replace("IF NOT EXISTS ", "") for statement in SEARCH_TABLES}
+    listed = conn.execute("SELECT sql FROM sqlite_master WHERE lower(name) IN ('memories_fts', 'memories_vocab')")
+    return all(sql in made for (sql,) in listed.fetchall())
+
+
 def _copy_if_sound(copy: Path, out: Path) -> bool:
     from brain.health.anomaly import BrainIntegrityError
 
@@ -2304,6 +2314,8 @@ def _copy_if_sound(copy: Path, out: Path) -> bool:
         if header[18:] > b"\x02":  # the header's write version: SQLite reads such a file and writes nothing to it
             return False
         with closing(open_copy_source(copy)) as conn:
+            if not _search_index_is_the_app_s(conn):
+                return False
             copy_database(conn, out)
     except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
         if not _about_the_data(exc):
@@ -2685,7 +2697,10 @@ def _read_into(
             logger.warning("salvage: the damaged file cannot be read a second time (%s)", exc)
             first = None
     sources = [source for source in (first, src) if source is not None]
-    virtual = {name: sql for _, name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
+    # Nothing of the memories' search index is taken from the file, neither statement nor table: it is made anew from the
+    # memories by the app's own statements below, so that damage to it cannot reach the new database.
+    schema = [entry for entry in schema if not entry[1].lower().startswith(("memories_fts", "memories_vocab"))]
+    virtual ={name: sql for _, name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
     tables = {
         name: sql
         for kind, name, sql in schema
@@ -2701,15 +2716,7 @@ def _read_into(
             into(name, name, columns="rowid, *")
     for name, sql in virtual.items():
         lowered = sql.lower()
-        if "fts5vocab" in lowered:  # a view of another index, with no rows of its own
-            continue
-        if "content=" in lowered:  # the memories' index, built from the memories
-            if name.lower() == "memories_fts":
-                try:
-                    MemoryStore.fts_rebuild(dst)
-                except integrity_retry.DATABASE_FAULTS as exc:  # no memories table was read: the store makes it anew
-                    if not _about_the_data(exc):
-                        raise
+        if "fts5vocab" in lowered or "content=" in lowered:  # a view of another index or table, with no rows of its own
             continue
         # An index with its own copy of the text (works.db): read from the table that holds the text, never the index.
         columns = [row[1] for row in dst.execute(f"PRAGMA table_info({_quoted(name)})").fetchall()]
@@ -2725,6 +2732,12 @@ def _read_into(
     for kind, _, sql in schema:
         if kind in ("index", "trigger", "view"):
             _create(dst, sql)
+    if "memories" in tables:
+        try:
+            MemoryStore.fts_make_and_rebuild(dst)
+        except _CONTENT_FAULTS as exc:  # the table was not made as the index needs it: the store makes the index anew
+            if not _about_the_data(exc):
+                raise
 
 
 def _create(dst: sqlite3.Connection, sql: str) -> None:

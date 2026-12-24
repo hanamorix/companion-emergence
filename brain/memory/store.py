@@ -547,6 +547,15 @@ class Memory:
         )
 
 
+# The memories' search index and its vocabulary. The salvage makes them with these too, never with what a damaged file says of
+# them.
+SEARCH_TABLES = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    content, content='memories', content_rowid='rowid'
+)""",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_vocab USING fts5vocab('memories_fts', 'row')",
+)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -899,16 +908,14 @@ CREATE TABLE IF NOT EXISTS judge_knob_calibration (
 -- External-content FTS5 shadow index (P2 relevance overhaul). `memories` is a
 -- rowid table (id TEXT PRIMARY KEY → implicit integer rowid), so external
 -- content with content_rowid='rowid' indexes only `content` (no duplication).
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-    content, content='memories', content_rowid='rowid'
-);
+-- (the statement, and the vocabulary's below, are `SEARCH_TABLES`)
+""" + ";\n".join(SEARCH_TABLES) + """;
 
 -- Tier-1 passive-recall salience: zero-dependency corpus IDF straight from
 -- SQLite's own fts5vocab shadow of memories_fts ('row' mode → one row per
 -- term with its document frequency in column `doc`). Virtual/read-only (no
 -- storage, no write path); must be created AFTER memories_fts since it
 -- indexes that table's content.
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_vocab USING fts5vocab('memories_fts', 'row');
 
 -- Schema-level sync triggers: they live in the DB and fire on WHICHEVER
 -- connection performs the write, so every one of the ~15 MemoryStore
@@ -1301,6 +1308,14 @@ class MemoryStore:
     def fts_rebuild(conn: sqlite3.Connection) -> None:
         """Rebuild the FTS5 index from the `memories` table. The caller ends the transaction."""
         rebuild_search_index(conn, "memories_fts")
+
+    @staticmethod
+    def fts_make_and_rebuild(conn: sqlite3.Connection) -> None:
+        """Make the search index, and nothing else of the schema, on a database that holds ``memories`` and none, and fill it
+        (a salvage's new file, #838 8.11). The caller ends the transaction."""
+        for statement in SEARCH_TABLES:
+            conn.execute(statement)
+        MemoryStore.fts_rebuild(conn)
 
     @staticmethod
     def fts_create_schema_and_rebuild(conn: sqlite3.Connection) -> None:
