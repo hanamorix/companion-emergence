@@ -134,15 +134,6 @@ def _unreadable(name: str) -> Callable[[Path], None]:
     return run
 
 
-def _not_a_database(name: str) -> Callable[[Path], None]:
-    def run(persona: Path) -> None:
-        for suffix in ("-wal", "-shm"):
-            (persona / (name + suffix)).unlink(missing_ok=True)
-        (persona / name).write_bytes(b"this is not a database " * 200)
-
-    return run
-
-
 def _felt_time_unreadable(persona: Path) -> None:
     for path in persona.glob("felt_time_state.json*"):
         path.unlink()
@@ -246,7 +237,7 @@ def test_the_image_path_warns_for_the_blocks_it_assembles_itself(
     persona = tmp_path / "image" / "nell"
     shutil.copytree(template, persona)
     _unreadable("initiate_audit.jsonl")(persona)
-    _not_a_database("works.db")(persona)
+    _unreadable("works.db")(persona)
     _sql("memories.db", "UPDATE memories SET content = x'ff00' WHERE memory_type = 'research'")(persona)
 
     message = assemble(persona, build_system_message)
