@@ -200,8 +200,8 @@ def _never_raises(hook: Callable[..., Any]) -> Callable[..., Any]:
     bug in the hook: one error line with the traceback, every time.
 
     The guard returns what the hook returned, and after a swallowed failure a `HookOutcome(False, <the class of the
-    outcome above>, <the exception>)`: `LockTimeoutError`, `OSError` or `Exception`. Only `fold_change` has a caller that reads it
-    (`reconcile_self_read`); the other three hooks' callers and the extractor ignore it.
+    outcome above>, <the exception>)`: `LockTimeoutError`, `OSError` or `Exception`. Only `fold_change` has callers that read
+    its outcome: `reconcile_self_read`, and the extractor for `dropped_names`. The other three hooks' callers ignore it.
     """
 
     @functools.wraps(hook)

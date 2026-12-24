@@ -78,7 +78,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from brain.health.json_io import read_json_result, write_json
+from brain.health.json_io import JsonRead, read_json_result, write_json
 from brain.utils.file_lock import file_lock
 from brain.utils.log_throttle import count_throttled
 
@@ -115,24 +115,30 @@ def _queue_path(persona_dir: Path) -> Path:
     return Path(persona_dir) / "pass2_queue.json"
 
 
-def _load_queue_unlocked(persona_dir: Path, *, saving: bool = False) -> list[dict[str, Any]]:
+def _read_queue_unlocked(persona_dir: Path) -> JsonRead:
     """Read the queue file. Missing/corrupt -> empty list (fail toward no
-    backlog rather than wedging a drainer on a bad file).
+    backlog rather than wedging a drainer on a bad file)."""
+    return read_json_result(_queue_path(persona_dir), default=list, expect=list)
 
-    ``saving``: the caller saves the queue next, so a file that could not be read is counted as lost (#501). A read alone
-    loses nothing and is repeated on every poll, so it does not count."""
-    read = read_json_result(_queue_path(persona_dir), default=list, expect=list)
-    if saving and read.outcome == "defaulted":
-        count_throttled(
-            log, "pass2_queue:damaged_file", logging.WARNING,
-            "pass2_queue: the saved queue could not be read and is being replaced; its items are lost",
-        )
-    return read.data
+
+def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
+    return _read_queue_unlocked(persona_dir).data
 
 
 def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:
     """Atomic temp+replace write (never a torn read of a partial file)."""
     write_json(_queue_path(persona_dir), items, indent=None, fsync=False)
+
+
+def _replace_queue_unlocked(persona_dir: Path, read: JsonRead, items: list[dict[str, Any]]) -> None:
+    """Save ``items`` over the file ``read`` came from. If that file could not be read, its items are lost now that it is
+    replaced, and only now (#501): a read alone, or a save that fails, leaves them where they are."""
+    _save_queue_unlocked(persona_dir, items)
+    if read.outcome == "defaulted":
+        count_throttled(
+            log, "pass2_queue:damaged_file", logging.WARNING,
+            "pass2_queue: the saved queue could not be read and was replaced; its items are lost",
+        )
 
 
 def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
@@ -147,8 +153,10 @@ def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
     """
     persona_dir = Path(persona_dir)
     with _lock, file_lock(_queue_path(persona_dir)):
-        items = _load_queue_unlocked(persona_dir, saving=True)  # counts a damaged file (pass2_queue:damaged_file)
-        if len(items) >= _MAX_QUEUE:
+        read = _read_queue_unlocked(persona_dir)
+        items = read.data
+        full = len(items) >= _MAX_QUEUE
+        if full:
             dropped = items.pop(0)
             log.warning(
                 "pass2_queue overflow (cap=%d); dropped oldest (id=%s, kind=%s)",
@@ -156,9 +164,10 @@ def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
                 dropped.get("id"),
                 dropped.get("kind"),
             )
-            count_throttled(log, "pass2_queue:full", logging.DEBUG, "pass2_queue: dropped an item, the queue is full")  # #501
         items.append(record)
-        _save_queue_unlocked(persona_dir, items)
+        _replace_queue_unlocked(persona_dir, read, items)
+        if full:  # #501: dropped only once the shorter queue is saved
+            count_throttled(log, "pass2_queue:full", logging.DEBUG, "pass2_queue: dropped an item, the queue is full")
 
 
 def _peek_head_locked(persona_dir: Path) -> dict[str, Any] | None:
@@ -174,9 +183,9 @@ def _pop_by_id_locked(persona_dir: Path, item_id: str) -> None:
     landing between the peek and this pop is preserved because this removal
     keys on id, not position, against whatever the file holds right now."""
     with _lock, file_lock(_queue_path(persona_dir)):
-        items = _load_queue_unlocked(persona_dir, saving=True)
-        items = [it for it in items if it.get("id") != item_id]
-        _save_queue_unlocked(persona_dir, items)
+        read = _read_queue_unlocked(persona_dir)
+        items = [it for it in read.data if it.get("id") != item_id]
+        _replace_queue_unlocked(persona_dir, read, items)
 
 
 def _queue_len_locked(persona_dir: Path) -> int:

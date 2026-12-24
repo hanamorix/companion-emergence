@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from brain.bridge.server import build_app
 from brain.chat import pass2_queue
+from brain.health import json_io
 from brain.utils import log_throttle
 
 
@@ -91,6 +92,46 @@ def test_health_counts_an_item_a_full_pass2_queue_dropped(persona_dir: Path, mon
     assert lines == [f"pass2_queue overflow (cap=2); dropped oldest (id=i{i}, kind=test_probe)" for i in range(2)]
     pass2_queue.reset(persona_dir)
     assert _cap_counts(persona_dir) == {"pass2_queue:full": 2}
+
+
+def _add(persona_dir: Path) -> None:
+    pass2_queue.enqueue({"id": "new", "kind": "test_probe"}, persona_dir=persona_dir)
+
+
+def _take_off(persona_dir: Path) -> None:
+    pass2_queue._pop_by_id_locked(persona_dir, "p")
+
+
+def _refuse(*_args, **_kwargs):
+    raise PermissionError("the file is held by another program")
+
+
+@pytest.mark.parametrize("save", [_add, _take_off])
+def test_a_pass2_queue_is_counted_as_lost_only_once_it_was_replaced(persona_dir: Path, monkeypatch, caplog, save) -> None:
+    """While the file can be neither read nor written it still holds its items, however often a save is tried."""
+    pass2_queue.enqueue(_PROBE, persona_dir=persona_dir)
+    with monkeypatch.context() as held:
+        held.setattr(json_io, "read_bytes_stat", _refuse)
+        held.setattr(pass2_queue, "write_json", _refuse)
+        for _ in range(2):
+            with pytest.raises(PermissionError):
+                save(persona_dir)
+    assert log_throttle.counts_since_start() == {} and "lost" not in caplog.text
+    assert pass2_queue.queue_length(persona_dir) == 1
+
+    with monkeypatch.context() as held:
+        held.setattr(json_io, "read_bytes_stat", _refuse)
+        save(persona_dir)
+    assert log_throttle.counts_since_start() == {"pass2_queue:damaged_file": 1}
+
+
+def test_a_full_pass2_queue_that_could_not_be_saved_has_dropped_nothing(persona_dir: Path, monkeypatch) -> None:
+    monkeypatch.setattr(pass2_queue, "_MAX_QUEUE", 1)
+    pass2_queue.enqueue(_PROBE, persona_dir=persona_dir)
+    monkeypatch.setattr(pass2_queue, "write_json", _refuse)
+    with pytest.raises(PermissionError):
+        _add(persona_dir)
+    assert log_throttle.counts_since_start() == {}
 
 
 def test_health_counts_a_turn_whose_prompt_was_cut_to_the_budget(persona_dir: Path) -> None:

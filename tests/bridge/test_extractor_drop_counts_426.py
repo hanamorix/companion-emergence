@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from brain.bridge.server import build_app
 from brain.chat import pass2_queue
-from brain.emotion import engine, vocabulary_access
+from brain.emotion import engine, engine_files, vocabulary_access
 from brain.utils import log_throttle
 
 
@@ -102,3 +102,15 @@ def test_the_fold_says_how_many_names_it_dropped_and_counts_none_itself(persona_
     outcome = engine.engine_for(persona_dir).fold_change(emotions, None, "self_model_reconcile")
     assert (outcome.queued, outcome.dropped_names) == (True, 2)  # a value that is not a number is not a dropped name
     assert _extractor_counts(log_throttle.counts_since_start()) == {}
+
+
+def test_the_fold_says_what_it_dropped_when_nothing_was_queued(persona_dir: Path) -> None:
+    """A change left with no name is dropped whole, and one whose queue append fails is lost: the dropped names count in both."""
+    folds = engine.engine_for(persona_dir)
+    refused = "not a feeling " * 20
+    whole = folds.fold_change({"quietly amused": 0.5, refused: 0.5}, None, "test")
+    assert (whole.queued, whole.failure, whole.dropped_names) == (False, None, 2)
+
+    engine_files.queue_path(persona_dir).mkdir(parents=True)  # a folder where the queue file belongs: the append fails
+    failed = folds.fold_change({"joy": 0.5, refused: 0.5}, None, "test")
+    assert (failed.queued, failed.failure, failed.dropped_names) == (False, OSError, 1)
