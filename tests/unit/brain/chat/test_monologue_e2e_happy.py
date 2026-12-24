@@ -84,10 +84,11 @@ def test_full_turn_updates_all_surfaces(tmp_path: Path, monkeypatch):
         resp, invocations = run_tool_loop(
             messages=[ChatMessage(role="user", content="how is Loopy?")],
             provider=provider,
-            tools=build_tools_list(),
+            tools=build_tools_list("Nell"),
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
         assert "Loopy" in resp.content
 
