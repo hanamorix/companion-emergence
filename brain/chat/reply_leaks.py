@@ -3,7 +3,7 @@
 A reply is stored exactly as the model returned it (#227), but the only copy of the raw text is the chat buffer, which goes when
 the session ends, so how often a leak happens could never be worked out later. ``respond()`` calls ``record`` when it stores a
 turn: one row per kind of leak found, in the parse-failure log, with the reply's length and none of its text. Reader: ``/health``'s
-``parse_failures_24h``, under ``reply_scaffold:<kind>``. Nothing here changes a reply.
+``parse_failures_24h``, under ``reply_leak:<kind>``. Nothing here changes a reply: the filter that did was reverted (#227).
 
 The kinds:
 
@@ -73,7 +73,7 @@ def _tail_kinds(text: str, user_text: str) -> list[str]:
     return kinds
 
 
-def scaffold_kinds(persona_dir: Path, reply: str, *, user_text: str) -> list[str]:
+def leak_kinds(persona_dir: Path, reply: str, *, user_text: str) -> list[str]:
     """The kinds of leak ``reply`` shows, each at most once.
 
     Linear in the reply's length, except that each label or history line is looked for in ``user_text``: a reply that quotes
@@ -103,14 +103,14 @@ def scaffold_kinds(persona_dir: Path, reply: str, *, user_text: str) -> list[str
 def record(persona_dir: Path, reply: str, *, user_text: str) -> None:
     """Record one row per kind of leak in ``reply``. Never raises: a count must not cost the turn."""
     try:
-        for kind in scaffold_kinds(persona_dir, reply, user_text=user_text):
+        for kind in leak_kinds(persona_dir, reply, user_text=user_text):
             record_parse_failure(
                 persona_dir,
-                site=f"reply_scaffold:{kind}",
+                site=f"reply_leak:{kind}",
                 raw=reply,
                 error="scaffold in reply",
                 keep_raw=False,
                 what="reply carries prompt scaffolding",
             )
     except Exception:  # noqa: BLE001 -- see the docstring
-        warn_throttled(logger, "reply_scaffold", "could not check a reply for leaked scaffolding")
+        warn_throttled(logger, "reply_leaks","could not check a reply for leaked scaffolding")

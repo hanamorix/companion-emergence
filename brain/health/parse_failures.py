@@ -53,7 +53,7 @@ def record_parse_failure(
     which stay inside ``kindled_link/``. The runtime log line carries neither
     reply nor error text: the row in the file is the evidence. ``what`` is what
     that line says happened, for a reply that is malformed in another way (#381:
-    ``brain/chat/reply_scaffold.py``)."""
+    ``brain/chat/reply_leaks.py``)."""
     logger.warning("%s: %s (%d chars); see %s", site, what, len(raw), PARSE_FAILURE_LOG)
     if persona_dir is None:
         return

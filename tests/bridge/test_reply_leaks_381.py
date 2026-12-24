@@ -59,7 +59,7 @@ class _Provider:
 
 
 def _kinds(persona_dir: Path) -> dict[str, int]:
-    prefix = "reply_scaffold:"
+    prefix = "reply_leak:"
     return {site.removeprefix(prefix): n for site, n in count_recent(persona_dir).items() if site.startswith(prefix)}
 
 
@@ -144,7 +144,7 @@ def test_health_counts_a_leak_on_both_reply_routes(persona_dir: Path, monkeypatc
                 ws.send_json({"message": "hi"})
                 while ws.receive_json()["type"] != "done":
                     pass
-        assert c.get("/health").json()["parse_failures_24h"] == {"reply_scaffold:eos_tail": 1}
+        assert c.get("/health").json()["parse_failures_24h"] == {"reply_leak:eos_tail": 1}
     assert [t["text"] for t in read_session(persona_dir, sid) if t["speaker"] == "assistant"] == [reply]
     row = (persona_dir / PARSE_FAILURE_LOG).read_text(encoding="utf-8")
     assert json.loads(row)["raw_len"] == len(reply) and "SECRET" not in row
@@ -172,12 +172,12 @@ def test_a_role_label_the_provider_already_cut_is_counted(persona_dir, store, he
 
 
 def test_a_failing_classifier_never_costs_the_turn(persona_dir, store, hebbian, monkeypatch, caplog) -> None:
-    from brain.chat import reply_scaffold
+    from brain.chat import reply_leaks
 
     def boom(*_a, **_k):
         raise RuntimeError("classifier broke")
 
-    monkeypatch.setattr(reply_scaffold, "scaffold_kinds", boom)
+    monkeypatch.setattr(reply_leaks, "leak_kinds", boom)
     result = _respond(persona_dir, store, hebbian, _Provider("fine.</s>"))
     assert result.content == "fine.</s>" and result.metadata["persistence_ok"] is True
     assert "scaffold" in caplog.text
@@ -185,16 +185,16 @@ def test_a_failing_classifier_never_costs_the_turn(persona_dir, store, hebbian, 
 
 def test_the_log_line_does_not_say_the_reply_failed_to_parse(persona_dir, store, hebbian, caplog) -> None:
     _respond(persona_dir, store, hebbian, _Provider("fine.</s>"))
-    (line,) = [r.getMessage() for r in caplog.records if "reply_scaffold:eos_tail" in r.getMessage()]
+    (line,) = [r.getMessage() for r in caplog.records if "reply_leak:eos_tail" in r.getMessage()]
     assert "did not parse" not in line and "scaffold" in line
 
 
 def test_classifying_a_very_long_reply_is_cheap(persona_dir: Path) -> None:
     """CPU time on shapes that would make a backtracking pattern or a repeated copy quadratic."""
-    from brain.chat.reply_scaffold import scaffold_kinds
+    from brain.chat.reply_leaks import leak_kinds
 
     n = 200_000
     start = time.process_time()
     for reply in (" " * n + "x", "</s>" * (n // 4), '"ts": ' * (n // 6), "2026-09-07T21:21:30 " * (n // 20), "\n" * n, "User: hi\n" * (n // 9)):
-        scaffold_kinds(persona_dir, reply, user_text="")
+        leak_kinds(persona_dir, reply, user_text="")
     assert time.process_time() - start < 1.0
