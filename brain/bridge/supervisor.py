@@ -148,6 +148,7 @@ from brain.self_model.resolve import (
     increment_gaps_surfaced,
 )
 from brain.soul import cadence as soul_cadence
+from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -389,6 +390,7 @@ def run_folded(
         if vocab_repair_interval_s is not None
         else None
     )
+    vocab_repair_refused = False  # #849: the due repair ran, but its descriptions still wait for the slot
     pending_reconcile_cadence_state = (
         _load_or_due_now(lambda: persisted_cadence.load_cadence(persona_dir, "pending_reconcile_cadence.json"), "pending_reconcile_cadence.json",
                          lambda: persisted_cadence.CadenceState(next_at=None))
@@ -695,20 +697,30 @@ def run_folded(
                 # interval can't be reset to zero by an app quit/reboot (the defect that
                 # let candidates pile up). Self-paces by outcome: backlog → 30-min
                 # catch-up; model failures (429) → escalating backoff; clean → 6h.
+                # #849: refused the slot → not a run: the state stays as it is and the
+                # review runs on the first free pass.
                 if _stopping():  # #456 (D2): nothing new starts after a stop
                     break
-                if soul_review_interval_s is not None and soul_cadence.is_due(
-                    soul_cadence_state, now=datetime.now(UTC)
+                if (
+                    soul_review_interval_s is not None
+                    and soul_cadence.is_due(soul_cadence_state, now=datetime.now(UTC))
+                    and cli_throttle.slot_available()
                 ):
                     model_failures = 0
                     eligible_pending = 0
                     soul_deferred = False
+                    soul_refused = False
                     try:
-                        model_failures, eligible_pending = _run_soul_review_tick(
+                        soul_result = _run_soul_review_tick(
                             persona_dir,
                             build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE),
                             event_bus,
                         )
+                        if soul_result is None:
+                            soul_refused = True  # lost the slot after the check above
+                            logger.info("supervisor soul-review tick refused, still due")
+                        else:
+                            model_failures, eligible_pending = soul_result
                     except cli_throttle.ThrottleDeferred as exc:
                         # #456/#473: "not now" is not a model failure. On a stop, leave the cadence as it is.
                         logger.info("supervisor soul-review tick deferred: %s", exc)
@@ -721,24 +733,25 @@ def run_folded(
                     except Exception:
                         logger.exception("supervisor soul-review tick raised")
                         model_failures = 1  # a crashed tick counts as a failure → backoff
-                    prev_soul_failures = soul_cadence_state.consecutive_failures
-                    soul_cadence_state = soul_cadence.compute_next_state(
-                        now=datetime.now(UTC),
-                        model_failures=model_failures,
-                        eligible_pending=eligible_pending,
-                        normal_interval_s=soul_review_interval_s,
-                        prev_failures=prev_soul_failures,
-                    )
-                    if soul_deferred:
-                        # Neither a failure nor a clean pass (review of #458): keep the 429 back-off count.
-                        soul_cadence_state = dc_replace(
-                            soul_cadence_state, consecutive_failures=prev_soul_failures
+                    if not soul_refused:
+                        prev_soul_failures = soul_cadence_state.consecutive_failures
+                        soul_cadence_state = soul_cadence.compute_next_state(
+                            now=datetime.now(UTC),
+                            model_failures=model_failures,
+                            eligible_pending=eligible_pending,
+                            normal_interval_s=soul_review_interval_s,
+                            prev_failures=prev_soul_failures,
                         )
-                    try:
-                        soul_cadence.save_cadence_state(persona_dir, soul_cadence_state)
-                    except OSError:
-                        # #456 (C26): the in-memory state still paces this run; the next save retries.
-                        logger.warning("soul-review cadence save failed", exc_info=True)
+                        if soul_deferred:
+                            # Neither a failure nor a clean pass (review of #458): keep the 429 back-off count.
+                            soul_cadence_state = dc_replace(
+                                soul_cadence_state, consecutive_failures=prev_soul_failures
+                            )
+                        try:
+                            soul_cadence.save_cadence_state(persona_dir, soul_cadence_state)
+                        except OSError:
+                            # #456 (C26): the in-memory state still paces this run; the next save retries.
+                            logger.warning("soul-review cadence save failed", exc_info=True)
 
                 # Log-rotation cadence — hourly default. Bounded JSONL archives so
                 # heartbeats/dreams/emotion_growth don't grow forever; yearly
@@ -766,22 +779,29 @@ def run_folded(
                 # this retries the placeholder-describer (and the #174 variant
                 # merge) on a persisted wall-clock cadence. Cheap when nothing is
                 # pending: should_run is a file scan, no provider is built.
+                # #849: only the descriptions need the slot, so a due repair always runs
+                # once. If they were refused it stays due, but isn't repeated until the
+                # slot is free: the rest of it searches memories and writes files.
                 if _stopping():  # #456 (D2): nothing new starts after a stop
                     break
-                if vocab_repair_cadence_state is not None and persisted_cadence.is_due(
-                    vocab_repair_cadence_state, now=datetime.now(UTC)
+                if (
+                    vocab_repair_cadence_state is not None
+                    and persisted_cadence.is_due(vocab_repair_cadence_state, now=datetime.now(UTC))
+                    and (not vocab_repair_refused or cli_throttle.slot_available())
                 ):
+                    vocab_repair_refused = False
                     try:
-                        _run_vocab_repair_tick(persona_dir)
+                        vocab_repair_refused = _run_vocab_repair_tick(persona_dir) is False
                     except Exception:
                         logger.exception("supervisor vocab-repair tick raised")
                     finally:
-                        vocab_repair_cadence_state = persisted_cadence.advance(
-                            now=datetime.now(UTC), interval_s=vocab_repair_interval_s
-                        )
-                        persisted_cadence.save_cadence(
-                            persona_dir, "vocab_repair_cadence.json", vocab_repair_cadence_state
-                        )
+                        if not vocab_repair_refused:
+                            vocab_repair_cadence_state = persisted_cadence.advance(
+                                now=datetime.now(UTC), interval_s=vocab_repair_interval_s
+                            )
+                            persisted_cadence.save_cadence(
+                                persona_dir, "vocab_repair_cadence.json", vocab_repair_cadence_state
+                            )
 
                 # Pending-write reconcile (#346) — its own short persisted cadence, so a write stranded
                 # mid-session is recovered without waiting on the maintenance job's throttle-slot /
@@ -806,26 +826,35 @@ def run_folded(
                 # of crystallizations + dreams + message tones and may emit a
                 # voice-edit candidate (gated by >=3 evidence items inside the
                 # reflection tick itself). Fault-isolated.
+                # #849: the slot is checked first. A refusal is not a run, so the
+                # cadence stays as it is and the job runs on the first free pass.
                 if _stopping():  # #456 (D2): nothing new starts after a stop
                     break
-                if voice_cadence_state is not None and persisted_cadence.is_due(
-                    voice_cadence_state, now=datetime.now(UTC)
+                if (
+                    voice_cadence_state is not None
+                    and persisted_cadence.is_due(voice_cadence_state, now=datetime.now(UTC))
+                    and cli_throttle.slot_available()
                 ):
+                    voice_refused = False
                     try:
                         _run_voice_reflection_tick(
                             persona_dir,
                             build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE),
                             event_bus,
                         )
+                    except cli_throttle.ThrottleDeferred as exc:
+                        voice_refused = True  # lost the slot after the check above
+                        logger.info("supervisor voice-reflection tick refused, still due: %s", exc)
                     except Exception:
                         logger.exception("supervisor voice-reflection tick raised")
                     finally:
-                        voice_cadence_state = persisted_cadence.advance(
-                            now=datetime.now(UTC), interval_s=voice_reflection_interval_s
-                        )
-                        persisted_cadence.save_cadence(
-                            persona_dir, "voice_reflection_cadence.json", voice_cadence_state
-                        )
+                        if not voice_refused:
+                            voice_cadence_state = persisted_cadence.advance(
+                                now=datetime.now(UTC), interval_s=voice_reflection_interval_s
+                            )
+                            persisted_cadence.save_cadence(
+                                persona_dir, "voice_reflection_cadence.json", voice_cadence_state
+                            )
 
                 # Maker (autonomous making) tick — fail-isolated. The tick gates itself
                 # internally on the persisted creative charge (maker_charge.json); this
@@ -1594,23 +1623,25 @@ def _build_gated_jobs(
     return central_cadence.order_jobs(jobs)
 
 
-def _run_vocab_repair_tick(persona_dir: Path) -> None:
+def _run_vocab_repair_tick(persona_dir: Path) -> bool:
     """Repair emotion_vocabulary.json if it has placeholder or variant-twin entries (#173/#174).
 
     Shared by the startup one-shot and the 6h cadence. Builds the Haiku-tier
-    provider only when there is something to describe.
+    provider only when there is something to describe. Returns False when the
+    descriptions were refused the background slot, so they are still due (#849).
     """
     if not _vocab_repair_should_run(persona_dir):
-        return
+        return True
     from brain.memory.store import MemoryStore as _MemoryStore
 
     _store = _MemoryStore(str(persona_dir / "memories.db"), integrity_check=False)
     try:
-        _vocab_repair_run(
+        report = _vocab_repair_run(
             persona_dir,
             store=_store,
             provider=build_tier_provider(persona_dir, TIER_BACKGROUND_CLASSIFIER),
         )
+        return not report.refused
     finally:
         _store.close()
 
@@ -2085,8 +2116,9 @@ def _derive_intensity_drivers(
             arc_inputs, horizon=NARRATIVE_WEIGHT_HORIZON_HOURS
         )
     except Exception:
-        logger.debug(
-            "supervisor felt-time: narrative weight read failed; using 0.0", exc_info=True
+        # Throttled (#428): at DEBUG it never reached the runtime log, whose handler is INFO.
+        warn_throttled(
+            logger, "supervisor:narrative_weight", "supervisor felt-time: narrative weight read failed; using 0.0"
         )
 
     return IntensityDrivers(
@@ -2186,12 +2218,14 @@ def _run_soul_review_tick(
     persona_dir: Path,
     provider: LLMProvider,
     event_bus: EventBus,
-) -> tuple[int, int]:
+) -> tuple[int, int] | None:
     """Run one autonomous soul-review pass.
 
     Returns ``(model_failures, eligible_pending_after)`` so the caller can
     self-pace: failures (e.g. 429) trigger a backoff, a remaining backlog
-    triggers a catch-up. Returns ``(0, 0)`` when there's nothing to act on.
+    triggers a catch-up. Returns ``(0, 0)`` when there's nothing to act on, and
+    ``None`` when the pass got no further than the slot (#849): candidates were
+    waiting and none was looked at, so the caller leaves the cadence alone.
 
     Skips silently (no store cost) when there are zero *eligible* candidates
     (auto_pending and not in defer-cooldown). On a backlog, raises the per-call
@@ -2261,8 +2295,13 @@ def _run_soul_review_tick(
             draft_fragments=draft_fragments if draft_fragments else None,
         )
 
+    if report.pending_at_start and not report.examined:
+        return None
+
     # Advance the draft cursor AFTER the review pass runs — never on early-
-    # return, so a quiet tick doesn't silently skip un-consumed fragments.
+    # return, so a quiet or refused tick doesn't silently skip un-consumed
+    # fragments. A failed pass advances it too: nothing limits their size, so a
+    # batch too big for the model would otherwise fail every later review.
     save_draft_review_cursor(persona_dir, datetime.now(UTC).isoformat())
 
     event_bus.publish(
@@ -3503,7 +3542,7 @@ def _run_initiate_review_tick(
     try:
         _user_presence = compute_user_presence(persona_dir)
     except Exception:
-        logger.debug("_run_initiate_review_tick: compute_user_presence failed", exc_info=True)
+        warn_throttled(logger, "supervisor:user_presence", "supervisor initiate review: user presence read failed; using none")
         _user_presence = None
     # Soft rest gate: suppress recall-resonance when body energy is low.
     # Fail-open: a body-read error must never permanently silence her.
@@ -3514,9 +3553,8 @@ def _run_initiate_review_tick(
         # The gate reads the saved energy level, unrounded (spec 4).
         is_rest_state = _rest_state_from_energy(read_energy_level(persona_dir))
     except Exception:
-        logger.debug(
-            "body-energy rest gate read failed; not resting (fail-open)",
-            exc_info=True,
+        warn_throttled(
+            logger, "supervisor:rest_gate", "supervisor initiate review: energy level read failed; not resting (fail-open)"
         )
         is_rest_state = False  # fail-open: a body bug must never silence her permanently
     _paused_out: list[bool] = []
@@ -3577,8 +3615,8 @@ _VOICE_EVIDENCE_CHARS = 160
 def _read_recent_crystallizations(persona_dir: Path, days: int) -> list[dict]:
     """Recent crystallizations as ``{"id", "ts", "text"}`` (#202: text, not just ids).
 
-    ``text`` is the moment plus why it matters, capped. Failures swallowed —
-    reflection still fires with whatever evidence exists.
+    ``text`` is the moment plus why it matters, capped. A failure is logged
+    and gives [] — reflection still fires with whatever evidence exists.
     """
     from brain.soul.store import SoulStore
 
@@ -3596,6 +3634,10 @@ def _read_recent_crystallizations(persona_dir: Path, days: int) -> list[dict]:
         finally:
             store.close()
     except Exception:
+        warn_throttled(
+            logger, "supervisor:recent_crystallizations", "supervisor voice reflection: recent crystallizations read failed; using none",
+            exc_message=False,  # the rows are private text
+        )
         return []
 
 
@@ -3627,6 +3669,10 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
         finally:
             store.close()
     except Exception:
+        warn_throttled(
+            logger, "supervisor:recent_dreams", "supervisor voice reflection: recent dreams read failed; using none",
+            exc_message=False,  # the rows are private text
+        )
         return []
 
 

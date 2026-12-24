@@ -402,10 +402,35 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
     };
   }, [persona]);
 
+  // Whether the newest message should stay in view: until the user scrolls up, and again once they are back at the end.
+  const followsEndRef = useRef(true);
+
   // Auto-scroll on new message or chunk
   useEffect(() => {
+    followsEndRef.current = true;
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, streaming]);
+
+  // The messages box changes height when something appears above the chat, or a card or staged file inside it (#945).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastTop = el.scrollTop;
+    const onScroll = () => {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop < 8) followsEndRef.current = true;
+      else if (el.scrollTop < lastTop) followsEndRef.current = false;
+      lastTop = el.scrollTop;
+    };
+    const observer = new ResizeObserver(() => {
+      if (followsEndRef.current) el.scrollTop = el.scrollHeight;
+    });
+    el.addEventListener("scroll", onScroll);
+    observer.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+    };
+  }, []);
 
   // ── Bridge /events subscription — initiate_delivered banners ───────────
   // When an injected stream is provided (tests), use it as-is. Otherwise
@@ -947,7 +972,7 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
         ref={scrollRef}
         data-testid="chat-messages"
         style={{
-          flex: "1 1 auto",
+          flex: "1 1 72px",
           minHeight: "0",
           overflowY: "auto",
           padding: "16px 16px 10px",
@@ -1065,7 +1090,10 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
         </div>
       )}
       {stagedFiles.length > 0 && (
-        <div style={{ padding: "0 16px" }}>
+        <div
+          data-testid="staged-files"
+          style={{ flex: "0 1 auto", minHeight: 0, overflowY: "auto", padding: "0 16px" }}
+        >
           {stagedFiles.map((f) => (
             <StagedFileRow
               key={f.previewUrl}
@@ -1156,7 +1184,6 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               fontSize: 13.5,
               resize: "none",
               minHeight: 18,
-              maxHeight: 192,
               overflowY: "auto",
               outline: "none",
             }}

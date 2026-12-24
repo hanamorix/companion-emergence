@@ -27,6 +27,7 @@ on:
       - app/pnpm-lock.yaml
       - uv.lock
       - pyproject.toml
+      - hatch_build.py
       - brain/update/**
   workflow_dispatch:
     inputs:
