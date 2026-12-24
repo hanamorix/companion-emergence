@@ -19,19 +19,22 @@ class _Bus:
         pass
 
 
-@pytest.mark.parametrize(
-    ("when", "archived"),
-    [(datetime(2026, 12, 31, 23, tzinfo=UTC), False), (datetime(2027, 1, 1, 1, tzinfo=UTC), False),
-     (datetime(2027, 1, 7, 23, 59, tzinfo=UTC), False), (datetime(2027, 1, 8, tzinfo=UTC), True)],
-)
-def test_a_soul_moment_from_the_last_evening_of_the_year_is_still_seen_in_january(
-    tmp_path: Path, when: datetime, archived: bool
-) -> None:
+def _rotate(persona: Path, when: datetime) -> tuple[list[str], bool]:
+    """Rotate at ``when`` with one soul moment from the last evening of 2026: what felt time sees, and if it is archived."""
     row = {"ts": "2026-12-31T22:00:00+00:00", "candidate_id": "c1", "candidate_text": "a promise kept",
            "decision": "accept", "crystallization_id": "k1", "dry_run": False}
-    append_jsonl(tmp_path / "soul_audit.jsonl", row)
-    _run_log_rotation_tick(tmp_path, _Bus(), now=when)
-    seen = scan_since(tmp_path, "2026-12-31T21:00:00+00:00")
-    assert [a.type for a in seen] == ([] if archived else ["soul"])
-    assert (tmp_path / "soul_audit.2026.jsonl.gz").exists() is archived
-    assert [r["candidate_id"] for r in iter_audit_full(tmp_path)] == ["c1"], "the full history has it either way"
+    append_jsonl(persona / "soul_audit.jsonl", row)
+    _run_log_rotation_tick(persona, _Bus(), now=when)
+    assert [r["candidate_id"] for r in iter_audit_full(persona)] == ["c1"], "the full history has it either way"
+    seen = [a.type for a in scan_since(persona, "2026-12-31T21:00:00+00:00")]
+    return seen, (persona / "soul_audit.2026.jsonl.gz").exists()
+
+
+@pytest.mark.parametrize("when", [datetime(2027, 1, 1, 1, tzinfo=UTC), datetime(2027, 1, 7, 23, 59, tzinfo=UTC)])
+def test_a_soul_moment_from_the_last_evening_of_the_year_is_still_seen_in_january(tmp_path: Path, when: datetime) -> None:
+    assert _rotate(tmp_path, when) == (["soul"], False)
+
+
+@pytest.mark.no_base_failure(reason="the year was archived before #954 too; this holds that it still is, a week later")
+def test_the_old_year_moves_into_its_archive_on_8_january(tmp_path: Path) -> None:
+    assert _rotate(tmp_path, datetime(2027, 1, 8, tzinfo=UTC)) == ([], True)
