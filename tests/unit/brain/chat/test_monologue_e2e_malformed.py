@@ -51,10 +51,11 @@ def test_malformed_args_rejected_no_digest_no_pass2(tmp_path: Path):
         resp, invocations = run_tool_loop(
             messages=[ChatMessage(role="user", content="hi")],
             provider=provider,
-            tools=build_tools_list(),
+            tools=build_tools_list("Nell"),
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
         assert resp.content == "reply continues"
 

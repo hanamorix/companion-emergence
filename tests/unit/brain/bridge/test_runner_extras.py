@@ -263,6 +263,48 @@ def test_run_bridge_foreground_binds_shutdown_controller_to_uvicorn_server(
     assert captured["config"][4] == 30  # timeout_graceful_shutdown
 
 
+@pytest.mark.parametrize("folder", ["writable", "blocked"])
+def test_a_start_records_its_build_in_the_log_and_in_the_persona_folder(
+    tmp_path: Path, monkeypatch, caplog, folder, clear_stop_flag
+) -> None:
+    """#594: every start appends one row and logs the build; a record that cannot be written never stops the start."""
+    from brain import build_identity
+    from brain.bridge import shutdown_progress
+
+    shutdown_progress.reset_for_tests()
+    persona_dir = tmp_path / "personas" / "nell"
+    persona_dir.mkdir(parents=True)
+    if folder == "blocked":
+        (persona_dir / build_identity.STARTS_FILE).mkdir()  # an append to a directory fails on every OS
+    monkeypatch.setattr(runner, "_allocate_port", lambda: 54321)
+    monkeypatch.setattr(runner, "_setup_runtime_logging", lambda _p: None)
+    monkeypatch.setattr(runner, "build_app", lambda **_kw: object())
+    monkeypatch.setattr(runner.signal, "signal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(shutdown_mod.Monitor, "start", lambda self: None)
+
+    class FakeServer:
+        def __init__(self, config):
+            self.should_exit = False
+
+        def run(self):
+            self.controller.begin_stop("user_stop")
+
+    monkeypatch.setattr(runner.uvicorn, "Config", lambda *a, **k: None)
+    monkeypatch.setattr(runner.uvicorn, "Server", FakeServer)
+    build = build_identity.BuildIdentity("0.0.42", "1a2b3c4d5e6f" + "0" * 28, False)
+    monkeypatch.setattr(build_identity, "current", lambda: build)
+    caplog.set_level("INFO", logger=runner.logger.name)
+
+    assert runner.run_bridge_foreground(persona_dir, client_origin="tests") == 0
+    lines = [m for m in caplog.messages if m.startswith("bridge starting")]
+    assert len(lines) == 1 and "0.0.42+g1a2b3c4d5e6f" in lines[0]
+    if folder == "writable":
+        assert [b for _at, b in build_identity.recent_starts(persona_dir, 5)] == [build]
+        shutdown_progress.reset_for_tests()
+        runner.run_bridge_foreground(persona_dir, client_origin="tests")
+        assert len(build_identity.recent_starts(persona_dir, 5)) == 2
+
+
 @pytest.mark.parametrize("ending", ["return", "system_exit", "keyboard_interrupt"])
 def test_after_run_decision_runs_however_server_run_ends(tmp_path: Path, monkeypatch, ending, clear_stop_flag) -> None:
     """C42 (d): the after-run decision runs when server.run() returns, ends by SystemExit (re-raised SIGTERM) or by

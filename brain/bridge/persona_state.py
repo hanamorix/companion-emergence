@@ -105,8 +105,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         # #246: True while the brain's CLI login is expired (bridge-process state).
         "provider_auth_expired": provider_auth.state()["status"] == "expired",
         # #440: models the Claude CLI rejected (unknown, or not available to this account), limited to the ids the
-        # jobs are CONFIGURED with (not the ids they run now) so a rejected id stays in the notice while its job runs
-        # the shipped default instead. [] when none.
+        # jobs are configured with or run now, so a rejected id stays in the notice while its job runs the shipped
+        # default instead. `failing_jobs` (#539) names the jobs whose rejected model IS that default. [] when none.
         "model_rejections": _model_rejections(),
         # Jobs now running their shipped default because the id they are configured with was rejected:
         # [{"job", "configured", "using"}], [] when none.
@@ -170,9 +170,16 @@ def _build_rebuild_notice(persona_dir: Path) -> dict[str, str | None] | None:
 
 
 def _model_rejections() -> list[dict]:
-    from brain.bridge.model_tier import configured_job_models
+    from brain.bridge.model_tier import (
+        CLAUDE_TIERS,
+        configured_job_models,
+        jobs_on_default,
+        model_for_tier,
+    )
 
-    return model_error.state(only=set(configured_job_models().values()))
+    # The ids run now are in the list too: a fallback can land on a rejected default that no job is set to (#539).
+    ids = set(configured_job_models().values()) | {model_for_tier(job) for job in CLAUDE_TIERS}
+    return [{**rec, "failing_jobs": jobs_on_default(rec["model"])} for rec in model_error.state(only=ids)]
 
 
 def _model_fallbacks() -> list[dict]:
