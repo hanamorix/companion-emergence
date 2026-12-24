@@ -2297,11 +2297,10 @@ def _run_soul_review_tick(
         return None
 
     # Advance the draft cursor AFTER the review pass runs — never on early-
-    # return, so a quiet tick doesn't silently skip un-consumed fragments, and
-    # only when the model answered at least once (#849): a failed call or an
-    # expired candidate read no fragment. (`deferred` counts failed calls too.)
-    if report.accepted + report.rejected + report.deferred > report.model_failures:
-        save_draft_review_cursor(persona_dir, datetime.now(UTC).isoformat())
+    # return, so a quiet or refused tick doesn't silently skip un-consumed
+    # fragments. A failed pass advances it too: nothing limits their size, so a
+    # batch too big for the model would otherwise fail every later review.
+    save_draft_review_cursor(persona_dir, datetime.now(UTC).isoformat())
 
     event_bus.publish(
         {

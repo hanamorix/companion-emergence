@@ -197,9 +197,9 @@ _SOUL = {"soul_review_interval_s": 6 * 3600.0}
 _REJECT = json.dumps({"decision": "reject", "confidence": 9, "reasoning": "not mine"})
 
 
-def _soul_setup(persona_dir: Path, **candidate: object) -> Path:
+def _soul_setup(persona_dir: Path) -> Path:
     row = {"id": "c1", "text": "a meaningful moment", "label": "test", "importance": 8.0, "status": "auto_pending"}
-    (persona_dir / "soul_candidates.jsonl").write_text(json.dumps(row | candidate) + "\n", encoding="utf-8")
+    (persona_dir / "soul_candidates.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
     append_draft_fragment(persona_dir, timestamp="2026-06-04T10:00:00", source="emotion_spike", body=_FRAGMENT)
     past = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     return _state_file(persona_dir, "soul_review_state.json", {"next_review_at": past, "consecutive_failures": 3})
@@ -249,24 +249,16 @@ def test_soul_review_that_loses_the_slot_after_the_check_stays_due(persona_dir, 
     assert _hours_until(state, "next_review_at") > 5
 
 
-def test_a_failed_soul_review_backs_off_and_keeps_the_drafts(persona_dir, run_loop):
+@pytest.mark.no_base_failure(reason="guards what must not change: a failed review backs off and moves past its drafts")
+def test_a_failed_soul_review_backs_off_and_moves_past_the_drafts(persona_dir, run_loop):
     state = _soul_setup(persona_dir)
-    model = _Model(RuntimeError("429"))
+    model = _Model(RuntimeError("prompt too long"))
     run_loop(model, _nothing, _nothing, **_SOUL)
     assert len(model.prompts) == 1  # not retried on every pass
     assert json.loads(state.read_text(encoding="utf-8"))["consecutive_failures"] == 4
     assert _hours_until(state, "next_review_at") > 3  # the 4th step, 4 h
-    assert load_draft_review_cursor(persona_dir) == ""  # no reply, so nobody read them
-
-
-def test_a_soul_review_that_only_expires_candidates_keeps_the_drafts(persona_dir, run_loop):
-    state = _soul_setup(persona_dir, defer_count=3)
-    model = _Model(_REJECT)
-    run_loop(model, **_SOUL)
-    assert '"expired"' in (persona_dir / "soul_candidates.jsonl").read_text(encoding="utf-8")
-    assert model.prompts == []
-    assert load_draft_review_cursor(persona_dir) == ""
-    assert _hours_until(state, "next_review_at") > 5  # that pass did run
+    # Nothing limits the size of the fragments: kept, a batch too big for the model would fail every later review too.
+    assert load_draft_review_cursor(persona_dir) != ""
 
 
 # --- vocabulary repair (6 h) -------------------------------------------------------------------------------------------
