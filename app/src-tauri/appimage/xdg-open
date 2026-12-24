@@ -1,0 +1,41 @@
+#!/bin/sh
+# Packed into the AppImage as /usr/bin/xdg-open (tauri.conf.json, bundle.linux.appimage.files), where the
+# app finds it before the system's. AppRun points LD_LIBRARY_PATH, GTK, GIO and others at the AppImage's
+# own libraries, and a browser started with those can fail to start. So drop every entry inside the
+# AppImage from the environment, then hand over to the system's xdg-open. Same rule as
+# scrub_apprun_env in nell-shortcut/src/cli_mode.rs.
+set -f
+
+# This file is <root>/usr/bin/xdg-open. APPDIR can spell the same folder differently (a symlinked /tmp).
+root=$(cd -P "${0%/*}/../.." && pwd -P) || exit 1
+appdir=${APPDIR:-$root}
+appdir=${appdir%/}
+
+strip() {
+  eval "value=\${$1-}"
+  case $value in
+    *"$appdir"* | *"$root"*) ;;
+    *) return 0 ;;
+  esac
+  kept=
+  IFS=:
+  for entry in $value; do
+    case $entry in
+      "$appdir" | "$appdir"/* | "$root" | "$root"/*) ;;
+      *) kept=${kept:+$kept:}$entry ;;
+    esac
+  done
+  unset IFS
+  if [ -n "$kept" ]; then export "$1=$kept"; else unset "$1"; fi
+}
+
+# First, so that the tools below already run with the system's libraries.
+strip LD_LIBRARY_PATH
+for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+  strip "$name"
+done
+# The first four are the AppImage's bookkeeping; its GTK start-up hook forces the last two.
+unset APPDIR APPIMAGE ARGV0 OWD GDK_BACKEND GTK_THEME
+
+command -v xdg-open >/dev/null && exec xdg-open "$@"
+exec gio open "$@"
