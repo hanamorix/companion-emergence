@@ -373,14 +373,14 @@ def start_service(*, persona: str) -> subprocess.CompletedProcess[str]:
     return run_systemctl(["start", service_unit_name(persona)])
 
 
-def uninstall_service(*, persona: str, keep_unit: bool = False) -> Path:
+def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     """Disable + stop the unit, remove its file unless requested."""
     paths = paths_for_persona(persona)
     # ``disable --now`` covers stop + disable in one call. Ignore
     # failure here so a half-broken state can still be cleaned up.
     run_systemctl(["disable", "--now", paths.unit_name])
 
-    if not keep_unit and paths.unit_path.exists():
+    if not keep_config and paths.unit_path.exists():
         paths.unit_path.unlink()
         # daemon-reload to make systemd notice the file is gone.
         run_systemctl(["daemon-reload"])

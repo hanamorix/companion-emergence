@@ -224,7 +224,7 @@ class _Backend:
     def __init__(self):
         self.calls: list[str] = []
 
-    def uninstall_service(self, *, persona, keep_plist=False):
+    def uninstall_service(self, *, persona, keep_config=False):
         self.calls.append("uninstall")
         return Path("/x")
 

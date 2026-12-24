@@ -53,8 +53,8 @@ class _FakeBackend:
         )
         return self.tmp_path / "fake.service"
 
-    def uninstall_service(self, *, persona, keep_plist):
-        self.calls.append(("uninstall_service", {"persona": persona, "keep_plist": keep_plist}))
+    def uninstall_service(self, *, persona, keep_config):
+        self.calls.append(("uninstall_service", {"persona": persona, "keep_config": keep_config}))
         return self.tmp_path / "fake.service"
 
     def service_status(self, *, persona):
@@ -293,7 +293,7 @@ def test_service_uninstall_calls_launchd_uninstall(monkeypatch, tmp_path: Path, 
     rc = cli.main(["service", "uninstall", "--persona", "nell", "--keep-plist"])
 
     assert rc == 0
-    assert ("uninstall_service", {"persona": "nell", "keep_plist": True}) in backend.calls
+    assert ("uninstall_service", {"persona": "nell", "keep_config": True}) in backend.calls
     assert "config kept" in capsys.readouterr().out
 
 

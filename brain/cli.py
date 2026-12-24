@@ -492,7 +492,7 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
             print("service uninstall: the bridge is still stopping; the service stays installed", file=sys.stderr)
             return 1
     try:
-        service_path = backend.uninstall_service(persona=args.persona, keep_plist=args.keep_plist)
+        service_path = backend.uninstall_service(persona=args.persona, keep_config=args.keep_plist)
     except _service_backend_errors(backend) as exc:
         print(f"service uninstall: {exc}", file=sys.stderr)
         return 1
@@ -3615,13 +3615,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     svc_uninstall = svc_actions.add_parser(
         "uninstall",
-        help="Boot out the LaunchAgent and remove its plist.",
+        help="Stop the background service and remove its config file.",
     )
     svc_uninstall.add_argument("--persona", required=True)
     svc_uninstall.add_argument(
         "--keep-plist",
         action="store_true",
-        help="Boot out the service but leave the plist file in place.",
+        help="Stop the service but leave its config file (plist, systemd unit or task XML) in place.",
     )
     svc_uninstall.add_argument(
         "--timeout",
