@@ -116,6 +116,27 @@ def test_the_filter_holds_when_relevance_ranking_is_off(monkeypatch: pytest.Monk
     assert _ids(_search(ctx, "quokka", mode="lexical", emotion="joy")) == [carrying.id]
 
 
+def test_the_filter_holds_for_a_name_when_relevance_ranking_is_off(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(relevance, "RELEVANCE_RANKING_ENABLED", False)
+    ctx = _ctx(tmp_path)
+    _list(tmp_path, "pretzel")
+    carrying = _add(ctx["store"], "a walk home with pretzel", emotions={"joy": 5.0}, days_old=30)
+    for i in range(_CROWD):
+        _add(ctx["store"], f"pretzel {i}", emotions={"grief": 5.0})
+    assert _ids(_search(ctx, "pretzel", mode="lexical", emotion="joy")) == [carrying.id]
+
+
+def test_only_active_rows_with_readable_emotions_are_offered_to_the_filter(tmp_path: Path) -> None:
+    """One damaged row must not break every search for a feeling."""
+    store = _ctx(tmp_path)["store"]
+    rows = {name: _add(store, f"quokka {name}", emotions={"joy": 5.0}).id for name in ("good", "damaged", "list", "null", "gone")}
+    for name, stored in (("damaged", "{joy"), ("list", '["joy"]'), ("null", "null")):
+        store._conn.execute("UPDATE memories SET emotions_json = ? WHERE id = ?", (stored, rows[name]))  # noqa: SLF001
+    store._conn.execute("UPDATE memories SET active = 0 WHERE id = ?", (rows["gone"],))  # noqa: SLF001
+    store._conn.commit()  # noqa: SLF001
+    assert store.active_emotion_names() == {rows["good"]: ["joy"]}
+
+
 @pytest.mark.parametrize("mode", ["semantic", "lexical"])
 def test_an_emotion_no_memory_carries_finds_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str) -> None:
     ctx = _ctx(tmp_path)
@@ -181,7 +202,8 @@ def test_exclude_ids_and_the_filter_apply_together(tmp_path: Path) -> None:
 def test_a_blank_emotion_is_no_filter(tmp_path: Path, emotion: str) -> None:
     ctx = _ctx(tmp_path)
     memory = _add(ctx["store"], "quokka on the pier", emotions={"grief": 5.0})
-    assert _ids(_search(ctx, "quokka", mode="lexical", emotion=emotion)) == [memory.id]
+    result = _search(ctx, "quokka", mode="lexical", emotion=emotion)
+    assert (_ids(result), result["emotion_filter"]) == ([memory.id], None)
 
 
 def test_the_description_says_it_filters() -> None:

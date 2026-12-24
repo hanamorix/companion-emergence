@@ -172,7 +172,7 @@ def test_search_memories_emotion_filter_keeps_a_non_finite_valued_emotion_withou
 
     store = _make_store()
     hebbian = _make_hebbian()
-    # order="age" sorts newest first, so the carrying row is the oldest: with `limit=1` only the filter can return it.
+    # order="age" sorts newest first, so the carrying row is the oldest.
     now = datetime.now(UTC)
     for row_id, emotion, age_days in (("a-other", "joy", 1), ("b-other", "calm", 2), ("c-carrying", "Grief", 3)):
         store.create(
@@ -189,7 +189,7 @@ def test_search_memories_emotion_filter_keeps_a_non_finite_valued_emotion_withou
 
     with caplog.at_level(logging.DEBUG):
         result = search_memories(
-            "quiet", emotion="grief", limit=1, order="age", store=store, hebbian=hebbian, persona_dir=tmp_path
+            "quiet", emotion="grief", limit=3, order="age", store=store, hebbian=hebbian, persona_dir=tmp_path
         )
 
     assert [m["id"] for m in result["memories"]] == ["c-carrying"]

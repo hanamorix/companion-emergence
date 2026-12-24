@@ -432,3 +432,93 @@ def test_the_semantic_hit_stays_in_the_result_when_the_query_holds_a_short_word(
     store._conn.commit()  # noqa: SLF001
     res2 = dispatch("search_memories", {"query": "quokka is", "limit": 3, "order": "age"}, **ctx)
     assert _ids(res2)[0] == sem.id, "the newest result is a semantic one and it is in the results"
+
+
+def test_order_age_sorts_the_whole_candidate_pool_not_the_first_few(tmp_path: Path) -> None:
+    """`order="age"` widens the lexical fetch to CANDIDATE_POOL (today's rule): the
+    newest match wins even when it is the least relevant of 15."""
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    ctx = _ctx(tmp_path)
+    store = ctx["store"]
+    mems = [_mem(store, f"{_LONG} (note {i})", importance=9.0 - 0.5 * i) for i in range(15)]
+    for i, m in enumerate(mems):  # the less relevant, the newer
+        store._conn.execute(  # noqa: SLF001
+            "UPDATE memories SET created_at = ? WHERE id = ?",
+            ((datetime.now(UTC) - timedelta(days=100 - 5 * i)).isoformat(), m.id),
+        )
+    store._conn.commit()  # noqa: SLF001
+    ids = _ids(dispatch("search_memories", {"query": "quokka", "mode": "lexical", "limit": 3, "order": "age"}, **ctx))
+    assert ids == [mems[14].id, mems[13].id, mems[12].id]
+
+
+def test_co_recall_links_the_anchor_to_the_first_results_as_before(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    store = ctx["store"]
+    hits = [_mem(store, f"quokka rescue report {i}") for i in range(6)]
+    edges: list[tuple[str, str]] = []
+    real = ctx["hebbian"].strengthen
+    ctx["hebbian"].strengthen = lambda a, b, delta=0.1: (edges.append((a, b)), real(a, b, delta))[1]
+    res = dispatch("search_memories", {"query": "quokka rescue is s", "mode": "lexical", "limit": 6}, **ctx)
+    ids = _ids(res)
+    assert {m.id for m in hits} == set(ids)
+    assert [b for _, b in edges] == ids[1:5], "the anchor (first result) links to the next four"
+    assert {a for a, _ in edges} == {ids[0]}
+
+
+# ---------------------------------------------------------------------------
+# F7 (R6 review; spec §3): the tool's per-paragraph "keyword token set is
+# empty" test uses the words this tool's keyword side actually searches.
+# ---------------------------------------------------------------------------
+
+
+def test_the_tools_paragraph_emptiness_words_are_the_words_its_keyword_side_searches(
+    tmp_path: Path,
+) -> None:
+    import brain.tools.impls.search_memories as tool  # noqa: PLC0415
+    from brain.memory.semantic_recall import split_paragraphs  # noqa: PLC0415
+
+    words = tool._keyword_words("Quokka rescue\nok\nlol\nAI is", tmp_path)  # noqa: SLF001
+    assert words == {"quokka", "rescue", "lol"}, "3+ character words, no stopword drop, no 1-2 character word"
+    kept = split_paragraphs("Quokka rescue\nok\nlol\nAI is", words)
+    assert kept == ["Quokka rescue", "lol"], "'ok' and 'AI is' are dropped, exactly as the keyword side would ignore them"
+    # no stopword drop (S99): a paragraph of stopwords the raw query still searches is kept
+    stop = "the and\nquokka rescue"
+    assert tool._keyword_words(stop, tmp_path) == {"the", "and", "quokka", "rescue"}  # noqa: SLF001
+    assert split_paragraphs(stop, tool._keyword_words(stop, tmp_path)) == ["the and", "quokka rescue"]  # noqa: SLF001
+
+
+def test_a_listed_names_words_keep_its_paragraph(tmp_path: Path) -> None:
+    """Tested after name protection: a paragraph holding only a listed (2-letter)
+    name is kept even though the raw-query floor would ignore the word."""
+    import brain.tools.impls.search_memories as tool  # noqa: PLC0415
+    from brain.memory import known_names as kn  # noqa: PLC0415
+    from brain.memory.semantic_recall import split_paragraphs  # noqa: PLC0415
+
+    persona = tmp_path / "p"
+    persona.mkdir()
+    assert kn.admit_names(persona, ["Al", "New York"], "tool")
+    text = "quokka rescue\nAl\nok\nnew york"
+    words = tool._keyword_words(text, persona)  # noqa: SLF001
+    assert {"al", "new", "york"} <= words
+    assert split_paragraphs(text, words) == ["quokka rescue", "Al", "new york"]
+
+
+def test_the_tool_passes_that_word_set_to_the_paragraph_search(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import brain.tools.impls.search_memories as tool  # noqa: PLC0415
+
+    ctx = _ctx(tmp_path)
+    sem = _mem(ctx["store"], "deep breathing eases racing thoughts")
+    _semantic_setup(monkeypatch, ctx["store"], "quokka rescue\nok", [(sem, 6.0)])
+    seen: list = []
+    real = tool.search_paragraphs
+
+    def spy(store, query, **kw):
+        seen.append(kw["keyword_words"])
+        return real(store, query, **kw)
+
+    with patch.object(tool, "search_paragraphs", spy):
+        dispatch("search_memories", {"query": "quokka rescue\nok"}, **ctx)
+    assert seen == [frozenset({"quokka", "rescue"})]
