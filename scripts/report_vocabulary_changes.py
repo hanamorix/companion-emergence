@@ -12,13 +12,14 @@ Usage:
 A path under the brain's home directory (a real persona) needs `--live`; a copy kept elsewhere does not.
 
 What it does. It copies the file into a fresh temporary directory, with what the load reads beside it (the `.bak1` to `.bak3`
-backups, the repair's state file, the memory heal's marker and `memories.db`), and runs the app's own steps on the copy, in the
-app's order: the bridge's owner load, the placeholder and twin repair, then the next explicit load. It compares the file before
-and after and removes the copy. Nothing in the original folder is written. No model is called (the repair runs with no
-provider, so descriptions the model would write are only counted) and no network is used.
+backups, the repair's state file, the memory heal's marker, `state/emotion_state.json` and `memories.db`), and runs the app's
+own steps on the copy, in the app's order: the bridge's owner load, the check of the names in the saved emotion state, the
+placeholder and twin repair, then the next explicit load. It compares the file before and after and removes the copy. It also
+counts unusual values in the file as written (which loading leaves alone). Nothing in the original folder is written. No model
+is called (the repair runs with no provider, so descriptions the model would write are only counted) and no network is used.
 
-`memories.db` is used only when its `-wal` file is absent or empty: close the app first, or the names the load would add from
-memories are not reported.
+`memories.db` is used only when it can be read and its `-wal` file is absent or empty: close the app first, or the names the
+load would add from memories are not reported.
 
 Cost: a few seconds, mostly copying `memories.db`. No LLM quota.
 """
@@ -31,26 +32,36 @@ import logging
 import math
 import os
 import shutil
+import signal
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from brain.emotion import engine_utils, vocab_heal_marker, vocabulary, vocabulary_file
+from brain.emotion import engine_files, engine_utils, vocab_heal_marker, vocabulary, vocabulary_file
 from brain.emotion.engine_files import VocabularyHalfLives
+from brain.emotion.engine_state_names import run_state_names_pass
 from brain.emotion.persona_loader import load_persona_vocabulary_with_anomaly
 from brain.health import vocab_repair
 from brain.health.json_io import JsonFileError, Recovery
 from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
 from brain.memory.store import MemoryStore
 from brain.paths import get_home
-from brain.utils.atomic_write import save_bytes_atomic
 
 PROG = "report_vocabulary_changes"
 _MISSING = object()
 _KNOWN_FIELDS = ("name", "description", "category", "decay_half_life_days", "intensity_clamp")
 _CATEGORIES = ("core", "complex", "nell_specific", "persona_extension", "body")
+# The shapes (`_shape`) each field ordinarily has; a null half-life means "never fades".
+_ORDINARY = {
+    "description": ("text", "placeholder"),
+    "category": _CATEGORIES,
+    "decay_half_life_days": ("number", "null"),
+    "intensity_clamp": ("number",),
+}
 
 
 class _Capture(logging.Handler):
@@ -72,8 +83,11 @@ class _Capture(logging.Handler):
 def _copy_inputs(source: Path, scratch: Path) -> str:
     """Copy what the load reads into the folder `scratch` (reads only on the original); return why memories.db is left out, or ""."""
     target = vocabulary_file.vocabulary_path(scratch)
-    pairs = [(source, target)]
-    pairs += [(source.with_name(f"{source.name}.bak{i}"), target.with_name(f"{target.name}.bak{i}")) for i in (1, 2, 3)]
+    state = engine_files.state_path(scratch)
+    pairs = []
+    for original, copy in ((source, target), (source.parent / state.relative_to(scratch), state)):
+        pairs.append((original, copy))
+        pairs += [(original.with_name(f"{original.name}.bak{i}"), copy.with_name(f"{copy.name}.bak{i}")) for i in (1, 2, 3)]
     for relative in (
         Path(vocab_repair._STATE_FILE),  # noqa: SLF001
         Path(vocab_heal_marker.MARKER_FILENAME),
@@ -94,7 +108,16 @@ def _copy_inputs(source: Path, scratch: Path) -> str:
     for original, copy in pairs:
         if original.is_file():
             copy.parent.mkdir(parents=True, exist_ok=True)
-            save_bytes_atomic(copy, original.read_bytes())
+            shutil.copyfile(original, copy)  # streamed: memories.db can be large
+    if not skipped:
+        try:  # opened as the bridge opens it, and scanned as the memory heal scans it
+            store = MemoryStore(scratch / db.name, integrity_check=False)
+            try:
+                store.list_active(limit=None)
+            finally:
+                store.close()
+        except Exception as exc:  # noqa: BLE001 - the rest of the report does not need the memories
+            skipped = f"it could not be read ({type(exc).__name__})"
     return skipped
 
 
@@ -119,7 +142,7 @@ def _damage(path: Path) -> str:
 def _half_lives(data: dict, keys: set[str]) -> dict[str, float]:
     """The half-life the engine would use for each of `keys` when her vocabulary is `data`."""
     skipped = [entry for entry, _reason, _detail in skipped_entries(data["emotions"])]
-    # only the entries the loader registers: the registry step is not the place a bad entry is judged
+    # only the entries the loader registers: after #881 the registry step raises on any other
     vocabulary_file.reload_entries({**data, "emotions": [e for e in data["emotions"] if not any(e is x for x in skipped)]})
     out: dict[str, float] = {}
     for key in keys:
@@ -132,7 +155,7 @@ def _half_lives(data: dict, keys: set[str]) -> dict[str, float]:
 def _run_load_and_repair(path: Path, *, with_memories: bool) -> tuple[str, list[str]]:
     """The app's writing steps on the copy at `path`; returns (what was done to a damaged file, steps that stopped)."""
     persona_dir = path.parent
-    store = MemoryStore(persona_dir / "memories.db") if with_memories else None
+    store = MemoryStore(persona_dir / "memories.db", integrity_check=False) if with_memories else None
     stopped: list[str] = []
     repaired_as = ""
     was_owner = vocabulary.is_bridge_owner()
@@ -141,6 +164,9 @@ def _run_load_and_repair(path: Path, *, with_memories: bool) -> tuple[str, list[
         _count, anomaly = load_persona_vocabulary_with_anomaly(path, store=store)
         if anomaly is not None:
             repaired_as = anomaly.action
+        # The bridge's next step (a name only the saved emotion state holds is added), skipped as it skips it after a reset.
+        if anomaly is None or anomaly.action != "reset_to_default":
+            run_state_names_pass(persona_dir)
         try:
             if vocab_repair.should_run_vocab_repair(persona_dir):
                 # provider=None: no model call, and the store is only read by that step
@@ -288,6 +314,17 @@ def _field_changes(old: dict, new: dict, *, shapes: bool) -> str:
     return "; ".join(out)
 
 
+def unusual_values(entries: list) -> list[tuple[Any, str, Any]]:
+    """(entry, field, value) for every value of a shape the field does not ordinarily have."""
+    return [
+        (entry, field, entry[field])
+        for entry in entries
+        if isinstance(entry, dict)
+        for field, ordinary in _ORDINARY.items()
+        if field in entry and _shape(field, entry[field]) not in ordinary
+    ]
+
+
 def report(
     before: list, after: list, halves: list[tuple[str, float, float]], skipped_from: list, *, shapes: bool
 ) -> list[str]:
@@ -324,6 +361,13 @@ def report(
     else:
         out += [f"- {_label(e)}: {reason}{f' ({detail})' if detail else ''}" for e, reason, detail in skipped]
 
+    unusual = unusual_values(before)
+    out += ["", f"## Unusual values in the file: {len(unusual)}"]
+    if shapes:
+        out += _counted([f"{field}: {_shape(field, value)}" for _entry, field, value in unusual])
+    else:
+        out += [f"- {_label(e)}: {field}: {_shown(value)}" for e, field, value in unusual]
+
     placeholders = [e for e in after if isinstance(e, dict) and e.get("description") == PLACEHOLDER_DESCRIPTION]
     out += [
         "",
@@ -340,6 +384,23 @@ def report(
 # ------------------------------------------------------------------------------------------------
 
 
+@contextmanager
+def _stops_as_exit() -> Iterator[None]:
+    """A request to stop (SIGTERM; SIGHUP where there is one) exits through the `finally` blocks, so the copy is removed."""
+
+    def stop(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    wanted = [s for s in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]  # Windows has no SIGHUP
+    previous = {s: signal.signal(s, stop) for s in wanted}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@_stops_as_exit()
 def run(source: Path, *, shapes: bool) -> list[str]:
     scratch = Path(tempfile.mkdtemp(prefix="report-vocabulary-"))
     logger = logging.getLogger("brain")
@@ -372,6 +433,10 @@ def run(source: Path, *, shapes: bool) -> list[str]:
             out.append("the file still holds no readable entry list after loading; nothing to compare.")
             return out
         after = final["emotions"]
+        try:
+            json.dumps(final, allow_nan=False)
+        except ValueError:  # the app's writer refuses these, so every change to this file fails
+            stopped.append("the file holds NaN or infinity, which the app cannot write back: no change to it can be saved")
         if vocabulary_file.owner_file_needs_cleanup(final):
             stopped.append("a core entry or a twin is still in the file: the change could not be written")
 
@@ -401,11 +466,18 @@ def run(source: Path, *, shapes: bool) -> list[str]:
         try:
             shutil.rmtree(scratch)
         except OSError as exc:
-            print(f"{PROG}: remove the private copy by hand, {scratch}: {exc}", file=sys.stderr)
+            where = "a report-vocabulary-* folder in your temporary directory" if shapes else f"{scratch}: {exc}"
+            print(f"{PROG}: remove the private copy by hand, {where}", file=sys.stderr)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse's own message repeats what was typed, which can be a private path
+        self.exit(2, f"{PROG}: bad arguments; put quotes around a path that has spaces\n")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = _Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("file", help="path to an emotion_vocabulary.json")
     parser.add_argument("--shapes-only", action="store_true", help="print only counts and shapes, safe to paste in an issue")
     parser.add_argument("--live", action="store_true", help="allow a file under the brain's home directory (still read only)")
@@ -413,14 +485,14 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")  # a cp1252 console cannot print every name
 
-    source = Path(args.file).expanduser().resolve()
-    if not source.is_file():
-        print(f"{PROG}: not a file: {'(path withheld)' if args.shapes_only else source}", file=sys.stderr)
-        return 1
-    if not args.live and get_home() in source.parents:
-        print(f"{PROG}: this file is a live persona's (under the brain's home directory); pass --live", file=sys.stderr)
-        return 1
     try:
+        source = Path(args.file).expanduser().resolve()
+        if not source.is_file():
+            print(f"{PROG}: not a file: {'(path withheld)' if args.shapes_only else source}", file=sys.stderr)
+            return 1
+        if not args.live and get_home() in source.parents:
+            print(f"{PROG}: this file is a live persona's (under the brain's home directory); pass --live", file=sys.stderr)
+            return 1
         lines = run(source, shapes=args.shapes_only)
     except Exception as exc:  # noqa: BLE001 - a traceback could print the file's contents
         print(f"{PROG}: FAILED: {type(exc).__name__}" + ("" if args.shapes_only else f": {exc}"), file=sys.stderr)
