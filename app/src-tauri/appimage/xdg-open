@@ -4,35 +4,40 @@
 # own libraries, and a browser started with those can fail to start. So drop every entry inside the
 # AppImage from the environment, then hand over to the system's xdg-open. Same rule as
 # scrub_apprun_env in nell-shortcut/src/cli_mode.rs.
+#
+# Every variable here starts with _ce_: strip rewrites variables by name, and a plain "root" that the user
+# also exports would make it rewrite the script's own.
 set -f
 
 # This file is <root>/usr/bin/xdg-open. APPDIR can spell the same folder differently (a symlinked /tmp).
-root=$(cd -P "${0%/*}/../.." && pwd -P) || exit 1
-appdir=${APPDIR:-$root}
-appdir=${appdir%/}
+_ce_root=$(cd -P "${0%/*}/../.." && pwd -P) || exit 1
+_ce_appdir=${APPDIR:-$_ce_root}
+_ce_appdir=${_ce_appdir%/}
 
 strip() {
-  eval "value=\${$1-}"
-  case $value in
-    *"$appdir"* | *"$root"*) ;;
+  eval "_ce_value=\${$1-}"
+  case $_ce_value in
+    *"$_ce_appdir"* | *"$_ce_root"*) ;;
     *) return 0 ;;
   esac
-  kept=
+  _ce_kept=
   IFS=:
-  for entry in $value; do
-    case $entry in
-      "$appdir" | "$appdir"/* | "$root" | "$root"/*) ;;
-      *) kept=${kept:+$kept:}$entry ;;
+  for _ce_entry in $_ce_value; do
+    case $_ce_entry in
+      "$_ce_appdir" | "$_ce_appdir"/* | "$_ce_root" | "$_ce_root"/*) ;;
+      *) _ce_kept=${_ce_kept:+$_ce_kept:}$_ce_entry ;;
     esac
   done
   unset IFS
-  if [ -n "$kept" ]; then export "$1=$kept"; else unset "$1"; fi
+  if [ -n "$_ce_kept" ]; then export "$1=$_ce_kept"; else unset "$1"; fi
 }
 
-# First, so that the tools below already run with the system's libraries.
+# These two first and by name: the tools below then run with the system's libraries, and even without
+# those tools this script can't find itself again on PATH.
 strip LD_LIBRARY_PATH
-for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
-  strip "$name"
+strip PATH
+for _ce_name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+  strip "$_ce_name"
 done
 # The first four are the AppImage's bookkeeping; its GTK start-up hook forces the last two.
 unset APPDIR APPIMAGE ARGV0 OWD GDK_BACKEND GTK_THEME
