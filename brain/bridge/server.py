@@ -3379,20 +3379,29 @@ def build_app(
             # 60s with no frame, so on each silent interval we emit a keepalive
             # frame to reset its idle timer. `respond_task` always puts the
             # None sentinel in its finally, so the loop still terminates.
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(
-                        chunk_q.get(), timeout=_stream_keepalive_seconds()
-                    )
-                except TimeoutError:
-                    if respond_task.done():
-                        # Turn finished; drain the pending sentinel next pass.
+            try:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            chunk_q.get(), timeout=_stream_keepalive_seconds()
+                        )
+                    except TimeoutError:
+                        if respond_task.done():
+                            # Turn finished; drain the pending sentinel next pass.
+                            continue
+                        await ws.send_json({"type": "keepalive", "at": _now()})
                         continue
-                    await ws.send_json({"type": "keepalive", "at": _now()})
-                    continue
-                if chunk is None:
-                    break
-                await ws.send_json({"type": "reply_chunk", "text": chunk})
+                    if chunk is None:
+                        break
+                    await ws.send_json({"type": "reply_chunk", "text": chunk})
+            except Exception:
+                # The client left (Stop, or a closed window), but the reply cannot be cancelled and is still written. Its
+                # message is on disk already (#301), so the turn keeps the lock until it ends: a new message, a snapshot
+                # or a close would otherwise come between the two. A cancelled handler (the bridge stopping) does not wait.
+                await asyncio.wait({respond_task})
+                if not respond_task.cancelled() and (failed := respond_task.exception()) is not None:
+                    logger.error("stream failed after the client left session=%s", session_id, exc_info=failed)
+                raise
 
             try:
                 result = await respond_task
