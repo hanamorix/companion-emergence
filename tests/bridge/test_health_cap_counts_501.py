@@ -64,6 +64,14 @@ def test_health_counts_a_saved_pass2_queue_lost_to_a_damaged_file(persona_dir: P
     assert _cap_counts(persona_dir) == {"pass2_queue:damaged_file": 1}
 
 
+def test_health_counts_a_saved_pass2_queue_that_lost_one_record(persona_dir: Path) -> None:
+    """The repair leaves out the damaged record only, keeps the file's damaged bytes aside, and the loss is counted."""
+    (persona_dir / "pass2_queue.json").write_bytes(b'[{"id": "p", "kind": "test_probe"}, {"id": 7}]')
+    assert pass2_queue.queue_length(persona_dir) == 1
+    assert len(list(persona_dir.glob("damaged_files/*/pass2_queue.json"))) == 1
+    assert _cap_counts(persona_dir) == {"pass2_queue:damaged_file": 1}
+
+
 def test_health_counts_a_pass2_queue_damaged_while_an_item_ran(persona_dir: Path) -> None:
     """Taking the finished item off saves the queue too, so what stood behind it is lost there."""
     pass2_queue.register_test_side_effect("p", lambda: (persona_dir / "pass2_queue.json").write_bytes(b""))

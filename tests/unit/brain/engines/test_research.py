@@ -376,6 +376,24 @@ def test_run_tick_fire_appends_to_log(tmp_path: Path):
         store.close()
 
 
+def test_run_tick_keeps_aside_a_log_damaged_during_the_model_call(tmp_path: Path):
+    """The append reads the log again after the model call (#604): damage found by that read is kept aside and repaired."""
+    _write_interests(tmp_path / "interests.json", [_interest_dict()])
+    store = MemoryStore(":memory:")
+
+    class DamagingProvider(FakeProvider):
+        def generate(self, prompt, *, system=None):
+            (tmp_path / "research_log.json").write_bytes(b"{not json")
+            return super().generate(prompt, system=system)
+
+    try:
+        _build_engine(tmp_path, store, provider=DamagingProvider()).run_tick(days_since_human_override=5.0)
+    finally:
+        store.close()
+    assert [p.read_bytes() for p in tmp_path.glob("damaged_files/*/research_log.json")] == [b"{not json"]
+    assert len(json.loads((tmp_path / "research_log.json").read_text(encoding="utf-8"))["fires"]) == 1
+
+
 def test_run_tick_internal_scope_skips_searcher(tmp_path: Path):
     _write_interests(tmp_path / "interests.json", [_interest_dict(scope="internal")])
     store = MemoryStore(":memory:")

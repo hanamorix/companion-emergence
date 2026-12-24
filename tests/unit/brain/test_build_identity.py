@@ -134,6 +134,7 @@ def test_an_installed_build_reads_its_stamp_and_never_starts_git(tmp_path: Path,
 )
 def test_a_missing_or_garbage_stamp_says_unknown(tmp_path: Path, monkeypatch, stamp: str | None):
     monkeypatch.setattr(build_identity.subprocess, "run", _no_git)
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))  # an installed package can sit under the data home, where saved files are repaired
     package = tmp_path / "site-packages" / "brain"
     package.mkdir(parents=True)
     if stamp is not None:
@@ -141,6 +142,8 @@ def test_a_missing_or_garbage_stamp_says_unknown(tmp_path: Path, monkeypatch, st
     got = build_identity.load(package)
     assert (got.commit, got.modified, got.built_at) == (None, None, None)
     assert str(got) == f"{got.version}+unknown"
+    # the package's own file is never repaired
+    assert [p.read_text(encoding="utf-8") for p in package.iterdir()] == ([] if stamp is None else [stamp])
 
 
 def test_a_version_that_already_has_a_local_part_stays_parseable():

@@ -149,13 +149,6 @@ def _felt_time_unreadable(persona: Path) -> None:
     (persona / "dreams.log.jsonl").mkdir()
 
 
-def _self_model_wrong_type(persona: Path) -> None:
-    path = persona / "self_model_state.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["current_gap"]["per_channel"] = {"joy": "high"}
-    path.write_text(json.dumps(data), encoding="utf-8")
-
-
 # (the damage, {the block named in the warning: the heading that must be gone, None for a step of the recall block}).
 _CASES: list[tuple[Callable[[Path], None], dict[str, str | None]]] = [
     (_unreadable("creative_dna.json"), {"creative dna": "── creative dna"}),
@@ -165,12 +158,12 @@ _CASES: list[tuple[Callable[[Path], None], dict[str, str | None]]] = [
     (_felt_time_unreadable, {"felt time": "felt time\n"}),
     (_unreadable("arcs_state.json"), {"current arc": "arcs\n"}),
     (_unreadable("attunement/current_read.json"), {"attunement": "# What you sense"}),
-    (_self_model_wrong_type, {"self-model gap": "a drift"}),
     (_unreadable("behavioral_log.jsonl"), {"recent growth": "── recent growth"}),
-    (_not_a_database("works.db"), {"maker awareness": "── what you've been making"}),
+    # A database that fails its integrity check stops the app (#838 spec 8.5), so these two cannot be opened instead.
+    (_unreadable("works.db"), {"maker awareness": "── what you've been making"}),
     (_sql("memories.db", "UPDATE memories SET content = x'ff00' WHERE memory_type = 'research'"),
      {"research awareness": "── what you've been turning over"}),
-    (_not_a_database("hebbian.db"), {"recall: association weights": None}),
+    (_unreadable("hebbian.db"), {"recall: association weights": None}),
     (_sql("memories.db", "UPDATE memories SET created_at = 'never' WHERE content = 'weather note 1'"),
      {"recall: extra words": None}),
     (_sql("memories.db", "UPDATE memories SET created_at = 'never' WHERE content LIKE '%door%' OR content LIKE '%tea'"),
@@ -237,6 +230,10 @@ def test_a_block_that_cannot_be_read_is_left_out_and_warned_about_once(
     # The real engine's `read` swallows a damaged state file and answers nothing, so only a raising engine reaches these two.
     monkeypatch.setattr(emotion_engine_stub, "read", no_answer)
     check(template, {"body": "── body ──", "emotion summary": "current emotions:"})
+
+    # The self-model's own loader repairs or reports every fault of its file (#838) and never raises, so only the render can.
+    monkeypatch.setattr("brain.self_model.ambient.render_block", lambda *_a, **_k: no_answer())
+    check(template, {"self-model gap": "a drift"})
 
     assert not problems, "\n".join(problems)
 
