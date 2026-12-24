@@ -19,7 +19,6 @@ from brain.utils.sqlite_open import (
     CopyRows,
     DatabaseFile,
     RowTally,
-    _text,
     column_info,
     database_copy_path,
     database_file_state,
@@ -29,18 +28,22 @@ from brain.utils.sqlite_open import (
 
 logger = logging.getLogger(__name__)
 
-# The columns of a source memory that the add-back does not take over: what damage holds there is not looked at.
-_NOT_ADDED = frozenset(
+# The columns of a source memory that the add-back takes over (the last access is set anew): what damage holds in any other is
+# not looked at.
+_ADDED = frozenset(
     {
-        "last_accessed_at",  # an added memory gets the time of the add-back
-        "state",
-        "content_snapshot",
-        "recall_count",
-        "protected",
-        "embedding",
-        "embedding_model_id",
-        "cluster_id",
-        "cluster_model_id",
+        "id",
+        "content",
+        "memory_type",
+        "domain",
+        "emotions_json",
+        "tags_json",
+        "importance",
+        "score",
+        "created_at",
+        "active",
+        "metadata_json",
+        "peak_emotion_intensity",
     }
 )
 
@@ -74,7 +77,8 @@ def read_source_memories(
     With ``unread`` (a damaged source: the add-back, #838 6.5) the rows are read one by one, what cannot be read or
     converted is left out, and ``unread`` gets one reason for each; a file of which no row can be read still raises.
     Without it any such fault raises. A damaged value in a row is treated as the salvage treats it (`sqlite_open.mend_row`),
-    with the hourly copy beside the source; ``tally`` gets those rows.
+    with the hourly copy beside the source; ``tally`` gets those rows. A row with text that is not UTF-8 does not read here
+    and goes to ``unread``.
     """
     db = source_dir / "memories.db"
     if not _has_data(db):
@@ -85,7 +89,6 @@ def read_source_memories(
         if unread is None:
             rows = conn.execute("SELECT * FROM memories").fetchall()
         else:
-            conn.text_factory = _text
             before = len(unread)
             rows = _readable_rows(conn, "memories", "*", unread)
             if unread[before:] and not rows:  # ``unread`` can already hold the link reader's faults
@@ -98,7 +101,7 @@ def read_source_memories(
         for row in rows:
             values = {k: row[k] for k in info}
             if unread is not None:
-                values = {k: value for k, value in values.items() if k not in _NOT_ADDED}
+                values = {k: value for k, value in values.items() if k in _ADDED}
                 mended, damaged, key = mend_row("memories", info, values, hourly.row)
                 if damaged:
                     logger.warning(

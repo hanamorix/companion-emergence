@@ -2313,7 +2313,7 @@ class _NotUtf8(str):
 
 
 def _text(raw: bytes) -> str:
-    """How the salvage and the add-back read the text of a damaged file."""
+    """How the salvage reads the text of a damaged file and of its copy."""
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:

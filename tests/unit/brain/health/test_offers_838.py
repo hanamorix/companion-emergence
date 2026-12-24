@@ -431,5 +431,6 @@ def test_an_add_back_from_a_damaged_or_deleted_kept_file(persona, kept, added):
     (why,) = _info(persona)
     if added is None:  # nothing was read: the yes is not settled, and is asked again at the next start
         assert "could not be done" in why and _files(persona)[name]["state"] == question_notice.NO
-    else:
-        assert "could not be read" in why and _files(persona) == {}
+    else:  # a damaged time that no copy has is counted as left out (#838 B62), the rest as not read
+        said = "were left out: 1" if kept == "a-time-that-does-not-read" else "could not be read"
+        assert said in why and _files(persona) == {}

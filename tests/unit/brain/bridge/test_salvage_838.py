@@ -1494,7 +1494,7 @@ def test_an_id_that_is_not_utf8_is_left_out(tmp_path):
 
     assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("c",)] and len(tally.left_out) == 1
     unread: list[str] = []
-    assert sorted(read_source_memories(tmp_path, unread=unread)) == ["a", "c"] and not unread
+    assert sorted(read_source_memories(tmp_path, unread=unread)) == ["a", "c"] and unread  # the add-back does not add it
 
 
 @pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
