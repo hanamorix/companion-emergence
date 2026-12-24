@@ -247,6 +247,7 @@ def _kept(persona: Path, name: str) -> list[bytes]:
     return [path.read_bytes() for path in (persona / "damaged_files").glob(f"*/{name}")]
 
 
+@pytest.mark.large_grid(reason="B69: each way d_mode.json is damaged or put back, read first by either of its two readers", ids=8)
 @pytest.mark.parametrize("first", ["walk", "reflection"])
 @pytest.mark.parametrize(
     "damaged, backup",
@@ -302,6 +303,7 @@ def test_both_hand_written_files_damaged_at_once_get_the_question_and_the_notice
     assert list(_told(persona)) == ["d_mode.json"]
 
 
+@pytest.mark.large_grid(reason="B69: an old entry, open or closed, for each file and each reader that can meet it first", ids=10)
 @pytest.mark.parametrize("state", ["ask", "no"])
 @pytest.mark.parametrize(
     "name, damaged, first",
