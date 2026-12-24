@@ -21,6 +21,7 @@ from brain.bridge.provider import LLMProvider
 from brain.health.json_io import append_jsonl, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import loads_json_object_ex
+from brain.utils.log_throttle import count_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +261,26 @@ def _drop_note(unscored: int, invalid: int) -> str:
     return ", ".join(parts)
 
 
+def _count_cut_fields(data: dict, out: ExtractorOutput) -> None:
+    """Count each text field the models above cut to its limit (#426), by comparing the reply with what was kept.
+
+    Not in the validators: a crystallisation item is validated twice. Spaces lost at either end are not a cut."""
+    pairs = [
+        *zip(data.get("crystallisation", ()), out.crystallisation, strict=True),
+        *zip(data.get("reflex_audit", ()), out.reflex_audit, strict=True),
+    ]
+    if out.interest_candidate is not None:
+        pairs.append((data["interest_candidate"], out.interest_candidate))
+    for sent, kept in pairs:
+        for field in ("theme", "evidence", "tool", "reason", "topic"):
+            text = getattr(kept, field, None)
+            if text is not None and len(sent[field].strip()) > len(text.strip()):
+                count_throttled(
+                    logger, f"extractor:cut_{field}", logging.INFO,
+                    "extractor: %s was %d characters, cut to %d", field, len(sent[field]), len(text),
+                )
+
+
 def extract_from_thinking(
     *,
     provider: LLMProvider,
@@ -310,6 +331,7 @@ def extract_from_thinking(
         return ExtractorOutput()
     if note:
         record_parse_failure(persona_dir, site="extractor", raw=reply, error=f"{note} dropped")
+    _count_cut_fields(data, out)
     return out
 
 
@@ -423,7 +445,12 @@ def _apply_emotion_delta(delta: dict[str, float], persona_dir: Path) -> None:
 
     changes = signed_change_values(delta)
     if changes:
-        engine.engine_for(persona_dir).fold_change(changes, None, "monologue_emotion")
+        outcome = engine.engine_for(persona_dir).fold_change(changes, None, "monologue_emotion")
+        for _ in range(outcome.dropped_names):  # #426: the fold's own answer; a count must not ask about a name again
+            count_throttled(
+                logger, "extractor:dropped_emotion", logging.INFO,
+                "extractor: an emotion_delta channel is not in her vocabulary and was dropped",
+            )
 
 
 _INTEREST_SPAWN_STATE = "interest_spawn_state.json"

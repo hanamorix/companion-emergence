@@ -1,10 +1,10 @@
 """Emotion vocabulary — the typed taxonomy + persona extension registry.
 
 Baseline: 30 emotions (12 core + 14 complex + 4 body) shipped with the framework.
-Personas extend via register() — typically via the persona-loader at
-engine startup, which reads `{persona_dir}/emotion_vocabulary.json`.
-The 4 emotions previously in `nell_specific` that the migrator still ships
-(emergence, anchor_pull, creative_hunger, freedom_ache) are now per-persona. See spec 2026-04-25-vocabulary-split-design.md.
+A persona's own entries come from `{persona_dir}/emotion_vocabulary.json`. They are registered at start-up and again
+whenever the file changes, from any thread, and only by `vocabulary_file`, under its `_REGISTRY_LOCK` (#784).
+The 4 personal emotions the migrator still ships (emergence, anchor_pull,
+creative_hunger, freedom_ache) are per-persona. See spec 2026-04-25-vocabulary-split-design.md.
 
 Decay half-lives per spec Section 10.1:
 - grief: 60-day half-life
@@ -36,12 +36,9 @@ logger = logging.getLogger(__name__)
 # fails on the literal as a path token anywhere else). `vocabulary_file.vocabulary_path` joins it to a persona folder; a list of persona file names uses it.
 VOCABULARY_FILENAME = "emotion_vocabulary.json"
 
-# `nell_specific` retained for backwards-compat — pre-vocabulary-split persona
-# files in the wild may still contain entries with this category. New baseline
-# entries use only "core" or "complex"; new persona-loaded entries use only
-# "persona_extension". The Literal accepts `nell_specific` so loaders don't
-# reject older files outright.
-EmotionCategory = Literal["core", "complex", "nell_specific", "persona_extension", "body"]
+# The framework's own entries are "core", "complex" or "body"; a persona's are "persona_extension". A retired category in an older
+# persona file is read as "persona_extension" (`vocabulary_file._RETIRED_CATEGORIES`, #739).
+EmotionCategory = Literal["core", "complex", "persona_extension", "body"]
 
 
 @dataclass(frozen=True)
@@ -52,7 +49,7 @@ class Emotion:
         name: The entry's own spelling: the framework's names are tidied (lowercase, underscore-separated); a persona entry
             keeps the spelling in her vocabulary file. `canonical_name(name)` is the tidied form every lookup matches by.
         description: Human-readable meaning — the "intended use" per Section 5.2.
-        category: One of "core", "complex", "nell_specific", "persona_extension"
+        category: One of "core", "complex", "persona_extension", "body"
             (enforced at edit time via the EmotionCategory Literal annotation).
         decay_half_life_days: Time for intensity to halve. None = identity-level
             (no temporal decay — for anchor_pull, love, belonging,
@@ -403,6 +400,9 @@ def register(emotion: Emotion) -> None:
 
     The entry keeps its own spelling (`Emotion.name`, the spelling in her vocabulary file); it is stored under the tidied form
     of that name, so `get` finds it by any spelling that tidies the same (#801 section 3).
+
+    The check and the insert are two steps, so the caller holds `vocabulary_file._REGISTRY_LOCK`, as for `replace_entry` and
+    `_unregister`. The lock is not taken here: it is not re-entrant, and the callers hold it over a whole sync or registry step.
 
     Raises ValueError if an emotion whose name tidies the same is already registered.
     """

@@ -29,7 +29,7 @@ def test_emotion_half_life_may_be_none() -> None:
     e = Emotion(
         name="anchor_pull",
         description="gravitational draw toward a specific person",
-        category="nell_specific",
+        category="persona_extension",
         decay_half_life_days=None,
         intensity_clamp=10,
     )
@@ -84,10 +84,10 @@ def test_by_category_complex_has_fourteen() -> None:
     assert {"peace", "calm", "groundedness"} <= names
 
 
-def test_baseline_excludes_nell_specific() -> None:
-    """After the split, framework baseline ships zero nell_specific entries."""
-    nell = vocabulary.by_category("nell_specific")
-    assert nell == []
+@pytest.mark.no_base_failure(reason="a rename of an existing test (#739): the baseline held no persona entry before either")
+def test_baseline_excludes_persona_extensions() -> None:
+    """After the split, the framework baseline ships no persona entry."""
+    assert vocabulary.by_category("persona_extension") == []
 
 
 def test_baseline_count_after_split() -> None:

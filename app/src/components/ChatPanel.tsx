@@ -7,6 +7,7 @@ import { VoiceEditPanel, type VoiceEditProposal } from "./VoiceEditPanel";
 import { streamChat, type SharedFileRef } from "../streamChat";
 import { errString } from "../lib/errString";
 import { friendlyChatError } from "../lib/friendlyChatError";
+import { uploadTooLargeMessage } from "../lib/uploadLimit";
 import { resolveFrameUrl } from "../expressions";
 
 // Tauri invocation is best-effort here: browser dev or older Tauri builds
@@ -77,7 +78,6 @@ const ACCEPTED_MIME_TYPES = new Set([
   "application/pdf",
 ]);
 const ACCEPTED_EXTENSIONS = [".md", ".txt"];
-const MAX_BYTES = 20 * 1024 * 1024;
 // Mirrors the bridge's ChatReq.shared_files max_length=8 (#270). A transport
 // cap, not a behaviour threshold.
 const MAX_STAGED_FILES = 8;
@@ -169,6 +169,10 @@ interface Props {
    *  "live" so existing callers/tests that don't pass it see the
    *  original green-pill behavior. */
   mode?: "live" | "bridge_down" | "provider_down" | "offline";
+  /** The bridge's upload cap in bytes, checked when a file is staged.
+   *  Without one the file is sent and the bridge decides (#560).
+   *  Source: PersonaState.upload_max_bytes from /persona/state. */
+  uploadMaxBytes?: number | null;
 }
 
 /**
@@ -179,7 +183,10 @@ interface Props {
  * message on the `done` frame. Avatar speaking animation runs from
  * stream-open until done, so the mouth animates while text appears.
  */
-export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltTimeRecovered = false, eventStream, mode = "live" }: Props) {
+export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltTimeRecovered = false, eventStream, mode = "live", uploadMaxBytes }: Props) {
+  // A ref because the paste listener is bound once: it must judge by the cap of now, not the first render's.
+  const uploadMaxRef = useRef(uploadMaxBytes);
+  uploadMaxRef.current = uploadMaxBytes;
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   // The composer text as of NOW, not as of the last render: a failed send (#301)
@@ -491,9 +498,8 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
     if (!isAcceptedType(file.type, file.name)) {
       return `Unsupported file type: ${file.type || file.name}.`;
     }
-    if (file.size > MAX_BYTES) {
-      return `File too large (${(file.size / 1024 / 1024).toFixed(1)} MB; max 20 MB).`;
-    }
+    const tooLarge = uploadTooLargeMessage(file.size, uploadMaxRef.current);
+    if (tooLarge) return tooLarge;
     if (stagedRef.current.length >= MAX_STAGED_FILES) {
       return `Up to ${MAX_STAGED_FILES} files per message.`;
     }

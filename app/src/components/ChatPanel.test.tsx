@@ -1602,8 +1602,8 @@ describe("ChatPanel — file-send trio (#268 / #269 / #270)", () => {
   });
 
   it("AC4b — a drop stages every passing file in order and shows the first failure only", async () => {
-    const { container } = render(<ChatPanel persona="nell" />);
-    const big = new File([new Uint8Array(21 * 1024 * 1024)], "big.txt", { type: "text/plain" });
+    const { container } = render(<ChatPanel persona="nell" uploadMaxBytes={1024} />);
+    const big = new File([new Uint8Array(1025)], "big.txt", { type: "text/plain" });
     const panel = container.querySelector(".chat-panel") as HTMLElement;
     await act(async () => {
       fireEvent.drop(panel, {
@@ -1622,6 +1622,60 @@ describe("ChatPanel — file-send trio (#268 / #269 / #270)", () => {
     expect(screen.getByText("ok.txt")).toBeInTheDocument();
     expect(screen.getByText("Unsupported file type: application/zip.")).toBeInTheDocument();
     expect(screen.queryByText(/File too large/)).toBeNull();
+  });
+
+  // ── The upload cap comes from the bridge (#560) ──────────────────────────
+  const sized = (bytes: number, name = "a.txt", type = "text/plain") =>
+    new File([new Uint8Array(bytes)], name, { type });
+
+  // The three ways a file gets in. All must judge by the cap of now, not the one of the first render.
+  const entries: Record<string, (container: HTMLElement, file: File) => Promise<void>> = {
+    picker: (container, file) => stage(container, [file]),
+    drop: async (container, file) => {
+      await act(async () => {
+        fireEvent.drop(container.querySelector(".chat-panel") as HTMLElement, {
+          dataTransfer: { files: [file], items: [], types: ["Files"] },
+        });
+      });
+    },
+    paste: async (container, file) => {
+      await act(async () => {
+        fireEvent.paste(container.querySelector("textarea") as HTMLElement, {
+          clipboardData: { items: [{ kind: "file", getAsFile: () => file }] },
+        });
+      });
+    },
+  };
+
+  it.each(Object.keys(entries))("#560 — %s follows the bridge's cap, and a cap changed while the panel is open", async (how) => {
+    const enter = entries[how];
+    const { container, rerender } = render(<ChatPanel persona="nell" />);
+    rerender(<ChatPanel persona="nell" uploadMaxBytes={1024} />);
+    // Images and other files alike.
+    await enter(container, sized(1025, "p.png", "image/png"));
+    expect(screen.getByText("File too large (1.1 KB; max 1 KB).")).toBeInTheDocument();
+    expect(mockedUpload).not.toHaveBeenCalled();
+
+    rerender(<ChatPanel persona="nell" uploadMaxBytes={2048} />);
+    await enter(container, sized(1025));
+    expect(mockedUpload).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/File too large/)).toBeNull();
+
+    // Lowered again: what is already staged was accepted by the bridge and stays; the next file is refused.
+    rerender(<ChatPanel persona="nell" uploadMaxBytes={512} />);
+    await enter(container, sized(600, "b.txt"));
+    expect(screen.getByText("File too large (600 B; max 512 B).")).toBeInTheDocument();
+    expect(screen.getByText("a.txt")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /remove file/i })).toHaveLength(1);
+    expect(mockedUpload).toHaveBeenCalledTimes(1);
+  });
+
+  it("#560 — with no cap from the bridge the file is sent, and the bridge's refusal is what the user sees", async () => {
+    mockedUpload.mockRejectedValue(new Error("/upload 413: file too large; max 1024 bytes"));
+    const { container } = render(<ChatPanel persona="nell" />);
+    await stage(container, [sized(21 * 1024 * 1024, "big.txt")]);
+    expect(mockedUpload).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/failed: .*max 1024 bytes/)).toBeInTheDocument();
   });
 
   it("AC5 — send is disabled while any row uploads; a failed row is never shipped", async () => {
