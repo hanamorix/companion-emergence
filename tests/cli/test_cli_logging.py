@@ -80,6 +80,23 @@ def test_an_unwritable_log_folder_does_not_break_the_command(tmp_path: Path) -> 
     assert done.stderr.splitlines()[-1].startswith("dedup-sweep stopped, nothing was deleted: ")
 
 
+def test_an_unknown_log_folder_is_said_once_without_a_traceback(tmp_path: Path) -> None:
+    done = _python(
+        tmp_path,
+        "import logging; from brain import cli_logging; cli_logging.install()\n"
+        "def no_home(): raise RuntimeError('Could not determine home directory.')\n"
+        "cli_logging.get_log_dir = no_home\n"
+        "for name in ('first', 'second'): logging.getLogger('x').warning('the %s record', name)\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.splitlines() == [
+        "WARNING: the first record",
+        "WARNING: could not write the details to cli.log: RuntimeError",
+        "WARNING: the second record",
+    ]
+
+
 def test_a_log_whose_last_line_was_cut_off_still_takes_the_next_record(tmp_path: Path) -> None:
     """The append itself warns about the cut-off line while it holds the file's lock; that warning must not wait for it."""
     log = tmp_path / "logs" / "cli.log"
@@ -98,6 +115,39 @@ def test_a_log_whose_last_line_was_cut_off_still_takes_the_next_record(tmp_path:
     assert shown[0] == "WARNING: the next record" and "torn record" in shown[1] and len(shown) == 2, done.stderr
     assert log.read_text(encoding="utf-8").splitlines()[0] == "cut off"
     assert log.read_text(encoding="utf-8").count("the next record") == 1
+
+
+def test_text_that_utf8_cannot_hold_is_escaped_and_later_records_are_still_saved(tmp_path: Path) -> None:
+    """A file name with undecodable bytes reaches a message as a lone surrogate."""
+    code = (
+        "import logging; from brain import cli_logging; cli_logging.install()\n"
+        "logging.getLogger('x').warning('bad file %s', 'a\\udce9b')\n"
+        "logging.getLogger('x').warning('the next record')\n"
+    )
+    shown = {}
+    for encoding in ("utf-8", "cp1252"):  # cp1252: a Windows console
+        env = {**_env(tmp_path), "PYTHONIOENCODING": encoding}
+        shown[encoding] = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, encoding=encoding, timeout=120
+        ).stderr
+
+    expected = "WARNING: bad file a\\udce9b\nWARNING: the next record\n"
+    assert shown == {"utf-8": expected, "cp1252": expected}
+    saved = (tmp_path / "logs" / "cli.log").read_text(encoding="utf-8")
+    assert (saved.count("bad file a\\udce9b"), saved.count("the next record")) == (2, 2)
+
+
+def test_records_are_saved_when_nobody_reads_stderr_any_more(tmp_path: Path) -> None:
+    """`nell ... 2>&1 | head -1`: the reader is gone, so every print to stderr fails."""
+    _python(
+        tmp_path,
+        "import logging, os; from brain import cli_logging; cli_logging.install()\n"
+        "read_end, write_end = os.pipe(); os.close(read_end); os.dup2(write_end, 2)\n"
+        "for name in ('first', 'second'): logging.getLogger('x').warning('the %s record', name)\n",
+    )
+
+    saved = (tmp_path / "logs" / "cli.log").read_text(encoding="utf-8")
+    assert (saved.count("the first record"), saved.count("the second record")) == (1, 1)
 
 
 def test_several_processes_share_one_bounded_log(tmp_path: Path) -> None:

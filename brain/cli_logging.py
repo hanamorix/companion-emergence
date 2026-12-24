@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from brain import dev_constants
@@ -40,7 +41,9 @@ class _CliHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             parts = (line.strip() for line in record.getMessage().splitlines())
-            print(f"{record.levelname}: {' '.join(p for p in parts if p)}", file=sys.stderr)
+            line = f"{record.levelname}: {' '.join(p for p in parts if p)}"
+            with suppress(Exception):  # nobody may be reading stderr any more (`2>&1 | head -1`); still save the record
+                print(line, file=sys.stderr)
             if self._file_ok and not self._saving:
                 self._save(self.format(record) + "\n")
         except Exception:  # noqa: BLE001 - logging must never end the command
@@ -49,9 +52,12 @@ class _CliHandler(logging.Handler):
     def _save(self, text: str) -> None:
         """Append to ``cli.log``. The first failure is said once and ends the saving for this process, so a folder that
         can't be written costs a long command one line and at most one wait for the lock."""
-        path = cli_log_path()
+        path: Path | str = "cli.log"  # what the message below names when the folder itself can't be worked out
         self._saving = True
         try:
+            path = cli_log_path()
+            # A file name with undecodable bytes puts a lone surrogate in the text; escape it, as stderr does by itself.
+            text = text.encode("utf-8", "backslashreplace").decode("utf-8")
             # One lock over both steps, as every size-capped log here does it: the rotation truncates the file instead of
             # renaming it, and nothing keeps it open between records, so several nell processes can share it on Windows.
             with locked_within(path, dev_constants.NELL_CLI_LOG_LOCK_WAIT_S):
