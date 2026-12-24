@@ -730,6 +730,8 @@ export interface BridgeOverlay {
 export interface BridgeHealth {
   liveness: string;
   version?: string;
+  /** #594: release version + commit of the running brain, for display only (`version` is the one to compare). */
+  build?: string;
   overlay?: BridgeOverlay | null;
   /** #335: KINDLED_NO_OVERLAY is set on the bridge — any overlay is ignored on purpose. */
   overlay_disabled?: boolean;

@@ -43,6 +43,17 @@ describe("BrainUpdateRow — check() on checkToken", () => {
   });
 });
 
+describe("BrainUpdateRow — running build", () => {
+  it("names the build the brain runs, on the release brain too (#594)", () => {
+    useBrainUpdate.mockReturnValue({
+      state: { kind: "idle" }, overlay: null, build: "0.0.42+g1a2b3c4d5e6f", check, apply, useReleaseBrain,
+    });
+    render(<BrainUpdateRow persona="nell" mode="live" checkToken={0} />);
+    expect(screen.getByText("Brain build: 0.0.42+g1a2b3c4d5e6f")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+});
+
 describe("BrainUpdateRow — running overlay", () => {
   it("shows the running overlay and a working 'Use the release brain' button", () => {
     setHook({ kind: "idle" }, { commit: "abc1234def5678", brain_version: "0.0.44" });
