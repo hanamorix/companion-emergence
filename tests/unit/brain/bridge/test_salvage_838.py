@@ -30,6 +30,7 @@ from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.recovery import engine as recovery
 from brain.recovery.source_reader import read_source_edges, read_source_memories
 from brain.utils import log_throttle, sqlite_open
 from brain.utils.time import parse_filename_safe_timestamp
@@ -715,8 +716,12 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
         "UPDATE hebbian_edges SET weight = 'junk' WHERE rowid = 3",
     )
     altered = {tuple(row[:2]): row[2] for row in _query(persona / "hebbian.db", "SELECT * FROM hebbian_edges WHERE rowid < 4")}
-    held = {99: MAX_WEIGHT, -3: 0, "junk": 0}
-    wanted = [(a, b, held[altered[(a, b)]] if (a, b) in altered else w) for a, b, w in original[1]]
+    held = {99: MAX_WEIGHT, -3: 0}  # a weight that is no number is a damaged value: with no copy the link is left out
+    wanted = [
+        (a, b, held[altered[(a, b)]] if (a, b) in altered else w)
+        for a, b, w in original[1]
+        if altered.get((a, b)) != "junk"
+    ]
     _bad_index(persona / "hebbian.db", "idx_hebbian_a")
     before = _bytes(persona)
     other = _press(persona, "yes", 1, question="replace")
@@ -737,7 +742,8 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
     db_repair.run_repair(persona, sleep=_user(look("no"), lambda: None, look("yes")))
 
     assert [state for state, _ in seen] == ["salvage_question"] * 2
-    assert "5 memories" in seen[0][1] and "4 links" in seen[0][1] and "suspect" in seen[0][1]
+    assert "5 memories" in seen[0][1] and "3 links" in seen[0][1] and "suspect" in seen[0][1]
+    assert "In hebbian.db, entries with a damaged value that was replaced: 0. Entries that could be read and were left out: 1." in seen[0][1]
     assert "A no changes nothing: the app stays stopped" in seen[0][1] and "kept for 14 days." in seen[0][1]
     assert _note(persona) is None and starts == ["bob"] and other.exists()
     assert [p.name for p in persona.glob("question_request*")] == [other.name]
@@ -1208,3 +1214,279 @@ def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, sta
         if killer.left > 0:
             break
     assert 6 < at < 59
+
+
+# ---- a damaged value in a row (build answer B62) ---------------------------------------------------------------------------
+
+
+def _spoil(db: Path, table: str, sql: str, values: tuple = ()) -> None:
+    """Write what the table itself would refuse or convert, as damage does: run ``sql`` while ``table``'s schema holds no
+    NOT NULL, no CHECK-free text type and no key that refuses it."""
+    [(schema,)] = _query(db, f"SELECT sql FROM sqlite_master WHERE name = '{table}'")
+    loose = schema.replace(" NOT NULL", "").replace(" TEXT", " BLOB").replace(" REAL", " BLOB").replace(" INTEGER", " BLOB")
+    for text, statement, args in ((loose, sql, values), (schema, None, ())):
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("PRAGMA writable_schema = ON")
+            conn.execute("UPDATE sqlite_master SET sql = ? WHERE name = ?", (text, table))
+        if statement is not None:
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(statement, args)
+
+
+def _three(folder: Path) -> Path:
+    """Three memories, the second with a value of its own in every column the cases spoil."""
+    path = folder / "memories.db"
+    with closing(MemoryStore(path)) as store:
+        for name in ("a", "b", "c"):
+            memory = Memory.create_new(
+                content=f"text {name}", memory_type="event", domain="work", emotions={"joy": 5.0},
+                tags=["t"], importance=7.0, metadata={"k": 1},
+            )
+            memory.id = name
+            store.create(memory, check_names=False)
+    _run(
+        path,
+        "UPDATE memories SET last_accessed_at = '2026-02-02T00:00:00+00:00', protected = 1, recall_count = 2, "
+        "state = 'fading', embedding = x'00000000', embedding_model_id = 'model'",
+    )
+    return path
+
+
+def _row(db: Path, ident: str) -> dict:
+    with closing(sqlite3.connect(db)) as conn:
+        conn.row_factory = sqlite3.Row
+        return dict(conn.execute("SELECT rowid, * FROM memories WHERE id = ?", (ident,)).fetchone())
+
+
+def _salvaged(path: Path, tmp_path: Path) -> tuple[Path | None, sqlite_open.RowTally]:
+    workdir = tmp_path / "work"
+    shutil.rmtree(workdir, ignore_errors=True)
+    workdir.mkdir()
+    tally = sqlite_open.RowTally.new()
+    return sqlite_open.salvage_database(path, workdir, needs="memories", tally=tally), tally
+
+
+LEFT_OUT = object()
+
+# (column, what damage put there, what the memory gets when no copy has the value)
+_DAMAGED_VALUES = [
+    ("importance", None, 0.0),
+    ("importance", "abc", 0.0),
+    ("score", None, 0.0),
+    ("memory_type", None, "conversation"),
+    ("domain", b"x", "us"),
+    ("emotions_json", None, "{}"),
+    ("emotions_json", "{broken", "{}"),
+    ("emotions_json", "[1]", "{}"),
+    ("tags_json", "{}", "[]"),
+    ("metadata_json", "{broken", "{}"),
+    ("active", None, 1),
+    ("active", "yes", 1),
+    ("state", None, "active"),
+    ("recall_count", "abc", 0.0),
+    ("peak_emotion_intensity", None, 5.0),
+    ("protected", None, 0),
+    ("last_accessed_at", "no time", None),
+    ("embedding", "abc", None),
+    ("content", None, LEFT_OUT),
+    ("content", b"x", LEFT_OUT),
+    ("created_at", None, LEFT_OUT),
+    ("created_at", "no time", LEFT_OUT),
+    ("id", None, LEFT_OUT),
+    ("id", "", LEFT_OUT),
+]
+
+
+@pytest.mark.parametrize("copy", ["copy", "no-copy", "copy-damaged-too"])
+@pytest.mark.parametrize(
+    ("column", "bad", "filled"), _DAMAGED_VALUES, ids=[f"{c}-{i}" for i, (c, _, _) in enumerate(_DAMAGED_VALUES)]
+)
+def test_a_damaged_value_is_taken_from_the_copy_or_filled_in(tmp_path, column, bad, filled, copy):
+    path = _three(tmp_path)
+    original = _row(path, "b")
+    if copy != "no-copy":
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+        # the same row is the one with the same id, never the one with the same row number
+        _run(sqlite_open.database_copy_path(path), "UPDATE memories SET rowid = 100 - rowid")
+    if copy == "copy-damaged-too":
+        _spoil(sqlite_open.database_copy_path(path), "memories", f"UPDATE memories SET {column} = ? WHERE id = 'b'", (bad,))
+    _spoil(path, "memories", f"UPDATE memories SET {column} = ? WHERE id = 'b'", (bad,))
+    _bad_index(path, "idx_memories_domain")
+
+    out, tally = _salvaged(path, tmp_path)
+
+    from_copy = copy == "copy" and column != "id"
+    if filled is LEFT_OUT and not from_copy:
+        assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("c",)]
+        assert (len(tally.replaced), len(tally.left_out)) == (0, 1)
+        return
+    expected = original if from_copy else {**original, column: filled}
+    if column == "embedding" and not from_copy:
+        expected["embedding"] = None
+    assert _row(out, "b") == expected and len(_query(out, "SELECT id FROM memories")) == 3
+    assert (len(tally.replaced), len(tally.left_out)) == (1, 0)
+    with closing(MemoryStore(out, integrity_check=False)) as store:
+        assert store.get("b").content == "text b"
+
+
+def test_a_vector_whose_model_is_lost_is_made_anew(tmp_path):
+    path = _three(tmp_path)
+    _spoil(path, "memories", "UPDATE memories SET embedding_model_id = ? WHERE id = 'b'", (b"x",))
+    _bad_index(path, "idx_memories_domain")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    assert (_row(out, "b")["embedding"], _row(out, "b")["embedding_model_id"]) == (None, None)
+
+
+def test_two_damaged_values_of_one_row_cost_no_memory(tmp_path):
+    path = _three(tmp_path)
+    shutil.copy(path, sqlite_open.database_copy_path(path))
+    _spoil(sqlite_open.database_copy_path(path), "memories", "UPDATE memories SET importance = NULL")
+    _spoil(path, "memories", "UPDATE memories SET content = NULL, importance = NULL WHERE id = 'b'")
+    _bad_index(path, "idx_memories_domain")
+
+    out, tally = _salvaged(path, tmp_path)
+
+    assert (_row(out, "b")["content"], _row(out, "b")["importance"], len(tally.replaced)) == ("text b", 0.0, 1)
+
+
+@pytest.mark.parametrize("reading", READINGS)
+def test_rows_that_the_new_table_refuses_or_converts_are_told_after_either_reading(tmp_path, monkeypatch, reading):
+    """SQLite's program leaves out what its table refuses and converts a number in a text column, both without a word."""
+    _use(monkeypatch, reading)
+    path = _three(tmp_path)
+    _spoil(path, "memories", "UPDATE memories SET importance = NULL WHERE id = 'a'")
+    _spoil(path, "memories", "UPDATE memories SET domain = 7 WHERE id = 'b'")
+    _spoil(path, "memories", "UPDATE memories SET content = NULL WHERE id = 'c'")
+    _bad_index(path, "idx_memories_domain")
+
+    out, tally = _salvaged(path, tmp_path)
+
+    assert _query(out, "SELECT id, importance, domain FROM memories ORDER BY id") == [("a", 0.0, "work"), ("b", 7.0, "us")]
+    assert (len(tally.replaced), len(tally.left_out)) == (2, 1)
+
+
+@_HAS_PROGRAM
+def test_a_schema_that_python_cannot_read_leaves_the_program_s_reading(tmp_path, monkeypatch):
+    _use(monkeypatch, "program")
+    path = _three(tmp_path)
+    _run(path, "PRAGMA writable_schema = ON", "UPDATE sqlite_master SET sql = 'garbled' WHERE name = 'idx_memories_domain'")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("b",), ("c",)]
+
+
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+def test_a_link_with_a_damaged_value_is_taken_from_the_copy_or_left_out(tmp_path, copy):
+    _pair(tmp_path)
+    path = tmp_path / "hebbian.db"
+    original = _query(path, "SELECT * FROM hebbian_edges ORDER BY memory_a, memory_b")
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+        _run(sqlite_open.database_copy_path(path), "UPDATE hebbian_edges SET rowid = 100 - rowid")
+    _spoil(path, "hebbian_edges", "UPDATE hebbian_edges SET weight = 'junk' WHERE rowid = 2")
+    _bad_index(path, "idx_hebbian_a")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    tally = sqlite_open.RowTally.new()
+
+    out = sqlite_open.salvage_database(path, workdir, tally=tally)
+
+    rows = _query(out, "SELECT * FROM hebbian_edges ORDER BY memory_a, memory_b")
+    if copy:
+        assert rows == original and (len(tally.replaced), len(tally.left_out)) == (1, 0)
+    else:
+        assert len(rows) == 3 and (len(tally.replaced), len(tally.left_out)) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR],
+    ids=["held", "full-disk", "disk-fault"],
+)
+def test_a_copy_that_cannot_be_read_for_the_disk_fails_the_attempt(tmp_path, monkeypatch, fault):
+    path = _three(tmp_path)
+    shutil.copy(path, sqlite_open.database_copy_path(path))
+    _spoil(path, "memories", "UPDATE memories SET importance = NULL WHERE id = 'b'")
+    _bad_index(path, "idx_memories_domain")
+
+    def failing(*args):
+        exc = sqlite3.OperationalError("the disk")
+        exc.sqlite_errorcode = fault
+        raise exc
+
+    monkeypatch.setattr(sqlite_open, "open_copy_source", failing)
+
+    with pytest.raises(sqlite3.OperationalError, match="the disk"):
+        _salvaged(path, tmp_path)
+
+
+@pytest.mark.parametrize("spoiled", [True, False], ids=["one-value", "sound-rows"])
+def test_the_question_says_how_many_entries_were_mended(persona, starts, _no_real_stop, spoiled):
+    _pair(persona)
+    if spoiled:
+        _spoil(persona / "memories.db", "memories", "UPDATE memories SET importance = NULL WHERE rowid = 1")
+    _bad_index(persona / "memories.db", "idx_memories_domain")
+
+    words = _ask(persona)
+
+    said = "In memories.db, entries with a damaged value that was replaced: 1. Entries that could be read and were left out: 0."
+    assert (said in words) is spoiled and ("damaged value" in words) is spoiled and "5 memories" in words
+
+
+def test_an_id_that_is_not_utf8_is_left_out(tmp_path):
+    path = _three(tmp_path)
+    _run(path, "UPDATE memories SET id = CAST(x'62ff' AS TEXT) WHERE id = 'b'")
+    _bad_index(path, "idx_memories_domain")
+
+    out, tally = _salvaged(path, tmp_path)
+
+    assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("c",)] and len(tally.left_out) == 1
+    unread: list[str] = []
+    assert sorted(read_source_memories(tmp_path, unread=unread)) == ["a", "c"] and not unread
+
+
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
+    """The kept file has ``a`` (held by the kindled already), ``b`` and ``c`` to add; the copy kept beside it is the one the
+    restore used. A column the add-back does not take over costs nothing."""
+    name = f"{dev_constants.DAMAGED_FILES_DIRNAME}/2026-01-01T00-00-00.000000Z"
+    kept = persona / name
+    kept.mkdir(parents=True)
+    path = _three(kept)
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    _spoil(path, "memories", "UPDATE memories SET importance = NULL, recall_count = 'abc' WHERE id IN ('a', 'b')")
+    _spoil(path, "memories", "UPDATE memories SET content = NULL WHERE id = 'c'")
+    _spoil(path, "memories", "UPDATE memories SET state = x'00' WHERE id = 'b'")
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        memory = Memory.create_new(content="held", memory_type="event", domain="d")
+        memory.id = "a"
+        store.create(memory)
+
+    words = recovery.add_back(persona, name)
+
+    rows = _query(persona / "memories.db", "SELECT id, content, importance FROM memories ORDER BY id")
+    added = [("b", "text b", 7.0 if copy else 0.0)] + ([("c", "text c", 7.0)] if copy else [])
+    assert [row for row in rows if row[0] != "a"] == added and rows[0][1] == "held"
+    counts = (2, 0) if copy else (1, 1)
+    assert words.endswith(
+        f"In memories.db, entries with a damaged value that was replaced: {counts[0]}. "
+        f"Entries that could be read and were left out: {counts[1]}."
+    )
+
+
+def test_the_copy_the_restore_used_is_kept_beside_the_damaged_database(persona):
+    path = _three(persona)
+    shutil.copy(path, sqlite_open.database_copy_path(path))
+    used = sqlite_open.database_copy_path(path).read_bytes()
+    stamp = "2026-01-01T00-00-00.000000Z"
+
+    db_repair._HeldOffer(persona, lambda seconds: None).make(stamp, "the time", "the reason")
+    newer = persona / "newer"
+    newer.write_bytes(b"the next hourly copy")
+    newer.replace(sqlite_open.database_copy_path(path))
+
+    assert (persona / dev_constants.DAMAGED_FILES_DIRNAME / stamp / "memories.db.bak1").read_bytes() == used

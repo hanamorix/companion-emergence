@@ -6,14 +6,42 @@ is read with a raw read-only sqlite connection instead.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory.hebbian import MAX_WEIGHT
 from brain.memory.store import Memory, _coerce_utc
-from brain.utils.sqlite_open import DatabaseFile, database_file_state, readable_rows
+from brain.utils.sqlite_open import (
+    CopyRows,
+    DatabaseFile,
+    RowTally,
+    _text,
+    column_info,
+    database_copy_path,
+    database_file_state,
+    mend_row,
+    readable_rows,
+)
+
+logger = logging.getLogger(__name__)
+
+# The columns of a source memory that the add-back does not take over: what damage holds there is not looked at.
+_NOT_ADDED = frozenset(
+    {
+        "state",
+        "content_snapshot",
+        "recall_count",
+        "protected",
+        "embedding",
+        "embedding_model_id",
+        "cluster_id",
+        "cluster_model_id",
+    }
+)
 
 
 def _ro_connect(db: Path) -> sqlite3.Connection:
@@ -34,7 +62,9 @@ def _has_data(db: Path) -> bool:
     return state is DatabaseFile.PRESENT
 
 
-def read_source_memories(source_dir: Path, *, unread: list[str] | None = None) -> dict[str, Memory]:
+def read_source_memories(
+    source_dir: Path, *, unread: list[str] | None = None, tally: RowTally | None = None
+) -> dict[str, Memory]:
     """Map id -> Memory for every row in the source memories.db.
 
     Tolerates older schemas missing state/content_snapshot/recall_count by
@@ -42,17 +72,19 @@ def read_source_memories(source_dir: Path, *, unread: list[str] | None = None) -
 
     With ``unread`` (a damaged source: the add-back, #838 6.5) the rows are read one by one, what cannot be read or
     converted is left out, and ``unread`` gets one reason for each; a file of which no row can be read still raises.
-    Without it any such fault raises.
+    Without it any such fault raises. A damaged value in a row is treated as the salvage treats it (`sqlite_open.mend_row`),
+    with the hourly copy beside the source; ``tally`` gets those rows.
     """
     db = source_dir / "memories.db"
     if not _has_data(db):
         return {}
     conn = _ro_connect(db)
     try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+        info = column_info(conn, "memories")
         if unread is None:
             rows = conn.execute("SELECT * FROM memories").fetchall()
         else:
+            conn.text_factory = _text
             before = len(unread)
             rows = _readable_rows(conn, "memories", "*", unread)
             if unread[before:] and not rows:  # ``unread`` can already hold the link reader's faults
@@ -61,21 +93,35 @@ def read_source_memories(source_dir: Path, *, unread: list[str] | None = None) -
         conn.close()
 
     out: dict[str, Memory] = {}
-    for row in rows:
-        if unread is not None and not (isinstance(row["id"], str) and isinstance(row["content"], str)):
-            unread.append("a memory whose id or text is no text")  # damage that changed its type
-            continue
-        try:
-            memory = _memory_of({k: row[k] for k in cols})
-        except (ValueError, TypeError) as exc:
-            if unread is None:
-                raise
-            unread.append(str(exc))
-            continue
-        if memory is not None:
-            out[memory.id] = memory
-        elif unread is not None:
-            unread.append("a memory with no id, text or time that reads")
+    with closing(CopyRows(database_copy_path(db))) as hourly:
+        for row in rows:
+            values = {k: row[k] for k in info}
+            if unread is not None:
+                values = {k: value for k, value in values.items() if k not in _NOT_ADDED}
+                mended, damaged, key = mend_row("memories", info, values, hourly.row)
+                if damaged:
+                    logger.warning(
+                        "add-back: memories, row %r, damaged value in %s: %s",
+                        key,
+                        ", ".join(damaged),
+                        "left out" if mended is None else "replaced",
+                    )
+                    if tally is not None:
+                        (tally.left_out if mended is None else tally.replaced).append(("memories", key))
+                if mended is None:
+                    continue
+                values = mended
+            try:
+                memory = _memory_of(values)
+            except (ValueError, TypeError) as exc:
+                if unread is None:
+                    raise
+                unread.append(str(exc))
+                continue
+            if memory is not None:
+                out[memory.id] = memory
+            elif unread is not None:
+                unread.append("a memory with no id, text or time that reads")
     return out
 
 

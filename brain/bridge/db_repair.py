@@ -119,6 +119,7 @@ from brain.utils.sqlite_open import (
     DatabaseFile,
     OpenProfile,
     ReplayImpossibleError,
+    RowTally,
     _change_log_path,
     check_database_file,
     copy_database,
@@ -131,6 +132,7 @@ from brain.utils.sqlite_open import (
     keep_existing_links,
     lost_changes,
     mark_repair_process,
+    mended_words,
     move_database_aside,
     open_copy_source,
     open_store_connection,
@@ -224,6 +226,12 @@ class _HeldOffer:
                 return
         except OSError:  # it cannot be looked at: offered, and the look drops an offer with nothing kept
             pass
+        # The add-back takes a damaged value from the copy this restore uses (spec 8.11): kept beside the damaged file it is
+        # that one also after the next hourly copying. Accepted edge (P4): when it cannot be kept, the add-back has no copy.
+        try:
+            link_aside(database_copy_path(self._persona_dir / "memories.db"), self._persona_dir, stamp)
+        except OSError as exc:
+            logger.warning("repair: the copy could not be kept beside the damaged database (%s)", exc)
         self._held = recovery.add_back_offer(self._persona_dir, stamp, copied, lost)
         self._write()
 
@@ -612,16 +620,19 @@ def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]
     copy = database_copy_path(db)
     needs = "memories" if name == PAIR_DATABASES[0] else None
     temp, in_part, words = None, [], []
+    tally, of_copy_tally = RowTally.new(), RowTally.new()  # of the reading that is offered, and of the copy's
     if database_file_state(db) is DatabaseFile.PRESENT:
         make_dirs(workdir / "live")
-        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped)
+        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally)
     if stat_path(copy) is not None:
         make_dirs(workdir / "copy")
         copy_in_part: list[str] = []
-        of_copy = _salvage_one(copy, workdir / "copy", f"the hourly copy of {name}", needs, copy_in_part, stopped)
+        of_copy = _salvage_one(
+            copy, workdir / "copy", f"the hourly copy of {name}", needs, copy_in_part, stopped, of_copy_tally
+        )
         made = _copy_time(persona_dir, name, of_copy)
         if temp is None and of_copy is not None:
-            temp, in_part = of_copy, copy_in_part
+            temp, in_part, tally = of_copy, copy_in_part, of_copy_tally
             words.append(  # wording: owner, end of build
                 f"What is offered for {name} comes from the hourly copy and not from the damaged file: everything written "
                 f"after the copy is missing. The copy is {made}."
@@ -634,15 +645,18 @@ def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]
             )
     if temp is not None and in_part:
         words.append(f"{name} could not be read to the end, so some of it may be missing.")  # wording: owner, end of build
+    mended = mended_words(name, tally) if temp is not None else None
+    if mended is not None:
+        words.append(mended)
     return temp, words
 
 
 def _salvage_one(
-    source: Path, workdir: Path, what: str, needs: str | None, in_part: list[str], stopped: list[str]
+    source: Path, workdir: Path, what: str, needs: str | None, in_part: list[str], stopped: list[str], tally: RowTally
 ) -> Path | None:
     """`salvage_database`, with the sentence about a program that did not finish reading ``what``."""
     why: list[str] = []
-    temp = salvage_database(source, workdir, needs=needs, in_part=in_part, stopped=why)
+    temp = salvage_database(source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally)
     stopped.extend(  # wording: owner, end of build
         f"SQLite's recovery program did not finish reading {what} ({reason}), so the damaged file may hold more than was read."
         for reason in why

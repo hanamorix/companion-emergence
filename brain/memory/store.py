@@ -1455,38 +1455,10 @@ class MemoryStore:
 
         Returns the new row's rowid (`cursor.lastrowid`), which the caller hands to the emotion engine after the commit.
         """
-        try:
-            metadata_json = json.dumps(memory.metadata)
-        except TypeError as exc:
-            raise TypeError(
-                f"Memory.metadata for id={memory.id!r} contains non-JSON-serialisable values: {exc}"
-            ) from exc
+        columns = _memory_columns(memory)
         cursor = self._conn.execute(
-            """
-            INSERT INTO memories (
-                id, content, memory_type, domain, emotions_json, tags_json,
-                importance, score, created_at, last_accessed_at, active,
-                metadata_json, peak_emotion_intensity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                memory.id,
-                memory.content,
-                memory.memory_type,
-                memory.domain,
-                json.dumps(memory._stored_emotions),
-                json.dumps(memory.tags),
-                memory.importance,
-                memory._stored_score,
-                memory.created_at.isoformat(),
-                memory.last_accessed_at.isoformat() if memory.last_accessed_at else None,
-                1 if memory.active else 0,
-                metadata_json,
-                max(
-                    [memory._stored_peak]
-                    + [float(v) for v in memory._stored_emotions.values()]
-                ),
-            ),
+            f"INSERT INTO memories ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",  # noqa: S608
+            tuple(columns.values()),
         )
         return cursor.lastrowid
 
@@ -4237,6 +4209,30 @@ class MemoryStore:
             params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_memory(row) for row in rows]
+
+
+def _memory_columns(memory: Memory) -> dict[str, Any]:
+    """The columns of a new memory's row and their values, as `MemoryStore` writes them; the salvage fills a damaged column
+    with the same values (#838 8.11)."""
+    try:
+        metadata_json = json.dumps(memory.metadata)
+    except TypeError as exc:
+        raise TypeError(f"Memory.metadata for id={memory.id!r} contains non-JSON-serialisable values: {exc}") from exc
+    return {
+        "id": memory.id,
+        "content": memory.content,
+        "memory_type": memory.memory_type,
+        "domain": memory.domain,
+        "emotions_json": json.dumps(memory._stored_emotions),
+        "tags_json": json.dumps(memory.tags),
+        "importance": memory.importance,
+        "score": memory._stored_score,
+        "created_at": memory.created_at.isoformat(),
+        "last_accessed_at": memory.last_accessed_at.isoformat() if memory.last_accessed_at else None,
+        "active": 1 if memory.active else 0,
+        "metadata_json": metadata_json,
+        "peak_emotion_intensity": max([memory._stored_peak] + [float(v) for v in memory._stored_emotions.values()]),
+    }
 
 
 def _row_to_memory(row: sqlite3.Row) -> Memory:

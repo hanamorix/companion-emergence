@@ -27,8 +27,10 @@ from brain.utils.damaged_files import until_words
 from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
+    RowTally,
     copy_database,
     look_before_connect,
+    mended_words,
     open_copy_source,
     remove_database_files,
 )
@@ -54,9 +56,11 @@ def _build_restore_plan(
     dry_reads: DryRunReads | None = None,
     read_only: bool = False,
     unread: list[str] | None = None,
+    tally: RowTally | None = None,
 ) -> RestorePlan:
     """``dry_reads`` is a dry run's collector; ``read_only`` (the wizard's preflight) writes no alarm-log row, as a dry run
-    does not either. ``unread`` (a damaged ``source_dir``) is the source readers'."""
+    does not either. ``unread`` (a damaged ``source_dir``) is the source readers', and so is ``tally``, which is left with the
+    rows of the memories this plan adds, and of those left out that the persona does not have."""
     read_only = read_only or dry_reads is not None
     store = MemoryStore(persona_dir / "memories.db", dry_reads=dry_reads)
     try:
@@ -100,11 +104,14 @@ def _build_restore_plan(
         return plan
     plan = RestorePlan(mode="source")
     plan.source_edges = read_source_edges(source_dir, unread=unread)
-    for mid, mem in read_source_memories(source_dir, unread=unread).items():
+    for mid, mem in read_source_memories(source_dir, unread=unread, tally=tally).items():
         if mid not in current_ids:
             plan.missing[mid] = mem
         elif mid in faded_ids:
             plan.unfade[mid] = mem.content
+    if tally is not None:
+        tally.replaced[:] = [row for row in tally.replaced if row[1] in plan.missing]
+        tally.left_out[:] = [row for row in tally.left_out if row[1] not in current_ids]
     return plan
 
 
@@ -229,7 +236,8 @@ def add_back(persona_dir: Path, name: str) -> str:
     if look_add_back(persona_dir, name, {}) is None:
         return ""
     unread: list[str] = []
-    plan = _build_restore_plan(persona_dir, source_dir=persona_dir / name, unread=unread)
+    tally = RowTally.new()
+    plan = _build_restore_plan(persona_dir, source_dir=persona_dir / name, unread=unread, tally=tally)
     store = MemoryStore(persona_dir / "memories.db")
     try:
         added = sum(_create_missing(store, plan, unread).values())
@@ -248,6 +256,9 @@ def add_back(persona_dir: Path, name: str) -> str:
         words += (  # wording: owner, end of build
             f"; part of the damaged files, kept{until_words(name)}, could not be read, so not all may be back"
         )
+    mended = mended_words("memories.db", tally)
+    if mended is not None:
+        words += f". {mended}"  # wording: owner, end of build
     return words
 
 
