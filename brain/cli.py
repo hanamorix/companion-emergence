@@ -450,6 +450,9 @@ def _service_install_handler(args: argparse.Namespace) -> int:
     try:
         nell_path = backend.resolve_nell_path(args.nell_path)
         if args.dry_run:
+            # #924: a dry run refuses what the real install refuses (only the systemd backend has such a check).
+            if refuse := getattr(backend, "refuse_unstable_nell_path", None):
+                refuse(args.persona, nell_path)
             print(
                 _render_service_config(
                     backend,

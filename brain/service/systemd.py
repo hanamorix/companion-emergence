@@ -169,7 +169,8 @@ def _refusal(persona: str, reason: str) -> str:
     )
     message = (
         f"{reason}, so the systemd service was not installed. "
-        "Install the .deb package to run the brain as a background service"
+        "On Debian or Ubuntu, install the .deb package to run the brain as a background service; "
+        "elsewhere there is no background service from the AppImage yet"
     )
     if not paths.unit_path.exists():
         return f"{message}; with the AppImage, the app starts the brain itself when you open it"
@@ -181,6 +182,13 @@ def _refusal(persona: str, reason: str) -> str:
         f"systemctl --user disable --now {paths.unit_name}; "
         f'rm "{paths.unit_path}"; systemctl --user daemon-reload'
     )
+
+
+def refuse_unstable_nell_path(persona: str, nell_path: str | Path) -> None:
+    """Raise the install refusal (#411) for a ``nell`` whose path will not last. ``--dry-run`` calls this too."""
+    reason = unstable_nell_path_reason(nell_path)
+    if reason is not None:
+        raise SystemdConfigError(_refusal(persona, reason))
 
 
 def build_systemd_unit_text(
@@ -342,9 +350,7 @@ def install_service(
     from brain.service import lifecycle
 
     # #411: refuse before anything is stopped, cleared or written, so an installed unit stays as it was.
-    reason = unstable_nell_path_reason(nell_path)
-    if reason is not None:
-        raise SystemdConfigError(_refusal(persona, reason))
+    refuse_unstable_nell_path(persona, nell_path)
     lifecycle.before_install(persona)
     unit_path = write_systemd_unit(
         persona=persona,
@@ -459,7 +465,12 @@ def doctor_checks(
         resolved_nell = resolve_nell_path(nell_path)
         checks.append(DoctorCheck("nell_path", True, str(resolved_nell)))
         reason = unstable_nell_path_reason(resolved_nell)
-        detail = f"{reason}; install the .deb package" if reason else "systemd executable path is stable"
+        detail = (
+            f"{reason}; on Debian or Ubuntu, install the .deb package; elsewhere there is no background service "
+            "from the AppImage yet"
+            if reason
+            else "systemd executable path is stable"
+        )
         checks.append(DoctorCheck("nell_path_stable", reason is None, detail))
     except SystemdConfigError as exc:
         checks.append(DoctorCheck("nell_path", False, str(exc)))

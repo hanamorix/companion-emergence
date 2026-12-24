@@ -183,3 +183,44 @@ def test_doctor_flags_a_nell_in_a_mount(tmp_path: Path, linux) -> None:
 
     assert checks["nell_path_stable"].ok is False
     assert ".deb" in checks["nell_path_stable"].detail
+
+
+def test_dry_run_refuses_a_nell_in_a_mount_like_the_real_install(
+    tmp_path: Path, linux, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nell = _nell(tmp_path / ".mount_CompAb12")
+    assert _install("--nell-path", str(nell)) == 1
+    real = capsys.readouterr().err
+
+    rc = _install("--nell-path", str(nell), "--dry-run")
+
+    out, err = capsys.readouterr()
+    _assert_refused(rc, err, *linux)
+    assert out == ""
+    assert err == real
+
+
+@pytest.mark.no_base_failure(reason="guards against refusing too much; base refuses nothing")
+def test_dry_run_prints_the_unit_for_a_stable_nell(tmp_path: Path, linux, capsys: pytest.CaptureFixture[str]) -> None:
+    unit, calls = linux
+    nell = _nell(tmp_path / "stable")
+
+    assert _install("--nell-path", str(nell), "--dry-run") == 0
+
+    assert f'ExecStart="{nell.resolve()}"' in capsys.readouterr().out
+    assert unit.read_text(encoding="utf-8") == OLD_UNIT and calls == []
+
+
+def test_refusal_and_doctor_say_the_deb_is_for_debian_or_ubuntu(
+    tmp_path: Path, linux, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nell = _nell(tmp_path / ".mount_CompAb12")
+
+    assert _install("--nell-path", str(nell)) == 1
+
+    err = capsys.readouterr().err
+    assert "On Debian or Ubuntu, install the .deb package" in err
+    assert "elsewhere there is no background service from the AppImage yet" in err
+    detail = {c.name: c for c in systemd.doctor_checks(persona="nell", nell_path=str(nell))}["nell_path_stable"].detail
+    assert "on Debian or Ubuntu, install the .deb package" in detail
+    assert "elsewhere there is no background service from the AppImage yet" in detail
