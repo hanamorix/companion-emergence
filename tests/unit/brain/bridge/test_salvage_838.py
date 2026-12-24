@@ -27,11 +27,13 @@ from brain import dev_constants
 from brain.bridge import daemon, db_repair, stop_everything
 from brain.health import damage_note, db_copy
 from brain.health.anomaly import BrainIntegrityError
-from brain.memory import db_health
+from brain.kindled_link.store import KindledLinkStore
+from brain.memory import db_health, known_names
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery import engine as recovery
 from brain.recovery.source_reader import read_source_edges, read_source_memories
+from brain.soul.store import SoulStore
 from brain.utils import log_throttle, sqlite_open
 from brain.utils.time import parse_filename_safe_timestamp
 from brain.works.store import WorksStore
@@ -144,7 +146,7 @@ def _half(db: Path) -> None:
 )
 def test_the_rows_that_come_back_are_the_original_s(tmp_path, monkeypatch, damage, reading):
     _use(monkeypatch, reading)
-    source = tmp_path / "works.db"
+    source = tmp_path / "rows.db"
     original = _numbered(source)
     damage(source)
     damaged = source.read_bytes()
@@ -202,7 +204,7 @@ def test_a_program_that_cannot_be_used_leaves_python_s_reading(tmp_path, monkeyp
         program = tmp_path / "sqlite3"
         program.write_text("no program", encoding="utf-8")
     monkeypatch.setattr(sqlite_open, "bundled_sqlite3", lambda: Path(program))
-    source = tmp_path / "works.db"
+    source = tmp_path / "rows.db"
     original = _numbered(source)
     _index_garbage(source)
     workdir = tmp_path / "work"
@@ -262,7 +264,7 @@ def test_a_salvage_whose_last_step_fails_is_not_asked_again(persona, starts, _no
 @pytest.mark.parametrize("reading", READINGS)
 def test_a_damaged_search_index_and_text_that_is_not_utf8_cost_no_work(tmp_path, monkeypatch, reading):
     _use(monkeypatch, reading)
-    source = tmp_path / "works.db"
+    source = tmp_path / "rows.db"
     WorksStore(source).close()
     with closing(sqlite3.connect(source)) as conn, conn:
         for i in range(30):
@@ -291,7 +293,7 @@ def test_the_persona_s_path_reaches_the_program_as_data(tmp_path, monkeypatch):
     quote = "" if os.name == "nt" else '"'
     folder = tmp_path / f"-rf 'a b' {quote}ünï;$(x)"
     (folder / "work").mkdir(parents=True)
-    source = folder / "works.db"
+    source = folder / "rows.db"
     original = _numbered(source)
     _header17(source)  # Python reads nothing of this: the rows can only be the program's
 
@@ -301,7 +303,7 @@ def test_the_persona_s_path_reaches_the_program_as_data(tmp_path, monkeypatch):
 
 
 def test_a_full_disk_is_not_taken_for_an_unreadable_database(tmp_path, monkeypatch):
-    source = tmp_path / "works.db"
+    source = tmp_path / "rows.db"
     source.write_bytes(GARBAGE)
     (tmp_path / "work").mkdir()
     monkeypatch.setattr(sqlite_open.shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(1, 1, 0))
@@ -331,7 +333,7 @@ def _spoil_pages(db: Path, marks: list[bytes]) -> bytes:
 )
 def test_a_bad_page_costs_only_its_own_rows(tmp_path, monkeypatch, reading, indexed, bad):
     _use(monkeypatch, reading)
-    source = tmp_path / "works.db"
+    source = tmp_path / "rows.db"
     original = _numbered(source)
     if not indexed:
         _run(source, "DROP INDEX mi")
@@ -359,7 +361,7 @@ def _leaves(db: Path, rows: int) -> list[list[int]]:
 @pytest.mark.parametrize("bad", ["first-and-last", "first-and-the-one-with-row-2047", "around-a-short-run"])
 def test_the_reader_goes_on_past_two_bad_pages(tmp_path, bad):
     """Without the program and with no index: two bad pages cost only their own rows."""
-    source = tmp_path / "works.db"
+    source = tmp_path / "rows.db"
     _numbered(source)
     _run(source, "DROP INDEX mi", "UPDATE m SET txt = txt || printf('%.1500c', 'x') WHERE id BETWEEN 1500 AND 1503")
     _run(source, "VACUUM")
@@ -559,7 +561,7 @@ def test_row_numbers_at_the_top_of_the_range_do_not_overflow(tmp_path):
 @pytest.mark.parametrize("damage", ["cell-lost", "index-only"])
 def test_a_row_that_is_listed_and_not_found_is_said(tmp_path, damage):
     """A lost cell hides a page from the scan without any error; a damaged index alone costs no row."""
-    path = tmp_path / "works.db"
+    path = tmp_path / "rows.db"
     texts = _keyed(path, size=150)
     if damage == "cell-lost":
 
@@ -578,14 +580,14 @@ def test_a_row_that_is_listed_and_not_found_is_said(tmp_path, damage):
 
     kept = _query(out, "SELECT COUNT(*) FROM m")[0][0]
     if damage == "cell-lost":
-        assert kept < len(texts) and in_part == ["works.db"]
+        assert kept < len(texts) and in_part == ["rows.db"]
     else:
         assert kept == len(texts) and in_part == []
 
 
 @pytest.mark.parametrize("value", [5, 900], ids=["reads-low", "reads-high"])
 def test_two_rows_under_one_number_are_both_salvaged(tmp_path, value):
-    path = tmp_path / "works.db"
+    path = tmp_path / "rows.db"
     texts = _keyed(path, size=150)
     before = {text[:10]: number for number, text in _query(path, "SELECT rowid, txt FROM m")}
 
@@ -1359,11 +1361,11 @@ def test_a_damaged_schema_ends_the_salvage_without_an_error(tmp_path, monkeypatc
 
     out, _ = _salvaged(path, tmp_path)
 
-    # with a renamed column the rows come back under it; an entry that is no text takes its table with it in Python's reading
+    # a renamed column is none of the app's (S235); an entry that is no text takes its table with it in Python's reading
     if out is not None:
         assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("b",), ("c",)]
     else:
-        assert reading == "python" and "name = CAST" in spoiled
+        assert "cbntent" in spoiled or (reading == "python" and "name = CAST" in spoiled)
 
 
 def test_two_rows_of_the_search_index_under_one_number_are_both_kept(tmp_path):
@@ -1421,10 +1423,14 @@ def test_a_schema_that_python_cannot_read_leaves_the_program_s_reading(tmp_path,
     _use(monkeypatch, "program")
     path = _three(tmp_path)
     _run(path, "PRAGMA writable_schema = ON", "UPDATE sqlite_master SET sql = 'garbled' WHERE name = 'idx_memories_domain'")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    in_part: list[str] = []
 
-    out, _ = _salvaged(path, tmp_path)
+    out = sqlite_open.salvage_database(path, workdir, needs="memories", in_part=in_part)
 
     assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("b",), ("c",)]
+    assert in_part == ["memories.db"]  # what the app's reader cannot read it cannot count: the question says so (S235)
 
 
 @pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
@@ -1494,7 +1500,9 @@ def test_an_id_that_is_not_utf8_is_left_out(tmp_path):
 
     assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("c",)] and len(tally.left_out) == 1
     unread: list[str] = []
-    assert sorted(read_source_memories(tmp_path, unread=unread)) == ["a", "c"] and unread  # the add-back does not add it
+    back = sqlite_open.RowTally.new()
+    assert sorted(read_source_memories(tmp_path, unread=unread, tally=back)) == ["a", "c"]  # the add-back does not add it
+    assert len(back.left_out) == 1
 
 
 @pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
@@ -1540,3 +1548,341 @@ def test_the_copy_the_restore_used_is_kept_beside_the_damaged_database(persona):
     newer.replace(sqlite_open.database_copy_path(path))
 
     assert (persona / dev_constants.DAMAGED_FILES_DIRNAME / stamp / "memories.db.bak1").read_bytes() == used
+
+
+# ---- a damaged list of tables, and errors of the content (#838 S233, S234, S235) -----------------------------------------------
+
+
+def _flip(path: Path, old: bytes, new: bytes) -> None:
+    """One flipped bit: the first ``old`` of the file becomes ``new``."""
+    data = path.read_bytes()
+    assert old in data and len(old) == len(new) and sum(bin(a ^ b).count("1") for a, b in zip(old, new, strict=True)) == 1
+    path.write_bytes(data.replace(old, new, 1))
+
+
+def _works(persona: Path) -> None:
+    (persona / "data").mkdir()
+    WorksStore(persona / "data" / "works.db")
+
+
+def _write_version(path: Path) -> None:
+    """The header's write version above what SQLite writes: the file is read and can not be written."""
+    data = bytearray(path.read_bytes())
+    data[18] |= 4
+    path.write_bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("name", "spoil"),
+    [
+        pytest.param("memories.db", partial(_flip, old=b"content='memories'", new=b"contenp='memories'"), id="statement"),
+        pytest.param(
+            "hebbian.db", partial(_flip, old=b"\x17''\x01\x84\x03table", new=b"\x17&'\x01\x84\x03table"), id="name-that-is-bytes"
+        ),
+        pytest.param("memories.db", partial(_flip, old=b"DEFAULT 'active'", new=b"DEFAULT 'ac\xf4ive'"), id="not-utf8"),
+        pytest.param("hebbian.db", _write_version, id="read-only-header"),
+        pytest.param("data/works.db", partial(_flip, old=b"tokenize", new=b"tkkenize"), id="search-index"),
+    ],
+)
+def test_a_flipped_bit_in_the_list_of_tables_is_not_tried_for_ever(persona, starts, _no_real_stop, name, spoil):
+    _pair(persona)
+    _works(persona)
+    spoil(persona / name)
+    if name in PAIR:  # a pair is salvaged together: what brings the flipped file here when it passes its own check
+        other = PAIR[1 - PAIR.index(name)]
+        _bad_index(persona / other, {"memories.db": "idx_memories_domain", "hebbian.db": "idx_hebbian_a"}[other])
+    _write_note(persona, PAIR if name in PAIR else [name])
+    _new_process()
+
+    with contextlib.suppress(Killed):
+        db_repair.run_repair(persona, sleep=_user())
+
+    note = _note(persona)
+    assert note["state"] in ("salvage_question", "cannot_be_read_or_fixed"), note.get("failure_error")
+
+
+def _fault(code: int | None, said: str = "the fault", kind: type[sqlite3.Error] = sqlite3.OperationalError) -> sqlite3.Error:
+    exc = kind(said)
+    if code is not None:
+        exc.sqlite_errorcode = code
+    return exc
+
+
+_FROM_OUTSIDE = (
+    "BUSY", "LOCKED", "PROTOCOL", "CANTOPEN", "PERM", "READONLY", "FULL", "IOERR", "NOMEM", "INTERRUPT", "NOLFS",
+    "MISUSE", "RANGE", "INTERNAL",
+)  # the last three are the app's own
+
+
+@pytest.mark.large_grid(reason="S234: each known fault from outside and each kind of error beside them", ids=24)
+@pytest.mark.parametrize(
+    ("fault", "of_the_content"),
+    [
+        *(pytest.param(_fault(getattr(sqlite3, f"SQLITE_{name}")), False, id=name.lower()) for name in _FROM_OUTSIDE),
+        pytest.param(sqlite3.ProgrammingError("closed"), False, id="app-misuses-sqlite"),
+        pytest.param(TypeError("app"), False, id="app-type"),
+        pytest.param(ValueError("app"), False, id="app-value"),
+        pytest.param(MemoryError(), False, id="memory"),
+        pytest.param(_fault(sqlite3.SQLITE_ERROR, "SQL logic error"), True, id="logic"),
+        pytest.param(_fault(sqlite3.SQLITE_TOOBIG, kind=sqlite3.DataError), True, id="too-big"),
+        pytest.param(_fault(None, "Could not decode to UTF-8 column"), True, id="no-code"),
+        pytest.param(OverflowError("too large"), True, id="overflow"),
+        pytest.param(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), True, id="decoding"),
+    ],
+)
+def test_only_an_error_of_the_content_ends_a_reading(tmp_path, monkeypatch, fault, of_the_content):
+    path = _three(tmp_path)
+    _bad_index(path, "idx_memories_domain")
+
+    def failing(*args, **kwargs):
+        raise fault
+
+    monkeypatch.setattr(sqlite_open, "_read_into", failing)
+    if of_the_content:
+        assert _salvaged(path, tmp_path)[0] is None
+    else:
+        with pytest.raises(type(fault)):
+            _salvaged(path, tmp_path)
+
+
+def test_an_error_of_the_content_in_one_row_costs_that_row(tmp_path, monkeypatch):
+    path = _three(tmp_path)
+    _bad_index(path, "idx_memories_domain")
+    mend = sqlite_open.mend_row
+
+    def failing(table, info, row, *args):
+        if row.get("id") == "b":
+            raise OverflowError("too large")
+        return mend(table, info, row, *args)
+
+    monkeypatch.setattr(sqlite_open, "mend_row", failing)
+
+    out, tally = _salvaged(path, tmp_path)
+
+    assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("c",)] and len(tally.left_out) == 1
+
+
+def _rewrite(path: Path, *statements: str) -> None:
+    """Change the statements of the list of tables as damage does, then break an index, so that the file is read."""
+    _run(path, "PRAGMA writable_schema = ON", *statements)
+
+
+def _statement(table: str, old: str, new: str) -> str:
+    return f"UPDATE sqlite_master SET sql = replace(sql, '{old}', '{new}') WHERE name = '{table}'"
+
+
+def _rewrites(*statements: str) -> Callable[[Path], None]:
+    return lambda path: _rewrite(path, *statements)
+
+
+@pytest.mark.large_grid(reason="S235: each kind of damage to the list of tables, with and without the copy", ids=16)
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(_rewrites("ALTER TABLE cluster_centroids RENAME TO cluster_centroidz"), id="table-name"),
+        pytest.param(_rewrites("ALTER TABLE memories RENAME COLUMN domain TO domaim"), id="column-name"),
+        pytest.param(_rewrites("ALTER TABLE memories RENAME COLUMN domain TO Domain"), id="capital-letter"),
+        pytest.param(_rewrites(_statement("memories", "embedding BLOB,", "embedding BLOB" + chr(12))), id="comma-lost"),
+        pytest.param(_rewrites(_statement("change_counter", "change_counter", "Change_counter")), id="statement-only"),
+        pytest.param(_rewrites(_statement("memories", "content TEXT", "content) TEXT")), id="broken-statement"),
+        pytest.param(_rewrites("CREATE TABLE stray (x)"), id="unknown-table"),
+    ],
+)
+@pytest.mark.skip(reason="the comparison of tables and columns: the next commit")
+def test_a_database_whose_tables_are_not_the_app_s_gives_nothing(tmp_path, spoil, copy):
+    path = _three(tmp_path)
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    spoil(path)
+    before = path.read_bytes()
+
+    out, _ = _salvaged(path, tmp_path)
+
+    assert out is None and path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "rebuilt"),
+    [
+        pytest.param("works.db", b"tableworksworks", b"taBleworksworks", False, id="type"),
+        pytest.param("memories.db", b"tablechange_counter", b"tableChange_counter", True, id="name"),
+    ],
+)
+@pytest.mark.skip(reason="the comparison of tables and columns: the next commit")
+def test_an_entry_that_disagrees_with_its_statement_is_not_handed_on(tmp_path, name, old, new, rebuilt):
+    """The sound file passes its check; it is read instead, which brings the table back by its statement or not at all."""
+    path = _make(tmp_path, name)
+    _flip(path, old, new)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    out = sqlite_open.salvage_database(path, workdir)
+
+    if not rebuilt:
+        assert out is None
+    else:
+        assert _query(out, "SELECT type, name FROM sqlite_master WHERE name = 'change_counter'") == [("table", "change_counter")]
+
+
+def test_a_search_index_table_listed_under_a_capital_is_still_the_search_index_s(tmp_path):
+    path = _three(tmp_path)
+    _flip(path, b"tablememories_fts_data", b"tableMemories_fts_data")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    with closing(MemoryStore(out)) as store:
+        assert [row[0] for row in store._conn.execute("SELECT id FROM memories ORDER BY id")] == ["a", "b", "c"]
+
+
+def test_a_salvaged_database_keeps_no_stored_trigger_and_the_store_makes_them_again(tmp_path):
+    path = _three(tmp_path)
+    _rewrite(path, "UPDATE sqlite_master SET sql = replace(sql, 'INTO memories_fts', 'INTO lemories_fts') WHERE type = 'trigger'")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    with closing(MemoryStore(out)) as store:
+        store.create(Memory.create_new(content="written after", memory_type="event", domain="d"), check_names=False)
+    assert _query(out, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'written'") == [(1,)]
+
+
+def _drop_added(path: Path) -> None:
+    """The layout of a file from before the columns the store adds."""
+    _run(path, "DROP INDEX idx_memories_state", *(f"ALTER TABLE memories DROP COLUMN {column}" for column in _ADDED_LATER))
+
+
+_ADDED_LATER = (
+    "state", "content_snapshot", "recall_count", "peak_emotion_intensity", "embedding", "embedding_model_id", "cluster_id",
+    "cluster_model_id",
+)
+
+
+def _earlier_salvage(path: Path) -> None:
+    _run(path, "CREATE TABLE lost_and_found(rootpgno INTEGER, id, c0)", "CREATE TABLE lost_and_found_0(x)")
+
+
+def _no_search_index(path: Path) -> None:
+    _run(path, "DROP TRIGGER memories_fts_ai", "DROP TRIGGER memories_fts_ad", "DROP TRIGGER memories_fts_au",
+         "DROP TABLE memories_vocab", "DROP TABLE memories_fts")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("before_copy", "after_copy"),
+    [
+        pytest.param(None, None, id="as-made"),
+        pytest.param(_drop_added, None, id="older"),
+        pytest.param(_earlier_salvage, None, id="salvaged-before"),
+        pytest.param(None, _no_search_index, id="no-search-index"),
+    ],
+)
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+def test_a_sound_memories_db_passes(tmp_path, before_copy, after_copy, copy):
+    path = _three(tmp_path)
+    if before_copy:
+        before_copy(path)
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    if after_copy:
+        after_copy(path)
+
+    out, _ = _salvaged(path, tmp_path)
+
+    assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("b",), ("c",)]
+
+
+def _make(folder: Path, name: str) -> Path:
+    """A database of one of the six kinds, as its own code makes it, with its side tables."""
+    path = folder / name
+    if name == "memories.db":
+        MemoryStore(path).close()
+    elif name == "hebbian.db":
+        HebbianMatrix(path).close()
+    elif name == "crystallizations.db":
+        with closing(SoulStore(path)) as store:
+            store.link_source_memory("c", "m")
+            store._ensure_voice_evolution_table()
+    elif name == "works.db":
+        WorksStore(path)
+    elif name == "kindled_link.db":
+        KindledLinkStore(path).close()
+    else:
+        with closing(sqlite3.connect(path)) as conn, conn:
+            known_names._ensure_tables(conn)
+    return path
+
+
+@pytest.mark.parametrize(
+    "name", ["memories.db", "hebbian.db", "crystallizations.db", "works.db", "known_names.db", "kindled_link.db"]
+)
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+def test_a_sound_database_of_each_kind_passes(tmp_path, name, copy):
+    path = _make(tmp_path, name)
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    assert sqlite_open.salvage_database(path, workdir) is not None
+
+
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+@pytest.mark.parametrize("reading", READINGS)
+def test_text_that_is_not_utf8_is_taken_from_the_copy_or_kept_and_counted(tmp_path, monkeypatch, reading, copy):
+    """``b``'s text and time of creation hold one bad byte each way the test of B62 takes them; ``c``'s tags do not."""
+    _use(monkeypatch, reading)
+    path = _three(tmp_path)
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    _spoil(path, "memories", "UPDATE memories SET content = CAST(x'74ff' AS TEXT) WHERE id = 'b'")
+    _spoil(path, "memories", "UPDATE memories SET tags_json = CAST(x'5bff5d' AS TEXT) WHERE id = 'c'")
+    _bad_index(path, "idx_memories_domain")
+
+    out, tally = _salvaged(path, tmp_path)
+
+    rows = {row[0]: row[1:] for row in _query(out, "SELECT id, content, tags_json FROM memories")}
+    assert rows["b"][0] == ("text b" if copy else "t" + chr(65533))
+    assert json.loads(rows["c"][1]) == (["t"] if copy else [])  # no JSON with replacement characters: the copy's, else filled in
+    assert (len(tally.replaced), len(tally.left_out)) == (2, 0)
+
+
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+def test_text_of_the_works_search_index_that_is_not_utf8_is_mended_too(tmp_path, copy):
+    path = _make(tmp_path, "works.db")
+    _run(path, "INSERT INTO works_fts (id, title, summary, content) VALUES ('w', 'title', 's', 'body')")
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    _spoil(path, "works_fts_content", "UPDATE works_fts_content SET c3 = CAST(x'62ff' AS TEXT)")
+    _bad_index(path, "idx_works_type")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    tally = sqlite_open.RowTally.new()
+
+    out = sqlite_open.salvage_database(path, workdir, tally=tally)
+
+    assert _query(out, "SELECT id, content FROM works_fts") == [("w", "body" if copy else "b" + chr(65533))]
+    assert (len(tally.replaced), len(tally.left_out)) == (1, 0)
+
+
+@pytest.mark.parametrize("newer_copy", [True, False], ids=["newer-copy", "no-copy"])
+def test_the_add_back_reads_a_kept_file_of_an_older_layout(tmp_path, newer_copy):
+    path = _three(tmp_path)
+    if newer_copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    _drop_added(path)
+    unread: list[str] = []
+
+    assert sorted(read_source_memories(tmp_path, unread=unread)) == ["a", "b", "c"] and not unread
+
+
+@pytest.mark.parametrize("table", ["memories", "hebbian_edges"])
+@pytest.mark.skip(reason="the comparison of tables and columns: the next commit")
+def test_the_add_back_takes_nothing_from_a_table_that_is_not_as_the_app_makes_it(tmp_path, table):
+    _pair(tmp_path)
+    name = "memories.db" if table == "memories" else "hebbian.db"
+    _run(tmp_path / name, f"ALTER TABLE {table} ADD COLUMN stray TEXT")
+    unread: list[str] = []
+
+    edges = read_source_edges(tmp_path, unread=unread)
+    memories = read_source_memories(tmp_path, unread=unread)
+
+    assert (len(memories), len(edges)) == ((0, 4) if table == "memories" else (5, 0)) and len(unread) == 1

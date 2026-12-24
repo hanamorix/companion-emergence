@@ -1986,6 +1986,29 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window fla
 # The codes Windows ends a program with that could not be started (a library or an entry point is missing, a bad image):
 # such a program counts as not there (#838 B58).
 _WINDOWS_NOT_STARTED = frozenset({0xC0000135, 0xC0000139, 0xC0000142, 0xC000007B})
+# What a reading of the file raises for what it holds (#838 S234): SQLite's errors, and those of decoding or converting what was
+# read from it. `_about_the_data` tells the faults from outside, and the app's own, among SQLite's.
+_CONTENT_FAULTS: tuple[type[Exception], ...] = (*integrity_retry.DATABASE_FAULTS, OverflowError)
+# SQLite's codes that say nothing about what the salvaged file holds: a held or locked file, one that cannot be opened or
+# written, a full disk or a disk fault, too little memory, a call that was broken off, and the app's own misuse.
+_NOT_THE_CONTENT = _NOT_THE_FILES_FAULT | {
+    sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_PERM, sqlite3.SQLITE_NOLFS, sqlite3.SQLITE_INTERRUPT,
+    sqlite3.SQLITE_MISUSE, sqlite3.SQLITE_RANGE, sqlite3.SQLITE_INTERNAL,
+}  # fmt: skip
+_ENTRY_TYPES = frozenset({"table", "index", "trigger", "view"})  # what an entry of ``sqlite_master`` can be
+
+
+def _list_holds_together(conn: sqlite3.Connection) -> bool:
+    """False when a later step could not read the list of tables, or would read it wrongly: an entry of no known type, a name
+    or statement that is no text, or a table listed under another name than its statement's."""
+    entries = conn.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+    if not all(
+        kind in _ENTRY_TYPES and isinstance(name, str) and isinstance(sql, str | None) for kind, name, sql in entries
+    ):
+        return False
+    listed = {row[1] for row in conn.execute("PRAGMA table_list").fetchall() if row[0] == "main"} - {"sqlite_schema"}
+    return listed == {name for kind, name, _ in entries if kind in ("table", "view")}
+
 
 
 def salvage_database(
@@ -2011,6 +2034,8 @@ def salvage_database(
     A damaged value of a row is replaced from the hourly copy beside ``source``, or filled in, or the row is left out
     (`mend_row`); ``tally`` gets the rows of the reading that is returned.
 
+    The stored triggers of what is read are left out (`_drop_triggers`). An error of the content ends a reading, and the next one is tried; any other error raises.
+
     Accepted edges (P4; build answer B58): a program that is there and does not finish (its time limit, a kill) with Python's
     reading giving nothing counts as nothing readable, and it is not run a second time; a loss that no read of the damaged
     file's tables runs into is not told."""
@@ -2028,6 +2053,7 @@ def salvage_database(
             tally.clear()
             sound = reading is _copy_if_sound
             if reading(copy, out) and _is_salvage(out, needs, sound=sound):
+                _drop_triggers(out)
                 if in_part is not None and not sound and not _reads_to_the_end(_fresh_copy(source, workdir)):
                     in_part.append(source.name)
                 return out
@@ -2050,7 +2076,7 @@ def database_holds_no_table(source: Path, workdir: Path) -> bool:
         check_database_file(copy, caller="salvage")
         with closing(sqlite3.connect(copy)) as conn:
             return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'").fetchone() is None
-    except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
+    except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
         return False
@@ -2072,7 +2098,7 @@ def _reads_to_the_end(copy: Path) -> bool:
 
     try:
         with closing(sqlite3.connect(copy)) as conn:
-            conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
+            conn.text_factory = decoded_text
             schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
             if not all(isinstance(value, str) for entry in schema for value in entry):
                 return False  # an entry that damage made no text: its table's rows are not reached
@@ -2088,7 +2114,7 @@ def _reads_to_the_end(copy: Path) -> bool:
                             break
                     if faults:
                         return False
-    except integrity_retry.DATABASE_FAULTS as exc:
+    except _CONTENT_FAULTS as exc:
         if not _about_the_data(exc):
             raise
         return False
@@ -2106,32 +2132,48 @@ def _fresh_copy(source: Path, workdir: Path) -> Path:
 
 
 def _about_the_data(exc: BaseException) -> bool:
-    """True when ``exc`` says that the data cannot be read, not that a file is held or the disk failed."""
+    """True when ``exc``, met on a copy that is read for a salvage, says something of what the file holds, and not of a fault
+    from outside or of the app's own (#838 S234)."""
     from brain.health.anomaly import BrainIntegrityError
 
     if isinstance(exc, BrainIntegrityError):
-        return integrity_retry.is_damage(exc)
-    return not (isinstance(exc, sqlite3.Error) and is_not_the_files_fault(exc))
+        if not isinstance(exc.__cause__, integrity_retry.DATABASE_FAULTS):
+            return integrity_retry.is_damage(exc)  # what the check reported in its result rows
+        exc = exc.__cause__
+    if isinstance(exc, sqlite3.ProgrammingError | sqlite3.InterfaceError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    return not (isinstance(code, int) and code & 0xFF in _NOT_THE_CONTENT)
 
 
 def _is_salvage(out: Path, needs: str | None, *, sound: bool) -> bool:
-    """True when ``out`` passes the integrity check and holds a table (a schema was read), the one ``needs`` names among them,
-    with a row in it unless ``out`` is the copy of a ``sound`` file."""
+    """True when ``out`` passes the integrity check, its list of tables holds together, and it holds a table, the one ``needs``
+    names among them, with a row in it unless ``out`` is the copy of a ``sound`` file."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
         check_database_file(out, caller="salvage")
         with closing(sqlite3.connect(out)) as conn:
+            if not _list_holds_together(conn):
+                return False
             names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-            if needs is not None:
-                if needs not in names:
-                    return False
-                return sound or conn.execute(f"SELECT 1 FROM {_quoted(needs)}").fetchone() is not None  # noqa: S608
-    except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
+            if needs is None:
+                return any(name != _LOST_AND_FOUND and not name.startswith("sqlite_") for name in names)
+            if needs not in names:
+                return False
+            return sound or conn.execute(f"SELECT 1 FROM {_quoted(needs)}").fetchone() is not None  # noqa: S608
+    except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
         return False
-    return any(name != _LOST_AND_FOUND and not name.startswith("sqlite_") for name in names)
+
+
+def _drop_triggers(path: Path) -> None:
+    """Leave the stored triggers out of a salvaged database: the only ones are the memories store's, which its next open makes
+    again (``CREATE TRIGGER IF NOT EXISTS`` would leave a damaged one in place)."""
+    with closing(sqlite3.connect(path)) as conn, conn:
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+            conn.execute(f"DROP TRIGGER {_quoted(name)}")
 
 
 def _copy_if_sound(copy: Path, out: Path) -> bool:
@@ -2139,9 +2181,13 @@ def _copy_if_sound(copy: Path, out: Path) -> bool:
 
     try:
         check_database_file(copy, caller="salvage")
+        with copy.open("rb") as fh:
+            header = fh.read(19)
+        if header[18:] > b"\x02":  # the header's write version: SQLite reads such a file and writes nothing to it
+            return False
         with closing(open_copy_source(copy)) as conn:
             copy_database(conn, out)
-    except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
+    except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
         return False
@@ -2240,13 +2286,13 @@ def _read_with_python(
     made ``source`` from: its rows go in first (`_read_into`)."""
     try:
         with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(out)) as dst:
-            src.text_factory = _text
+            src.text_factory = decoded_text
             with closing(sqlite3.connect(damaged)) if damaged is not None else nullcontext() as first:
                 if first is not None:
-                    first.text_factory = _text
+                    first.text_factory = decoded_text
                 _read_into(src, dst, hourly=hourly, tally=tally, first=first)
             dst.commit()
-    except integrity_retry.DATABASE_FAULTS as exc:
+    except _CONTENT_FAULTS as exc:
         if not _about_the_data(exc):
             raise
         logger.warning("salvage: %s cannot be read (%s)", source.name, exc)
@@ -2312,8 +2358,9 @@ class _NotUtf8(str):
     """Text of a file that is not UTF-8, with replacement characters in the place of what is not."""
 
 
-def _text(raw: bytes) -> str:
-    """How the salvage reads the text of a damaged file and of its copy."""
+def decoded_text(raw: bytes) -> str:
+    """How the salvage and the add-back read the text of a damaged file and of its copy: what is no UTF-8 gets replacement
+    characters, and `_damaged` knows the value by its type."""
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -2360,11 +2407,11 @@ class CopyRows:
                 if stat_path(self._path) is None:
                     return None
                 self._conn = open_copy_source(self._path, "&immutable=1")
-                self._conn.text_factory = _text
+                self._conn.text_factory = decoded_text
                 self._conn.row_factory = sqlite3.Row
             query = f"SELECT * FROM {_quoted(table)} WHERE {where}"  # noqa: S608
             found = self._conn.execute(query, tuple(key.values())).fetchone()
-        except integrity_retry.DATABASE_FAULTS as exc:
+        except _CONTENT_FAULTS as exc:
             if not _about_the_data(exc):
                 raise
             return None
@@ -2390,7 +2437,7 @@ def _damaged(table: str, column: str, info: tuple[str, bool, int], value: object
         return required or bool(key)
     if kind in _KINDS and not isinstance(value, _KINDS[kind]):
         return True
-    if key and (value == "" or isinstance(value, _NotUtf8)):
+    if isinstance(value, _NotUtf8) or (key and value == ""):
         return True
     shape = _JSON_COLUMNS.get((table, column))
     if shape is not None:
@@ -2421,7 +2468,8 @@ def mend_row(
     row (None when it has to be left out), the damaged columns, and its key (its row number where the table has none).
 
     A value comes from the row with the same key in the hourly copy (``copy_row``), never the one with the same row number.
-    A memory's column without such a value gets what the add-back's reader gives a memory that lacks it; a memory with no
+    Without one, text that is no UTF-8 stays, with its replacement characters, when it passes the other tests (#838 S233).
+    Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
     usable id, text or time, and a row of any other table, is left out. ``refused``: columns a CHECK of the new table refused.
 
     Accepted edge (P4): of a vector and the name of its model, one taken from the copy can be older than the other.
@@ -2432,6 +2480,8 @@ def mend_row(
         if column in refused or (column in info and _damaged(table, column, info[column], value))
     ]
     keys = sorted((column for column in info if info[column][2]), key=lambda column: info[column][2])
+    if table == "works_fts":
+        keys = ["id"]  # its content table has no key: a work's words are matched by the work
     key = tuple(row.get(column) for column in keys)
     key = row.get("rowid") if not keys else key[0] if len(key) == 1 else key
     if not damaged:
@@ -2441,9 +2491,10 @@ def mend_row(
     other = copy_row(table, {column: row[column] for column in keys}) if keys else None
     mended, lacking = dict(row), []
     for column in damaged:
+        value = row[column]
         if other is not None and column in other and not _damaged(table, column, info[column], other[column]):
             mended[column] = other[column]
-        else:
+        elif column in refused or not isinstance(value, _NotUtf8) or _damaged(table, column, info[column], str(value)):
             lacking.append(column)
     if lacking:
         if table != "memories" or {"content", "created_at"} & set(lacking):
@@ -2481,8 +2532,9 @@ def _filled(row: dict) -> dict | None:
 
 
 def _shadows(name: str, virtual: dict[str, str]) -> bool:
-    """True for a table that holds a virtual table's own data."""
-    return any(name.startswith(f"{table}_") for table in virtual)
+    """True for a table that holds a virtual table's own data. SQLite takes names in either case, and so does this: a listed
+    name that damage gave a capital is still the virtual table's."""
+    return any(name.lower().startswith(f"{table.lower()}_") for table in virtual)
 
 
 def _read_into(
@@ -2509,7 +2561,7 @@ def _read_into(
         try:
             known = {name for _, name, _ in schema}
             schema += [entry for entry in first.execute(listing) if entry[1] not in known]
-        except integrity_retry.DATABASE_FAULTS as exc:
+        except _CONTENT_FAULTS as exc:
             if not _about_the_data(exc):
                 raise
             logger.warning("salvage: the damaged file cannot be read a second time (%s)", exc)
@@ -2534,7 +2586,7 @@ def _read_into(
         if "fts5vocab" in lowered:  # a view of another index, with no rows of its own
             continue
         if "content=" in lowered:  # the memories' index, built from the memories
-            if name == "memories_fts":
+            if name.lower() == "memories_fts":
                 try:
                     MemoryStore.fts_rebuild(dst)
                 except integrity_retry.DATABASE_FAULTS as exc:  # no memories table was read: the store makes it anew
@@ -2560,8 +2612,9 @@ def _read_into(
 def _create(dst: sqlite3.Connection, sql: str) -> None:
     try:
         dst.execute(sql)
-    except integrity_retry.DATABASE_FAULTS as exc:  # a garbled or doubled schema entry: its store remakes it at the next open
-        if not _about_the_data(exc):
+    except (*_CONTENT_FAULTS, ValueError) as exc:  # a garbled or doubled schema entry: its store remakes it at the next open
+        # the statement is the file's, so what the module will not run at all (two statements, a NUL byte) is its content too
+        if not isinstance(exc, sqlite3.ProgrammingError | ValueError) and not _about_the_data(exc):
             raise
         logger.warning("salvage: a part of the schema is left out (%s)", exc)
 
@@ -2763,11 +2816,15 @@ def _copy_rows(
         while True:
             row, damaged, key = values, [], values.get("rowid")
             if by_rowid and info:
-                row, damaged, key = mend_row(table, info, values, hourly.row, refused)
+                try:
+                    row, damaged, key = mend_row(table, info, values, hourly.row, refused)
+                except _CONTENT_FAULTS as exc:  # an error of the content in this row costs this row
+                    fault(exc)
+                    row = None
             if row is not None:
                 try:
                     dst.execute(insert, tuple(row.values()))
-                except integrity_retry.DATABASE_FAULTS as exc:
+                except _CONTENT_FAULTS as exc:
                     said = str(exc)
                     check = re.match(r"CHECK constraint failed: (\w+)", said)  # each begins with its column
                     if check and check[1] in info and check[1] not in refused:
@@ -2782,7 +2839,7 @@ def _copy_rows(
                             return  # an exact second copy of a row
                     fault(exc)
                     row = None
-            if table not in (_COUNTER_TABLE, _LOST_AND_FOUND) and (row is None or damaged):
+            if table != _COUNTER_TABLE and not table.startswith(_LOST_AND_FOUND) and (row is None or damaged):
                 (tally.left_out if row is None else tally.replaced).append((table, key))
                 logger.warning(
                     "salvage: %s, row %r, damaged value in %s: the row is %s",
@@ -2813,7 +2870,7 @@ def _copy_rows(
                 if position and keys and _holds(dst, table, {column: values.get(column) for column in keys}):
                     continue
                 put(insert, values, again=False)
-        except integrity_retry.DATABASE_FAULTS as exc:
+        except _CONTENT_FAULTS as exc:
             fault(exc)
         had |= given
     for insert, values in doubled:

@@ -22,6 +22,7 @@ from brain.utils.sqlite_open import (
     column_info,
     database_copy_path,
     database_file_state,
+    decoded_text,
     mend_row,
     readable_rows,
 )
@@ -77,14 +78,15 @@ def read_source_memories(
     With ``unread`` (a damaged source: the add-back, #838 6.5) the rows are read one by one, what cannot be read or
     converted is left out, and ``unread`` gets one reason for each; a file of which no row can be read still raises.
     Without it any such fault raises. A damaged value in a row is treated as the salvage treats it (`sqlite_open.mend_row`),
-    with the hourly copy beside the source; ``tally`` gets those rows. A row with text that is not UTF-8 does not read here
-    and goes to ``unread``.
+    with the hourly copy beside the source; ``tally`` gets those rows.
     """
     db = source_dir / "memories.db"
     if not _has_data(db):
         return {}
     conn = _ro_connect(db)
     try:
+        if unread is not None:
+            conn.text_factory = decoded_text
         info = column_info(conn, "memories")
         if unread is None:
             rows = conn.execute("SELECT * FROM memories").fetchall()

@@ -388,7 +388,7 @@ def _break_the_index(db: Path) -> None:
 @pytest.mark.parametrize(
     "kept, added",
     [
-        pytest.param("a-value-that-is-no-text", ["good"], id="a-value-that-is-no-text"),
+        pytest.param("a-value-that-is-no-text", ["good", "\ufffd"], id="a-value-that-is-no-text"),
         pytest.param("a-damaged-index", ["bad", "good"], id="a-damaged-index"),
         pytest.param("a-time-that-does-not-read", ["good"], id="a-time-that-does-not-read"),
         pytest.param("damaged-links-and-no-memories", [], id="damaged-links-and-no-memories"),
@@ -431,6 +431,7 @@ def test_an_add_back_from_a_damaged_or_deleted_kept_file(persona, kept, added):
     (why,) = _info(persona)
     if added is None:  # nothing was read: the yes is not settled, and is asked again at the next start
         assert "could not be done" in why and _files(persona)[name]["state"] == question_notice.NO
-    else:  # a damaged time that no copy has is counted as left out (#838 B62), the rest as not read
-        said = "were left out: 1" if kept == "a-time-that-does-not-read" else "could not be read"
+    else:  # a value that no copy has is counted: a damaged time as left out (#838 B62), bad bytes as replaced (S233)
+        counted = {"a-time-that-does-not-read": "were left out: 1", "a-value-that-is-no-text": "was replaced: 1"}
+        said = counted.get(kept, "could not be read")
         assert said in why and _files(persona) == {}
