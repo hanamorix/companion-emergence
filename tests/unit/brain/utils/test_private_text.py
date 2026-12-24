@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import sys
+import time
 import traceback
 
 import pytest
@@ -124,6 +125,22 @@ def test_the_longer_of_two_messages_is_not_left_half_replaced() -> None:
         assert private_text.redact(f"{long} / {short} end", *errors) == f"{CLEAN} / {CLEAN} end"
 
 
+@pytest.mark.parametrize("known", [(), (1,)], ids=["neither known", "only the second known"])
+def test_two_messages_in_one_line_both_lose_their_text(known: tuple[int, ...]) -> None:
+    errors = [damaged_error(b"zqsecret one \xff"), damaged_error(b"zqsecret two \xff")]
+    shown = private_text.redact(f"{errors[0]}; {errors[1]}", *(errors[i] for i in known))
+    assert SECRET not in shown
+    assert shown.count(CLEAN) == 2
+
+
+def test_a_long_hostile_text_is_cleaned_quickly() -> None:
+    """Logging runs on the bridge's threads. This took several seconds when each backslash was tried as the name's end."""
+    text = "Could not decode to UTF-8 column '" * 28 + "\\" * 100_000
+    start = time.process_time()
+    private_text.redact(text)
+    assert time.process_time() - start < 1.0
+
+
 def test_ordinary_text_is_returned_as_it_is_without_looking_at_the_exception() -> None:
     class UntouchableError(Exception):
         @property
@@ -190,6 +207,13 @@ def test_the_report_of_a_record_that_could_not_be_written_is_clean_too(capsys: p
 
     handler.emit(_record("nothing private"))
     assert "Call stack:" in capsys.readouterr().err  # logging's own report, unchanged
+
+    class Unprintable:
+        def __repr__(self) -> str:
+            raise RuntimeError("no repr")
+
+    handler.emit(_record("read failed: %s", Unprintable()))
+    assert "RuntimeError: no repr" in capsys.readouterr().err  # reported, not swallowed
 
 
 def test_the_hooks_print_an_uncaught_error_clean_and_leave_every_other_one_to_the_hook_before_them(

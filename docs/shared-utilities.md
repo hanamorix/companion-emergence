@@ -253,12 +253,12 @@ SQLite quotes the text of a row that is not valid UTF-8 in its error message. Th
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `redact` | brain/utils/private_text.py:39 | Replace the quoted row text in a string made from the given exceptions; the column, types and traceback stay. Returns the string itself when there is nothing to replace; never raises. |
-| `exception_text` | brain/utils/private_text.py:75 | `str(exc)` without row text, for an error row in a jsonl file. |
-| `traceback_text` | brain/utils/private_text.py:80 | The whole traceback of an exception without row text. |
-| `redact_record` | brain/utils/private_text.py:85 | `redact` for text made from a log record. |
-| `guard_handler` | brain/utils/private_text.py:104 | Make a logging handler write clean text only, its own report of a failed write included; call it after the handler has its formatter. |
-| `guard_stderr` | brain/utils/private_text.py:143 | At the start of a process: clean what Python prints by itself (uncaught errors, threads too, and records no handler took). |
+| `redact` | brain/utils/private_text.py:42 | Replace the quoted row text in a string made from the given exceptions; the column, types and traceback stay. Returns the string itself when there is nothing to replace; never raises. |
+| `exception_text` | brain/utils/private_text.py:78 | `str(exc)` without row text, for an error row in a jsonl file. |
+| `traceback_text` | brain/utils/private_text.py:83 | The whole traceback of an exception without row text. |
+| `redact_record` | brain/utils/private_text.py:88 | `redact` for text made from a log record. |
+| `guard_handler` | brain/utils/private_text.py:107 | Make a logging handler write clean text only, its own report of a failed write included; call it after the handler has its formatter. |
+| `guard_stderr` | brain/utils/private_text.py:150 | At the start of a process: clean what Python prints by itself (uncaught errors, threads too, and records no handler took). |
 
 ## Process and network
 

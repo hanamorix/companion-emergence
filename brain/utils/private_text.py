@@ -33,7 +33,10 @@ _PREFIX = "[ |]*"
 # One character of the text as it can appear: a line break with that prefix, an escape of a repr or of JSON (also of one inside
 # another, so with any number of backslashes), or itself.
 _CHARACTER = rf"(?:(?:\r\n|[\n\r\x0b\x0c\x1c-\x1e]){_PREFIX}|\\+(?:x[0-9a-f]{{2}}|u[0-9a-f]{{4}}|.)?|.)"
-_ANY_MESSAGE = rf"{_MARKER} column \\*'.{{0,1000}}?\\*' with text \\*'{_CHARACTER}{{0,{_MAX_TEXT}}}+"
+# A run of backslashes is tried from its start only: from each of them, a long run took seconds.
+_HEAD = rf"{_MARKER} column \\*'.{{0,1000}}?(?<!\\)\\*' with text \\*'"
+# The text ends where another message starts, so that one loses its text too.
+_ANY_MESSAGE = rf"{_HEAD}(?:(?!{_HEAD}){_CHARACTER}){{0,{_MAX_TEXT}}}+"
 
 
 def redact(text: str, *errors: object) -> str:
@@ -112,7 +115,11 @@ def guard_handler(handler: logging.Handler) -> None:
         # logging's own report of a record it could not write: a traceback, the message and its arguments, on stderr.
         with suppress(Exception):
             trace = "".join(traceback.format_exception(sys.exception()))
-            text = f"--- Logging error ---\n{trace}Message: {record.msg!r}\nArguments: {record.args}\n"
+            try:
+                details = f"Message: {record.msg!r}\nArguments: {record.args}\n"
+            except Exception:  # noqa: BLE001 - logging catches this too; the traceback is still reported
+                details = "Unable to print the message and arguments\n"
+            text = f"--- Logging error ---\n{trace}{details}"
             clean = redact_record(text, record)
             if clean == text:
                 report(record)
