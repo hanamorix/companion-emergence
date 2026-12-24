@@ -48,12 +48,13 @@ fn classify(appimage_set: bool, exe: Option<&Path>) -> InstallShape {
 }
 
 fn classify_exe_path(p: &Path) -> InstallShape {
+    // First: with TMPDIR under /usr or /opt the AppImage's mount is there too.
+    if nell_shortcut::has_temp_mount_component(p) {
+        return InstallShape::AppImage;
+    }
     let s = p.to_string_lossy();
     if s.starts_with("/usr/") || s.starts_with("/opt/") {
         return InstallShape::Deb;
-    }
-    if s.starts_with("/tmp/.mount_") {
-        return InstallShape::AppImage;
     }
     InstallShape::Unknown
 }
@@ -91,6 +92,9 @@ mod tests {
         assert_eq!(classify(true, mounted), InstallShape::AppImage);
         let extracted = Some(Path::new("/tmp/appimage_extracted_0123/usr/bin/nellface"));
         assert_eq!(classify(true, extracted), InstallShape::AppImage);
+        // A TMPDIR under /opt or /usr puts the mount there; it is still an AppImage.
+        let under_opt = Some(Path::new("/opt/tmp/.mount_compXYZ/usr/bin/nellface"));
+        assert_eq!(classify(true, under_opt), InstallShape::AppImage);
         assert_eq!(classify(true, None), InstallShape::AppImage);
         assert_eq!(classify(false, None), InstallShape::Unknown);
     }
