@@ -7,9 +7,10 @@ is shown is what is applied.
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from pathlib import Path
 
-from brain.health.json_io import iter_jsonl
+from brain.health.json_io import iter_jsonl_reversed
 from brain.initiate.schemas import AuditRow
 from brain.soul.store import SoulStore, VoiceEvolution
 
@@ -23,6 +24,9 @@ APPLIED_WITH_OTHER_TEXT = "It was already applied, with other text."
 MAYBE_APPLIED = "An earlier Accept may have applied it already."
 NEVER_SHOWN = "It was never shown to you."
 ALREADY_REJECTED = "You already rejected it."
+
+# What reading a row with a missing field or one of the wrong type raises.
+_BAD_ROW = (KeyError, TypeError, AttributeError)
 
 
 def why_not_open(row: AuditRow) -> str | None:
@@ -38,26 +42,31 @@ def why_not_open(row: AuditRow) -> str | None:
 
 def waiting_proposals(persona_dir: Path) -> list[dict[str, str | None]]:
     """The proposals that were shown and not answered, oldest first, with the event's fields, for an app that has just
-    started (#925). Only reads. An answer can be recorded only in the active audit log, so the yearly archives are left out."""
+    started (#925). Only reads. An answer can be recorded only in the active audit log, so the yearly archives are left out.
+
+    An edit with a saved evolution was accepted, even when writing that down failed. A row with a field of the wrong type is
+    left out by itself."""
     rows = []
-    for raw in iter_jsonl(persona_dir / "initiate_audit.jsonl"):
+    # Backwards: this reader skips a damaged line with one throttled warning that doesn't quote it, and the app asks often.
+    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl"):
         if raw.get("kind") != "voice_edit_proposal":
             continue
-        try:
+        with suppress(*_BAD_ROW):
             row = AuditRow.from_dict(raw)
-        except (KeyError, TypeError):
-            continue
-        if why_not_open(row) is None and "replied_explicit" not in _states(row):
-            rows.append(row)
+            if why_not_open(row) is None and "replied_explicit" not in _states(row):
+                rows.append(row)
     if not rows:
         return []
     voice_path = persona_dir / "voice.md"
     voice = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+    applied = _evolutions_by_id(persona_dir)
     waiting = []
-    for row in rows:
-        old_text, new_text = proposed_texts(row)
-        waiting.append(
-            {
+    for row in reversed(rows):
+        if f"ve_{row.audit_id}" in applied:
+            continue
+        with suppress(*_BAD_ROW):
+            old_text, new_text = proposed_texts(row)
+            shown = {
                 "audit_id": row.audit_id,
                 "body": row.tone_rendered,
                 "diff": row.diff,
@@ -65,7 +74,8 @@ def waiting_proposals(persona_dir: Path) -> list[dict[str, str | None]]:
                 "new_text": new_text,
                 "cannot_apply": why_not_applicable(row, voice),
             }
-        )
+            if isinstance(row.audit_id, str) and all(v is None or isinstance(v, str) for v in shown.values()):
+                waiting.append(shown)
     return waiting
 
 
@@ -133,9 +143,13 @@ def applied_edit(persona_dir: Path, audit_id: str) -> VoiceEvolution | None:
     The audit state can't answer this: accept writes it before the file, and a retry after a failed file write must go
     through.
     """
+    return _evolutions_by_id(persona_dir).get(f"ve_{audit_id}")
+
+
+def _evolutions_by_id(persona_dir: Path) -> dict[str, VoiceEvolution]:
     store = SoulStore(str(persona_dir / "crystallizations.db"))
     try:
-        return next((v for v in store.list_voice_evolution() if v.id == f"ve_{audit_id}"), None)
+        return {v.id: v for v in store.list_voice_evolution()}
     finally:
         store.close()
 

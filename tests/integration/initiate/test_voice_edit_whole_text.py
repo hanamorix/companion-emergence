@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from brain.initiate.gates import check_send_allowed
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import AuditRow
 from brain.initiate.user_pattern import compute_user_presence
+from brain.initiate.voice_edit import waiting_proposals
 from brain.initiate.voice_reflection import run_voice_reflection_tick
 from brain.memory.store import MemoryStore
 from brain.soul.store import SoulStore
@@ -578,3 +580,54 @@ def test_a_rejected_edit_neither_adds_to_the_ignored_messages_nor_ends_them(pers
         ("voice_edit_proposal", "dismissed", soon), ("message", "dismissed", soon), ("voice_edit_proposal", "unanswered", soon),
     )
     assert compute_user_presence(persona).ignore_streak == 3
+
+
+def test_a_damaged_log_line_is_reported_once_and_never_quoted(persona: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The app asks every five seconds. The lines round the damaged one still count."""
+    _seed_old_row(persona, "- one\n+ ONE", audit_id="ia_before")
+    with (persona / "initiate_audit.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"subject": "private words\n')
+    _seed_old_row(persona, "- two\n+ TWO", audit_id="ia_after")
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            assert [w["audit_id"] for w in waiting_proposals(persona)] == ["ia_before", "ia_after"]
+    assert len(caplog.records) == 1
+    assert "private words" not in caplog.text
+
+
+def test_an_applied_edit_does_not_wait_when_its_answer_was_not_written_down(
+    persona: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed audit write is only logged. Reject does nothing for an applied edit, so its panel would come back for good."""
+    applied = _seed_old_row(persona, "- one\n+ ONE", audit_id="ia_applied")
+    other = _seed_old_row(persona, "- two\n+ TWO", audit_id="ia_other")
+    with monkeypatch.context() as m:
+        m.setattr("brain.initiate.audit.write_jsonl", lambda *a, **k: False)
+        assert _accept(persona, applied).status_code == 200
+    assert "ONE" in _voice(persona)
+    assert [w["audit_id"] for w in _waiting(persona)] == [other]
+
+
+def test_the_soul_store_is_left_alone_when_nothing_waits(persona: Path) -> None:
+    _reject(persona, _seed_old_row(persona, "- one\n+ ONE"))
+    (persona / "crystallizations.db").unlink()
+    assert waiting_proposals(persona) == []
+    assert not (persona / "crystallizations.db").exists()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"delivery": "x"}, {"delivery": {"state_transitions": 5}}, {"old_text": 5}, {"old_text": "one", "new_text": 5},
+        {"diff": 5}, {"tone_rendered": {"a": 1}}, {"audit_id": None},
+    ],
+    ids=lambda d: "-".join(d),
+)
+def test_a_row_with_a_wrong_field_leaves_out_only_itself(persona: Path, damage: dict[str, Any]) -> None:
+    _seed_old_row(persona, "- one\n+ ONE", audit_id="ia_before")
+    _seed_old_row(persona, "- end\n+ END", audit_id="ia_damaged")
+    path = persona / "initiate_audit.jsonl"
+    good, bad = path.read_text(encoding="utf-8").splitlines()
+    path.write_text(good + "\n" + json.dumps({**json.loads(bad), **damage}) + "\n", encoding="utf-8")
+    _seed_old_row(persona, "- two\n+ TWO", audit_id="ia_after")
+    assert [w["audit_id"] for w in _waiting(persona)] == ["ia_before", "ia_after"]
