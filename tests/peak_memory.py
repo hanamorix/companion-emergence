@@ -2,22 +2,37 @@
 
 from __future__ import annotations
 
-import tracemalloc
-from collections.abc import Callable
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_ROOT = Path(__file__).resolve().parents[1]
+_CHILD = """
+import json, sys, tracemalloc
+path, setup, call = sys.argv[1:]
+names = {"path": path}
+exec(setup, names)
+call = compile(call, "<call>", "eval")
+tracemalloc.start()
+value = eval(call, names)
+peak = tracemalloc.get_traced_memory()[1]
+print(json.dumps([peak, value]))
+"""
 
 
-def lowest_peak_bytes(call: Callable[[], object], *, tries: int = 3) -> int:
-    """The lowest peak of ``tries`` runs of ``call``.
+def peak_bytes(path: Path, *, setup: str, call: str) -> tuple[int, Any]:
+    """The peak of the expression ``call``, evaluated once, and its value (anything JSON can hold).
 
-    tracemalloc counts the whole process, so one run's peak can hold something unrelated. What the call needs every
-    time is in every peak. Memory needed only on the first run (a cache being filled) is left out too.
+    It runs in a Python process of its own, after ``setup`` has done the imports; both see ``path`` as a string.
+    tracemalloc counts the whole process, so in the test's own a thread another test left behind would be counted too.
+    The first call is the one measured, so a cache it fills counts.
     """
-    peaks = []
-    for _ in range(tries):
-        tracemalloc.start()
-        try:
-            call()
-            peaks.append(tracemalloc.get_traced_memory()[1])
-        finally:
-            tracemalloc.stop()
-    return min(peaks)
+    run = subprocess.run(
+        [sys.executable, "-c", _CHILD, str(path), setup, call],
+        cwd=_ROOT, capture_output=True, text=True, encoding="utf-8",
+    )
+    assert run.returncode == 0, run.stderr
+    peak, value = json.loads(run.stdout.splitlines()[-1])
+    return peak, value

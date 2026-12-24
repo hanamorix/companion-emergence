@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from brain.health import json_io as jio
-from tests.peak_memory import lowest_peak_bytes
+from tests.peak_memory import peak_bytes
 
 
 def _write(tmp_path: Path, content: bytes) -> Path:
@@ -179,9 +179,13 @@ def test_memory_stays_bounded_on_a_large_file(tmp_path: Path) -> None:
     path = _write(tmp_path, line * count)
     size = path.stat().st_size
     assert size > 5_000_000
-    reads = []
-    assert lowest_peak_bytes(lambda: reads.append(jio.read_jsonl_from(path, count))) < size // 10
-    assert reads == [jio.JsonlRead([], count)] * len(reads)  # skipped every line
+    peak, read = peak_bytes(
+        path,
+        setup="from pathlib import Path; from brain.health.json_io import read_jsonl_from",
+        call=f"(lambda read: [len(read.records), read.end_line])(read_jsonl_from(Path(path), {count}))",
+    )
+    assert read == [0, count]  # skipped every line
+    assert peak < size // 10
     tail = jio.read_jsonl_from(path, count - 2)
     assert [r.line for r in tail.records] == [count - 1, count] and tail.end_line == count
 
