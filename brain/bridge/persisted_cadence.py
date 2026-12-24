@@ -6,6 +6,9 @@ typical session under-fires on a desktop app. This helper persists each
 cadence's NEXT-due time as a wall-clock timestamp, so a due-in-the-past state
 fires on a fresh process regardless of how long the interval is.
 
+The caller advances the cadence after a run, failed or not. A job that was refused
+the background slot did not run, so its cadence stays as it is (#849).
+
 Simpler than ``brain/soul/cadence.py``: pure next-due pacing, no failure-backoff
 or backlog-drain semantics (the cadences using this — voice reflection,
 forgetting+narrative maintenance, finalize — have no per-item backlog; finalize
