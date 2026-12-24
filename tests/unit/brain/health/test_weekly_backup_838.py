@@ -389,6 +389,53 @@ def test_a_refused_replace_keeps_the_damaged_zip_in_place_and_keeps_no_second_na
     assert swaps and target.read_bytes() == before and _kept(persona) == []
 
 
+@pytest.mark.parametrize("free", [None, 10], ids=["room", "little-room"])
+def test_a_refused_swap_of_a_sound_zip_is_reported_and_nothing_is_rebuilt(persona: Path, monkeypatch, free: int | None) -> None:
+    target, members_before = _filled(persona, "uploads")
+    added = save_image_bytes(persona, PNG + b"later", "image/png").sha
+    before = target.read_bytes()
+    real = os.replace
+
+    def refused(src, dst, *args, **kwargs):
+        if str(dst) == str(target):  # both names, as the system gives them
+            raise PermissionError(errno.EACCES, "Permission denied", str(src), None, str(dst))
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", refused)
+    if free is not None:
+        usage = shutil.disk_usage(persona)
+        monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage._replace(free=free))
+
+    run_weekly_backups(persona)
+
+    (row,) = _rows(persona)
+    assert "Permission denied" in row["detail"] and "no room" not in row["detail"]
+    assert target.read_bytes() == before and _kept(persona) == [] and _left(target.parent) == ["uploads.zip"]
+    monkeypatch.undo()
+    run_weekly_backups(persona)
+    assert set(_readable(target)) == set(members_before) | {f"images/{added}.png"}
+
+
+def test_a_damaged_zip_that_cannot_be_kept_aside_says_so(persona: Path, monkeypatch) -> None:
+    target, _members_before = _filled(persona, "uploads")
+    _damage(target, "a-flipped-member", monkeypatch)
+    before = target.read_bytes()
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", str(persona / dev_constants.DAMAGED_FILES_DIRNAME))
+
+    monkeypatch.setattr(backup_zip, "_access_denied", lambda _path: True)  # Windows: missing rights, not a held file
+    monkeypatch.setattr(weekly_backup, "link_aside", refused)
+    monkeypatch.setattr(weekly_backup, "move_aside", refused)
+
+    run_weekly_backups(persona)
+
+    (row,) = _rows(persona)
+    assert row["detail"].startswith(f"the damaged zip could not be kept in {dev_constants.DAMAGED_FILES_DIRNAME}/: ")
+    assert "Permission denied" in row["detail"]
+    assert target.read_bytes() == before and _kept(persona) == [] and _left(target.parent) == ["uploads.zip"]
+
+
 def test_a_damaged_upload_is_put_back_before_its_damaged_zip_is_made_new(persona: Path, monkeypatch) -> None:
     sha = save_image_bytes(persona, PNG, "image/png").sha
     run_weekly_backups(persona)

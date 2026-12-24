@@ -126,7 +126,11 @@ def _add_or_rebuild(
     made new from what it still gives and from every file of ``every()`` (under ``folder``, read by ``read``)."""
     try:
         return add()
-    except OSError:
+    except OSError as exc:
+        # Only the rename that puts the finished zip in place names two files. The zip has passed its checks by then: it is no
+        # reason to make it new, and the next run tries what failed.
+        if exc.filename2 is not None:
+            raise
         found = stat_path(zip_path)
         if found is None or not found.is_file:
             raise
@@ -166,11 +170,14 @@ def _set_aside(persona_dir: Path, zip_path: Path, rebuilt: Rebuilt) -> Path:
     and the row leaves the names unsaid (the next run puts the new zip in its place; the old one is kept)."""
     stamp = _filename_safe_timestamp(datetime.now(UTC))
     try:
-        kept = link_aside(zip_path, persona_dir, stamp)
-    except OSError as exc:
-        if held_or_full(zip_path, exc):
-            raise
-        kept = move_aside(zip_path, persona_dir, stamp)  # no hard link, and a zip that cannot be read cannot be copied
+        try:
+            kept = link_aside(zip_path, persona_dir, stamp)
+        except OSError as exc:
+            if held_or_full(zip_path, exc):
+                raise
+            kept = move_aside(zip_path, persona_dir, stamp)  # no hard link, and a zip that cannot be read cannot be copied
+    except OSError as exc:  # the row is under the zip's name; the fault may be of the folder it was to go into
+        raise OSError(f"the damaged zip could not be kept in {dev_constants.DAMAGED_FILES_DIRNAME}/: {exc}") from exc
     lost = [name for name, size in rebuilt.lost.items() if name not in rebuilt.held and not _intact(persona_dir, name, size)]
     detail = "the zip was damaged and is being made new"
     if rebuilt.list_damaged:
