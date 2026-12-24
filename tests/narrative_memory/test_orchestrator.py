@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
+from brain.memory.store import MemoryStore
 from brain.narrative_memory import run_pass
 from brain.narrative_memory.state import (
     LOG_FILENAME,
@@ -26,7 +28,6 @@ class FakeAnchor:
     ref: str
     label: str
     ts_iso: str
-    lived_age_hours: float
     seed_memory_ids: tuple[str, ...]
 
 
@@ -51,6 +52,13 @@ class _StubEventBus:
 
     def publish(self, event: dict[str, Any]) -> None:
         self.events.append(event)
+
+
+@pytest.fixture(autouse=True)
+def _a_persona_past_its_first_pass(tmp_path: Path) -> None:
+    """With no cursor a pass takes no moments (the cutover, #676), and with no memories.db it closes no arc."""
+    MemoryStore(tmp_path / "memories.db").close()
+    save_state(tmp_path, ArcsState(anchor_cursor_iso="2026-05-01T00:00:00+00:00", last_pass_ts_iso="2026-05-01T00:00:00+00:00"))
 
 
 def _stub_anchor_sweep(anchors: list[FakeAnchor]):
@@ -102,7 +110,6 @@ def test_orchestrator_opens_new_arc_from_anchor(tmp_path: Path):
             ref="dream_1",
             label="the boat one",
             ts_iso="2026-05-19T10:00:00+00:00",
-            lived_age_hours=412.0,
             seed_memory_ids=("mem_seed",),
         )
     ]
@@ -133,7 +140,7 @@ def test_orchestrator_extends_existing_arc_when_seed_already_member(tmp_path: Pa
     # First pass — open arc with mem_seed
     anchors_1 = [
         FakeAnchor(
-            "dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", 412.0, ("mem_seed",)
+            "dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", ("mem_seed",)
         )
     ]
     run_pass(
@@ -153,8 +160,7 @@ def test_orchestrator_extends_existing_arc_when_seed_already_member(tmp_path: Pa
             "growth",
             "growth_1",
             "the same theme",
-            "2026-05-19T11:00:00+00:00",
-            413.0,
+            (datetime.now(UTC) + timedelta(seconds=5)).isoformat(),  # after the first pass's cursor
             ("mem_seed", "mem_new"),
         ),
     ]
@@ -182,7 +188,7 @@ def test_orchestrator_adds_candidate_via_hebbian(tmp_path: Path):
     # Open arc seeded
     anchors = [
         FakeAnchor(
-            "dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", 412.0, ("mem_seed",)
+            "dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", ("mem_seed",)
         )
     ]
     candidate = FakeMemory(id="mem_c", created_at_iso="2026-05-19T10:30:00+00:00")
@@ -219,7 +225,7 @@ def test_orchestrator_closes_stale_arc(tmp_path: Path):
     bus = _StubEventBus()
     # Pre-seed an arc whose last_extended is 100 lived-hours ago
     anchors = [
-        FakeAnchor("dream", "dream_1", "old arc", "2026-05-15T10:00:00+00:00", 300.0, ("mem_seed",))
+        FakeAnchor("dream", "dream_1", "old arc", "2026-05-15T10:00:00+00:00", ("mem_seed",))
     ]
     run_pass(
         tmp_path,
@@ -322,7 +328,7 @@ def test_orchestrator_skips_exempt_memories(tmp_path: Path):
     bus = _StubEventBus()
     anchors = [
         FakeAnchor(
-            "dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", 412.0, ("mem_seed",)
+            "dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", ("mem_seed",)
         )
     ]
     candidate = FakeMemory(id="mem_c", created_at_iso="2026-05-19T10:30:00+00:00")
@@ -390,15 +396,21 @@ def test_orchestrator_auto_closes_arc_with_all_members_lost(tmp_path: Path):
 # and used to raise on any tick that stamped it (a member joining, an arc closing with no members).
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
 def test_orchestrator_member_join_with_a_non_finite_lived_age_saves_and_warns(tmp_path: Path, caplog, bad):
-    anchors = [
-        FakeAnchor("dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", 412.0, ("mem_seed",))
-    ]
+    from brain.narrative_memory.arc import Arc, ArcMember
+
+    opened = "2026-05-19T10:00:00+00:00"
+    arc = Arc(
+        id="arc_open", state="open", seed_anchor_type="dream", seed_anchor_ref="dream_1", seed_memory_ids=("mem_seed",),
+        title="the boat one", opened_at_iso=opened, lived_age_at_open=412.0, last_extended_at_iso=opened,
+        closed_at_iso=None, lived_age_at_close=None, members=(ArcMember("mem_seed", opened, 412.0, 0.0),),
+    )
+    save_state(tmp_path, ArcsState(open={"arc_open": arc}, last_pass_ts_iso="2026-05-19T11:00:00+00:00"))
     candidate = FakeMemory(id="mem_c", created_at_iso="2026-05-19T10:30:00+00:00")
     with caplog.at_level(logging.WARNING, logger="brain.narrative_memory"):
         run_pass(
             tmp_path,
             event_bus=_StubEventBus(),
-            anchor_sweep=_stub_anchor_sweep(anchors),
+            anchor_sweep=_stub_anchor_sweep([]),
             candidate_pool=_stub_candidate_pool([candidate]),
             salience_score=_stub_salience(0.6),
             is_exempt=_stub_is_exempt_none,
@@ -448,54 +460,3 @@ def test_orchestrator_no_member_close_with_a_non_finite_lived_age_saves_and_warn
     (event,) = [e for e in _read_arc_events(tmp_path) if e["event"] == "arc_closed"]
     assert event["lived_age_hours"] == 0.0 and event["reason"] == "all_members_lost"
     assert sum("lived age" in r.getMessage() and "not finite" in r.getMessage() for r in caplog.records) == 1
-
-
-# The same for the age an anchor carries (the held felt-time anchors reader can hand over a NaN): it is stamped on the
-# arc and its members, which the strict state save writes.
-def _pass_with(tmp_path: Path, anchors, caplog, *, lived_age: float = 500.0) -> None:
-    with caplog.at_level(logging.WARNING, logger="brain.narrative_memory"):
-        run_pass(
-            tmp_path,
-            event_bus=_StubEventBus(),
-            anchor_sweep=_stub_anchor_sweep(anchors),
-            candidate_pool=_stub_candidate_pool([]),
-            salience_score=_stub_salience(),
-            is_exempt=_stub_is_exempt_none,
-            hebbian=_StubHebbian(),
-            embeddings=_StubEmbeddings(),
-            felt_time_state=FakeFeltTimeState(lived_age_hours=lived_age),
-        )
-
-
-def _anchor_warnings(caplog) -> int:
-    return sum("anchor" in r.getMessage() and "lived age" in r.getMessage() and "not finite" in r.getMessage()
-               for r in caplog.records)
-
-
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
-def test_orchestrator_opening_an_arc_from_an_anchor_with_a_non_finite_lived_age_saves_and_warns(
-    tmp_path: Path, caplog, bad
-):
-    anchors = [FakeAnchor("dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", bad, ("mem_seed",))]
-    _pass_with(tmp_path, anchors, caplog)
-    arc = next(iter(load_or_recover(tmp_path).open.values()))
-    assert arc.lived_age_at_open == 0.0 and [m.lived_age_at_join for m in arc.members] == [0.0]
-    assert _anchor_warnings(caplog) == 1
-    assert all(e["lived_age_hours"] == 0.0 for e in _read_arc_events(tmp_path))
-
-
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
-def test_orchestrator_extending_an_arc_from_an_anchor_with_a_non_finite_lived_age_saves_and_warns(
-    tmp_path: Path, caplog, bad
-):
-    first = [FakeAnchor("dream", "dream_1", "the boat one", "2026-05-19T10:00:00+00:00", 412.0, ("mem_seed",))]
-    _pass_with(tmp_path, first, caplog)
-    caplog.clear()
-    second = [
-        FakeAnchor("dream", "dream_2", "same arc", "2026-05-19T11:00:00+00:00", bad, ("mem_seed", "mem_new"))
-    ]
-    _pass_with(tmp_path, second, caplog)
-    arc = next(iter(load_or_recover(tmp_path).open.values()))
-    joined = {m.memory_id: m.lived_age_at_join for m in arc.members}
-    assert joined == {"mem_seed": 412.0, "mem_new": 0.0}  # the earlier member keeps its real age
-    assert _anchor_warnings(caplog) == 1

@@ -20,7 +20,8 @@ _ALSO_OPEN_CAP = 2
 def render_current_arc_block(persona_dir: Path) -> str:
     """Returns the arcs block, or 'arcs: none open' on cold start.
 
-    No-cost read of arcs_state.json; never falls through to log replay.
+    Reads arcs_state.json; `load_or_recover` rebuilds in memory from the log when the
+    file is missing, damaged or behind it.
     """
     state = load_or_recover(persona_dir)
     if not state.open:

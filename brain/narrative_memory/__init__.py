@@ -23,16 +23,14 @@ from typing import Any, Protocol
 import numpy as np
 
 from brain import dev_constants
+from brain.felt_time.anchors import _parse_ts
 from brain.narrative_memory.arc import Arc, ArcMember
 from brain.narrative_memory.membership import (
     EmbeddingsView,
     HebbianView,
     is_candidate,
 )
-from brain.narrative_memory.policy import (
-    should_close,
-    should_open,
-)
+from brain.narrative_memory.policy import arc_title, arc_to_extend, should_close
 from brain.narrative_memory.state import (
     RECENTLY_CLOSED_CAP,
     append_event,
@@ -43,12 +41,13 @@ from brain.narrative_memory.state import (
 _LOG = logging.getLogger(__name__)
 
 
-class _AnchorLike(Protocol):
+class _MomentLike(Protocol):
+    """A felt-time dream, growth or soul moment with the memories its log row names. `label` is raw: the pass cuts it."""
+
     type: str
     ref: str
     label: str
     ts_iso: str
-    lived_age_hours: float
     seed_memory_ids: tuple[str, ...]
 
 
@@ -68,33 +67,18 @@ def _make_arc_id(seed_anchor_ref: str, ts_iso: str) -> str:
     return f"arc_{yyyymmdd}_{digest}"
 
 
-def _anchor_lived_age(anchor: Any) -> float:
-    """The lived age an anchor carries, or 0.0 when it is not finite.
-
-    The anchors come from the felt-time reader (not ours to change) and the age is stamped on arcs, members and the
-    strict state save, which raise on a NaN/Infinity. 0.0 is what a member joining with an unknown age gets
-    elsewhere in this pass; one warning names the anchor.
-    """
-    age = anchor.lived_age_hours
-    if isinstance(age, float) and not math.isfinite(age):
-        _LOG.warning(
-            "narrative_memory: anchor %s lived age is not finite (%r); treating it as unknown (0.0)", anchor.ref, age
-        )
-        return 0.0
-    return age
-
-
 def run_pass(
     persona_dir: Path,
     *,
     event_bus: Any,
-    anchor_sweep: Callable[[Path, str | None], list[_AnchorLike]],
+    anchor_sweep: Callable[[Path, str | None], list[_MomentLike]],
     candidate_pool: Callable[..., list[_MemoryLike]],
     salience_score: Callable[..., float],
     is_exempt: Callable[[_MemoryLike], bool],
     hebbian: HebbianView,
     embeddings: EmbeddingsView,
     felt_time_state: Any,
+    store_available: bool = True,
 ) -> dict[str, int | float]:
     """Run one arc-update pass. Returns aggregate counts for telemetry.
 
@@ -114,6 +98,7 @@ def run_pass(
     state = load_or_recover(persona_dir)
 
     counts: dict[str, int] = {"opened": 0, "extended": 0, "closed": 0, "evicted": 0}
+    seedless = untitled = 0  # moments that name no memory; moments with no label that no open arc took
     lived_age_now = getattr(felt_time_state, "lived_age_hours", None)
     if isinstance(lived_age_now, float) and not math.isfinite(lived_age_now):
         # A NaN/Infinity lived age (from the felt-time state, which is not ours to change) is unknown, exactly like
@@ -125,15 +110,34 @@ def run_pass(
     # so a freshly-touched arc can't close in the same tick.
     touched_arc_ids: set[str] = set()
 
-    # --- Anchor sweep ---
-    last_pass_ts = state.last_pass_ts_iso
-    for anchor in anchor_sweep(persona_dir, last_pass_ts):
+    # --- Moment sweep (#676 D2, D4) ---
+    # Read before the logs are, so a moment written while they are read falls after the cursor.
+    sweep_time = _now_iso()
+    cursor = _parse_ts(state.anchor_cursor_iso)
+    moments: list[_MomentLike] = []
+    if cursor is None:  # no pass has taken moments yet: what is already logged is history, not news
+        cursor_move = "cutover"
+    elif lived_age_now is None:  # nothing to stamp an arc with; the moments wait for a pass that knows her age
+        cursor_move = "held"
+    else:
+        cursor_move = "moved"
+        timed = [(_parse_ts(m.ts_iso), m) for m in anchor_sweep(persona_dir, state.anchor_cursor_iso)]
+        fresh = [(at, m) for at, m in timed if at is not None and at > cursor]
+        moments = [m for _, m in sorted(fresh, key=lambda pair: pair[0])]
+    if cursor_move != "held":
+        state.anchor_cursor_iso = sweep_time
+
+    for anchor in moments:
         if not anchor.seed_memory_ids:
-            _LOG.warning("anchor %s has no seed memory ids — skipping", anchor.ref)
+            seedless += 1
             continue
 
-        anchor_age = _anchor_lived_age(anchor)
-        if should_open(tuple(anchor.seed_memory_ids), open_arcs=state.open):
+        anchor_age = lived_age_now
+        title = arc_title(anchor.label)
+        target_arc_id = arc_to_extend(tuple(anchor.seed_memory_ids), title, open_arcs=state.open)
+        if target_arc_id is None and not title:
+            untitled += 1
+        elif target_arc_id is None:
             arc_id = _make_arc_id(anchor.ref, anchor.ts_iso)
             # Seed-member salience defaults to 0.0 because the seed memory
             # hasn't been independently scored at anchor-fire time. Cap
@@ -155,7 +159,7 @@ def run_pass(
                 seed_anchor_type=anchor.type,
                 seed_anchor_ref=anchor.ref,
                 seed_memory_ids=tuple(anchor.seed_memory_ids),
-                title=anchor.label,
+                title=title,
                 opened_at_iso=anchor.ts_iso,
                 lived_age_at_open=anchor_age,
                 last_extended_at_iso=anchor.ts_iso,
@@ -173,7 +177,7 @@ def run_pass(
                     "seed_anchor_type": anchor.type,
                     "seed_anchor_ref": anchor.ref,
                     "seed_memory_ids": list(anchor.seed_memory_ids),
-                    "title": anchor.label,
+                    "title": title,
                     "ts_iso": anchor.ts_iso,
                     "lived_age_hours": anchor_age,
                 },
@@ -193,15 +197,6 @@ def run_pass(
                 )
             counts["opened"] += 1
         else:
-            # Extend the open arc whose member set intersects seed_memory_ids
-            target_arc_id: str | None = None
-            for arc_id, arc in state.open.items():
-                existing = {m.memory_id for m in arc.members}
-                if existing & set(anchor.seed_memory_ids):
-                    target_arc_id = arc_id
-                    break
-            if target_arc_id is None:
-                continue
             arc = state.open[target_arc_id]
             existing_ids = {m.memory_id for m in arc.members}
             new_members = list(arc.members)
@@ -306,10 +301,13 @@ def run_pass(
     # so the breadcrumb attributes the touch to both the lost memory and the open arc.
     db_path = persona_dir / "memories.db"
     store_for_grief = None
-    if db_path.exists():
+    if store_available and db_path.exists():
         from brain.memory.store import MemoryStore
 
-        store_for_grief = MemoryStore(db_path)
+        try:
+            store_for_grief = MemoryStore(db_path)
+        except Exception:  # noqa: BLE001
+            _LOG.warning("narrative_memory: memories.db cannot be opened; no arc closes this pass", exc_info=True)
 
     if store_for_grief is not None and state.open:
         try:
@@ -322,7 +320,7 @@ def run_pass(
                     lost_member_ids = []
                     for member in arc.members:
                         if member.memory_id in grave_by_id:
-                            live = store_for_grief.get(member.memory_id)
+                            live = store_for_grief.get(member.memory_id, bump=False)  # a check, not a recall (#587)
                             if live is None:
                                 lost_member_ids.append(member.memory_id)
                     if lost_member_ids:
@@ -349,7 +347,8 @@ def run_pass(
 
     # --- Close sweep ---
     try:
-        for arc_id, arc in list(state.open.items()):
+        # With no store a close could not read what its arc felt, so it would never grieve (#676 D23): wait a pass.
+        for arc_id, arc in list(state.open.items()) if store_for_grief is not None else ():
             # Use lived_age_at_join of the most recent member as the "last extended" lived age
             last_ext_lived_age = max(
                 (m.lived_age_at_join for m in arc.members), default=arc.lived_age_at_open
@@ -367,19 +366,11 @@ def run_pass(
             if reason is None:
                 continue
 
-            max_emotion, dominant = (0.0, None)
-            if store_for_grief is not None:
-                max_emotion, dominant = _compute_arc_close_emotion_inputs(
-                    arc=arc, store=store_for_grief, persona_dir=persona_dir
-                )
-
             closed = _replace(
-                arc,
+                _weighed(arc, store=store_for_grief, persona_dir=persona_dir),
                 state="closed",
                 closed_at_iso=_now_iso(),
                 lived_age_at_close=lived_age_now,
-                max_member_emotion_normalised=max_emotion,
-                dominant_non_grief_emotion=dominant,
             )
             state.recently_closed.append(closed)
             del state.open[arc_id]
@@ -393,6 +384,11 @@ def run_pass(
                     "lived_age_hours": lived_age_now if lived_age_now is not None else 0.0,
                     "reason": reason,
                     "final_member_count": len(closed.members),
+                    # What a rebuild from this log needs to keep the arc's weight (#676 D22)
+                    "max_member_emotion_normalised": closed.max_member_emotion_normalised,
+                    "dominant_non_grief_emotion": (
+                        list(closed.dominant_non_grief_emotion) if closed.dominant_non_grief_emotion is not None else None
+                    ),
                 },
             )
             counts["closed"] += 1
@@ -409,6 +405,12 @@ def run_pass(
                     )
             except Exception:
                 _LOG.exception("grief.handle_arc_close failed for arc_id=%s", arc_id)
+
+        # --- Weight of the arcs still open (#676 D9) ---
+        # Felt time and forgetting read it from the saved state between passes.
+        if store_for_grief is not None:
+            for arc_id, arc in state.open.items():
+                state.open[arc_id] = _weighed(arc, store=store_for_grief, persona_dir=persona_dir)
     finally:
         if store_for_grief is not None:
             store_for_grief.close()
@@ -428,13 +430,32 @@ def run_pass(
         "total_open": len(state.open),
         "duration_ms": duration_ms,
         "type": "arc_update_pass",
+        "cursor": cursor_move,
+        "moments_taken": len(moments),
+        "moments_seedless": seedless,
+        "moments_untitled": untitled,
     }
+    _LOG.info(
+        "narrative_memory: pass cursor=%s moments=%d opened=%d extended=%d closed=%d untitled=%d seedless=%d",
+        cursor_move, len(moments), counts["opened"], counts["extended"], counts["closed"], untitled, seedless,
+    )
     try:
         event_bus.publish(aggregate)
     except Exception:  # noqa: BLE001
         _LOG.exception("arc-update pass event_bus publish raised")
 
     return aggregate  # type: ignore[return-value]
+
+
+def _weighed(arc: Arc, *, store: Any, persona_dir: Path) -> Arc:
+    """The arc with its members' strongest feeling as its weight. When that cannot be read, the arc keeps the weight it
+    has: one damaged member must not fail every pass."""
+    try:
+        strongest, dominant = _compute_arc_close_emotion_inputs(arc=arc, store=store, persona_dir=persona_dir)
+    except Exception:  # noqa: BLE001
+        _LOG.exception("narrative_memory: cannot read what arc_id=%s feels; it keeps its weight", arc.id)
+        return arc
+    return _replace(arc, max_member_emotion_normalised=strongest, dominant_non_grief_emotion=dominant)
 
 
 def _compute_arc_close_emotion_inputs(

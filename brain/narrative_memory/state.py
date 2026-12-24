@@ -11,9 +11,11 @@ newest log event, replay arcs.log.jsonl from beginning to rebuild state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from brain.felt_time.anchors import _parse_ts
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_json, write_json
 from brain.narrative_memory.arc import Arc, ArcMember
 from brain.utils.finite import clamp_nonfinite
@@ -37,12 +39,19 @@ class ArcsState:
 
     replayed is True iff this state was rebuilt from JSONL log on
     bridge startup (rather than loaded as-is). Cleared on next pass.
+
+    anchor_cursor_iso is the time the last pass that took moments read the
+    moment logs (#676 D4): the next pass takes only moments after it. None:
+    no pass has taken moments yet, so the next one only sets it (the cutover,
+    D2). A field of its own because last_pass_ts_iso also moves on a pass that
+    took none.
     """
 
     open: dict[str, Arc] = field(default_factory=dict)
     recently_closed: list[Arc] = field(default_factory=list)
     last_pass_ts_iso: str | None = None
     replayed: bool = False
+    anchor_cursor_iso: str | None = None
 
 
 def save_state(persona_dir: Path, state: ArcsState) -> None:
@@ -55,6 +64,7 @@ def save_state(persona_dir: Path, state: ArcsState) -> None:
         "open": {arc_id: _arc_to_dict(arc) for arc_id, arc in state.open.items()},
         "recently_closed": [_arc_to_dict(arc) for arc in state.recently_closed],
         "last_pass_ts_iso": state.last_pass_ts_iso,
+        "anchor_cursor_iso": state.anchor_cursor_iso,
     }
     write_json(persona_dir / STATE_FILENAME, payload, backups=3)
 
@@ -134,10 +144,17 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
     """Load arcs_state.json, falling back to JSONL log replay on miss/corrupt.
 
     Per spec §3 recovery model:
-      1. If state.json exists AND last_pass_ts_iso is newer than the newest
-         log event, load as-is.
+      1. If state.json exists, last_pass_ts_iso is newer than the newest
+         log event AND the log is not ahead of the state, load as-is.
       2. Otherwise, replay arcs.log.jsonl from beginning to reconstruct state.
       3. Empty dir → fresh empty ArcsState.
+
+    The log is ahead (#676 D22) when it holds an open arc the state lacks, or
+    shows closed an arc the state holds open: a pass appended events and then
+    failed before its save. The time check alone misses that, because a seed
+    event carries its moment's time, not the pass's. An open arc the log does not
+    know (an emptied log) is kept, and a closed arc missing from the state (past
+    the recently_closed cap) never forces a replay.
     """
     state_path = persona_dir / STATE_FILENAME
     log_path = persona_dir / LOG_FILENAME
@@ -151,12 +168,18 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
                 open={arc_id: _arc_from_dict(d) for arc_id, d in raw.get("open", {}).items()},
                 recently_closed=[_arc_from_dict(d) for d in raw.get("recently_closed", [])],
                 last_pass_ts_iso=raw.get("last_pass_ts_iso"),
+                anchor_cursor_iso=cursor if isinstance(cursor := raw.get("anchor_cursor_iso"), str) else None,
             )
         except (KeyError, TypeError):
             loaded_state = None
 
-    if loaded_state is not None and not _log_newer_than_state(log_path, loaded_state):
-        return loaded_state
+    if loaded_state is not None:
+        if not log_path.exists():
+            return loaded_state
+        scan = _scan_log(log_path)
+        ahead = (scan.opened - scan.closed) - loaded_state.open.keys() or scan.closed & loaded_state.open.keys()
+        if not ahead and not _newer(scan, loaded_state):
+            return loaded_state
 
     if not log_path.exists():
         # No state + no log → fresh empty state
@@ -171,30 +194,65 @@ def _log_newer_than_state(log_path: Path, state: ArcsState) -> bool:
     Conservative: if the state has no last_pass_ts_iso or any event has no
     ts_iso, treat as stale (force replay).
     """
-    if not log_path.exists():
-        return False
-    if state.last_pass_ts_iso is None:
-        return True
-    state_ts = state.last_pass_ts_iso
-    newest_event_ts: str | None = None
+    return log_path.exists() and _newer(_scan_log(log_path), state)
+
+
+@dataclass(frozen=True)
+class _LogScan:
+    """What one read of arcs.log.jsonl says: its newest event time (as text) and which arcs it opened and closed."""
+
+    newest_ts_iso: str | None
+    opened: frozenset[str]
+    closed: frozenset[str]
+
+
+def _scan_log(log_path: Path) -> _LogScan:
+    newest: str | None = None
+    ids: dict[str, set[str]] = {"arc_opened": set(), "arc_closed": set()}
     for event in iter_jsonl(log_path, recover=Recovery.RAISE):
         ts = event.get("ts_iso")
-        if isinstance(ts, str) and (newest_event_ts is None or ts > newest_event_ts):
-            newest_event_ts = ts
-    if newest_event_ts is None:
-        return False
-    return newest_event_ts > state_ts
+        if isinstance(ts, str) and (newest is None or ts > newest):
+            newest = ts
+        kind, arc_id = event.get("event"), event.get("arc_id")
+        if isinstance(kind, str) and kind in ids and isinstance(arc_id, str):
+            ids[kind].add(arc_id)
+    return _LogScan(newest, frozenset(ids["arc_opened"]), frozenset(ids["arc_closed"]))
+
+
+def _newer(scan: _LogScan, state: ArcsState) -> bool:
+    if state.last_pass_ts_iso is None:
+        return True
+    return scan.newest_ts_iso is not None and scan.newest_ts_iso > state.last_pass_ts_iso
+
+
+def _close_weight(event: dict[str, Any]) -> tuple[float, tuple[str, float] | None]:
+    """The weight an `arc_closed` event carries (#676 D22), or 0.0 / None where it is absent (an event written before
+    the fields existed) or damaged."""
+    weight = event.get("max_member_emotion_normalised")
+    match event.get("dominant_non_grief_emotion"):
+        case [str() as name, int() | float() as value]:
+            dominant: tuple[str, float] | None = (name, float(value))
+        case _:
+            dominant = None
+    return (float(weight) if isinstance(weight, (int, float)) else 0.0), dominant
 
 
 def _replay_from_log(log_path: Path) -> ArcsState:
     """Reconstruct ArcsState by replaying arcs.log.jsonl event-by-event.
 
     Idempotent across event types. Sets replayed=True so the frontend
-    recovery banner can fire on next persona-state read.
+    recovery banner can fire on next persona-state read. The cursor becomes the
+    latest event time (#676 D19), compared as parsed times because the events mix
+    `Z` and `+00:00`; None when no event time parses, so the next pass is a cutover.
     """
     state = ArcsState(replayed=True)
+    newest: datetime | None = None
 
     for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+        at = _parse_ts(event.get("ts_iso"))
+        if at is not None and (newest is None or at > newest):
+            newest = at
+            state.anchor_cursor_iso = event["ts_iso"]
         kind = event.get("event")
         arc_id = event.get("arc_id")
         if kind == "arc_opened" and isinstance(arc_id, str):
@@ -234,11 +292,10 @@ def _replay_from_log(log_path: Path) -> ArcsState:
             state.open[arc_id] = _arc_replace_members(arc, new_members)
         elif kind == "arc_closed" and isinstance(arc_id, str) and arc_id in state.open:
             arc = state.open.pop(arc_id)
-            # max_member_emotion_normalised and dominant_non_grief_emotion are NOT
-            # stored in the JSONL arc_closed event — they are populated by run_pass at
-            # close time and only live in arcs_state.json. Replayed recently_closed
-            # arcs carry the open-arc defaults (0.0 / None); grief breadcrumbs have
-            # already been written and are unaffected by replay.
+            # The event carries the weight the arc closed with, so the grief block still
+            # ranks a rebuilt arc. An open arc's weight is not in the log: the next
+            # pass recomputes it (#676 D9).
+            weight, dominant = _close_weight(event)
             closed = Arc(
                 id=arc.id,
                 state="closed",
@@ -252,8 +309,8 @@ def _replay_from_log(log_path: Path) -> ArcsState:
                 closed_at_iso=event.get("ts_iso"),
                 lived_age_at_close=float(event.get("lived_age_hours", 0.0)),
                 members=arc.members,
-                max_member_emotion_normalised=arc.max_member_emotion_normalised,
-                dominant_non_grief_emotion=arc.dominant_non_grief_emotion,
+                max_member_emotion_normalised=weight,
+                dominant_non_grief_emotion=dominant,
             )
             state.recently_closed.append(closed)
 

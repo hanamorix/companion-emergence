@@ -1,0 +1,365 @@
+"""The arcs pass takes felt-time moments: cutover, cursor, seeds, titles, weights, failure (#676: C1-C3, C8, C10-C13, C21, C22)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import brain.narrative_memory as nm
+from brain.memory.store import Memory, MemoryStore
+from brain.narrative_memory import run_pass
+from brain.narrative_memory.arc import Arc, ArcMember
+from brain.narrative_memory.state import (
+    LOG_FILENAME,
+    STATE_FILENAME,
+    ArcsState,
+    load_or_recover,
+    save_state,
+)
+
+_CURSOR = "2026-12-20T10:00:00.500000+00:00"
+_LATER = "2026-12-20T11:00:00.000000Z"
+
+
+@dataclass
+class _Moment:
+    label: str
+    seed_memory_ids: tuple[str, ...]
+    ts_iso: str = _LATER
+    type: str = "dream"
+    ref: str = "dreams.log.jsonl:1"
+    lived_age_hours: float = 7.0  # a moment's own age, which the pass must not stamp (D3)
+
+
+@dataclass
+class _FeltTime:
+    lived_age_hours: float | None = 500.0
+
+
+class _Bus:
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def publish(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+
+
+class _Nothing:
+    def weight(self, a: str, b: str) -> float:
+        return 0.0
+
+    def get(self, memory_id: str) -> None:
+        return None
+
+
+def _pass(persona: Path, moments: list[_Moment] | Callable = (), *, lived: float | None = 500.0, **over: Any) -> dict:
+    sweep = moments if callable(moments) else lambda _dir, _cursor: list(moments)
+    kwargs: dict[str, Any] = {
+        "event_bus": _Bus(), "anchor_sweep": sweep, "candidate_pool": lambda _dir, *, opened_at_iso: [],
+        "salience_score": lambda memory, *, ctx: 0.5, "is_exempt": lambda memory: False, "hebbian": _Nothing(),
+        "embeddings": _Nothing(), "felt_time_state": _FeltTime(lived),
+    }
+    return run_pass(persona, **{**kwargs, **over})
+
+
+def _events(persona: Path, kind: str) -> list[dict]:
+    log = persona / LOG_FILENAME
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    return [r for r in rows if r["event"] == kind]
+
+
+def _memory(persona: Path, **emotions: float) -> str:
+    store = MemoryStore(persona / "memories.db")
+    try:
+        memory = Memory.create_new(content="tea in the garden", memory_type="episodic", domain="us", emotions=emotions)
+        store.create(memory)
+        return memory.id
+    finally:
+        store.close()
+
+
+def _arc(arc_id: str, *members: str, title: str = "tea", age: float = 490.0, **over: Any) -> Arc:
+    opened = "2026-12-19T10:00:00+00:00"
+    arc = Arc(
+        id=arc_id, state="open", seed_anchor_type="dream", seed_anchor_ref=f"dreams.log.jsonl:{arc_id}",
+        seed_memory_ids=members, title=title, opened_at_iso=opened, lived_age_at_open=age, last_extended_at_iso=opened,
+        closed_at_iso=None, lived_age_at_close=None, members=tuple(ArcMember(m, opened, age, 0.0) for m in members),
+    )
+    return replace(arc, **over)
+
+
+@pytest.fixture
+def persona(tmp_path: Path) -> Path:
+    """A persona whose first pass already set the cursor."""
+    save_state(tmp_path, ArcsState(last_pass_ts_iso=_CURSOR, anchor_cursor_iso=_CURSOR))
+    return tmp_path
+
+
+def _hold(persona: Path, *arcs: Arc) -> None:
+    now = datetime.now(UTC).isoformat()
+    save_state(persona, ArcsState(open={a.id: a for a in arcs}, last_pass_ts_iso=now, anchor_cursor_iso=_CURSOR))
+
+
+def _open(persona: Path) -> list[Arc]:
+    return list(load_or_recover(persona).open.values())
+
+
+# --- the cursor ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lived", [500.0, None])
+def test_the_first_pass_only_sets_the_cursor(tmp_path: Path, lived: float | None) -> None:
+    result = _pass(tmp_path, [_Moment("old dream", ("m1",))], lived=lived)
+    assert _open(tmp_path) == [] and result["cursor"] == "cutover" and result["moments_taken"] == 0
+    assert load_or_recover(tmp_path).anchor_cursor_iso is not None
+
+    after = (datetime.now(UTC) + timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
+    result = _pass(tmp_path, [_Moment("old dream", ("m1",)), _Moment("new dream", ("m2",), ts_iso=after)])
+    assert [a.title for a in _open(tmp_path)] == ["new dream"]
+    assert (result["cursor"], result["moments_taken"]) == ("moved", 1)
+
+
+def test_moments_are_compared_with_the_cursor_as_times(persona: Path) -> None:
+    """In the cursor's own second: `10:00:00Z` sorts after `10:00:00.5+00:00` as text and is earlier."""
+    _pass(persona, [
+        _Moment("before", ("m1",), ts_iso="2026-12-20T10:00:00Z"), _Moment("at", ("m2",), ts_iso=_CURSOR),
+        _Moment("after", ("m3",), ts_iso="2026-12-20T10:00:00.600000Z"), _Moment("no time", ("m4",), ts_iso="soon"),
+    ])
+    assert [a.title for a in _open(persona)] == ["after"]
+
+
+def test_an_unreadable_cursor_is_a_cutover(persona: Path) -> None:
+    save_state(persona, ArcsState(last_pass_ts_iso=_CURSOR, anchor_cursor_iso="yesterday"))
+    assert _pass(persona, [_Moment("dream", ("m1",))])["cursor"] == "cutover"
+    assert _open(persona) == [] and load_or_recover(persona).anchor_cursor_iso > _LATER
+
+
+@pytest.mark.parametrize("unknown", [float("nan"), None])
+def test_an_unknown_lived_age_holds_the_moments_for_the_next_pass(persona: Path, unknown: float | None) -> None:
+    result = _pass(persona, [_Moment("dream", ("m1",))], lived=unknown)
+    state = load_or_recover(persona)
+    assert result["cursor"] == "held" and result["moments_taken"] == 0
+    assert state.open == {} and state.anchor_cursor_iso == _CURSOR and not state.replayed
+
+    _pass(persona, [_Moment("dream", ("m1",))])
+    assert [a.title for a in _open(persona)] == ["dream"]
+
+
+def test_the_cursor_is_the_time_just_before_the_logs_were_read(persona: Path) -> None:
+    read_at: list[str] = []
+
+    def sweep(_dir: Path, cursor: str) -> list[_Moment]:
+        assert cursor == _CURSOR
+        read_at.append(datetime.now(UTC).isoformat())
+        return []
+
+    before = datetime.now(UTC).isoformat()
+    _pass(persona, sweep)
+    assert before <= load_or_recover(persona).anchor_cursor_iso <= read_at[0]
+
+
+def test_a_moment_taken_twice_changes_nothing(persona: Path) -> None:
+    moment = _Moment("dream", ("m1", "m2"))
+    _pass(persona, [moment])
+    first = load_or_recover(persona)
+    first.anchor_cursor_iso = _CURSOR
+    save_state(persona, first)
+
+    result = _pass(persona, [moment])
+
+    (arc,) = _open(persona)
+    assert [m.memory_id for m in arc.members] == ["m1", "m2"]
+    assert (result["opened"], result["extended"]) == (0, 0) and len(_events(persona, "member_added")) == 2
+
+
+def test_an_unreadable_moment_log_fails_the_pass_before_it_saves(persona: Path) -> None:
+    before = (persona / STATE_FILENAME).read_bytes()
+
+    def sweep(_dir: Path, _cursor: str) -> list[_Moment]:
+        raise PermissionError("denied")
+
+    with pytest.raises(PermissionError):
+        _pass(persona, sweep)
+    assert (persona / STATE_FILENAME).read_bytes() == before
+
+
+# --- opening and extending ----------------------------------------------------------------------
+
+
+def test_an_arc_carries_the_lived_age_of_the_pass_that_opened_it(persona: Path) -> None:
+    _pass(persona, [_Moment("dream", ("m1", "m2"))], lived=321.5)
+    (arc,) = _open(persona)
+    assert arc.lived_age_at_open == 321.5 and [m.lived_age_at_join for m in arc.members] == [321.5, 321.5]
+    assert {e["lived_age_hours"] for k in ("arc_opened", "member_added") for e in _events(persona, k)} == {321.5}
+
+
+def test_which_arc_a_moment_joins(persona: Path) -> None:
+    long = "a lamp in the harbour window that nobody lit and nobody put out again"
+    cut = "a lamp in the harbour window that nobody lit and nobody put…"
+    _hold(persona, _arc("tea", "t1"), _arc("lamp", "l1", title=cut))
+    result = _pass(persona, [
+        _Moment("another label", ("t1", "t2")),  # shares a seed
+        _Moment(long, ("l2",)),  # its cut title is that arc's title
+        _Moment("tea", ("l1", "x1")),  # a seed in one arc, the title of the other: the seed wins
+        _Moment("tea", ()),  # names no memory
+        _Moment("", ("t2", "t3")),  # no label, but a seed in an open arc
+        _Moment(" \n ", ("z1",)),  # no label and no arc: nothing
+    ])
+    members = {a.id: [m.memory_id for m in a.members] for a in _open(persona)}
+    assert members == {"tea": ["t1", "t2", "t3"], "lamp": ["l1", "l2", "x1"]}
+    assert result["opened"] == 0 and result["extended"] == 4
+    assert (result["moments_taken"], result["moments_seedless"], result["moments_untitled"]) == (6, 1, 1)
+
+
+def test_moments_apply_in_time_order_and_titles_stay_unique(persona: Path) -> None:
+    result = _pass(persona, [
+        _Moment("tea", ("b",), ts_iso="2026-12-20T13:00:00Z"),
+        _Moment("tea", ("a",), ts_iso="2026-12-20T12:00:00+00:00"),
+        _Moment("rain", ("c",), ts_iso="2026-12-20T12:30:00Z"),
+    ])
+    assert [(a.title, [m.memory_id for m in a.members]) for a in _open(persona)] == [("tea", ["a", "b"]), ("rain", ["c"])]
+    assert (result["opened"], result["extended"]) == (2, 1)
+
+
+def test_only_a_new_member_keeps_a_stale_arc_open(persona: Path) -> None:
+    _memory(persona)
+    _hold(persona, _arc("quiet", "q1", age=400.0), _arc("fed", "f1", title="rain", age=400.0))
+    _pass(persona, [_Moment("x", ("q1",)), _Moment("y", ("f1", "f2"))])
+    assert [a.id for a in _open(persona)] == ["fed"]
+
+
+def test_the_event_and_the_arc_carry_the_cut_title(persona: Path) -> None:
+    _pass(persona, [_Moment("one\ntwo " * 40, ("m1",))])
+    (arc,), (event,) = _open(persona), _events(persona, "arc_opened")
+    assert arc.title == event["title"] and arc.title.startswith("one two one") and len(arc.title) <= 60
+
+
+# --- weight, closing and grief ------------------------------------------------------------------
+
+
+def test_an_open_arc_carries_its_strongest_feeling(persona: Path) -> None:
+    memory_id = _memory(persona, love=8.0, joy=3.0)
+    _pass(persona, [_Moment("dream", (memory_id, "never stored"))])
+    (arc,) = _open(persona)
+    assert (arc.max_member_emotion_normalised, arc.dominant_non_grief_emotion) == (0.8, ("love", 8.0))
+    store = MemoryStore(persona / "memories.db")
+    try:
+        assert store.get(memory_id, bump=False).recall_count == 0.0
+    finally:
+        store.close()
+
+
+def test_one_arc_whose_feelings_cannot_be_read_keeps_its_weight(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    good = _memory(persona, love=8.0)
+    _hold(
+        persona, _arc("bad", "b1", max_member_emotion_normalised=0.6, dominant_non_grief_emotion=("joy", 6.0)),
+        _arc("good", good, title="rain"), _arc("stale", "s1", title="snow", age=400.0),
+    )
+    real = nm._compute_arc_close_emotion_inputs
+
+    def compute(*, arc: Arc, **kwargs: Any) -> Any:
+        if arc.id == "bad":
+            raise RuntimeError("no feelings today")
+        return real(arc=arc, **kwargs)
+
+    monkeypatch.setattr(nm, "_compute_arc_close_emotion_inputs", compute)
+    assert _pass(persona)["closed"] == 1
+    assert {a.id: a.max_member_emotion_normalised for a in _open(persona)} == {"bad": 0.6, "good": 0.8}
+
+
+def _grief(persona: Path) -> list[str]:
+    store = MemoryStore(persona / "memories.db")
+    try:
+        return [m.metadata["grief_subtype"] for m in store.list_by_type("grief_event")]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("how", ["missing", "cannot open", "supervisor's failed"])
+def test_with_no_memory_store_nothing_closes_and_moments_are_still_taken(
+    persona: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    stale = _arc("stale", "s1", age=400.0, max_member_emotion_normalised=0.7)
+    _hold(persona, stale)
+    if how != "missing":
+        seed = _memory(persona, love=9.0)
+        _hold(persona, replace(stale, seed_memory_ids=(seed,), members=(replace(stale.members[0], memory_id=seed),)))
+    with monkeypatch.context() as patch:
+        if how == "cannot open":
+            def _down(*_args: Any, **_kwargs: Any) -> None:
+                raise OSError("disk")
+
+            patch.setattr("brain.memory.store.MemoryStore", _down)
+        over = {"store_available": False} if how == "supervisor's failed" else {}
+        result = _pass(persona, [_Moment("dream", ("m1",))], **over)
+    state = load_or_recover(persona)
+    assert (result["opened"], result["closed"], result["cursor"]) == (1, 0, "moved")
+    assert state.open["stale"].max_member_emotion_normalised == 0.7 and state.anchor_cursor_iso > _LATER
+
+    if how != "missing":
+        assert _pass(persona)["closed"] == 1 and _grief(persona) == ["arc_close"]
+
+
+@pytest.mark.no_base_failure(reason="pins closing and grief numbers this change must leave alone (#676 D12, D14)")
+def test_when_a_quiet_arc_closes_and_what_grieves(persona: Path) -> None:
+    five, four = _memory(persona, love=5.0), _memory(persona, love=4.0)
+    _hold(persona, _arc("five", five, age=100.0), _arc("four", four, title="rain", age=100.0))
+    assert _pass(persona, lived=171.9)["closed"] == 0
+    assert _pass(persona, lived=172.0)["closed"] == 2
+    assert [e["reason"] for e in _events(persona, "arc_closed")] == ["stale_72h"] * 2
+    assert _grief(persona) == ["arc_close"], "the arc at 5/10 grieves, the one at 4/10 does not"
+
+
+def test_checking_the_members_of_an_open_arc_is_not_a_recall(persona: Path) -> None:
+    from brain.forgetting import graveyard
+    from brain.forgetting.salience import SalienceInputs
+
+    memory_id = _memory(persona, love=8.0)
+    store = MemoryStore(persona / "memories.db")
+    try:
+        graveyard.append(
+            persona, memory=store.get(memory_id, bump=False), salience_at_drop=0.1, lived_age_hours=1.0, reason="test",
+            inputs=SalienceInputs(emotion=0.8, hebbian=0.0, recall=0.0, soul=0.0, freshness=0.0),
+        )
+        _hold(persona, _arc("a", memory_id))
+        _pass(persona)
+        assert store.get(memory_id, bump=False).recall_count == 0.0
+    finally:
+        store.close()
+
+
+# --- a pass that failed halfway -----------------------------------------------------------------
+
+
+def test_a_pass_that_failed_after_opening_an_arc_opens_it_once(persona: Path) -> None:
+    def explode(_dir: Path, *, opened_at_iso: str) -> list:
+        raise RuntimeError("the candidate sweep broke")
+
+    moment = _Moment("dream", ("m1",))
+    with pytest.raises(RuntimeError):
+        _pass(persona, [moment], candidate_pool=explode)
+    state = load_or_recover(persona)
+    assert state.replayed and [a.title for a in state.open.values()] == ["dream"]
+
+    _pass(persona, [moment])
+    assert [a.title for a in _open(persona)] == ["dream"] and len(_events(persona, "arc_opened")) == 1
+
+
+def test_a_pass_that_failed_after_closing_an_arc_grieves_it_once(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seed = _memory(persona, love=8.0)
+    _pass(persona, [_Moment("dream", (seed,))], lived=100.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(nm, "save_state", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            _pass(persona, lived=200.0)
+
+    state = load_or_recover(persona)
+    assert state.open == {}
+    assert [(a.max_member_emotion_normalised, a.dominant_non_grief_emotion) for a in state.recently_closed] == [(0.8, ("love", 8.0))]
+    assert _pass(persona, lived=300.0)["closed"] == 0 and _grief(persona) == ["arc_close"]

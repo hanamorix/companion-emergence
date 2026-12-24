@@ -1,0 +1,128 @@
+"""The moment cursor and the rebuild after a pass that failed halfway (#676: C4, C16, C21)."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+
+import pytest
+
+from brain.narrative_memory.arc import Arc, ArcMember
+from brain.narrative_memory.state import (
+    LOG_FILENAME,
+    RECENTLY_CLOSED_CAP,
+    STATE_FILENAME,
+    ArcsState,
+    append_event,
+    load_or_recover,
+    save_state,
+)
+
+_LATE = "2026-12-24T12:00:00+00:00"
+
+
+def _opened(arc_id: str, ts: str = "2026-12-20T10:00:00.000000Z", title: str = "tea") -> dict:
+    return {
+        "event": "arc_opened", "arc_id": arc_id, "seed_anchor_type": "dream", "seed_anchor_ref": f"dreams.log.jsonl:{arc_id}",
+        "seed_memory_ids": ["m1"], "title": title, "ts_iso": ts, "lived_age_hours": 5.0,
+    }
+
+
+def _closed(arc_id: str, ts: str = _LATE, **extra: object) -> dict:
+    return {"event": "arc_closed", "arc_id": arc_id, "title": "tea", "ts_iso": ts, "lived_age_hours": 9.0, "reason": "stale_72h", **extra}
+
+
+def _arc(arc_id: str) -> Arc:
+    opened = "2026-12-20T10:00:00.000000Z"
+    return Arc(
+        id=arc_id, state="open", seed_anchor_type="dream", seed_anchor_ref=f"dreams.log.jsonl:{arc_id}", seed_memory_ids=("m1",),
+        title="tea", opened_at_iso=opened, lived_age_at_open=5.0, last_extended_at_iso=opened, closed_at_iso=None,
+        lived_age_at_close=None, members=(ArcMember("m1", opened, 5.0, 0.0),), max_member_emotion_normalised=0.8,
+    )
+
+
+def test_the_cursor_round_trips_and_an_old_file_has_none(tmp_path: Path) -> None:
+    save_state(tmp_path, ArcsState(last_pass_ts_iso=_LATE, anchor_cursor_iso=_LATE))
+    assert json.loads((tmp_path / STATE_FILENAME).read_text(encoding="utf-8"))["anchor_cursor_iso"] == _LATE
+    assert load_or_recover(tmp_path).anchor_cursor_iso == _LATE
+    (tmp_path / STATE_FILENAME).write_text(json.dumps({"open": {}, "recently_closed": [], "last_pass_ts_iso": _LATE}), encoding="utf-8")
+    assert load_or_recover(tmp_path).anchor_cursor_iso is None
+    (tmp_path / STATE_FILENAME).write_text(
+        json.dumps({"open": {}, "recently_closed": [], "last_pass_ts_iso": _LATE, "anchor_cursor_iso": 7, "from_a_newer_brain": 1}),
+        encoding="utf-8",
+    )
+    assert load_or_recover(tmp_path).anchor_cursor_iso is None
+
+
+def test_the_state_gains_only_the_cursor() -> None:
+    assert {f.name for f in dataclasses.fields(ArcsState)} == {
+        "open", "recently_closed", "last_pass_ts_iso", "replayed", "anchor_cursor_iso",
+    }
+
+
+def test_a_rebuild_takes_the_latest_time_not_the_largest_text(tmp_path: Path) -> None:
+    """`...10:00:00Z` sorts after `...10:00:00.5+00:00` as text and is half a second earlier."""
+    append_event(tmp_path, _opened("a", ts="2026-12-20T10:00:00Z"))
+    append_event(tmp_path, _opened("b", ts="2026-12-20T10:00:00.500000+00:00"))
+    append_event(tmp_path, _opened("c", ts="not a time"))
+    state = load_or_recover(tmp_path)
+    assert state.replayed
+    assert state.anchor_cursor_iso == "2026-12-20T10:00:00.500000+00:00"
+
+
+@pytest.mark.no_base_failure(reason="an empty log already gave an empty state; pins that it carries no cursor, so the next pass is a cutover")
+@pytest.mark.parametrize("log", [None, ""])
+def test_no_log_means_no_cursor(tmp_path: Path, log: str | None) -> None:
+    if log is not None:
+        (tmp_path / LOG_FILENAME).write_text(log, encoding="utf-8")
+    assert getattr(load_or_recover(tmp_path), "anchor_cursor_iso", None) is None
+
+
+def test_an_arc_the_log_opened_and_the_state_lacks_is_rebuilt(tmp_path: Path) -> None:
+    """A pass that raised after `arc_opened`: the event carries the moment's time, older than the last saved pass."""
+    save_state(tmp_path, ArcsState(last_pass_ts_iso=_LATE))
+    append_event(tmp_path, _opened("a"))
+    state = load_or_recover(tmp_path)
+    assert state.replayed and set(state.open) == {"a"}
+
+
+def test_an_arc_the_log_closed_and_the_state_holds_open_is_rebuilt_closed(tmp_path: Path) -> None:
+    append_event(tmp_path, _opened("a"))
+    append_event(tmp_path, _closed("a", ts="2026-12-24T11:00:00+00:00"))
+    save_state(tmp_path, ArcsState(open={"a": _arc("a")}, last_pass_ts_iso=_LATE))
+    state = load_or_recover(tmp_path)
+    assert state.open == {} and [a.id for a in state.recently_closed] == ["a"]
+
+
+@pytest.mark.no_base_failure(reason="pins what must not rebuild: base compares times only, so it never rebuilt here either")
+def test_what_never_forces_a_rebuild(tmp_path: Path) -> None:
+    # closed arcs beyond the kept 20 are in the log only
+    for i in range(RECENTLY_CLOSED_CAP + 5):
+        append_event(tmp_path, _opened(f"old{i}"))
+        append_event(tmp_path, _closed(f"old{i}", ts="2026-12-21T10:00:00+00:00"))
+    append_event(tmp_path, _opened("a"))
+    # and `b` is open in the state while the log does not know it
+    save_state(tmp_path, ArcsState(open={"a": _arc("a"), "b": _arc("b")}, last_pass_ts_iso=_LATE))
+    state = load_or_recover(tmp_path)
+    assert not state.replayed and set(state.open) == {"a", "b"}
+    (tmp_path / LOG_FILENAME).write_text("", encoding="utf-8")
+    assert set(load_or_recover(tmp_path).open) == {"a", "b"}
+
+
+def test_a_rebuilt_closed_arc_keeps_its_weight(tmp_path: Path) -> None:
+    append_event(tmp_path, _opened("a"))
+    append_event(tmp_path, _closed("a", max_member_emotion_normalised=0.8, dominant_non_grief_emotion=["love", 8.0]))
+    append_event(tmp_path, _opened("b"))
+    append_event(tmp_path, _closed("b"))  # an event an older brain wrote
+    weights = {a.id: (a.max_member_emotion_normalised, a.dominant_non_grief_emotion) for a in load_or_recover(tmp_path).recently_closed}
+    assert weights == {"a": (0.8, ("love", 8.0)), "b": (0.0, None)}
+
+
+@pytest.mark.no_base_failure(reason="pins that the rebuild does not raise on a damaged weight; base ignored the keys")
+@pytest.mark.parametrize("dominant", ["love", ["love"], ["love", "much"], 3, {"love": 8}])
+def test_a_damaged_weight_on_a_close_event_is_dropped(tmp_path: Path, dominant: object) -> None:
+    append_event(tmp_path, _opened("a"))
+    append_event(tmp_path, _closed("a", max_member_emotion_normalised="big", dominant_non_grief_emotion=dominant))
+    (arc,) = load_or_recover(tmp_path).recently_closed
+    assert (arc.max_member_emotion_normalised, arc.dominant_non_grief_emotion) == (0.0, None)
