@@ -377,7 +377,7 @@ SCHEMAS: dict[str, dict] = {
                 },
                 "emotion": {
                     "type": "string",
-                    "description": "Optional emotion to filter by (e.g. 'grief', 'love', 'joy'). Boosts results carrying that emotion.",
+                    "description": "Optional emotion to filter by (e.g. 'grief', 'love', 'joy'). Only memories carrying that emotion are returned.",
                 },
                 "limit": {
                     "type": "integer",

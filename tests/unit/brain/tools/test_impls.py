@@ -139,32 +139,30 @@ def test_search_memories_no_hits_returns_empty(tmp_path: Path) -> None:
     assert "error" not in result
 
 
-def test_search_memories_emotion_filter_boosts_matches(tmp_path: Path) -> None:
-    """Memories with the target emotion appear first in results."""
+def test_search_memories_emotion_filter_returns_only_carrying_memories(tmp_path: Path) -> None:
+    """A memory without the asked emotion is not in the results at all (#343)."""
     from brain.tools.impls.search_memories import search_memories
 
     store = _make_store()
     hebbian = _make_hebbian()
-    # Two memories with same keyword; only one has "grief"
     _seed_memory(store, content="quiet morning memory", emotions={"joy": 8.0})
-    _seed_memory(store, content="quiet morning grief", emotions={"grief": 9.0})
+    grieving = _seed_memory(store, content="quiet morning grief", emotions={"grief": 9.0})
 
     result = search_memories(
         "quiet", emotion="grief", store=store, hebbian=hebbian, persona_dir=tmp_path
     )
 
-    # grief-tagged memory should come first
-    assert result["count"] > 0
-    first = result["memories"][0]
-    assert "grief" in first["emotions"]
+    assert [m["id"] for m in result["memories"]] == [grieving.id]
+    assert result["count"] == 1
+    assert result["emotion_filter"] == "grief"
 
 
-def test_search_memories_emotion_boost_names_a_non_finite_valued_emotion_without_a_drop_per_candidate(
+def test_search_memories_emotion_filter_keeps_a_non_finite_valued_emotion_without_a_drop_per_memory(
     tmp_path: Path, caplog
 ) -> None:
-    """A memory whose stored value for the asked emotion is NaN is still boosted, and the boost reads names only.
+    """A memory whose stored value for the asked emotion is NaN still carries it, and the filter reads names only.
 
-    Rendering the one returned memory reads its values and logs its own drop; the candidates outside `limit` log none.
+    Rendering the one returned memory reads its values and logs its own drop; the memories the filter leaves out log none.
     `create_new` drops non-finite values, so the memories are built the way a loaded row is.
     """
     import logging
@@ -174,10 +172,9 @@ def test_search_memories_emotion_boost_names_a_non_finite_valued_emotion_without
 
     store = _make_store()
     hebbian = _make_hebbian()
-    # order="age" makes every match a candidate and sorts newest first, so the boosted row is the oldest: only the boost
-    # can put it first, and the two newer candidates fall outside `limit`.
+    # order="age" sorts newest first, so the carrying row is the oldest: with `limit=1` only the filter can return it.
     now = datetime.now(UTC)
-    for row_id, emotion, age_days in (("a-other", "joy", 1), ("b-other", "calm", 2), ("c-boosted", "Grief", 3)):
+    for row_id, emotion, age_days in (("a-other", "joy", 1), ("b-other", "calm", 2), ("c-carrying", "Grief", 3)):
         store.create(
             Memory.from_stored_row(
                 id=row_id,
@@ -195,7 +192,7 @@ def test_search_memories_emotion_boost_names_a_non_finite_valued_emotion_without
             "quiet", emotion="grief", limit=1, order="age", store=store, hebbian=hebbian, persona_dir=tmp_path
         )
 
-    assert [m["id"] for m in result["memories"]] == ["c-boosted"]
+    assert [m["id"] for m in result["memories"]] == ["c-carrying"]
     assert len([r for r in caplog.records if "dropping emotion" in r.getMessage()]) == 1
 
 
@@ -212,27 +209,6 @@ def test_search_memories_limit_caps_results(tmp_path: Path) -> None:
 
     assert result["count"] <= 3
     assert len(result["memories"]) <= 3
-
-
-def test_search_memories_emotion_partition_uses_id_not_object_identity(tmp_path: Path) -> None:
-    """Emotion boosting must partition by memory id, not Python object identity.
-
-    If two Memory objects have the same id but differ on any field (e.g.
-    last_accessed_at updates between fetches), object-identity dedup would
-    include the same memory in both boosted and rest. The correct partition
-    checks m.id membership in a set.
-    """
-    from brain.tools.impls.search_memories import search_memories
-
-    store = _make_store()
-    hebbian = _make_hebbian()
-    _seed_memory(store, content="quiet morning grief memory", emotions={"grief": 9.0})
-
-    result = search_memories(
-        "quiet", emotion="grief", store=store, hebbian=hebbian, persona_dir=tmp_path
-    )
-
-    assert result["count"] == 1, "same memory must not appear twice via partition bug"
 
 
 def test_search_memories_multiword_query_matches_individual_tokens(tmp_path: Path) -> None:
