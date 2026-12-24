@@ -227,6 +227,13 @@ def test_moments_apply_in_time_order_and_titles_stay_unique(persona: Path) -> No
     assert (result["opened"], result["extended"]) == (2, 1)
 
 
+def test_a_moment_that_names_no_memory_does_not_keep_an_arc_of_its_title_open(persona: Path) -> None:
+    _memory(persona)
+    _hold(persona, _arc("stale", "s1", title="tea", age=400.0))
+    result = _pass(persona, [_Moment("tea", ())])
+    assert (result["closed"], result["moments_seedless"], _open(persona)) == (1, 1, [])
+
+
 def test_only_a_new_member_keeps_a_stale_arc_open(persona: Path) -> None:
     _memory(persona)
     _hold(persona, _arc("quiet", "q1", age=400.0), _arc("fed", "f1", title="rain", age=400.0))

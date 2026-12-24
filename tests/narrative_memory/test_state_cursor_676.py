@@ -126,3 +126,11 @@ def test_a_damaged_weight_on_a_close_event_is_dropped(tmp_path: Path, dominant: 
     append_event(tmp_path, _closed("a", max_member_emotion_normalised="big", dominant_non_grief_emotion=dominant))
     (arc,) = load_or_recover(tmp_path).recently_closed
     assert (arc.max_member_emotion_normalised, arc.dominant_non_grief_emotion) == (0.0, None)
+
+
+def test_a_field_a_newer_brain_added_does_not_lose_the_state(tmp_path: Path) -> None:
+    save_state(tmp_path, ArcsState(open={"a": _arc("a")}, last_pass_ts_iso=_LATE, anchor_cursor_iso=_LATE))
+    raw = json.loads((tmp_path / STATE_FILENAME).read_text(encoding="utf-8"))
+    (tmp_path / STATE_FILENAME).write_text(json.dumps({**raw, "from_a_newer_brain": 1}), encoding="utf-8")
+    loaded = load_or_recover(tmp_path)
+    assert (list(loaded.open), loaded.anchor_cursor_iso, loaded.replayed) == (["a"], _LATE, False)
