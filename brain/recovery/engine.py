@@ -188,7 +188,7 @@ def _leave_out_deleted(persona_dir: Path, plan: RestorePlan, tally: RowTally | N
     for lines in (forgotten(), removed_lines(persona_dir)):
         try:
             for mid, when in lines:
-                if mid in plan.missing:
+                if isinstance(mid, str) and mid in plan.missing:
                     try:
                         at = _coerce_utc(when)
                     except (ValueError, TypeError):
@@ -378,7 +378,9 @@ def add_back(persona_dir: Path, name: str) -> str:
 
     Accepted edges (P4): after a replay that could not run, a memory forgotten since the restore comes back, because the kept
     file still holds it (#838 6.5, S26, B47 Q4); the owner chose "Add only" knowing that, and it can fade again. A memory whose
-    id the fault changed is added under the changed one, so it is there twice until the dedup sweep merges it."""
+    id the fault changed is added under the changed one, so it is there twice until the dedup sweep merges it. The links are
+    added whether or not the comparison counted them, so one from a ``hebbian.db`` that did not pass the look, a weakened-away
+    one of an older file included, can come back."""
     if look_add_back(persona_dir, name, {}) is None:
         return ""
     compared = question_notice.read(persona_dir)["files"].get(name, {}).get("compared") is not None

@@ -111,7 +111,11 @@ def read_source_memories(
             rows = []
         else:
             before = len(unread)
-            rows = _readable_rows(conn, "memories", "*", unread, comparing)
+            # A comparison reads only the columns it takes and the last access: the embeddings would fill the memory for
+            # nothing.
+            if comparing:
+                info = {k: v for k, v in info.items() if k in _ADDED or k == "last_accessed_at"}
+            rows = _readable_rows(conn, "memories", ", ".join(info) if comparing else "*", unread, comparing)
             if unread[before:] and not rows:  # ``unread`` can already hold the link reader's faults
                 raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
     finally:

@@ -689,16 +689,16 @@ def _with_an_older_links_file(persona: Path, mids: dict) -> None:
 
 
 @pytest.mark.parametrize(
-    ("life", "links_counted"),
+    ("life", "sure"),
     [
-        (_with_an_older_memories_file, True),
+        (_with_an_older_memories_file, False),  # its counter is behind: it cannot be told apart from a cut -wal
         (_with_an_older_page, True),
         (_with_ordinary_deletions, True),
         (_with_a_changed_id, True),
         (_with_an_older_links_file, False),
     ],
 )
-def test_a_healthy_life_is_offered_nothing(persona, starts, _no_real_stop, life, links_counted):
+def test_a_healthy_life_is_offered_nothing(persona, starts, _no_real_stop, life, sure):
     mids = {content: _new(persona, content) for content in ("old", "second", "third")}
     _link(persona, mids["old"], mids["second"])
     with closing(MemoryStore(persona / "memories.db")) as store:
@@ -710,8 +710,28 @@ def test_a_healthy_life_is_offered_nothing(persona, starts, _no_real_stop, life,
 
     assert _note(persona) is None and not _offers(persona)
     row = _memory_rows_row(persona)
-    assert ("only the replaced file holds 0 memories and 0 links" in row) is links_counted
-    assert ("cannot be told" in row) is not links_counted
+    assert ("only the replaced file holds 0 memories and 0 links" in row) is sure
+    assert ("cannot be told" in row) is not sure
+
+
+def test_a_cut_write_ahead_log_is_not_counted_as_nothing(persona, starts, _no_real_stop):
+    """The ``-wal`` holds a write made after the copy and its header is damaged: SQLite drops it without a word."""
+    _remember(persona, "old")
+    _copy(persona)
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new(content="in the wal", memory_type="event", domain="d"))
+        main = (persona / "memories.db").read_bytes()
+        wal = (persona / "memories.db-wal").read_bytes()
+    (persona / "memories.db").write_bytes(main)
+    (persona / "memories.db-wal").write_bytes(bytes(32) + wal[32:])
+    (persona / "memories.db-shm").unlink(missing_ok=True)
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert "in the wal" in _ids(persona), "the replay has it"
+    assert "it cannot be told whether unrecorded changes are lost with it" in _memory_rows_row(persona)
+    assert not _offers(persona)
 
 
 def _page_of_zeros(persona: Path, monkeypatch) -> None:

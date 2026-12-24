@@ -1377,9 +1377,10 @@ def _database_counter(conn: sqlite3.Connection) -> int:
     return 0 if row is None else row[0]
 
 
-def stored_counter(path: str | Path) -> int:
-    """The counter held in a database file, read with no write (the copy job records it for each copy of the pair)."""
-    with closing(open_copy_source(path)) as conn:
+def stored_counter(path: str | Path, uri_options: str = "") -> int:
+    """The counter held in a database file, read with no write (the copy job records it for each copy of the pair).
+    ``uri_options``: as `open_copy_source`'s."""
+    with closing(open_copy_source(path, uri_options)) as conn:
         return _database_counter(conn)
 
 

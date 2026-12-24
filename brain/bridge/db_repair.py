@@ -223,13 +223,20 @@ class _HeldOffer:
         that found something, or is sure, is kept for this process's later attempts, which can find the repair's own copy in
         place. ``begun`` (the note said so before this attempt): then "nothing" is not told as sure, for the same reason.
 
-        Accepted edge (P4): a process killed after it had found something, before its rows, leaves a new one, which says that
-        it cannot be told when it finds nothing itself."""
+        A ``memories.db`` in place whose counter is behind the replayed one does not show all it held: SQLite drops a damaged
+        ``-wal`` from the fault on without a word. Then it cannot be told either (an older file put back by hand reads the same).
+
+        Accepted edges (P4): a part of the ``-wal`` that held only writes with no record moves no counter and is not noticed, so
+        the row counts nothing of it; a process killed after it had found something, before its rows, leaves a new one, which
+        says that it cannot be told when it finds nothing itself."""
         if self._found is not None:
             return self._found
         links = temps[1] if _passes_the_look(self._persona_dir / PAIR_DATABASES[1]) else None
+        there = _counter_left_as_it_is(self._persona_dir / PAIR_DATABASES[0])
+        finished = _counter_left_as_it_is(temps[0])
         found = recovery.compare_with_copy(self._persona_dir, temps[0], links)
-        if begun and not (found.memories or found.links):
+        behind = there is not None and finished is not None and there < finished
+        if behind or (begun and not (found.memories or found.links)):
             found = found._replace(unsure=True)
         if found.memories or found.links or not found.unsure:
             self._found = found
@@ -975,6 +982,16 @@ def _passes_the_look(db: Path) -> bool:
     except Exception as exc:  # noqa: BLE001 - a comparison that fails never stops the repair
         logger.warning("repair: %s could not be looked at (%s)", db.name, exc)
         return False
+
+
+def _counter_left_as_it_is(db: Path) -> int | None:
+    """``db``'s counter, read so that no file is made or changed beside it (the swap refuses a ``-wal`` beside a temp file);
+    None when it cannot be read."""
+    try:
+        counter = stored_counter(db, untouched_uri_options(db))
+    except (OSError, *integrity_retry.DATABASE_FAULTS):
+        return None
+    return counter if type(counter) is int else None
 
 
 def _found_words(found: recovery.Found) -> str:
