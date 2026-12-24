@@ -387,6 +387,32 @@ _PARITY = [
     for state in ("missing", "unreadable")
     if not (state == "missing" and name.endswith((".db", ".jsonl")))
 ]
+# rows with the file missing where a dry run already did what the real one does: no backup stood in for it, or the backup held the default
+_MISSING_AS_BEFORE = {
+    "dream": ["persona_config.json", "emotion_vocabulary.json", "state/emotion_state.json"],
+    "reflex": [
+        "persona_config.json", "emotion_vocabulary.json", "bridge.json", "reflex_arcs.json", "reflex_log.json", "state/emotion_state.json",
+    ],
+    "research": [
+        "persona_config.json", "emotion_vocabulary.json", "heartbeat_config.json", "interests.json", "research_log.json",
+        "user_preferences.json",
+    ],
+    "backfill": [
+        "persona_config.json", "extraction_chunked_since.json", "active_conversations/sess1.cursor",
+        "active_conversations/sess1.rolled_to", "../../tunables.toml",
+    ],
+}
+_PARITY_ROWS = [
+    pytest.param(
+        mode,
+        name,
+        state,
+        marks=[pytest.mark.no_base_failure(reason="a missing file here read the same before B70")]
+        if state == "missing" and name in _MISSING_AS_BEFORE.get(mode, ())
+        else [],
+    )
+    for mode, name, state in _PARITY
+]
 
 
 def _conversation(persona: Path) -> None:
@@ -418,7 +444,7 @@ def _listing_but_logs(home: Path) -> list:
 
 @pytest.mark.large_grid(reason="B70 asks every file of every dry-run mode, missing and unreadable: each is read by its own loader", ids=len(_PARITY))
 @pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="chmod 000 does not stop this user's reads")
-@pytest.mark.parametrize(("mode", "name", "state"), _PARITY)
+@pytest.mark.parametrize(("mode", "name", "state"), _PARITY_ROWS)
 def test_a_dry_run_does_what_the_real_run_does_with_a_file_that_is_not_damaged(
     mode: str, name: str, state: str, persona: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
