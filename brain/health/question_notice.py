@@ -188,8 +188,8 @@ def add_info(folder: Path, name: str, why: str, *, repaired: bool = False, found
 def tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
     """Keep the information notice about the hand-written file ``name`` as long as its damage lasts, ``why`` being the words
     (#838 3.10, 6.5): shown until the user closes it, then not again before the next start (the entry's "no" becomes "ask"
-    there). ``why`` None: the file is sound or gone, and both entries go. The same words are not written again; a dry run writes
-    nothing."""
+    there). ``why`` None: the file is sound or gone, and both entries go. What a repair told of the file stays. The same words
+    are not written again; a dry run writes nothing."""
     if _muted.get() or (why is None and name not in read(persona_dir)["files"]):
         return  # nothing to take back: no lock, nothing written
 
@@ -197,7 +197,7 @@ def tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
         entry = data["files"].get(name)
         if entry is not None and entry.get("question") != HAND_WRITTEN:
             return  # the file is in the notice for another problem
-        others = [other for other in data["info"] if other.get("file") != name]
+        others = [other for other in data["info"] if other.get("file") != name or other.get("repaired")]
         if why is None:
             if entry is not None:
                 del data["files"][name]

@@ -105,7 +105,9 @@ def _offer_words(persona_dir: Path, name: str) -> str | None:
         text, removed, gaps = salvage(read_bytes_stat(path)[0])
     except FileNotFoundError:
         return None
-    # an empty voicecraft.md is sound: nothing is left to salvage only where a byte was removed or an empty file is damage
+    # No question when no byte was removed and the file is either readable or allowed to be empty (voicecraft.md). Accepted
+    # edge (#838 3.10): a text saved in another encoding comes out full of markers; the question gives the count first, and
+    # the old file is kept.
     if not removed and (text is not None or not _default(persona_dir, name)):
         return None
     if text is None:

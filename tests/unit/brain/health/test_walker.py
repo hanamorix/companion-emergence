@@ -186,11 +186,34 @@ def test_the_notice_about_a_linked_voicecraft_stays_closed_until_a_start_and_goe
     assert shown() == [] and "voicecraft.md" not in question_notice.read(persona)["files"]
 
 
-def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(tmp_path, monkeypatch) -> None:
+def test_a_linked_voicecraft_put_back_from_its_backup_keeps_that_news_and_loses_the_box(tmp_path, requires_symlinks) -> None:
+    persona = _bob(tmp_path)
+    craft, outside = persona / "voicecraft.md", tmp_path / "outside.md"
+    outside.write_bytes(b"caf\xe9")
+    craft.symlink_to(outside)
+    walk_persona(persona)
+    (persona / "voicecraft.md.bak1").write_bytes(b"mine")
+
+    walk_persona(persona)
+
+    assert "put back from its backup" in _told(persona)["voicecraft.md"]
+    assert len(question_notice.read(persona)["info"]) == 1 and question_notice.read(persona)["files"] == {}
+    assert outside.read_bytes() == b"caf\xe9"
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
+def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(
+    tmp_path, monkeypatch, request, linked
+) -> None:
     persona = tmp_path / "personas" / "bob"
     persona.mkdir(parents=True)
     craft = persona / "voicecraft.md"
-    craft.write_bytes(b"caf\xe9")
+    if linked:
+        request.getfixturevalue("requires_symlinks")
+        (tmp_path / "outside.md").write_bytes(b"caf\xe9")
+        craft.symlink_to(tmp_path / "outside.md")
+    else:
+        craft.write_bytes(b"caf\xe9")
     walk_persona(persona)
 
     real = io.open
@@ -279,11 +302,20 @@ def test_both_hand_written_files_damaged_at_once_get_the_question_and_the_notice
     assert list(_told(persona)) == ["d_mode.json"]
 
 
-@pytest.mark.parametrize("first", ["start", "walk"])
 @pytest.mark.parametrize("state", ["ask", "no"])
-@pytest.mark.parametrize("name, damaged", [("voicecraft.md", b"caf\xe9"), ("d_mode.json", b"[1]")])
+@pytest.mark.parametrize(
+    "name, damaged, first",
+    [
+        ("voicecraft.md", b"caf\xe9", "start"),
+        ("voicecraft.md", b"caf\xe9", "walk"),
+        ("d_mode.json", b"[1]", "start"),
+        ("d_mode.json", b"[1]", "walk"),
+        ("d_mode.json", b"[1]", "reflection"),
+    ],
+    ids=["voicecraft-start", "voicecraft-walk", "d_mode-start", "d_mode-walk", "d_mode-reflection"],
+)
 def test_an_entry_of_the_version_before_keeps_no_question_out_and_takes_no_notice_with_it(
-    tmp_path, name, damaged, state, first
+    tmp_path, name, damaged, first, state
 ) -> None:
     persona = _bob(tmp_path)
     (persona / name).write_bytes(damaged)
@@ -300,8 +332,10 @@ def test_an_entry_of_the_version_before_keeps_no_question_out_and_takes_no_notic
 
     if first == "start":
         run_unreadable_pass(persona, at_start=True)
-    else:
+    elif first == "walk":
         walk_persona(persona)
+    else:
+        load_d_mode(persona)
     walk_persona(persona)
 
     notice = question_notice.read(persona)

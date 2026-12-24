@@ -51,12 +51,6 @@ def read_d_mode(persona_dir: Path) -> JsonRead:
     Accepted edge (#838 3.10): a damaged file that is a link becomes a plain file, as the other settings files do; what it
     pointed at is not touched."""
     path = persona_dir / "d_mode.json"
-    # An entry that only told of the damage (an earlier version's) goes before the read, so that it cannot take the new notice
-    # with it, nor keep an unreadable file from being listed.
-    try:
-        question_notice.tell_while_damaged(persona_dir, path.name, None)
-    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the next read tries again
-        logger.warning("could not clear the notice about %s (%s)", path, exc)
     res = read_json_result(path, default=lambda: {"mode": "stateless"}, expect=dict, recover=Recovery.HEAL, persona_dir=persona_dir)  # json-io: ok -- 3.10
     if res.anomaly is not None:
         kept = res.anomaly.quarantine_path

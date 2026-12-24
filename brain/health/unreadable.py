@@ -23,7 +23,7 @@ write or the gate run that meets the fault moves the file straight into ``damage
 behind it (:func:`move_queue_aside`), and goes on with a fresh one. The queue's own code takes it in from there once it reads;
 one that still cannot be read after 14 days is deleted by the clean-up (owner S159).
 
-Beside the replace offer, the notice holds the offers of ``voice.md``, the add-back and the new link key (6.5): the finder
+Beside the replace offer, the notice holds the offers of ``voice.md`` and ``voicecraft.md``, the add-back and the new link key (6.5): the finder
 makes each one, and the looks and the answers go through ``OFFERS`` here.
 
 A path in no list is left as it is and reported. The lists are 2.4's placements; ``CLASS_C`` is apart from ``RESTORE`` only because

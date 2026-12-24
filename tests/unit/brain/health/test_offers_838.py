@@ -112,8 +112,16 @@ def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, name, dam
     assert (name, "json_parse_error", "voice_answered") in _rows(persona)
 
 
-@pytest.mark.parametrize("name", ["voice.md", "voicecraft.md"])
-@pytest.mark.parametrize("change", ["repaired-by-hand", "removed"])
+@pytest.mark.parametrize(
+    "name, change",
+    [
+        ("voice.md", "repaired-by-hand"),
+        ("voice.md", "removed"),
+        ("voicecraft.md", "repaired-by-hand"),
+        ("voicecraft.md", "removed"),
+        ("voicecraft.md", "emptied"),
+    ],
+)
 def test_a_voice_offer_whose_problem_is_gone_leaves_and_its_yes_changes_nothing(persona, name, change):
     path = persona / name
     path.write_bytes(b"x\x00")
@@ -121,13 +129,13 @@ def test_a_voice_offer_whose_problem_is_gone_leaves_and_its_yes_changes_nothing(
     if change == "removed":
         path.unlink()
     else:
-        path.write_bytes(b"mine")
+        path.write_bytes(b"" if change == "emptied" else b"mine")
 
     _press(persona, "voice", "yes", name)
     unreadable.run_unreadable_pass(persona)
 
     assert _files(persona) == {} and not _kept_voice(persona, name)
-    assert not path.exists() or path.read_bytes() == b"mine"
+    assert not path.exists() or path.read_bytes() == (b"" if change == "emptied" else b"mine")
 
 
 def test_a_linked_voice_is_not_asked_about(persona, tmp_path, requires_symlinks):

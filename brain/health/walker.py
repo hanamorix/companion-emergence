@@ -57,7 +57,8 @@ def read_hand_written(persona_dir: Path, name: str) -> BrainAnomaly | None:
     linked = name == _VOICECRAFT and is_link(path)
     if not linked:
         # An entry that only told of the damage goes before the read: it would keep the question out, and an unreadable file
-        # from being listed. It does nothing to any other entry.
+        # from being listed. It does nothing to any other entry. Accepted edge (#838 B38): should a repair's notice then fail
+        # to be written, the old box is gone too; the log row and the kept copy tell of it.
         _tell_while_damaged(persona_dir, name, None)
     anomaly = None
     if stat_path(path) is not None:  # optional; the text read would create a missing voicecraft.md
