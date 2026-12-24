@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from brain.health.json_io import iter_jsonl
 from brain.initiate.schemas import AuditRow
 from brain.soul.store import SoulStore, VoiceEvolution
 
@@ -33,6 +34,39 @@ def why_not_open(row: AuditRow) -> str | None:
     if row.decision not in ("send_notify", "send_quiet"):
         return NEVER_SHOWN
     return ALREADY_REJECTED if "dismissed" in _states(row) else None
+
+
+def waiting_proposals(persona_dir: Path) -> list[dict[str, str | None]]:
+    """The proposals that were shown and not answered, oldest first, with the event's fields, for an app that has just
+    started (#925). Only reads. An answer can be recorded only in the active audit log, so the yearly archives are left out."""
+    rows = []
+    for raw in iter_jsonl(persona_dir / "initiate_audit.jsonl"):
+        if raw.get("kind") != "voice_edit_proposal":
+            continue
+        try:
+            row = AuditRow.from_dict(raw)
+        except (KeyError, TypeError):
+            continue
+        if why_not_open(row) is None and "replied_explicit" not in _states(row):
+            rows.append(row)
+    if not rows:
+        return []
+    voice_path = persona_dir / "voice.md"
+    voice = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+    waiting = []
+    for row in rows:
+        old_text, new_text = proposed_texts(row)
+        waiting.append(
+            {
+                "audit_id": row.audit_id,
+                "body": row.tone_rendered,
+                "diff": row.diff,
+                "old_text": old_text,
+                "new_text": new_text,
+                "cannot_apply": why_not_applicable(row, voice),
+            }
+        )
+    return waiting
 
 
 def _states(row: AuditRow) -> set[str | None]:

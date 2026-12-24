@@ -99,6 +99,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         "soul_highlight": soul_highlight,
         "soul_strongest": soul_strongest,
         "pending_writes": _build_pending_writes(persona_dir),
+        # #925: the voice edits shown and not answered, with the fields of their event, so a reload of the app keeps them.
+        "voice_edits_waiting": _build_voice_edits_waiting(persona_dir),
         "connection": connection,
         "mode": "live",
         "recovering": _is_recovering(persona_dir),
@@ -306,6 +308,17 @@ def _felt_time_recovered(persona_dir: Path) -> bool:
         return bool(json.loads(state_file.read_text(encoding="utf-8")).get("replayed", False))
     except Exception:  # noqa: BLE001
         return _flag_failed("felt_time_recovered")
+
+
+def _build_voice_edits_waiting(persona_dir: Path) -> list[dict]:
+    """`voice_edit.waiting_proposals`, or [] with a throttled warning when it can't be read."""
+    try:
+        from brain.initiate.voice_edit import waiting_proposals
+
+        return waiting_proposals(persona_dir)
+    except Exception:  # noqa: BLE001
+        warn_throttled(logger, "persona_state:voice_edits_waiting", "persona_state: voice_edits_waiting read failed")
+        return []
 
 
 def _build_pending_writes(persona_dir: Path) -> list[dict]:

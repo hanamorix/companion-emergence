@@ -200,6 +200,9 @@ export interface PersonaState {
    *  Optional so older bridge builds without the field parse — falls through
    *  to undefined and the UI treats it as an empty list. */
   pending_writes?: PendingWrite[];
+  /** The voice edits that were shown and not answered, oldest first (#925). The event that brings one comes once; these keep
+   *  it through a reload. Optional so older bridge builds without the field degrade to none. */
+  voice_edits_waiting?: VoiceEditWaiting[];
   /** Gated background jobs and/or the heartbeat currently running in the
    *  bridge process (ram-spike-fix INC-11), ordered LONGEST-RUNNING FIRST
    *  by the bridge; [] when none are. Optional so older bridge builds
@@ -258,6 +261,17 @@ export interface BackgroundJob {
    *  server-side from `time.monotonic()`; not wall-clock, don't format it
    *  as a timestamp. */
   running_for_seconds: number;
+}
+
+/** One of `PersonaState.voice_edits_waiting`: the fields its `initiate_delivered` event had. */
+export interface VoiceEditWaiting {
+  audit_id: string;
+  body: string;
+  diff: string | null;
+  old_text: string;
+  new_text: string | null;
+  /** Why Accept would be refused now, or null. */
+  cannot_apply: string | null;
 }
 
 export interface PendingWrite {

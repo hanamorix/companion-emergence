@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
-from brain.bridge import events
+from brain.bridge import events, shutdown_progress
 from brain.bridge.server import build_app
 from brain.initiate.audit import append_audit_row, iter_initiate_audit_full
 from brain.initiate.review import run_initiate_review_tick
@@ -306,13 +306,13 @@ def test_the_users_own_words_are_not_put_in_twice_after_a_crash(
     assert _voice(persona) == _VOICE.replace("two", "two\nmy line")
 
 
-def _seed_old_row(persona: Path, diff: str) -> str:
+def _seed_old_row(persona: Path, diff: str, audit_id: str = "ia_old", kind: Any = "voice_edit_proposal") -> str:
     """An audit row as brains before #907 wrote it: the diff and nothing else about the edit."""
     row = AuditRow(
-        audit_id="ia_old",
+        audit_id=audit_id,
         candidate_id="ic_old",
         ts="2026-05-11T14:47:09+00:00",
-        kind="voice_edit_proposal",
+        kind=kind,
         subject="an edit",
         tone_rendered="an edit",
         decision="send_quiet",
@@ -439,3 +439,63 @@ def test_a_sent_edit_without_a_delivery_record_can_be_accepted(persona: Path) ->
     r = _accept(persona, audit_id)
     assert r.status_code == 200, r.text
     assert _voice(persona) == _VOICE.replace("two", "TWO")
+
+
+def _waiting(persona: Path) -> list[dict[str, Any]]:
+    """The proposals a freshly started bridge gives a freshly opened app (#925)."""
+    shutdown_progress.reset_for_tests()  # the bridge stopped before this one was another process
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        r = client.get("/persona/state")
+    assert r.status_code == 200, r.text
+    return r.json()["voice_edits_waiting"]
+
+
+def test_an_unanswered_edit_is_given_to_the_app_again_as_it_was_shown(persona: Path) -> None:
+    """#925: the same fields with the same values as the event, however often the app asks, and asking writes nothing."""
+    event = _propose(persona, diff="- one\n+ ONE", old_text="one", new_text="ONE")
+    before = _recorded(persona)
+    shown = {k: event[k] for k in ("audit_id", "body", "diff", "old_text", "new_text", "cannot_apply")}
+    assert _waiting(persona) == [shown]
+    assert _waiting(persona) == [shown]
+    assert _recorded(persona) == before
+
+
+def test_only_unanswered_edits_wait_the_oldest_first(persona: Path) -> None:
+    """A state that is no answer, `read`, leaves an edit waiting. A reach-out message is not an edit."""
+    ids = [_propose(persona, diff="", old_text=t, new_text=t.upper())["audit_id"] for t in ("one", "two", "start", "end")]
+    _review(persona, '{"decision": "hold", "reasoning": "not now"}', diff="", old_text="one", new_text="1")
+    message = _seed_old_row(persona, "", audit_id="ia_message", kind="message")
+    assert [w["audit_id"] for w in _waiting(persona)] == ids
+    assert message not in ids
+
+    assert _accept(persona, ids[0]).status_code == 200
+    assert _reject(persona, ids[2]).status_code == 200
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        for audit_id in (ids[1], ids[2]):
+            client.post("/initiate/state", json={"audit_id": audit_id, "new_state": "read"})
+    assert [w["audit_id"] for w in _waiting(persona)] == [ids[1], ids[3]]
+
+
+def test_a_waiting_edit_that_no_longer_fits_the_file_comes_with_the_reason(persona: Path) -> None:
+    event = _propose(persona, diff="", old_text="one", new_text="ONE")
+    (persona / "voice.md").write_text("start\nend\n", encoding="utf-8")
+    [waiting] = _waiting(persona)
+    assert (waiting["old_text"], waiting["cannot_apply"]) == ("one", _NOT_FOUND)
+    assert _accept(persona, event["audit_id"]).json()["detail"] == _NOT_FOUND
+
+
+def test_a_waiting_edit_from_before_the_two_texts_is_read_from_its_diff(persona: Path) -> None:
+    """And a row that can't be read doesn't hide the ones after it."""
+    with (persona / "initiate_audit.jsonl").open("w", encoding="utf-8") as f:
+        f.write('{"kind": "voice_edit_proposal", "audit_id": "ia_broken"}\n')
+    _seed_old_row(persona, "- one\n- two\n+ ONE")
+    [waiting] = _waiting(persona)
+    assert (waiting["audit_id"], waiting["old_text"], waiting["new_text"], waiting["cannot_apply"]) == (
+        "ia_old", "one\ntwo", "ONE", None,
+    )
+
+
+def test_a_voice_file_that_cannot_be_read_does_not_take_the_state_down(persona: Path) -> None:
+    _propose(persona, diff="", old_text="one", new_text="ONE")
+    (persona / "voice.md").write_bytes(b"\xff\xfe\xff")
+    assert _waiting(persona) == []
