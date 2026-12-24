@@ -21,6 +21,16 @@ describe("ExternalLink", () => {
     expect(screen.getByText("https://example.com/page?x=1")).toBeVisible();
   });
 
+  // jsdom has no layout: this only pins the styles that were measured in a real browser. Without the first two a
+  // long address widens the main window's chat column and pushes the avatar aside.
+  it("keeps a long address from resizing what holds it", () => {
+    render(<ExternalLink href="https://example.com/long">Open the page</ExternalLink>);
+
+    const address = screen.getByText("https://example.com/long");
+    expect(address.parentElement).toHaveStyle({ width: "0px", minWidth: "100%" });
+    expect(address).toHaveStyle({ maxHeight: "3.75em", overflowY: "auto" });
+  });
+
   // A link written by hand has no address text, so a refused or failed open would leave the user stuck.
   it("is the only way the app links to a web page", () => {
     const offenders = readdirSync(SRC_ROOT, { recursive: true, encoding: "utf-8" })
