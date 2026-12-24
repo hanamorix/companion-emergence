@@ -53,8 +53,8 @@ from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
-# The old year stays in the active log this long into January. Felt time and the arcs read only that log, some hours after
-# a row is written, or days when the computer was off over New Year (#954).
+# The old year stays in the active log this long into January. Felt time reads only that log, some time after a row is
+# written, or days when the computer was off over New Year (#954).
 _YEAR_END_GRACE = timedelta(days=7)
 
 
