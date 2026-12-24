@@ -26,6 +26,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { errString } from "../../lib/errString";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { BrainUpdateRow } from "./BrainUpdateRow";
+import { ExternalLink } from "../ExternalLink";
 
 const RELEASES_URL = "https://github.com/hanamorix/companion-emergence/releases";
 
@@ -626,17 +627,7 @@ function UpdateSection({
             >
               Auto-update is only available for the AppImage build.
             </div>
-            <a
-              href={RELEASES_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{
-                fontSize: 11,
-                color: "var(--accent)",
-              }}
-            >
-              Visit releases page
-            </a>
+            <ExternalLink href={RELEASES_URL}>Visit releases page</ExternalLink>
           </>
         ) : (
           <button

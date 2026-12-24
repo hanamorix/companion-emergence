@@ -9,6 +9,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
+import capability from "../../../src-tauri/capabilities/default.json";
 
 // ── mocks ──────────────────────────────────────────────────────────
 
@@ -388,6 +389,12 @@ describe("ConnectionPanel — install shape gating (Phase 2)", () => {
       expect(screen.getByRole("link", { name: /releases page/i })).toBeInTheDocument();
     });
     expect(screen.queryByRole("button", { name: /download/i })).not.toBeInTheDocument();
+
+    // The address is readable without a browser, and the app is allowed to open exactly this one.
+    const { href } = screen.getByRole<HTMLAnchorElement>("link", { name: /releases page/i });
+    expect(screen.getByText(href)).toBeVisible();
+    const allowed = capability.permissions.flatMap((p) => (typeof p === "string" ? [] : p.allow.map((a) => a.url)));
+    expect(allowed).toContain(href);
   });
 
   it("shows Download & Install button when shape is appimage", async () => {
