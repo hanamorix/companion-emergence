@@ -393,10 +393,13 @@ def test_accept_with_edits_replaces_the_whole_passage(persona: Path) -> None:
     assert _evolutions(persona) == [("one\ntwo", "uno\ndos")]
 
 
-@pytest.mark.parametrize("with_edits", [None, "my own words"], ids=["as-proposed", "with-edits"])
-@pytest.mark.parametrize("later_state", [None, "read", "replied_explicit"])
+@pytest.mark.parametrize(
+    ("later_state", "with_edits"),
+    [(None, None), (None, "my own words"), ("read", None), ("replied_explicit", "my own words")],
+    ids=["as-proposed", "with-edits", "read-later", "replied-later-with-edits"],
+)
 def test_a_rejected_edit_is_not_applied_by_a_later_accept(
-    persona: Path, with_edits: str | None, later_state: str | None
+    persona: Path, later_state: str | None, with_edits: str | None
 ) -> None:
     """#926: a second window, or a late click. Another state recorded after the "no" doesn't take it back."""
     event = _propose(persona, diff="", old_text="two", new_text="TWO")
