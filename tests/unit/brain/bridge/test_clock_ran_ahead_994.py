@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from brain.bridge import central_cadence, persisted_cadence
+from brain.bridge.provider import FakeProvider
+from brain.engines.heartbeat import (
+    HeartbeatConfig,
+    HeartbeatEngine,
+    HeartbeatResult,
+    HeartbeatState,
+)
+from brain.growth.scheduler import GrowthTickResult
 from brain.initiate.user_pattern import compute_user_presence
 from brain.kindled_link.cadence import save_tick_cadence, tick_is_due
 from brain.kindled_link.relationship import reflection_is_due, save_reflection_cadence
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.store import MemoryStore
 from brain.self_model import cadence as self_model_cadence
 from brain.soul import cadence as soul_cadence
 
@@ -62,6 +74,37 @@ def _daily_presence(persona: Path, ran_at: datetime, now: datetime) -> bool:
     return next_run(now) == now + timedelta(days=1)
 
 
+def _heartbeat(persona: Path, ran_at: datetime, now: datetime) -> tuple[HeartbeatResult, bool]:
+    """A dry tick after a dream and a growth check at `ran_at`, both every six hours; the second value: did growth run. The
+    tick reads the real clock, so the times move along with it."""
+    real = datetime.now(UTC)
+    HeartbeatConfig(dream_every_hours=6, growth_every_hours=6).save(persona / "heartbeat_config.json")
+    state = HeartbeatState.fresh("open")
+    state.last_dream_at = state.last_growth_at = real + (ran_at - now)
+    state.save(persona / "heartbeat_state.json")
+    grown = MagicMock(return_value=GrowthTickResult(emotions_added=0, proposals_seen=0, proposals_rejected=0))
+    with (
+        closing(MemoryStore(persona / "memories.db")) as store,
+        closing(HebbianMatrix(":memory:")) as hebbian,
+        patch("brain.growth.scheduler.run_growth_tick", grown),
+    ):
+        result = HeartbeatEngine(
+            store=store, hebbian=hebbian, provider=FakeProvider(), persona_name="Nell", persona_system_prompt="You are Nell.",
+            state_path=persona / "heartbeat_state.json", config_path=persona / "heartbeat_config.json",
+            dream_log_path=persona / "dreams.log.jsonl", heartbeat_log_path=persona / "heartbeats.log.jsonl",
+            interests_path=persona / "interests.json",
+        ).run_tick(trigger="manual", dry_run=True)
+    return result, grown.called
+
+
+def _dream(persona: Path, ran_at: datetime, now: datetime) -> bool:
+    return _heartbeat(persona, ran_at, now)[0].dream_gated_reason != "not_due"
+
+
+def _growth(persona: Path, ran_at: datetime, now: datetime) -> bool:
+    return _heartbeat(persona, ran_at, now)[1]
+
+
 def _kindled_tick(persona: Path, ran_at: datetime, now: datetime) -> bool:
     save_tick_cadence(persona, ran_at)
     return tick_is_due(persona, now, interval_minutes=360)
@@ -74,18 +117,27 @@ def _kindled_reflection(persona: Path, ran_at: datetime, now: datetime) -> bool:
 
 every_schedule = pytest.mark.parametrize(
     "due_after_running_at",
-    [_central, _soul, _self_model, _daily_presence, _kindled_tick, _kindled_reflection],
+    [_central, _soul, _self_model, _daily_presence, _dream, _growth, _kindled_tick, _kindled_reflection],
 )
 
 
+def _due_with_the_clock_ahead_by(tmp_path: Path, due_after_running_at, *ahead: timedelta) -> list[bool]:
+    due = []
+    for n, by in enumerate(ahead):
+        persona = tmp_path / str(n)
+        persona.mkdir()
+        due.append(due_after_running_at(persona, NOW + by, NOW))
+    return due
+
+
 @every_schedule
-@pytest.mark.parametrize("ahead", [timedelta(hours=6), timedelta(days=365)])
-def test_a_job_is_due_again_once_the_clock_is_right(tmp_path: Path, due_after_running_at, ahead: timedelta) -> None:
-    assert due_after_running_at(tmp_path, NOW + ahead, NOW)
+def test_a_job_is_due_again_once_the_clock_is_right(tmp_path: Path, due_after_running_at) -> None:
+    ahead = timedelta(hours=6, minutes=1), timedelta(days=365)
+    assert _due_with_the_clock_ahead_by(tmp_path, due_after_running_at, *ahead) == [True, True]
 
 
 @pytest.mark.no_base_failure(reason="keeps what already works: a small correction of the clock must not run every job twice")
 @every_schedule
-@pytest.mark.parametrize("ahead", [timedelta(seconds=2), timedelta(hours=5, minutes=59)])
-def test_a_clock_set_back_a_little_does_not_run_a_job_twice(tmp_path: Path, due_after_running_at, ahead: timedelta) -> None:
-    assert not due_after_running_at(tmp_path, NOW + ahead, NOW)
+def test_a_clock_set_back_a_little_does_not_run_a_job_twice(tmp_path: Path, due_after_running_at) -> None:
+    ahead = timedelta(seconds=2), timedelta(hours=5, minutes=59)
+    assert _due_with_the_clock_ahead_by(tmp_path, due_after_running_at, *ahead) == [False, False]

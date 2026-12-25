@@ -560,7 +560,7 @@ class HeartbeatEngine:
         dream_id: str | None = None
         dream_gated_reason: str | None = None
         hours_since_dream = (now - state.last_dream_at).total_seconds() / 3600.0
-        if hours_since_dream >= config.dream_every_hours:
+        if abs(hours_since_dream) >= config.dream_every_hours:  # that far ahead: dreamt by a wrong clock (#994)
             if not dry_run:
                 dream_id = self._try_fire_dream()
                 if dream_id is not None:
@@ -903,7 +903,7 @@ class HeartbeatEngine:
             return (0, False, None)
 
         hours_since = (now - state.last_growth_at).total_seconds() / 3600.0
-        if hours_since < config.growth_every_hours:
+        if abs(hours_since) < config.growth_every_hours:  # further ahead: checked last by a wrong clock (#994)
             return (0, False, None)
 
         persona_dir = self.interests_path.parent
