@@ -637,14 +637,24 @@ def test_a_mend_that_cannot_be_made_leaves_the_save_as_it_failed(tmp_home, monke
         store.close()
 
 
-_ONE_TRY = pytest.mark.no_base_failure(reason="the old save is tried once too: a retry that finds nothing would fail this")
+def _held(conn):
+    raise sqlite3.OperationalError("database is locked")
 
 
 @pytest.mark.parametrize(
-    ("damage", "tries"), [pytest.param(None, 1, marks=_ONE_TRY), (_STRUCTURE, 2)], ids=["nothing-found", "fails-again"]
+    ("damage", "check", "tries", "rows"),
+    [
+        pytest.param(None, None, 2, 0, id="nothing-found"),
+        pytest.param(_STRUCTURE, None, 2, 1, id="fails-again"),
+        pytest.param(
+            None, _held, 1, 0, id="not-checked", marks=pytest.mark.no_base_failure(reason="the old save is tried once too")
+        ),
+    ],
 )
-def test_a_save_that_still_fails_is_tried_once_more_only_after_a_mend(tmp_home, monkeypatch, damage, tries):
+def test_a_save_that_still_fails_is_tried_once_more_only_after_a_check(tmp_home, monkeypatch, damage, check, tries, rows):
     db = _seeded_db(tmp_home)
+    if check:
+        monkeypatch.setattr(MemoryStore, "fts_is_the_app_s", staticmethod(check))
     store = MemoryStore(db)
     errors: list[sqlite3.OperationalError] = []
 
@@ -662,7 +672,28 @@ def test_a_save_that_still_fails_is_tried_once_more_only_after_a_mend(tmp_home, 
     finally:
         store.close()
     assert raised.value is errors[-1] and len(errors) == tries
-    assert len(_rows(db.parent)) == tries - 1  # a mend is told, nothing found is not
+    assert len(_rows(db.parent)) == rows  # a mend is told, nothing found is not
+
+
+def test_a_save_is_kept_when_another_connection_mended_before_the_check(tmp_home, monkeypatch):
+    db = _seeded_db(tmp_home)
+    store = MemoryStore(db)
+    real = db_health.check_and_mend_search_index
+
+    def mend_first(conn, path):
+        other = sqlite3.connect(db)
+        MemoryStore.fts_remake(other)
+        other.close()
+        return real(conn, path)
+
+    monkeypatch.setattr(db_health, "check_and_mend_search_index", mend_first)
+    try:
+        _spoil(db, _STRUCTURE)
+        store.create(_mem("pear"))
+        assert _found(store, "apple OR pear") == 6
+    finally:
+        store.close()
+    assert _rows(db.parent) == []  # this store mended nothing
 
 
 def test_a_held_database_is_no_fault_of_the_index(tmp_home, monkeypatch):

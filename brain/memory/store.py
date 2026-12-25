@@ -1471,7 +1471,7 @@ class MemoryStore:
         A failed write is rolled back when this call opened the transaction it ran in (a transaction the caller already
         had open is left as it was), so a failure does not leave one open for the next writer. A write that fails as over a
         damaged search index is the exception: any open transaction is rolled back, the index is checked and mended
-        (`_mend_search_index`), and when it was mended the memory is written once more.
+        (`_mend_search_index`), and when that leaves no damage unmended the memory is written once more.
 
         After the commit, when `fold` is true, the emotion engine is told (`on_memory_committed`): the hook applies the
         memory's own emotions to the engine's state under its lock (a commit is never queued) and never raises into this call. `fold=False` is for a write that is not new
@@ -1521,16 +1521,13 @@ class MemoryStore:
 
     def _mend_search_index(self) -> bool:
         """Check the search index on this store's own connection and mend it, when the save of a new memory failed as it does
-        over a damaged index (#838 B76); True when it was mended. Nothing else is checked here, so a failed save never stops
-        the app.
+        over a damaged index (#838 B76, B86); True when the check ran to its end and left no damage unmended, also when
+        another process had mended it just before. Nothing else is checked here, so a failed save never stops the app.
 
         This is done for a new memory only. A change of an old memory's words, a fade, an unfade or a delete that fails over a
         damaged index fails until the index is mended (the memory stays as it was), and a search of an index damaged after
         this process's first open can come back empty or with an error until a failed save mends it; where saves still succeed
-        (an emptied index table), until another first open.
-
-        When another process has mended the index since this connection read the list of tables, the check finds it sound and
-        this save still fails as it did; the next one is written."""
+        (an emptied index table), until another first open."""
         if str(self._db_path) == ":memory:":
             return False
         # imported here: db_health imports this module

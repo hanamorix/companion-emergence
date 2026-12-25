@@ -1999,8 +1999,10 @@ def may_come_from_a_damaged_index(exc: BaseException) -> bool:
 
 def save_past_a_damaged_index[T](conn: sqlite3.Connection, save: Callable[[], T], mend: Callable[[], bool]) -> T:
     """``save()``, which writes something new in a transaction of its own. When it fails as over a damaged search index, any open
-    transaction is rolled back (one a failed update or delete left open too), ``mend()`` checks and mends the index on ``conn``,
-    and when it mended something the save is made once more. In every other case the save's first error is raised."""
+    transaction is rolled back (one a failed update or delete left open too) and ``mend()`` checks and mends the index on
+    ``conn``. True from it says that the check ran to its end and left no damage it found unmended; the save is then made once
+    more, whether or not anything was mended here, since another process may have mended it a moment before (#838 B86). False,
+    or a mend that raises: the save's first error is raised."""
     try:
         return save()
     except integrity_retry.DATABASE_FAULTS as exc:
@@ -2009,12 +2011,13 @@ def save_past_a_damaged_index[T](conn: sqlite3.Connection, save: Callable[[], T]
         try:
             if conn.in_transaction:
                 conn.rollback()
-            mended = mend()
+            checked = mend()
         except Exception:  # noqa: BLE001 - whatever stops the mend, the save fails as it did
             logger.warning("the search index could not be checked after a failed save", exc_info=True)
-            mended = False
-        if not mended:
+            checked = False
+        if not checked:
             raise
+        logger.warning("a save failed (%s); the search index was checked and the save is made once more", exc)
     return save()
 
 

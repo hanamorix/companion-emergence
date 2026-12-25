@@ -238,16 +238,17 @@ def run_fts_health_check_once(db_path: str | Path) -> None:
 
 def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool:
     """Check the search index on `conn`, which holds no open transaction, and make it anew when it is damaged. True when the
-    index was mended (or made for an older persona), so that a save which failed over it is worth making again."""
+    check ran to its end and left no damage it found unmended, so that a save which failed is worth making once more; False
+    when it could not be made (a held database) or what it found could not be mended."""
     resolved = Path(db_path).resolve()
     result, error = _classify_and_run(conn)
     if result in ("healthy", "no_schema"):
-        return False
+        return True
     # Memories without a single word read as an index that has lost its words: nothing is said until the mend shows which.
     if result != "no_index_words":
         logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
     if result not in _REBUILD_ON:
-        return result == "fts_missing_backfilled"  # else a held database: nothing was found wrong
+        return result == "fts_missing_backfilled"  # else a held database: the check could not be made
     try:
         MemoryStore.fts_remake(conn)
     except DATABASE_FAULTS as exc:
@@ -257,7 +258,7 @@ def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -
         return False
     if result == "no_index_words":
         if search_index_lost_its_words(conn, "memories_fts"):
-            return False
+            return True  # memories without a single word: nothing is left unmended
         logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
     _report_rebuilt(resolved, result)
     return True
