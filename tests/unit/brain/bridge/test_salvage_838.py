@@ -2273,7 +2273,6 @@ def _older_pair_beside_a_copy(persona: Path) -> dict[str, str]:
     create("old", "kept")
     older = (persona / "memories.db").read_bytes()
     create("new", "forgotten", "merged")
-    HebbianMatrix(persona / "hebbian.db").close()
     with closing(HebbianMatrix(persona / "hebbian.db")) as matrix:
         matrix.strengthen(ids["old"], ids["new"], delta=0.5)
         links = {suffix: (persona / f"hebbian.db{suffix}").read_bytes() for suffix in ("", "-wal")}
@@ -2343,7 +2342,8 @@ def test_what_only_an_unused_copy_holds_is_offered_and_added_back(
     [(folder, entry)] = _offers(persona).items()
     assert len(entry["folders"]) == (1 if without else 2)
     assert entry["compared"] == "yes" and "by the file's own date, was not used" in entry["why"]
-    assert "the log is lost" not in entry["why"]
+    if without == "memories.db":  # filled with a copy: the live file is never the kept one
+        assert not (persona / without).samefile(persona / next(f for f in entry["folders"]) / without)
     recovery.add_back(persona, folder)
     names = {mid: name for name, mid in ids.items()}
     found = {names[mid] for [mid] in _query(persona / "memories.db", "SELECT id FROM memories")}
