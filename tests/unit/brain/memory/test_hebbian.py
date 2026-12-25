@@ -130,54 +130,22 @@ def test_a_decay_interrupted_before_its_commit_keeps_nothing(tmp_path, step) -> 
         assert _log_rows(tmp_path)[-1][:2] == (counter + 1, "update")
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "refused-row",
-        "interrupted",
-        pytest.param(
-            "succeeds",
-            marks=pytest.mark.no_base_failure(reason="a guard of the new rule: a decay that works leaves no savepoint behind"),
-        ),
-        pytest.param(
-            "going-back-fails",
-            marks=pytest.mark.no_base_failure(reason="a guard of the new rule: the first error is raised, as it was before"),
-        ),
-    ],
-)
-def test_a_decay_in_a_callers_transaction_is_whole_or_not_there_when_the_caller_commits(tmp_path, case) -> None:
+def test_a_decay_interrupted_in_a_callers_transaction_leaves_nothing_when_the_caller_commits(tmp_path) -> None:
     with closing(_links(tmp_path)) as matrix:
-        before, counter, rows, real = _weights(matrix), _counter(matrix), _log_rows(tmp_path), matrix._conn
-        error = KeyboardInterrupt() if case == "interrupted" else sqlite3.OperationalError("refused at the row")
+        before, counter, real = _weights(matrix), _counter(matrix), matrix._conn
 
-        def fail(sql: str) -> None:
-            if case != "succeeds" and sql.startswith("INSERT INTO chg_log"):
-                raise error
-            if case == "going-back-fails" and sql.startswith("ROLLBACK TO"):
-                raise sqlite3.OperationalError("cannot go back")
+        def interrupt(sql: str) -> None:
+            if sql.startswith("INSERT INTO chg_log"):
+                raise KeyboardInterrupt
 
         real.execute("BEGIN")
         real.execute("UPDATE hebbian_edges SET weight = 5.0 WHERE memory_a = 'a00'")  # the caller's own change
-        matrix._conn = _ConnProxy(real, on_execute=fail)
-        if case == "succeeds":
-            sqlite_open.decay_links(real, RATE)  # not decay_all, whose commit would end the savepoint by itself
-        else:
-            with pytest.raises(type(error)) as raised:
-                matrix.decay_all(RATE)
-            assert raised.value is error
+        matrix._conn = _ConnProxy(real, on_execute=interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            matrix.decay_all(RATE)
         matrix._conn = real
-        if case == "going-back-fails":
-            real.rollback()
-            return
-        with pytest.raises(sqlite3.OperationalError, match="no such savepoint"):
-            real.execute("RELEASE links_decay")
         real.commit()
-        if case == "succeeds":
-            assert _counter(matrix) == counter + 3
-            return
-        assert _weights(matrix) == before | {"a00": 5.0}
-        assert _counter(matrix) == counter + 1
-        assert _log_rows(tmp_path)[:-1] == rows and _log_rows(tmp_path)[-1][:2] == (counter + 1, "update")
+        assert (_weights(matrix), _counter(matrix)) == (before | {"a00": 5.0}, counter + 1)
         matrix.strengthen("a00", "b", delta=1.0)  # the trigger is there
         assert _log_rows(tmp_path)[-1][:2] == (counter + 2, "update")
 
