@@ -779,6 +779,7 @@ def test_a_comparison_that_tells_nothing_says_so_and_the_repair_ends(persona, st
     assert not _offers(persona)
 
 
+@pytest.mark.large_grid(reason="A-12: each kind of old file, put back before and after the first hourly copy", ids=8)
 @pytest.mark.parametrize("copied", [False, True], ids=["before-the-first-copy", "after-it"])
 @pytest.mark.parametrize(
     "spoil",
