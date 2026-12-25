@@ -12,7 +12,7 @@ corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
 Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes. The search
-index of ``memories.db`` is checked at an open only when that check does not pass, and by the bridge at its start (#838
+index of ``memories.db`` is checked at an open only when that check names only indexes, and by the bridge at its start (#838
 B90). Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
 mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7). In the
 live pair a short ordinary index is damage too while the pair has a verified copy (`_mend_indexes`). A search index that no
@@ -554,7 +554,7 @@ def _is_covered(db_path: Path) -> bool:
 
 def check_search_index(db_path: Path, conn: sqlite3.Connection | None = None, *, once: bool = True) -> bool | None:
     """The check of a search index: of ``memories.db`` (#838 B90: at the bridge's start; in any other process when a first
-    open's integrity check does not pass; and in the hourly copy job), and of ``works.db`` (#838 B76: after its integrity check
+    open's integrity check names only indexes; and in the hourly copy job), and of ``works.db`` (#838 B76: after its integrity check
     has passed), and of either when the integrity check of the live file ends in SQLite's plain error (B89). On ``conn`` when
     one is given, the database told by its name; else on an open of its own of ``memories.db``, where ``once`` makes the check
     at most once per process. A fault of the check itself does not fail the open; a refusal of its own open (the damage note,
@@ -606,6 +606,11 @@ def _index_holds_more(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _names_only_indexes(found: BrainIntegrityError) -> bool:
+    """True when the failed check came back as rows, each naming an index or a search index. A page, or a raised error, is not."""
+    return found.__cause__ is None and all(_INDEX_ONLY_ROW.match(row) for row in found.detail.split("; "))
+
+
 def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, live: Path) -> bool:
     """Rebuild the indexes of ``db_path`` when the failed check ``found`` names only indexes and no index holds an entry its
     table lacks; the comparison and the rebuild run under one write lock. True: check again. False: what was found is damage.
@@ -631,7 +636,7 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
     - the search index of ``works.db`` keeps its own copy of the text: if a lost write took a work out of that copy, the mend
       leaves the work listed but not found by search; no text of the work is lost."""
     rows = found.detail.split("; ")
-    if found.__cause__ is not None or not all(_INDEX_ONLY_ROW.match(row) for row in rows):
+    if not _names_only_indexes(found):
         return False
     if db_path == live and live.name in PAIR_DATABASES and any(_ORDINARY_INDEX_ROW.match(row) for row in rows):
         # imported here: `unreadable` imports this module
@@ -737,8 +742,8 @@ def _is_plain_error(found: BrainIntegrityError) -> bool:
 
 def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: float) -> bool | None:
     """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
-    error (#838 B89), whoever asked. Only the plain error: a writing connection on a file that is damaged otherwise can lose its
-    ``-wal``, which the repair keeps. On a plain connection, so that no open of the store runs a check inside this one. True
+    error (#838 B89), whoever asked. Only the plain error: a mend of a file that is damaged otherwise can write over pages that
+    could still be read, before the repair keeps the file. On a plain connection, so that no open of the store runs a check inside this one. True
     when it was tried to its end, False when a fault from outside (a held database, a full disk) stopped it, None when this is
     no case for it."""
     from brain.works.location import WORKS_DB_FILENAME
@@ -852,9 +857,12 @@ def _connect_checked(
     read-only disk fails the open either way. A check of ``works.db`` that ends in SQLite's plain error and leaves the file as
     it is writes the report row that ``memories.db`` writes, though its store did not ask (#838 B89).
 
-    When a first open's check of ``memories.db`` does not pass, for any reason but a held database, its search index is checked
-    and the integrity check made once more, before anything is stopped or the open fails (#838 B90: a dropped table of the index reads
-    as "SQL logic error", which `_check_and_mend` mends itself, B89)."""
+    When a first open's check of ``memories.db`` does not pass and names only indexes, its search index is checked and the
+    integrity check made once more, before anything is stopped or the open fails (#838 B90). Any other failure gets no mend
+    here: the mend makes the index anew, and in a damaged file it can write over pages that are wrongly listed as free, so
+    memories that could still be read would be gone before the repair keeps the file. A dropped table of the index reads as
+    "SQL logic error", which `_check_and_mend` mends itself (B89). What is left: the hourly copy job, and the check after a
+    failed save of a memory, mend with no integrity check just before."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.works.location import WORKS_DB_FILENAME
 
@@ -865,8 +873,7 @@ def _connect_checked(
         try:
             return check(), True
         except BrainIntegrityError as exc:
-            # the plain error has had its mend inside `check`
-            if not (first and Path(db_path).name == "memories.db") or is_lock_error(exc.__cause__) or _is_plain_error(exc):
+            if not (first and Path(db_path).name == "memories.db" and _names_only_indexes(exc)):
                 raise
             # a search-index check that meets a held database is left out: what the integrity check found still counts
             with suppress(sqlite3.Error):
