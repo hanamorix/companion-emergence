@@ -209,11 +209,10 @@ def test_the_copy_job_keeps_the_copy_from_a_replaced_database(persona, starts, _
 
     assert {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR} == copies
     assert _note(persona)["databases"] == PAIR
-    if gone != RECORD:  # without the record the repair has no verified copy and asks, as after an open
-        sqlite_open._run_recorded.clear()
-        shutil.rmtree(persona / dev_constants.COMMAND_RUNS_DIRNAME, ignore_errors=True)
-        db_repair.run_repair(persona, sleep=_no_sleep)
-        _assert_restored(persona)
+    sqlite_open._run_recorded.clear()
+    shutil.rmtree(persona / dev_constants.COMMAND_RUNS_DIRNAME, ignore_errors=True)
+    db_repair.run_repair(persona, sleep=_no_sleep)
+    _assert_restored(persona)
 
 
 def test_a_lone_pair_member_behind_its_log_keeps_its_copy(persona, _no_real_stop):
@@ -277,9 +276,9 @@ def test_another_database_is_restored_alone(persona, starts, _no_real_stop, name
     assert f"the damaged file is kept at {kept.relative_to(persona).as_posix()} until " in detail
 
 
-def _edit_record(persona: Path, field: str) -> None:
+def _edit_record(persona: Path, field: str, name: str = "hebbian.db") -> None:
     record = json.loads((persona / RECORD).read_text(encoding="utf-8"))
-    record["hebbian.db"][field] += 1
+    record[name][field] += 1
     (persona / RECORD).write_text(json.dumps(record), encoding="utf-8")
 
 
@@ -287,7 +286,9 @@ def _edit_record(persona: Path, field: str) -> None:
     "spoil",
     [
         pytest.param(lambda p: (p / "hebbian.db.bak1").unlink(), id="one-copy-missing"),
-        pytest.param(lambda p: (p / RECORD).write_text("{}", encoding="utf-8"), id="no-record"),
+        pytest.param(
+            lambda p: ((p / RECORD).unlink(), shutil.rmtree(p / dev_constants.CHANGE_LOG_DIRNAME)), id="no-record-no-logs"
+        ),
         pytest.param(lambda p: _edit_record(p, "size"), id="size-differs"),
         pytest.param(lambda p: _edit_record(p, "counter"), id="counter-differs"),
         pytest.param(
@@ -313,6 +314,21 @@ def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_st
     assert "memories.db comes from the hourly copy" in note["words"]
     assert not _kept(persona, "memories.db")
     assert {r["file"] for r in _rows(persona) if r["action"] == "alarmed_unrecoverable"} == set(PAIR)
+
+
+def test_a_copy_without_a_table_is_no_copy(persona, starts, _no_real_stop):
+    """#838 B93: a file of zero bytes passes SQLite's check; it is not put back, and the replace offer does not count it."""
+    path = persona / "crystallizations.db"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE t(x)")
+    path.with_name(f"{path.name}.bak1").write_bytes(b"")
+    _damage(path)
+    _write_note(persona, [path.name])
+
+    db_repair.run_repair(persona, sleep=_killed_at_the_question)
+
+    assert path.read_bytes() == GARBAGE and _note(persona)["state"] == "cannot_be_read_or_fixed"
+    assert not unreadable._database_copies_ok(persona, [path.name])
 
 
 def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts, _no_real_stop):
