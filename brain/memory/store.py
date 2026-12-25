@@ -4359,6 +4359,10 @@ def _memory_columns(memory: Memory) -> dict[str, Any]:
         "active": 1 if memory.active else 0,
         "metadata_json": metadata_json,
         "peak_emotion_intensity": max([memory._stored_peak] + [float(v) for v in memory._stored_emotions.values()]),
+        # a new memory holds the defaults; one added back by a recovery holds its fading, full text and recall count
+        "state": memory.state,
+        "content_snapshot": memory.content_snapshot,
+        "recall_count": memory.recall_count,
     }
 
 

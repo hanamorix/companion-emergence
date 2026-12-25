@@ -2941,8 +2941,7 @@ def mend_row(
     row (None when it has to be left out), the damaged columns, and its key (its row number where the table has none).
 
     A value comes from the row with the same key in the hourly copy (``copy_row``), never the one with the same row number.
-    A memory's ``state`` alone asks no copy: 'fading' when the row holds a ``content_snapshot``, else 'active' (#838 S273: a
-    faded memory keeps its full text there, and made active it would fade again and lose it).
+    A memory's ``state`` alone asks no copy: it goes by the row's own snapshot (`state_without_word`).
     Without a value from the copy, text that is no UTF-8 stays, with its replacement characters, when it passes the other
     tests (#838 S233). Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
     usable id, text or time, and a row of any other table, is left out. ``refused``: columns a CHECK of the new table refused.
@@ -2992,8 +2991,14 @@ def mend_row(
         if "embedding_model_id" in lacking and "embedding" in mended:
             mended["embedding"] = None
     if state:  # last: a ``content_snapshot`` that was itself mended counts
-        mended["state"] = "active" if mended.get("content_snapshot") is None else "fading"
+        mended["state"] = state_without_word(mended.get("content_snapshot"))
     return mended, damaged, key
+
+
+def state_without_word(snapshot: object) -> str:
+    """The ``state`` of a memory whose own is neither word: 'fading' when there is a ``content_snapshot``, else 'active'
+    (#838 S273: a faded memory keeps its full text there, and made active it would fade again and lose it)."""
+    return "active" if snapshot is None else "fading"
 
 
 def _filled(row: dict) -> dict | None:
@@ -3010,11 +3015,7 @@ def _filled(row: dict) -> dict | None:
         columns = _memory_columns(memory)
     except (TypeError, ValueError, OverflowError):  # a feeling that is no number: not what is being filled in
         columns = _memory_columns(_memory_of({**row, "content": "-", "emotions_json": None}))
-    return columns | {
-        "content_snapshot": memory.content_snapshot,
-        "recall_count": memory.recall_count,
-        "protected": 0,
-    }
+    return columns | {"protected": 0}
 
 
 def _shadows(name: str, virtual: dict[str, str]) -> bool:
