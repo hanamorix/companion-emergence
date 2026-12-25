@@ -415,6 +415,55 @@ describe("ConnectionPanel — install shape gating (Phase 2)", () => {
   });
 });
 
+describe("ConnectionPanel — supervisor install in an AppImage (#924)", () => {
+  beforeEach(() => {
+    vi.mocked(getClientPlatform).mockReturnValue("linux");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.mocked(detectInstallShape).mockResolvedValue("native");
+    vi.mocked(getClientPlatform).mockReturnValue("macos");
+  });
+
+  it("replaces the install button with a note and the way to remove an old service", async () => {
+    vi.mocked(detectInstallShape).mockResolvedValue("appimage");
+    render(<ConnectionPanel state={baseState()} persona="test" />);
+
+    expect(await screen.findByText(/the app starts the brain itself/i)).toHaveTextContent(
+      /on Debian or Ubuntu, the \.deb has the background service/i,
+    );
+    // The commands are shown, not linked: they need neither `nell` on PATH nor a link that opens.
+    const commands = screen.getByText(/systemctl --user disable --now/);
+    expect(commands).toHaveTextContent("systemctl --user disable --now companion-emergence-test.service");
+    expect(commands).toHaveTextContent("rm ~/.config/systemd/user/companion-emergence-test.service");
+    expect(commands).toHaveTextContent("systemctl --user daemon-reload");
+    expect(screen.queryByRole("button", { name: /install systemd supervisor/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/install the brain as a systemd/i)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["linux", "appimage", /remove an old service as described under Supervisor below/i, /install the background/i],
+    ["linux", "deb", /install the background service below/i, /open it again/i],
+    ["linux", "unknown", /install the background service below/i, /open it again/i],
+    ["windows", "native", /install the background service below/i, /open it again/i],
+    ["other", "native", /close the app and open it again/i, /below|old service/i],
+  ] as const)("tells an offline %s user (%s) only what can help there", async (platform, shape, shown, absent) => {
+    vi.mocked(getClientPlatform).mockReturnValue(platform as never);
+    vi.mocked(detectInstallShape).mockResolvedValue(shape);
+    render(<ConnectionPanel state={baseState({ mode: "bridge_down" })} persona="test" />);
+
+    const detail = await screen.findByText(shown);
+    expect(detail).not.toHaveTextContent(absent);
+    expect(detail).not.toHaveTextContent(/launchd/i);
+  });
+
+  it("does not name launchd when the provider is unreachable", async () => {
+    render(<ConnectionPanel state={baseState({ mode: "provider_down" })} persona="test" />);
+
+    expect(await screen.findByText(/on PATH for the brain/i)).not.toHaveTextContent(/launchd/i);
+  });
+});
+
 // ── Model section (Phase 8.3) ─────────────────────────────────────
 
 vi.mock("./ModelPicker", () => ({
