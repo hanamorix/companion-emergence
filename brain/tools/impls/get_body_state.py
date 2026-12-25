@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from brain.body.session_hours import compute_active_session_hours
 from brain.body.state import body_state_from_short
 from brain.emotion import engine
 from brain.felt_time.state import read_energy_level
@@ -28,18 +29,17 @@ def get_body_state(
     store: MemoryStore,  # noqa: ARG001 — kept for dispatcher signature symmetry
     hebbian: HebbianMatrix,  # noqa: ARG001 — kept for dispatcher signature symmetry
     persona_dir: Path,
-    session_hours: float = 0.0,
+    session_hours: float | None = None,
 ) -> dict[str, Any]:
     """Return the brain's current body state.
 
-    `session_hours` is injected by the dispatcher when the caller doesn't
-    provide it — the dispatcher computes it from the active conversation
-    buffer's earliest timestamp (same signal the UI's /persona/state body
-    block uses). Caller-provided values take precedence; explicit 0.0
-    from a CLI / fresh-install path is honored. The energy is the level felt
-    time saved (`read_energy_level`), rounded to one decimal in the result.
+    `session_hours` left out is worked out here from the conversation file, as for the app's body panel, so every
+    caller gets it (#959: `boot` calls this past the dispatcher). A value the caller gives wins, 0.0 included. The
+    energy is the level felt time saved (`read_energy_level`), rounded to one decimal in the result.
     """
     now = datetime.now(UTC)
+    if session_hours is None:
+        session_hours = compute_active_session_hours(persona_dir, now=now)
 
     live_engine = engine.engine_for(persona_dir)
     # Readers show absent while a recovery rebuild is pending. Accepted edge: while a recovery rebuild is pending

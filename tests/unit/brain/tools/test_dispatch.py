@@ -212,7 +212,7 @@ def _seed_active_buffer(persona_dir: Path, *, hours_old: float) -> None:
 def test_get_body_state_dispatcher_injects_session_hours_from_active_buffer(
     tmp_path: Path,
 ) -> None:
-    """When the LLM calls get_body_state with no session_hours, the dispatcher
+    """When the LLM calls get_body_state with no session_hours, the tool
     must compute it from the active conversation buffer — matching what the
     UI's /persona/state path already does. Before this fix the MCP tool path
     returned session_hours=0.0 (fresh-persona defaults) even hours into a
@@ -226,10 +226,17 @@ def test_get_body_state_dispatcher_injects_session_hours_from_active_buffer(
     # the function-default 0.0. Allow ±0.1h tolerance (test runtime, ISO
     # parsing rounding).
     assert result["session_hours"] >= 2.9, (
-        f"dispatcher failed to inject session_hours; got "
+        f"session_hours was not worked out; got "
         f"session_hours={result['session_hours']!r} "
         f"(expected ~3.0 from 3h-old active buffer)"
     )
+
+
+def test_boot_says_how_long_the_session_has_lasted(tmp_path: Path) -> None:
+    """#959: `boot` asks for the body state itself, past the dispatcher, and always said 0 hours."""
+    ctx = _make_ctx(tmp_path)
+    _seed_active_buffer(tmp_path, hours_old=3.0)
+    assert dispatch("boot", {}, **ctx)["body_state"]["session_hours"] >= 2.9
 
 
 def test_get_body_state_caller_session_hours_wins_over_dispatcher_injection(
