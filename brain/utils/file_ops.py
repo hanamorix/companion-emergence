@@ -6,7 +6,8 @@ permission problem still fails loudly. Replace, delete, the whole-file byte read
 ``brain/dev_constants.py`` (``FILE_RETRY_ATTEMPTS``, ``FILE_RETRY_SLEEP_S``, ``FILE_READ_ATTEMPTS``) and is read at the time of
 the call.
 
-Also here, because no shared function existed for them: :func:`list_dir` (the sorted names in a folder), :func:`stat_path`
+Also here, because no shared function existed for them: :func:`write_bytes_at` (a few bytes written over a file in place),
+:func:`list_dir` (the sorted names in a folder), :func:`stat_path`
 (one ``os.stat``, with the key a cache compares) and :func:`safetensors_damage` (the safetensors reader's verdict on a file,
 with that library imported only when it is called). None of them creates anything. JSON and JSONL are read and written through
 ``brain.health.json_io``, which reads its bytes with :func:`read_bytes_stat` and opens a file it streams with :func:`open_read`.
@@ -145,6 +146,14 @@ def safetensors_damage(path: str | Path) -> str | None:
     except SafetensorError as exc:
         return str(exc)
     return None
+
+
+def write_bytes_at(path: str | Path, offset: int, data: bytes) -> None:
+    """Write ``data`` over the bytes at ``offset`` of a file that is there, for a caller that owns it: in place, with no temp
+    file and no fsync. A transient refusal of the open is retried."""
+    with retry_transient(open, path, "r+b") as fh:
+        fh.seek(offset)
+        fh.write(data)
 
 
 def replace_file(src: str | Path, dst: str | Path) -> None:

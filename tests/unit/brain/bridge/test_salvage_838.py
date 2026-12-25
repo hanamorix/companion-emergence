@@ -1285,6 +1285,7 @@ _DAMAGED_VALUES = [
     ("active", None, 1),
     ("active", "yes", 1),
     ("state", None, "active"),
+    ("state", "fadin", "active"),
     ("recall_count", "abc", 0.0),
     ("peak_emotion_intensity", None, 5.0),
     ("protected", None, 0),
@@ -1316,7 +1317,7 @@ def test_a_damaged_value_is_taken_from_the_copy_or_filled_in(tmp_path, column, b
 
     out, tally = _salvaged(path, tmp_path)
 
-    from_copy = copy == "copy" and column != "id"
+    from_copy = copy == "copy" and column not in ("id", "state")  # a state goes by its own row
     if filled is LEFT_OUT and not from_copy:
         assert _query(out, "SELECT id FROM memories ORDER BY id") == [("a",), ("c",)]
         assert (len(tally.replaced), len(tally.left_out)) == (0, 1)
@@ -1329,6 +1330,24 @@ def test_a_damaged_value_is_taken_from_the_copy_or_filled_in(tmp_path, column, b
     with closing(MemoryStore(out, integrity_check=False)) as store:
         assert store.get("b").content == "text b"
         assert "b" in {memory.id for memory in store.list_active()}  # it stays in recall
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "state", "full"),
+    [("'full'", "'fadin'", "full"), ("CAST(x'66ff' AS TEXT)", "'fading'", "f" + chr(65533))],
+    ids=["state-damaged", "full-text-not-utf8"],
+)
+def test_a_faded_memory_keeps_its_full_text_beside_a_copy_from_before_the_fade(tmp_path, snapshot, state, full):
+    path = _three(tmp_path)
+    copy = sqlite_open.database_copy_path(path)
+    shutil.copy(path, copy)
+    _run(copy, "UPDATE memories SET state = 'active'")
+    _spoil(path, "memories", f"UPDATE memories SET content_snapshot = {snapshot}, state = {state} WHERE id = 'b'")
+    _bad_index(path, "idx_memories_domain")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    assert (_row(out, "b")["state"], _row(out, "b")["content_snapshot"]) == ("fading", full)
 
 
 def test_a_vector_whose_model_is_lost_is_made_anew(tmp_path):
@@ -1760,6 +1779,80 @@ def test_a_search_index_lost_from_the_list_is_made_anew(tmp_path, monkeypatch, r
     with closing(MemoryStore(out)) as store:
         store.create(Memory.create_new(content="written after", memory_type="event", domain="d"), check_names=False)
     assert _query(out, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'written OR text'") == [(4,)]
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(_statement("memories_fts_data", "PRIMARY", "PRI\rARY"), id="data-statement"),
+        pytest.param(_statement("memories_fts_docsize", "PRIMARY", "PRI\rARY"), id="docsize-statement"),
+        pytest.param("UPDATE memories_fts_data SET block = x'00' WHERE id = 10", id="structure-record"),
+    ],
+)
+def test_a_copied_memories_db_takes_a_new_memory_past_a_damaged_search_index(tmp_path, monkeypatch, spoil):
+    path = _three(tmp_path)
+    _rewrite(path, spoil)
+    monkeypatch.setattr(sqlite_open, "_read_into", lambda *args, **kwargs: pytest.fail("the file is to be copied"))
+
+    out, _ = _salvaged(path, tmp_path)
+
+    for written in ("first", "second"):  # the second after another start
+        with closing(MemoryStore(out)) as store:
+            store.create(Memory.create_new(content=written, memory_type="event", domain="d"), check_names=False)
+    assert _query(out, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'first OR second OR text'") == [(5,)]
+
+
+_WORK = "INSERT INTO works (id, title, type, created_at, content_path, word_count) VALUES ('w', 't', 't', 'now', 'p', 1)"
+_WORK_TEXT = "INSERT INTO works_fts (id, title, summary, content) VALUES ('w', 't', 's', 'body')"
+
+
+@pytest.mark.parametrize(
+    ("name", "statements", "read", "said"),
+    [
+        pytest.param("works.db", [_WORK], True, True, id="work-without-text"),
+        pytest.param("works.db", [_WORK], False, False, id="work-without-text-copied"),
+        pytest.param("works.db", [_WORK, _WORK_TEXT], True, False, id="work-with-text"),
+        pytest.param("known_names.db", ["DROP TABLE stopword_names"], True, True, id="table-gone"),
+        pytest.param(
+            "crystallizations.db",
+            ["DROP TABLE voice_evolution", "DROP TABLE crystallization_sources"],
+            True,
+            False,
+            id="tables-of-first-use-gone",
+        ),
+    ],
+)
+def test_a_loss_that_no_read_runs_into_is_told_of_a_file_that_was_read(tmp_path, name, statements, read, said):
+    path = _make(tmp_path, name)
+    _run(path, *statements)
+    if read:
+        _write_version(path)  # sound, and not to be copied
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    in_part: list[str] = []
+
+    assert sqlite_open.salvage_database(path, workdir, in_part=in_part) is not None
+    assert in_part == ([name] if said else [])
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400], ids=["writable", "read-only"])
+@pytest.mark.parametrize("reading", READINGS)
+def test_a_lowered_page_count_in_the_header_hides_no_row(tmp_path, monkeypatch, reading, mode):
+    _use(monkeypatch, reading)
+    path = tmp_path / "rows.db"
+    original = _numbered(path)
+    data = bytearray(path.read_bytes())
+    data[28:32] = (3).to_bytes(4, "big")
+    path.write_bytes(data)
+    path.chmod(mode)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    in_part: list[str] = []
+
+    out = sqlite_open.salvage_database(path, workdir, in_part=in_part)
+
+    assert _query(out, "SELECT * FROM m ORDER BY id") == original and in_part == []
+    assert path.read_bytes() == bytes(data)
 
 
 def test_a_damaged_list_in_the_hourly_copy_refuses_nothing(tmp_path):

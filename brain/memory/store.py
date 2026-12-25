@@ -1313,9 +1313,15 @@ class MemoryStore:
         rebuild_search_index(conn, "memories_fts")
 
     @staticmethod
+    def fts_drop(conn: sqlite3.Connection) -> None:
+        """Drop the search index and its vocabulary; a statement or table of it that damage made unloadable raises."""
+        conn.execute("DROP TABLE IF EXISTS memories_vocab")
+        conn.execute("DROP TABLE IF EXISTS memories_fts")
+
+    @staticmethod
     def fts_make_and_rebuild(conn: sqlite3.Connection) -> None:
         """Make the search index, and nothing else of the schema, on a database that holds ``memories`` and none, and fill it
-        (a salvage's new file, #838 8.11). The caller ends the transaction."""
+        (a salvage's new database, #838 8.11). The caller ends the transaction."""
         for statement in SEARCH_TABLES:
             conn.execute(statement)
         MemoryStore.fts_rebuild(conn)
