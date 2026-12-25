@@ -623,7 +623,7 @@ def test_every_whole_member_of_a_damaged_zip_is_in_the_new_one(persona: Path, ha
 
 @pytest.mark.parametrize(
     "damage",
-    ["every-place-up", "every-place-down", "two-places-swapped", "one-place-moved-over-an-entry", "an-entry-listed-twice", "check-number-and-header-name"],
+    ["every-place-up", "every-place-down", "two-places-swapped", "one-place-moved-over-an-entry", "an-entry-listed-twice", "check-number-and-header-name", "numbers-zeroed"],
 )
 def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Path, damage: str) -> None:
     """A damaged place in the list can be another member's header: each keeps its own name, and all come back."""
@@ -641,6 +641,8 @@ def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Pat
     elif damage == "one-place-moved-over-an-entry":  # the first entry points at the second member and hides its entry
         _poke(target, entries[0] + 42, places[1])
         _poke(target, entries[0] + 32, struct.pack("<H", entries[2] - entries[1]))
+    elif damage == "numbers-zeroed":  # check number and sizes: zipfile would read an empty member with a right check number
+        _poke(target, entries[0] + 16, bytes(12))
     elif damage == "an-entry-listed-twice":
         _poke(target, entries[1], target.read_bytes()[entries[0] : entries[1]])
     else:
