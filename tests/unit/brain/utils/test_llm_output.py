@@ -63,9 +63,13 @@ def test_loads_json_object_reads_half_an_emoji_as_a_question_mark_at_any_depth()
     assert loads_json_object(raw) == {"a ?": [{"b": "x ?"}, "\U0001f600 é"], "n": 1.5, "t": True, "z": None}
 
 
-def test_loads_json_object_refuses_an_answer_nested_too_deep_as_a_bad_answer():
-    """Callers catch ValueError; a RecursionError would end their whole tick (#1001)."""
+@pytest.mark.parametrize("depth", [3_000, 100_000])
+def test_loads_json_object_refuses_an_answer_nested_too_deep_as_a_bad_answer(depth: int):
+    """Callers catch ValueError; a RecursionError would end their whole tick (#1001).
+
+    Which step gives up differs: at 3,000 our own walk on a Mac, but json.loads on Windows; at 100,000 json.loads everywhere.
+    """
     from brain.utils.llm_output import loads_json_object
 
     with pytest.raises(ValueError):
-        loads_json_object('{"a": ' + "[" * 3_000 + "]" * 3_000 + "}")
+        loads_json_object('{"a": ' + "[" * depth + "]" * depth + "}")

@@ -51,6 +51,14 @@ def _whole_texts(value: Any) -> Any:
     return value
 
 
+def _loads_whole(text: str) -> Any:
+    """``text`` as JSON, its texts whole. ValueError for anything unusable, an answer nested too deep included."""
+    try:
+        return _whole_texts(json.loads(text))
+    except RecursionError:  # from either step, depending on the platform
+        raise ValueError("the JSON object is nested too deep") from None
+
+
 def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
     """Like :func:`loads_json_object`, plus whether the object was found INSIDE PROSE.
 
@@ -59,7 +67,7 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
     one), but an unrelated object found in a sentence is not.
     """
     try:
-        data = json.loads(raw.strip())
+        data = _loads_whole(raw.strip())
         in_prose = False
     except ValueError:
         fenced = _JSON_FENCE.search(raw)
@@ -70,14 +78,11 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
             if loose is None:
                 raise ValueError("no JSON object found in response") from None
             matched, text = loose.group(1), loose.group(1)
-        data = json.loads(text)
+        data = _loads_whole(text)
         in_prose = bool(raw.replace(matched, "", 1).strip())
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")
-    try:
-        return _whole_texts(data), in_prose
-    except RecursionError:
-        raise ValueError("the JSON object is nested too deep") from None
+    return data, in_prose
 
 
 def loads_json_object(raw: str) -> dict:
