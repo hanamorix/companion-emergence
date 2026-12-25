@@ -511,10 +511,10 @@ def test_a_source_that_cannot_be_opened_is_reported_by_its_own_name(persona, mon
         _make(persona / name, "x")
     real = db_copy.open_copy_source
 
-    def open_source(path):
+    def open_source(path, uri_options=""):
         if Path(path).name == "hebbian.db":
             raise sqlite3.OperationalError("unable to open database file")
-        return real(path)
+        return real(path, uri_options)
 
     monkeypatch.setattr(db_copy, "open_copy_source", open_source)
     db_copy.copy_databases(persona)
