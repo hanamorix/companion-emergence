@@ -1141,3 +1141,124 @@ def test_the_bridge_is_asked_to_exit_and_not_ended_as_a_command(
 
 def test_a_tree_that_is_ended_never_holds_this_process():
     assert os.getpid() not in [child.pid for child in kill._children(psutil.Process(os.getppid()))]
+
+
+# ---- what a repair that fails again and again keeps (build answer B83) -------------------------------------------------------
+
+
+def _no_hard_links(monkeypatch) -> None:
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EPERM, "no hard links on this disk")
+
+    monkeypatch.setattr(os, "link", refuse)
+
+
+def _stuck(monkeypatch, name: str) -> list[bool]:
+    """The side file ``name``, which is made here, cannot be moved aside while the list's one item is True."""
+    stuck = [True]
+    real = sqlite_open.move_aside
+
+    def move(path, *args, **kwargs):
+        if stuck[0] and path.name == name:
+            raise PermissionError(errno.EACCES, "held", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_open, "move_aside", move)
+    return stuck
+
+
+def _added_back(persona: Path) -> dict:
+    (question,) = [e for e in question_notice.read(persona)["files"].values() if e["question"] == "add_back"]
+    return question
+
+
+@pytest.mark.parametrize("case", ["restore", "salvage", "coarse-file-times"])
+def test_a_wal_that_stays_stuck_leaves_one_set(persona, starts, _no_real_stop, monkeypatch, case):
+    _copied_persona(persona)
+    if case == "salvage":
+        _edit_record(persona, "size")  # no verified copy
+    else:
+        shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)  # no replay: there is a question to name the folder
+    _damage(persona / "memories.db")
+    wal = b"w" * 100
+    (persona / "memories.db-wal").write_bytes(wal)
+    _write_note(persona)
+    _no_hard_links(monkeypatch)
+    if case == "coarse-file-times":
+        monkeypatch.setattr(shutil, "copystat", lambda *args, **kwargs: None)  # the copy's time is not the file's
+    stuck = _stuck(monkeypatch, "memories.db-wal")
+    failures: list = []
+
+    def sleep(seconds: float) -> None:
+        if _note(persona)["state"] == "salvage_question":
+            request = {"question": "salvage", "answer": "yes", "files": [NOTE]}
+            (persona / "question_request_0000000000001.json").write_text(json.dumps(request), encoding="utf-8")
+            return
+        failures.append(seconds)
+        stuck[0] = len(failures) < 3
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert len(failures) == 3 and _note(persona) is None
+    (folder,) = (persona / dev_constants.DAMAGED_FILES_DIRNAME).iterdir()
+    files = {path.name for path in folder.iterdir()}
+    assert {"hebbian.db", "memories.db", "memories.db.bak1"} <= files
+    assert not [name for name in files if name.endswith(("db-1", "bak1-1"))], "nothing is copied a second time"
+    assert (folder / "memories.db-wal").read_bytes() == wal
+    if case != "salvage":
+        assert _added_back(persona)["folders"] == [f"{dev_constants.DAMAGED_FILES_DIRNAME}/{folder.name}"]
+
+
+def test_a_wal_joins_only_the_very_file_that_was_kept(persona, starts, _no_real_stop, monkeypatch):
+    name = "kindled_link/kindled_link.db"  # one folder down, as in the kept set
+    path = persona / name
+    _make_db(path)
+    assert db_copy.copy_databases(persona)
+    _damage(path)
+    wal = path.with_name(path.name + "-wal")
+    wal.write_bytes(b"w" * 100)
+    _write_note(persona, [name])
+    _no_hard_links(monkeypatch)
+    stuck = _stuck(monkeypatch, wal.name)
+    failures: list = []
+
+    def sleep(seconds: float) -> None:
+        failures.append(seconds)
+        if len(failures) == 2:
+            path.write_bytes(GARBAGE + b"written meanwhile")
+        stuck[0] = len(failures) < 4
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert len(failures) == 4 and _note(persona) is None
+    first, second = _kept(persona, name)
+    assert [first.read_bytes(), second.read_bytes()] == [GARBAGE, GARBAGE + b"written meanwhile"]
+    assert [kept.parent for kept in _kept(persona, f"{name}-wal")] == [second.parent]
+
+
+def test_a_replayed_file_is_kept_when_the_log_is_lost_before_the_next_attempt(persona, starts, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    real = db_repair._report
+    failures: list = []
+
+    def report(persona_dir, name, action, detail, **kwargs):
+        if action in ("database_restored", "restored_without_replay") and len(failures) < 2:
+            raise OSError("after the swap")
+        real(persona_dir, name, action, detail, **kwargs)
+
+    def sleep(seconds: float) -> None:
+        failures.append(seconds)
+        if len(failures) == 1:
+            shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+
+    monkeypatch.setattr(db_repair, "_report", report)
+
+    db_repair.run_repair(persona, sleep=sleep)
+
+    assert len(failures) == 2 and _contents(persona) == ["old"]
+    _first, replayed = _kept(persona, "memories.db")  # a third attempt keeps the bare copy no second time
+    with closing(sqlite3.connect(replayed)) as conn:
+        assert sorted(row[0] for row in conn.execute("SELECT content FROM memories")) == ["newer", "old"]
+    assert f"{dev_constants.DAMAGED_FILES_DIRNAME}/{replayed.parent.name}" in _added_back(persona)["folders"]
