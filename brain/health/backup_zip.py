@@ -31,6 +31,8 @@ from brain.utils.file_ops import delete_file, make_dirs, open_read, replace_file
 # ``LZMAError``, ``RuntimeError``; a damaged place in the list, when the list is written again: ``struct.error``; an absurd
 # one, when it is sought: ``OverflowError``); a caller sees one OSError.
 _ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, struct.error, EOFError, ValueError, RuntimeError, OverflowError)
+# The packed size of nothing, per method that a folder's entry can have.
+_EMPTY_PACKED = {zipfile.ZIP_STORED: 0, zipfile.ZIP_DEFLATED: 2, zipfile.ZIP_BZIP2: 14}
 
 
 @contextmanager
@@ -79,7 +81,9 @@ def read_member(zip_path: Path, name: str, check: Callable[[bytes], bool] | None
     with _as_os_error(zip_path), zipfile.ZipFile(zip_path) as zf:
         if name not in zf.namelist():
             return None
-        data = zf.read(_as_written(zf.getinfo(name)))
+        info = zf.getinfo(name)
+        with _lzma_memory(info):
+            data = zf.read(_as_written(info))
     return data if check is None or check(data) else None
 
 
@@ -87,15 +91,45 @@ def _as_written(info: zipfile.ZipInfo) -> zipfile.ZipInfo:
     """``info``; ``BadZipFile`` for an entry or header that is damaged. The app writes bzip2; a zip that somebody packed again
     by hand is read too (stored, deflate or lzma). Damaged are: no packed bytes (``zipfile`` reads that as an empty member with
     a right check number, and a run of zeros makes one); any other method (a damaged method byte can end in an error of a
-    decompressor); and, but for bzip2, which packs even nothing into some bytes, an entry that says it holds nothing."""
+    decompressor); and an entry that says it holds nothing, unless it is bzip2 with the packed size of an empty stream."""
     method = info.compress_type
     if (
         not info.compress_size
         or method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA)
-        or (method != zipfile.ZIP_BZIP2 and not info.file_size)
+        or (not info.file_size and (method, info.compress_size) != (zipfile.ZIP_BZIP2, _EMPTY_PACKED[zipfile.ZIP_BZIP2]))
     ):
         raise zipfile.BadZipFile(f"damaged entry for {info.orig_filename}")
     return info
+
+
+def _folder_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bool:
+    """Whether an entry of the list is a folder's, which a zip packed again by hand has and which is no member (B98): its name
+    ends in "/", it says it holds nothing, its packed size is that of an empty stream of its method, and it reads (``zipfile``
+    then also finds the same name in the header). Raises for one that looks so and does not read."""
+    if not (
+        info.orig_filename.endswith("/")
+        and info.file_size == 0
+        and info.CRC == 0
+        and info.compress_size == _EMPTY_PACKED.get(info.compress_type)
+    ):
+        return False
+    zf.read(info)
+    return True
+
+
+@contextmanager
+def _lzma_memory(info: zipfile.ZipInfo) -> Iterator[None]:
+    """A damaged dictionary size of an lzma member asks for more memory than there is: the member is damaged (B98). From a
+    bzip2 member, which is what the app writes, a ``MemoryError`` is raised as it is, so that a real shortage drops none.
+
+    Accepted edge (P4, B98): a real shortage while a sound lzma member of a re-packed zip is read can drop it from the new zip;
+    it is then named lost unless the disk has it, and is in the old zip for 14 days."""
+    try:
+        yield
+    except MemoryError as exc:
+        if info.compress_type != zipfile.ZIP_LZMA:
+            raise
+        raise zipfile.BadZipFile(f"damaged entry for {info.orig_filename}") from exc
 
 
 def own_name(name: str, data: bytes) -> str:
@@ -106,7 +140,7 @@ def own_name(name: str, data: bytes) -> str:
 
 def _test_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
     """Read one member to its end, so that ``zipfile`` checks its CRC; raises for a member that cannot be read."""
-    with zf.open(_as_written(info)) as fh:
+    with _lzma_memory(info), zf.open(_as_written(info)) as fh:
         while fh.read(io.DEFAULT_BUFFER_SIZE):
             pass
 
@@ -208,7 +242,8 @@ def add_to_zip(
                         continue
                     if stopped or should_stop():
                         break  # the quick check above is all that is left
-                    _test_member(zf, info)
+                    if not _folder_entry(zf, info):
+                        _test_member(zf, info)
         fsync_file(staged)
         replace_file(staged, zip_path)  # atomic-write: ok -- publishes the finished, checked zip by rename
         unfinished = False
@@ -278,7 +313,7 @@ def _unpack(fh: BinaryIO, start: int, info: zipfile.ZipInfo) -> bytes | None:
     _as_written(info)
     fh.seek(start)
     data = bytearray()
-    with zipfile.ZipExtFile(fh, "r", info) as member:
+    with _lzma_memory(info), zipfile.ZipExtFile(fh, "r", info) as member:
         while piece := member.read(io.DEFAULT_BUFFER_SIZE):
             data += piece
     return bytes(data) if len(data) == info.file_size else None
@@ -334,6 +369,7 @@ class Rebuilt(NamedTuple):
     header_only: tuple[str, ...] = ()  # of those, the names that no entry of the list gives
     renamed: tuple[tuple[str, str, str], ...] = ()  # (list's name, header's name, the one kept under) where the two differ
     claimed_twice: tuple[tuple[str, tuple[str, ...]], ...] = ()  # (name, the names its texts are kept under)
+    folders: tuple[str, ...] = ()  # the entries passed over as folders'
 
 
 class _ClaimedTwiceError(Exception):
@@ -362,6 +398,11 @@ def rebuild_zip(
     one of the list's entry for that place, when the entry has that check number and size, and the header's; ``name_of`` says
     which of them count.
 
+    An entry that is a folder's (``_folder_entry``) is not taken over, is not lost and does not count when asking whether any
+    member reads; the row names it. Accepted (P4, B98): a real member whose two records are damaged into that look is named
+    there too and is only in the old zip, for 14 days; while no rebuild runs its bytes stay in the zip, but nothing names it
+    and it is not found under its own name.
+
     A member that the content alone names (an upload: ``name_of(data, None, None)`` is not None) takes the name ``name_of``
     gives for the two. Any other (a conversation part) is not taken when neither name counts, and its name can be in doubt
     (B80). A member whose two names count and differ is kept under ``own_name`` of the list's and claims neither, so another
@@ -389,7 +430,7 @@ def rebuild_zip(
     Accepted (P4, B80): a name that only the list or only the header gives can be another part's, and the row can then say that
     no member is lost. By reading the code it takes two or more damages of one zip. That part's name then counts as backed up,
     so its own text is not added again from its file and is missing from the new zip; a restore offer can also write the other
-    text into the part's file, if the file later cannot be read, on a yes."""
+    text into the part's file, if the file later cannot be read, on a yes (issue 988)."""
     should_stop = should_stop or (lambda: False)
 
     def unless_damage(exc: OSError) -> None:
@@ -421,6 +462,8 @@ def rebuild_zip(
     missing: list[zipfile.ZipInfo] = []  # listed, and did not read through the list
     taken: set[int] = set()  # the places whose member is in the new file
     came_back = 0
+    passed = 0  # entries passed over as folders'
+    folders: dict[str, None] = {}  # their names, each once
     header_only: list[str] = []
     renamed: list[tuple[str, str, str]] = []
     claims: dict[str, set[str]] = {}  # per conversation name claimed, the own names of the texts that claim it
@@ -454,7 +497,13 @@ def rebuild_zip(
                     return stopped
                 try:
                     with _as_os_error(zip_path):
-                        data = old.read(_as_written(info))
+                        if _folder_entry(old, info):
+                            folders[info.orig_filename] = None
+                            passed += 1
+                            taken.add(info.header_offset)  # the walk over the headers takes nothing from its place
+                            continue
+                        with _lzma_memory(info):
+                            data = old.read(_as_written(info))
                 except OSError as exc:
                     unless_damage(exc)
                     missing.append(info)
@@ -465,7 +514,7 @@ def rebuild_zip(
                 taken.add(info.header_offset)
             list_partial = list_damaged
             # A list that opens while no member reads through it is damaged too (one wrong byte in the end record).
-            list_damaged = list_partial or (bool(infos) and len(missing) == len(infos))
+            list_damaged = list_partial or (bool(missing) and len(missing) + passed == len(infos))
             if not (list_damaged or missing):
                 return None
             listed_names = {info.filename for info in infos}
@@ -539,6 +588,7 @@ def rebuild_zip(
             header_only=tuple(header_only),
             renamed=tuple(renamed),
             claimed_twice=tuple((name, tuple(sorted(claims[name]))) for name in sorted(clashed)),
+            folders=tuple(folders),
         )
         kept = before_swap(rebuilt)
         try:
