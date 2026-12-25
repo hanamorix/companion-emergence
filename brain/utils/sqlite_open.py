@@ -12,7 +12,7 @@ corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
 Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes. The search
-index of ``memories.db`` is checked at an open only when that check does not pass, and by the bridge at its start (#838
+index of ``memories.db`` is checked at an open only when that check names only indexes, and by the bridge at its start (#838
 B90). Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
 mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7). In the
 live pair a short ordinary index is damage too while the pair has a verified copy (`_mend_indexes`). A search index that no
@@ -555,7 +555,7 @@ def _is_covered(db_path: Path) -> bool:
 
 def check_search_index(db_path: Path, conn: sqlite3.Connection | None = None, *, once: bool = True) -> bool | None:
     """The check of a search index: of ``memories.db`` (#838 B90: at the bridge's start; in any other process when a first
-    open's integrity check does not pass; and in the hourly copy job), and of ``works.db`` (#838 B76: after its integrity check
+    open's integrity check names only indexes; and in the hourly copy job), and of ``works.db`` (#838 B76: after its integrity check
     has passed), and of either when the integrity check of the live file ends in SQLite's plain error (B89). On ``conn`` when
     one is given, the database told by its name; else on an open of its own of ``memories.db``, where ``once`` makes the check
     at most once per process. A fault of the check itself does not fail the open; a refusal of its own open (the damage note,
@@ -607,6 +607,11 @@ def _index_holds_more(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _names_only_indexes(found: BrainIntegrityError) -> bool:
+    """True when the failed check came back as rows, each naming an index or a search index. A page, or a raised error, is not."""
+    return found.__cause__ is None and all(_INDEX_ONLY_ROW.match(row) for row in found.detail.split("; "))
+
+
 def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, live: Path) -> bool:
     """Rebuild the indexes of ``db_path`` when the failed check ``found`` names only indexes and no index holds an entry its
     table lacks; the comparison and the rebuild run under one write lock. True: check again. False: what was found is damage.
@@ -632,7 +637,7 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
     - the search index of ``works.db`` keeps its own copy of the text: if a lost write took a work out of that copy, the mend
       leaves the work listed but not found by search; no text of the work is lost."""
     rows = found.detail.split("; ")
-    if found.__cause__ is not None or not all(_INDEX_ONLY_ROW.match(row) for row in rows):
+    if not _names_only_indexes(found):
         return False
     if db_path == live and live.name in PAIR_DATABASES and any(_ORDINARY_INDEX_ROW.match(row) for row in rows):
         # imported here: `unreadable` imports this module
@@ -738,8 +743,8 @@ def _is_plain_error(found: BrainIntegrityError) -> bool:
 
 def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: float) -> bool | None:
     """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
-    error (#838 B89), whoever asked. Only the plain error: a writing connection on a file that is damaged otherwise can lose its
-    ``-wal``, which the repair keeps. On a plain connection, so that no open of the store runs a check inside this one. True
+    error (#838 B89), whoever asked. Only the plain error: a mend of a file that is damaged otherwise can write over pages that
+    could still be read, before the repair keeps the file. On a plain connection, so that no open of the store runs a check inside this one. True
     when it was tried to its end, False when a fault from outside (a held database, a full disk) stopped it, None when this is
     no case for it."""
     from brain.works.location import WORKS_DB_FILENAME
@@ -853,9 +858,13 @@ def _connect_checked(
     read-only disk fails the open either way. A check of ``works.db`` that ends in SQLite's plain error and leaves the file as
     it is writes the report row that ``memories.db`` writes, though its store did not ask (#838 B89).
 
-    When a first open's check of ``memories.db`` does not pass, for any reason but a held database, its search index is checked
-    and the integrity check made once more, before anything is stopped or the open fails (#838 B90: a dropped table of the index reads
-    as "SQL logic error", which `_check_and_mend` mends itself, B89)."""
+    When a first open's check of ``memories.db`` does not pass and names only indexes, its search index is checked and the
+    integrity check made once more, before anything is stopped or the open fails (#838 B90). Any other failure gets no mend
+    here: the mend makes the index anew, and in a damaged file it can write over pages that are wrongly listed as free, so
+    memories that could still be read would be gone before the repair keeps the file. A dropped table of the index reads as
+    "SQL logic error", which `_check_and_mend` mends itself (B89). What is left, where such a write can still happen: that
+    mend on the plain error, which can hide a damaged list of free pages; the hourly copy job; and the check after a failed
+    save of a memory. None of the three has a passed integrity check just before."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.works.location import WORKS_DB_FILENAME
 
@@ -866,8 +875,7 @@ def _connect_checked(
         try:
             return check(), True
         except BrainIntegrityError as exc:
-            # the plain error has had its mend inside `check`
-            if not (first and Path(db_path).name == "memories.db") or is_lock_error(exc.__cause__) or _is_plain_error(exc):
+            if not (first and Path(db_path).name == "memories.db" and _names_only_indexes(exc)):
                 raise
             # a search-index check that meets a held database is left out: what the integrity check found still counts
             with suppress(sqlite3.Error):
@@ -2457,10 +2465,11 @@ def move_database_aside(
 #   the change recording takes it for a table like any other) and are counted for the user with the rest;
 # - SQLite's program reads freed pages too, so rows that were deleted can come back, into their table or ``lost_and_found``:
 #   the line the user is asked with says so;
-# - of the rows the program could not place, only those a key index of their table lists go back (`_place_listed`, #838 B87).
-#   The rest stay in ``lost_and_found``: rows of tables with no key index, rows no index confirms in the other databases and
-#   in tables that hold no memory or link, and every case where Python's reading is the one used, which finds no such rows
-#   (issue 973).
+# - of the rows the program could not place, those a key index of their table lists go back (`_place_listed`, #838 B87), and
+#   the user is asked about the others that look like memories or links (B87Q). The rest stay in ``lost_and_found``: rows of
+#   tables with no key index, rows no index confirms in the other databases and in tables that hold no memory or link, of two
+#   differing rows for one memory or link those that the list of free pages does not decide between (`choose_unconfirmed`),
+#   and every case where Python's reading is the one used, which finds no such rows (issue 973).
 #
 # Accepted edges of a damaged list of tables (#838 B71, P4; the owner: "I'd leave as built"; issue #973). The list is not
 # mended (the memories' search index aside, which is made anew): entries can be left out or lost, mostly said. Without a
@@ -2619,6 +2628,22 @@ def table_as_made(conn: sqlite3.Connection, database: str, table: str) -> bool:
 
 
 
+class Unconfirmed(NamedTuple):
+    """A row of the program's ``lost_and_found`` that looks like a memory or a link and that no index has put back (#838 B87Q):
+    the program's table and the row's own number there, its table, its values by column with ``rowid``, and whether it stands
+    on a page that the list of free pages names."""
+
+    lost: str
+    number: int
+    table: str
+    row: dict
+    freed: bool
+
+
+# The tables whose unconfirmed rows are offered, and the database each is the app's in.
+_OFFERED = {"memories": PAIR_DATABASES[0], "hebbian_edges": PAIR_DATABASES[1]}
+
+
 def salvage_database(
     source: Path,
     workdir: Path,
@@ -2627,6 +2652,8 @@ def salvage_database(
     in_part: list[str] | None = None,
     stopped: list[str] | None = None,
     tally: RowTally | None = None,
+    beside: Path | None = None,
+    offer: list[Unconfirmed] | None = None,
 ) -> Path | None:
     """A new database in ``workdir`` with what can be read of ``source``, which passes the integrity check; None when nothing
     can be read of it (no table at all, or every reading fails). ``needs`` names a table without which it is not the database
@@ -2642,7 +2669,8 @@ def salvage_database(
     says nothing about the data.
 
     A damaged value of a row is replaced from the hourly copy beside ``source``, or filled in, or the row is left out
-    (`mend_row`); ``tally`` gets the rows of the reading that is returned.
+    (`mend_row`); ``tally`` gets the rows of the reading that is returned, and ``offer`` its unconfirmed rows (#838 B87Q),
+    with which the table ``needs`` names may be empty.
 
     A reading of one of the app's databases counts only when its tables and columns are the app's (`_expected_layout`), before
     any store opens it: a store adds what it misses and would start it empty. Its stored triggers are left out
@@ -2658,17 +2686,19 @@ def salvage_database(
     try:
         for reading in (
             _copy_if_sound,
-            partial(_recover_with_program, stopped=stopped, hourly=hourly, tally=tally, expected=expected),
+            partial(_recover_with_program, stopped=stopped, hourly=hourly, tally=tally, expected=expected, offer=offer),
             partial(_read_with_python, hourly=hourly, tally=tally),
         ):
-            copy = _fresh_copy(source, workdir)
+            copy = _fresh_copy(source, workdir, beside)
             remove_database_files(out)
             tally.clear()
+            if offer is not None:
+                offer.clear()
             sound = reading is _copy_if_sound
-            if reading(copy, out) and _is_salvage(out, needs, expected, sound=sound):
+            if reading(copy, out) and _is_salvage(out, needs, expected, sound=sound or bool(offer)):
                 _drop_triggers(out)
                 if in_part is not None and not sound:
-                    if not _reads_to_the_end(_fresh_copy(source, workdir)) or _lacks(out, expected):
+                    if not _reads_to_the_end(_fresh_copy(source, workdir, beside)) or _lacks(out, expected):
                         in_part.append(source.name)
                 return out
             if shutil.disk_usage(workdir).free < stat_path(source).size:  # the program and SQLite do not say "disk full" apart
@@ -2680,12 +2710,12 @@ def salvage_database(
             remove_database_files(workdir / name)
 
 
-def database_holds_no_table(source: Path, workdir: Path) -> bool:
+def database_holds_no_table(source: Path, workdir: Path, beside: Path | None = None) -> bool:
     """True when ``source`` opens cleanly and holds no table, which is what a refused open leaves behind (build answer B53).
     A held file, a full disk or a disk error raises."""
     from brain.health.anomaly import BrainIntegrityError
 
-    copy = _fresh_copy(source, workdir)
+    copy = _fresh_copy(source, workdir, beside)
     try:
         check_database_file(copy, caller="salvage")
         with closing(sqlite3.connect(copy, factory=PrivateTextConnection)) as conn:
@@ -2765,11 +2795,15 @@ def _reads_to_the_end(copy: Path) -> bool:
     return True
 
 
-def _fresh_copy(source: Path, workdir: Path) -> Path:
+def _fresh_copy(source: Path, workdir: Path, beside: Path | None = None) -> Path:
+    """``source`` with its side files, copied into ``workdir``. ``beside`` is a kept copy of it: a side file that is not
+    beside ``source``, or holds nothing there, is taken from beside that."""
     copy = workdir / _SALVAGE_COPY
     remove_database_files(copy)
     for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
         part = source.with_name(source.name + suffix)
+        if beside is not None and suffix and ((there := stat_path(part)) is None or not there.size):
+            part = beside.with_name(beside.name + suffix)
         if stat_path(part) is not None:
             copy_synced(part, target := copy.with_name(copy.name + suffix))
             make_writable(target)  # it keeps the mode of a file that may not be written; Windows then refuses its delete
@@ -2794,7 +2828,7 @@ def _about_the_data(exc: BaseException) -> bool:
 def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] | None, *, sound: bool) -> bool:
     """True when ``out`` passes the integrity check, its list of tables holds together and is what ``expected`` asks
     (`_expected_layout`), and it holds a table, the one ``needs`` names among them, with a row in it unless ``out`` is the copy
-    of a ``sound`` file."""
+    of a ``sound`` file (or has unconfirmed rows to offer, #838 B87Q)."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
@@ -2814,6 +2848,15 @@ def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] 
         if not _about_the_data(exc):
             raise
         return False
+
+
+def copy_holds_its_table(path: Path, name: str) -> bool:
+    """Whether ``path``, a copy of the database ``name``, passes its check and holds its table (``memories.db`` and
+    ``hebbian.db`` their own, another one some table), by the salvage's own test: a file of zero bytes passes SQLite's check
+    and is no copy (#838 B93). The salvage's reading of ``hebbian.db`` asks for no table of its own: it takes what can be
+    read."""
+    needs = dict(zip(PAIR_DATABASES, ("memories", _LINKS_TABLE), strict=True)).get(name)
+    return _is_salvage(path, needs, None, sound=True)
 
 
 def _drop_triggers(path: Path) -> None:
@@ -2881,6 +2924,7 @@ def _recover_with_program(
     tally: RowTally,
     stopped: list[str] | None = None,
     expected: tuple[_Layout, _Layout] | None = None,
+    offer: list[Unconfirmed] | None = None,
 ) -> bool:
     """SQLite's program: ``.recover`` of ``copy`` into a new file by the same program, which is then read into ``out`` as
     Python reads (that builds the search indexes anew). The program leaves out, without a word, every row that its table
@@ -2940,7 +2984,7 @@ def _recover_with_program(
         if why is not None and stopped is not None:
             stopped.append(why)
         return False
-    return _read_with_python(recovered, out, hourly=hourly, tally=tally, damaged=copy, expected=expected)
+    return _read_with_python(recovered, out, hourly=hourly, tally=tally, damaged=copy, expected=expected, offer=offer)
 
 
 def _read_with_python(
@@ -2951,6 +2995,7 @@ def _read_with_python(
     tally: RowTally,
     damaged: Path | None = None,
     expected: tuple[_Layout, _Layout] | None = None,
+    offer: list[Unconfirmed] | None = None,
 ) -> bool:
     """Read ``source`` table by table into the new file ``out``, past what cannot be read (`readable_rows`). Text that is not
     UTF-8 gets replacement characters: as it was, every read of its row would raise. ``damaged`` is the file SQLite's program
@@ -2967,7 +3012,7 @@ def _read_with_python(
             ) as first:
                 if first is not None:
                     first.text_factory = decoded_text
-                _read_into(src, dst, hourly=hourly, tally=tally, first=first, expected=expected)
+                _read_into(src, dst, hourly=hourly, tally=tally, first=first, expected=expected, offer=offer)
             dst.commit()
     except _CONTENT_FAULTS as exc:
         if not _about_the_data(exc):
@@ -3107,6 +3152,11 @@ def column_info(conn: sqlite3.Connection, table: str) -> dict[str, tuple[str, bo
     return {row[1]: (row[2].upper(), bool(row[3]), row[5]) for row in rows}
 
 
+def _key_columns(info: dict[str, tuple[str, bool, int]]) -> list[str]:
+    """The columns of the key of a table (`column_info`), in the key's order."""
+    return sorted((column for column in info if info[column][2]), key=lambda column: info[column][2])
+
+
 def _damaged(table: str, column: str, info: tuple[str, bool, int], value: object) -> bool:
     from brain.memory.store import _metadata_or_none, _row_to_memory
 
@@ -3166,7 +3216,7 @@ def mend_row(
         for column, value in row.items()
         if column in refused or (column in info and _damaged(table, column, info[column], value))
     ]
-    keys = sorted((column for column in info if info[column][2]), key=lambda column: info[column][2])
+    keys = _key_columns(info)
     if table == "works_fts":
         keys = ["id"]  # its content table has no key: a work's words are matched by the work
     key = tuple(row.get(column) for column in keys)
@@ -3245,6 +3295,7 @@ def _read_into(
     tally: RowTally,
     first: sqlite3.Connection | None = None,
     expected: tuple[_Layout, _Layout] | None = None,
+    offer: list[Unconfirmed] | None = None,
 ) -> None:
     """Make ``dst`` from ``src``. ``first`` is the damaged file that ``src``, the output of SQLite's program, was made from
     (#838 8.11 step 2): each table's rows are taken from it first, and then those of ``src`` under a row number it gave no row
@@ -3300,7 +3351,8 @@ def _read_into(
         stored = ", ".join(["id", *(f"c{i}" for i in range(len(columns)))])
         into(f"{name}_content", name, columns=stored, names=["rowid", *columns])
     if first is not None and expected is not None:
-        _place_listed(src, dst, first, tables.keys() & expected[1].keys(), expected, hourly=hourly, tally=tally)
+        listed = tables.keys() & expected[1].keys()
+        _place_listed(src, dst, first, listed, expected, hourly=hourly, tally=tally, offer=offer)
     if any(name == "sqlite_sequence" for _, name, _ in schema):  # ids that were given out are not given out again
         highest: dict = {}
         for source in sources:
@@ -3357,12 +3409,16 @@ def _place_listed(
     *,
     hourly: CopyRows,
     tally: RowTally,
+    offer: list[Unconfirmed] | None = None,
 ) -> None:
     """Put the rows that SQLite's program left in ``lost_and_found`` of ``src`` back into their table of ``dst``, where the
     key index of exactly one of ``tables`` in the damaged file ``first`` lists the row under its number and key (#838 build
     answer B87). When in doubt a row stays where it is: on a free page, a number or key the table already holds, two rows that
     differ under one number, more values than the table has columns. Nothing is placed when the list of free pages or the
-    file's list of tables is in doubt. An error of the content ends the placing, and the reading stands."""
+    file's list of tables is in doubt. An error of the content ends the placing, and the reading stands.
+
+    ``offer`` gets the rows that look like memories or links (`_collect_unconfirmed`, B87Q): none with a list of tables in
+    doubt, and all, those on free pages too, with a list of free pages in doubt."""
     try:
         own = {name for (name,) in first.execute("SELECT name FROM sqlite_master")}
         # the program's table: one the file holds itself is an earlier salvage's, and is left as it is
@@ -3377,15 +3433,40 @@ def _place_listed(
         if not _as_the_app_makes_it(_layout(first), *expected):
             return
         free = _free_pages(Path(first.execute("PRAGMA database_list").fetchone()[2]))
-        if free is None:
-            return
+    except _CONTENT_FAULTS as exc:
+        _raise_disk_faults(exc)
+        logger.warning("salvage: the rows the program could not place cannot be looked at (%s)", exc)
+        return
+    if free is not None:
+        _place_by_index(src, dst, first, made[0], tables, free, hourly=hourly, tally=tally)
+    if offer is not None:
+        try:
+            _collect_unconfirmed(src, dst, first, made[0], tables, free or set(), offer)
+        except _CONTENT_FAULTS as exc:
+            _raise_disk_faults(exc)
+            logger.warning("salvage: the unconfirmed rows cannot all be looked at (%s)", exc)
+
+
+def _place_by_index(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    first: sqlite3.Connection,
+    made: str,
+    tables: Iterable[str],
+    free: set[int],
+    *,
+    hourly: CopyRows,
+    tally: RowTally,
+) -> None:
+    """The placing of `_place_listed`, from the program's table ``made``."""
+    try:
         keyed = {}  # table: its columns, its key index, and the places of that index's columns among them
         for table in tables:
             for _, index, _, origin, _ in first.execute(f"PRAGMA index_list({_quoted(table)})").fetchall():
                 if origin == "pk":
                     places = [row[1] for row in first.execute(f"PRAGMA index_info({_quoted(index)})").fetchall()]
                     keyed[table] = list(_columns(first, table)), index, places
-        lost = _quoted(made[0])
+        lost = _quoted(made)
         listed: dict[tuple[str, int], list[tuple]] = {}  # (table, row number): the lost rows' own numbers and values
         for own_number, _, page, count, number, *values in src.execute(f"SELECT rowid, * FROM {lost}"):  # noqa: S608
             if number is None or page in free:
@@ -3416,24 +3497,137 @@ def _place_listed(
                 copies = [own_number for own_number, _ in rows]
                 batches.setdefault((table, len(values)), []).append((copies, {"rowid": number, **key}))
         for (table, count), rows in batches.items():
-            # only the columns the row has, so that a row of an older layout gets the app's defaults for the others
-            names = ", ".join(map(_quoted, keyed[table][0][:count]))
-            picked = ", ".join(f"c{at}" for at in range(count))
-            src.execute(f"CREATE TEMP TABLE placing ({names})")
-            src.executemany(
-                f"INSERT INTO temp.placing (rowid, {names}) SELECT id, {picked} FROM {lost} WHERE rowid = ?",  # noqa: S608
-                [(copies[0],) for copies, _ in rows],
-            )
-            _copy_rows([src], dst, "placing", table, hourly=hourly, tally=tally, columns="rowid, *")
-            src.execute("DROP TABLE temp.placing")
+            numbers = [copies[0] for copies, _ in rows]
+            _put_lost(src, dst, made, table, keyed[table][0][:count], numbers, hourly=hourly, tally=tally)
             # what `_copy_rows` did not take stays where it is
-            gone = [(own_number,) for copies, place in rows if _holds(dst, table, place) for own_number in copies]
-            dst.executemany(f"DELETE FROM {lost} WHERE rowid = ?", gone)  # noqa: S608
-        if dst.execute(f"SELECT 1 FROM {lost}").fetchone() is None:  # noqa: S608
-            dst.execute(f"DROP TABLE {lost}")
+            gone = [own_number for copies, place in rows if _holds(dst, table, place) for own_number in copies]
+            _take_from_lost(dst, made, gone)
     except _CONTENT_FAULTS as exc:
         _raise_disk_faults(exc)
         logger.warning("salvage: the rows the program could not place cannot all be looked at (%s)", exc)
+
+
+def _put_lost(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    lost: str,
+    table: str,
+    columns: list[str],
+    numbers: list[int],
+    *,
+    hourly: CopyRows,
+    tally: RowTally,
+) -> None:
+    """Put the rows of ``src``'s table ``lost`` that have these own numbers into ``table`` of ``dst`` through `_copy_rows`, under
+    their row numbers. ``columns`` are only those the rows have, so that a row of an older layout gets the app's defaults for
+    the others."""
+    names = ", ".join(map(_quoted, columns))
+    picked = ", ".join(f"c{at}" for at in range(len(columns)))
+    src.execute(f"CREATE TEMP TABLE placing ({names})")
+    src.executemany(
+        f"INSERT INTO temp.placing (rowid, {names}) SELECT id, {picked} FROM {_quoted(lost)} WHERE rowid = ?",  # noqa: S608
+        [(number,) for number in numbers],
+    )
+    _copy_rows([src], dst, "placing", table, hourly=hourly, tally=tally, columns="rowid, *")
+    src.execute("DROP TABLE temp.placing")
+
+
+def _take_from_lost(dst: sqlite3.Connection, lost: str, numbers: list[int]) -> None:
+    """Delete these rows of the table ``lost``, and the table when none is left."""
+    dst.executemany(f"DELETE FROM {_quoted(lost)} WHERE rowid = ?", [(number,) for number in numbers])  # noqa: S608
+    if dst.execute(f"SELECT 1 FROM {_quoted(lost)}").fetchone() is None:  # noqa: S608
+        dst.execute(f"DROP TABLE {_quoted(lost)}")
+
+
+def _collect_unconfirmed(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    first: sqlite3.Connection,
+    made: str,
+    tables: Iterable[str],
+    free: set[int],
+    offer: list[Unconfirmed],
+) -> None:
+    """Add to ``offer`` each row of the program's table ``made`` that looks like a memory or a link (#838 B87Q): as many values
+    as the table has columns, or an older layout of it, and none of them damaged. Rows that were placed are among them; their
+    key is held, and `choose_unconfirmed` leaves them out."""
+    for table, database in _OFFERED.items():
+        if table not in tables:
+            continue
+        columns = list(_columns(first, table))
+        least = len(_app_layouts(database)[0][table])  # as first made: without the columns that the store adds
+        info = column_info(dst, table)
+        for own_number, _, page, count, number, *values in src.execute(f"SELECT rowid, * FROM {_quoted(made)}"):  # noqa: S608
+            if number is None or not least <= count <= len(columns):
+                continue
+            row = dict(zip(columns[:count], values[:count], strict=True))
+            if not any(_damaged(table, column, info[column], value) for column, value in row.items()):
+                offer.append(Unconfirmed(made, own_number, table, row | {"rowid": number}, page in free))
+
+
+def choose_unconfirmed(offer: list[Unconfirmed], base: Path, table: str) -> list[list[Unconfirmed]]:
+    """The rows of ``table`` in ``offer`` that can be put into the database ``base``, each as its copies (#838 B87Q): none
+    whose id, or whose two ends, ``base`` holds. Of rows that differ for one, those on a page named free give way; when that
+    does not decide, none is put (issue 973)."""
+    with closing(sqlite3.connect(base, factory=PrivateTextConnection)) as conn:
+        keys = _key_columns(column_info(conn, table))
+        same: dict[tuple, list[Unconfirmed]] = {}
+        for found in offer:
+            if found.table == table:
+                same.setdefault(tuple(found.row[column] for column in keys), []).append(found)
+        chosen = []
+        for key, rows in same.items():
+            if _holds(conn, table, dict(zip(keys, key, strict=True))):
+                continue
+            kept = [found for found in rows if not found.freed] or rows
+            values = [{column: value for column, value in found.row.items() if column != "rowid"} for found in kept]
+            if all(value == values[0] for value in values):
+                chosen.append(kept)
+    return chosen
+
+
+def put_unconfirmed(source: Path, chosen: list[list[Unconfirmed]], into: Path, table: str, *, made_from: bool) -> None:
+    """Put the ``chosen`` rows (`choose_unconfirmed`) from the program's table in ``source`` into ``table`` of ``into``, on the
+    user's yes (#838 B87Q). ``made_from``: ``into`` is a copy of ``source``, so they are taken out of its ``lost_and_found``.
+    The search index of the memories is made anew."""
+    if not chosen:
+        return
+    from brain.memory.store import MemoryStore
+
+    with (
+        closing(sqlite3.connect(source, factory=PrivateTextConnection)) as src,
+        closing(sqlite3.connect(into, factory=PrivateTextConnection)) as dst,
+        dst,
+    ):
+        src.text_factory = decoded_text
+        # by value count, and each row number once to a batch: a deleted row and a later one can share a number
+        batches: dict[tuple[int, int], list[Unconfirmed]] = {}
+        times: dict[int, int] = {}
+        for found, *_ in chosen:
+            number = found.row["rowid"]
+            times[number] = times.get(number, 0) + 1
+            batches.setdefault((len(found.row), times[number]), []).append(found)
+        lost, hourly = chosen[0][0].lost, CopyRows(database_copy_path(into))
+        for batch in batches.values():
+            columns = [name for name in batch[0].row if name != "rowid"]
+            numbers = [found.number for found in batch]
+            _put_lost(src, dst, lost, table, columns, numbers, hourly=hourly, tally=RowTally.new())
+        hourly.close()
+        if made_from:
+            keys = _key_columns(column_info(dst, table))
+            taken = [
+                found.number
+                for rows in chosen
+                if _holds(dst, table, {column: rows[0].row[column] for column in keys})
+                for found in rows
+            ]
+            _take_from_lost(dst, lost, taken)
+        if table == "memories":
+            try:
+                MemoryStore.fts_drop(dst)
+                MemoryStore.fts_make_and_rebuild(dst)
+            except _CONTENT_FAULTS as exc:  # as in `_read_into`: the store makes the index anew
+                _raise_disk_faults(exc)
 
 
 def _create(dst: sqlite3.Connection, sql: str) -> None:

@@ -27,7 +27,9 @@ left beside a gone file is kept aside (build answer B61).
 
 A database with no verified copy is salvaged (spec 8.11): what can be read of it, or of its hourly copy when nothing can, is
 rebuilt in temp files, the note asks the user, and the repair waits, the start lock held, until the window's yes. A "no" leaves
-the question there. Then the damaged files and the copies are kept aside, the salvaged ones swapped in, the pair's logs moved
+the question there. Where the damaged pair has rows that look like memories or links and that no index confirms, a second
+question after that yes offers them; its no goes on without them (B87Q). After the yes, what only a sound copy of the pair that the salvage did not use holds is offered back by the
+add-back question (B94). Then the damaged files and the copies are kept aside, the salvaged ones swapped in, the pair's logs moved
 aside and the pair record written from the files in place.
 
 Nothing is swapped before every temp file of a group has passed its checks. A failed attempt keeps the app stopped, sets the
@@ -87,10 +89,11 @@ import sqlite3
 import time
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import closing
-from datetime import UTC, datetime
+from contextlib import closing, suppress
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from brain import dev_constants
 from brain.bridge import daemon, shutdown, state_file, stop_everything
@@ -103,7 +106,7 @@ from brain.health.unreadable import database_is_held
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
-from brain.utils.atomic_write import fsync_dir
+from brain.utils.atomic_write import copy_synced, fsync_dir
 from brain.utils.damaged_files import (
     KeepAside,
     folder_date,
@@ -130,9 +133,12 @@ from brain.utils.sqlite_open import (
     OpenProfile,
     ReplayImpossibleError,
     RowTally,
+    Unconfirmed,
     _change_log_path,
     check_database_file,
+    choose_unconfirmed,
     copy_database,
+    copy_holds_its_table,
     database_copy_path,
     database_file_state,
     database_holds_no_table,
@@ -147,6 +153,7 @@ from brain.utils.sqlite_open import (
     move_database_aside,
     open_copy_source,
     open_store_connection,
+    put_unconfirmed,
     readable_counter,
     remove_database_files,
     replay_change_log,
@@ -162,6 +169,7 @@ from brain.utils.time import (
     iso_utc,
     lenient_utc,
     local_display,
+    parse_filename_safe_timestamp,
 )
 
 logger = logging.getLogger(__name__)
@@ -202,11 +210,20 @@ def run_repair(persona_dir: Path, *, sleep: Callable[[float], None] = time.sleep
     offer.finish()
 
 
+def _sides(db: Path) -> list[str]:
+    """The suffixes of the side files beside ``db`` that hold something of it: a ``-wal`` or ``-journal`` with bytes."""
+    return [
+        suffix
+        for suffix in ("-wal", "-journal")
+        if (side := stat_path(db.with_name(db.name + suffix))) is not None and side.size
+    ]
+
+
 class _KeptAside:
-    """What one repair process has kept aside, or has put in place itself, so that a further attempt copies no unchanged kept
-    file again, except into a new set (spec 8.7, build answers B66, B83): a repair that fails for days keeps one set, also
-    at a ``-wal`` that cannot be moved, and what is kept only later goes beside the kept copy it belongs to
-    (:meth:`folder`)."""
+    """What one repair process, or the bridge in its put-backs, has kept aside, or has put in place itself, so that a further
+    attempt copies no unchanged kept file again, except into a new set (spec 8.5, 8.7, build answers B66, B83, B96): a repair
+    that fails for days keeps one set, also at a ``-wal`` that cannot be moved, and what is kept only later goes beside the
+    kept copy it belongs to (:meth:`folder`)."""
 
     def __init__(self) -> None:
         # (database or hourly copy, the key of the file that was in place) -> where it is kept, with the size and time of the
@@ -215,6 +232,21 @@ class _KeptAside:
         self._known: dict[tuple[Path, tuple[int, int, int]], tuple[Path, int, int] | bool] = {}
         self.last: dict[Path, Path] = {}  # database or hourly copy -> where its file was last kept
         self.folders: set[str] = set()  # the folders of damaged_files/ filled by this process, persona-relative
+        self._beside: dict[tuple[Path, tuple[int, int, int]], Path] = {}  # as `_known`: where its side files were moved to
+
+    def moved(self, db: Path, key: tuple[int, int, int]) -> None:
+        """The side files of the file in place were moved beside its kept copy."""
+        self._beside[db, key] = self._known[db, key][0]
+
+    def read_beside(self, db: Path) -> Path | None:
+        """The kept copy beside which the ``-wal`` or ``-journal`` of the very file at ``db`` lies, moved there by an attempt
+        that then failed: a salvage reads the file with them (spec 8.7, B83).
+
+        Accepted edges (P4): only the process that moved them knows it, so after a repair that was killed, or with the computer
+        off, the file is read without them (they stay in the kept folder); a new ``-wal`` that another program writes beside
+        the unchanged file is read in the moved one's place."""
+        live = stat_path(db)
+        return None if live is None else self._beside.get((db, live.key))
 
     def kept(self, path: Path, key: tuple[int, int, int], where: Path) -> None:
         made = stat_path(where)
@@ -260,11 +292,7 @@ class _KeptAside:
         dated = root / home.relative_to(root).parts[0]
         for db in databases:
             live = stat_path(db)
-            sides = [
-                suffix
-                for suffix in ("-wal", "-journal")
-                if (side := stat_path(db.with_name(db.name + suffix))) is not None and side.size
-            ]
+            sides = _sides(db)
             if live is not None and not self.holds(db, live, dated):
                 names = ["", "-wal", "-journal"]  # the file goes there, so nothing of an older one may be beside it
             elif live is not None:
@@ -280,10 +308,8 @@ class _KeptAside:
         """Whether every file in place is one that is kept, and still lies where it was kept, or that was put there, unchanged
         (the same file, size and time) with nothing in a ``-wal`` or a ``-journal``."""
         for db in databases:
-            for suffix in ("-wal", "-journal"):
-                side = stat_path(db.with_name(db.name + suffix))
-                if side is not None and side.size:
-                    return False
+            if _sides(db):
+                return False
             live = stat_path(db)
             if live is None:
                 continue
@@ -293,8 +319,8 @@ class _KeptAside:
 
 
 class _HeldOffer:
-    """The add-back question of one repair process (spec 8.7, build answers B52, B66): one for the damage, naming every folder
-    kept for it, written before the pair's files are moved, and when it cannot be written kept here and tried again at the
+    """The add-back question of one repair process (spec 8.7, build answers B52, B66, B94): one for the damage, naming every
+    folder kept for it, written before the pair's files are moved, and when it cannot be written kept here and tried again at the
     repair's delays until it is written or the kept folders are gone. It holds up nothing: the repair goes on, and waits for it
     alone only after the app is started, with no start lock and no run record. :meth:`sleep` is the sleep of every wait of the
     repair, so that the write is tried also while the app does not start or a salvage waits; the delays are counted from the
@@ -331,6 +357,80 @@ class _HeldOffer:
         self._seen = False  # a kept memories.db has been there: gone now means gone for good
         self._left = 0.0  # seconds still to sleep before the next try
         self._failures = 0
+        self._copy_folder: str | None = None  # the folder made for an unused copy (`from_copy`)
+
+    def from_copy(self, found: dict[str, Path], stamp: str) -> None:
+        """After a pair salvage's yes and before its swap: offer to add back what only a sound hourly copy that the salvage did
+        not use holds (spec 8.11, build answer B94). The add-back reads a folder under the databases' own names: each sound copy
+        is linked into it, a ``memories.db`` without one is a copy of the salvaged temp (so that no memory counts as new and
+        the links of the ``hebbian.db`` copy are still compared) and a ``hebbian.db`` without one is the file in place with its
+        ``-wal`` (the salvage had to drop its links to memories that only the copy holds). One folder and one question for the
+        damage. Nothing here stops the salvage: a copy that cannot be read or compared gets a row that says so, and the swap
+        keeps the copy.
+
+        What stays (accepted, P4; issue 989): a memory deleted with no line in the app's lists, and a link that had weakened
+        away, can come back; a memory left out as a twin takes its links with it; with a copy of both, a newer link to a
+        copy-only memory that only the damaged ``hebbian.db`` holds is not brought; an older ``memories.db`` that nothing can
+        find as older gets no salvage and so no question. A repair begun again by a new process makes a second folder for the
+        same question (B66: each new process keeps a set again)."""
+        if self._copy_folder is not None and stat_path(self._persona_dir / self._copy_folder / "memories.db") is not None:
+            return
+        # the swap's own folder holds the damaged files under these names: a moment before it, also with a coarse clock
+        own = _filename_safe_timestamp(parse_filename_safe_timestamp(stamp) - timedelta(microseconds=1))
+        folder = f"{dev_constants.DAMAGED_FILES_DIRNAME}/{own}"
+        databases = [self._persona_dir / name for name in PAIR_DATABASES]
+        about = PAIR_DATABASES[0]  # the database that a fault's row names
+        try:
+            sound: list[Path] = []
+            unused: list[Path] = []
+            for db in databases:
+                copy = database_copy_path(db)
+                if stat_path(copy) is None:
+                    continue
+                about = db.name
+                temp = found.get(db.name)
+                used = temp is not None and temp.parent.name == "copy"  # the salvage offered its reading of the copy
+                if copy_holds_its_table(copy, db.name):
+                    sound.append(db)
+                    if not used:
+                        unused.append(db)
+                elif not used:
+                    _cannot_tell(self._persona_dir, db.name, "it is damaged or does not hold its table")
+            if not unused:
+                return
+            about = PAIR_DATABASES[0]
+            for db in databases:
+                if db in sound:
+                    link_aside(db, self._persona_dir, own, source=database_copy_path(db))
+                elif db.name == PAIR_DATABASES[0]:  # a file of its own: the temp becomes the live file
+                    link_aside(db, self._persona_dir, own, source=found[db.name], link=False)
+                elif stat_path(db) is not None:
+                    link_aside(db, self._persona_dir, own)
+                    at = self.aside.read_beside(db) or db  # an earlier attempt may have moved the ``-wal``
+                    wal = at.with_name(at.name + "-wal")
+                    if stat_path(wal) is not None:
+                        link_aside(db.with_name(db.name + "-wal"), self._persona_dir, own, source=wal)
+            new = recovery.compare_with_copy(
+                self._persona_dir, found[PAIR_DATABASES[0]], found.get(PAIR_DATABASES[1]), self._persona_dir / folder
+            )
+            if not (new.memories or new.links):
+                delete_tree(self._persona_dir / folder)
+                if new.unsure:
+                    _cannot_tell(self._persona_dir, about, "it could not be compared")
+                return
+            made = _copy_time(self._persona_dir, unused[0].name, database_copy_path(unused[0]))
+            folders = {folder} | set(self._held.folders if self._held is not None else ())
+            self._name = self._name or folder
+            self._held = recovery.add_back_offer(self._persona_dir, self._name, frozenset(folders), made, None, unused=True)
+            self._copy_folder = folder
+            self.aside.folders.add(folder)  # for `_count_the_days`
+            self._seen = False
+            self._write()
+        except (*integrity_retry.DATABASE_FAULTS, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 B94: no question
+            logger.warning("repair: what only the hourly copy holds could not be looked for (%s)", exc)
+            with suppress(OSError):
+                delete_tree(self._persona_dir / folder)
+            _cannot_tell(self._persona_dir, about, str(exc))
 
     def compare(self, temps: list[Path], begun: bool) -> recovery.Found:
         """What only the damaged pair in place holds, against the replayed ``temps`` (B65), before anything is moved: at every
@@ -593,7 +693,7 @@ def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str
     unreadable: list[str] = []
     said: list[str] = []
     if without_copy:
-        salvage = _salvage(persona_dir, without_copy, in_the_way, restored, offer.sleep, offer.aside)
+        salvage = _salvage(persona_dir, without_copy, in_the_way, restored, offer)
         if salvage is None:
             return False
         unreadable, said = salvage
@@ -817,10 +917,10 @@ def _salvage(
     groups: list[list[str]],
     in_the_way: set[str],
     restored: set[str],
-    sleep: Callable[[float], None],
-    aside: _KeptAside,
+    offer: _HeldOffer,
 ) -> tuple[list[str], list[str]] | None:
-    """Rebuild what can be read of ``groups`` in temp files, ask the user, and on a yes swap them in. Returns the databases
+    """Rebuild what can be read of ``groups`` in temp files, ask the user, and on a yes swap them in; rows that no index
+    confirms as memories or links are asked about in a second question (#838 B87Q). Returns the databases
     nothing can be read of and what is said of their readings (SQLite's program did not finish); None when the note went away
     while the user was asked. Nothing of a database changes before the yes. A repair killed here starts over: the temp folder
     is made anew.
@@ -834,6 +934,7 @@ def _salvage(
         unreadable: list[str] = []
         unfinished: list[str] = []  # of every reading, for the question
         of_the_unreadable: list[str] = []
+        second: tuple[str, bool, dict[str, Path], _WithOffered] | None = None  # of the pair (#838 B87Q)
         for group in groups:
             databases = [persona_dir / name for name in group]
             pair = group == list(PAIR_DATABASES)
@@ -849,13 +950,15 @@ def _salvage(
             said: list[str] = []
             lost: list[str] = []
             stopped: list[str] = []
+            offered: dict[str, tuple[Path, list[Unconfirmed]]] = {}
             for name, db in zip(group, databases, strict=True):
                 workdir = work / name  # a folder per database: two can share a file name
-                temp, words = _read_member(persona_dir, name, workdir, stopped)
+                beside = offer.aside.read_beside(db)
+                temp, words = _read_member(persona_dir, name, workdir, stopped, beside, offered)
                 if temp is not None:
                     found[name] = temp
                 elif name == PAIR_DATABASES[1] and (
-                    database_file_state(db) is not DatabaseFile.PRESENT or database_holds_no_table(db, workdir)
+                    database_file_state(db) is not DatabaseFile.PRESENT or database_holds_no_table(db, workdir, beside)
                 ):
                     # gone: with neither a change log nor a pair record nothing says that there ever were links (S120)
                     if logs or stat_path(persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME) is not None:
@@ -864,6 +967,17 @@ def _salvage(
                     lost.append(name)
                 said += words
             unfinished += stopped
+            more = None
+            if offered and not lost:  # only the pair's databases have rows that are offered
+                more = _with_unconfirmed(persona_dir, found, offered)
+                memories = PAIR_DATABASES[0]
+                # a damaged file that counted only for its offered rows gives nothing when all of those are left out
+                if (
+                    memories in offered
+                    and offered[memories][0] == found[memories]
+                    and not row_counts(more.found[memories])["memories"]
+                ):
+                    lost.append(memories)
             if lost:
                 unreadable += lost
                 of_the_unreadable += stopped
@@ -875,19 +989,33 @@ def _salvage(
             if pair and PAIR_DATABASES[1] in found:
                 keep_existing_links(*(found[name] for name in group))
                 check_database_file(found[PAIR_DATABASES[1]], caller="salvage")
+            if more is not None and more.memories + more.links:
+                said.append(  # wording: owner, end of build
+                    f"After a yes you are asked about {more.memories + more.links} more rows that look like memories or links."
+                )
+                second = (*_second_question(found, more), found, more)
             ready.append((group, found, said))
         if not ready:
             return unreadable, of_the_unreadable
         asked = [name for _, found, _ in ready for name in found]
         words = _findings(persona_dir, ready, unreadable, unfinished, in_the_way)
-        if not _ask_to_salvage(persona_dir, asked, words, sleep):
+        if _ask_to_salvage(persona_dir, asked, words, offer.sleep) is None:
             return None
+        if second is not None:
+            words, no_goes_on, found, more = second
+            answer = _ask_to_salvage(persona_dir, list(PAIR_DATABASES), words, offer.sleep, no_goes_on=no_goes_on)
+            if answer is None:
+                return None
+            if answer == "yes":
+                found.update(more.found)
         # The kept files are dated from the swap, not from the start of a repair that may have waited for days: the 14 days
         # they are kept (spec 5.3) go by the folder's name.
         stamp = _filename_safe_timestamp(datetime.now(UTC))
         for group, found, _ in ready:
             damage_note.set_begun(persona_dir, group)
-            _swap_salvaged(persona_dir, group, found, stamp, aside)
+            if group == list(PAIR_DATABASES):
+                offer.from_copy(found, stamp)
+            _swap_salvaged(persona_dir, group, found, stamp, offer.aside)
             restored.update(group)  # done: a retry of a later step does not salvage it again
             _leave_the_note(persona_dir, group)
         for path, _ in _salvage_answers(persona_dir):
@@ -898,6 +1026,67 @@ def _salvage(
             delete_tree(work)
         except OSError as exc:  # left for the next salvage, which begins by removing it: it undoes nothing that was done
             logger.warning("salvage: could not remove %s (%s)", work, exc)
+
+
+class _WithOffered(NamedTuple):
+    """What a yes to the second question puts in place (#838 B87Q)."""
+
+    found: dict[str, Path]  # the databases with the offered rows in
+    memories: int  # that the offer adds
+    links: int
+    confirmed_links: int  # that need no offer and stay with the offered memories in
+
+
+def _with_unconfirmed(
+    persona_dir: Path, found: dict[str, Path], offered: dict[str, tuple[Path, list[Unconfirmed]]]
+) -> _WithOffered:
+    """Make beside the pair ``found``, whose links are not yet held to its memories, what a yes to the offered rows gives.
+    ``offered``: by database, the file that SQLite's program's reading made and its rows that can be offered. Forgotten and
+    merged memories are left out, and links go in only between memories that are there."""
+    memories, hebbian = PAIR_DATABASES
+    made = {name: temp.with_name("offered") for name, temp in found.items()}
+    for name, temp in found.items():
+        copy_synced(temp, made[name])
+    added = -row_counts(made[memories])["memories"]
+    if memories in offered:
+        source, rows = offered[memories]
+        chosen = choose_unconfirmed(rows, made[memories], "memories")
+        kept = recovery.not_deleted(persona_dir, [copies[0].row for copies in chosen], made[memories])
+        chosen = [copies for copies in chosen if copies[0].row["id"] in kept]
+        put_unconfirmed(source, chosen, made[memories], "memories", made_from=source == found[memories])
+    added += row_counts(made[memories])["memories"]
+    confirmed = links = 0
+    if hebbian in found:
+        keep_existing_links(made[memories], made[hebbian])
+        confirmed = row_counts(made[hebbian]).get("hebbian_edges", 0)
+        if hebbian in offered:
+            source, rows = offered[hebbian]
+            chosen = choose_unconfirmed(rows, made[hebbian], "hebbian_edges")
+            put_unconfirmed(source, chosen, made[hebbian], "hebbian_edges", made_from=source == found[hebbian])
+            keep_existing_links(made[memories], made[hebbian])
+        links = row_counts(made[hebbian]).get("hebbian_edges", 0) - confirmed
+    for temp in made.values():
+        check_database_file(temp, caller="salvage")
+    return _WithOffered(made, added, links, confirmed)
+
+
+def _second_question(found: dict[str, Path], more: _WithOffered) -> tuple[str, bool]:
+    """The words of the second question, and whether its no goes on: not when no memory would go in without the offered rows.
+    ``found`` is what a no puts in place."""
+    memories, hebbian = PAIR_DATABASES
+    goes_on = bool(row_counts(found[memories])["memories"])
+    cut = more.confirmed_links - (row_counts(found[hebbian]).get("hebbian_edges", 0) if hebbian in found else 0)
+    no = (  # wording: owner, end of build
+        f"No leaves them out, with {cut} links that belong to them, and the repair goes on."
+        if goes_on
+        else "No changes nothing: the app stays stopped and this question stays here."
+    )
+    words = (  # wording: owner, end of build
+        f"{more.memories} rows in the damaged file look like memories, {more.links} like links. The app cannot confirm "
+        "them. Some may be ones that were forgotten or deleted on purpose, or old copies, and the app cannot tell them apart. "
+        f"Put them back? Yes puts them back. {no}"
+    )
+    return words, goes_on
 
 
 def _check_room(persona_dir: Path, databases: list[Path]) -> None:
@@ -912,16 +1101,30 @@ def _check_room(persona_dir: Path, databases: list[Path]) -> None:
         for db in databases
         for source in (db, database_copy_path(db))
     ]
-    if shutil.disk_usage(persona_dir).free < sum(sizes) + (dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
+    if [db.name for db in databases] == list(PAIR_DATABASES):
+        # what a yes to the second question puts in place is made beside the first result, from the file or from its copy (B87Q)
+        sizes += [max(live, copy) for live, copy in zip(sizes[::2], sizes[1::2], strict=True)]
+    free = shutil.disk_usage(persona_dir).free
+    if free < sum(sizes) + (dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
         raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
 
 
-def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]) -> tuple[Path | None, list[str]]:
+def _read_member(
+    persona_dir: Path,
+    name: str,
+    workdir: Path,
+    stopped: list[str],
+    beside: Path | None,
+    offered: dict[str, tuple[Path, list[Unconfirmed]]],
+) -> tuple[Path | None, list[str]]:
     """What can be read of one database, as a temp file (None when nothing can), and the question's sentences about it.
-    ``stopped`` gets one sentence for each reading in which SQLite's program did not finish (build answer B58). Its
+    ``stopped`` gets one sentence for each reading in which SQLite's program did not finish (build answer B58), ``offered``
+    the database's reading and its rows that can be offered, when there are any (B87Q); a memories database of which only
+    those could be read gives way to its copy. Its
     hourly copy, verified or not, is read too wherever there is one: it is offered when nothing can be read of the database
     itself (spec 8.11; build answers B14, B53), and else named, because a yes keeps it aside and the next hourly copying would
-    have written over it. The two are not compared: more rows do not mean the better file.
+    have written over it. Neither is chosen by its numbers, because more rows do not mean the better file; what only an unused
+    sound copy holds is offered after the yes (`_HeldOffer.from_copy`, B94).
 
     Accepted edges (P4): a copy that cannot be read for a held file or a failing disk fails the attempt, although the
     database itself was read; a link database read beside an older copy of the memories loses the links to newer ones."""
@@ -930,9 +1133,12 @@ def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]
     needs = "memories" if name == PAIR_DATABASES[0] else None
     temp, in_part, words = None, [], []
     tally, of_copy_tally = RowTally.new(), RowTally.new()  # of the reading that is offered, and of the copy's
+    rows: list[Unconfirmed] = []
     if database_file_state(db) is DatabaseFile.PRESENT:
         make_dirs(workdir / "live")
-        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally)
+        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally, beside, rows)
+    if rows:
+        offered[name] = (temp, rows)
     if stat_path(copy) is not None:
         make_dirs(workdir / "copy")
         copy_in_part: list[str] = []
@@ -940,6 +1146,8 @@ def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]
             copy, workdir / "copy", f"the hourly copy of {name}", needs, copy_in_part, stopped, of_copy_tally
         )
         made = _copy_time(persona_dir, name, of_copy)
+        if rows and needs and of_copy is not None and not row_counts(temp).get(needs):
+            temp = None  # nothing of it is confirmed: the copy is the base, and the rows are asked about beside it
         if temp is None and of_copy is not None:
             temp, in_part, tally = of_copy, copy_in_part, of_copy_tally
             words.append(  # wording: owner, end of build
@@ -961,11 +1169,21 @@ def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]
 
 
 def _salvage_one(
-    source: Path, workdir: Path, what: str, needs: str | None, in_part: list[str], stopped: list[str], tally: RowTally
+    source: Path,
+    workdir: Path,
+    what: str,
+    needs: str | None,
+    in_part: list[str],
+    stopped: list[str],
+    tally: RowTally,
+    beside: Path | None = None,
+    offer: list[Unconfirmed] | None = None,
 ) -> Path | None:
     """`salvage_database`, with the sentence about a program that did not finish reading ``what``."""
     why: list[str] = []
-    temp = salvage_database(source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally)
+    temp = salvage_database(
+        source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally, beside=beside, offer=offer
+    )
     stopped.extend(  # wording: owner, end of build
         f"SQLite's recovery program did not finish reading {what} ({reason}), so the damaged file may hold more than was read."
         for reason in why
@@ -1034,9 +1252,12 @@ def _salvage_answers(persona_dir: Path) -> list[tuple[Path, str]]:
     ]
 
 
-def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Callable[[float], None]) -> bool:
-    """Ask the question and wait for a yes; False when the note went away. A "no" is taken and the question stays: there is
-    no other state, and nothing tries again by a timer (spec 8.11 step 5)."""
+def _ask_to_salvage(
+    persona_dir: Path, names: list[str], words: str, sleep: Callable[[float], None], *, no_goes_on: bool = False
+) -> str | None:
+    """Ask the question and wait for the answer, "yes" or, with ``no_goes_on`` (the second question, #838 B87Q), "no"; None
+    when the note went away. Any other "no" is taken and the question stays: there is no other state, and nothing tries again
+    by a timer (spec 8.11 step 5)."""
     new = damage_note.noted_field(persona_dir, "words") != words
     damage_note.ask_salvage(persona_dir, words)
     if new:  # an answer that waits from before was given to other words; one given to these words is carried out
@@ -1046,17 +1267,18 @@ def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Call
             _report(persona_dir, name, "salvage_offered", words)
     while _note_there(persona_dir, if_unseen=True):
         answers = _salvage_answers(persona_dir)
-        if answers and answers[-1][1] == "yes":  # the last press counts
-            for name in names:
+        answer = answers[-1][1] if answers else None  # the last press counts
+        if answer == "yes" or (answer == "no" and no_goes_on):
+            for name in names if answer == "yes" else ():
                 detail = "the user agreed to the salvage"  # wording: owner, end of build
                 _report(persona_dir, name, "salvage_agreed", detail)
             damage_note.set_state(persona_dir, "restoring")  # the answer is taken (spec 8.5)
-            return True
+            return answer
         for path, _ in answers:
             logger.warning("the user did not agree to the salvage of %s; it can still be agreed to", persona_dir.name)
             delete_file(path)
         sleep(shutdown.POLL_S)
-    return False
+    return None
 
 
 def _swap_salvaged(
@@ -1194,13 +1416,15 @@ def _restore(
     *,
     older: object = None,
     offer: _HeldOffer | None = None,
+    aside: _KeptAside | None = None,
 ) -> None:
     """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap. ``action``
     replaces the action of the rows. The row of the database named ``older`` also says that it was older than the app's own
     records of it and where that file is kept (spec 8.6), as the note records it before anything is swapped, and the window is
     told the same with the way back (:func:`_tell_of_older`). ``offer`` is given by the repair process alone: the note then
     says before the first move that the repair has begun on these files, and the add-back question is written before it too,
-    with the comparison made of the files that lie in place at this attempt. A put-back writes no note.
+    with the comparison made of the files that lie in place at this attempt. A put-back writes no note; it gives ``aside``,
+    the bridge's record.
 
     The four databases without a change log say in their row what is not in the copy and where the damaged file is kept. As a
     rule that is about an hour of writes; after a step back to an older version, which makes no copies, it can be all that was
@@ -1217,7 +1441,13 @@ def _restore(
     temps, record = _verified_temps(persona_dir, databases)
     pair = names == list(PAIR_DATABASES)
     lost = _replay(databases, temps) if pair else None  # why the logged changes could not be replayed
-    aside = _KeptAside() if offer is None else offer.aside
+    if lost is not None and not record:  # copies go back unreplayed only under a record that matches both (B93)
+        for temp in temps:
+            remove_database_files(temp)
+        raise _NoVerifiedCopyError(f"the record of the pair is lost and the change logs cannot be replayed: {lost}")
+    if offer is not None:
+        aside = offer.aside
+    aside = aside or _KeptAside()
     if lost is not None:  # what an earlier attempt's replay put in place cannot be made again now (B83)
         aside.forget_put(databases, replayed_only=True)
     logs: list[Path] = []  # to be moved aside below
@@ -1231,7 +1461,7 @@ def _restore(
             raise _FolderInTheWayError(folder)
         if logs and not is_writable(logs[0].parent):  # found now, so that no attempt swaps and then cannot move them
             raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
-    # The pair's copy time is the record's (spec 8.3); another database has no record, only its copy's own time.
+    # The pair's copy time is the record's (spec 8.3); with a lost record, and for another database, the copy file's own time.
     times = {
         name: record.get(name, {}).get("copied_at")
         or iso_utc(datetime.fromtimestamp(stat_path(database_copy_path(db)).mtime_ns / 1e9, UTC))
@@ -1350,6 +1580,7 @@ def _swap(
             live = stat_path(db)
             dated = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp
             held = live is not None and aside.holds(db, live, dated)
+            sides = _sides(db)
             # recorded as soon as the copy is made, also when a side file then cannot be moved
             kept = move_database_aside(
                 db,
@@ -1359,6 +1590,8 @@ def _swap(
                 sidecars=dev_constants.DATABASE_SIDECAR_SUFFIXES if held else None,
                 on_kept=None if live is None or held else partial(aside.kept, db, live.key),
             )
+            if live is not None and _sides(db) != sides:  # moved, also when another side file then was not
+                aside.moved(db, live.key)
             if live is not None and not held and kept is None:
                 raise OSError(f"the damaged {db.name} could not be kept aside")
         where = aside.last.get(db)
@@ -1409,9 +1642,16 @@ def _logs_there(databases: list[Path]) -> list[Path]:
 
 def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path], dict]:
     """Each database's copy as a temp file beside it, checked, and the pair record used (empty for a database outside the
-    pair). ``_NoVerifiedCopyError`` when there is none that can be used (a
-    missing copy, a pair record that does not match both, a copy that is damaged); any other fault is an ``OSError`` or
-    ``sqlite3.Error`` of a failed attempt."""
+    pair, and for a lost record: absent, empty or unreadable). ``_NoVerifiedCopyError`` when there is none that can be used (a
+    missing copy, a pair record that names copies and does not match both, a copy that is damaged or holds no table); any
+    other fault is an ``OSError`` or ``sqlite3.Error`` of a failed attempt.
+
+    A lost record refuses nothing here: the replay of the change logs brings both copies to one moment (#838 B93). Accepted
+    edge (P4, the owner): with the record lost, one copy swapped by hand for an older one and exactly one cleared change
+    between it and its partner, the replay goes over that break and the change is lost without a word.
+
+    Known gap, not decided: a change log made new and still empty, beside a live file whose counter cannot be read, shows no
+    break at all, so with the record lost the copies go back with nothing replayed and no question."""
     copies = [database_copy_path(db) for db in databases]
     found = [stat_path(copy) for copy in copies]
     if any(one is None for one in found):
@@ -1420,7 +1660,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
     if [db.name for db in databases] == list(PAIR_DATABASES):
         path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
         record = read_json(path, default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=persona_dir)
-        for db, one in zip(databases, found, strict=True):
+        for db, one in zip(databases, found, strict=True) if record else ():
             entry = record.get(db.name)
             if not isinstance(entry, dict) or entry.get("size") != one.size:
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
@@ -1440,6 +1680,8 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
             if record and stored_counter(temp) != record[db.name].get("counter"):
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
             check_database_file(temp, caller="repair", mends=db)
+            if not copy_holds_its_table(temp, db.name):
+                raise _NoVerifiedCopyError(f"the copy of {db.name} does not hold its table")
         except UnicodeDecodeError as exc:  # from reading the counter: SQLite's error text quotes a damaged file's bytes
             raise _NoVerifiedCopyError(f"the copy of {db.name} is damaged") from exc
         except BrainIntegrityError as exc:
@@ -1507,6 +1749,18 @@ def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *,
     )
 
 
+def _cannot_tell(persona_dir: Path, name: str, why: str) -> None:
+    """The row of a salvage whose unused hourly copy of ``name`` cannot be read or compared (build answer B94)."""
+    detail = f"it is kept aside, and it cannot be told what the hourly copy holds: {why}"  # wording: owner, end of build
+    _report(persona_dir, name, "kept_aside", detail)
+
+
+#: What the put-back has kept, for as long as this bridge runs: a pass copies no unchanged file again, also at a ``-wal`` that
+#: cannot be moved (#838 8.5, build answer B96). Accepted edges (P4): a restart of the bridge keeps one set more; the 14 days
+#: of a set count from its folder's last new entry, so after a swap that failed for days it can go soon after the put-back.
+_put_back_aside = _KeptAside()
+
+
 def put_back_rebuildable(persona_dir: Path) -> None:
     """The maintenance pass's part for a rebuildable database (spec 8.5, the baseline; S79): no note, stop or repair process.
 
@@ -1520,9 +1774,6 @@ def put_back_rebuildable(persona_dir: Path) -> None:
     - a process that still has the old file open keeps writing to the moved one (S79);
     - damage that appears after the bridge's first open of the file is found at its next start;
     - a copy cut to zero bytes by the disk passes its check and is put back as an empty database.
-
-    The one set of B83 is a repair process's: a pass remembers nothing of the one before, so at a ``-wal`` that cannot be
-    moved each pass keeps the file again.
     """
     for name in sorted(damage_note.REBUILDABLE_DATABASES):
         db = persona_dir / name
@@ -1550,8 +1801,9 @@ def _put_back(persona_dir: Path, name: str) -> None:
     """Put the verified copy of a rebuildable database in its place, or clear the way for an empty one."""
     db = persona_dir / name
     stamp = _filename_safe_timestamp(datetime.now(UTC))
+    _put_back_aside.forget_put([db])  # what an earlier put-back put there is kept like any other file
     try:
-        _restore(persona_dir, [name], stamp, action="rebuildable_put_back")
+        _restore(persona_dir, [name], stamp, action="rebuildable_put_back", aside=_put_back_aside)
     except _NoVerifiedCopyError as exc:
         move_database_aside(db, persona_dir, replacement_follows=False, stamp=stamp)
         for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):

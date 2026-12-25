@@ -229,6 +229,8 @@ def _set_aside(persona_dir: Path, zip_path: Path, rebuilt: Rebuilt) -> Path:
         detail += f"; [placeholder] two claimed the name {name}, both kept under names of their own: {', '.join(kept_under)}"
     for listed, header, stored in rebuilt.renamed:
         detail += f"; [placeholder] the list names it {listed} and the header {header}, kept under neither, as {stored}"
+    if rebuilt.folders:
+        detail += f"; [placeholder] entries that look like folders, not taken over: {', '.join(rebuilt.folders)}"
     if rebuilt.list_partial:
         detail += "; the list could not be read whole, so others can be missing that cannot be named"
     logger.warning("weekly backup: %s: %s", zip_path, detail)

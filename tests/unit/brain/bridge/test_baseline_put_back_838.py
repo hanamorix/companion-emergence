@@ -17,6 +17,7 @@ from brain.health import db_copy
 from brain.health.anomaly import BrainIntegrityError
 from brain.initiate.resonance import MemoryActivationBaseline
 from brain.utils import log_throttle, sqlite_open
+from tests.unit.brain.bridge.test_db_repair_838 import _no_hard_links, _stuck
 from tests.unit.brain.bridge.test_supervisor_db_overhead import _drive_one_maintenance_tick
 
 NAME = "memory_activation_baseline.db"
@@ -184,6 +185,35 @@ def test_the_maintenance_job_puts_the_baseline_back(persona, _no_real_stop):
     assert _values(db) == ["copied"]
 
 
+def test_a_wal_that_stays_stuck_leaves_one_set_of_the_baseline(persona, _no_real_stop, monkeypatch):
+    db, wal = persona / NAME, persona / f"{NAME}-wal"
+
+    def copies() -> list[bytes]:
+        return [p.read_bytes() for p in (persona / dev_constants.DAMAGED_FILES_DIRNAME).glob(f"*/{NAME}")]
+
+    db.write_bytes(GARBAGE)
+    # as after the open that found the damage: a real open here would delete the made-up -wal
+    sqlite_open.refuse_until_put_back(db)
+    wal.write_bytes(b"w" * 100)
+    _make(persona / f"{NAME}.bak1", "copied")
+    _no_hard_links(monkeypatch)
+    stuck = _stuck(monkeypatch, wal.name)
+
+    for _ in range(3):
+        db_repair.put_back_rebuildable(persona)
+    assert copies() == [GARBAGE]
+
+    stuck[0] = False
+    db_repair.put_back_rebuildable(persona)
+    put = db.stat()
+    damaged = b"x" * put.st_size  # the put file, damaged with its size and time left
+    db.write_bytes(damaged)
+    os.utime(db, ns=(put.st_atime_ns, put.st_mtime_ns))
+    sqlite_open.refuse_until_put_back(db)
+    db_repair.put_back_rebuildable(persona)
+    assert damaged in copies()
+
+
 @pytest.mark.parametrize("name", ["works.db", "memories.db"])
 def test_the_hourly_job_keeps_the_copy_of_a_database_emptied_while_it_is_copied(persona, _no_real_stop, monkeypatch, name):
     databases = [persona / "memories.db", persona / "hebbian.db"] if name == "memories.db" else [persona / name]
@@ -192,10 +222,10 @@ def test_the_hourly_job_keeps_the_copy_of_a_database_emptied_while_it_is_copied(
     assert db_copy.copy_databases(persona)
     real = db_copy.open_copy_source
 
-    def emptied_first(path):
+    def emptied_first(path, *options):
         if Path(path) == persona / name:
             Path(path).write_bytes(b"")
-        return real(path)
+        return real(path, *options)
 
     monkeypatch.setattr(db_copy, "open_copy_source", emptied_first)
 

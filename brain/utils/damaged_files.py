@@ -215,7 +215,9 @@ def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
 
 
-def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None, data: bytes | None = None) -> Path:
+def link_aside(
+    path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None, data: bytes | None = None, link: bool = True
+) -> Path:
     """Keep ``path``'s bytes at ``kept_aside_path(persona_dir, path, stamp)`` WITHOUT moving the live file; a taken name gets ``-<n>``.
 
     A hard link (a copy, with its times and mode, where links are unsupported): the live path is never absent, so a reader that
@@ -227,7 +229,8 @@ def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     is kept under a persona folder's name for it, and a linked one is kept as the file the link leads to.
 
     With ``data``, the bytes the caller read, they are what is kept, as a file of its own and no link: for a ``path`` that is a
-    link, which a hard link would only repeat (#838 B73).
+    link, which a hard link would only repeat (#838 B73). With ``link=False`` the file is copied and never linked: for a
+    ``source`` that lives on and is written to (#838 B94).
 
     A private key (``.key``) is made owner-only BEFORE it is linked or copied (a hard link shares the file's mode), and the
     copy fallback creates its copy owner-only, so no kept copy of a key is wider, even for an instant (#838 9.3).
@@ -240,7 +243,7 @@ def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     for attempt in range(100):
         # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
         target = kept_aside_path(persona_dir, path, stamp, attempt)
-        if data is None:
+        if data is None and link:
             try:
                 os.link(source, target)
                 return target
