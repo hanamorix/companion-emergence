@@ -74,7 +74,9 @@ def test_a_slow_mark_needs_a_reason_and_must_sit_on_the_test_function() -> None:
 
 
 _INNER_CONFTEST = (
-    "from tests.conftest import pytest_collection_modifyitems, pytest_runtest_call, pytest_runtest_makereport  # noqa: F401\n"
+    "from tests.conftest import (  # noqa: F401\n"
+    "    pytest_collection_finish, pytest_collection_modifyitems, pytest_runtest_call, pytest_runtest_makereport,\n"
+    ")\n"
 )
 _INNER_INI = "[pytest]\nmarkers =\n    slow(reason): slow\n    requires_network: net\n"
 _PLANTS = '''
@@ -166,6 +168,36 @@ def test_with_the_budget_off_everything_passes(pytester: pytest.Pytester, monkey
         m.setenv("KINDLED_SLOW_BUDGET_S", "0.05")
         result = pytester.runpytest("-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:tdd-guard")
     result.assert_outcomes(passed=6, failed=1, xpassed=1)  # only the test that fails by itself
+
+
+_CLEAN_UP_PLANT = '''
+import gc
+
+KEPT = [[]]
+
+
+def test_the_garbage_collector_leaves_out_what_was_there_before_the_first_test():
+    made_by_the_test = [[]]
+    seen = {id(o) for o in gc.get_objects()}
+    assert id(made_by_the_test) in seen
+    assert id(KEPT) not in seen
+'''
+
+
+@pytest.mark.no_base_failure(
+    reason="test-suite machinery (#1003): the fix is in tests/conftest.py, which the base check keeps at the PR head; without it the plant finds KEPT and fails"
+)
+def test_a_budgeted_test_does_not_pay_for_the_clean_up_of_the_whole_process(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1003: one full collection scans every object of the process, and it lands on whichever test is running."""
+    pytester.makeini(_INNER_INI)
+    pytester.makeconftest(_INNER_CONFTEST)
+    pytester.makepyfile(_CLEAN_UP_PLANT)
+    with monkeypatch.context() as m:
+        m.setenv("KINDLED_SLOW_BUDGET", "1")
+        result = pytester.runpytest("-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:tdd-guard")
+    result.assert_outcomes(passed=1)
 
 
 _LOG_PLANTS = '''

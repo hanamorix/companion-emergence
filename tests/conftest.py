@@ -66,6 +66,21 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     source_tree.brain_sources()
 
 
+def pytest_collection_finish() -> None:
+    """Where the slow-test budget is on, take all that is loaded by now out of the garbage collector's scans (#1003).
+
+    A full collection scans every object of the process, here more than a million from the libraries, the source trees and
+    the test modules, and it lands on whichever test is running: on a busy runner that alone took a test over the budget.
+    """
+    from tests import slow_budget
+
+    if slow_budget.enabled():
+        import gc
+
+        gc.collect()  # garbage that is frozen would stay
+        gc.freeze()
+
+
 _CALL_CPU = pytest.StashKey[float]()
 # the builtin `open` as it is when the session starts, for the slow-test log (#790)
 _REAL_OPEN = open
