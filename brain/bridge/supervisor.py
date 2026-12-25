@@ -113,6 +113,7 @@ from brain.ingest.pipeline import (
     finalize_stale_sessions,
     snapshot_stale_sessions,
 )
+from brain.initiate.audit import awaits_answer
 from brain.initiate.review import _rest_state_from_energy, run_initiate_review_tick
 from brain.initiate.user_pattern import compute_user_presence
 from brain.memory import cost_series, embeddings, floor_startup, recall_diagnostics, reranker
@@ -3663,7 +3664,9 @@ def _run_log_rotation_tick(
     for log_name, ts_field in _YEARLY_ARCHIVE_LOGS:
         audit_path = persona_dir / log_name
         try:
-            archives = rotate_age_archive_yearly(audit_path, now=now, timestamp_field=ts_field)
+            # An answer to what she sent can only be recorded in the active log (#935).
+            keep = awaits_answer if log_name == "initiate_audit.jsonl" else None
+            archives = rotate_age_archive_yearly(audit_path, now=now, timestamp_field=ts_field, keep=keep)
         except Exception as exc:
             logger.exception("%s yearly rotation failed: %s", log_name, exc)
             event_bus.publish(
