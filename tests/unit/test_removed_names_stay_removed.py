@@ -1181,7 +1181,8 @@ def find_reappeared(entries: tuple[Removed, ...], texts: dict[str, str], trees: 
             wanted = set(entry.names)
             for rel in files:
                 tree = trees.get(rel)
-                # a file whose text holds none of the names holds no use of one: its identifiers need no index
+                # a file whose text holds none of the names needs no index. Accepted: a name written as joined string
+                # pieces is not seen then. The scan is for honest slips.
                 if tree is None or not any(name in texts[rel] for name in wanted):
                     continue
                 idx = index.get(rel)

@@ -1252,6 +1252,8 @@ def damaged_start(request, tmp_path_factory) -> tuple[Path, list]:
     folder.mkdir(parents=True)
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("KINDLED_HOME", str(home))
+        # as the autouse guard does for a test, which a module fixture is set up without: no run record in the start
+        patch.setattr("brain.emotion.engine_files.register_command_run", lambda *args: None, raising=False)
         _pair(folder)
         _copies(folder)
         memories = [row[:2] for row in _content_of_memories(folder)]
