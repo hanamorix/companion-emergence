@@ -456,7 +456,7 @@ def test_after_a_discarded_pair_the_job_waits_one_interval(persona, monkeypatch)
     kept = [False, True]
     calls: list[float] = []
 
-    def copy(_persona_dir, _should_stop):
+    def copy(_persona_dir, _should_stop, _stop_clearing):
         calls.append(clock[0])
         return kept.pop(0)
 
@@ -532,8 +532,8 @@ def test_the_job_pauses_only_when_a_copy_was_cut_short_or_not_started(persona, m
     monkeypatch.setattr(supervisor.cli_throttle, "is_chat_idle", lambda: next(idle, False) if idle else not busy)
     real = db_copy.copy_databases
 
-    def copy_then_a_message(folder, should_stop):
-        kept = real(folder, should_stop)
+    def copy_then_a_message(*args):
+        kept = real(*args)
         busy.append(True)
         return kept
 
@@ -689,7 +689,25 @@ def test_nothing_is_cleared_unless_the_whole_pair_is_published(persona, monkeypa
         assert _logged(persona, "hebbian") == [1, 2, 3, 4, 5]
 
 
-@pytest.mark.parametrize("fault", ["held by a writer", "read only", "not a database", "error text not utf-8"])
+def test_a_message_during_the_clearing_ends_it_and_does_not_pause_the_job(persona, monkeypatch):
+    _recorded_pair(persona)
+    busy: list[bool] = []
+    monkeypatch.setattr(supervisor.cli_throttle, "is_chat_idle", lambda: not busy)
+    real = db_copy.clear_change_log
+
+    def a_message_then_clear(db, up_to, stop):
+        busy.append(True)
+        real(db, up_to, stop)
+
+    monkeypatch.setattr(db_copy, "clear_change_log", a_message_then_clear)
+
+    assert _job(persona, 50.0).run() is JobOutcome.COMPLETED
+
+    assert _logged(persona, "memories") == [2, 3]  # one slice of each, the first of one row
+    assert _logged(persona, "hebbian") == [2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("fault", ["held by a writer","read only", "not a database", "error text not utf-8"])
 def test_a_log_that_cannot_be_cleared_is_reported_once_and_the_copy_stands(persona, monkeypatch, writers, fault):
     _recorded_pair(persona)
     log = _log_file(persona, "memories")

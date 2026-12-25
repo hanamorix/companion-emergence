@@ -1735,7 +1735,7 @@ def _file_uri(db_path: str | Path, mode: str) -> str:
     return f"{Path(db_path).absolute().as_uri()}?mode={mode}"
 
 
-def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
+def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int, should_stop: Callable[[], bool]) -> None:
     """Delete the rows numbered ``up_to`` or below, lowest first, one transaction a slice. The next slice's row count comes from
     how long the last one held the write lock, its commit included (a commit costs with the bytes it frees). The shortest hold
     since the last one-row slice is what a commit costs on this disk whatever its size; a slice aims to hold the lock no more
@@ -1751,7 +1751,7 @@ def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
             deleted = conn.execute(delete, (up_to, rows)).rowcount
         held = time.monotonic() - started
         conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        if deleted < rows:
+        if deleted < rows or should_stop():
             return
         # measured again at every one-row slice: a disk that turns slower would else hold the slices at one row for good
         shortest = held if rows == 1 else min(shortest, held)
@@ -1761,13 +1761,14 @@ def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
         time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
 
 
-def clear_change_log(db_path: str | Path, up_to: int) -> None:
+def clear_change_log(db_path: str | Path, up_to: int, should_stop: Callable[[], bool] = lambda: False) -> None:
     """Delete the rows numbered ``up_to`` or below from the change log of ``db_path`` (spec 8.3).
 
     ``up_to`` is the counter stored in the database's newly published copy, never the live one: every row's number is the counter at
     its change (build answer B17), so a change made after the copy has a higher number and stays. Only the log file is opened, so the database is not locked. A store's write needs the log's write lock, so
     the rows go in slices, lowest numbers first, each its own transaction, with a pause between them that a waiting writer's
-    retries fall into (a clearing cut short leaves the higher rows, and the next one takes them). The log's highest number
+    retries fall into; between two slices ``should_stop`` is asked (#838 B91). A clearing cut short leaves the higher rows, and
+    the next one takes them. The log's highest number
     (``sqlite_sequence``) stays. A log that is not there, or was never prepared, has nothing to clear. A failure is reported and
     never raised: the copy stands, and a later clearing takes the rows."""
     db_path = Path(db_path)
@@ -1783,7 +1784,7 @@ def clear_change_log(db_path: str | Path, up_to: int) -> None:
         ) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
                 return
-            _clear_in_slices(conn, log, up_to)
+            _clear_in_slices(conn, log, up_to, should_stop)
     except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
         from brain.health.report import report_io_fault
 
@@ -2137,13 +2138,13 @@ def check_database_file(
     _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends).close()
 
 
-class CopyStopped(Exception):
+class CopyStoppedError(Exception):
     """`copy_database` was asked to stop: no failure, and nothing of the copy is left."""
 
 
 def copy_database(source: sqlite3.Connection, dest: str | Path, should_stop: Callable[[], bool] | None = None) -> None:
     """Copy the database ``source`` has open into a NEW file ``dest`` with ``sqlite3.Connection.backup`` (every page, one step;
-    with ``should_stop``, in steps that raise `CopyStopped` when it answers yes, `_backup_in_steps`).
+    with ``should_stop``, in steps that raise `CopyStoppedError` when it answers yes, `_backup_in_steps`).
 
     The standard-library copy sees the WAL's committed pages, which a byte copy of the main file does not. It is the copy and
     nothing else (spec 8.3, 8.10): no integrity check, no publishing over an older copy; the caller makes the check when its own
@@ -2182,7 +2183,7 @@ def _backup_in_steps(
         def after_step(_status: int, remaining: int, _total: int) -> None:
             flush()
             if remaining and should_stop():
-                raise CopyStopped
+                raise CopyStoppedError
 
         source.execute("BEGIN")  # one read snapshot: without it a commit by another process starts the copy over
         try:
