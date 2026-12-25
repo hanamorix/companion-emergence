@@ -208,8 +208,9 @@ def test_the_offer_is_written_before_a_file_moves_and_a_kill_keeps_the_first_one
     _repair(persona)
 
     assert _note(persona) is None
-    assert _offer(persona) == (name, entry), "the first offer and its folder stay"
-    assert "could not be redone" in entry["why"]
+    after_name, after = _offer(persona)
+    assert after_name == name and set(entry["folders"]) < set(after["folders"]), "one question, which takes the new folder"
+    entry = after  # the words are written anew by an attempt that cannot replay
     assert "The damaged file is kept until 2" in entry["why"] and entry["why"].endswith("this question goes with it.")
     assert (persona / name / "memories.db").exists()
     assert sum(row[2] == "add_back_offered" for row in _rows(persona)) == 1
@@ -237,8 +238,9 @@ def test_after_a_kill_the_offer_names_the_folder_with_the_damaged_original(
 
     _repair(persona)
 
-    folder, _entry = _offer(persona)
-    assert (persona / folder / "memories.db").read_bytes() == original
+    folder, entry = _offer(persona)
+    kept = [persona / name / "memories.db" for name in entry["folders"]]
+    assert any(one.read_bytes() == original for one in kept if one.exists())
     _press(persona, "add_back", "yes", folder)
     assert _contents(persona) == ["latest", "newer", "newest", "old"]
 

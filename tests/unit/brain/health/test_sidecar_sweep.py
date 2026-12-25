@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -15,7 +16,7 @@ from brain import dev_constants
 from brain.health import sidecar_sweep
 from brain.health.sidecar_sweep import sweep_stale_sidecars
 from brain.utils.damaged_files import until_words
-from brain.utils.time import _filename_safe_timestamp, to_local
+from brain.utils.time import _filename_safe_timestamp, parse_filename_safe_timestamp, to_local
 
 _NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
 
@@ -72,6 +73,9 @@ def _folder(persona: Path, name: str, *, files: tuple[str, ...] = ("memories.db"
         if mtime_age_days is not None:
             ts = (_NOW - timedelta(days=mtime_age_days)).timestamp()
             os.utime(target, (ts, ts))
+    with contextlib.suppress(ValueError):  # the folder's own date, as that of one made when its name says
+        ts = parse_filename_safe_timestamp(name).timestamp()
+        os.utime(folder, (ts, ts))
     return folder
 
 
@@ -110,12 +114,16 @@ def test_stamp_folders_are_deleted_only_when_more_than_14_days_old(tmp_path: Pat
     assert young.is_dir() and edge.is_dir() and not just_over.exists() and not old.exists()  # deleted whole, nested files too
 
 
-def test_the_date_is_the_name_not_any_files_modified_time(tmp_path: Path) -> None:
+def test_the_date_is_the_folders_and_never_any_files_modified_time(tmp_path: Path) -> None:
     fresh_files_in_an_old_folder = _folder(tmp_path, _stamp(timedelta(days=15)), mtime_age_days=0)
     old_files_in_a_new_folder = _folder(tmp_path, _stamp(timedelta(days=1)), mtime_age_days=400)  # a hard link keeps the old time
+    moved_by_a_repair = _folder(tmp_path, _stamp(timedelta(days=20)))  # its own date is the later one (B66)
+    two_days_ago = (_NOW - timedelta(days=2)).timestamp()
+    os.utime(moved_by_a_repair, (two_days_ago, two_days_ago))
     removed = sweep_stale_sidecars(tmp_path, now=_NOW)
     assert removed == [fresh_files_in_an_old_folder]
     assert old_files_in_a_new_folder.is_dir() and (old_files_in_a_new_folder / "memories.db").exists()
+    assert moved_by_a_repair.is_dir()
 
 
 def test_an_empty_stamp_folder_from_a_crash_is_reaped_by_its_date(tmp_path: Path) -> None:

@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -79,6 +80,8 @@ def read_source_memories(
     tally: RowTally | None = None,
     accessed: dict | None = None,
     comparing: bool = False,
+    alone: bool = False,
+    held: Callable[[BaseException], bool] | None = None,
 ) -> dict[str, Memory]:
     """Map id -> Memory for every row in the source memories.db.
 
@@ -96,11 +99,14 @@ def read_source_memories(
     so it is opened as the files beside it allow (`untouched_uri_options`); a row that makes no memory is not told in
     ``unread`` (the caller sees it in ``accessed``); and the first fault that is not the file's (a disk error, a held file)
     ends the reading instead of being met again row by row.
+
+    For an add-back (#838 8.7, build answer B66): ``alone`` reads the file without what a ``-wal`` beside it holds; a fault of
+    which ``held`` says that another program holds the file ends the reading and is raised.
     """
     db = source_dir / "memories.db"
     if not _has_data(db):
         return {}
-    conn = _open_source(db, comparing)
+    conn = _open_source(db, comparing, alone)
     try:
         if unread is not None:
             conn.text_factory = decoded_text
@@ -116,7 +122,7 @@ def read_source_memories(
             # nothing.
             if comparing:
                 info = {k: v for k, v in info.items() if k in _ADDED or k == "last_accessed_at"}
-            rows = _readable_rows(conn, "memories", ", ".join(info) if comparing else "*", unread, comparing)
+            rows = _readable_rows(conn, "memories", ", ".join(info) if comparing else "*", unread, comparing, held)
             if unread[before:] and not rows:  # ``unread`` can already hold the link reader's faults
                 raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
     finally:
@@ -158,23 +164,28 @@ def read_source_memories(
     return out
 
 
-def _open_source(db: Path, comparing: bool) -> sqlite3.Connection:
-    """A source database to read; see ``comparing`` in :func:`read_source_memories`."""
-    if not comparing:
+def _open_source(db: Path, comparing: bool, alone: bool) -> sqlite3.Connection:
+    """A source database to read; see ``comparing`` and ``alone`` in :func:`read_source_memories`."""
+    if not (comparing or alone):
         return _ro_connect(db)
-    conn = open_copy_source(db, untouched_uri_options(db))
+    conn = open_copy_source(db, "&immutable=1" if alone else untouched_uri_options(db))
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def _readable_rows(
-    conn: sqlite3.Connection, table: str, columns: str, unread: list[str], comparing: bool
+    conn: sqlite3.Connection,
+    table: str,
+    columns: str,
+    unread: list[str],
+    comparing: bool,
+    held: Callable[[BaseException], bool] | None,
 ) -> list[sqlite3.Row]:
     """The rows of ``table`` that can be read (the salvage's reader, `sqlite_open.readable_rows`); every fault is noted in
-    ``unread`` and, unless ``comparing``, none ends the reading."""
+    ``unread`` and, unless ``comparing`` or ``held`` says so, none ends the reading."""
 
     def on_fault(exc: Exception) -> None:
-        if comparing and is_not_the_files_fault(exc):
+        if (comparing and is_not_the_files_fault(exc)) or (held is not None and held(exc)):
             raise exc
         unread.append(str(exc))
 
@@ -217,12 +228,18 @@ def _memory_of(d: dict) -> Memory | None:
 
 
 def read_source_edges(
-    source_dir: Path, *, unread: list[str] | None = None, comparing: bool = False
+    source_dir: Path,
+    *,
+    unread: list[str] | None = None,
+    comparing: bool = False,
+    alone: bool = False,
+    held: Callable[[BaseException], bool] | None = None,
 ) -> list[tuple[str, str, float]]:
     """Return (a, b, weight) for every edge in the source hebbian.db.
 
     With ``unread`` (as :func:`read_source_memories`) every edge that can be read is kept, past a fault; one with no usable
-    weight is left out and the others are held to the link-weight range (#838 S27). ``comparing``: as there."""
+    weight is left out and the others are held to the link-weight range (#838 S27). ``comparing``, ``alone``, ``held``: as
+    there."""
     db = source_dir / "hebbian.db"
     if unread is None:
         if not _has_data(db):
@@ -240,13 +257,13 @@ def read_source_edges(
     try:
         if not _has_data(db):
             return []
-        conn = _open_source(db, comparing)
+        conn = _open_source(db, comparing, alone)
         try:
             rows = []
             if column_info(conn, "hebbian_edges") and not table_as_made(conn, "hebbian.db", "hebbian_edges"):
                 unread.append("the links table is not as the app makes it")
             else:
-                rows = _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread, comparing)
+                rows = _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread, comparing, held)
             for row in rows:
                 try:
                     weight = float(row["weight"])
@@ -260,6 +277,8 @@ def read_source_edges(
         finally:
             conn.close()
     except DATABASE_FAULTS as exc:
+        if held is not None and held(exc):
+            raise
         unread.append(str(exc))
     return edges
 

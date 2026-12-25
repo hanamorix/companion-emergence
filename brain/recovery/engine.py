@@ -5,7 +5,7 @@ import logging
 import shutil
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -24,7 +24,7 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore, _coerce_utc
 from brain.recovery.report import RecoveryReport
 from brain.recovery.source_reader import read_source_edges, read_source_memories
-from brain.utils.damaged_files import until_words
+from brain.utils.damaged_files import UNTIL_DAY_PATTERN, kept_until, until_day, until_words
 from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
@@ -37,6 +37,7 @@ from brain.utils.sqlite_open import (
     remove_database_files,
     untouched_uri_options,
 )
+from brain.utils.time import parse_filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -155,8 +156,9 @@ def _finished_rows(path: Path, query: str) -> list[sqlite3.Row]:
         return conn.execute(query).fetchall()
 
 
-def _leave_out_twins(plan: RestorePlan, rows: list[sqlite3.Row]) -> None:
-    """A memory that the copy holds with the same time and text under another id does not count: the fault changed its id."""
+def _leave_out_twins(plan: RestorePlan, rows: list[sqlite3.Row], tally: RowTally | None = None) -> None:
+    """A memory that ``rows`` (the copy's, or at a yes those the database holds by then) hold with the same time and text under
+    another id does not count: the fault changed its id."""
     wanted = {mem.content for mem in plan.missing.values()}
     held = set()
     for row in rows:
@@ -166,6 +168,8 @@ def _leave_out_twins(plan: RestorePlan, rows: list[sqlite3.Row]) -> None:
             except (ValueError, TypeError):
                 pass
     plan.missing = {mid: m for mid, m in plan.missing.items() if (m.created_at, m.content) not in held}
+    if tally is not None:
+        tally.replaced[:] = [row for row in tally.replaced if row[1] in plan.missing]
 
 
 def _leave_out_deleted(persona_dir: Path, plan: RestorePlan, tally: RowTally | None = None) -> None:
@@ -317,19 +321,20 @@ def _create_missing(store: MemoryStore, plan: RestorePlan, unread: list[str] | N
 
 
 class AddBack(NamedTuple):
-    """An offer to add back, as the repair holds it until it is written."""
+    """The question of an add-back, as the repair holds it until it is written."""
 
-    name: str  # the kept-aside folder of the damaged originals, persona-relative
+    name: str  # its entry in the notice: a kept folder, persona-relative
     why: str
     found_at: str | None
     compared: bool  # made from the comparison after a full replay: its yes leaves out what was deleted
+    folders: frozenset[str]  # every kept-aside folder of this finding, persona-relative
 
 
-def add_back_offer(persona_dir: Path, stamp: str, copied: str, lost: str | None) -> AddBack:
+def add_back_offer(persona_dir: Path, name: str, folders: frozenset[str], copied: str, lost: str | None) -> AddBack:
     """The offer to add the memories of the damaged ``memories.db`` back, made before the repair moves it, so its words hold
-    before and after the swap. ``stamp`` is the repair's kept-aside folder, ``copied`` the copy's time, ``lost`` why the
-    logged changes cannot be redone; None when they were, and the comparison found what only the damaged file holds."""
-    name = f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}"
+    before and after the swap. ``folders`` are the kept-aside folders, ``name`` one of them, ``copied`` the copy's time,
+    ``lost`` why the logged changes cannot be redone; None when they were, and the comparison found what only the damaged file
+    holds. The day in the words is set where they are written (`_with_day`)."""
     try:
         found_at = damage_note.read_note(persona_dir).get("found_at")
     except (OSError, ValueError):  # json-io: ok -- #838 spec 8.5: then this is taken for new damage
@@ -349,72 +354,264 @@ def add_back_offer(persona_dir: Path, stamp: str, copied: str, lost: str | None)
         f"{what}An added memory can carry damage that no check catches. "
         f"The damaged file is kept{until_words(name)}, and this question goes with it."
     )
-    return AddBack(name, why, found_at, lost is None)
+    return AddBack(name, why, found_at, lost is None, folders)
+
+
+def _made(folder: str) -> datetime:
+    """When the kept-aside folder ``folder`` was made, by its name; the earliest time there is for a name that is no stamp."""
+    try:
+        return parse_filename_safe_timestamp(Path(folder).name)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+
+
+def _with_day(persona_dir: Path, why: str, folders: list[str] | frozenset[str]) -> str:
+    """``why`` with the day on which the first of ``folders`` that holds a ``memories.db`` goes (`kept_until`, by the folder's
+    date as it is now); of all of them while none holds one yet."""
+    days = []
+    for folder in [f for f in folders if stat_path(persona_dir / f / "memories.db") is not None] or folders:
+        try:
+            days.append(kept_until(Path(folder).name, folder=persona_dir / folder))
+        except ValueError:
+            continue
+    return UNTIL_DAY_PATTERN.sub(until_day(min(days)), why) if days else why
+
+
+def _question_of(files: dict[str, Any], found_at: str | None, name: str) -> str | None:
+    """The entry of the add-back question of one finding: by the finding's time, else by ``name``, this repair's own."""
+    for other, entry in files.items():
+        if entry.get("question") == question_notice.ADD_BACK and (
+            other == name or (found_at is not None and entry.get("found_at") == found_at)
+        ):
+            return other
+    return None
+
+
+def has_add_back(persona_dir: Path, found_at: object) -> bool:
+    """Whether the question of the finding of ``found_at`` is in the notice. A notice that cannot be read holds none."""
+    if not isinstance(found_at, str):
+        return False
+    try:
+        return _question_of(question_notice.read(persona_dir)["files"], found_at, "") is not None
+    except (OSError, ValueError):  # json-io: ok -- #838 spec 8.7: a fault of the notice never holds up the repair
+        return False
 
 
 def write_add_back(persona_dir: Path, offer: AddBack) -> None:
-    """Write ``offer`` into the question notice. One offer per finding: one that is there with its ``memories.db`` kept stays,
-    one whose folder holds none gives way. ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
-    question_notice.offer(
-        persona_dir,
-        question_notice.ADD_BACK,
-        offer.name,
-        offer.why,
-        stands=lambda name: stat_path(persona_dir / name / "memories.db") is not None,
-        found_at=offer.found_at,
-        **({"compared": "yes"} if offer.compared else {}),  # which of the two kinds a yes answers
-    )
+    """Write ``offer`` into the question notice: one question for one finding (#838 8.7, build answer B66). The one that is
+    there takes the folders as well, keeps its answer, and takes the words and the kind of an offer after a log that could not
+    be replayed. ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
+    missing: list[bool] = []
+
+    def change(data: dict[str, Any]) -> None:
+        name = _question_of(data["files"], offer.found_at, offer.name)
+        if name is None:
+            missing.append(True)
+            return
+        entry = data["files"][name]
+        if not offer.compared:
+            entry["why"] = offer.why
+            entry.pop("compared", None)
+        entry["folders"] = sorted({*(entry.get("folders") or [name]), *offer.folders})
+        entry["why"] = _with_day(persona_dir, str(entry.get("why")), entry["folders"])
+
+    question_notice.update(persona_dir, change)
+    if missing:
+        question_notice.offer(
+            persona_dir,
+            question_notice.ADD_BACK,
+            offer.name,
+            _with_day(persona_dir, offer.why, offer.folders),
+            found_at=offer.found_at,
+            folders=sorted(offer.folders),
+            **({"compared": "yes"} if offer.compared else {}),  # which of the two kinds a yes answers
+        )
+
+
+def redate_add_backs(persona_dir: Path) -> None:
+    """Write the day anew into each waiting add-back question, after a repair has moved the dates of the kept folders."""
+
+    def change(data: dict[str, Any]) -> None:
+        for name, entry in data["files"].items():
+            if entry.get("question") == question_notice.ADD_BACK:
+                entry["why"] = _with_day(persona_dir, str(entry.get("why")), entry.get("folders") or [name])
+
+    question_notice.update(persona_dir, change)
 
 
 def look_add_back(persona_dir: Path, name: str, entry: dict[str, Any]) -> str | None:
-    """The offer stands while the kept-aside ``memories.db`` does (spec 5.3 deletes it after its time)."""
-    return None if stat_path(persona_dir / name / "memories.db") is None else str(entry.get("why"))
+    """The offer stands while one of its kept folders holds a ``memories.db`` (spec 5.3 deletes them after their time)."""
+    for folder in entry.get("folders") or [name]:
+        if stat_path(persona_dir / folder / "memories.db") is not None:
+            return str(entry.get("why"))
+    return None
+
+
+def _readings(persona_dir: Path, folders: list[str], db: str) -> list[tuple[list[tuple[Path, bool]], tuple[Path, bool] | None]]:
+    """What a yes reads of ``db`` in ``folders``, one item for each different file (the same size and time is one file, also
+    where the disk has no hard links), that of the newest folder first: the readings to make, each (folder, ``alone``: without
+    the ``-wal`` beside it), and one to make when none of them worked.
+
+    The file alone is an older state of what it holds with its ``-wal``, so where one of the folders that hold it has a ``-wal``
+    with something in it, those are read, newest first; read by itself it would bring back what was deleted in that ``-wal``,
+    and an older text. The file alone is read as well when it was written to after the ``-wal`` was set aside, and then first,
+    else only when the reading with the ``-wal`` did not work."""
+    same: dict[tuple[int, int], list[Path]] = {}
+    for folder in sorted(folders, key=_made, reverse=True):
+        found = stat_path(persona_dir / folder / db)
+        if found is not None:
+            same.setdefault((found.size, found.mtime_ns), []).append(persona_dir / folder)
+    readings = []
+    for (_size, written), group in same.items():
+        logged = [f for f in group if (wal := stat_path(f / f"{db}-wal")) is not None and wal.size]
+        if not logged:
+            readings.append(([(group[0], False)], None))
+            continue
+        with_wal = [(f, False) for f in logged]
+        if written > int(_made(logged[0].name).timestamp() * 1e9):
+            readings.append(([(logged[0], True), *with_wal], None))
+        else:
+            readings.append((with_wal, (logged[0], True)))
+    return readings
+
+
+class _HeldFileError(Exception):
+    """Another program holds a kept file just now: nothing more of that database is read, so that no older text is added."""
+
+
+def _read_kept(
+    persona_dir: Path,
+    folders: list[str],
+    db: str,
+    reader: Callable[[Path, bool, Callable[[BaseException], bool]], tuple[bool, Callable[[], None]]],
+    unread: list[str],
+) -> tuple[bool, str | None]:
+    """Run ``reader(folder, alone, held)`` over `_readings`; it gives whether the file gave something or had no fault, and
+    what adds what it read, which is run after it: a fault of the database in place is no fault of the kept file. A file that
+    can never be read is noted in ``unread`` and does not hold the others. Returns whether every different file was read, and
+    the fault of a file that another program holds."""
+    # inside: that module loads the offers, which load this one
+    from brain.health.unreadable import database_is_held
+
+    def read(folder: Path, alone: bool) -> bool:
+        file = folder / db
+        wal = file.with_name(f"{db}-wal")
+
+        def held(exc: BaseException) -> bool:
+            return database_is_held(file, exc) or database_is_held(wal, exc)
+
+        try:
+            worked, add = reader(folder, alone, held)
+        except DATABASE_FAULTS as exc:
+            if held(exc):
+                raise _HeldFileError(str(exc)) from exc
+            unread.append(str(exc))
+            return False
+        add()
+        return worked
+
+    every = True
+    for readings, otherwise in _readings(persona_dir, folders, db):
+        worked = False
+        try:
+            for folder, alone in readings:
+                worked |= read(folder, alone)
+            if not worked and otherwise is not None:
+                worked = read(*otherwise)
+        except _HeldFileError as exc:
+            return False, str(exc)
+        every &= worked
+    return every, None
 
 
 def add_back(persona_dir: Path, name: str) -> str:
-    """A yes: add the memories of the kept-aside database that the restored one lacks, and the links between memories that
-    exist. Nothing held is changed or un-faded, and nothing is pruned. A yes to the offer of a comparison also leaves out the
-    memories that count as deleted (B65, `_leave_out_deleted`).
+    """A yes: add the memories of the kept-aside databases that the restored one lacks, then the links between memories that
+    exist, from every folder the question names (`_readings`), each adding only what is still missing by then. Nothing held is
+    changed or un-faded, and nothing is pruned. A yes to the offer of a comparison also leaves out the memories that count as
+    deleted (B65, `_leave_out_deleted`) and one that the database holds by then with the same time and text under another id
+    (B77). Raises, so that the question stays, when a ``memories.db`` could not be read or a file is held just now.
 
     Accepted edges (P4): after a replay that could not run, a memory forgotten since the restore comes back, because the kept
-    file still holds it (#838 6.5, S26, B47 Q4); the owner chose "Add only" knowing that, and it can fade again. A memory whose
-    id the fault changed is added under the changed one, so it is there twice until the dedup sweep merges it. The links are
-    added whether or not the comparison counted them, so one from a ``hebbian.db`` that did not pass the look, a weakened-away
-    one of an older file included, can come back."""
-    if look_add_back(persona_dir, name, {}) is None:
+    file still holds it (#838 6.5, S26, B47 Q4); the owner chose "Add only" knowing that, and it can fade again; a memory whose
+    id the fault changed is then added under the changed one, so it is there twice until the dedup sweep merges it. The links
+    are added whether or not the comparison counted them, so a link that had weakened away can come back and weakens again: one
+    from an older or damaged ``hebbian.db``, or from an ordinary one when the link has weakened away in the file in place
+    between the repair and the yes (B77)."""
+    entry = question_notice.read(persona_dir)["files"].get(name, {})
+    if look_add_back(persona_dir, name, entry) is None:
         return ""
-    compared = question_notice.read(persona_dir)["files"].get(name, {}).get("compared") is not None
+    folders = entry.get("folders") or [name]
+    compared = entry.get("compared") is not None
     unread: list[str] = []
     tally = RowTally.new()
-    plan = _build_restore_plan(persona_dir, source_dir=persona_dir / name, unread=unread, tally=tally)
-    if compared:
-        _leave_out_deleted(persona_dir, plan, tally)
+    added = linked = 0
+    valid: set[str] = set()
+
+    def read_memories(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> tuple[bool, Callable[[], None]]:
+        accessed: dict = {}
+        rows = RowTally.new()
+        found = read_source_memories(folder, unread=unread, tally=rows, accessed=accessed, alone=alone, held=held)
+
+        def add() -> None:
+            nonlocal added
+            store = MemoryStore(persona_dir / "memories.db")
+            try:
+                there = store._conn.execute("SELECT id, created_at, content FROM memories").fetchall()
+                ids = {r["id"] for r in there}
+                plan = RestorePlan(missing={k: v for k, v in found.items() if k not in ids}, accessed=accessed)
+                rows.replaced[:] = [row for row in rows.replaced if row[1] in plan.missing]
+                if compared:
+                    _leave_out_deleted(persona_dir, plan, rows)
+                    _leave_out_twins(plan, there, rows)
+                added += sum(_create_missing(store, plan, unread).values())
+            finally:
+                store.close()
+                vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked
+            tally.replaced.extend(rows.replaced)
+            tally.left_out.extend(rows.left_out)
+
+        return True, add
+
+    def read_links(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> tuple[bool, Callable[[], None]]:
+        faults = len(unread)
+        edges = read_source_edges(folder, unread=unread, alone=alone, held=held)  # which raises only for a held file
+
+        def add() -> None:
+            nonlocal linked
+            hebbian = HebbianMatrix(persona_dir / "hebbian.db")
+            try:
+                linked += _link(hebbian, RestorePlan(source_edges=edges), valid)
+            finally:
+                hebbian.close()
+
+        return bool(edges) or len(unread) == faults, add
+
+    every, held_fault = _read_kept(persona_dir, folders, "memories.db", read_memories, unread)
     store = MemoryStore(persona_dir / "memories.db")
     try:
-        added = sum(_create_missing(store, plan, unread).values())
-        valid = {r["id"] for r in store._conn.execute("SELECT id FROM memories")}
+        valid.update(r["id"] for r in store._conn.execute("SELECT id FROM memories"))
     finally:
         store.close()
-        vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked
-    hebbian = HebbianMatrix(persona_dir / "hebbian.db")
-    try:
-        linked = _link(hebbian, plan, valid)
-    finally:
-        hebbian.close()
-    # a mended memory that the store did not take was not added: it was left out
+    # a hebbian.db that can never be read does not keep the question; a held one does
+    held_fault = _read_kept(persona_dir, folders, "hebbian.db", read_links, unread)[1] or held_fault
+    # a mended memory that the store did not take was not added: it was left out; one left out of one folder can have come from
+    # another
     tally.left_out.extend(row for row in tally.replaced if row[1] not in valid)
-    tally.replaced[:] = [row for row in tally.replaced if row[1] in valid]
+    tally.left_out[:] = [row for row in dict.fromkeys(tally.left_out) if row[1] not in valid]
+    tally.replaced[:] = [row for row in dict.fromkeys(tally.replaced) if row[1] in valid]
     words = f"{added} memories were added back"  # wording: owner, end of build
     if compared:  # links alone can be what was offered
         words = f"{added} memories and {linked} links were added back"  # wording: owner, end of build
     if unread:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
-        words += (  # wording: owner, end of build
-            f"; part of the damaged files, kept{until_words(name)}, could not be read, so not all may be back"
-        )
+        until = _with_day(persona_dir, until_words(name), folders)
+        words += f"; part of the damaged files, kept{until}, could not be read, so not all may be back"  # wording: owner
     mended = mended_words("memories.db", tally)
     if mended is not None:
         words += f". {mended}"  # wording: owner, end of build
+    if not every or held_fault is not None:
+        fault = held_fault or unread[0]
+        raise sqlite3.DatabaseError(f"not all of it could be read yet ({words}): {fault}")  # wording: owner, end of build
     return words
 
 

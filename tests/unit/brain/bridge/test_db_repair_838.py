@@ -26,7 +26,7 @@ from brain import dev_constants, process_identity
 from brain.bridge import daemon, db_repair, kill, shutdown_progress, state_file, stop_everything
 from brain.bridge.stop_everything import _kill_command as real_kill_command
 from brain.emotion import engine_files
-from brain.health import damage_note, db_copy, question_notice
+from brain.health import damage_note, db_copy, question_notice, unreadable
 from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
@@ -852,7 +852,7 @@ def _held_on_windows(persona: Path, monkeypatch) -> Callable[[], None]:
     refused.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
     real = db_repair.check_database_file
     monkeypatch.setattr(db_repair, "check_database_file", _fail_nth(real, 1, refused))
-    monkeypatch.setattr(db_repair, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
+    monkeypatch.setattr(unreadable, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
     return lambda: None
 
 

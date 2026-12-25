@@ -22,13 +22,13 @@ import errno
 import os
 import re
 import shutil
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from brain import dev_constants
 from brain.files.path_identity import is_within_authorized
 from brain.paths import get_home
-from brain.utils.file_ops import make_private, replace_file
+from brain.utils.file_ops import list_dir, make_private, replace_file, stat_path
 from brain.utils.time import parse_filename_safe_timestamp, to_local
 
 
@@ -78,10 +78,37 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
     return KeepAside.NONE if is_within_authorized(path, get_home()) else KeepAside.NOT_REPAIRED
 
 
-def kept_until(stamp: str, max_age_days: float | None = None) -> datetime:
-    """The moment after which a set-aside entry dated ``stamp`` is deleted (``max_age_days``: the usual shelf life unless
-    given). ``ValueError`` when ``stamp`` is not a stamp, or one so late that there is no such moment."""
+def stamp_folders(persona_dir: Path) -> list[tuple[datetime, Path]]:
+    """``(its date, the folder)`` of every entry of ``damaged_files/`` that is named by a stamp alone; a queue file is not."""
+    folder = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
+    found = []
+    for name in list_dir(folder):
+        try:
+            found.append((parse_filename_safe_timestamp(name), folder / name))
+        except ValueError:
+            continue
+    return found
+
+
+def folder_date(stamp: str, folder: Path) -> datetime:
+    """The date of the stamp folder ``folder``: that of its name, or the folder's own where that is later, which a repair moves
+    forward by the time that it kept the app off (#838 8.7, build answer B66). ``ValueError`` when ``stamp`` is not one.
+
+    The folder's own date moves too when an entry is made or removed in it: a reading of a kept database, and a clean-up that
+    fails half way, which is then tried again the full time later. Both only lengthen the time (accepted, P4)."""
     made = parse_filename_safe_timestamp(stamp)
+    try:
+        own = stat_path(folder)
+        return made if own is None else max(made, datetime.fromtimestamp(own.mtime_ns / 1e9, UTC))
+    except (OSError, OverflowError, ValueError):  # then the name alone
+        return made
+
+
+def kept_until(stamp: str, max_age_days: float | None = None, *, folder: Path | None = None) -> datetime:
+    """The moment after which a set-aside entry dated ``stamp`` is deleted (``max_age_days``: the usual shelf life unless
+    given); with ``folder``, the stamp folder itself, by :func:`folder_date`. ``ValueError`` when ``stamp`` is not a stamp,
+    or one so late that there is no such moment."""
+    made = parse_filename_safe_timestamp(stamp) if folder is None else folder_date(stamp, folder)
     if max_age_days is None:
         max_age_days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
     try:
@@ -98,10 +125,19 @@ def until_words(kept: Path | str) -> str:
     for index in range(len(parts) - 2, -1, -1):
         if parts[index] == folder:
             try:
-                return f" until {to_local(kept_until(parts[index + 1])).date().isoformat()}"
+                return until_day(kept_until(parts[index + 1]))
             except ValueError:
                 return ""
     return ""
+
+
+def until_day(moment: datetime) -> str:
+    """`` until <day>``, the local day of ``moment``."""
+    return f" until {to_local(moment).date().isoformat()}"
+
+
+#: What :func:`until_day` wrote, to put another day in its place in a stored text.
+UNTIL_DAY_PATTERN = re.compile(r" until \d{4}-\d{2}-\d{2}")
 
 
 #: The queue files that are set aside straight into ``damaged_files/`` (#838 2.3).
