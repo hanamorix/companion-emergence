@@ -967,7 +967,7 @@ def dry_run_text(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> 
     """Both modes' plans, built in memory: per session the targets, characters, chunks (= model calls) and date range.
     No model call, no file or directory created, no lock taken. ``dry_reads`` is the command's collector: its whole-file reads
     (``persona_config.json``, the chunked-since marker file, the ``.rolled_to`` and ``.cursor`` files) write nothing and a damaged
-    or unreadable one is recorded in it."""
+    or unreadable one is recorded in it. An unreadable marker file then raises: nothing is sized without its marks."""
     now = datetime.now(UTC)
     cutoff = now.isoformat()
     session_cutoffs = _session_cutoffs(persona_dir, now, dry_reads)

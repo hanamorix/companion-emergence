@@ -17,31 +17,58 @@ from brain.ingest import buffer, extraction_backfill, ingest_utils
 from brain.initiate import presence_state
 from brain.maker import charge
 from brain.self_model import resolve, state
+from brain.self_model.gap import Gap
 from tests.unit.brain.health.test_unreadable_838 import Locked, _rows
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
 
 
+class Held(Locked):
+    """``Locked``, which can also let go after the first read it fails."""
+
+    once = False
+
+    def lock(self, path, *, once=False):
+        super().lock(path)
+        self.once = once
+
+    def holds(self, path):
+        held = super().holds(path)
+        if held and self.once:
+            self.unlock()
+        return held
+
+
 @pytest.fixture
 def locked(monkeypatch):
-    return Locked(monkeypatch)
+    return Held(monkeypatch)
 
 
-def _charge(p):
-    charge.accumulate(p, emotional_intensity=7.0, soul_delta=0, dream_count=0, now=NOW, w_emotion=1.0, w_soul=0.0,
+def _charge(p, intensity=7.0):
+    charge.accumulate(p, emotional_intensity=intensity, soul_delta=0, dream_count=0, now=NOW, w_emotion=1.0, w_soul=0.0,
                       w_dream=0.0, decay_per_hour=1.0)
 
 
-def _forget(p):
-    forgetting._persist_forgetting_state(p, {**forgetting._load_forgetting_state(p), "m1": 3})
+def _forget(p, memory="m1"):
+    forgetting._persist_forgetting_state(p, {**forgetting._load_forgetting_state(p), memory: 3})
+
+
+def _gap_history(p):
+    gap = Gap({"joy": 1.0}, 1.0, 0.0, first_seen_ts="2026-01-01T00:00:00Z")
+    state.save(p, state.SelfModelState(gap_history=[gap]))
 
 
 def _self_model(p):
     state.save(p, state.load_or_recover(p)[0])
 
 
-def _archive(p):
-    buffer.archive_once(p, "s1", [{"ts": "2026-01-01T00:00:00Z", "speaker": "user", "text": "hi"}], new_gen=1)
+def _archive(p, text="hi"):
+    buffer.archive_once(p, "s1", [{"ts": "2026-01-01T00:00:00Z", "speaker": "user", "text": text}], new_gen=1)
+
+
+def _twice(p):
+    resolve.increment_reconciles(p)
+    resolve.increment_reconciles(p)
 
 
 def _research(p):
@@ -53,16 +80,16 @@ def _research(p):
     [
         ("presence_state.json", lambda p: presence_state.fold_reply_lag(p, 9.0),
          lambda p: presence_state.fold_reply_lag(p, 1.0)),
-        ("maker_charge.json", _charge, _charge),
-        ("forgetting_state.json", _forget, _forget),
-        ("self_model_state.json", _self_model, _self_model),
-        ("self_model_audit.json", resolve.increment_reconciles, resolve.increment_reconciles),
+        ("maker_charge.json", _charge, lambda p: _charge(p, 1.0)),
+        ("forgetting_state.json", _forget, lambda p: _forget(p, "m2")),
+        ("self_model_state.json", _gap_history, _self_model),
+        ("self_model_audit.json", _twice, resolve.increment_reconciles),
         ("extraction_chunked_since.json",lambda p: ingest_utils.mark_chunked_extraction(p, "s1", NOW),
          lambda p: ingest_utils.mark_chunked_extraction(p, "s2", NOW)),
         ("extraction_backfill_state.json", lambda p: extraction_backfill.arm(p, "heads"),
          lambda p: extraction_backfill.arm(p, "all")),
         ("research_recovery_state.json", _research, lambda p: research_recovery.run_recovery(p, None)),
-        ("archived_conversations/s1.archived", _archive, _archive),
+        ("archived_conversations/s1.archived", _archive, lambda p: _archive(p, "bye")),
     ],
     ids=lambda v: v if isinstance(v, str) else "",
 )
@@ -70,13 +97,13 @@ def test_nothing_is_saved_over_a_file_that_cannot_be_read(tmp_path, locked, name
     seed(tmp_path)
     path = tmp_path / name
     before = path.read_bytes()
-    locked.lock(path)
 
-    for _ in range(2):  # one read, and a later one while the fault lasts
+    for once in (True, False):  # a file held for one read, then one that stays unreadable
+        locked.lock(path, once=once)
         with contextlib.suppress(OSError):
             act(tmp_path)
+        locked.unlock()
 
-    locked.unlock()
     assert path.read_bytes() == before
     assert [r["file"] for r in _rows(tmp_path) if r["kind"] == "io_fault"] == [path.name]
 
@@ -102,6 +129,10 @@ def test_what_depends_on_an_unreadable_file_waits(tmp_path, locked, monkeypatch)
     assert not extraction_backfill.has_work(tmp_path)
     assert not research_recovery.has_recovery_work(tmp_path)
     assert buffer.keep_damaged_turns_aside(tmp_path, "s1") == buffer.NotNow("archived_conversations/s1.archived")
+    with pytest.raises(OSError):
+        research_recovery.run_recovery(tmp_path, None)
+    locked.unlock()
+    assert research_recovery.has_recovery_work(tmp_path)  # not stalled: it runs once the journal reads
 
 
 def test_a_damaged_attunement_state_is_not_counted_again(tmp_path, monkeypatch):
@@ -118,4 +149,4 @@ def test_a_damaged_attunement_state_is_not_counted_again(tmp_path, monkeypatch):
     assert path.read_bytes() == b"{"
 
     monkeypatch.setattr(attunement.store, "read_learned_patterns", lambda _persona: ["a pattern"])
-    assert not backfill.should_run_backfill(tmp_path)
+    assert backfill.read_state_file(tmp_path)["status"] == "complete"

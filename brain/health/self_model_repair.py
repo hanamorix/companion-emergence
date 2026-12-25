@@ -81,8 +81,8 @@ def run_self_model_repair(persona_dir: Path) -> None:
     make the next start clear an honest gap (#752). With no gap, the state is saved once just to hold the record, unless
     it was recovered from a file that only partly loaded: the repair never overwrites that, and the marker is the record
     there. The marker says done only when the repair finished (the gap was cleared, or there was none). A lock that did
-    not come, or a state that cannot be read, is not counted and is retried at the next start; any other failure is counted and retried, up to
-    `_MAX_FAILED_ATTEMPTS` starts (#737).
+    not come, or a state that cannot be read, is not counted and is retried at the next start; any other failure is counted
+    and retried, up to `_MAX_FAILED_ATTEMPTS` starts (#737).
     """
     try:
         # Under the state lock (#558): a reconcile in flight would otherwise write the cleared gap back.
