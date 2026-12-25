@@ -84,6 +84,8 @@ export function ConnectionPanel({
   const [cliInstall, setCliInstall] = useState<InstallState>({ kind: "idle" });
   const [upd, setUpd] = useState<UpdateStatus>({ kind: "idle" });
   const [shape, setShape] = useState<InstallShape | null>(null);
+  // #924: a service install from an AppImage is always refused (#411), so no button is offered there.
+  const inAppImage = platform === "linux" && shape === "appimage";
   const [brainCheck, setBrainCheck] = useState(0);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   useEffect(() => {
@@ -258,7 +260,14 @@ export function ConnectionPanel({
       <Row label="Heartbeat" value={formatHeartbeat(conn?.last_heartbeat_at)} />
       <Row label="Privacy" value="Local-only" accent />
 
-      <StatusBanner mode={mode} stateError={stateError} persona={persona} supervisor={state?.supervisor ?? null} />
+      <StatusBanner
+        mode={mode}
+        stateError={stateError}
+        persona={persona}
+        canInstallService={supervisorSupported && !inAppImage}
+        inAppImage={inAppImage}
+        supervisor={state?.supervisor ?? null}
+      />
 
       <Divider />
       <RecoverLauncher persona={persona} />
@@ -275,11 +284,23 @@ export function ConnectionPanel({
         }}
       >
         {platform === "macos" && "Install the brain as a launchd LaunchAgent so it stays alive when you close the app. Idempotent — safe to click again."}
-        {platform === "linux" && "Install the brain as a systemd --user service so it stays alive when you close the app. Idempotent — safe to click again."}
+        {platform === "linux" && !inAppImage && "Install the brain as a systemd --user service so it stays alive when you close the app. Idempotent — safe to click again."}
         {platform === "windows" && "Install the brain as a per-user Task Scheduler task so it stays alive when you close the app. Idempotent — safe to click again."}
         {!supervisorSupported && `Persistent supervisor installation is not supported on this platform. On ${currentPlatformLabel}, Companion will use the app-managed supervisor lifecycle instead.`}
+        {inAppImage && (
+          <>
+            In the AppImage the app starts the brain itself when you open it, so there is no service to install. On
+            Debian or Ubuntu, the .deb has the background service. If an earlier AppImage version installed a service,
+            it can keep the brain from starting. To remove it, run in a terminal:
+            <pre style={{ margin: "6px 0 0", whiteSpace: "pre-wrap", wordBreak: "break-all", userSelect: "text" }}>
+              {`systemctl --user disable --now companion-emergence-${persona}.service\n` +
+                `rm ~/.config/systemd/user/companion-emergence-${persona}.service\n` +
+                "systemctl --user daemon-reload"}
+            </pre>
+          </>
+        )}
       </div>
-      {supervisorSupported ? (
+      {inAppImage ? null : supervisorSupported ? (
         <InstallActionButton
           state={install}
           onClick={onInstallSupervisor}
@@ -685,11 +706,17 @@ function StatusBanner({
   mode,
   stateError,
   persona,
+  canInstallService,
+  inAppImage,
   supervisor = null,
 }: {
   mode: PersonaState["mode"];
   stateError: string | null;
   persona: string;
+  /** Whether the panel offers the service install below the banner. */
+  canInstallService: boolean;
+  /** #924: an old service pointing into a mount keeps the brain from starting there. */
+  inAppImage: boolean;
   /** #456 (Q6): the brain's background loop restarted after an error, or stopped after repeated ones. */
   supervisor?: SupervisorInfo | null;
 }) {
@@ -704,8 +731,10 @@ function StatusBanner({
   } else if (mode === "bridge_down") {
     kind = "error";
     headline = "Bridge offline.";
-    detail =
-      "The brain isn't reachable. Try installing the launchd supervisor below, or run `nell service status` from terminal.";
+    detail = canInstallService
+      ? "The brain isn't reachable. Try to install the background service below, or run `nell service status` in a terminal."
+      : "The brain isn't reachable. Try to restart it here, or close the app and open it again.";
+    if (inAppImage) detail += " If that doesn't help, remove an old service as described under Supervisor below.";
   } else if (mode === "offline") {
     kind = "error";
     headline = "Offline.";
@@ -714,7 +743,7 @@ function StatusBanner({
     kind = "warning";
     headline = "LLM provider unreachable.";
     detail =
-      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the launchd agent.";
+      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the brain.";
   } else if (supervisor?.state === "failed") {
     kind = "warning";
     headline = "Background work stopped.";

@@ -240,7 +240,9 @@ puts `nell` on your PATH on every platform:
 
 The background service on Linux is `systemd --user` and on Windows a
 per-user Task Scheduler task (no admin rights). Install it from the
-Connection panel, or with `nell service install --persona <name>`.
+Connection panel, or with `nell service install --persona <name>`. The
+AppImage has no background service: the app starts the brain itself when
+you open it. On Debian or Ubuntu, the `.deb` has the service.
 
 ---
 

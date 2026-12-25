@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -455,6 +456,18 @@ def _service_backend(action: str):
         return None
 
 
+def _service_persona_refused(action: str, persona: str) -> bool:
+    """Print one error line for a persona name the service commands cannot use (#924)."""
+    from brain.paths import validate_persona_name
+
+    try:
+        validate_persona_name(persona)
+    except ValueError as exc:
+        print(f"service {action}: {exc}", file=sys.stderr)
+        return True
+    return False
+
+
 def _service_backend_errors(backend: object) -> tuple[type[BaseException], ...]:
     """Return the backend's configuration/command exception types."""
     names = (
@@ -476,7 +489,8 @@ def _service_backend_errors(backend: object) -> tuple[type[BaseException], ...]:
     # #456: an install refused while the bridge runs is reported like any other service error.
     from brain.service.lifecycle import BridgeRunningError
 
-    return (*found, BridgeRunningError) if found else (ValueError, RuntimeError)
+    # A config file that cannot be written or removed, and a service manager that does not answer (#924).
+    return (*(found or (ValueError, RuntimeError)), BridgeRunningError, OSError, subprocess.TimeoutExpired)
 
 
 def _render_service_config(
@@ -576,7 +590,7 @@ def _service_doctor_handler(args: argparse.Namespace) -> int:
 def _service_install_handler(args: argparse.Namespace) -> int:
     """Install/bootstrap the OS service for one persona."""
     backend = _service_backend("install")
-    if backend is None:
+    if backend is None or _service_persona_refused("install", args.persona):
         return 1
 
     # #456 (C58 d): on a terminal, an install over a running bridge first stops it through the stop watcher.
@@ -584,10 +598,14 @@ def _service_install_handler(args: argparse.Namespace) -> int:
     from brain.service import lifecycle as _lifecycle
 
     _lifecycle.interactive_stop = lambda persona: _daemon._stop_before_service_change(persona, 180.0)
+    was_running = _lifecycle.bridge_running(args.persona)
 
     try:
         nell_path = backend.resolve_nell_path(args.nell_path)
         if args.dry_run:
+            # #924: a dry run refuses what the real install refuses (only the systemd backend has such a check).
+            if refuse := getattr(backend, "refuse_unstable_nell_path", None):
+                refuse(args.persona, nell_path)
             print(
                 _render_service_config(
                     backend,
@@ -607,9 +625,25 @@ def _service_install_handler(args: argparse.Namespace) -> int:
         )
     except _service_backend_errors(backend) as exc:
         print(f"service install: {exc}", file=sys.stderr)
+        _say_if_stopped_for_nothing(args.persona, was_running)
         return 1
     print(f"service installed: {service_path}")
     return 0
+
+
+def _say_if_stopped_for_nothing(persona: str, was_running: bool) -> None:
+    """A failed install or uninstall may have stopped the bridge first. It stopped cleanly, so nothing starts it again
+    before the next login or the next start of the app (#924)."""
+    from brain.service import lifecycle
+
+    if was_running and not lifecycle.bridge_running(persona):
+        print(
+            # Not `nell supervisor start`: with a service installed it asks the same service manager that just failed.
+            # A failed install can leave its config file behind; the app would then ask that manager as well.
+            "The brain was stopped for this and is not running. Open the app to start it again. "
+            f"If that does not work, run: nell service uninstall --persona {persona}",
+            file=sys.stderr,
+        )
 
 
 def _service_uninstall_handler(args: argparse.Namespace) -> int:
@@ -619,20 +653,26 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
     offer on a terminal); without a terminal, a bridge still stopping after --timeout leaves the service installed.
     """
     backend = _service_backend("uninstall")
-    if backend is None:
+    if backend is None or _service_persona_refused("uninstall", args.persona):
         return 1
 
     from brain.bridge import daemon as _daemon
     from brain.service import lifecycle as _lifecycle
 
-    if _lifecycle.bridge_running(args.persona):
+    was_running = _lifecycle.bridge_running(args.persona)
+    if was_running:
         if not _daemon._stop_before_service_change(args.persona, float(getattr(args, "timeout", 180.0))):
-            print("service uninstall: the bridge is still stopping; the service stays installed", file=sys.stderr)
+            print(
+                "service uninstall: the bridge is still stopping; the service stays installed. "
+                "Once it has stopped, open the app to start it again",
+                file=sys.stderr,
+            )
             return 1
     try:
-        service_path = backend.uninstall_service(persona=args.persona, keep_plist=args.keep_plist)
+        service_path = backend.uninstall_service(persona=args.persona, keep_config=args.keep_plist)
     except _service_backend_errors(backend) as exc:
         print(f"service uninstall: {exc}", file=sys.stderr)
+        _say_if_stopped_for_nothing(args.persona, was_running)
         return 1
     action = "kept" if args.keep_plist else "removed"
     print(f"service uninstalled: config {action} at {service_path}")
@@ -642,7 +682,7 @@ def _service_uninstall_handler(args: argparse.Namespace) -> int:
 def _service_status_handler(args: argparse.Namespace) -> int:
     """Print service status without changing service state."""
     backend = _service_backend("status")
-    if backend is None:
+    if backend is None or _service_persona_refused("status", args.persona):
         return 1
 
     try:
@@ -3765,7 +3805,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--env-path",
             default=DEFAULT_LAUNCHD_PATH,
-            help="PATH value launchd should provide to the service.",
+            help="PATH value launchd should provide to the service (ignored on Windows).",
         )
 
     svc_print = svc_actions.add_parser(
@@ -3801,13 +3841,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     svc_uninstall = svc_actions.add_parser(
         "uninstall",
-        help="Boot out the LaunchAgent and remove its plist.",
+        help="Stop the background service and remove its config file.",
     )
     svc_uninstall.add_argument("--persona", required=True)
     svc_uninstall.add_argument(
         "--keep-plist",
         action="store_true",
-        help="Boot out the service but leave the plist file in place.",
+        help="Stop the service but leave its config file (plist, systemd unit or task XML) in place.",
     )
     svc_uninstall.add_argument(
         "--timeout",

@@ -37,6 +37,7 @@ class _CliHandler(logging.Handler):
         # Set while a record is being saved. The append can log a warning of its own (a cut-off last line) while it holds
         # the file's lock; saving that one too would wait for the lock this thread holds, so it is only shown.
         self._saving = False
+        self._path_shown = False
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -46,6 +47,11 @@ class _CliHandler(logging.Handler):
                 print(line, file=sys.stderr)
             if self._file_ok and not self._saving:
                 self._save(self.format(record) + "\n")
+                # Only for a person at a terminal: the app shows what a command prints on stderr as its error text.
+                with suppress(Exception):  # as above; a closed stderr raises here too
+                    if self._file_ok and not self._path_shown and sys.stderr.isatty():
+                        self._path_shown = True
+                        print(f"(details in {cli_log_path()})", file=sys.stderr)
         except Exception:  # noqa: BLE001 - logging must never end the command
             self.handleError(record)
 
