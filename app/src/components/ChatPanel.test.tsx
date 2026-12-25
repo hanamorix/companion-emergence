@@ -54,7 +54,7 @@ vi.mock("../expressions", () => ({
 
 import { ChatPanel } from "./ChatPanel";
 import { acceptVoiceEdit, rejectVoiceEdit, fetchActiveSession, fetchChatHistory, newSession, closeSession, snapshotSession, uploadImage } from "../bridge";
-import type { VoiceEditWaiting } from "../bridge";
+import type { MessageWaiting, VoiceEditWaiting } from "../bridge";
 import { streamChat } from "../streamChat";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -1167,6 +1167,66 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
       expect(screen.queryByRole("dialog", { name: /voice edit proposal/i })).toBeNull();
     });
     expect(mockedRejectVoiceEdit).toHaveBeenCalledWith("nell", "ve_reject_ok");
+  });
+});
+
+// ── #936: the messages /persona/state says are not answered yet ─────────────
+describe("ChatPanel — her messages waiting for an answer (#936)", () => {
+  const waiting = (audit_id: string, over: Partial<MessageWaiting> = {}): MessageWaiting => ({
+    audit_id, body: `hello from ${audit_id}`, urgency: "notify", state: "delivered", timestamp: "2026-12-25T10:00:00+00:00", ...over,
+  });
+  const cards = () => screen.queryAllByRole("region", { name: /nell reached out/i });
+  const press = (card: HTMLElement, name: RegExp) =>
+    act(async () => { fireEvent.click(within(card).getByRole("button", { name })); });
+  let emit: (e: Record<string, unknown> & { type: string }) => void = () => undefined;
+  const stream = { subscribe: (h: typeof emit) => { emit = h; return () => undefined; } };
+  const panel = (messages: MessageWaiting[] | undefined) => (
+    <ChatPanel persona="nell" eventStream={stream} waitingMessages={messages} />
+  );
+  const posted = (spy: ReturnType<typeof vi.fn>) =>
+    spy.mock.calls.filter(([url]) => String(url).includes("/initiate/state")).map(([, init]) => JSON.parse(String(init.body)));
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows their cards again in the brain's order, once each, without a new notification", async () => {
+    vi.mocked(invoke).mockClear();
+    const { rerender } = render(panel(undefined));
+    expect(cards()).toHaveLength(0);
+    rerender(panel([waiting("a"), waiting("b")]));
+    act(() => emit({ type: "initiate_delivered", audit_id: "b", body: "hello from b", urgency: "quiet" }));
+    rerender(panel([waiting("a"), waiting("b")]));
+    expect(cards().map((c) => c.querySelector(".initiate-banner__body")?.textContent)).toEqual(["hello from a", "hello from b"]);
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "show_initiate_notification")).toEqual([]);
+  });
+
+  it("a card closed here stays closed, although a state read before that still lists it", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+    const { rerender } = render(panel([waiting("a"), waiting("b")]));
+    await press(cards()[0], /dismiss|close/i);
+    rerender(panel([waiting("a"), waiting("b")]));
+    expect(cards()).toHaveLength(1);
+    expect(cards()[0]).toHaveTextContent("hello from b");
+  });
+
+  it("a card answered here stays away while its reply is on the way", async () => {
+    const { rerender } = render(panel([waiting("a")]));
+    fireEvent.change(within(cards()[0]).getByLabelText(/^Reply to Nell$/i), { target: { value: "hi" } });
+    await press(cards()[0], /send reply/i);
+    rerender(panel([waiting("a")]));
+    expect(cards()).toHaveLength(0);
+  });
+
+  it("tells the brain it was seen only when the brain doesn't know that yet", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const fetchSpy = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    render(panel([waiting("new"), waiting("seen", { state: "read" }), waiting("unclear", { state: "acknowledged_unclear" })]));
+    await act(async () => { vi.advanceTimersByTime(2100); });
+    await waitFor(() => expect(posted(fetchSpy)).toEqual([{ audit_id: "new", new_state: "read" }]));
   });
 });
 
