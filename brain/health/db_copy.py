@@ -118,7 +118,7 @@ def copy_databases(
 ) -> bool:
     """Copy every database of the persona folder to its ``.bak1``; False if the pair was discarded because one of the two was
     written while they were being copied (every other database is still copied). After ``should_stop`` turns true no further
-    copy starts, and the one under way ends at its next step with nothing published. ``stop_clearing`` is the same question for
+    copy starts, and one under way with steps left ends at its next step, with nothing of it published. ``stop_clearing`` is the same question for
     the clearing of the change logs, asked apart because a clearing cut short is no copy cut short. The pair is copied as one when both are there; a lone member is copied like any other and no record is written,
     and when one member is emptied, cannot be looked at or may not replace its copy (:func:`_may_not_copy`), neither is
     copied."""

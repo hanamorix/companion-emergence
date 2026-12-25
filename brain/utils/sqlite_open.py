@@ -2180,9 +2180,9 @@ def _backup_in_steps(
     to be written out at the end, and between two steps ``should_stop`` is asked. ``target`` is closed here."""
     with flushing_handle(dest) as flush:
 
-        def after_step(_status: int, remaining: int, _total: int) -> None:
+        def after_step(status: int, remaining: int, _total: int) -> None:
             flush()
-            if remaining and should_stop():
+            if status == sqlite3.SQLITE_OK and remaining and should_stop():  # a failed step stays the failure it is
                 raise CopyStoppedError
 
         source.execute("BEGIN")  # one read snapshot: without it a commit by another process starts the copy over

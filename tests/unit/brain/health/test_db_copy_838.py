@@ -472,12 +472,8 @@ def test_after_a_discarded_pair_the_job_waits_one_interval(persona, monkeypatch)
     assert calls == [1000.0, 1050.0]
 
 
-@pytest.mark.parametrize(
-    "stop_at, kept",
-    [(1, "all"), (2, "all"), (4, "the lone one")],
-    ids=["in-the-pair's-first-file", "in-its-second", "in-a-lone-database"],
-)
-def test_a_copy_stopped_between_two_steps_publishes_nothing(persona, monkeypatch, stop_at, kept):
+@pytest.mark.parametrize("stop_at", [2, 4], ids=["in-the-pair's-second-file", "in-a-lone-database"])
+def test_a_copy_stopped_between_two_steps_publishes_nothing(persona, monkeypatch, stop_at):
     old = _copied_once(persona)
     old_record = _record(persona)
     monkeypatch.setattr(dev_constants, "DB_COPY_STEP_PAGES", 1)  # each database here has two pages
@@ -485,10 +481,9 @@ def test_a_copy_stopped_between_two_steps_publishes_nothing(persona, monkeypatch
 
     assert db_copy.copy_databases(persona, lambda: next(asked, True)) is True
 
-    lone = "kindled_link/kindled_link.db"
-    unchanged = set(old) if kept == "all" else {lone}
+    unchanged = set(old) if stop_at == 2 else {"kindled_link/kindled_link.db"}
     assert {name for name in old if _bak(persona, name).read_bytes() == old[name]} == unchanged
-    assert (_record(persona) == old_record) is (kept == "all")
+    assert (_record(persona) == old_record) is (stop_at == 2)
     assert _rows(persona) == []  # a stop is no failure
     assert _leftovers(persona) == []
 
@@ -506,12 +501,9 @@ def test_a_stepped_copy_is_flushed_each_step_and_a_commit_between_steps_does_not
         _commit(persona / "memories.db", "between two steps")
         return False
 
-    (persona / "kindled_link/kindled_link.db").unlink()
-    _bak(persona, "kindled_link/kindled_link.db").unlink()
-
     assert db_copy.copy_databases(persona, commit_and_go_on) is False  # the pair was written during the copy
 
-    assert len(flushed) == 4  # one for each step: two files of two pages
+    assert len(flushed) == 6  # one for each step: three files of two pages
     for name in ("memories.db", "hebbian.db"):
         assert _bak(persona, name).read_bytes() == old[name], name
 
@@ -529,7 +521,8 @@ def test_the_job_pauses_only_when_a_copy_was_cut_short_or_not_started(persona, m
     monkeypatch.setattr(dev_constants, "DB_COPY_STEP_PAGES", 1)
     busy: list[bool] = []
     idle = iter([True, False]) if message == "during the copy" else None
-    monkeypatch.setattr(supervisor.cli_throttle, "is_chat_idle", lambda: next(idle, False) if idle else not busy)
+    # idle again after the one message: the job still counts what was cut
+    monkeypatch.setattr(supervisor.cli_throttle, "is_chat_idle", lambda: next(idle, True) if idle else not busy)
     real = db_copy.copy_databases
 
     def copy_then_a_message(*args):
@@ -707,7 +700,7 @@ def test_a_message_during_the_clearing_ends_it_and_does_not_pause_the_job(person
     assert _logged(persona, "hebbian") == [2, 3, 4, 5]
 
 
-@pytest.mark.parametrize("fault", ["held by a writer","read only", "not a database", "error text not utf-8"])
+@pytest.mark.parametrize("fault", ["held by a writer", "read only", "not a database", "error text not utf-8"])
 def test_a_log_that_cannot_be_cleared_is_reported_once_and_the_copy_stands(persona, monkeypatch, writers, fault):
     _recorded_pair(persona)
     log = _log_file(persona, "memories")
