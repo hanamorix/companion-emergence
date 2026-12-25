@@ -61,3 +61,11 @@ def test_loads_json_object_reads_half_an_emoji_as_a_question_mark_at_any_depth()
 
     raw = r'{"a \ud83d": [{"b": "x \ud83d"}, "\ud83d\ude00 \u00e9"], "n": 1.5, "t": true, "z": null}'
     assert loads_json_object(raw) == {"a ?": [{"b": "x ?"}, "\U0001f600 é"], "n": 1.5, "t": True, "z": None}
+
+
+def test_loads_json_object_refuses_an_answer_nested_too_deep_as_a_bad_answer():
+    """Callers catch ValueError; a RecursionError would end their whole tick (#1001)."""
+    from brain.utils.llm_output import loads_json_object
+
+    with pytest.raises(ValueError):
+        loads_json_object('{"a": ' + "[" * 3_000 + "]" * 3_000 + "}")

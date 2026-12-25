@@ -14,7 +14,8 @@ from fastapi.testclient import TestClient
 from brain.bridge import events
 from brain.bridge.server import build_app
 from brain.initiate.audit import append_audit_row
-from brain.initiate.emit import emit_initiate_candidate
+from brain.initiate.emit import emit_initiate_candidate, read_candidates
+from brain.initiate.reflection import demote_to_draft_space, parse_structured_response
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import AuditRow, SemanticContext
 from brain.initiate.voice_reflection import run_voice_reflection_tick
@@ -84,3 +85,14 @@ def test_the_journal_shows_a_message_logged_with_half_an_emoji(persona: Path) ->
         answer = client.get("/persona/feed")
     assert answer.status_code == 200
     assert [e["body"] for e in answer.json()["entries"] if e["type"] == "outreach"] == ["I dreamt of the sea ?"]
+
+
+def test_an_idea_she_holds_back_reaches_her_drafts(persona: Path) -> None:
+    emit_initiate_candidate(
+        persona, kind="message", source="dream", source_id="d1", semantic_context=SemanticContext(), now=NOON
+    )
+    answer = {"candidate_index": 1, "decision": "filter", "reason": f"not now {HALF}", "confidence": "high"}
+    [decision] = parse_structured_response(json.dumps({"decisions": [answer]})).decisions
+    [candidate] = read_candidates(persona)
+    demote_to_draft_space(persona, candidate=candidate, decision=decision, now=NOON)
+    assert 'd_reason: "not now ?"' in (persona / "draft_space.md").read_text(encoding="utf-8")
