@@ -136,7 +136,8 @@ def read_markdown(persona_dir: Path, work_id: str) -> tuple[Work, str]:
     if not path.exists():
         raise FileNotFoundError(f"work not found: {path}")
     # the default is not blank so that an empty page counts as damaged; it is never written over a page (reset=False), and the
-    # exists() check above keeps a missing page from being written (accepted: the app deletes no page, so none goes between)
+    # exists() check above keeps a missing page from being written. Accepted: a page goes between only when another read moves a
+    # damaged one aside just then (`_write_anew`, nothing saved for it, which the tools do not reach: they ask for the row first)
     res = read_text_result(path, default=_no_page, reset=False, persona_dir=persona_dir, validate=_parse_markdown)
     if res.outcome == "defaulted":
         return _write_anew(persona_dir, work_id, path, res.kind)
