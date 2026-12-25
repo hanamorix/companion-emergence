@@ -744,6 +744,8 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
     ]
     _bad_index(persona / "hebbian.db", "idx_hebbian_a")
     before = _bytes(persona)
+    for name in PAIR:
+        (persona / f"{name}.bak2").write_bytes(b"an older copy")
     other = _press(persona, "yes", 1, question="replace")
     _write_note(persona)
     seen: list = []
@@ -769,6 +771,8 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
     assert [p.name for p in persona.glob("question_request*")] == [other.name]
     assert _content(persona) == (original[0], wanted)
     assert [_kept(persona, name)[0].read_bytes() for name in PAIR] == [before[name] for name in PAIR]
+    for name in PAIR:  # an older copy is kept aside too, and stays where it is
+        assert _kept(persona, f"{name}.bak2")[0].read_bytes() == (persona / f"{name}.bak2").read_bytes() == b"an older copy"
     # no log is replayed: both are kept aside, to be made anew
     assert all(_kept(persona, f"change_log/{name}_changes.db") for name in ("memories", "hebbian"))
     assert not (persona / dev_constants.SALVAGE_DIRNAME).exists()

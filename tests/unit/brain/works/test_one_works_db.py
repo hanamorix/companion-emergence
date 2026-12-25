@@ -67,11 +67,13 @@ def test_the_retired_files_copy_is_renamed_with_it(tmp_path):
     legacy = tmp_path / "data" / "works.db"
     _seed(legacy, tmp_path, "bbbbbbbbbbbb", "Imported", "an old letter")
     (tmp_path / "data" / "works.db.bak1").write_bytes(b"the hourly copy")
+    (tmp_path / "data" / "works.db.bak2").write_bytes(b"the older copy")
 
     list_works(persona_dir=tmp_path, limit=50)
 
-    assert not (tmp_path / "data" / "works.db.bak1").exists()
+    assert not list((tmp_path / "data").glob("works.db.bak?"))
     assert (tmp_path / "data" / "works.db.migrated.bak1").read_bytes() == b"the hourly copy"
+    assert (tmp_path / "data" / "works.db.migrated.bak2").read_bytes() == b"the older copy"
 
 
 def test_merged_works_stay_searchable_and_readable(tmp_path):

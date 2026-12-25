@@ -41,6 +41,7 @@ PATH_READERS = {
     "_recent_stamps",
     "_reconstruct_arcs_from_log",
     "_replay_from_log",
+    "_scan_log",
     "is_healed",
     "load_with_anomaly",
     "read_behavioral_log",

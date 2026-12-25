@@ -23,6 +23,7 @@ from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     check_database_file,
     check_failed,
+    check_search_index_takes_a_write,
     is_lock_error,
     look_before_connect,
 )
@@ -187,6 +188,11 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                 from brain.memory.store import MemoryStore
 
                 MemoryStore(db_path=db_path).close()
+                try:  # what the open does not look for (#838 B89)
+                    check_search_index_takes_a_write(db_path)
+                except BrainIntegrityError as exc:
+                    check_failed(db_path, exc, finder="health walker")
+                    raise
             elif db_name == "hebbian.db":
                 from brain.memory.hebbian import HebbianMatrix
 

@@ -47,4 +47,5 @@ class Arc:
     members: tuple[ArcMember, ...]
     max_member_emotion_normalised: float = 0.0
     dominant_non_grief_emotion: tuple[str, float] | None = None
+    had_loss: bool = False  # set at the close: it had something to lose, so the grief block may name it (#676 D25)
     extra: tuple[tuple[str, object], ...] = ()  # saved names this app does not know, written back as read (#838 3.13)

@@ -207,6 +207,8 @@ DB_COPY_CADENCE_FILE: str = "db_copy_cadence.json"
 # How many pages the hourly copy takes in one step, between two of which the new file is flushed and a stop is asked (#838 B91;
 # 1 MiB of 4 KiB pages, the size tried there). Tracked on #645.
 DB_COPY_STEP_PAGES: int = 256
+# The age at which the older copy of a database, `<name>.bak2`, is taken again from the current one (#838 B92).
+DB_OLDER_COPY_AGE_HOURS: float = 24.0
 BACKUP_ZIP_INTERVAL_HOURS: float = 168.0
 # The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
 # A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).
@@ -547,6 +549,8 @@ HORIZON_IMPORTANCE_GAIN = 52.0
 # and keeps at most this many members (the lowest-salience members are evicted past it).
 ARC_STALE_LIVED_HOURS: float = 72.0
 MAX_ARC_MEMBERS: int = 50
+# The longest title an arc opened from a moment gets (`arc_title`, #676): a longer label is cut at a word and ends in an ellipsis.
+ARC_TITLE_MAX_CHARS: int = 60
 
 # Hebbian-OR-embedding membership test of `brain.narrative_memory.membership` (spec §4). One membership rule: a
 # memory joins an arc when its Hebbian weight to a member reaches the first threshold OR its cosine similarity to the

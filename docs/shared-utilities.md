@@ -149,6 +149,8 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 | `check_integrity` | brain/utils/sqlite_open.py:121 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
 | `DatabaseFile` (class) | brain/utils/sqlite_open.py:136 | What `database_file_state` found: `PRESENT`, `NEW` or `EMPTIED`. |
 | `database_copy_path` | brain/utils/sqlite_open.py:144 | Where a database's copy is kept, `<name>.bak1`. |
+| `database_older_copy_path` | brain/utils/sqlite_open.py | Where a database's older copy is kept, `<name>.bak2` (#838 B92). |
+| `newest_copy_counter` | brain/utils/sqlite_open.py | The counter the pair record holds for `memories.db` or `hebbian.db`; None when the record does not name it (missing, empty or damaged). An unreadable record raises. |
 | `database_file_state` | brain/utils/sqlite_open.py:151 | Look at a database by existence and size BEFORE anything connects: a missing or zero-byte file is damaged when its copy exists, new when it does not; an `OSError` is an I/O fault (#838 build answer B14). |
 | `look_before_connect` | brain/utils/sqlite_open.py | Run before every connect to a database of the persona's own set: keeps a `-wal` beside an empty or missing one aside, treats an empty or missing one with a copy as damage, True when there is a file to read (#838 spec 8.1, 8.5). Another persona's folder is only looked at, with `database_file_state`. |
 | `open_store_connection` | brain/utils/sqlite_open.py:164 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
