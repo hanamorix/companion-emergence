@@ -445,6 +445,7 @@ def test_an_append_never_touches_what_is_already_in_the_file(tmp_path: Path) -> 
 def _work_of_an_append(persona_dir: Path, depth: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
     """What one append does behind `depth` queued events: the lines of Python it runs, and the bytes it reads and writes."""
     lines = moved = 0
+    here = threading.get_ident()  # `open` is replaced for every thread: one left over from another test is not counted
 
     class Counted(io.FileIO):
         def readinto(self, buffer: Any) -> int | None:
@@ -463,7 +464,7 @@ def _work_of_an_append(persona_dir: Path, depth: int, monkeypatch: pytest.Monkey
 
     def _count(size: int | None) -> int | None:
         nonlocal moved
-        moved += size or 0
+        moved += (size or 0) if threading.get_ident() == here else 0
         return size
 
     def counted_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
@@ -499,8 +500,9 @@ def _work_of_an_append(persona_dir: Path, depth: int, monkeypatch: pytest.Monkey
 def test_the_work_of_an_append_does_not_grow_with_the_depth_of_the_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Counted, not timed: a busy machine cannot change the outcome (#964). A growth inside one C call that reads and writes
-    no file goes unseen."""
+    """Counted, not timed: a busy machine cannot change the outcome (#964). It sees the Python lines and the bytes that go
+    through `open`. Not seen: work inside one C call that opens its file another way (`shutil.copy2`, `os.read`, `mmap`) or
+    opens none, and work done only on some appends, such as a rewrite on every 64th."""
     shallow, deep = (_work_of_an_append(tmp_path / str(depth), depth, monkeypatch) for depth in (10, 510))
     assert shallow == deep
 
