@@ -2157,7 +2157,7 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
     elif name == "crystallizations.db":
         setups, tables = (SoulStore.layout_setup(memory),), ("crystallizations",)
     elif name == WORKS_DB_FILENAME:
-        setups =(lambda conn: conn.executescript(works._SCHEMA_SQL),)
+        setups = (lambda conn: conn.executescript(works._SCHEMA_SQL),)
         tables, added = ("works", "works_fts"), {"works": works.ADDED_COLUMNS}
     elif name == dev_constants.KNOWN_NAMES_DB_FILENAME:
         setups, tables = (known_names._ensure_tables,), ("known_names",)

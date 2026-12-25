@@ -598,7 +598,8 @@ def _service_install_handler(args: argparse.Namespace) -> int:
     from brain.service import lifecycle as _lifecycle
 
     _lifecycle.interactive_stop = lambda persona: _daemon._stop_before_service_change(persona, 180.0)
-    was_running = _lifecycle.bridge_running(args.persona)
+    # not on a dry run: the look at bridge.json repairs a damaged one, and a dry run writes nothing (#838 3.6)
+    was_running = not args.dry_run and _lifecycle.bridge_running(args.persona)
 
     try:
         nell_path = backend.resolve_nell_path(args.nell_path)
