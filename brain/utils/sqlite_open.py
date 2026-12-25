@@ -15,7 +15,8 @@ Each process's first open of a database of the persona's set runs the integrity 
 index of ``memories.db`` is checked at an open only when that check does not pass, and by the bridge at its start (#838
 B90). Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
 mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7). In the
-live pair a short ordinary index is damage too while the pair has a verified copy (`_mend_indexes`).
+live pair a short ordinary index is damage too while the pair has a verified copy (`_mend_indexes`). A search index that no
+mend helps is damage when the file cannot be checked, or cannot be saved into (#838 B89, `_index_beyond_mend`).
 
 A named `OpenProfile` holds what differs between callers: the busy timeout, the
 journal mode and its failure policy, autocommit, read-only and change recording. The connections
@@ -544,23 +545,28 @@ def _is_covered(db_path: Path) -> bool:
     return db_path.name in {Path(name).name for name in names}
 
 
-def check_search_index(db_path: Path, works_conn: sqlite3.Connection | None = None, *, once: bool = True) -> None:
+def check_search_index(db_path: Path, conn: sqlite3.Connection | None = None, *, once: bool = True) -> None:
     """The check of a search index: of ``memories.db`` (#838 B90: at the bridge's start; in any other process when a first
-    open's integrity check does not pass; and in the hourly copy job), and of ``works.db``,
-    on ``works_conn``, after that check has passed (#838 B76). ``once``: the check of ``memories.db`` is made at most once per
-    process. A fault of the check itself does not fail the open; a refusal of its own open (the damage note, or a database
-    that lost changes) does, and so does a database held past the whole wait."""
+    open's integrity check does not pass; and in the hourly copy job), and of ``works.db`` (#838 B76: after its integrity check
+    has passed), and of either when the integrity check of the live file ends in SQLite's plain error (B89). On ``conn`` when
+    one is given, the database told by its name; else on an open of its own of ``memories.db``, where ``once`` makes the check
+    at most once per process. A fault of the check itself does not fail the open; a refusal of its own open (the damage note,
+    or a database that lost changes) does, and so does a database held past the whole wait."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
-        if works_conn is None:
+        if conn is None:
             from brain.memory import db_health
 
             (db_health.run_fts_health_check_once if once else db_health.run_fts_health_check)(db_path)
-        else:
-            from brain.works.store import check_and_mend_search_index
+        elif db_path.name == "memories.db":
+            from brain.memory import db_health
 
-            check_and_mend_search_index(works_conn, db_path)
+            db_health.check_and_mend_search_index(conn, db_path)
+        else:
+            from brain.works import store as works_store
+
+            works_store.check_and_mend_search_index(conn, db_path)
     except BrainIntegrityError:
         raise
     except Exception as exc:  # noqa: BLE001 - a bug in the check must not lock the user out (spec 8.7)
@@ -677,25 +683,143 @@ def _report_reindexed(db_path: Path) -> None:
 def _check_and_mend(
     connect: Callable[[], sqlite3.Connection], db_path: str | Path, caller: str, *, timeout: float, mends: Path | None
 ) -> sqlite3.Connection:
-    """A new connection that has passed the integrity check. The one order (spec 8.7): check; mend what `_mend_indexes` mends;
-    check again; what is left raises ``BrainIntegrityError``. ``mends``: the live database this check is for (``db_path``
-    itself, or the one a temp file or a change log belongs to), None to mend nothing. The row of a mend is the live file's only."""
+    """A new connection that has passed the integrity check. The one order (spec 8.7): check; mend what `_mend_indexes` mends,
+    else, where a live file's check ends in SQLite's plain error, its search index (`_mend_a_search_index`); check again; what
+    is left raises ``BrainIntegrityError``. ``mends``: the live database this check is for (``db_path`` itself, or the one a temp file or a
+    change log belongs to), None to mend nothing. The row of a mend is the live file's only.
+
+    A check that still ends in SQLite's plain error beside a search index that is not the app's is damage (#838 B89): the file
+    cannot be checked, so it gets no new hourly copy."""
     from brain.health.anomaly import BrainIntegrityError
 
     conn = connect()
+    live = Path(db_path) == mends
     try:
+        try:
+            with close_on_error(conn):
+                check_integrity(conn, db_path, caller=caller)
+            return conn
+        except BrainIntegrityError as exc:
+            if mends is None:
+                raise
+            reindexed = _mend_indexes(Path(db_path), exc, timeout, mends)
+            if not (reindexed or (live and _mend_a_search_index(mends, exc, timeout))):
+                raise
+        conn = connect()
         with close_on_error(conn):
             check_integrity(conn, db_path, caller=caller)
-        return conn
     except BrainIntegrityError as exc:
-        if mends is None or not _mend_indexes(Path(db_path), exc, timeout, mends):
-            raise
-    conn = connect()
-    with close_on_error(conn):
-        check_integrity(conn, db_path, caller=caller)
-    if Path(db_path) == mends:
+        if _is_plain_error(exc) and _differing_search_index(connect) is not None:
+            raise _index_beyond_mend(db_path) from None
+        raise
+    if reindexed and live:
         _report_reindexed(mends)
     return conn
+
+
+def _is_plain_error(found: BrainIntegrityError) -> bool:
+    """True when the check ended in SQLite's plain error (result code 1), which a held database, a disk fault and a full disk
+    do not."""
+    return getattr(found.__cause__, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+
+
+def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: float) -> bool:
+    """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
+    error (#838 B89), whoever asked. Only the plain error: a writing connection on a file that is damaged otherwise can lose its
+    ``-wal``, which the repair keeps. On a plain connection, so that no open of the store runs a check inside this one. True
+    when it was tried."""
+    from brain.works.location import WORKS_DB_FILENAME
+
+    if db_path.name not in ("memories.db", WORKS_DB_FILENAME) or not _is_plain_error(found):
+        return False
+    # a search-index check that meets a held database is left out: what the integrity check found still counts
+    with suppress(sqlite3.Error), closing(sqlite3.connect(db_path, timeout=timeout, factory=PrivateTextConnection)) as conn:
+        check_search_index(db_path, conn)
+    return True
+
+
+def _differing_search_index(
+    connect: Callable[[], sqlite3.Connection],
+) -> tuple[Callable[[sqlite3.Connection], None], str] | None:
+    """The drop, and the write a save makes, of a search index of the database that is not as the app makes it; told by what
+    the database lists, not by its name (a copy, a temp file). None when each is the app's, or that cannot be read."""
+    from brain.memory.store import MemoryStore
+    from brain.works import store as works_store
+
+    with suppress(*integrity_retry.DATABASE_FAULTS), closing(connect()) as conn:
+        if not MemoryStore.fts_is_the_app_s(conn):
+            return MemoryStore.fts_drop, MemoryStore.FTS_TRIAL_WRITE
+        if not works_store.fts_is_the_app_s(conn):
+            return works_store.fts_drop, works_store.FTS_TRIAL_WRITE
+    return None
+
+
+def _index_beyond_mend(db_path: str | Path) -> BrainIntegrityError:
+    """The damage of a search index that no mend helps (#838 B89). No cause and no quoted error: `is_damage` then reads it as
+    damage.
+
+    What stays (#838 B89, issue 973): ``memories.db`` with its hourly copy loses nothing, the change log is replayed.
+    ``works.db`` has no change log, so works saved after the copy are not in the restored file, also in a file that was stopped
+    while a save still worked; with no copy the salvage asks first, and texts, or everything, can still be lost there. A name
+    whose letter changed case stays reported, and nothing fails from it."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    return BrainIntegrityError(str(db_path), "a search index is damaged beyond a mend")
+
+
+def check_search_index_takes_a_write(
+    db_path: str | Path, connect: Callable[[], sqlite3.Connection] | None = None
+) -> None:
+    """Raises damage for a database that passes its integrity check while a search index of it that is not the app's can
+    neither be dropped nor written to (#838 B89): a save into it fails and no mend helps. Tried, and rolled back, on a copy in
+    SQLite's private temporary database, so that nothing is written to ``db_path``. An index that takes the write is left to
+    the report of its mend. A fault from outside raises ``BrainIntegrityError`` that is no damage. ``connect``: how to open
+    ``db_path``; else it is read leaving the files beside it as they are."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    connect = connect or partial(open_copy_source, db_path, untouched_uri_options(Path(db_path)))
+    differing = _differing_search_index(connect)
+    if differing is None:
+        return
+    drop, write = differing
+    try:
+        with closing(connect()) as source, closing(sqlite3.connect("", factory=PrivateTextConnection)) as copy:
+            source.backup(copy)
+            if not (_fails_for_the_file(copy, drop) and _fails_for_the_file(copy, lambda conn: conn.execute(write))):
+                return
+    except integrity_retry.DATABASE_FAULTS as exc:
+        raise BrainIntegrityError(str(db_path), str(exc)) from exc
+    raise _index_beyond_mend(db_path)
+
+
+class _TrialUndoneError(Exception):
+    """Raised to roll a trial write back."""
+
+
+def _fails_for_the_file(conn: sqlite3.Connection, attempt: Callable[[sqlite3.Connection], object]) -> bool:
+    """Whether ``attempt``, always rolled back, fails over what the file holds; a fault from outside raises."""
+    try:
+        with write_transaction(conn):
+            attempt(conn)
+            raise _TrialUndoneError
+    except _TrialUndoneError:
+        return False
+    except integrity_retry.DATABASE_FAULTS as exc:
+        if is_not_the_files_fault(exc):
+            raise
+        return True
+
+
+def hand_over_a_search_index(db_path: Path, finder: str) -> None:
+    """Whether the file behind a search index that a mend left unmended is sound (#838 B89): damage goes to the repair
+    (`check_failed`). Raises what the check raised."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    try:
+        check_database_file(db_path, caller=finder, read_only=True, mends=db_path)
+    except BrainIntegrityError as exc:
+        check_failed(db_path, exc, finder=finder)
+        raise
 
 
 def _connect_checked(
@@ -713,12 +837,14 @@ def _connect_checked(
     ``asked``: the store passed ``integrity_check=True``. ``first``: this process's first open of the database, which checks
     whatever the store passed; damage that `_check_and_mend` leaves goes to ``check_failed``. A check that could not be made
     (a held or unreadable database) is no damage: it fails only an open that asked for it. A mend that met a lock or a full or
-    read-only disk fails the open either way.
+    read-only disk fails the open either way. A check of ``works.db`` that ends in SQLite's plain error and leaves the file as
+    it is writes the report row that ``memories.db`` writes, though its store did not ask (#838 B89).
 
     When a first open's check of ``memories.db`` does not pass, for any reason but a held database, its search index is checked
-    and the integrity check made once more, before anything is stopped or the open fails (#838 B90: a dropped table of the
-    index reads as "SQL logic error")."""
+    and the integrity check made once more, before anything is stopped or the open fails (#838 B90: a dropped table of the index reads
+    as "SQL logic error")."""
     from brain.health.anomaly import BrainIntegrityError
+    from brain.works.location import WORKS_DB_FILENAME
 
     if not (asked or first):
         return connect(), False
@@ -735,7 +861,8 @@ def _connect_checked(
             return check(), True
     except BrainIntegrityError as exc:
         damaged = integrity_retry.is_damage(exc)
-        if str(db_path) != ":memory:" and (damaged or asked):
+        told = damaged or asked or (Path(db_path).name == WORKS_DB_FILENAME and _is_plain_error(exc))
+        if str(db_path) != ":memory:" and told:
             check_failed(db_path, exc, finder=caller)
         if damaged or asked:
             raise
@@ -805,6 +932,7 @@ def _dry_run_refusal(
     def mend() -> bool:
         try:
             reopen().close()
+            hand_over_a_search_index(db_path, "dry run")  # what no open looks for (#838 B89)
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):  # held, or a disk fault: nothing was started
                 raise OSError(errno.EIO, exc.detail) from exc
@@ -2142,7 +2270,8 @@ def check_database_file(
 ) -> None:
     """Run the integrity check on a database file, on a connection of its own that is closed: a file nothing else has open (a
     finished copy), or with ``read_only`` a live one that the check itself must not write (``uri_options``: see
-    `open_copy_source`). ``mends``: see `_check_and_mend`."""
+    `open_copy_source`). ``mends``: see `_check_and_mend`. A file that passes is also asked whether its search index takes a
+    write (`check_search_index_takes_a_write`)."""
 
     def connect() -> sqlite3.Connection:
         if read_only:
@@ -2150,6 +2279,7 @@ def check_database_file(
         return sqlite3.connect(str(path), factory=PrivateTextConnection)
 
     _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends).close()
+    check_search_index_takes_a_write(path, connect)
 
 
 class CopyStoppedError(Exception):
@@ -2676,11 +2806,12 @@ def _drop_triggers(path: Path) -> None:
 
 
 def _copy_if_sound(copy: Path, out: Path) -> bool:
-    """Copy a source that passes its check into ``out``; False, so that it is read, when it cannot be copied. The memories'
-    search index is made anew: damage to its statements or records passes the check, and every later memory would then fail
-    to be written (#838 S272)."""
+    """Copy a source that passes its check into ``out``; False, so that it is read, when it cannot be copied. The search index
+    is made anew, of ``memories.db`` and of ``works.db``: damage to its statements or records passes the check, and every later
+    memory or work would then fail to be written (#838 S272, B89)."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.memory.store import MemoryStore
+    from brain.works import store as works_store
 
     try:
         check_database_file(copy, caller="salvage")
@@ -2694,6 +2825,8 @@ def _copy_if_sound(copy: Path, out: Path) -> bool:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'").fetchone():
                 MemoryStore.fts_drop(conn)
                 MemoryStore.fts_make_and_rebuild(conn)
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = 'works_fts'").fetchone():
+                works_store.remake_search_index(conn)
     except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
@@ -3088,6 +3221,7 @@ def _read_into(
     Accepted edge (P4): two faults in one table, the app's reader reading one row under a number and not reaching the row the
     program has under it, lose the second without a count."""
     from brain.memory.store import MemoryStore
+    from brain.works import store as works_store
 
     dst.execute(f"PRAGMA user_version = {int(src.execute('PRAGMA user_version').fetchone()[0])}")
     # an entry whose name or statement damage made no text is not one (one flipped bit can do that)
@@ -3103,10 +3237,14 @@ def _read_into(
             logger.warning("salvage: the damaged file cannot be read a second time (%s)", exc)
             first = None
     sources = [source for source in (first, src) if source is not None]
-    # Nothing of the memories' search index is taken from the file, neither statement nor table: it is made anew from the
-    # memories by the app's own statements below, so that damage to it cannot reach the new database.
-    schema = [entry for entry in schema if not entry[1].lower().startswith(("memories_fts", "memories_vocab"))]
+    # No statement or table of a search index is taken from the file: each is made by the app's own statement, so that damage to
+    # it cannot reach the new database. The memories' is filled from the memories below, that of ``works.db`` (which keeps the
+    # only copy of its texts) from the rows of the file's ``works_fts_content``, whatever case its name has.
+    works_index = any(entry[1].lower().startswith("works_fts") for entry in schema)
+    schema = [entry for entry in schema if not entry[1].lower().startswith(("memories_fts", "memories_vocab", "works_fts"))]
     virtual = {name: sql for _, name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
+    if works_index:
+        virtual["works_fts"] = works_store.SEARCH_TABLE
     tables = {
         name: sql
         for kind, name, sql in schema
