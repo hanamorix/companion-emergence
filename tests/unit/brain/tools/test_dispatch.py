@@ -248,6 +248,7 @@ def test_get_body_state_caller_session_hours_wins_over_dispatcher_injection(
     ctx = _make_ctx(tmp_path)
     _seed_active_buffer(tmp_path, hours_old=3.0)
 
+    assert dispatch("get_body_state", {"session_hours": 0}, **ctx)["session_hours"] == 0.0
     result = dispatch("get_body_state", {"session_hours": 1.5}, **ctx)
 
     assert result["session_hours"] == 1.5, (
