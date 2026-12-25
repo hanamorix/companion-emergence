@@ -208,6 +208,17 @@ def test_a_batch_without_its_last_line_counts_as_never_written(tmp_path: Path) -
     assert held(alone, first, second) == held(first, second, alone) == ["alone"], "the end of the log, or lines after it"
     assert held(first, first, second, third) == ["a", "b", "c"], "taken again whole"
     assert held(first, b"damaged\n", third) == ["a", "c"], "it was written whole: one bad line costs only itself"
+    assert held(first, second, b"damaged\n", second, third) == ["b", "c"], "nor does it bring back the lines cut short"
+
+
+@pytest.mark.no_base_failure(reason="holds on main too: guards the states saved before #955, which carry no count")
+def test_a_state_without_a_count_that_is_up_to_date_is_not_rebuilt(tmp_path: Path) -> None:
+    append_event(tmp_path, _opened("a"))
+    save_state(tmp_path, ArcsState(open={"a": _arc("a")}, last_pass_ts_iso=_CURSOR_TIME, anchor_cursor_iso=_CURSOR_TIME))
+    raw = json.loads((tmp_path / STATE_FILENAME).read_text(encoding="utf-8"))
+    raw.pop("log_events", None)
+    (tmp_path / STATE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
+    assert not load_or_recover(tmp_path).replayed
 
 
 def test_the_state_counts_the_log_it_holds(tmp_path: Path) -> None:

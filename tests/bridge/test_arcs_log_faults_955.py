@@ -12,7 +12,7 @@ import brain.narrative_memory as narrative_memory
 import brain.narrative_memory.state as narrative_state
 from brain.bridge.central_cadence import GatedJob, JobOutcome, run_central_pass
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.state import STATE_FILENAME, ArcsState, save_state
+from brain.narrative_memory.state import STATE_FILENAME, ArcsState, load_or_recover, save_state
 from tests.bridge.test_narrative_pass_moments_676 import (
     _CURSOR,
     _arcs_pass,
@@ -82,6 +82,7 @@ def test_a_write_cut_short_is_taken_again_whole(
         _arcs_pass(ready)
     arcs = [("drift", ["c", "d"]), ("held", ["held1", "z"]), ("stillness", ["a", "b"])]
     assert _arcs(ready) == arcs
+    assert not load_or_recover(ready).replayed, "the lines cut short do not count as news"
     for saved in ready.glob(f"{STATE_FILENAME}*"):
         saved.unlink()
     assert _arcs(ready) == arcs, "rebuilt from the log, where the cut-short lines still are"
@@ -126,6 +127,14 @@ def test_a_moment_after_a_pass_whose_clock_ran_ahead_is_taken(ready: Path, monke
     runs = [hour for hour in range(2, 1 + ahead + 8) if look(_TEN + timedelta(hours=hour))]
     assert runs == [1 + ahead + 6]
     assert _arcs(ready) == [("after", ["b"]), ("before", ["a"])]
+
+
+def test_the_place_kept_is_the_last_moment_read(ready: Path) -> None:  # noqa: F811
+    for minutes, name in ((10, "first"), (40, "last")):
+        _growth(ready, "emotion_added", name, (name,), _TEN + timedelta(minutes=minutes))
+    _arcs_pass(ready)
+    kept = load_or_recover(ready).anchor_cursor_iso
+    assert kept is not None and datetime.fromisoformat(kept) == _TEN + timedelta(minutes=40)
 
 
 @pytest.mark.no_base_failure(reason="holds on main too; guards against finding the place in the log again, as the first version of #991 did")

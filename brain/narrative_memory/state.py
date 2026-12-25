@@ -228,13 +228,15 @@ class _LogScan:
 
 
 def whole_events(log_path: Path) -> Iterator[dict[str, Any]]:
-    """The log's events without a batch whose last line is missing (#955). The pass that wrote it never saved its state,
-    so the next one took the same moments again and logged them whole."""
+    """The log's events without a batch whose last line is missing (#955): the pass that wrote it failed before its save,
+    so the next one takes the same moments again and logs them whole."""
     batch: list[dict[str, Any]] = []
     for event in iter_jsonl(log_path, recover=Recovery.RAISE):
         match event.get("batch"):
             case [int() as place, int() as total]:
-                batch = [*(batch if place else ()), event]
+                if batch and place <= batch[-1]["batch"][0]:
+                    batch = []  # the lines before this one were cut short
+                batch.append(event)
                 if place == total - 1:
                     yield from batch
                     batch = []
