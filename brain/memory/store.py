@@ -4271,7 +4271,7 @@ class MemoryStore:
         engine is told nothing). After the commit, when `fold` is true, the engine hears of the row as `create` tells it.
 
         Raises RuntimeError when the connection is already inside a transaction, as its siblings do, and, on any
-        database error inside the transaction, rolls back and raises it again (over a damaged search index, after a mend,
+        database error inside the transaction, rolls back and raises it again (over a damaged search index, after the check,
         the transaction runs once more, as in `create`).
         """
         referent_id = memory.metadata.get("grief_referent_id")

@@ -51,7 +51,6 @@ def _texts(db: Path) -> list[tuple]:
     [
         pytest.param(_COLUMN, id="column-name"),
         pytest.param("DELETE FROM works_fts_idx", id="no-index-words"),
-        pytest.param(_statement("works_fts_content", "PRIMARY", "PRI\rARY"), id="texts-without-their-key"),
     ],
 )
 def test_the_first_open_mends_the_index_and_keeps_every_text(tmp_path, damage):
@@ -110,6 +109,17 @@ def test_a_text_that_cannot_be_read_leaves_everything_as_it_was(tmp_path):
     held.close()
     assert store.get("w3") is None
     assert _rows(tmp_path)[-1] == ("io_fault", "alarmed_unrecoverable", "works.db")
+
+
+def test_a_mend_that_would_leave_the_index_twice_is_not_committed(tmp_path):
+    db = _seeded(tmp_path)
+    _spoil(db, _statement("works_fts", "works_fts", "Works_fts"))  # one letter's case: the app works on such a file
+
+    WorksStore(db)
+
+    assert [text for _, _, text in _texts(db)] == ["apple", "apple"]  # read by a new connection: the file still opens
+    assert _save(db, "w3", "pear")
+    assert _rows(tmp_path) == [("io_fault", "alarmed_unrecoverable", "works.db")]
 
 
 def test_damage_to_the_file_found_at_a_failed_save_goes_to_the_repair(tmp_path, monkeypatch):

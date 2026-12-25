@@ -2001,7 +2001,9 @@ def search_index_lost_its_words(conn: sqlite3.Connection, index: str) -> bool:
 
 def drop_search_index(conn: sqlite3.Connection, names: tuple[str, ...], table: str | None = None) -> None:
     """Drop the triggers on `table`, the tables that read the search index, the index and any table of its own that damage left
-    behind. A statement or table of it that damage made unloadable raises."""
+    behind. A statement or table of it that damage made unloadable raises, and so does a name of it whose letter case changed
+    inside its statement: ``DROP TABLE`` then leaves the old entry listed, and an index made beside it would leave a database
+    that nothing can open."""
     triggers = conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = ?", (table,))
     for (name,) in triggers.fetchall():
         conn.execute(f"DROP TRIGGER main.{_quoted(name)}")
@@ -2009,7 +2011,7 @@ def drop_search_index(conn: sqlite3.Connection, names: tuple[str, ...], table: s
         conn.execute(f"DROP TABLE IF EXISTS main.{_quoted(name)}")
     left = conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
     for (name,) in left:
-        if name.lower().startswith(f"{names[0]}_"):
+        if name.lower() in names or name.lower().startswith(f"{names[0]}_"):
             conn.execute(f"DROP TABLE main.{_quoted(name)}")
 
 
@@ -2065,7 +2067,8 @@ def save_past_a_damaged_index[T](conn: sqlite3.Connection, save: Callable[[], T]
     transaction is rolled back (one a failed update or delete left open too) and ``mend()`` checks and mends the index on
     ``conn``. True from it says that the check ran to its end and left no damage it found unmended; the save is then made once
     more, whether or not anything was mended here, since another process may have mended it a moment before (#838 B86). False,
-    or a mend that raises: the save's first error is raised."""
+    or a mend that raises: the save's first error is raised. The caller holds no transaction of its own: it would be rolled back
+    here and the second save would not bring its writes back."""
     try:
         return save()
     except integrity_retry.DATABASE_FAULTS as exc:

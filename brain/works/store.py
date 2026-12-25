@@ -156,7 +156,7 @@ def _remake_search_index(conn: sqlite3.Connection) -> None:
     there stays."""
     with write_transaction(conn):
         # A plain read, which raises over a row it cannot read, inside the transaction, so that no work saved in between is
-        # lost. By `rowid`: `id` reads NULL when the table's statement lost its PRIMARY KEY.
+        # lost. Each row keeps its `rowid`; the column `id` of that table reads NULL when its statement lost its PRIMARY KEY.
         texts = conn.execute("SELECT rowid, c0, c1, c2, c3 FROM works_fts_content").fetchall()
         drop_search_index(conn, SEARCH_NAMES)
         conn.execute(_SEARCH_TABLE)
@@ -337,8 +337,10 @@ class WorksStore:
           not, and a mend that met a held database is not made again in this process until a save fails;
         - over many a changed statement of the index the integrity check itself fails with a plain SQL error, which is no
           damage to it, so nothing is compared or mended and every save fails;
-        - an index whose module name is damaged, or an own table whose name changed letter case in its statement, cannot be
-          dropped: the mend fails and is reported."""
+        - an index whose module name is damaged, or whose name (or an own table's) changed letter case in its statement, cannot
+          be dropped: the mend fails and is reported;
+        - a repair that finishes between this save's connect and the check here would leave the second save in the file kept
+          aside (a repair first ends every other process, so this takes a repair that could not)."""
         return check_as_at_a_first_open(self._path, "WorksStore") and check_and_mend_search_index(conn, self._path)
 
     def delete(self, work_id: str) -> None:
