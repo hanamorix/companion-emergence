@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from brain import prompt_strings
+from brain.health import question_notice
 from brain.health.json_io import (
     JsonFileError,
     JsonRead,
@@ -35,32 +36,47 @@ DMode = Literal["stateless", "adaptive"]
 _VALID_MODES: frozenset[str] = frozenset({"stateless", "adaptive"})
 
 
+def _mode_in_use(raw: dict[str, Any]) -> DMode | None:
+    """The mode the loaded file names; None for one the app does not know."""
+    mode = raw.get("mode")
+    return mode if isinstance(mode, str) and mode in _VALID_MODES else None  # type: ignore[return-value]  # a list is no key
+
+
 def read_d_mode(persona_dir: Path) -> JsonRead:
     """The one read of ``<persona_dir>/d_mode.json``, for :func:`load_d_mode` and the health walk. The file is written by hand, by
-    no code of the app: a damaged one is restored from a backup, else left as it is, never reset. ``JsonFileError`` when it
-    cannot be used."""
+    no code of the app, and holds one setting: a damaged one is put back from a backup, else reset to the standard value, and
+    the user is told with the value it has now (#838 3.10, B69). Whichever reader meets it first does both. ``JsonFileError``
+    when it cannot be read.
+
+    Accepted edge (#838 3.10): a damaged file that is a link becomes a plain file, as the other settings files do; what it
+    pointed at is not touched."""
     path = persona_dir / "d_mode.json"
-    return read_json_result(path, default=dict, expect=dict, recover=Recovery.RESTORE, persona_dir=persona_dir)  # json-io: ok -- 3.10
+    res = read_json_result(path, default=lambda: {"mode": "stateless"}, expect=dict, recover=Recovery.HEAL, persona_dir=persona_dir)  # json-io: ok -- 3.10
+    if res.anomaly is not None:
+        kept = res.anomaly.quarantine_path
+        said = f'mode is now "{_mode_in_use(res.data) or "stateless"}"'  # wording: owner, end of build
+        question_notice.tell_repaired(persona_dir, path, None, None if kept is None else persona_dir / kept, said=said)
+    return res
 
 
 def load_d_mode(persona_dir: Path) -> DMode:
     """Read `<persona_dir>/d_mode.json` and return the mode.
 
-    Missing file, invalid JSON, non-dict JSON, or unknown mode values
-    all fall back to `"stateless"` with a logged warning.
+    Missing file, unreadable file, or unknown mode values all fall back to
+    `"stateless"`; a damaged file is repaired first (:func:`read_d_mode`).
     """
     if not (persona_dir / "d_mode.json").exists():
         return "stateless"
     try:
         raw = read_d_mode(persona_dir).data
-    except JsonFileError as exc:  # json-io: ok -- the read has its own row; the mode is the default until the file is put right
+    except JsonFileError as exc:  # json-io: ok -- the read has its own row; the mode is the default until the file reads again
         logger.warning("d_mode.json cannot be used (%s); falling back to stateless", exc)
         return "stateless"
-    mode = raw.get("mode")
-    if not isinstance(mode, str) or mode not in _VALID_MODES:  # a list or object is no key of a set
-        logger.warning("d_mode.json has unknown mode %r; falling back to stateless", mode)
+    mode = _mode_in_use(raw)
+    if mode is None:
+        logger.warning("d_mode.json has unknown mode %r; falling back to stateless", raw.get("mode"))
         return "stateless"
-    return mode  # type: ignore[return-value]
+    return mode
 
 
 @dataclass(frozen=True)

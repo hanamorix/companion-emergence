@@ -16,7 +16,7 @@ import pytest
 from brain import dev_constants
 from brain.bridge import daemon, db_repair
 from brain.chat.voice import DEFAULT_VOICE_TEMPLATE, load_voice
-from brain.health import damage_note, question_notice, unreadable
+from brain.health import damage_note, question_notice, unreadable, walker
 from brain.health.alarm import compute_pending_alarms
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
@@ -59,65 +59,88 @@ def _press(persona: Path, question: str, answer: str, name: str, stamp: int = 1)
     unreadable.answer_requests(persona)
 
 
-def _kept_voice(persona: Path) -> list[bytes]:
-    return [path.read_bytes() for path in (persona / "damaged_files").glob("*/voice.md")]
+def _kept_voice(persona: Path, name: str = "voice.md") -> list[bytes]:
+    return [path.read_bytes() for path in (persona / "damaged_files").glob(f"*/{name}")]
 
 
-# (the file, whether it has a chain of damaged backups, what a yes writes, what the question says of it)
+def _walk_reads(persona: Path, name: str) -> None:
+    """The read that makes the offer: the reply's read of voice.md, the health walk's of voicecraft.md."""
+    load_voice(persona) if name == "voice.md" else walker.read_hand_written(persona, name)
+
+
+# (the file, its damaged bytes, whether it has a chain of damaged backups, what a yes writes (None: the file's default),
+# what the question says of it)
+_DAMAGED_TEXTS = [
+    pytest.param(b"my\x00\x00 voice\xff\xfe!", False, b"my!~~~! voice!~~~!!", "removes 4 bytes in 2 places", id="nul-and-bad-bytes"),
+    pytest.param(b"a\r\n\x80b\r\n", True, b"a\r\n!~~~!b\r\n", "removes 1 bytes in 1 places", id="damaged-backups-line-ends-kept"),
+    pytest.param(b"\x00\x00\x00", True, None, "nothing readable", id="only-nul"),
+]
+
+
 @pytest.mark.parametrize(
-    "damaged, chain, written, said",
+    "name, damaged, chain, written, said",
     [
-        pytest.param(b"my\x00\x00 voice\xff\xfe!", False, b"my!~~~! voice!~~~!!", "removes 4 bytes in 2 places", id="nul-and-bad-bytes"),
-        pytest.param(b"a\r\n\x80b\r\n", True, b"a\r\n!~~~!b\r\n", "removes 1 bytes in 1 places", id="damaged-backups-line-ends-kept"),
-        pytest.param(b"", False, None, "starter voice", id="empty"),
-        pytest.param(b"\x00\x00\x00", True, None, "starter voice", id="only-nul"),
+        *(pytest.param(name, *case.values, id=f"{name}-{case.id}") for name in ("voice.md", "voicecraft.md") for case in _DAMAGED_TEXTS),
+        pytest.param("voice.md", b"", False, None, "starter voice", id="voice.md-empty"),
     ],
 )
-def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, damaged, chain, written, said):
-    path = persona / "voice.md"
+def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, name, damaged, chain, written, said):
+    path = persona / name
     path.write_bytes(damaged)
     if chain:
         for number in (1, 2):
-            (persona / f"voice.md.bak{number}").write_bytes(b"\x00")
+            (persona / f"{name}.bak{number}").write_bytes(b"\x00")
+    default = STARTER.replace("\n", os.linesep).encode() if name == "voice.md" else b""
 
-    assert load_voice(persona)[0] == STARTER
+    _walk_reads(persona, name)
 
     assert path.read_bytes() == damaged
-    assert _files(persona)["voice.md"]["state"] == question_notice.ASK and said in _files(persona)["voice.md"]["why"]
-    assert ("voice.md", "json_parse_error", "voice_offered") in _rows(persona)
-    assert _files(persona)["voice.md"]["why"].endswith("The damaged file is kept for 14 days.")
-    _press(persona, "voice", "no", "voice.md")
-    load_voice(persona)
+    why = _files(persona)[name]["why"]
+    assert _files(persona)[name]["state"] == question_notice.ASK and why.startswith(name) and said in why
+    assert ("starter voice" if name == "voice.md" else "an empty file") in why or written is not None
+    assert why.endswith("The damaged file is kept for 14 days.")
+    assert (name, "json_parse_error", "voice_offered") in _rows(persona)
+    _press(persona, "voice", "no", name)
+    _walk_reads(persona, name)
     unreadable.run_unreadable_pass(persona)
-    assert path.read_bytes() == damaged and _files(persona)["voice.md"]["state"] == question_notice.NO
+    assert path.read_bytes() == damaged and _files(persona)[name]["state"] == question_notice.NO
     unreadable.run_unreadable_pass(persona, at_start=True)
-    assert _files(persona)["voice.md"]["state"] == question_notice.ASK
+    assert _files(persona)[name]["state"] == question_notice.ASK
 
-    _press(persona, "voice", "yes", "voice.md", 2)
+    _press(persona, "voice", "yes", name, 2)
 
-    assert path.read_bytes() == (STARTER.replace("\n", os.linesep).encode() if written is None else written)
-    assert damaged in _kept_voice(persona)
+    assert path.read_bytes() == (default if written is None else written)
+    assert damaged in _kept_voice(persona, name)
     assert _files(persona) == {}
     (why,) = _info(persona)
-    assert str(path) in why and str(persona / "damaged_files") in why and "voice.md until 2" in why
-    assert ("voice.md", "json_parse_error", "voice_answered") in _rows(persona)
+    assert str(path) in why and str(persona / "damaged_files") in why and f"{name} until 2" in why
+    assert (name, "json_parse_error", "voice_answered") in _rows(persona)
 
 
-@pytest.mark.parametrize("change", ["repaired-by-hand", "removed"])
-def test_a_voice_offer_whose_problem_is_gone_leaves_and_its_yes_changes_nothing(persona, change):
-    path = persona / "voice.md"
+@pytest.mark.parametrize(
+    "name, change",
+    [
+        ("voice.md", "repaired-by-hand"),
+        ("voice.md", "removed"),
+        ("voicecraft.md", "repaired-by-hand"),
+        ("voicecraft.md", "removed"),
+        ("voicecraft.md", "emptied"),
+    ],
+)
+def test_a_voice_offer_whose_problem_is_gone_leaves_and_its_yes_changes_nothing(persona, name, change):
+    path = persona / name
     path.write_bytes(b"x\x00")
-    load_voice(persona)
+    _walk_reads(persona, name)
     if change == "removed":
         path.unlink()
     else:
-        path.write_bytes(b"mine")
+        path.write_bytes(b"" if change == "emptied" else b"mine")
 
-    _press(persona, "voice", "yes", "voice.md")
+    _press(persona, "voice", "yes", name)
     unreadable.run_unreadable_pass(persona)
 
-    assert _files(persona) == {} and not _kept_voice(persona)
-    assert not path.exists() or path.read_bytes() == b"mine"
+    assert _files(persona) == {} and not _kept_voice(persona, name)
+    assert not path.exists() or path.read_bytes() == (b"" if change == "emptied" else b"mine")
 
 
 def test_a_linked_voice_is_not_asked_about(persona, tmp_path, requires_symlinks):
@@ -130,17 +153,18 @@ def test_a_linked_voice_is_not_asked_about(persona, tmp_path, requires_symlinks)
     assert _files(persona) == {}
 
 
-def test_a_voice_put_back_from_its_backup_is_told_with_the_time_and_the_kept_copy(persona):
-    (persona / "voice.md").write_bytes(b"x\x00")
-    backup = persona / "voice.md.bak1"
+@pytest.mark.parametrize("name", ["voice.md", "voicecraft.md"])
+def test_a_voice_put_back_from_its_backup_is_told_with_the_time_and_the_kept_copy(persona, name):
+    (persona / name).write_bytes(b"x\x00")
+    backup = persona / f"{name}.bak1"
     backup.write_bytes(b"mine")
     os.utime(backup, (1_700_000_000, 1_700_000_000))
 
-    assert load_voice(persona)[0] == "mine"
+    _walk_reads(persona, name)
 
-    assert _files(persona) == {}
+    assert (persona / name).read_bytes() == b"mine" and _files(persona) == {}
     (why,) = _info(persona)
-    assert "2023-11-14T22:13:20" in why and str(persona / "damaged_files") in why and "voice.md until 2" in why
+    assert "2023-11-14T22:13:20" in why and str(persona / "damaged_files") in why and f"{name} until 2" in why
 
 
 # ── the add-back ────────────────────────────────────────────────────────────

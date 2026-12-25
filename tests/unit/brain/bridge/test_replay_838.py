@@ -196,7 +196,7 @@ def _walk(persona: Path, seed: int, steps: int) -> None:
 
 
 def _zero_a_table_page(path: Path, table: str = "memories") -> None:
-    _sql(path, "PRAGMA wal_checkpoint(TRUNCATE)")
+    _sql(path, "PRAGMA wal_checkpoint(TRUNCATE)")  # so that nothing is lost with the files beside it
     for suffix in ("-wal", "-shm"):
         path.with_name(path.name + suffix).unlink(missing_ok=True)
     root = _sql(path, f"SELECT rootpage FROM sqlite_master WHERE name = '{table}'")[0][0]
@@ -661,7 +661,11 @@ def _with_an_older_page(persona: Path, mids: dict) -> None:
 
 
 def _with_ordinary_deletions(persona: Path, mids: dict) -> None:
+    _link(persona, mids["old"], mids["third"])
     _copy(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.decay_all(0.1)  # one row of the log for every link (B64)
+        links.garbage_collect(0.15)
     _forget(persona, mids["second"])
     _merge_away(persona, mids["old"], mids["third"])
     _zero_a_table_page(persona / "memories.db", "cluster_centroids")
@@ -847,26 +851,26 @@ def _state_of_copies(persona: Path) -> dict:
     return state
 
 
-def test_a_replay_over_a_decay_cut_between_two_pieces_gives_the_same_weights(persona, starts, monkeypatch):
+def _twenty_links_and_a_copy(persona: Path) -> None:
     _remember(persona, "seed")  # the pair: memories.db too
     with closing(HebbianMatrix(persona / "hebbian.db")) as links:
         for i in range(20):
             links.set_edge_weight(f"a{i:02}", "b", 0.5 + i / 7)
     _copy(persona)
-    holder = sqlite3.connect(persona / "hebbian.db", isolation_level=None)
-    with closing(holder), closing(HebbianMatrix(persona / "hebbian.db")) as links:
-        links._conn.execute("PRAGMA busy_timeout = 0")
 
-        def take_the_lock(_seconds: float) -> None:
-            if not holder.in_transaction:
-                holder.execute("BEGIN IMMEDIATE")
 
-        with monkeypatch.context() as patch:
-            patch.setattr(sqlite_open.time, "sleep", take_the_lock)
-            links.decay_all(0.001)
-        holder.execute("ROLLBACK")
-        assert links.weight("seed", "other") < 0.2  # the first piece, the oldest link, was written
-        assert links.weight("a19", "b") == 0.5 + 19 / 7  # and the decay was cut before the last link
+def test_a_replay_over_decays_among_other_changes_gives_the_same_weights(persona, starts):
+    _twenty_links_and_a_copy(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.strengthen("a00", "b", delta=0.3)
+        links.decay_all(0.001)
+        assert links.garbage_collect(0.7) > 0
+        links.decay_all(1 / 7)
+        links.ensure_edge("new", "b", 0.25)
+        links.set_edge_weight("a05", "b", 9.0)
+        links.remove_memory("a06")
+        links.decay_all(0.05)
+    assert [op for _, op in _log_rows(persona, "hebbian.db")].count("decay") == 3
     expected = _state(persona)
     _damage(persona / "hebbian.db")
     _write_note(persona)
@@ -874,6 +878,73 @@ def test_a_replay_over_a_decay_cut_between_two_pieces_gives_the_same_weights(per
     _repair(persona)
 
     _assert_replayed(persona, expected, starts)
+
+
+# The log after the copy: two changes, a decay, a change, two decays.
+@pytest.mark.parametrize(
+    ("lost", "replayed"),
+    [((1,), True), ((3,), True), ((0, 1), False), ((2,), False), ((4,), False), ((5,), False)],
+    ids=["one-before", "one-between", "two-before", "a-decay", "first-of-two-decays", "the-last-decay"],
+)
+def test_a_lost_change_beside_a_decay_is_gone_over_and_a_lost_decay_is_not(persona, starts, lost, replayed):
+    _twenty_links_and_a_copy(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.strengthen("a01", "b", delta=0.3)
+        links.strengthen("a02", "b", delta=0.3)
+        links.decay_all(0.001)
+        links.strengthen("a03", "b", delta=0.3)
+        links.decay_all(0.002)
+        links.decay_all(0.003)
+        untouched = links.weight("a19", "b")
+    rows = _log_rows(persona, "hebbian.db")
+    assert [op for _, op in rows] == ["update", "update", "decay", "update", "decay", "decay"]
+    _drop_log_rows(persona, "hebbian.db", *[rows[i][0] for i in lost])
+    _damage(persona / "hebbian.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert ("restored_without_replay" not in _actions(persona)) == replayed
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        assert links.weight("a19", "b") == (untouched if replayed else 0.5 + 19 / 7)
+
+
+@pytest.mark.parametrize("readable", [True, False], ids=["counter-readable", "counter-unreadable"])
+def test_a_decay_that_never_reached_the_log_stops_the_replay_while_the_counter_is_readable(persona, starts, readable):
+    _twenty_links_and_a_copy(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.strengthen("a01", "b", delta=0.3)
+        links.decay_all(0.001)
+    (before, _), (decay, _) = _log_rows(persona, "hebbian.db")[-2:]
+    _drop_log_rows(persona, "hebbian.db", decay)
+    _sql(_log_path(persona, "hebbian.db"), f"UPDATE sqlite_sequence SET seq = {before}")  # as if it was never written
+    if readable:
+        _zero_a_table_page(persona / "hebbian.db", "hebbian_edges")
+    else:
+        _damage(persona / "hebbian.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert ("restored_without_replay" in _actions(persona)) == readable
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        assert links.weight("a19", "b") == 0.5 + 19 / 7  # the span's weakening is left out either way
+
+
+@pytest.mark.parametrize("amount", ["-0.5", "9e999", "'0.001x'", "NULL"], ids=["negative", "infinite", "text", "null"])
+def test_a_decay_row_with_an_amount_no_decay_has_stops_the_replay(persona, starts, amount):
+    _twenty_links_and_a_copy(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.decay_all(0.001)
+    _sql(_log_path(persona, "hebbian.db"), f"UPDATE hebbian_changes SET k0 = {amount} WHERE op = 'decay'")
+    _damage(persona / "hebbian.db")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert "restored_without_replay" in _actions(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        assert links.weight("a19", "b") == 0.5 + 19 / 7
 
 
 # Every value the log can hold, and keys of every kind (B15LOG).

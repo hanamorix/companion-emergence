@@ -1,5 +1,8 @@
 """voice.md loader: the persona's authored identity document, read through the shared text read.
 
+``voicecraft.md``, the other hand-written text, is loaded and asked about by the same code, with an empty file in the place of
+the starter template (#838 3.10).
+
 voice.md is a plain-text Markdown file, not JSON. ``json_io.read_text_result`` heals it the way ``json_io``'s HEAL recovery heals JSON
 (a newest valid ``.bak`` is restored), with one difference: a damaged ``voice.md`` with no valid backup is left exactly as it is
 and the starter template is used in memory (#838 spec 3.10), because the file is the persona's own writing and the offer to
@@ -49,38 +52,38 @@ def salvage(raw: bytes) -> tuple[str | None, int, int]:
     return kept, sum(len(run) for run in runs), len(runs)
 
 
-def load_voice(persona_dir: Path) -> tuple[str, BrainAnomaly | None]:
-    """Load voice.md as plain text through the shared text read.
+def load_voice(persona_dir: Path, name: str = _NAME) -> tuple[str, BrainAnomaly | None]:
+    """Load ``voice.md`` (or ``voicecraft.md``, as ``name`` says) as plain text through the shared text read.
 
-    voice.md is treated as an atomic-rewrite identity file:
-      - Missing → write + return DEFAULT_VOICE_TEMPLATE (no anomaly)
-      - Damaged (NUL byte, bad UTF-8, empty) → restore the freshest valid .bak
-      - Damaged with no valid backup → the file is left as it is; the template is returned
+    It is treated as an atomic-rewrite identity file:
+      - Missing → write + return the file's default (no anomaly): DEFAULT_VOICE_TEMPLATE, empty for voicecraft.md
+      - Damaged (NUL byte, bad UTF-8, empty where the default is not) → restore the freshest valid .bak
+      - Damaged with no valid backup → the file is left as it is; the default is returned
         (anomaly ``alarmed_unrecoverable``) and the window is asked about a salvage
 
     A restore from a backup is told to the user in the window (#838 6.5).
 
-    Returns (voice_md_content_as_string, anomaly_or_None).
+    Returns (content_as_string, anomaly_or_None).
     """
-    path = persona_dir / _NAME
-    res = read_text_result(path, default=lambda: _default(persona_dir), reset=False, persona_dir=persona_dir)
+    path = persona_dir / name
+    res = read_text_result(path, default=lambda: _default(persona_dir, name), reset=False, persona_dir=persona_dir)
     if res.anomaly is not None:
-        _tell_the_user(persona_dir, res.anomaly)
+        _tell_the_user(persona_dir, name, res.anomaly)
     return res.data, res.anomaly
 
 
-def _default(persona_dir: Path) -> str:
-    return DEFAULT_VOICE_TEMPLATE.format(persona_name=persona_dir.name)
+def _default(persona_dir: Path, name: str) -> str:
+    return DEFAULT_VOICE_TEMPLATE.format(persona_name=persona_dir.name) if name == _NAME else ""
 
 
-def _tell_the_user(persona_dir: Path, anomaly: BrainAnomaly) -> None:
-    """The window's side of a damaged ``voice.md``: the salvage offer, or the news that a backup was put back. Never raises:
+def _tell_the_user(persona_dir: Path, name: str, anomaly: BrainAnomaly) -> None:
+    """The window's side of a damaged file: the salvage offer, or the news that a backup was put back. Never raises:
     this runs inside the reply's read."""
-    path = persona_dir / _NAME
+    path = persona_dir / name
     try:
         if anomaly.action == "alarmed_unrecoverable":
-            if _NAME not in question_notice.read(persona_dir)["files"] and (why := _offer_words(persona_dir)):
-                question_notice.offer(persona_dir, question_notice.VOICE, _NAME, why)
+            if name not in question_notice.read(persona_dir)["files"] and (why := _offer_words(persona_dir, name)):
+                question_notice.offer(persona_dir, question_notice.VOICE, name, why)
         elif anomaly.action.startswith("restored_from_bak"):
             found = stat_path(path)  # a restored backup keeps its own modified time
             when = "" if found is None else f" of {iso_utc(datetime.fromtimestamp(found.mtime_ns / 1e9, UTC))}"
@@ -88,62 +91,65 @@ def _tell_the_user(persona_dir: Path, anomaly: BrainAnomaly) -> None:
             if anomaly.quarantine_path is not None:
                 kept = persona_dir / anomaly.quarantine_path
                 why += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
-            question_notice.add_info(persona_dir, _NAME, why, repaired=True)
+            question_notice.add_info(persona_dir, name, why, repaired=True)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next read asks again
         logger.warning("could not tell the user about %s (%s)", path, exc)
 
 
-def _offer_words(persona_dir: Path) -> str | None:
-    """What the window asks about ``voice.md``; None when the file is missing or not damaged, and for a linked one, which is
+def _offer_words(persona_dir: Path, name: str) -> str | None:
+    """What the window asks about ``name``; None when the file is missing or not damaged, and for a linked one, which is
     never changed (#838 B33). ``OSError`` when it cannot be read."""
-    path = persona_dir / _NAME
+    path = persona_dir / name
     if is_link(path) or keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
         return None
     try:
         text, removed, gaps = salvage(read_bytes_stat(path)[0])
     except FileNotFoundError:
         return None
-    if text is None:
-        # wording: owner, end of build
-        return (
-            "voice.md is damaged and nothing readable is left in it. Replace it with the starter voice? The damaged file is "
-            f"kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
-        )
-    if not removed:
+    # No question when no byte was removed and the file is either readable or allowed to be empty (voicecraft.md). Accepted
+    # edge (#838 3.10): a text saved in another encoding comes out full of markers; the question gives the count first, and
+    # the old file is kept.
+    if not removed and (text is not None or not _default(persona_dir, name)):
         return None
+    kept_for = f"The damaged file is kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."  # wording: owner, end of build
+    if text is None:
+        instead = "the starter voice" if name == _NAME else "an empty file"
+        # wording: owner, end of build
+        return f"{name} is damaged and nothing readable is left in it. Replace it with {instead}? {kept_for}"
     return (  # wording: owner, end of build
-        f"voice.md is damaged. A salvage removes {removed} bytes in {gaps} places and marks each {_GAP}. Salvage it? "
-        f"The damaged file is kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
+        f"{name} is damaged. A salvage removes {removed} bytes in {gaps} places and marks each {_GAP}. Salvage it? "
+        f"{kept_for}"
     )
 
 
-def look_offer(persona_dir: Path, _name: str, _entry: dict[str, Any]) -> str | None:
+def look_offer(persona_dir: Path, name: str, _entry: dict[str, Any]) -> str | None:
     try:
-        return _offer_words(persona_dir)
+        return _offer_words(persona_dir, name)
     except OSError:  # json-io: ok -- #838 spec 6.5: it is another problem now, which the next read notes for the replace offer
         return None
 
 
-def accept_offer(persona_dir: Path, _name: str) -> str:
-    """A yes: keep the damaged file aside and write the salvaged text, or the starter voice when nothing was left. Under the
+def accept_offer(persona_dir: Path, name: str) -> str:
+    """A yes: keep the damaged file aside and write the salvaged text, or the file's default when nothing was left. Under the
     locks of the file's heal; the live path is never absent, so no read writes a default in between. A file that is no longer
     damaged is left alone.
 
     Accepted edge (#838 6.5, P4): stopped between the write and the information entry, the run that starts over finds a good
     file and says nothing: the two paths are then told nowhere (the kept copy is under ``damaged_files/``)."""
-    path = persona_dir / _NAME
+    path = persona_dir / name
     bound = dev_constants.SETTINGS_FILE_LOCK_WAIT_S
-    with locked_within(path, bound), locked_within(path.with_name(_NAME + ".heal"), bound):
-        if _offer_words(persona_dir) is None:
+    with locked_within(path, bound), locked_within(path.with_name(name + ".heal"), bound):
+        if _offer_words(persona_dir, name) is None:
             return ""
         text, _removed, _gaps = salvage(read_bytes_stat(path)[0])
         kept = link_aside(path, persona_dir, _filename_safe_timestamp(datetime.now(UTC)))
         # keep_backups=False: the chain holds only damaged copies, or nothing, and the damaged file is kept above
         if text is None:
-            save_with_backup_text(path, _default(persona_dir), keep_backups=False)
+            save_with_backup_text(path, _default(persona_dir, name), keep_backups=False)
         else:
             save_with_backup_text(path, text, keep_backups=False, newline="")  # the line ends stay as they were
-    done = "the starter voice was written to" if text is None else "the salvaged voice is in"  # wording: owner, end of build
+    instead = "the starter voice" if name == _NAME else "an empty file"
+    done = f"{instead} was written to" if text is None else f"the salvaged {path.stem} is in"  # wording: owner, end of build
     return f"{done} {path}; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
 
 
