@@ -214,6 +214,7 @@ class HeartbeatState:
     last_growth_at: datetime  # tz-aware UTC; defaults to now on first save
     tick_count: int
     last_trigger: str
+    last_decay_at: datetime | None = None  # the links are faded up to here (#960); None: up to last_tick_at
 
     @classmethod
     def _parse_state_data(cls, data: object) -> HeartbeatState | None:
@@ -233,6 +234,7 @@ class HeartbeatState:
                 last_growth_at=parse_iso_utc(data.get("last_growth_at") or data["last_tick_at"]),
                 tick_count=int(data["tick_count"]),
                 last_trigger=str(data["last_trigger"]),
+                last_decay_at=parse_iso_utc(data["last_decay_at"]) if data.get("last_decay_at") else None,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -296,6 +298,7 @@ class HeartbeatState:
             "last_growth_at": iso_utc(self.last_growth_at),
             "tick_count": self.tick_count,
             "last_trigger": self.last_trigger,
+            "last_decay_at": iso_utc(self.last_decay_at) if self.last_decay_at else None,
         }
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
@@ -515,8 +518,13 @@ class HeartbeatEngine:
         """One tick's work, after the first-ever-tick and lock-skip returns."""
         elapsed_seconds = (now - state.last_tick_at).total_seconds()
 
-        # Hebbian decay + GC
-        edges_pruned = self._apply_hebbian_decay_and_gc(config, elapsed_seconds, dry_run=dry_run)
+        # Hebbian decay + GC. The time is saved first: a tick that ends early, or cannot save, must not leave the same
+        # span to be taken off again (#960). At worst a span is not taken off.
+        since_decay = (now - (state.last_decay_at or state.last_tick_at)).total_seconds()
+        if not dry_run:
+            state.last_decay_at = now
+            state.save(self.state_path)
+        edges_pruned = self._apply_hebbian_decay_and_gc(config, since_decay, dry_run=dry_run)
 
         # Resolve persona_dir once — used for daemon_state writes later.
         if self.interests_path is not None:
