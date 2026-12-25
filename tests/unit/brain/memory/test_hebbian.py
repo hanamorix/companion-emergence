@@ -135,7 +135,10 @@ def test_a_decay_interrupted_before_its_commit_keeps_nothing(tmp_path, step) -> 
     [
         "refused-row",
         "interrupted",
-        "succeeds",
+        pytest.param(
+            "succeeds",
+            marks=pytest.mark.no_base_failure(reason="a guard of the new rule: a decay that works leaves no savepoint behind"),
+        ),
         pytest.param(
             "going-back-fails",
             marks=pytest.mark.no_base_failure(reason="a guard of the new rule: the first error is raised, as it was before"),
@@ -157,7 +160,7 @@ def test_a_decay_in_a_callers_transaction_is_whole_or_not_there_when_the_caller_
         real.execute("UPDATE hebbian_edges SET weight = 5.0 WHERE memory_a = 'a00'")  # the caller's own change
         matrix._conn = _ConnProxy(real, on_execute=fail)
         if case == "succeeds":
-            matrix.decay_all(RATE)
+            sqlite_open.decay_links(real, RATE)  # not decay_all, whose commit would end the savepoint by itself
         else:
             with pytest.raises(type(error)) as raised:
                 matrix.decay_all(RATE)
