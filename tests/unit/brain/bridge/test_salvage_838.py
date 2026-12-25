@@ -1218,10 +1218,11 @@ def test_a_further_attempt_reads_the_wal_that_an_earlier_one_moved_aside(persona
 class _KillAt:
     """Lets the repair's ``at``-th file step happen and kills it right after."""
 
-    def __init__(self, patch: pytest.MonkeyPatch, at: int) -> None:
+    def __init__(self, patch: pytest.MonkeyPatch, at: int, steps: list | None = None) -> None:
         self.left = at
-        for name in ("link_aside", "move_database_aside", "replace_file", "delete_file", "set_change_log_aside", "write_json"):
-            patch.setattr(db_repair, name, self._counted(getattr(db_repair, name)))
+        names = ("link_aside", "move_database_aside", "replace_file", "delete_file", "set_change_log_aside", "write_json")
+        for module, name in steps or [(db_repair, name) for name in names]:
+            patch.setattr(module, name, self._counted(getattr(module, name)))
 
     def _counted(self, step):
         def run(*args, **kwargs):
@@ -1279,6 +1280,70 @@ def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, sta
         if killer.left > 0:
             break
     assert 6 < at < 59
+
+
+def _only_in_the_wal(db: Path, content: str, memory: int) -> None:
+    """``db`` as a killed app leaves it: the new content is in the ``-wal`` alone. The file's own bytes and time stay."""
+    data, before = db.read_bytes(), db.stat().st_mtime_ns
+    wal = db.with_name(db.name + "-wal")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE memories SET content = ? WHERE content = ?", (content, f"memory {memory}"))
+        conn.commit()
+        left = wal.read_bytes()
+    db.write_bytes(data)
+    wal.write_bytes(left)
+    os.utime(db, ns=(before, before))
+
+
+_LATER = [(None, True), (None, False), ("written", True), ("written", False), ("second-wal", True)]
+
+
+@pytest.mark.parametrize(("later", "hard_links"), _LATER)
+def test_a_new_process_reads_only_the_wal_that_belongs_to_the_file_in_place(
+    persona, starts, _no_real_stop, monkeypatch, hard_links, later
+):
+    _pair(persona)
+    db = persona / "memories.db"
+    _only_in_the_wal(db, "newest", 0)
+    monkeypatch.setattr(db_repair, "_still_damaged", lambda *_: True)  # what is read is under test, not the finding
+    if not hard_links:
+        monkeypatch.setattr(os, "link", lambda *_: (_ for _ in ()).throw(OSError(errno.EPERM, "no hard links")))
+    start = persona.parent / "start"
+    shutil.copytree(persona, start)
+
+    def repair_killed(at: int) -> bool:
+        """A new process's repair with a yes to each question, killed after its ``at``-th file step (0: not at all)."""
+        _new_process()
+        press = iter(range(1, 9))
+        with monkeypatch.context() as patch:
+            _KillAt(patch, at, [(sqlite_open, "link_aside"), (sqlite_open, "move_aside"), (db_repair, "replace_file")])
+            try:
+                db_repair.run_repair(persona, sleep=_user(*[partial(_press_next, persona, press)] * 3))
+            except Killed:
+                return True
+        return False
+
+    for at in range(1, 30) if later is None else [0]:
+        shutil.rmtree(persona)
+        shutil.copytree(start, persona)
+        _write_note(persona)
+        killed = repair_killed(at or 2)  # the second file step moves memories.db's -wal away
+        first = next(iter(_kept(persona, "memories.db")), None)
+        if later == "written":  # an older version writes into the file in place, which has lost its -wal
+            _run(db, "UPDATE memories SET content = 'older' WHERE content = 'memory 1'")
+            os.utime(db, (2e9, 2e9))  # a time after the kept folder's name
+            os.utime(first.parent, (3e9, 3e9))  # a folder's own time proves nothing
+        elif later == "second-wal":  # it leaves a -wal of its own, which the next repair moves and is killed
+            _only_in_the_wal(db, "second", 2)
+            assert repair_killed(2)
+        assert _note(persona) is None or not repair_killed(0)
+        rows = {content for _, content, _ in _content_of_memories(persona)}
+        assert {None: "newest", "written": "older", "second-wal": "second"}[later] in rows and _note(persona) is None, at
+        if later is not None:  # what was not read is named
+            assert f"{first.parent.name} and was not read" in (persona / dev_constants.HEARTBEAT_LOG_NAME).read_text()
+        if not killed:
+            break
+    assert later is not None or 3 < at < 29
 
 
 # ---- a damaged value in a row (build answer B62) ---------------------------------------------------------------------------

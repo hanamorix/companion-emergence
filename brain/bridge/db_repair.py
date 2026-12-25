@@ -124,6 +124,8 @@ from brain.utils.file_ops import (
     is_writable,
     make_dirs,
     replace_file,
+    same_bytes,
+    same_file,
     set_mtime_ns,
     stat_path,
 )
@@ -221,6 +223,51 @@ def _sides(db: Path) -> list[str]:
     ]
 
 
+def _moved_sides(persona_dir: Path, db: Path) -> tuple[Path | None, list[str]]:
+    """The kept copy of ``db`` beside which lie the ``-wal`` or ``-journal`` that a salvage reads with it, moved there by a swap
+    that then failed or was killed (spec 8.7, B83), and the kept folders (persona-relative) with one that is not read. It is
+    looked up on the disk, so that a new process finds it too.
+
+    A kept copy's side files are read only where the file in place is certainly the one kept there: a hard link, not written
+    since the time in the folder's name (which is taken before anything is moved into it; the folder's own time moves at a
+    reading), else a copy with the same bytes. A side file beside ``db`` with bytes in it comes first (`salvage_database`).
+    Not read and named: every other, of a copy so proven or of a folder that is not older than the finding.
+
+    Accepted edges (P4):
+    - with a hard link, the two clocks can disagree. A later write by another program that carries a time before the folder's
+      name (a clock set back, a network disk whose clock is behind) is taken for none, and a file whose last write carries a
+      later time than the name (the disk's clock ahead) is not proven: its ``-wal`` is not read and the folder is named;
+    - a damage note made anew has a later time, so an unproven folder from before it is not named;
+    - after a kill at or after the first rename, a database whose new file is in place is named although that file holds what
+      was read;
+    - a kept copy that cannot be read for the comparison fails the attempt, as other disk faults do."""
+    live = stat_path(db)
+    if live is None:
+        return None, []
+    since = lenient_utc(damage_note.noted_field(persona_dir, "found_at"))
+    chosen = None
+    to_name: list[tuple[Path, str]] = []
+    for made, folder in sorted(stamp_folders(persona_dir), reverse=True):  # the newest first
+        kept = folder / db.relative_to(persona_dir)
+        if stat_path(kept) is None or not _sides(kept):
+            continue
+        proven = live.mtime_ns / 1e9 <= made.timestamp() if same_file(db, kept) else same_bytes(db, kept)
+        if proven and chosen is None:
+            chosen = kept
+        if proven or since is None or made >= since:
+            to_name.append((kept, f"{dev_constants.DAMAGED_FILES_DIRNAME}/{folder.name}"))
+    beside_live = _sides(db)
+    unread = []
+    for kept, folder_name in to_name:
+        for suffix in _sides(kept):
+            read = db if suffix in beside_live else chosen
+            there = None if read is None else read.with_name(read.name + suffix)
+            if there is None or stat_path(there) is None or not same_bytes(there, kept.with_name(kept.name + suffix)):
+                unread.append(folder_name)
+                break
+    return chosen, unread
+
+
 class _KeptAside:
     """What one repair process, or the bridge in its put-backs, has kept aside, or has put in place itself, so that a further
     attempt copies no unchanged kept file again, except into a new set (spec 8.5, 8.7, build answers B66, B83, B96): a repair
@@ -234,21 +281,6 @@ class _KeptAside:
         self._known: dict[tuple[Path, tuple[int, int, int]], tuple[Path, int, int] | bool] = {}
         self.last: dict[Path, Path] = {}  # database or hourly copy -> where its file was last kept
         self.folders: set[str] = set()  # the folders of damaged_files/ filled by this process, persona-relative
-        self._beside: dict[tuple[Path, tuple[int, int, int]], Path] = {}  # as `_known`: where its side files were moved to
-
-    def moved(self, db: Path, key: tuple[int, int, int]) -> None:
-        """The side files of the file in place were moved beside its kept copy."""
-        self._beside[db, key] = self._known[db, key][0]
-
-    def read_beside(self, db: Path) -> Path | None:
-        """The kept copy beside which the ``-wal`` or ``-journal`` of the very file at ``db`` lies, moved there by an attempt
-        that then failed: a salvage reads the file with them (spec 8.7, B83).
-
-        Accepted edges (P4): only the process that moved them knows it, so after a repair that was killed, or with the computer
-        off, the file is read without them (they stay in the kept folder); a new ``-wal`` that another program writes beside
-        the unchanged file is read in the moved one's place."""
-        live = stat_path(db)
-        return None if live is None else self._beside.get((db, live.key))
 
     def kept(self, path: Path, key: tuple[int, int, int], where: Path) -> None:
         made = stat_path(where)
@@ -408,9 +440,9 @@ class _HeldOffer:
                     link_aside(db, self._persona_dir, own, source=found[db.name], link=False)
                 elif stat_path(db) is not None:
                     link_aside(db, self._persona_dir, own)
-                    at = self.aside.read_beside(db) or db  # an earlier attempt may have moved the ``-wal``
-                    wal = at.with_name(at.name + "-wal")
-                    if stat_path(wal) is not None:
+                    # an earlier attempt, also of another process, may have moved the ``-wal``
+                    at = db if "-wal" in _sides(db) else _moved_sides(self._persona_dir, db)[0]
+                    if at is not None and stat_path(wal := at.with_name(at.name + "-wal")) is not None:
                         link_aside(db.with_name(db.name + "-wal"), self._persona_dir, own, source=wal)
             new = recovery.compare_with_copy(
                 self._persona_dir, found[PAIR_DATABASES[0]], found.get(PAIR_DATABASES[1]), self._persona_dir / folder
@@ -623,9 +655,7 @@ def _repair(persona_dir: Path, offer: _HeldOffer) -> bool:
     restored: set[str] = set()  # the databases already put back, which a retry leaves as they are
     while _note_there(persona_dir, if_unseen=True):
         try:
-            # its own folder for each attempt: a second memories.db in one folder would never be read
-            stamp = _filename_safe_timestamp(datetime.now(UTC))
-            return _attempt(persona_dir, stamp, offer, restored)
+            return _attempt(persona_dir, offer, restored)
         except Exception as exc:  # noqa: BLE001 - whatever failed, the app stays stopped and the repair tries again
             logger.error("repair of %s failed: %s", persona_dir.name, exc, exc_info=True)
             damage_note.set_failed(persona_dir, exc)
@@ -637,7 +667,7 @@ def _repair(persona_dir: Path, offer: _HeldOffer) -> bool:
     return False
 
 
-def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str]) -> bool:
+def _attempt(persona_dir: Path, offer: _HeldOffer, restored: set[str]) -> bool:
     """One repair: from the copies, and for a database with no verified copy by the salvage, which waits for the user. False
     leaves the note: a database that cannot be read or fixed or has a folder in the way, or the note went away meanwhile. A
     group in ``restored`` is done; one is added to it once its restore has returned.
@@ -670,6 +700,9 @@ def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str
         logger.warning("repair: the damage of %s of %s was not found again", ", ".join(group), persona_dir.name)
         _leave_the_note(persona_dir, group)
     _report_no_entries(persona_dir, no_entries)
+    # Its own folder for each attempt: a second memories.db in one folder would never be read. Dated after the look above,
+    # whose index mend writes the file in place (`_moved_sides`).
+    stamp = _filename_safe_timestamp(datetime.now(UTC))
     without_copy, in_the_way = [], set()
     for group in groups:
         if restored.issuperset(group) or group in sound:
@@ -955,7 +988,14 @@ def _salvage(
             offered: dict[str, tuple[Path, list[Unconfirmed]]] = {}
             for name, db in zip(group, databases, strict=True):
                 workdir = work / name  # a folder per database: two can share a file name
-                beside = offer.aside.read_beside(db)
+                beside, unread = _moved_sides(persona_dir, db)
+                if unread:
+                    detail = (  # wording: owner, end of build
+                        f"a -wal or -journal moved from beside this database is kept in {', '.join(unread)} and was not read "
+                        "with it, so what only it holds may be missing: the app reads one only where it can tell that it "
+                        "belongs to the file in place"
+                    )
+                    _report(persona_dir, name, "kept_aside", detail)
                 temp, words = _read_member(persona_dir, name, workdir, stopped, beside, offered)
                 if temp is not None:
                     found[name] = temp
@@ -1590,7 +1630,6 @@ def _swap(
             live = stat_path(db)
             dated = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp
             held = live is not None and aside.holds(db, live, dated)
-            sides = _sides(db)
             # recorded as soon as the copy is made, also when a side file then cannot be moved
             kept = move_database_aside(
                 db,
@@ -1600,8 +1639,6 @@ def _swap(
                 sidecars=dev_constants.DATABASE_SIDECAR_SUFFIXES if held else None,
                 on_kept=None if live is None or held else partial(aside.kept, db, live.key),
             )
-            if live is not None and _sides(db) != sides:  # moved, also when another side file then was not
-                aside.moved(db, live.key)
             if live is not None and not held and kept is None:
                 raise OSError(f"the damaged {db.name} could not be kept aside")
         where = aside.last.get(db)
