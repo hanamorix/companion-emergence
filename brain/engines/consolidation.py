@@ -44,6 +44,7 @@ from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import append_jsonl
 from brain.ingest.emotion_tagger import EmotionTagger, make_emotion_tagger, tag_if_feelingless
 from brain.memory import embeddings as embeddings_mod
+from brain.memory import links
 from brain.memory.embedding_matrix import build_embedding_matrix
 from brain.memory.embeddings import cosine_similarity
 from brain.memory.hebbian import HebbianMatrix
@@ -1237,7 +1238,12 @@ def _dispatch(
         )
     if verdict in ("correction", "continuation") and decision.target_id and hebbian is not None:
         hebbian.set_edge_weight(cand.id, decision.target_id, ASSOC_WEIGHT)
-    # Last, after the row, its embedding and its edge: a promoted row without feelings is tagged (the row holds what `cand` holds).
+    if hebbian is not None:
+        try:
+            links.link(hebbian, cand.id, links.most_alike(store, hebbian, cand.id))
+        except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted drain
+            logger.warning("consolidation._dispatch: no links by meaning for promoted id=%s", cand.id, exc_info=True)
+    # Last, after the row, its embedding and its edges: a promoted row without feelings is tagged (the row holds what `cand` holds).
     _tag_feelingless_soft(store, emotion_tagger, cand.id, "promote", cand)
 
     if verdict == "correction":

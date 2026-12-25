@@ -18,6 +18,7 @@ from brain.emotion.engine_utils import feelings_of
 from brain.emotion.state import EmotionalState
 from brain.engines import dream_seeds
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl
+from brain.memory import links
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.soul.store import SoulStore
@@ -102,6 +103,8 @@ class DreamEngine:
             decay_per_hop=self.decay_per_hop,
             limit=self.neighbour_limit,
         )
+        alike = [] if neighbours else self._alike(seed)
+        neighbours += [(mem, 0.0) for mem in alike]  # 0.0: no link carried it here
         system_prompt, user_prompt = self._build_prompt(seed, neighbours)
 
         if dry_run:
@@ -135,7 +138,7 @@ class DreamEngine:
             dream_text = raw_text if raw_text.startswith("DREAM:") else f"DREAM: {raw_text}"
 
             dream_memory = self._write_dream_memory(seed, neighbours, dream_text, eng=eng)
-            edges = self._strengthen_edges(seed, neighbours, self.strengthen_delta)
+            edges = self._strengthen_edges(seed, neighbours, self.strengthen_delta) + links.link(self.hebbian, seed.id, alike)
             self._log(seed, neighbours, dream_memory)
             self._emit_initiate_candidate(seed, neighbours, dream_memory)
 
@@ -249,6 +252,14 @@ class DreamEngine:
                 if len(results) >= limit:
                     break
         return results
+
+    def _alike(self, seed: Memory) -> list[Memory]:
+        """For a seed without links: the memories most like it (#960). A failure here must not cost the dream."""
+        try:
+            return links.most_alike(self.store, self.hebbian, seed.id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("dream found no memories like seed %s: %s", seed.id, exc)
+            return []
 
     def _build_prompt(
         self, seed: Memory, neighbours: list[tuple[Memory, float]]
