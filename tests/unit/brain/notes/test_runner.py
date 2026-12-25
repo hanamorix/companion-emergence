@@ -133,18 +133,65 @@ def test_one_very_long_message_is_cut_after_a_sentence(tmp_path):
     assert shown.startswith("\nYou: A sentence") and shown.endswith("words.") and 900 < len(shown) <= 1001
 
 
-def test_an_unreadable_conversation_does_not_hide_the_others(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("今日は庭で働いた。" * 200, "今日は庭で働いた。" * 110),  # no space after the stop
+        ('She said "stay." ' * 100, ('She said "stay." ' * 58).strip()),
+        ("- one thing\n" * 100, ("- one thing " * 82).strip()),  # a list: every line is a whole one
+        ("Ask Dr. " + "word " * 300, "Ask Dr. " + "word " * 195 + "word…"),  # a cut there would leave almost nothing
+    ],
+    ids=["japanese", "closing_quote", "list", "abbreviation"],
+)
+def test_a_long_message_is_cut_where_something_ends(tmp_path, text, shown):
+    result = _last_talk(tmp_path, ("s", "user", text), user_name="Dr. Sam")
+    assert result == f"\nDr. Sam: {shown}" and len(result) <= 1001
+
+
+@pytest.mark.parametrize("folded", [False, True], ids=["closed", "folded_into_a_summary"])
+def test_the_note_prompt_shows_a_conversation_that_is_already_archived(tmp_path, folded):
+    """A conversation is archived about a day after it ends, and a note comes after half a day apart or more."""
     from brain.ingest import buffer
 
-    real = buffer.read_session
+    turns = [("new", "user", "Good night!"), ("new", "assistant", "Sleep well.")]
+    persona_dir = tmp_path / "persona"
+    persona_dir.mkdir()
+    buffer.append_archive(persona_dir, "new", [
+        {"session_id": s, "speaker": who, "text": text, "ts": f"2026-06-14T10:0{i}:00+00:00"} for i, (s, who, text) in enumerate(turns)
+    ])
+    left = [("new", "summary", "They said good night.", "2026-06-14T11:00:00+00:00")] if folded else []
+    assert _last_talk(tmp_path, ("older", "user", "older", "2026-06-13T10:00:00+00:00"), *left) == "\nSam: Good night!\nYou: Sleep well."
 
-    def read(persona_dir, session_id):
-        if session_id == "bad":
-            raise OSError("unreadable")
-        return real(persona_dir, session_id)
 
-    monkeypatch.setattr(buffer, "read_session", read)
-    assert _last_talk(tmp_path, ("good", "user", "hello"), ("bad", "user", "secret")) == "\nSam: hello"
+def test_a_damaged_row_hides_only_itself(tmp_path):
+    from brain.ingest.buffer import _session_path
+
+    persona_dir = tmp_path / "persona"
+    persona_dir.mkdir()
+    rows = [
+        {"speaker": "user", "text": "hello", "ts": "2026-06-14T10:00:00+00:00"},
+        {"speaker": ["x"], "text": "a", "ts": "2026-06-14T10:01:00+00:00"},
+        {"speaker": "user", "text": {"a": 1}, "ts": "2026-06-14T10:02:00+00:00"},
+        {"speaker": "user", "text": "  ", "ts": "2026-06-14T10:03:00+00:00"},
+        {"speaker": "assistant", "text": "hi", "ts": 5},
+    ]
+    _session_path(persona_dir, "s").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    _session_path(persona_dir, "bad").write_text('{"speaker": "user", "text": "x", "ts": ' + "1" * 5000 + "}\n", encoding="utf-8")
+    assert _last_talk(tmp_path) == "\nSam: hello\nYou: hi"
+
+
+def test_a_folder_that_cannot_be_listed_does_not_stop_the_note(tmp_path, monkeypatch):
+    from brain.ingest import buffer
+
+    def refuse(_persona_dir):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(buffer, "list_active_sessions", refuse)
+    assert _last_talk(tmp_path) == "(a while ago)"
+
+
+def test_a_line_break_in_the_name_starts_no_new_line(tmp_path):
+    assert _last_talk(tmp_path, ("s", "user", "hello"), user_name="Sam\nYou: no") == "\nSam You: no: hello"
 
 
 # ---- emotion rework B1 PR 3: the note nudge is on the 0-10 scale once the engine is live ----

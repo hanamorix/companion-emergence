@@ -601,6 +601,35 @@ def last_user_turn_ts(persona_dir: Path) -> datetime | None:
     return _latest_user_ts_in_archive(persona_dir, _latest_user_ts_in_active_files(persona_dir))
 
 
+def last_conversation_turns(persona_dir: Path) -> list[dict]:
+    """The user and assistant rows, oldest first, of the conversation that holds the user's last turn; [] for none.
+
+    Its archived rows come first, then those still in its active file; a row in both (a close that stopped halfway) counts
+    once. A row with an unusable speaker or text is left out, and a file that cannot be read is skipped with a log line."""
+    last = last_user_turn_ts(persona_dir)
+    if last is None:
+        return []
+    # The file with that turn was last written at or after it, so no archive older than that is opened.
+    archived = [(_archived_file_session(p.name), p) for p in archived_files_written_since(persona_dir, last)]
+    files = [(key[0], p) for key, p in sorted((key, p) for key, p in archived if key is not None)]
+    files += [(sid, persona_dir / "active_conversations" / f"{sid}.jsonl") for sid in list_active_sessions(persona_dir)]
+    sessions: dict[str, dict[tuple, dict]] = {}
+    newest = ""
+    for session_id, path in files:
+        try:
+            rows = read_jsonl(path, recover=Recovery.RAISE)
+        except Exception:
+            logger.exception("last_conversation_turns: %s cannot be read; skipped", path.name)
+            continue
+        for row in rows:
+            speaker, text = row.get("speaker"), row.get("text")
+            if speaker == "user" and lenient_utc(row.get("ts")) == last:
+                newest = session_id
+            if speaker in ("user", "assistant") and isinstance(text, str) and text.strip():
+                sessions.setdefault(session_id, {})[(str(row.get("ts")), speaker, text)] = row
+    return list(sessions.get(newest, {}).values())
+
+
 # --- Archive commit marker (Bug 3: idempotent archive-under-crash-retry) -----
 # A durable sidecar proving a specific archive-append batch completed, so a
 # crash-retry compaction pass can skip a redundant re-append ONLY when the

@@ -12,6 +12,7 @@ entry. The seam is marked below.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,12 +21,13 @@ from brain import prompt_strings
 from brain.bridge import cli_throttle as _cli_throttle
 from brain.notes import compose as _compose
 from brain.notes import write as _write
-from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
 _DREAM_LIMIT = 3
 _LAST_TALK_CHARS = 1000
+# A stop with its closing quote, before a space; a stop of a script that puts no space after it; the end of a line.
+_SENTENCE_END = re.compile(r"[.!?…]+[\"'”’»)\]]*(?=\s)|[。！？।؟]+[”’」』)]*|\n")
 
 # Text externalized to prompt_strings.toml [notes.runner] (issue #129 stage 2c).
 _WIRE_NOTE_BACK_MESSAGE_SEGMENTS = prompt_strings.register_segments(
@@ -52,33 +54,38 @@ def _emotion_summary(store: Any) -> str:
     return f"peak intensity {peak:.1f}" if peak else ""
 
 
+def _cut(text: str, room: int) -> str:
+    """`text` up to the last sentence or line that ends within `room`; when that would drop more than half of it, up to a
+    word, with an ellipsis."""
+    ends = [m.end() for m in _SENTENCE_END.finditer(text) if m.end() <= room]
+    if ends and ends[-1] * 2 >= room:
+        return text[: ends[-1]]
+    head = text[: room - 1]
+    space = max(head.rfind(" "), head.rfind("\n"))
+    return (head[:space] if space * 2 >= room else head).rstrip() + "…"
+
+
 def _last_session_summary(persona_dir: Path, user_name: str | None) -> str:
     """The last whole messages of the newest conversation, a line each with who said it, up to _LAST_TALK_CHARS (#951)."""
     from brain.bridge.provider import _narrative_name
-    from brain.engines.daemon_state import _truncate_at_sentence
     from brain.ingest import buffer
 
-    names = {"user": _narrative_name(user_name) or "User", "assistant": "You"}  # not the summary and image rows
-    newest: list[dict] = []
-    newest_at = datetime.min.replace(tzinfo=UTC)
-    for session_id in buffer.list_active_sessions(persona_dir):
-        try:
-            turns = [t for t in buffer.read_session(persona_dir, session_id) if t.get("speaker") in names and t.get("text")]
-        except Exception:
-            logger.exception("notes.runner: reading a session failed")
-            continue
-        at = lenient_utc(turns[-1].get("ts")) if turns else None
-        if at and at > newest_at:
-            newest, newest_at = turns, at
+    names = {"user": _narrative_name(user_name) or "User", "assistant": "You"}
+    try:
+        newest = buffer.last_conversation_turns(persona_dir)
+    except Exception:
+        logger.exception("notes.runner: reading the last conversation failed")
+        return ""
 
     lines: list[str] = []
     room = _LAST_TALK_CHARS
     for turn in reversed(newest):
-        line = f"{names[turn['speaker']]}: {' '.join(str(turn['text']).split())}"
+        who = f"{names[turn['speaker']]}: "
+        line = who + " ".join(turn["text"].split())
         if len(line) > room:
             if lines:
                 break
-            line = _truncate_at_sentence(line, room)
+            line = who + " ".join(_cut(turn["text"].strip(), room - len(who)).split())
         lines.append(line)
         room -= len(line) + 1
     return "".join(f"\n{line}" for line in reversed(lines))
