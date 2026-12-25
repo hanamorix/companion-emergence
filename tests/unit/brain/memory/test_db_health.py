@@ -581,6 +581,7 @@ def test_the_first_open_mends_the_index(tmp_home, damage):
     assert _health_log_lines(tmp_home, tmp_home.name) == []  # sound at the next start
 
 
+@pytest.mark.no_base_failure(reason="the old check reports nothing either: this holds the wider one to the same")
 @pytest.mark.parametrize("damage", [None, "DELETE FROM sqlite_master WHERE type = 'trigger'"], ids=["wordless", "no-triggers"])
 def test_a_sound_index_is_not_reported(tmp_home, damage):
     db = tmp_home / "memories.db"
@@ -636,7 +637,12 @@ def test_a_mend_that_cannot_be_made_leaves_the_save_as_it_failed(tmp_home, monke
         store.close()
 
 
-@pytest.mark.parametrize(("damage", "tries"), [(None, 1), (_STRUCTURE, 2)], ids=["nothing-found", "fails-again"])
+_ONE_TRY = pytest.mark.no_base_failure(reason="the old save is tried once too: a retry that finds nothing would fail this")
+
+
+@pytest.mark.parametrize(
+    ("damage", "tries"), [pytest.param(None, 1, marks=_ONE_TRY), (_STRUCTURE, 2)], ids=["nothing-found", "fails-again"]
+)
 def test_a_save_that_still_fails_is_tried_once_more_only_after_a_mend(tmp_home, monkeypatch, damage, tries):
     db = _seeded_db(tmp_home)
     store = MemoryStore(db)
