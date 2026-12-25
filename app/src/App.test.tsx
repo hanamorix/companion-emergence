@@ -99,8 +99,12 @@ vi.mock("./components/NellAvatar", () => ({
 }));
 
 vi.mock("./components/ChatPanel", () => ({
-  ChatPanel: ({ uploadMaxBytes }: { uploadMaxBytes?: number | null }) => (
-    <div data-testid="chat-panel" data-upload-max={String(uploadMaxBytes)} />
+  ChatPanel: ({ uploadMaxBytes, waitingVoiceEdits }: { uploadMaxBytes?: number | null; waitingVoiceEdits?: unknown }) => (
+    <div
+      data-testid="chat-panel"
+      data-upload-max={String(uploadMaxBytes)}
+      data-voice-edits={JSON.stringify(waitingVoiceEdits)}
+    />
   ),
 }));
 
@@ -405,6 +409,14 @@ describe("App upload cap (#560)", () => {
     fetchPersonaState.mockResolvedValue(stateWith());
     await act(() => vi.advanceTimersByTimeAsync(5000));
     await waitFor(() => expect(panel).toHaveAttribute("data-upload-max", "undefined"));
+  });
+
+  it("gives the chat panel the voice edits waiting for an answer (#925)", async () => {
+    const edit = { audit_id: "a", body: "why", diff: null, old_text: "old", new_text: "new", cannot_apply: null };
+    fetchPersonaState.mockReset().mockResolvedValue(stateWith({ voice_edits_waiting: [edit] }));
+    render(<App />);
+    const panel = await screen.findByTestId("chat-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-voice-edits", JSON.stringify([edit])));
   });
 });
 

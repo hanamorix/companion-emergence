@@ -149,7 +149,7 @@ def test_soul_store_transient_disk_io_error_retries_then_succeeds(
             return super().execute(sql, *args, **kwargs)
 
     def _connect(*args, **kwargs):
-        kwargs.setdefault("factory", _FlakyConn)
+        kwargs["factory"] = _FlakyConn
         return real_connect(*args, **kwargs)
 
     sleeps: list[float] = []

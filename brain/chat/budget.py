@@ -92,7 +92,8 @@ def apply_budget(
                 session_id,
                 # Compaction always folds with the compaction job's model, not the chat model.
                 provider=build_compaction_provider(persona_dir),
-                min_keep_tail=preserve_tail_msgs,
+                # One more: the message being answered is in the file already (#301) and must not take an earlier row's place.
+                min_keep_tail=preserve_tail_msgs + 1,
             )
         except ThrottleDeferred as exc:
             # #456/#473: "not now" (login expired, or the bridge is stopping): skip the persisted fold; the

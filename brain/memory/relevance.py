@@ -34,7 +34,7 @@ from brain.memory.store import FtsPhrases, KeepBudget
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
 
     from brain.memory.hebbian import HebbianMatrix
     from brain.memory.store import Memory, MemoryStore
@@ -115,6 +115,7 @@ def rank_memories(
     genuine_first: bool = False,
     keep: Callable[[str, Sequence[str]], bool] | None = None,
     keep_budget: KeepBudget | None = None,
+    only_ids: Collection[str] | None = None,
 ) -> list[tuple[Memory, float | None]]:
     """Rank committed memories by blended relevance — bump-free, best→worst.
 
@@ -148,8 +149,14 @@ def rank_memories(
     FTS path's continuation walk past the first page (`MemoryStore.
     _fts_rows_kept`); only meaningful with ``keep``. The recency fallback has no
     walk to budget. None (default): unchanged.
+
+    ``only_ids`` (#343): rank only these memories. The store applies it before the
+    candidate pool is cut (both paths), unlike ``exclude_ids``, so a listed memory
+    is found behind any number of better matches that are not listed. None
+    (default): unchanged.
     """
     exclude = frozenset(exclude_ids)
+    only: dict = {} if only_ids is None else {"only_ids": only_ids}
 
     if not RELEVANCE_RANKING_ENABLED:
         # Recency-only fallback. None signals "unranked". Exclusion is applied
@@ -169,6 +176,7 @@ def rank_memories(
                     include_fading=include_fading,
                     bump=False,
                     limit=fetch,
+                    **only,
                 ):
                     if keep is None or keep(m.content or "", (phrase,)):
                         found.setdefault(m.id, m)
@@ -181,6 +189,7 @@ def rank_memories(
                 include_fading=include_fading,
                 bump=False,
                 limit=fetch,
+                **only,
             )
             if keep is not None:
                 phrases = (query,) if isinstance(query, str) else tuple(query)
@@ -188,7 +197,7 @@ def rank_memories(
         kept = [(m, None) for m in fallback if m.id not in exclude]
         return kept[:limit] if limit is not None else kept
 
-    fts_kwargs: dict = {}
+    fts_kwargs: dict = dict(only)
     if keep is not None:
         phrases = (query,) if isinstance(query, str) else tuple(query)
         fts_kwargs["keep"] = lambda text: keep(text or "", phrases)
@@ -284,6 +293,7 @@ def rank_name_hits(
     limit: int,
     exclude_ids: Iterable[str] = frozenset(),
     started: float | None = None,
+    only_ids: Collection[str] | None = None,
 ) -> list[tuple[Memory, float | None]]:
     """The name query: ONE keyword query for the message's name words.
 
@@ -313,6 +323,8 @@ def rank_name_hits(
     of "don't") is dropped, before the candidate pool is cut, so such rows cannot
     fill it (``known_names.name_hit_ok``: judged per name; a row matched only
     through FTS's diacritic folding is kept).
+
+    ``only_ids`` (#343): search only these memories, as in ``rank_memories``.
     """
     if not names:
         return []
@@ -342,6 +354,7 @@ def rank_name_hits(
         genuine_first=True,
         keep=_keep,
         keep_budget=keep_budget,
+        only_ids=only_ids,
     )
 
 
