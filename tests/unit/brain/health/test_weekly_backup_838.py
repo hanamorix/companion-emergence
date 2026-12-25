@@ -622,7 +622,8 @@ def test_every_whole_member_of_a_damaged_zip_is_in_the_new_one(persona: Path, ha
 
 
 @pytest.mark.parametrize(
-    "damage", ["every-place-up", "every-place-down", "two-places-swapped", "one-place-moved-over-an-entry", "a-name-listed-twice"]
+    "damage",
+    ["every-place-up", "every-place-down", "two-places-swapped", "one-place-moved-over-an-entry", "an-entry-listed-twice", "check-number-and-header-name"],
 )
 def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Path, damage: str) -> None:
     """A damaged place in the list can be another member's header: each keeps its own name, and all come back."""
@@ -640,8 +641,11 @@ def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Pat
     elif damage == "one-place-moved-over-an-entry":  # the first entry points at the second member and hides its entry
         _poke(target, entries[0] + 42, places[1])
         _poke(target, entries[0] + 32, struct.pack("<H", entries[2] - entries[1]))
+    elif damage == "an-entry-listed-twice":
+        _poke(target, entries[1], target.read_bytes()[entries[0] : entries[1]])
     else:
-        _rename(target, SECOND, FIRST, in_header=False)
+        _flip(target, entries[0] + _ENTRY_FIELDS["crc"])
+        _rename(target, FIRST, NO_NAME, in_header=True)
     added = _one_more(persona, "conversations")
 
     run_weekly_backups(persona)
@@ -649,6 +653,17 @@ def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Pat
     assert _members(persona, "conversations.zip") == members | added
     (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
     assert "no member that could be named is lost" in row["detail"], row["detail"]
+
+
+def test_a_lost_member_is_named_though_another_reads_with_the_same_bytes(persona: Path) -> None:
+    target = _zip_of(persona, "conversations", {FIRST: b"same\n", SECOND: b"same\n"})
+    _flip(target, _data_offset(_places_of(target)[0]))
+    _one_more(persona, "conversations")
+
+    run_weekly_backups(persona)
+
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert f"lost from the backup: {FIRST}" in row["detail"]
 
 
 @pytest.mark.parametrize(

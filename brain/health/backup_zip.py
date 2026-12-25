@@ -43,13 +43,14 @@ def _as_os_error(zip_path: Path) -> Iterator[None]:
 
 def _lists_all(zf: zipfile.ZipFile) -> bool:
     """Whether the list of members read holds as many as the zip's end record says. ``zipfile`` does not compare them, so a
-    changed length in the list drops the members behind it without an error. An empty list behind other bytes is not whole
+    changed length in the list drops the members behind it without an error. A name listed twice hides another member, so
+    the names are what is counted (the app never adds one twice). An empty list behind other bytes is not whole
     either: an end record that lost both its count and its size reads so. (Private names of ``zipfile``: its one reading of
     the end record, zip64 included.)"""
     if not zf.infolist() and zf.start_dir:
         return False
     end = zipfile._EndRecData(zf.fp)
-    return end is None or len(zf.infolist()) == end[zipfile._ECD_ENTRIES_TOTAL]
+    return end is None or len(zf.NameToInfo) == end[zipfile._ECD_ENTRIES_TOTAL]
 
 
 def _open(zip_path: Path) -> zipfile.ZipFile:
@@ -350,7 +351,8 @@ def rebuild_zip(
 
     What stays lost (P4; for good only when the original is gone too): a member whose data is damaged, and one whose header is
     damaged behind a damaged list. Behind a damaged list, a header name damaged into another name of the app's (a segment's
-    number) also keeps the whole member of that name out, when it comes first: nothing says which of the two is right."""
+    number) also keeps the whole member of that name out, when it comes first: nothing says which of the two is right. Two
+    damages in one entry can leave the row naming its garbled name as lost although the member came back."""
     should_stop = should_stop or (lambda: False)
 
     def unless_damage(exc: OSError) -> None:
@@ -377,7 +379,7 @@ def rebuild_zip(
         list_damaged = True
     staged = zip_path.with_name(f"{zip_path.name}.next")
     written: dict[str, int] = {}
-    contents: set[tuple[int, int]] = set()  # the check number and size of each member written
+    found_again: set[tuple[int, int]] = set()  # the check number and size of each member taken by entry or header
     held: dict[str, bool] = {}
     missing: list[zipfile.ZipInfo] = []  # listed, and did not read through the list
     taken: set[int] = set()  # the places whose member is in the new file
@@ -400,7 +402,6 @@ def rebuild_zip(
                 with _as_os_error(staged):
                     _test_member(out, out.getinfo(name))
                 written[name] = zlib.crc32(data)
-                contents.add((written[name], len(data)))
 
             for info in infos:
                 if should_stop():
@@ -430,12 +431,16 @@ def rebuild_zip(
                         continue
                     listed_name = None
                     # An entry names the member found at its place only when it describes it: a damaged place can be another's.
-                    if entry is not None and (entry.CRC, entry.file_size) == (zlib.crc32(data), len(data)):
-                        listed_name = entry.filename
+                    # One of its two numbers is enough where the header has no name that counts.
+                    if entry is not None:
+                        same = (entry.CRC == zlib.crc32(data)) + (entry.file_size == len(data))
+                        if same == 2 or (same and name_of(data, None, header_name) is None):
+                            listed_name = entry.filename
                     name = name_of(data, None if listed_name in written else listed_name, header_name)
                     if name is None or name in written:  # of two for one name, the first: the list's come first
                         continue
                     put(name, data)
+                    found_again.add((zlib.crc32(data), len(data)))
                     taken.add(place)
                     came_back += 1
                     if name not in listed_names:
@@ -449,8 +454,8 @@ def rebuild_zip(
                         renamed.append((listed_name, header_name, name))
             lost = {
                 info.filename: info.file_size
-                for info in missing  # by what came back, not by place
-                if info.filename not in written and (info.CRC, info.file_size) not in contents
+                for info in missing  # by what was found again, not by place
+                if info.filename not in written and (info.CRC, info.file_size) not in found_again
             }
             for name, read in sources:
                 if should_stop():
