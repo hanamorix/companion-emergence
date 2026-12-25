@@ -459,15 +459,15 @@ def likely_duplicates(
 ) -> list[tuple[str, str, float]]:
     """Pairs of tests (keys ``path::qualname``) whose normalised bodies match at least ``threshold``."""
     found = []
-    seen: set[frozenset[str]] = set()
+    done: set[str] = set()
     for a, a_tokens in new.items():
         if len(a_tokens) < min_tokens:
             continue
+        # A done test already met this one only if this one is in the pool and long enough there.
+        a_in_pool = a in pool and len(pool[a]) >= min_tokens
         for b, b_tokens in pool.items():
-            pair = frozenset((a, b))
-            if a == b or pair in seen or len(b_tokens) < min_tokens:
+            if a == b or (a_in_pool and b in done) or len(b_tokens) < min_tokens:
                 continue
-            seen.add(pair)
             # a is the new body, b the pool body: ratio() is not symmetric, so the order is fixed. The two quick
             # ratios are upper bounds of ratio(), so a pair under either can't reach the threshold.
             sm = difflib.SequenceMatcher(None, a_tokens, b_tokens, autojunk=False)
@@ -476,6 +476,7 @@ def likely_duplicates(
             ratio = sm.ratio()
             if ratio >= threshold:
                 found.append((a, b, ratio))
+        done.add(a)
     return sorted(found, key=lambda t: -t[2])
 
 
