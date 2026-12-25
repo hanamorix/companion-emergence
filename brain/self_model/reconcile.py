@@ -55,6 +55,7 @@ from brain import dev_constants
 from brain.bridge.cli_throttle import ShutdownDeferred
 from brain.bridge.provider_auth import ProviderAuthDeferred
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
+from brain.health.json_io import Recovery, read_json
 from brain.self_model.gap import Gap
 from brain.self_model.state import (
     STATE_FILENAME as SELF_MODEL_STATE_FILENAME,
@@ -515,6 +516,8 @@ def _undo_acknowledgement(persona_dir: Path, before: Gap, acknowledged: Gap) -> 
     """
     try:
         with locked(persona_dir):
+            # Raises when the file cannot be read; load_or_recover gives an empty state then, as if the gap had changed.
+            read_json(persona_dir / SELF_MODEL_STATE_FILENAME, default=lambda: None, recover=Recovery.CONTENT)
             state, _recovered = load_or_recover(persona_dir)
             if state.current_gap == acknowledged:
                 save(persona_dir, SelfModelState(current_gap=before, gap_history=state.gap_history))
@@ -523,6 +526,6 @@ def _undo_acknowledgement(persona_dir: Path, before: Gap, acknowledged: Gap) -> 
         return _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
     except Exception as exc:  # noqa: BLE001  the tool result says the step did not finish and why; the cause goes to the log
         failed = _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
-        return {"error": f"{failed['error']} {_GAP_NOT_REOPENED}"}
+        return {"error": f"{failed['error']} {_GAP_NOT_REOPENED}"} if before.status == "open" else failed
     logger.warning("reconcile_self_read: the change was dropped and the gap has changed since; it was not put back")
     return {"error": f"{_CHANGE_UNFINISHED}: {_REASON_UNEXPECTED}"}
