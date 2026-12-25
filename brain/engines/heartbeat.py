@@ -1061,7 +1061,7 @@ class HeartbeatEngine:
                 None,
             )
             if mem is None:
-                mem = self.store.get(dream_id)
+                mem = self.store.get(dream_id, bump=False)  # bump=False: reading it here is not a recall
             if mem is None:
                 return
             dominant_emotion, intensity = self._peak_emotion(
