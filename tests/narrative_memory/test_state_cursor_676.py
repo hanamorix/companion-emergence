@@ -16,12 +16,15 @@ from brain.narrative_memory.state import (
     STATE_FILENAME,
     ArcsState,
     append_event,
+    append_events,
+    drop_cut_short_batch,
     load_or_recover,
     save_state,
 )
 
 _LATE = "2026-12-24T12:00:00+00:00"
 _EARLY = "2026-12-20T10:00:00.000000Z"
+_CURSOR_TIME = "2026-12-21T10:00:00+00:00"
 
 
 def _opened(arc_id: str, ts: str = "2026-12-20T10:00:00.000000Z", title: str = "tea") -> dict:
@@ -179,3 +182,53 @@ def test_a_damaged_seed_list_in_the_log_does_not_stop_the_load(tmp_path: Path) -
         append_event(tmp_path, {**_opened(arc_id), "seed_memory_ids": seeds})
     found = {arc_id: [m.memory_id for m in arc.members] for arc_id, arc in load_or_recover(tmp_path).open.items()}
     assert found == {"mixed": ["m"], "text": [], "none": [], "number": []}
+
+
+# --- a write cut short (#955) -------------------------------------------------------------------
+
+
+def test_events_written_together_carry_their_place(tmp_path: Path) -> None:
+    append_events(tmp_path, [_opened("a"), _opened("b")])
+    append_event(tmp_path, _opened("alone"))
+    rows = [json.loads(line) for line in (tmp_path / LOG_FILENAME).read_text(encoding="utf-8").splitlines()]
+    assert [r.get("batch") for r in rows] == [[0, 2], [1, 2], None]
+
+
+def test_only_an_unfinished_batch_at_the_end_is_taken_off(tmp_path: Path) -> None:
+    log = tmp_path / LOG_FILENAME
+    drop_cut_short_batch(tmp_path)
+    assert not log.exists()
+
+    append_events(tmp_path, [_opened("a"), _opened("b"), _opened("c")])
+    whole = log.read_bytes()
+    first, second, third = whole.splitlines(keepends=True)
+    append_event(tmp_path, _opened("alone"))
+    alone = log.read_bytes()[len(whole):]
+    for before in (b"", alone, whole, whole + alone):
+        for cut in (first, first + second, first + second[:9], first + second[:-1], first + second + third[:9]):
+            log.write_bytes(before + cut)
+            drop_cut_short_batch(tmp_path)
+            assert log.read_bytes() == before, (before, cut)
+    # whole, or not a batch's beginning, or followed by something else: left as it is
+    for kept in (whole, whole[:-1], alone, alone[:9], first[:9], whole + alone[:9], second, first + third, first + alone):
+        log.write_bytes(kept)
+        drop_cut_short_batch(tmp_path)
+        assert log.read_bytes() == kept
+
+
+def test_the_state_counts_the_log_it_holds(tmp_path: Path) -> None:
+    """The count tells what the state has not seen; a time can come from a clock that ran ahead (#955)."""
+    held = ArcsState(open={"a": _arc("a")}, last_pass_ts_iso=_CURSOR_TIME, anchor_cursor_iso=_CURSOR_TIME)
+    added = {"event": "member_added", "arc_id": "a", "memory_id": "m2", "lived_age_hours": 6.0}
+    append_events(tmp_path, [_opened("a"), {**added, "ts_iso": _LATE}])
+    save_state(tmp_path, held)
+    raw = json.loads((tmp_path / STATE_FILENAME).read_text(encoding="utf-8"))
+    assert raw["log_events"] == 2
+    assert not load_or_recover(tmp_path).replayed, "a line dated after the pass, but the state has seen it"
+
+    append_event(tmp_path, {**added, "memory_id": "m3", "ts_iso": _EARLY})
+    assert load_or_recover(tmp_path).replayed, "a line dated before the pass that the state has not seen"
+
+    del raw["log_events"]  # as a brain that did not count left it: only the times can tell
+    (tmp_path / STATE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
+    assert load_or_recover(tmp_path).replayed

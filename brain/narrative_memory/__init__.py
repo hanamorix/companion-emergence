@@ -35,6 +35,7 @@ from brain.narrative_memory.state import (
     RECENTLY_CLOSED_CAP,
     append_event,
     append_events,
+    drop_cut_short_batch,
     load_or_recover,
     save_state,
 )
@@ -96,6 +97,7 @@ def run_pass(
     real anchor extraction, salience scoring, exemption check, and stores.
     """
     t0 = time.monotonic()
+    drop_cut_short_batch(persona_dir)
     state = load_or_recover(persona_dir)
 
     counts: dict[str, int] = {"opened": 0, "extended": 0, "closed": 0, "evicted": 0}

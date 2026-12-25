@@ -4,12 +4,15 @@ Two files in <persona_dir>:
   - arcs_state.json  — current open + recently_closed (snapshot)
   - arcs.log.jsonl   — append-only lifecycle events (source of truth on recovery)
 
-Recovery model (spec §3): if state.json is corrupt or staler than the
-newest log event, replay arcs.log.jsonl from beginning to rebuild state.
+Recovery model (spec §3): if state.json is corrupt or the log holds events it
+has not seen, replay arcs.log.jsonl from beginning to rebuild state.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -19,7 +22,10 @@ from typing import Any
 from brain.felt_time.anchors import _parse_ts
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_json, write_json
 from brain.narrative_memory.arc import Arc, ArcMember
+from brain.utils.file_lock import file_lock
 from brain.utils.finite import clamp_nonfinite
+
+_LOG = logging.getLogger(__name__)
 
 # State + log filenames inside persona_dir
 STATE_FILENAME = "arcs_state.json"
@@ -66,6 +72,8 @@ def save_state(persona_dir: Path, state: ArcsState) -> None:
         "recently_closed": [_arc_to_dict(arc) for arc in state.recently_closed],
         "last_pass_ts_iso": state.last_pass_ts_iso,
         "anchor_cursor_iso": state.anchor_cursor_iso,
+        # How much of the log this state holds. A clock can run ahead, a count cannot (#955).
+        "log_events": _scan_log(persona_dir / LOG_FILENAME).events,
     }
     write_json(persona_dir / STATE_FILENAME, payload, backups=3)
 
@@ -146,20 +154,54 @@ def append_event(persona_dir: Path, event: dict[str, Any]) -> None:
 def append_events(persona_dir: Path, events: Sequence[dict[str, Any]]) -> None:
     """Append several events in ONE write, so a pass that dies leaves all of them or none (#676 D27).
 
-    A full disk or a power cut can still leave only the first lines of it (#955).
+    A full disk or a power cut can still leave only the first lines of it, so each carries its place, `"batch": [i, n]` (#955).
     """
     if not events:
         return
     finite = [clamp_nonfinite(e, where=f"arc log event {e.get('event')}") for e in events]  # replay float()s these
+    if len(finite) > 1:
+        finite = [{**e, "batch": [i, len(finite)]} for i, e in enumerate(finite)]
     append_jsonl(persona_dir / LOG_FILENAME, finite, fsync=True)
+
+
+def drop_cut_short_batch(persona_dir: Path) -> None:
+    """Take an unfinished batch off the end of arcs.log.jsonl (#955). The pass that wrote it never saved its state, so
+    the next one takes the same moments again. Kept, its lines would count as all that pass had to log."""
+    log_path = persona_dir / LOG_FILENAME
+    if not log_path.exists():
+        return
+    with file_lock(log_path), log_path.open("rb+") as fh:
+        start: int | None = None  # where a batch begins that has not reached its last line
+        offset = lines = 0
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                row = None
+            match row:
+                case {"batch": [0, int() as total]} if total > 1:
+                    start, lines = offset, 1
+                case {"batch": [int() as place, int() as total]} if start is not None and place == lines < total - 1:
+                    lines += 1
+                case None if not line.endswith(b"\n"):
+                    pass  # as far as the write got
+                case _:
+                    start = None  # the batch is whole, or this line belongs to none
+            offset += len(line)
+        if start is not None:
+            _LOG.warning("arcs.log.jsonl ends in a write that was cut short: taking its %d whole lines off", lines)
+            fh.truncate(start)
+            fh.flush()
+            os.fsync(fh.fileno())
 
 
 def load_or_recover(persona_dir: Path) -> ArcsState:
     """Load arcs_state.json, falling back to JSONL log replay on miss/corrupt.
 
     Per spec §3 recovery model:
-      1. If state.json exists, last_pass_ts_iso is newer than the newest
-         log event AND the log is not ahead of the state, load as-is.
+      1. If state.json exists, the log holds no more events than the state
+         counted (a state without a count: none newer than last_pass_ts_iso,
+         #955) AND the log is not ahead of the state, load as-is.
       2. Otherwise, replay arcs.log.jsonl from beginning to reconstruct state.
       3. Empty dir → fresh empty ArcsState.
 
@@ -192,7 +234,12 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
             return loaded_state
         scan = _scan_log(log_path)
         ahead = (scan.opened - scan.closed) - loaded_state.open.keys() or scan.closed & loaded_state.open.keys()
-        if not ahead and not _newer(scan, loaded_state):
+        held = raw.get("log_events")  # None: saved by a brain that did not count, so only the times can tell
+        if not ahead and not (scan.events > held if isinstance(held, int) else _newer(scan, loaded_state)):
+            cursor_at = _parse_ts(loaded_state.anchor_cursor_iso)
+            if cursor_at is not None and cursor_at > datetime.now(UTC):
+                # A clock that ran ahead set it, and every moment up to then would be skipped (#955).
+                loaded_state.anchor_cursor_iso = _replay_from_log(log_path).anchor_cursor_iso or loaded_state.anchor_cursor_iso
             return loaded_state
 
     if not log_path.exists():
@@ -218,13 +265,16 @@ class _LogScan:
     newest_ts_iso: str | None
     opened: frozenset[str]
     closed: frozenset[str]
+    events: int = 0
 
 
 def _scan_log(log_path: Path) -> _LogScan:
     newest: str | None = None
     now = datetime.now(UTC)
     ids: dict[str, set[str]] = {"arc_opened": set(), "arc_closed": set()}
+    events = 0
     for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+        events += 1
         ts = event.get("ts_iso")
         # A time later than now came from a clock that ran ahead; counting it would rebuild the state on every load.
         ahead = (at := _parse_ts(ts)) is not None and at > now
@@ -233,7 +283,7 @@ def _scan_log(log_path: Path) -> _LogScan:
         kind, arc_id = event.get("event"), event.get("arc_id")
         if isinstance(kind, str) and kind in ids and isinstance(arc_id, str):
             ids[kind].add(arc_id)
-    return _LogScan(newest, frozenset(ids["arc_opened"]), frozenset(ids["arc_closed"]))
+    return _LogScan(newest, frozenset(ids["arc_opened"]), frozenset(ids["arc_closed"]), events)
 
 
 def _newer(scan: _LogScan, state: ArcsState) -> bool:
