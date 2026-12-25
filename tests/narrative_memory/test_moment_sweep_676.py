@@ -411,14 +411,17 @@ def test_an_arc_whose_grief_cannot_be_saved_stays_open_until_it_can(
 ) -> None:
     """Closed first, it would never be grieved: the next pass no longer looks at it (#953)."""
     _grieving(persona, "a", "b")
+    tries: list[str] = []
 
     def broken(*_args: Any, **_kwargs: Any) -> str:
+        tries.append("a grief")
         raise failure
 
     with monkeypatch.context() as patch:
         patch.setattr(MemoryStore, "create", broken)
         assert _pass(persona, lived=200.0)["closed"] == 0
     assert [a.id for a in _open(persona)] == ["a", "b"] and _events(persona, "arc_closed") == []
+    assert len(tries) == 1, "a locked database makes every try wait, so the first one ends the sweep"
 
     assert _pass(persona, lived=200.0)["closed"] == 2
     assert _open(persona) == [] and _grief(persona) == ["arc_close"] * 2
@@ -440,11 +443,14 @@ def test_a_close_that_failed_after_its_grief_does_not_grieve_twice(persona: Path
 
 
 @pytest.mark.no_base_failure(reason="pins what the change leaves alone: an error that trying again cannot heal still closes (#953)")
-def test_grief_that_can_never_be_written_does_not_keep_its_arc_open(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("failure", [ValueError("not a memory"), sqlite3.IntegrityError("constraint failed")])
+def test_grief_that_can_never_be_written_does_not_keep_its_arc_open(
+    persona: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
     _grieving(persona, "a")
 
     def broken(**_kwargs: Any) -> str:
-        raise ValueError("not a memory")
+        raise failure
 
     monkeypatch.setattr("brain.grief.breadcrumb.write_breadcrumb", broken)
     assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == []

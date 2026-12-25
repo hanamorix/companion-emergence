@@ -122,7 +122,7 @@ def handle_arc_close(
             content=breadcrumb.arc_close_phrase(getattr(arc, "title", "")),
             residue_emotion=residue,
         )
-    except (sqlite3.Error, OSError):
+    except (sqlite3.OperationalError, OSError):
         log.exception("grief.handle_arc_close could not save the grief for arc_id=%s", getattr(arc, "id", "?"))
         return False
     except Exception:
