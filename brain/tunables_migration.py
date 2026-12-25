@@ -24,7 +24,8 @@ folded the same way:
    could would later re-apply them over a change the user made in between.
 6. The JSON is renamed ``tunables.json.migrated-<UTC stamp>`` (the cheap backup, never deleted by the app) after step 5
    completed. A crash between 5 and 6 makes the next run re-apply with ``only_if_default`` (values already equal: a no-op) and
-   rename. If step 5 raises (lock timeout, unreadable TOML) the JSON is not renamed and the next start retries.
+   rename. If step 5 raises (lock timeout, unreadable TOML,
+   a TOML that is a link whose target is gone) the JSON is not renamed and the next start retries.
 
 Retired keys, kept from the earlier retirement (ram-spike-fix INC-6): ``throttle.background_min_idle_seconds`` (old default
 300.0) carries to ``chat.idle_lull_seconds`` iff its value differs from 300.0; ``chat.pass2_min_idle_seconds``,
@@ -117,7 +118,7 @@ def _archive(legacy: Path) -> None:
 
 
 def _fold(legacy: Path, complete_registry: bool) -> None:
-    tunables.sync_file()  # the TOML exists with every default and its recorded default before anything is applied
+    tunables.sync_file()  # every default and its recorded default in the TOML before anything is applied (not at a gone link)
     try:
         res = read_json_result(legacy, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 10.1 (legacy source)
     except JsonFileError as exc:  # json-io: ok -- 10.1 (legacy source: named by its failing line, never written over)

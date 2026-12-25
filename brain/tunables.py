@@ -794,7 +794,7 @@ def sync_file(*, startup_copy: bool = False) -> None:
             if res.outcome not in ("damaged", "io"):
                 fresh = res.outcome != "ok"
                 # A link whose target is gone is left as it is and the defaults are used (B75). The folds of old settings
-                # (``tunables_migration``, ``model_migration``) do write over it: they carry settings the user made.
+                # wait there too (``set_values``, B84).
                 if fresh and (not registry or question_notice.link_gone(path, None)):
                     return
                 doc = _fresh_document() if fresh else toml_io.TomlDocument.from_bytes(res.raw, path)
@@ -931,7 +931,8 @@ def set_values(updates: dict[str, Any], *, only_if_default: bool = False) -> dic
 
     Raises ``TunablesWriteError`` and writes nothing when the file does not parse (the text names the line and column; it is
     never repaired here), an entry cannot be edited in place (two spellings, several lines), the file cannot be written, or
-    the lock wait expired.
+    the lock wait expired; with ``only_if_default``, also when there is something to write and the file is a link whose target
+    is gone.
     """
     registry, descriptions = _registry_snapshot()
     for key, value in updates.items():
@@ -976,6 +977,12 @@ def set_values(updates: dict[str, Any], *, only_if_default: bool = False) -> dic
                 written[key] = target
             if not written:
                 return {}
+            # The two folds of old settings (the only callers with ``only_if_default``) wait at a link whose target is gone,
+            # and keep their old files; the defaults apply meanwhile (#838 B84). Accepted edges (P4): a setting or a model
+            # that the user sets to its default while a fold waits is read as never chosen, and the old value is written over
+            # it; with several personas that hold different models, a later start can pick another one than the first would.
+            if only_if_default and question_notice.link_gone(path, None):
+                raise TunablesWriteError(f"{path} is a link to a place that is not there; nothing was written")
             if _LOCKED_WINDOW_HOOK is not None:
                 _LOCKED_WINDOW_HOOK()
             if not doc.verify(expected):
