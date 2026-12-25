@@ -289,6 +289,16 @@ class WorksStore:
                 return None
             return _row_to_work(row) if row else None
 
+    def saved_page(self, work_id: str) -> tuple[Work, str] | None:
+        """The row of one work and the full text saved for it, what its page is written from anew (#838 3.10). None when
+        there is no row or no saved text. Unlike :meth:`get`, a database that cannot be asked raises."""
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
+            text = conn.execute("SELECT content FROM works_fts WHERE id = ?", (work_id,)).fetchone()
+        if row is None or text is None or not text[0]:
+            return None
+        return _row_to_work(row), text[0]
+
     def list_recent(self, *, limit: int = 20, type: str | None = None) -> list[Work]:
         sql = "SELECT * FROM works"
         params: list[object] = []

@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -190,18 +190,69 @@ def _saved_page(persona: Path, *versions: str) -> Path:
     return path
 
 
-@pytest.mark.large_grid(reason="A-80 (1): a damaged or empty page, with a backup and without one", ids=6)
-@pytest.mark.parametrize("damage", [BAD, b"", b" \n"], ids=["bad-bytes", "empty", "blank"])
+_HEADERLESS = b"words with no header\n"  # it reads as text, and its header cannot be read
+
+
+@pytest.mark.large_grid(reason="A-80 (1): a damaged, empty or headerless page, with a backup and without one", ids=6)
+@pytest.mark.parametrize("damage", [BAD, b"", _HEADERLESS], ids=["bad-bytes", "empty", "headerless"])
 @pytest.mark.parametrize("versions", [("only words",), ("old words", "new words")], ids=["no-backup", "backup"])
-def test_a_damaged_page_comes_from_its_backup_or_is_left(persona: Path, damage: bytes, versions: tuple[str, ...]) -> None:
+def test_a_damaged_page_comes_from_its_backup_or_the_database(persona: Path, damage: bytes, versions: tuple[str, ...]) -> None:
     path = _saved_page(persona, *versions)
     path.write_bytes(damage)
-    result = read_work(WORK_ID, persona_dir=persona)
-    if len(versions) > 1:
-        assert result["content"] == "old words" and _kept(persona) == [damage]
-    else:
-        assert path.name in result["error"] and path.read_bytes() == damage and _kept(persona) == []
-        assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]
+    words = "only words" if len(versions) == 1 else "old words"
+    assert [read_work(WORK_ID, persona_dir=persona)["content"] for _ in range(2)] == [words] * 2
+    assert _kept(persona) == [damage]  # once: the second read finds a sound page
+    assert not path.with_name(f"{path.name}.bak1").exists()  # the damaged page is never a backup
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")  # the older database that cannot be merged
+@pytest.mark.parametrize(
+    ("damage", "database", "stays"),
+    [
+        (BAD, "no-row", False),
+        (_HEADERLESS, "no-row", True),
+        (BAD, "missing", True),
+        (BAD, "broken", True),
+        (BAD, "old-not-merged", True),
+        (BAD, "text-with-nul", True),
+    ],
+)
+def test_a_page_that_cannot_be_written_anew(persona: Path, damage: bytes, database: str, stays: bool) -> None:
+    path = _saved_page(persona, "only words")
+    db = works_db_path(persona)
+    if database in ("no-row", "old-not-merged"):
+        WorksStore(db).delete(WORK_ID)
+    if database == "old-not-merged":
+        (persona / "data" / "works.db").write_bytes(b"not a database " * 100)
+    elif database == "missing":
+        for part in persona.glob("works.db*"):
+            part.unlink()
+    elif database == "broken":
+        db.write_bytes(b"not a database " * 1000)
+    elif database == "text-with-nul":
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE works_fts SET content = ?", ("a\x00b",))
+    path.write_bytes(damage)
+    with pytest.raises(ValueError):
+        storage.read_markdown(persona, WORK_ID)
+    assert (path.read_bytes() == damage) if stays else (not path.exists())
+    assert _kept(persona) == ([] if stays else [damage])
+    assert db.exists() == (database != "missing")
+
+
+def test_a_page_whose_write_stops_is_written_at_the_next_read(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _saved_page(persona, "only words")
+    path.write_bytes(BAD)
+
+    def stop(*_a, **_k):
+        raise OSError(errno.ENOSPC, "stopped")
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(storage, "write_markdown", stop)
+        with pytest.raises(OSError):
+            storage.read_markdown(persona, WORK_ID)
+    assert path.read_bytes() == BAD
+    assert storage.read_markdown(persona, WORK_ID)[1] == "only words"
 
 
 # ---- the judge pointer -------------------------------------------------------------------------------------------------------
@@ -257,20 +308,30 @@ def test_a_damaged_pointer_is_rebuilt_before_the_clean_up(
     assert pointer in _kept(persona)
 
 
-@pytest.mark.large_grid(reason="A-80 (2): nothing may be deleted, for each way a pointer is damaged and each layout left as it is", ids=6)
+@pytest.mark.large_grid(reason="A-80 (2): nothing may be deleted, for each way a pointer is damaged and each layout set aside", ids=6)
 @pytest.mark.parametrize("pointer", _POINTERS, ids=_POINTER_IDS)
 @pytest.mark.parametrize("stored", ["rr", "uu"], ids=["none-in-use", "two-in-use"])
-def test_a_pointer_that_cannot_be_rebuilt_is_left_and_nothing_is_deleted(
+def test_a_pointer_that_cannot_be_written_anew_sets_the_judge_aside(
     persona: Path, store: MemoryStore, pointer: bytes, stored: str
 ) -> None:
     root = _layout(store, persona, pointer, stored)
-    rows = store.list_judge_knob_keys()
     _weekly(store, persona)
+    assert not root.exists()
+    [aside] = (persona / "damaged_files").glob("*/models/relevance_judge")
+    assert (aside / "current").read_bytes() == pointer
+    assert sorted(p.name for p in aside.glob("adapter-*")) == ["adapter-0", "adapter-1"]
+    [row] = [r for r in _rows(persona) if r["action"] == "kept_aside"]
+    assert row["kind"] == "json_parse_error" and "was damaged (current)" in row["detail"]
+
+
+def test_a_damaged_pointer_in_a_linked_judge_folder_is_left(persona: Path, store: MemoryStore, requires_symlinks) -> None:
+    root = _layout(store, persona, BAD, "uu")
+    root.rename(persona / "elsewhere")
+    root.symlink_to(persona / "elsewhere", target_is_directory=True)
     _weekly(store, persona)
-    assert (root / "current").read_bytes() == pointer
+    assert root.is_symlink() and (root / "current").read_bytes() == BAD
     assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
-    assert store.list_judge_knob_keys() == rows
-    assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]  # reported, once per interval
+    assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]
 
 
 @pytest.mark.parametrize("pointer", _POINTERS, ids=_POINTER_IDS)
