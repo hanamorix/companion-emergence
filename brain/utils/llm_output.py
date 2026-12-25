@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _JSON_LOOSE = re.compile(r"(\{.*\})", re.DOTALL)
@@ -39,6 +40,17 @@ def whole_text(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
+def _whole_texts(value: Any) -> Any:
+    """Parsed JSON with :func:`whole_text` applied to every text in it, however deep."""
+    if isinstance(value, str):
+        return whole_text(value)
+    if isinstance(value, list):
+        return [_whole_texts(v) for v in value]
+    if isinstance(value, dict):
+        return {whole_text(k): _whole_texts(v) for k, v in value.items()}
+    return value
+
+
 def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
     """Like :func:`loads_json_object`, plus whether the object was found INSIDE PROSE.
 
@@ -62,7 +74,7 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
         in_prose = bool(raw.replace(matched, "", 1).strip())
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")
-    return json.loads(whole_text(json.dumps(data, ensure_ascii=False))), in_prose  # every text in it, however deep
+    return _whole_texts(data), in_prose
 
 
 def loads_json_object(raw: str) -> dict:
