@@ -2674,6 +2674,15 @@ def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] 
         return False
 
 
+def copy_holds_its_table(path: Path, name: str) -> bool:
+    """Whether ``path``, a copy of the database ``name``, passes its check and holds its table (``memories.db`` and
+    ``hebbian.db`` their own, another one some table), by the salvage's own test: a file of zero bytes passes SQLite's check
+    and is no copy (#838 B93). The salvage's reading of ``hebbian.db`` asks for no table of its own: it takes what can be
+    read."""
+    needs = dict(zip(PAIR_DATABASES, ("memories", _LINKS_TABLE), strict=True)).get(name)
+    return _is_salvage(path, needs, None, sound=True)
+
+
 def _drop_triggers(path: Path) -> None:
     """Leave the stored triggers out of a salvaged database: the only ones are the memories store's, which its next open makes
     again (``CREATE TRIGGER IF NOT EXISTS`` would leave a damaged one in place)."""

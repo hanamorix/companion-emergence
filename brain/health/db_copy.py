@@ -45,8 +45,8 @@ Accepted edges (#838 step 20, P4):
   since the walk) still counts as a copy not started: one extra run.
 - [s20 E2] a read-only open cannot roll back a hot journal (``known_names.db``, journal mode DELETE): the copy fails and is
   reported, and the next run after a writer opened the file copies it.
-- [s20 E3] the empty record written before the first publish keeps a half-published pair unnamed, so the repair restores nothing
-  from it.
+- [s20 E3] the empty record written before the first publish keeps a half-published pair unnamed: the repair restores from it
+  only where the change logs can be replayed in full (#838 B93).
 - [s20 E4] a read-only open of a cleanly closed WAL database, or change log, leaves empty ``-wal`` and ``-shm`` files until its
   next writer closes.
 - [s20 E5] the edges of the empty-or-missing test (``sqlite_open.database_file_state``).

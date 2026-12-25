@@ -39,6 +39,7 @@ from brain.soul.store import SoulStore
 from brain.utils import log_throttle, sqlite_open
 from brain.utils.time import parse_filename_safe_timestamp
 from brain.works.store import WorksStore
+from tests.unit.brain.bridge.test_db_repair_838 import _edit_record
 
 PAIR = ["memories.db", "hebbian.db"]
 NOTE = dev_constants.DAMAGE_NOTE_FILENAME
@@ -927,7 +928,7 @@ def test_an_emptied_database_is_salvaged_from_its_copy_which_is_kept(persona, st
     _pair(persona)
     original = _content(persona)
     assert db_copy.copy_databases(persona)
-    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")  # the copies are no verified pair
+    _edit_record(persona, "counter", "memories.db")  # other copies: no restore (#838 B93)
     copy = (persona / "memories.db.bak1").read_bytes()
     (persona / "memories.db").write_bytes(b"")
     _new_process()
@@ -1058,7 +1059,7 @@ def test_a_memories_db_that_gives_no_memory_counts_as_unreadable(persona, starts
         _run(persona / "memories.db", "DELETE FROM memories")
     if copy:
         _copies(persona)
-        (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
+        _edit_record(persona, "counter", "memories.db")  # other copies: no restore (#838 B93)
     if copy == "garbage":
         (persona / "memories.db.bak1").write_bytes(GARBAGE)
     live(persona)
@@ -1082,14 +1083,14 @@ def test_a_readable_copy_is_offered_when_nothing_can_be_read_of_the_file(persona
     original = _content(persona)
     _copies(persona)
     record = persona / dev_constants.DB_PAIR_RECORD_FILENAME
+    if cause in ("record-empty", "record-gone"):
+        shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)  # with whole logs a lost record restores (B93)
     if cause == "record-empty":
         record.write_text("{}", encoding="utf-8")
     elif cause == "record-gone":
         record.unlink()
     elif cause == "record-not-matching":
-        entries = json.loads(record.read_text(encoding="utf-8"))
-        entries["memories.db"]["counter"] += 1
-        record.write_text(json.dumps(entries), encoding="utf-8")
+        _edit_record(persona, "counter", "memories.db")  # other copies: no restore (#838 B93)
     elif cause == "other-copy-gone":
         (persona / "hebbian.db.bak1").unlink()
     else:
@@ -1119,7 +1120,7 @@ def test_a_file_read_in_part_is_offered_and_its_copy_named_and_kept(persona, sta
             conn.execute("UPDATE one SET id = ?, content = ?", (f"m{i:05d}", f"row {i:05d} " + "x" * 200))
             conn.execute("INSERT INTO memories SELECT * FROM one")
     _copies(persona)
-    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
+    _edit_record(persona, "counter", "memories.db")  # other copies: no restore (#838 B93)
     original = _content_of_memories(persona)
     lost = _spoil_pages(persona / "memories.db", [b"row 00150 "])
     kept = [row for row in original if row[1].encode() not in lost]
@@ -1153,7 +1154,7 @@ def test_a_full_disk_or_a_held_file_fails_the_attempt_and_never_leads_to_the_old
 ):
     _pair(persona)
     _copies(persona)
-    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
+    _edit_record(persona, "counter", "memories.db")  # other copies: no restore (#838 B93)
     _bad_index(persona / "memories.db", "idx_memories_domain")
     before = _bytes(persona)
     fresh = sqlite_open._fresh_copy
@@ -1207,8 +1208,7 @@ def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, sta
     _pair(persona)
     _copies(persona)
     memories = [row[:2] for row in _content_of_memories(persona)]
-    record = persona / dev_constants.DB_PAIR_RECORD_FILENAME
-    record.write_text("{}", encoding="utf-8")
+    _edit_record(persona, "counter", "memories.db")  # other copies: no restore (#838 B93)
     if damage is _gone_links:
         (persona / "hebbian.db.bak1").unlink()
     damage(persona)

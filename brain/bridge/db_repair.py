@@ -133,6 +133,7 @@ from brain.utils.sqlite_open import (
     _change_log_path,
     check_database_file,
     copy_database,
+    copy_holds_its_table,
     database_copy_path,
     database_file_state,
     database_holds_no_table,
@@ -1217,6 +1218,10 @@ def _restore(
     temps, record = _verified_temps(persona_dir, databases)
     pair = names == list(PAIR_DATABASES)
     lost = _replay(databases, temps) if pair else None  # why the logged changes could not be replayed
+    if lost is not None and not record:  # copies go back unreplayed only under a record that matches both (B93)
+        for temp in temps:
+            remove_database_files(temp)
+        raise _NoVerifiedCopyError(f"the record of the pair is lost and the change logs cannot be replayed: {lost}")
     aside = _KeptAside() if offer is None else offer.aside
     if lost is not None:  # what an earlier attempt's replay put in place cannot be made again now (B83)
         aside.forget_put(databases, replayed_only=True)
@@ -1231,7 +1236,7 @@ def _restore(
             raise _FolderInTheWayError(folder)
         if logs and not is_writable(logs[0].parent):  # found now, so that no attempt swaps and then cannot move them
             raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
-    # The pair's copy time is the record's (spec 8.3); another database has no record, only its copy's own time.
+    # The pair's copy time is the record's (spec 8.3); with a lost record, and for another database, the copy file's own time.
     times = {
         name: record.get(name, {}).get("copied_at")
         or iso_utc(datetime.fromtimestamp(stat_path(database_copy_path(db)).mtime_ns / 1e9, UTC))
@@ -1409,9 +1414,14 @@ def _logs_there(databases: list[Path]) -> list[Path]:
 
 def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path], dict]:
     """Each database's copy as a temp file beside it, checked, and the pair record used (empty for a database outside the
-    pair). ``_NoVerifiedCopyError`` when there is none that can be used (a
-    missing copy, a pair record that does not match both, a copy that is damaged); any other fault is an ``OSError`` or
-    ``sqlite3.Error`` of a failed attempt."""
+    pair, and for a lost record: absent, empty or unreadable). ``_NoVerifiedCopyError`` when there is none that can be used (a
+    missing copy, a pair record that names copies and does not match both, a copy that is damaged or holds no table); any
+    other fault is an ``OSError`` or ``sqlite3.Error`` of a failed attempt.
+
+    A lost record refuses nothing here: the replay of the change logs brings both copies to one moment (#838 B93). Accepted
+    edge (P4, the owner): with the record lost, one copy swapped by hand for an older one and exactly one cleared change
+    between it and its partner, the replay goes over that break and the change is lost without a word. In the same family: a
+    change log made new and still empty beside a live file whose counter cannot be read shows no break at all."""
     copies = [database_copy_path(db) for db in databases]
     found = [stat_path(copy) for copy in copies]
     if any(one is None for one in found):
@@ -1420,7 +1430,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
     if [db.name for db in databases] == list(PAIR_DATABASES):
         path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
         record = read_json(path, default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=persona_dir)
-        for db, one in zip(databases, found, strict=True):
+        for db, one in zip(databases, found, strict=True) if record else ():
             entry = record.get(db.name)
             if not isinstance(entry, dict) or entry.get("size") != one.size:
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
@@ -1440,6 +1450,8 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
             if record and stored_counter(temp) != record[db.name].get("counter"):
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
             check_database_file(temp, caller="repair", mends=db)
+            if not copy_holds_its_table(temp, db.name):
+                raise _NoVerifiedCopyError(f"the copy of {db.name} holds no table")
         except UnicodeDecodeError as exc:  # from reading the counter: SQLite's error text quotes a damaged file's bytes
             raise _NoVerifiedCopyError(f"the copy of {db.name} is damaged") from exc
         except BrainIntegrityError as exc:

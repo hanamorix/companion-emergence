@@ -101,7 +101,7 @@ from brain.utils.file_ops import (
 )
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import (
-    check_database_file,
+    copy_holds_its_table,
     database_copy_path,
     is_lock_error,
     open_copy_source,
@@ -708,8 +708,8 @@ def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool | None:
 
 
 def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
-    """Whether each of ``names`` has a verified copy a restore could go back to (spec 6.5, 8.3): it passes the integrity check,
-    and for the pair the pair record's size and counter match both copies. The replace offer asks, and so does the mend of a
+    """Whether each of ``names`` has a verified copy a restore could go back to (spec 6.5, 8.3): it passes the integrity check
+    and holds its table, and for the pair the pair record's size and counter match both copies. The replace offer asks, and so does the mend of a
     short index of the live pair (8.7). Accepted edge (P4): a copy whose only fault is a short index counts as none here,
     although the repair, which mends its temp, could use it (a disk that damaged the copy after it was checked)."""
     record: dict = {}
@@ -727,7 +727,9 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
             found = stat_path(copy)
             if found is None:
                 return False
-            check_database_file(copy, caller="verified copy")
+            if not copy_holds_its_table(copy, name):
+                logger.warning("a copy of %s cannot be used (%s is damaged or holds no table)", names, name)
+                return False
             if len(names) > 1:
                 entry = record.get(name)
                 if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy)):
