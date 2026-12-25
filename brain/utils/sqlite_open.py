@@ -862,8 +862,9 @@ def _connect_checked(
     integrity check made once more, before anything is stopped or the open fails (#838 B90). Any other failure gets no mend
     here: the mend makes the index anew, and in a damaged file it can write over pages that are wrongly listed as free, so
     memories that could still be read would be gone before the repair keeps the file. A dropped table of the index reads as
-    "SQL logic error", which `_check_and_mend` mends itself (B89). What is left: the hourly copy job, and the check after a
-    failed save of a memory, mend with no integrity check just before."""
+    "SQL logic error", which `_check_and_mend` mends itself (B89). What is left, where such a write can still happen: that
+    mend on the plain error, which can hide a damaged list of free pages; the hourly copy job; and the check after a failed
+    save of a memory. None of the three has a passed integrity check just before."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.works.location import WORKS_DB_FILENAME
 
