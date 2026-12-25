@@ -126,11 +126,17 @@ def _state_path(persona_dir: Path) -> Path:
 
 
 def done_state_if_learned(persona_dir: Path) -> bytes | None:
-    """The bytes of a state that says the backfill is done, when patterns have been learned, else None. Raises ``OSError``
-    while the learned patterns cannot be read.
+    """The bytes of :func:`_done_state`, for the look at unreadable files, which writes them in the place of a lost state."""
+    state = _done_state(persona_dir)
+    return None if state is None else json_bytes(state, sort_keys=True)
 
-    Written by the look at unreadable files in the place of a state that is lost (#838 B73): a pass over the history it already
-    covered would count the same evidence again. No windows are recorded, so no feed line comes of it."""
+
+def _done_state(persona_dir: Path) -> dict | None:
+    """A state that says the backfill is done, when patterns have been learned, else None. Raises ``OSError`` while the learned
+    patterns cannot be read.
+
+    Stands in for a state that is lost (#838 B73): a pass over the history it already covered would count the same evidence
+    again. No windows are recorded, so no feed line comes of it."""
     from brain.attunement.schemas import BackfillState
     from brain.attunement.store import read_learned_patterns
 
@@ -146,21 +152,34 @@ def done_state_if_learned(persona_dir: Path) -> bytes | None:
         last_cursor="",
         schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
     )
-    return json_bytes(asdict(state), sort_keys=True)
+    return asdict(state)
 
 
 def _now_iso_str(now: _datetime) -> str:
     return now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def read_state_file(persona_dir: Path) -> dict:
+    """The state file's data, the one read of it; ``{}`` when it is missing. One that cannot be read raises ``OSError``.
+
+    A damaged one is replaced by the "done" state when patterns have been learned (#838 B72), since ``{}`` would start the
+    pass over history it already counted; while the patterns cannot be read it is left as it is."""
+    path = _state_path(persona_dir)
+
+    return read_json(
+        path,
+        default=(lambda: _done_state(persona_dir) or {}) if path.exists() else dict,
+        recover=Recovery.CONTENT,
+        expect=dict,
+        persona_dir=persona_dir,
+    )
+
+
 def _load_state(persona_dir: Path):  # -> BackfillState | None
     from brain.attunement.schemas import BackfillState
     from brain.state_compat import from_known_fields
 
-    # CONTENT: an unreadable file still raises (as it always did); a missing or corrupt one is "no state".
-    raw = read_json(
-        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
-    )
+    raw = read_state_file(persona_dir)
     if not raw:
         return None
     try:

@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from brain.health.entries import Parts, Value
-from brain.health.json_io import read_json, write_json
+from brain.health.json_io import Recovery, read_json, write_json
 from brain.utils.time import hours_since
 
 _CHARGE_FILE = "maker_charge.json"
@@ -73,10 +73,12 @@ _KNOWN = ("charge", *_PARTS, "last_tick_ts", "last_fire_ts", "prior_soul_count")
 
 
 def load_charge(persona_dir: Path) -> MakerCharge:
-    """Load persisted charge; cold default when missing or unreadable (fail-safe). A damaged file is repaired entry by entry."""
+    """Load persisted charge; cold default when missing. A damaged file is repaired entry by entry. One that cannot be read
+    raises ``OSError``, so that nothing is saved over it (#838 B72)."""
     raw = read_json(
         _charge_path(persona_dir),
         default=lambda: {"charge": 0.0, "last_tick_ts": None, "last_fire_ts": None, "prior_soul_count": 0},
+        recover=Recovery.CONTENT,
         entries=_ENTRIES,
         persona_dir=persona_dir,
     )

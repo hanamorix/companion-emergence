@@ -19,7 +19,7 @@ from brain.felt_time.state import load_or_recover as load_felt_time
 from brain.forgetting import graveyard, policy, salience, tombstone
 from brain.forgetting.policy import Transition
 from brain.health.entries import Members
-from brain.health.json_io import read_json, write_json
+from brain.health.json_io import Recovery, read_json, read_json_result, read_json_walk, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore, _row_to_memory
 
@@ -40,8 +40,14 @@ _ENTRIES = Members(_check_counter)
 
 def _load_forgetting_state(persona_dir: Path) -> dict[str, int]:
     """Read consecutive_low_passes counters keyed by memory_id. A damaged file keeps its good counters and takes a damaged one
-    from a backup."""
-    data = read_json(persona_dir / FORGETTING_STATE_FILENAME, default=dict, entries=_ENTRIES, persona_dir=persona_dir)
+    from a backup. One that cannot be read raises ``OSError``: the pass waits and nothing is saved over it (#838 B72)."""
+    data = read_json(
+        persona_dir / FORGETTING_STATE_FILENAME,
+        default=dict,
+        recover=Recovery.CONTENT,
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
+    )
     return {k: int(v) for k, v in data.items()}
 
 
@@ -105,8 +111,18 @@ def _load_soul_linked_ids(persona_dir: Path, *, caller: str = "forgetting") -> t
 
 def _load_migration_grace(persona_dir: Path) -> tuple[datetime | None, float]:
     """Return (migrated_at_utc, lived_age_hours_at_migration) from source-manifest.json.
-    (None, 0.0) when no manifest or fields absent — i.e. no grace (back-compat)."""
-    data = read_json(persona_dir / "source-manifest.json", default=dict, expect=dict, persona_dir=persona_dir)
+    (None, 0.0) when no manifest or fields absent — i.e. no grace (back-compat).
+
+    On an I/O fault (also in the repair of a damaged record) the newest valid backup serves this pass; nothing is written to the
+    record and the pass is never skipped. With no backup (the usual state after a first import) it runs without the grace and
+    imported memories are forgotten as any others, which can end in deletion; so also for a linked record that stays unreadable,
+    and for a fault that would have passed within the same maintenance run. A backup holds an earlier state of the record, so its
+    grace may be over. Accepted (#838 B79)."""
+    path = persona_dir / "source-manifest.json"
+    read = read_json_result(path, default=dict, expect=dict, persona_dir=persona_dir)
+    data = read.data
+    if read.kind == "io":
+        data = read_json_walk(path, expect=dict).data or {}
     raw = data.get("migrated_at_utc") or data.get("generated_at_utc")
     mig: datetime | None = None
     if isinstance(raw, str):

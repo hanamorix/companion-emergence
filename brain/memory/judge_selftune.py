@@ -408,8 +408,10 @@ def repair_judge_pointer(
 
     A damaged pointer (empty, unreadable bytes, or a name that is no stored checkpoint): with exactly one stored checkpoint that
     has its knob row (every checkpoint that was in use has one; a rejected or half-written one has none) the pointer gets its
-    name again; with no stored checkpoint it is moved aside, as when no judge was ever trained; otherwise it is reported and left,
-    the base judge serves and nothing is deleted. The damaged pointer is kept aside for 14 days where it is replaced or removed.
+    name again; with no stored checkpoint it is moved aside, as when no judge was ever trained; otherwise the judge is rebuilt
+    (`_rebuild_unreadable_judge`, B73), except that in a judge folder that is a link it is reported and left, the base judge
+    serves and nothing is deleted. A pointer outside the persona folder is left too. The damaged pointer is kept aside for 14
+    days where it is replaced or removed.
     A pointer that cannot be read, or whose checkpoint cannot be looked into, is only reported (by the read), and nothing is
     deleted for it, until the fault counts as lasting: then the judge is rebuilt (`_rebuild_unreadable_judge`). A damaged
     checkpoint that the pointer names is rebuilt the same way at once (B50). Nothing swaps a
@@ -417,7 +419,7 @@ def repair_judge_pointer(
 
     Accepted (#838 P4): when it is left damaged, the next accepted swap deletes the older checkpoints, and with them what
     earlier weeks had taught the judge. Also accepted: a pointer with damaged bytes gets the read's "no valid copy" row before
-    this repairs it, and for one left as it is that row stands for this one's (the app's log has the detail)."""
+    this repairs or rebuilds, and for one left as it is that row stands for this one's (the app's log has the detail)."""
     from brain.memory import judge_lora
     from brain.memory.relevance_judge import judge_knob_key
 
@@ -440,6 +442,11 @@ def repair_judge_pointer(
         stored = judge_lora.stored_checkpoints(root)
         rows = set(store.list_judge_knob_keys()) if stored else set()
         used = [name for name in stored if judge_knob_key(MODEL_RELEVANCE_JUDGE, name) in rows]
+        if stored and len(used) != 1 and decision is KeepAside.PERSONA and not is_link(root):
+            due = True  # B73: the way of the pointer that cannot be read, so a rebuild that fails is its failure too
+            if not _rebuild_unreadable_judge(store, persona_dir, read):
+                return None
+            return judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
         kept = None
         if not stored or len(used) == 1:
             stamp = _filename_safe_timestamp(now)
@@ -494,7 +501,8 @@ def _report_not_rebuilt(persona_dir: Path, exc: BaseException) -> None:
 
 
 def _rebuild_unreadable_judge(store, persona_dir: Path, read: PointerRead) -> bool:
-    """A fault on the judge that lasts (#838 3.10, owner S203), or a damaged checkpoint that the pointer names (B50). Only the
+    """A fault on the judge that lasts (#838 3.10, owner S203), a damaged checkpoint that the pointer names (B50), or a damaged
+    pointer that cannot be written anew from the rows (B73). Only the
     pointer unreadable, and exactly one stored checkpoint with its knob row that reads and is not damaged: the pointer is written
     anew with its name. Every other case: the judge's whole folder is set aside as it is, for 14 days, and the app goes on as
     when no judge was ever trained. `read` is the step's one look. False when neither can be done (the folder is a link or lies
@@ -523,14 +531,17 @@ def _rebuild_unreadable_judge(store, persona_dir: Path, read: PointerRead) -> bo
         used = [n for n in judge_lora.stored_checkpoints(root) if judge_knob_key(MODEL_RELEVANCE_JUDGE, n) in rows]
     except OSError:  # a folder that cannot be listed: set aside whole
         used = []
-    pointer_faulty = read_fault(pointer) is not None
+    # a damaged pointer has just been read: it is not read a second time
+    pointer_faulty = read.state != "damaged" and read_fault(pointer) is not None
     if not pointer_faulty and read.state == "unreadable" and read.name is None:
         # the look met the pointer or the listing, so no checkpoint has been read yet: a fault that has passed changes nothing
         read = judge_lora.read_pointer(root, persona_dir=persona_dir)
         if read.state not in ("unreadable", "bad_checkpoint"):
             return True
-    # "<checkpoint>/<file>" when damage is what was found
+    # "<checkpoint>/<file>", or the pointer's name, when damage is what was found
     damaged = f"{read.name}/{read.damaged_file}" if read.state == "bad_checkpoint" else None
+    if read.state == "damaged":
+        damaged = pointer.name
     rewrite = pointer_faulty and len(used) == 1 and judge_lora.checkpoint_fault(root / used[0]) is None
     if rewrite and (name := judge_lora.checkpoint_damage(root / used[0])) is not None:
         rewrite, damaged = False, f"{used[0]}/{name}"

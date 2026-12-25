@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -157,7 +157,7 @@ def test_the_backfill_dry_run_writes_no_row_and_no_notice_for_an_unreadable_curs
 
 @pytest.mark.parametrize("name", ["cursor", "work", "backfill", "marker"])
 def test_an_io_fault_is_not_taken_for_damage(persona: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    """The session cursor and a page raise it; the backfill and the archive marker read it as none, as they did."""
+    """The session cursor, a page and the archive marker raise it; the backfill reads it as none, as it did."""
     if name == "work":
         path = _saved_page(persona, "words")
         read = lambda: read_work(WORK_ID, persona_dir=persona)  # noqa: E731
@@ -172,7 +172,7 @@ def test_an_io_fault_is_not_taken_for_damage(persona: Path, monkeypatch: pytest.
         raise PermissionError(errno.EACCES, "locked")
 
     monkeypatch.setattr(json_io, "read_bytes_stat", refuse)
-    if name in ("cursor", "work"):
+    if name in ("cursor", "work", "marker"):
         with pytest.raises(OSError):
             read()
     else:
@@ -190,18 +190,82 @@ def _saved_page(persona: Path, *versions: str) -> Path:
     return path
 
 
-@pytest.mark.large_grid(reason="A-80 (1): a damaged or empty page, with a backup and without one", ids=6)
-@pytest.mark.parametrize("damage", [BAD, b"", b" \n"], ids=["bad-bytes", "empty", "blank"])
-@pytest.mark.parametrize("versions", [("only words",), ("old words", "new words")], ids=["no-backup", "backup"])
-def test_a_damaged_page_comes_from_its_backup_or_is_left(persona: Path, damage: bytes, versions: tuple[str, ...]) -> None:
+_HEADERLESS = b"words with no header\n"  # it reads as text, and its header cannot be read
+
+
+@pytest.mark.parametrize(
+    ("damage", "versions"),
+    [
+        (BAD, ("only words",)),
+        (b"", ("only words",)),
+        (_HEADERLESS, ("only words",)),
+        (_HEADERLESS, ("old words", "new words")),  # a good backup wins over the database
+    ],
+    ids=["bad-bytes", "empty", "headerless", "headerless-with-backup"],
+)
+def test_a_damaged_page_comes_from_its_backup_or_the_database(persona: Path, damage: bytes, versions: tuple[str, ...]) -> None:
     path = _saved_page(persona, *versions)
     path.write_bytes(damage)
-    result = read_work(WORK_ID, persona_dir=persona)
-    if len(versions) > 1:
-        assert result["content"] == "old words" and _kept(persona) == [damage]
-    else:
-        assert path.name in result["error"] and path.read_bytes() == damage and _kept(persona) == []
-        assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]
+    words = "only words" if len(versions) == 1 else "old words"
+    assert [read_work(WORK_ID, persona_dir=persona)["content"] for _ in range(2)] == [words] * 2
+    assert _kept(persona) == [damage]  # once: the second read finds a sound page
+    assert not path.with_name(f"{path.name}.bak1").exists()  # the damaged page is never a backup
+
+
+def _kept_as_before(damage: bytes, database: str):
+    """A case where the page stays, as it did before: what it guards is that the rebuild does not move or write over it."""
+    mark = pytest.mark.no_base_failure(reason="the old code never moved or wrote a page; the rebuild must not do so here")
+    return pytest.param(damage, database, True, marks=mark, id=database)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")  # the older database that cannot be merged
+@pytest.mark.parametrize(
+    ("damage", "database", "stays"),
+    [
+        pytest.param(BAD, "no-row", False, id="nothing-saved"),
+        _kept_as_before(_HEADERLESS, "no-row"),
+        _kept_as_before(BAD, "missing"),
+        _kept_as_before(BAD, "broken"),
+        _kept_as_before(BAD, "old-not-merged"),
+        _kept_as_before(BAD, "text-with-nul"),
+    ],
+)
+def test_a_page_that_cannot_be_written_anew(persona: Path, damage: bytes, database: str, stays: bool) -> None:
+    path = _saved_page(persona, "only words")
+    db = works_db_path(persona)
+    if database in ("no-row", "old-not-merged"):
+        WorksStore(db).delete(WORK_ID)
+    if database == "old-not-merged":
+        (persona / "data" / "works.db").write_bytes(b"not a database " * 100)
+    elif database == "missing":
+        for part in persona.glob("works.db*"):
+            part.unlink()
+    elif database == "broken":
+        db.write_bytes(b"not a database " * 1000)
+    elif database == "text-with-nul":
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE works_fts SET content = ?", ("a\x00b",))
+    path.write_bytes(damage)
+    with pytest.raises(ValueError):
+        storage.read_markdown(persona, WORK_ID)
+    assert (path.read_bytes() == damage) if stays else (not path.exists())
+    assert _kept(persona) == ([] if stays else [damage])
+    assert db.exists() == (database != "missing")
+
+
+def test_a_page_whose_write_stops_is_written_at_the_next_read(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _saved_page(persona, "only words")
+    path.write_bytes(BAD)
+
+    def stop(*_a, **_k):
+        raise OSError(errno.ENOSPC, "stopped")
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(storage, "write_markdown", stop)
+        with pytest.raises(OSError):
+            storage.read_markdown(persona, WORK_ID)
+    assert path.read_bytes() == BAD
+    assert storage.read_markdown(persona, WORK_ID)[1] == "only words"
 
 
 # ---- the judge pointer -------------------------------------------------------------------------------------------------------
@@ -257,20 +321,20 @@ def test_a_damaged_pointer_is_rebuilt_before_the_clean_up(
     assert pointer in _kept(persona)
 
 
-@pytest.mark.large_grid(reason="A-80 (2): nothing may be deleted, for each way a pointer is damaged and each layout left as it is", ids=6)
+@pytest.mark.large_grid(reason="A-80 (2): nothing may be deleted, for each way a pointer is damaged and each layout set aside", ids=6)
 @pytest.mark.parametrize("pointer", _POINTERS, ids=_POINTER_IDS)
 @pytest.mark.parametrize("stored", ["rr", "uu"], ids=["none-in-use", "two-in-use"])
-def test_a_pointer_that_cannot_be_rebuilt_is_left_and_nothing_is_deleted(
+def test_a_pointer_that_cannot_be_written_anew_sets_the_judge_aside(
     persona: Path, store: MemoryStore, pointer: bytes, stored: str
 ) -> None:
     root = _layout(store, persona, pointer, stored)
-    rows = store.list_judge_knob_keys()
     _weekly(store, persona)
-    _weekly(store, persona)
-    assert (root / "current").read_bytes() == pointer
-    assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
-    assert store.list_judge_knob_keys() == rows
-    assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]  # reported, once per interval
+    assert not root.exists()
+    [aside] = (persona / "damaged_files").glob("*/models/relevance_judge")
+    assert (aside / "current").read_bytes() == pointer
+    assert sorted(p.name for p in aside.glob("adapter-*")) == ["adapter-0", "adapter-1"]
+    [row] = [r for r in _rows(persona) if r["action"] == "kept_aside"]
+    assert row["kind"] == "json_parse_error" and "was damaged (current)" in row["detail"]
 
 
 @pytest.mark.parametrize("pointer", _POINTERS, ids=_POINTER_IDS)
