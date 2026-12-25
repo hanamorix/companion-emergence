@@ -19,7 +19,9 @@ finds this makes no look for it and starts over, because what lies in place can 
 copy, that passes every test. A database that is back, with all the steps after its swap done, leaves a note that stays. When the note
 names one as older than the app's own records of it, the window is also told so and how to go back. While the note
 exists every other open is refused, so an app never starts on a half-restored pair; a killed repair leaves the note, and the
-next open that finds no repair running spawns a new one, which starts over.
+next open that finds no repair running spawns a new one, which starts over. When what the look passes is gone, or holds no
+entries, a row names it, the window is told (for one that is gone, and for a ``memories.db`` without a memory), and a ``-wal``
+left beside a gone file is kept aside (build answer B61).
 
 A database with no verified copy is salvaged (spec 8.11): what can be read of it, or of its hourly copy when nothing can, is
 rebuilt in temp files, the note asks the user, and the repair waits, the start lock held, until the window's yes. A "no" leaves
@@ -112,6 +114,7 @@ from brain.utils.file_ops import (
     delete_file,
     delete_tree,
     is_writable,
+    list_dir,
     make_dirs,
     replace_file,
     stat_path,
@@ -132,6 +135,7 @@ from brain.utils.sqlite_open import (
     is_lock_error,
     is_not_the_files_fault,
     keep_existing_links,
+    look_before_connect,
     lost_changes,
     mark_repair_process,
     mended_words,
@@ -141,14 +145,20 @@ from brain.utils.sqlite_open import (
     readable_counter,
     remove_database_files,
     replay_change_log,
+    row_counts,
     salvage_database,
-    salvaged_row_counts,
     set_change_log_aside,
     stored_counter,
     strict_wal_profile,
     untouched_uri_options,
 )
-from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display
+from brain.utils.time import (
+    _filename_safe_timestamp,
+    iso_utc,
+    lenient_utc,
+    local_display,
+    parse_filename_safe_timestamp,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -382,7 +392,8 @@ def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str
     group in ``restored`` is done; one is added to it once its restore has returned.
 
     Before anything is changed, each group of which no file has been moved is looked at (build answer B55): what passes is
-    left alone and leaves the note, and when all of it passes the note goes and the app starts."""
+    left alone and leaves the note, and when all of it passes the note goes and the app starts. A database that passes but is
+    gone, or holds no entries, is named in a row, and the window is told of it (:func:`_tell_of_no_entries`)."""
     names = _noted(persona_dir)
     groups = []
     if any(name in PAIR_DATABASES for name in names):
@@ -399,12 +410,15 @@ def _attempt(persona_dir: Path, stamp: str, offer: _HeldOffer, restored: set[str
     if sound:
         for name in (name for group in sound for name in group):
             remove_database_files(_temp(persona_dir / name))  # left, it would read as a half-made swap
+    # before anything leaves the note: a kindled must not start without its memories in silence (build answer B61)
+    no_entries = _tell_of_no_entries(persona_dir, [name for group in sound for name in group])
     if sound and len(sound) == len(groups):
-        _nothing_found(persona_dir)
+        _nothing_found(persona_dir, no_entries)
         return True
     for group in sound:
         logger.warning("repair: the damage of %s of %s was not found again", ", ".join(group), persona_dir.name)
         _leave_the_note(persona_dir, group)
+    _report_no_entries(persona_dir, no_entries)
     without_copy, in_the_way = [], set()
     for group in groups:
         if restored.issuperset(group) or group in sound:
@@ -497,15 +511,115 @@ def _is_held(path: Path, exc: BaseException) -> bool:
     return fault is not None and held_or_full(path, fault)
 
 
-def _nothing_found(persona_dir: Path) -> None:
+def _nothing_found(persona_dir: Path, no_entries: dict[str, str]) -> None:
     """Every database the note names passed the look: the note goes, with what a salvage had left for its question, and
-    nothing is restored (build answer B55)."""
+    nothing is restored (build answer B55). The row names each database of ``no_entries``; with none, the note."""
     delete_tree(persona_dir / dev_constants.SALVAGE_DIRNAME)
     for path, _ in _salvage_answers(persona_dir):
         delete_file(path)
     damage_note.remove_note(persona_dir)
-    detail = "the damage was not found again: nothing was restored"  # wording: owner, end of build
-    _report(persona_dir, dev_constants.DAMAGE_NOTE_FILENAME, "damage_not_found", detail)
+    if no_entries:
+        _report_no_entries(persona_dir, no_entries)
+    else:
+        detail = "the damage was not found again: nothing was restored"  # wording: owner, end of build
+        _report(persona_dir, dev_constants.DAMAGE_NOTE_FILENAME, "damage_not_found", detail)
+
+
+def _report_no_entries(persona_dir: Path, no_entries: dict[str, str]) -> None:
+    for name, what in no_entries.items():
+        detail = f"the damage was not found again: nothing was restored; {what}"  # wording: owner, end of build
+        _report(persona_dir, name, "damage_not_found", detail)
+
+
+def _tell_of_no_entries(persona_dir: Path, names: list[str]) -> dict[str, str]:
+    """For the databases of ``names``, which passed the look: which are gone or hold no entries, as name to the row's words
+    (build answer B61). The window is told of each that is gone, and of a ``memories.db`` without a memory, faded ones counted.
+    A ``-wal`` left beside a file that is gone is kept aside first, by the look every open makes; a look that fails fails the
+    attempt.
+
+    Accepted edges (P4):
+    - another database that is there, sound and empty, is an ordinary state for a kindled that never used it: the row says so,
+      the window nothing, also when it is a file of no bytes whose ``-wal`` was kept aside;
+    - behind a folder that links outside the persona folder nothing is moved (spec 8.7): a ``-wal`` there stays, the notice
+      says nothing of it, and that database's next open meets it as before.
+
+    Not covered by B61: a sound, empty ``memories.db`` beside an hourly copy that holds memories, with neither the change log
+    nor the pair record left to compare them, passes like any other; the notice does not name that copy, and the next hourly
+    copying writes over it."""
+    no_entries = {}
+    for name in names:
+        db = persona_dir / name
+        memories = name == PAIR_DATABASES[0]
+        if database_file_state(db) is DatabaseFile.PRESENT:
+            rows = row_counts(db)
+            if rows.get("memories") if memories else any(rows.values()):
+                continue
+        elif keep_aside_decision(db, persona_dir) is KeepAside.PERSONA:
+            look_before_connect(db, "repair")
+        missing = stat_path(db) is None
+        if missing or memories:
+            _tell_of_no_file(persona_dir, name, missing)
+        no_entries[name] = "the file is gone" if missing else "the file holds no entries"
+    return no_entries
+
+
+def _tell_of_no_file(persona_dir: Path, name: str, missing: bool) -> None:
+    """The window's information notice of a database that is gone, or of a ``memories.db`` that holds no memory, with the way to
+    put an old file back (build answer B61). It carries the note's time, so a repair that is killed before the note goes writes
+    no second one. A notice that cannot be written is logged: the start goes on.
+
+    The words for ``memories.db`` meet those of the older-file notice (:func:`_tell_of_older`): an old file that is older than
+    the app's records of the new one is replaced again, as that notice says."""
+    db = persona_dir / name
+    memories = name == PAIR_DATABASES[0]
+    found_at = damage_note.noted_field(persona_dir, "found_at")
+    gone = "there is no such file now, and a new, empty one is made"  # wording: owner, end of build
+    if not memories:
+        why = f"{gone}."
+    else:
+        now = gone if missing else "the file there now holds no memories"  # wording: owner, end of build
+        why = f"this file was named as damaged on {local_display(str(found_at))}; {now}."  # wording: owner, end of build
+    why += (  # wording: owner, end of build
+        " If somebody moved the old file away, you can put it back: make a copy of it and keep that somewhere else; quit the "
+        f"app; move the new {db}, with the files beside it whose names begin with {db.name}-, out of the folder; put the old "
+        "file in its place; start the app again."
+    )
+    if not memories:
+        why += (  # wording: owner, end of build
+            " This is best done at once: the app may later put its copy of the new file over the one you put back, and that "
+            f"file is then kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
+        )
+    kept = _kept_wal(persona_dir, name)
+    if kept is not None:
+        what = "memories" if memories else "entries"
+        why += (  # wording: owner, end of build
+            f" The old file lacks its newest {what}: they are in {kept}, which is kept{until_words(kept)}. Put that file back "
+            f"with the old one, in the same folder, under the name {db.name}-wal."
+        )
+    try:
+        question_notice.add_info(persona_dir, name, why, repaired=True, found_at=found_at)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the notice does not hold up the start
+        logger.warning("could not tell the user that %s of %s holds no entries (%s)", name, persona_dir.name, exc)
+
+
+def _kept_wal(persona_dir: Path, name: str) -> Path | None:
+    """The newest ``-wal`` of the database ``name`` that was kept aside since the note was written: by this repair, or by one that
+    was killed before its notice (build answer B61). None when there is none, or the kept files cannot be looked through."""
+    since = lenient_utc(damage_note.noted_field(persona_dir, "found_at"))
+    folder = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
+    found = []
+    try:
+        for entry in list_dir(folder):
+            try:
+                made = parse_filename_safe_timestamp(entry)
+            except ValueError:  # a queue file set aside under its own name
+                continue
+            wal = folder / entry / f"{name}-wal"
+            if (since is None or made >= since) and stat_path(wal) is not None:
+                found.append((made, wal))
+    except OSError as exc:  # the notice then does without the sentence about it
+        logger.warning("repair: the kept files of %s cannot be looked through (%s)", persona_dir.name, exc)
+    return max(found)[1] if found else None
 
 
 def _leave_the_note(persona_dir: Path, group: list[str]) -> None:
@@ -708,7 +822,7 @@ def _copy_time(persona_dir: Path, name: str, of_copy: Path | None) -> str:
 
 def _counted(name: str, temp: Path) -> str:
     """How much a reading holds, as the question says it: of the pair the memories and the links, else each table's rows."""
-    rows = salvaged_row_counts(temp)
+    rows = row_counts(temp)
     if name == PAIR_DATABASES[0]:
         return f"{rows.get('memories', 0)} memories"  # wording: owner, end of build
     if name == PAIR_DATABASES[1]:
@@ -812,7 +926,10 @@ def _swap_salvaged(persona_dir: Path, group: list[str], found: dict[str, Path], 
 
 def _noted(persona_dir: Path) -> list[str]:
     """The databases to repair. A note that reads but does not say which is rebuilt by testing the six (spec 8.5); an
-    ``OSError`` on reading it is a failed attempt, the note left."""
+    ``OSError`` on reading it is a failed attempt, the note left.
+
+    Not covered by B61 (two faults at once): such a note with a database gone and nothing that shows it names nothing, so it
+    goes with no word of that database."""
     try:
         named = damage_note.read_note(persona_dir).get("databases", [])
         names = [name for name in named if name in damage_note.STOPPING_DATABASES]
@@ -988,10 +1105,9 @@ def _counter_left_as_it_is(db: Path) -> int | None:
     """``db``'s counter, read so that no file is made or changed beside it (the swap refuses a ``-wal`` beside a temp file);
     None when it cannot be read."""
     try:
-        counter = stored_counter(db, untouched_uri_options(db))
+        return stored_counter(db, untouched_uri_options(db))
     except (OSError, *integrity_retry.DATABASE_FAULTS):
         return None
-    return counter if type(counter) is int else None
 
 
 def _found_words(found: recovery.Found) -> str:
