@@ -27,10 +27,11 @@ module attribute.
 
 from __future__ import annotations
 
-# --- memories.db busy timeout (S48, S58) -----------------------------------
+# --- memories.db and hebbian.db busy timeout (S48, S58; #838 B77W) ----------
 # Applied at BOTH `sqlite3.connect(..., timeout=...)` and
 # `PRAGMA busy_timeout = ...`. MemoryStore gets it from `memories_profile()` in
-# store.py, which `brain.utils.sqlite_open.open_store_connection` applies at both
+# store.py and HebbianMatrix from the profile it opens with, which
+# `brain.utils.sqlite_open.open_store_connection` applies at both
 # places; `MemoryStore.connect_for_fts_health` (the once-per-process FTS check in
 # db_health.py) applies it the same way, and embedding_matrix.py's `_load_from_db`
 # connects directly and applies it itself.
@@ -38,17 +39,18 @@ from __future__ import annotations
 # 2-plan.md §4.3: clustering's `set_cluster_memberships` at 6.7 s on
 # F-bob20k on the dev host; slower user hardware is 3-30x slower and was
 # IO-saturated (O15/O23) -> ~20-27 s estimated; 30 s is the next round value
-# above that. Other memories.db writers (this repo only) stay on their own
-# 5 s default (hebbian.db, works.db, soul.db, kindled_link's stores), named by
-# SQLITE_STORE_BUSY_TIMEOUT_S below — this constant is memories.db-specific, not
-# a global sqlite default.
+# above that. hebbian.db is written by the same callers, so its store waits the
+# same: a strengthening dropped on a short wait is lost. The other stores keep
+# SQLITE_STORE_BUSY_TIMEOUT_S below; this is not a global sqlite default.
 MEMORIES_DB_BUSY_TIMEOUT_S: float = 30.0
 
 # --- busy timeout of the other SQLite stores (consolidation C9) -------------
-# The 5 s that hebbian.db, soul.db, kindled_link's store, works.db (its store and
-# its legacy merge) and memory_activation_baseline.db have always run on (Python's
-# own default `timeout`), applied at connect and as `PRAGMA busy_timeout` by
-# `brain.utils.sqlite_open.open_store_connection`.
+# The 5 s that soul.db, kindled_link's store, works.db (its store and its legacy
+# merge) and memory_activation_baseline.db have always run on (Python's own
+# default `timeout`), applied at connect and as `PRAGMA busy_timeout` by
+# `brain.utils.sqlite_open.open_store_connection`. The repair's replay, the
+# clearing of a change log and the copy job wait this long too, on memories.db
+# and hebbian.db as on the others.
 SQLITE_STORE_BUSY_TIMEOUT_S: float = 5.0
 
 # --- known-names file name (name-recall fix N1, S26) -------------------------
