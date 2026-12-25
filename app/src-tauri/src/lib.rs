@@ -870,7 +870,8 @@ const OFFER_QUESTIONS: [&str; 3] = ["voice", "add_back", "new_key"];
 #[derive(Debug, Serialize, PartialEq)]
 pub struct DamageNotices {
     pub damage: Option<DamageNote>,
-    /// The files to ask about, in one question: may their newest backups be put in their place?
+    /// The files to ask about: may their newest backups be put in their place? (The soul list, which has none, is asked about by
+    /// itself: may it be started anew?)
     pub ask: Vec<String>,
     pub offers: Vec<QuestionOffer>,
     pub info: Vec<QuestionInfo>,

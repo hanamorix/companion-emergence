@@ -24,7 +24,7 @@ export const CANNOT_FIX = "cannot_be_read_or_fixed";
 
 export interface DamageNotices {
   damage: DamageNote | null;
-  /** The files to ask about, in one question. */
+  /** The files to ask about: in one question, but for the soul list, which has its own. */
   ask: string[];
   /** The offers with their own yes or no (voice.md, the memories to add back, the link key), in the brain's words. */
   offers: { question: string; file: string; why: string }[];

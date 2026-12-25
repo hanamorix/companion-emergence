@@ -14,7 +14,7 @@ reads it once more. Only if it still cannot be read does the file's class decide
   state that says "done" is written, so that the same history is not counted twice.
 * ``RESET`` (files of no persona, in the app's home): removed, no copy kept, app log only.
 * ``LEAVE``: the engine's own files (its owner repairs them), the live process records, the tuned judge's pointer and the
-  files of its stored checkpoints, and a rolled conversation's pointer to the one that follows it.
+  files of its stored checkpoints, a rolled conversation's pointer to the one that follows it, and the pass 2 queue (below).
 
 The tuned judge's entry, listed under its pointer's path, stands for a fault on the pointer, its folder or the checkpoint it
 names (3.10): the pass makes the judge's own second look and marks a fault still there as lasting, for the next judge step to
@@ -122,6 +122,8 @@ class FileClass(enum.Enum):
 
 #: The one ``RESTORE`` file that is moved aside only on a yes (B73).
 ASKED_WITHOUT_BACKUP = "soul_candidates.jsonl"
+#: The attunement backfill's state: with no backup, a state that says "done" takes its place (B73).
+BACKFILL_STATE = "attunement/backfill_state.json"
 
 #: The first pattern that matches wins. A database in ``REBUILDABLE_DATABASES`` (``damage_note``, the one list) is rebuilt, not
 #: offered (2.3, S79), so it is on no list here: a damaged one is put back by the maintenance pass
@@ -232,7 +234,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "behavioral_log.jsonl",
             "learned_patterns.jsonl",
             "attunement/learned_patterns.jsonl",
-            "attunement/backfill_state.json",
+            BACKFILL_STATE,
             "attunement/current_read.json",
             "forgetting_state.json",
             "research_log.json",
@@ -492,8 +494,8 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
     """Carry out the waiting answers (spec 6.5); the files a yes could not settle are returned. Only a file the notice asks about
     ("ask"), with the question the answer names, is acted on; the settings file by its own notice, first. A yes to an offer is
     carried out by ``OFFERS``. A yes to a replacement reads each file once more and leaves one that reads; the others are
-    replaced by the newest valid backup, the databases last, through the damage note (at a start the start itself then finds
-    it; a running bridge stops).
+    replaced by the newest valid backup (the soul list, which has none, is moved aside), the databases last, through the damage
+    note (at a start the start itself then finds it; a running bridge stops).
     An answer file is deleted only after it was carried out, so one an app was killed in the middle of is carried out again.
     """
     persona_dir = Path(persona_dir)
@@ -671,7 +673,7 @@ def _record_answer(persona_dir: Path, question: str, name: str, answer: str) -> 
 
 
 def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
-    """Make the listed file a question (it has a valid backup) or take the question back; a "no" stays."""
+    """Make the listed file a question (``askable``) or take the question back; a "no" stays."""
     made: list[str] = []
 
     def change(data: dict) -> None:
@@ -969,11 +971,11 @@ def _replace(
         return None
     asked = path.name == ASKED_WITHOUT_BACKUP
     if asked and is_link(path):  # it may have become a link after a yes was given: nothing is changed through a link
-        return None, path, fault
+        return None, path, OSError(f"{path} is a link; it is not followed or replaced")
     kept, replaced = None, False
     try:
         backup = _newest_valid_backup(persona_dir, path)
-        if backup is None and path == _backfill_state_path(persona_dir):
+        if backup is None and path == persona_dir / BACKFILL_STATE:
             backup = _backfill_done(persona_dir, before.mode)
         if backup is None and (file_class is FileClass.OFFER or (asked and not yes)):
             return None, path, fault
@@ -1003,23 +1005,18 @@ def _replace(
     return action, kept, fault
 
 
-# ``brain.attunement`` is imported at the call: its backfill imports json_io, which imports this module.
-def _backfill_state_path(persona_dir: Path) -> Path:
-    from brain.attunement import backfill
-
-    return backfill.state_path(persona_dir)
-
-
 def _backfill_done(persona_dir: Path, mode: int) -> tuple[bytes, AnomalyAction, int] | None:
     """What takes the place of an unreadable backfill state with no valid backup (B73): a state that says "done", so that a new
     pass does not count what was learned a second time. None when nothing was learned yet: then the file is moved aside like any
     other and the backfill starts anew.
 
     Accepted edges (#838 B73, P4): an unfinished pass is not gone on with, and a supplementary pass for newer categories does not
-    run; with the learned patterns unreadable at the same time it cannot be told, so the state is written as "done"."""
+    run; with the learned patterns unreadable at the same time it cannot be told, so the state is written as "done", and patterns
+    that are then moved aside (no backup) are not learned from the history again."""
+    # at the call: it imports json_io, which imports this module
     from brain.attunement import backfill
 
-    data = backfill.done_state_if_learned(persona_dir)
+    data =backfill.done_state_if_learned(persona_dir)
     return None if data is None else (data, "reset_to_default", mode)
 
 

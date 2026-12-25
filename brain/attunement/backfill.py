@@ -9,7 +9,6 @@ add the sampling, state-resume, trigger, and orchestration logic.
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 import time
@@ -20,7 +19,7 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.attunement.store import BufferTurn
-from brain.health.json_io import Recovery, iter_jsonl, read_json, write_json
+from brain.health.json_io import Recovery, iter_jsonl, json_bytes, read_json, write_json
 
 _log = logging.getLogger(__name__)
 _STATE_FILE = "backfill_state.json"
@@ -122,7 +121,7 @@ def select_sample(windows: list[Window], *, rate: float = 0.2) -> list[Window]:
 # run_backfill orchestrator (Task 16)
 # ---------------------------------------------------------------------------
 
-def state_path(persona_dir: Path) -> Path:
+def _state_path(persona_dir: Path) -> Path:
     return persona_dir / "attunement" / _STATE_FILE
 
 
@@ -149,7 +148,7 @@ def done_state_if_learned(persona_dir: Path) -> bytes | None:
         last_cursor="",
         schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
     )
-    return json.dumps(asdict(state), indent=2, sort_keys=True).encode("utf-8")  # json-io: ok -- bytes for the look's writer
+    return json_bytes(asdict(state), sort_keys=True)
 
 
 def _now_iso_str(now: _datetime) -> str:
@@ -162,7 +161,7 @@ def _load_state(persona_dir: Path):  # -> BackfillState | None
 
     # CONTENT: an unreadable file still raises (as it always did); a missing or corrupt one is "no state".
     raw = read_json(
-        state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
     )
     if not raw:
         return None
@@ -174,7 +173,7 @@ def _load_state(persona_dir: Path):  # -> BackfillState | None
 
 
 def _save_state(persona_dir: Path, state) -> None:  # state: BackfillState
-    write_json(state_path(persona_dir), asdict(state), indent=2, sort_keys=True, fsync=False)
+    write_json(_state_path(persona_dir), asdict(state), indent=2, sort_keys=True, fsync=False)
 
 
 def _read_buffer_turns(persona_dir: Path) -> list[BufferTurn]:
