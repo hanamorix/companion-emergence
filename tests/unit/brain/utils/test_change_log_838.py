@@ -108,20 +108,32 @@ def _rows(persona: Path) -> list[tuple[str, str]]:
     return [(a["kind"], a["file"]) for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
 
 
-def test_the_open_sets_the_log_to_be_written_through(tmp_path, monkeypatch):
-    """By the statement: this SQLite is already built to write through, so the setting's value alone would show nothing."""
+@pytest.mark.parametrize("log", ["used", "cannot-be-used"])
+def test_a_store_writes_its_database_and_its_log_through(tmp_path, monkeypatch, log):
+    """The connection starts below FULL, as on an SQLite built so; an attached log does not take that value over, and this
+    SQLite's own default for it is FULL, so for the log the statement is looked for."""
     statements: list[str] = []
     connect = sqlite3.connect
 
-    def traced(*args, **kwargs):
+    def lower(*args, **kwargs):
         conn = connect(*args, **kwargs)
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.set_trace_callback(statements.append)
         return conn
 
-    monkeypatch.setattr(sqlite_open.sqlite3, "connect", traced)
-    with closing(_open(tmp_path / "data.db")) as conn:
-        assert conn.execute("PRAGMA chg_log.synchronous").fetchone()[0] == 2
-    assert "PRAGMA chg_log.synchronous = FULL" in statements
+    monkeypatch.setattr(sqlite_open.sqlite3, "connect", lower)
+    for store_class, name in ((MemoryStore, "memories.db"), (HebbianMatrix, "hebbian.db")):
+        db = tmp_path / name
+        if log == "cannot-be-used":
+            _log_path(db).mkdir(parents=True)  # a folder where the log's file belongs
+        statements.clear()
+        with closing(store_class(db, integrity_check=False)) as store:
+            assert store._conn.execute("PRAGMA main.synchronous").fetchone()[0] == 2
+            if log == "used":
+                assert store._conn.execute("PRAGMA chg_log.synchronous").fetchone()[0] == 2
+                assert "PRAGMA chg_log.synchronous = FULL" in statements
+    with closing(_open(tmp_path / "data.db", profile=OpenProfile(5.0))) as conn:  # no change log: left as SQLite gave it
+        assert conn.execute("PRAGMA main.synchronous").fetchone()[0] == 1
 
 
 def test_every_row_change_of_every_ordinary_table_is_one_log_row_and_moves_the_counter(tmp_path):
