@@ -212,10 +212,10 @@ def _sides(db: Path) -> list[str]:
 
 
 class _KeptAside:
-    """What one repair process has kept aside, or has put in place itself, so that a further attempt copies no unchanged kept
-    file again, except into a new set (spec 8.7, build answers B66, B83): a repair that fails for days keeps one set, also
-    at a ``-wal`` that cannot be moved, and what is kept only later goes beside the kept copy it belongs to
-    (:meth:`folder`)."""
+    """What one repair process, or the bridge in its put-backs, has kept aside, or has put in place itself, so that a further
+    attempt copies no unchanged kept file again, except into a new set (spec 8.5, 8.7, build answers B66, B83, B96): a repair
+    that fails for days keeps one set, also at a ``-wal`` that cannot be moved, and what is kept only later goes beside the
+    kept copy it belongs to (:meth:`folder`)."""
 
     def __init__(self) -> None:
         # (database or hourly copy, the key of the file that was in place) -> where it is kept, with the size and time of the
@@ -1222,13 +1222,15 @@ def _restore(
     *,
     older: object = None,
     offer: _HeldOffer | None = None,
+    aside: _KeptAside | None = None,
 ) -> None:
     """Restore one group (the pair, or one database) from its verified copy: temps, checks, then the swap. ``action``
     replaces the action of the rows. The row of the database named ``older`` also says that it was older than the app's own
     records of it and where that file is kept (spec 8.6), as the note records it before anything is swapped, and the window is
     told the same with the way back (:func:`_tell_of_older`). ``offer`` is given by the repair process alone: the note then
     says before the first move that the repair has begun on these files, and the add-back question is written before it too,
-    with the comparison made of the files that lie in place at this attempt. A put-back writes no note.
+    with the comparison made of the files that lie in place at this attempt. A put-back writes no note; it gives ``aside``,
+    the bridge's record.
 
     The four databases without a change log say in their row what is not in the copy and where the damaged file is kept. As a
     rule that is about an hour of writes; after a step back to an older version, which makes no copies, it can be all that was
@@ -1245,7 +1247,9 @@ def _restore(
     temps, record = _verified_temps(persona_dir, databases)
     pair = names == list(PAIR_DATABASES)
     lost = _replay(databases, temps) if pair else None  # why the logged changes could not be replayed
-    aside = _KeptAside() if offer is None else offer.aside
+    if offer is not None:
+        aside = offer.aside
+    aside = aside or _KeptAside()
     if lost is not None:  # what an earlier attempt's replay put in place cannot be made again now (B83)
         aside.forget_put(databases, replayed_only=True)
     logs: list[Path] = []  # to be moved aside below
@@ -1538,6 +1542,11 @@ def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *,
     )
 
 
+#: What the put-back has kept, for as long as this bridge runs: a pass copies no unchanged file again, also at a ``-wal`` that
+#: cannot be moved (#838 8.5, build answer B96). Accepted edge (P4): a restart of the bridge keeps one set more.
+_put_back_aside = _KeptAside()
+
+
 def put_back_rebuildable(persona_dir: Path) -> None:
     """The maintenance pass's part for a rebuildable database (spec 8.5, the baseline; S79): no note, stop or repair process.
 
@@ -1551,9 +1560,6 @@ def put_back_rebuildable(persona_dir: Path) -> None:
     - a process that still has the old file open keeps writing to the moved one (S79);
     - damage that appears after the bridge's first open of the file is found at its next start;
     - a copy cut to zero bytes by the disk passes its check and is put back as an empty database.
-
-    The one set of B83 is a repair process's: a pass remembers nothing of the one before, so at a ``-wal`` that cannot be
-    moved each pass keeps the file again.
     """
     for name in sorted(damage_note.REBUILDABLE_DATABASES):
         db = persona_dir / name
@@ -1581,8 +1587,9 @@ def _put_back(persona_dir: Path, name: str) -> None:
     """Put the verified copy of a rebuildable database in its place, or clear the way for an empty one."""
     db = persona_dir / name
     stamp = _filename_safe_timestamp(datetime.now(UTC))
+    _put_back_aside.forget_put([db])  # what an earlier put-back put there is kept like any other file
     try:
-        _restore(persona_dir, [name], stamp, action="rebuildable_put_back")
+        _restore(persona_dir, [name], stamp, action="rebuildable_put_back", aside=_put_back_aside)
     except _NoVerifiedCopyError as exc:
         move_database_aside(db, persona_dir, replacement_follows=False, stamp=stamp)
         for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
