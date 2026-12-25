@@ -7,7 +7,7 @@ permission problem still fails loudly. Replace, delete, the whole-file byte read
 the call.
 
 Also here, because no shared function existed for them: :func:`write_bytes_at` (a few bytes written over a file in place),
-:func:`list_dir` (the sorted names in a folder), :func:`stat_path`
+:func:`read_bytes_at` (some bytes from the middle of a file), :func:`list_dir` (the sorted names in a folder), :func:`stat_path`
 (one ``os.stat``, with the key a cache compares) and :func:`safetensors_damage` (the safetensors reader's verdict on a file,
 with that library imported only when it is called). None of them creates anything. JSON and JSONL are read and written through
 ``brain.health.json_io``, which reads its bytes with :func:`read_bytes_stat` and opens a file it streams with :func:`open_read`.
@@ -154,6 +154,13 @@ def write_bytes_at(path: str | Path, offset: int, data: bytes) -> None:
     with retry_transient(open, path, "r+b") as fh:
         fh.seek(offset)
         fh.write(data)
+
+
+def read_bytes_at(path: str | Path, offset: int, size: int) -> bytes:
+    """The ``size`` bytes at ``offset`` of a file, fewer where it ends before. A transient refusal of the open is retried."""
+    with retry_transient(open, path, "rb") as fh:
+        fh.seek(offset)
+        return fh.read(size)
 
 
 def replace_file(src: str | Path, dst: str | Path) -> None:
