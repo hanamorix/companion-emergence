@@ -930,6 +930,7 @@ def test_an_undo_that_cannot_read_the_gap_says_it_is_still_acknowledged(tmp_path
     }
 
 
+@pytest.mark.no_base_failure(reason="main never says the sentence; guards the first version of #985, which said it here too")
 @pytest.mark.parametrize("status", ["acknowledged", "dismissed"])
 def test_a_gap_that_was_not_open_is_not_called_reopened(tmp_path: Path, monkeypatch, status: str) -> None:
     _live_with_a_word_of_her_own(tmp_path)
