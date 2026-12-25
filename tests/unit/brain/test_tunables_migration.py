@@ -257,6 +257,16 @@ def test_an_unreadable_toml_leaves_the_json_unrenamed_and_the_toml_untouched(t, 
     assert legacy.exists() and not _renamed(tmp_path)
 
 
+def test_the_fold_waits_at_a_link_whose_target_is_gone(t, tmp_path, requires_symlinks) -> None:
+    (tmp_path / FILE_NAME).symlink_to(target := tmp_path / "elsewhere.toml")
+    legacy = _write_legacy(tmp_path, {"a.one": 5.0})
+    migrate_legacy_json(tmp_path, complete_registry=True)
+    assert (tmp_path / FILE_NAME).is_symlink() and not target.exists() and legacy.exists()
+    target.write_bytes(b"")
+    migrate_legacy_json(tmp_path, complete_registry=True)
+    assert (tmp_path / FILE_NAME).is_symlink() and read_values(tmp_path)["a.one"] == 5.0 and not legacy.exists()
+
+
 # ---------------------------------------------------------------------------
 # C53 step 5: the bridge discards unregistered keys; the CLI folds all or nothing (N1)
 # ---------------------------------------------------------------------------

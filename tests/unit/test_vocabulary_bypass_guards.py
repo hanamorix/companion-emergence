@@ -103,11 +103,17 @@ def literal_sites(trees: Mapping[str, ast.Module], defining: frozenset[str]) -> 
     for rel, tree in trees.items():
         if rel in defining:
             continue
-        docs = _docstring_nodes(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
-                if _NAME_TOKEN.search(node.value) and not any(c.isspace() for c in node.value):
-                    hits.append((rel, node.lineno))
+        named = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _NAME_TOKEN.search(node.value)
+            and not any(c.isspace() for c in node.value)
+        ]
+        if named:  # the docstrings are looked for only here: a second walk of every file is over the CPU budget
+            docs = _docstring_nodes(tree)
+            hits.extend((rel, node.lineno) for node in named if id(node) not in docs)
     return hits
 
 
@@ -452,8 +458,11 @@ def test_the_registry_and_the_copy_state_are_used_only_by_their_owners() -> None
     sources = _brain_sources()
     vocab_private = _private(top_level_names(trees[VOCABULARY]))
     file_private = _private(top_level_names(trees[VOCABULARY_FILE]))
-    hits = [(rel, n) for rel, n, _name in module_misuse(trees, "vocabulary", _vocabulary_allowed(vocab_private))]
-    hits += [(rel, n) for rel, n, _name in module_misuse(trees, "vocabulary_file", _vocabulary_file_allowed(file_private))]
+    # Each shape module_misuse flags needs the module's name written in the file, so a file without "vocabulary" cannot hit.
+    # Walk only the files that name it: the call then stays within the CPU budget (tests/slow_budget.py).
+    naming = {rel: tree for rel, tree in trees.items() if "vocabulary" in sources[rel]}
+    hits = [(rel, n) for rel, n, _name in module_misuse(naming, "vocabulary", _vocabulary_allowed(vocab_private))]
+    hits += [(rel, n) for rel, n, _name in module_misuse(naming, "vocabulary_file", _vocabulary_file_allowed(file_private))]
     problems = pin_problems(_keyed(sources, hits), PINNED_RESTRICTED_USES)
     assert not problems, (
         "the registry (_REGISTRY, register, replace_entry, _unregister), the copy-following state or a private name of the vocabulary "
