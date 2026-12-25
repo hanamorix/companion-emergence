@@ -1543,7 +1543,8 @@ def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *,
 
 
 #: What the put-back has kept, for as long as this bridge runs: a pass copies no unchanged file again, also at a ``-wal`` that
-#: cannot be moved (#838 8.5, build answer B96). Accepted edge (P4): a restart of the bridge keeps one set more.
+#: cannot be moved (#838 8.5, build answer B96). Accepted edges (P4): a restart of the bridge keeps one set more; the 14 days
+#: of a set count from its folder's last new entry, so after a swap that failed for days it can go soon after the put-back.
 _put_back_aside = _KeptAside()
 
 
