@@ -9,7 +9,6 @@ settle keeps its loose copies.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -39,7 +38,7 @@ from brain.health.daily_copy import ACTIVE_FOLDER, ARCHIVE_FOLDER, run_conversat
 from brain.health.json_io import split_jsonl
 from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import read_fault
-from brain.images import image_blob_sha, media_type_to_ext, sniff_media_type
+from brain.images import compute_sha, image_blob_sha, media_type_to_ext, sniff_media_type
 from brain.ingest.buffer import conversation_file_session
 from brain.utils.damaged_files import link_aside, move_aside
 from brain.utils.file_ops import delete_file, list_dir, read_bytes_stat, stat_path
@@ -133,7 +132,7 @@ def _upload_sha(name: str) -> str | None:
 def _upload_name(data: bytes, listed: str | None, header: str | None) -> str:
     """The name of an upload found again: its content's. The list's or the header's gives its folder and ending when it carries
     that hash; else an image that is known by its first bytes goes to ``images/``, anything else to ``files/``."""
-    sha = hashlib.sha256(data).hexdigest()
+    sha = compute_sha(data)
     for name in (listed, header):
         if name is not None and _upload_sha(name) == sha:
             return name

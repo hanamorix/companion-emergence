@@ -337,7 +337,8 @@ def rebuild_zip(
 
     A member of the old zip is taken over with its check number. One that does not read in the usual way, or that a damaged list
     no longer names, is looked for by ``_look_again`` and taken when its check number and its size are right, under the name
-    ``name_of(data, the list's name for that place, the header's name)`` gives, or not at all when that is None. A name that
+    ``name_of(data, the name of the list's entry for that place when the entry has that check number and size, the header's
+    name)`` gives, or not at all when that is None. A name that
     another member already holds does not count for a second one. A held file or no room raises; so does another fault with an
     error number (one that may pass), unless ``any_fault_is_damage`` (the file could not be read at the last weekly run either),
     where it only loses what it keeps from being read. ``new_bytes(old names)`` is about what ``sources`` will add, for the look
@@ -376,6 +377,7 @@ def rebuild_zip(
         list_damaged = True
     staged = zip_path.with_name(f"{zip_path.name}.next")
     written: dict[str, int] = {}
+    contents: set[tuple[int, int]] = set()  # the check number and size of each member written
     held: dict[str, bool] = {}
     missing: list[zipfile.ZipInfo] = []  # listed, and did not read through the list
     taken: set[int] = set()  # the places whose member is in the new file
@@ -398,6 +400,7 @@ def rebuild_zip(
                 with _as_os_error(staged):
                     _test_member(out, out.getinfo(name))
                 written[name] = zlib.crc32(data)
+                contents.add((written[name], len(data)))
 
             for info in infos:
                 if should_stop():
@@ -409,7 +412,8 @@ def rebuild_zip(
                     unless_damage(exc)
                     missing.append(info)
                     continue
-                put(info.filename, data)
+                if info.filename not in written:  # a damaged list can name one member twice
+                    put(info.filename, data)
                 taken.add(info.header_offset)
             list_partial = list_damaged
             # A list that opens while no member reads through it is damaged too (one wrong byte in the end record).
@@ -417,7 +421,6 @@ def rebuild_zip(
             if not (list_damaged or missing):
                 return None
             listed_names = {info.filename for info in infos}
-            read_at = set(taken)  # the places of the members that read through the list
             with attempt(partial(open_read, zip_path)) or io.BytesIO() as fh:
                 size = 0 if found is None else found.size
                 for place, data, entry, header_name in _look_again(fh, size, missing, list_partial, taken, attempt):
@@ -425,7 +428,10 @@ def rebuild_zip(
                         return stopped
                     if data is None:
                         continue
-                    listed_name = None if entry is None else entry.filename
+                    listed_name = None
+                    # An entry names the member found at its place only when it describes it: a damaged place can be another's.
+                    if entry is not None and (entry.CRC, entry.file_size) == (zlib.crc32(data), len(data)):
+                        listed_name = entry.filename
                     name = name_of(data, None if listed_name in written else listed_name, header_name)
                     if name is None or name in written:  # of two for one name, the first: the list's come first
                         continue
@@ -443,8 +449,8 @@ def rebuild_zip(
                         renamed.append((listed_name, header_name, name))
             lost = {
                 info.filename: info.file_size
-                for info in missing
-                if info.header_offset not in taken - read_at and info.filename not in written
+                for info in missing  # by what came back, not by place
+                if info.filename not in written and (info.CRC, info.file_size) not in contents
             }
             for name, read in sources:
                 if should_stop():

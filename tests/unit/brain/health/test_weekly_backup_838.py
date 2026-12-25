@@ -11,6 +11,7 @@ import json
 import os
 import random
 import shutil
+import struct
 import zipfile
 from pathlib import Path
 
@@ -621,6 +622,36 @@ def test_every_whole_member_of_a_damaged_zip_is_in_the_new_one(persona: Path, ha
 
 
 @pytest.mark.parametrize(
+    "damage", ["every-place-up", "every-place-down", "two-places-swapped", "one-place-moved-over-an-entry", "a-name-listed-twice"]
+)
+def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Path, damage: str) -> None:
+    """A damaged place in the list can be another member's header: each keeps its own name, and all come back."""
+    members = _app_members("conversations")
+    target = _zip_of(persona, "conversations", members)
+    infos, entries, end = _places(target)
+    places = [struct.pack("<L", info.header_offset) for info in infos]
+    if damage.startswith("every-place"):  # the end record's list place, off by one member's length: all places shift with it
+        step = infos[1].header_offset if damage.endswith("down") else -infos[1].header_offset
+        list_place = _central_start(target)
+        _poke(target, end + 16, struct.pack("<L", list_place + step))
+    elif damage == "two-places-swapped":
+        _poke(target, entries[0] + 42, places[1])
+        _poke(target, entries[1] + 42, places[0])
+    elif damage == "one-place-moved-over-an-entry":  # the first entry points at the second member and hides its entry
+        _poke(target, entries[0] + 42, places[1])
+        _poke(target, entries[0] + 32, struct.pack("<H", entries[2] - entries[1]))
+    else:
+        _rename(target, SECOND, FIRST, in_header=False)
+    added = _one_more(persona, "conversations")
+
+    run_weekly_backups(persona)
+
+    assert _members(persona, "conversations.zip") == members | added
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert "no member that could be named is lost" in row["detail"], row["detail"]
+
+
+@pytest.mark.parametrize(
     ("damaged", "said", "not_said"),
     [
         ("list-signature", ["its list of members was damaged", "header: 3", "only the header gives", "others can be missing"], []),
@@ -884,6 +915,12 @@ def _random_damage(persona: Path, half: str, rounds: int) -> None:
 
         new = _readable(target)
         assert set(new.values()) <= set(members.values()), turn
+        listed_names = {entry[0] for entry in entries}
+        for name, content in new.items():
+            original = next(sound_name for sound_name, data in members.items() if data == content)
+            header, data, _size = spans[original]
+            # Another name only from a damaged header, or from an entry's damaged name; never one an entry has for another.
+            assert name == original or damaged[header:data] != sound[header:data] or name in listed_names - set(members), turn
         for name, (header, data, size) in spans.items():
             whole_data = damaged[data : data + size] == sound[data : data + size]
             if whole_data and (damaged[header:data] == sound[header:data] or _entry_of(listed[name]) in entries):
