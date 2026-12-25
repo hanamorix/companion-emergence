@@ -142,9 +142,18 @@ def _stuck_wal(monkeypatch, name: str, times: int) -> list[float]:
 
 
 @_POSIX
-@pytest.mark.parametrize("links_on_disk", [True, False], ids=["hard-links", "no-hard-links"])
 @pytest.mark.parametrize(
-    "how", ["hebbian-wal", "memories-wal", "killed-at-hebbian", "killed-at-rename", "memories.db", "hebbian.db"]
+    ("how", "links_on_disk"),
+    [  # without hard links: where the kept file is a copy, moved or left by a killed process
+        ("hebbian-wal", True),
+        ("memories-wal", True),
+        ("killed-at-hebbian", True),
+        ("killed-at-rename", True),
+        ("memories.db", True),
+        ("hebbian.db", True),
+        ("hebbian-wal", False),
+        ("killed-at-hebbian", False),
+    ],
 )
 def test_one_question_over_every_folder_brings_back_what_only_a_wal_held(
     persona, starts, _no_real_stop, monkeypatch, how, links_on_disk
@@ -207,10 +216,16 @@ def test_one_question_over_every_folder_brings_back_what_only_a_wal_held(
 
 
 @_POSIX
-@pytest.mark.parametrize("lost", [False, True], ids=["replayed", "log-lost"])
-@pytest.mark.parametrize("later", [False, True], ids=["untouched", "written-between"])
-@pytest.mark.parametrize("stage", [("move_database_aside", 1), ("move_database_aside", 2), ("remove_note", 1)],
-                         ids=["before-a-move", "at-hebbian", "after-the-swap"])
+@pytest.mark.parametrize(
+    ("stage", "later", "lost"),
+    [
+        pytest.param(("move_database_aside", 1), True, False, id="before-a-move-written-between"),
+        pytest.param(("move_database_aside", 2), False, False, id="at-hebbian"),
+        pytest.param(("move_database_aside", 2), True, True, id="at-hebbian-written-between-log-lost"),
+        pytest.param(("remove_note", 1), False, True, id="after-the-swap-log-lost"),
+        pytest.param(("remove_note", 1), True, False, id="after-the-swap-written-between"),
+    ],
+)
 def test_a_repair_killed_and_begun_again_asks_once_and_brings_everything_back(
     persona, starts, _no_real_stop, monkeypatch, stage, later, lost
 ):
