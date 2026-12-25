@@ -46,18 +46,22 @@ GARBAGE = b"not a database " * 400
 
 
 def _program_with_recover() -> str | None:
-    """The machine's ``sqlite3`` when its ``.recover`` runs; macOS's own is built without it."""
-    found = shutil.which("sqlite3")
-    if found is None:
-        return None
-    done = subprocess.run(
-        [found, ":memory:", ".recover"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False
-    )
-    return found if done.returncode == 0 else None
+    """The first ``sqlite3`` on PATH whose ``.recover`` runs. The very first may be built without it: on GitHub's macOS it
+    is the Android SDK's, ahead of the system's."""
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        found = shutil.which("sqlite3", path=folder)
+        if found is None:
+            continue
+        done = subprocess.run(
+            [found, ":memory:", ".recover"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False
+        )
+        if done.returncode == 0:
+            return found
+    return None
 
 
 SQLITE3 = _program_with_recover()
-_HAS_PROGRAM = pytest.mark.skipif(SQLITE3 is None, reason="no sqlite3 program with .recover on this machine")
+_HAS_PROGRAM = pytest.mark.skipif(SQLITE3 is None, reason="no sqlite3 program with .recover on PATH")
 READINGS = [pytest.param("program", marks=_HAS_PROGRAM), "python"]
 
 
