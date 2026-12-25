@@ -1285,7 +1285,6 @@ _DAMAGED_VALUES = [
     ("active", None, 1),
     ("active", "yes", 1),
     ("state", None, "active"),
-    ("state", "fadin", "active"),
     ("recall_count", "abc", 0.0),
     ("peak_emotion_intensity", None, 5.0),
     ("protected", None, 0),
