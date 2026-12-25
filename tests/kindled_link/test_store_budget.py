@@ -47,3 +47,14 @@ def test_debit_refills_to_now_before_subtracting(tmp_path):
     later = now + timedelta(days=1)  # refilled to 0.5
     s.debit_disclosure_budget("kid_a", 0.2, later)  # 0.5 - 0.2 = 0.3
     assert abs(s.get_disclosure_budget("kid_a", later) - 0.3) < 1e-9
+
+
+def test_a_debit_from_a_clock_that_ran_ahead_refills_from_the_first_look(tmp_path):
+    """#1007: it stayed empty until the stored date came, and an empty budget holds every message."""
+    s = _store(tmp_path)
+    now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
+    s.debit_disclosure_budget("kid_a", 1.0, now + timedelta(days=365))
+    assert s.get_disclosure_budget("kid_a", now) == 0.0
+    s.close()
+    s = _store(tmp_path)  # it is stored, so it holds after a restart too
+    assert abs(s.get_disclosure_budget("kid_a", now + timedelta(days=1)) - 0.5) < 1e-9

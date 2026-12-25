@@ -50,3 +50,12 @@ def test_peer_emotion_window_decays(tmp_path):
     # after a full window the accumulator has fully decayed
     later = now + timedelta(hours=dev_constants.KINDLED_LINK_PEER_EMOTION_WINDOW_HOURS)
     assert s.get_peer_emotion_accumulated("kid_a", later) == 0.0
+
+
+def test_a_feeling_from_a_clock_that_ran_ahead_fades_from_the_first_look(tmp_path):
+    """#1007: it counted in full until the stored date came, so the peer could move nothing in her."""
+    s = KindledLinkStore(tmp_path / "k.db")
+    now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
+    s.add_peer_emotion("kid_a", 0.6, now + timedelta(days=365))
+    assert s.get_peer_emotion_accumulated("kid_a", now) == 0.6
+    assert abs(s.get_peer_emotion_accumulated("kid_a", now + timedelta(hours=12)) - 0.3) < 1e-9
