@@ -19,7 +19,12 @@ from brain.initiate.reflection import demote_to_draft_space, parse_structured_re
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import AuditRow, SemanticContext
 from brain.initiate.voice_reflection import run_voice_reflection_tick
+from brain.maker.maker import parse_making
+from brain.maker.persist import persist_making
 from brain.memory.store import MemoryStore
+from brain.notes.compose import parse_note
+from brain.notes.write import commit_note
+from brain.works.store import WorksStore
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run
 
 HALF = "\ud83d"
@@ -96,3 +101,23 @@ def test_an_idea_she_holds_back_reaches_her_drafts(persona: Path) -> None:
     [candidate] = read_candidates(persona)
     demote_to_draft_space(persona, candidate=candidate, decision=decision, now=NOON)
     assert 'd_reason: "not now ?"' in (persona / "draft_space.md").read_text(encoding="utf-8")
+
+
+def test_a_note_reaches_the_folder(persona: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
+    folder = tmp_path_factory.mktemp("notes")
+    note = parse_note(json.dumps({"subject": f"the sea {HALF}", "body": f"I dreamt of it {HALF}"}))
+    path = commit_note(persona, folder, note, now=NOON)
+    assert path is not None and "I dreamt of it ?" in Path(path).read_text(encoding="utf-8")
+
+
+def test_a_making_is_kept(persona: Path) -> None:
+    answer = {
+        "type": "poem", "title": f"sea {HALF}", "content": f"waves {HALF}",
+        "disposition": "private", "private_reason": f"mine {HALF}",
+    }
+    works = WorksStore(persona / "works.db")
+    try:
+        work = works.get(persist_making(persona, works, parse_making(json.dumps(answer)), charge_sources=[], now=NOON))
+    finally:
+        works.close()
+    assert work is not None and (work.title, work.private_reason) == ("sea ?", "mine ?")
