@@ -89,11 +89,10 @@ class UserPresence:
 def _ignore_streak_from_rows(rows: list[dict]) -> int:
     """Count consecutive unanswered/dismissed proactive sends, most recent
     first, stopping at the first replied_explicit/acknowledged_unclear row.
+    A dismissed voice edit is passed over: the user answered it (#925).
 
-    Extracted verbatim from what `_compute_ignore_streak` has always done —
-    byte-identical walk, operating on plain dicts (matching what
-    read_jsonl/read_jsonl_tail produce). Shared,
-    unchanged, between `_compute_ignore_streak`'s full-file oracle and
+    Operates on plain dicts (matching what
+    read_jsonl/read_jsonl_tail produce). Shared between `_compute_ignore_streak`'s full-file oracle and
     `_compute_ignore_streak_bounded`'s bounded production path so exact
     parity holds by construction, not by re-derivation.
     """
@@ -104,6 +103,8 @@ def _ignore_streak_from_rows(rows: list[dict]) -> int:
         if row.get("decision") not in _SEND_DECISIONS:
             continue
         state = (row.get("delivery") or {}).get("current_state", "")
+        if row.get("kind") == "voice_edit_proposal" and state == "dismissed":
+            continue
         if state in _STREAK_STATES:
             streak += 1
         elif state in _RESET_STATES:
@@ -334,6 +335,8 @@ def _read_valid_reply_lags(persona_dir: Path) -> list[float]:
     lags: list[float] = []
     for row in iter_jsonl(audit_path, recover=Recovery.RAISE):
         if row.get("decision") not in _SEND_DECISIONS:
+            continue
+        if row.get("kind") == "voice_edit_proposal":  # as in update_audit_state (#925)
             continue
         delivery = row.get("delivery") or {}
         if delivery.get("current_state") != "replied_explicit":
