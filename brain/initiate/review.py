@@ -250,10 +250,12 @@ def _process_one_candidate(
         # goes on to the central pass, which runs the job again instead of recording it as done (#1014).
         raise
     except Exception as exc:
-        # The call that finds out fails instead of being refused; it is "not now" all the same.
+        # The call that finds out fails instead of being refused; it is "not now" all the same. Only a login the provider
+        # has marked expired counts, not the error text: the central pass waits for the next login check on that mark
+        # alone, and without it would run the job again every minute.
         if cli_throttle.shutdown_requested():
             raise cli_throttle.ShutdownDeferred("bridge is stopping") from exc
-        if provider_auth.is_auth_failure(str(exc)):
+        if provider_auth.login_expired():
             raise provider_auth.ProviderAuthDeferred("provider auth expired — deferred") from exc
         logger.exception("initiate composition failed for candidate %s", candidate.candidate_id)
         row = AuditRow(
