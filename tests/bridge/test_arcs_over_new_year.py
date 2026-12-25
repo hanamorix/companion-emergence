@@ -20,8 +20,7 @@ class _Bus:
         pass
 
 
-@pytest.mark.parametrize("read_before", [True, False])
-def test_a_soul_moment_of_new_years_eve_opens_one_arc(tmp_path: Path, read_before: bool) -> None:
+def _arcs_over_new_year(tmp_path: Path, *, read_before: bool) -> list[str]:
     persist(FeltTimeState(lived_age_hours=100.0, last_tick_ts="2025-12-31T20:00:00+00:00"), tmp_path)
     save_state(tmp_path, ArcsState(last_pass_ts_iso="2025-12-31T20:00:00+00:00", anchor_cursor_iso="2025-12-31T20:00:00+00:00"))
     append_jsonl(tmp_path / "soul_audit.jsonl", {
@@ -34,4 +33,13 @@ def test_a_soul_moment_of_new_years_eve_opens_one_arc(tmp_path: Path, read_befor
     assert (tmp_path / "soul_audit.2025.jsonl.gz").exists()
     _arcs_pass(tmp_path)
     _arcs_pass(tmp_path)
-    assert [a.title for a in _open(tmp_path)] == ["a promise kept"]
+    return [a.title for a in _open(tmp_path)]
+
+
+def test_a_soul_moment_the_rotation_moved_first_still_opens_its_arc(tmp_path: Path) -> None:
+    assert _arcs_over_new_year(tmp_path, read_before=False) == ["a promise kept"]
+
+
+@pytest.mark.no_base_failure(reason="guards the archive read of #954: a moment read before the rotation opens no second arc")
+def test_a_soul_moment_read_before_the_rotation_opens_no_second_arc(tmp_path: Path) -> None:
+    assert _arcs_over_new_year(tmp_path, read_before=True) == ["a promise kept"]
