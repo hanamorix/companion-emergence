@@ -12,20 +12,25 @@ the window in which a per-turn store construction could stall behind a
 concurrent writer (O16).
 
 This module runs the check explicitly, at most once per process per resolved
-database path, classifies the result, rebuilds the FTS index only on real
-corruption, logs every non-`healthy` result and writes a row for a rebuild
-(#838 spec 6.1). The shared open calls it at a process's first open of
+database path, classifies the result, makes the FTS index anew only on real
+damage, logs what it finds wrong and writes a row for an index made anew
+(#838 spec 6.1, B76). The shared open calls it at a process's first open of
 `memories.db`, before the integrity check, in every process (#838 spec 8.7;
 whether it stays in every process is settled by the pre-ship measurement
-A-56).
+A-56). The one other time it runs is after a failed save of a new memory
+(`MemoryStore._mend_search_index`, on the store's own connection).
+
+The damage looked for: a statement of the index or of its triggers that is not
+the app's, FTS5's own check at rank 1, a count of indexed texts that differs,
+and an index that has lost where its words are.
 
 This module decides what a result means (classify, once-per-process, log, end
 the transaction). The SQL that opens the connection and writes (the
-integrity-check, the schema-and-backfill) lives in `MemoryStore`
+checks, the mend, the schema-and-backfill) lives in `MemoryStore`
 (`connect_for_fts_health`, `fts_*`): the store is the only writer of
 memories.db, and `tests/unit/test_memories_db_single_writer.py` keeps it so.
-The rebuild statement itself is `sqlite_open.rebuild_search_index`, which the
-mend of a failed integrity check uses too.
+What any search index takes (the comparison of statements, the drop) is in
+`sqlite_open`.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ from brain.health.anomaly import BrainAnomaly
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.report import report_anomaly, report_io_fault
 from brain.memory.store import MemoryStore
+from brain.utils.sqlite_open import is_lock_error, search_index_lost_its_words
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +56,9 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _checked_paths: set[Path] = set()
 
-# Outcomes that trigger a rebuild attempt (S60): real corruption or a stale
+# Outcomes that have the index made anew (S60, B76): real damage or a stale
 # index, never a lock timeout.
-_REBUILD_ON = {"damaged", "malformed", "count_mismatch"}
+_REBUILD_ON = {"damaged", "malformed", "count_mismatch", "changed_statement", "no_index_words"}
 
 
 def _classify_error_message(msg: str) -> str:
@@ -141,8 +147,16 @@ def _create_and_backfill_fts(conn: sqlite3.Connection) -> tuple[str, str | None]
 
 
 def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
-    """Run the FTS5 integrity-check in its own short transaction and
-    classify the outcome (S60). Ends the transaction on every branch."""
+    """Compare the index's statements, run the FTS5 integrity-check in its own
+    short transaction, and classify the outcome (S60). Ends the transaction on
+    every branch."""
+    # before the integrity-check, which raises a plain SQL error over a changed column name
+    try:
+        as_made = MemoryStore.fts_is_the_app_s(conn)
+    except DATABASE_FAULTS as exc:
+        return _classify_error(exc), str(exc)
+    if not as_made:
+        return "changed_statement", None
     try:
         MemoryStore.fts_integrity_check(conn)
     except DATABASE_FAULTS as exc:
@@ -187,8 +201,8 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     # table's own row count (`_docsize`, not the external-content FTS table
     # itself — see the retired `_boot_fts_backstop` docstring for why).
     try:
-        mem_rows = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-        fts_rows = conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0]
+        mem_rows, fts_rows = MemoryStore.fts_row_counts(conn)
+        no_words = search_index_lost_its_words(conn, "memories_fts")
     except DATABASE_FAULTS as exc:
         _end_txn(conn)
         msg = str(exc)
@@ -197,16 +211,15 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     _end_txn(conn)
     if mem_rows != fts_rows:
         return "count_mismatch", None
-    return "healthy", None
+    return ("no_index_words" if no_words else "healthy"), None
 
 
 def run_fts_health_check_once(db_path: str | Path) -> None:
     """Run the FTS5 health check against `db_path` at most once per process.
 
     A second (or 21st) call for the same resolved path in this process is a
-    no-op. Rebuilds the index only on `damaged`/`malformed`/`count_mismatch`;
-    a `could_not_check` (lock timeout) is retried at the next process start,
-    not later in this one (S60) — the once-per-process flag is set here
+    no-op. A `could_not_check` (lock timeout) is retried at the next process
+    start, not later in this one (S60) — the once-per-process flag is set here
     regardless of outcome.
     """
     resolved = Path(db_path).resolve()
@@ -218,23 +231,36 @@ def run_fts_health_check_once(db_path: str | Path) -> None:
     # the path as given, so that this open and the store's report under one key through a linked folder
     conn = MemoryStore.connect_for_fts_health(db_path)
     try:
-        result, error = _classify_and_run(conn)
-        if result in ("healthy", "no_schema"):
-            return
-        logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
-        if result not in _REBUILD_ON:
-            return  # nothing was found wrong: a held database, or the index backfilled for an older persona
-        try:
-            MemoryStore.fts_rebuild(conn)
-            _end_txn(conn)
-        except DATABASE_FAULTS as exc:
-            _end_txn(conn)
-            logger.warning("memories_fts check of %s: %s (%s)", resolved, "rebuild_failed", exc)
-            report_io_fault(resolved.parent, resolved, RuntimeError(f"the search index could not be rebuilt: {exc}"))
-        else:
-            _report_rebuilt(resolved, result)
+        check_and_mend_search_index(conn, db_path)
     finally:
         conn.close()
+
+
+def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool:
+    """Check the search index on `conn`, which holds no open transaction, and make it anew when it is damaged. True when the
+    index was mended (or made for an older persona), so that a save which failed over it is worth making again."""
+    resolved = Path(db_path).resolve()
+    result, error = _classify_and_run(conn)
+    if result in ("healthy", "no_schema"):
+        return False
+    # Memories without a single word read as an index that has lost its words: nothing is said until the mend shows which.
+    if result != "no_index_words":
+        logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
+    if result not in _REBUILD_ON:
+        return result == "fts_missing_backfilled"  # else a held database: nothing was found wrong
+    try:
+        MemoryStore.fts_remake(conn)
+    except DATABASE_FAULTS as exc:
+        logger.warning("memories_fts check of %s: %s (%s)", resolved, "rebuild_failed", exc)
+        if not is_lock_error(exc):  # a held database is a lock and no damage
+            report_io_fault(resolved.parent, resolved, RuntimeError(f"the search index could not be rebuilt: {exc}"))
+        return False
+    if result == "no_index_words":
+        if search_index_lost_its_words(conn, "memories_fts"):
+            return False
+        logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
+    _report_rebuilt(resolved, result)
+    return True
 
 
 def _report_rebuilt(db_path: Path, result: str) -> None:

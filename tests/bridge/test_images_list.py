@@ -295,7 +295,8 @@ class TestServeImage:
         persona_dir.mkdir()
         sha, ext = _write_real_image(persona_dir, "png")
         blob = persona_dir / "images" / f"{sha}.{ext}"
-        damaged = blob.read_bytes()[:-1] + b"\x00"
+        good = blob.read_bytes()
+        damaged = good[:-1] + bytes([good[-1] ^ 0xFF])  # the last byte is random: flip it, a fixed value may equal it
         blob.write_bytes(damaged)
         on_a_loop: list[bool] = []
         real = images.read_image_bytes
