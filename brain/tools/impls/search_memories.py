@@ -88,12 +88,33 @@ def _keyword_words(query: str, persona_dir: Path | None) -> frozenset[str]:
     return frozenset(kept) | {word for name in names for word in name.split()}
 
 
+def carrying_ids(store: MemoryStore, persona_dir: Path, emotion: str) -> frozenset[str]:
+    """The active memories that carry ``emotion``: the set an emotion-filtered search runs over (#343).
+
+    Names only: a stored emotion whose value is not finite still names the emotion the memory carries. Both sides are
+    compared in their tidied form (``canonical_name``). The matching spellings are then checked against her vocabulary in
+    ONE batch; a name it discards does not count. Only the matching spellings are sent, because the check can add a
+    name to her vocabulary and a search is no reason to add every name her memories hold.
+    """
+    from brain.emotion import vocabulary_access
+
+    key = canonical_name(emotion)
+    matching: dict[str, list[str]] = {}
+    for memory_id, names in store.active_emotion_names().items():
+        spellings = [name for name in names if canonical_name(name) == key]
+        if spellings:
+            matching[memory_id] = spellings
+    used = vocabulary_access.names_used(persona_dir, sorted({name for names in matching.values() for name in names}))
+    return frozenset(mid for mid, names in matching.items() if any(used.get(name) is not None for name in names))
+
+
 def _keyword_candidates(
     store: MemoryStore,
     hebbian: HebbianMatrix,
     query: str,
     *,
     exclude: frozenset[str],
+    only_ids: frozenset[str] | None = None,
     persona_dir: Path | None = None,
     started: float | None = None,
 ) -> list[Memory]:
@@ -120,14 +141,16 @@ def _keyword_candidates(
     ``started`` (name-recall fix S145, S155, S157): the budget clock reading at
     the top of the tool call; the name query's continuation walk runs under the
     per-message recall time budget from it (`rank_name_hits`).
+
+    ``only_ids`` (#343): both queries search only these memories (the emotion filter); None is every memory.
     """
     ranked = rank_memories(
-        store, hebbian, query, limit=CANDIDATE_POOL, exclude_ids=exclude, genuine_first=True
+        store, hebbian, query, limit=CANDIDATE_POOL, exclude_ids=exclude, genuine_first=True, only_ids=only_ids
     )
     general = [m for m, _ in ranked]
     names = names_in(persona_dir, query)
     name_ranked = rank_name_hits(
-        store, hebbian, names, limit=CANDIDATE_POOL, exclude_ids=exclude, started=started
+        store, hebbian, names, limit=CANDIDATE_POOL, exclude_ids=exclude, started=started, only_ids=only_ids
     )
     # The monologue family follows every genuine hit (spec §4, S16, criterion 8:
     # "in passive recall and the tool"); a separate rule from the words searched.
@@ -141,14 +164,15 @@ def _lexical_candidates(
     *,
     limit: int,
     exclude: frozenset[str],
+    only_ids: frozenset[str] | None = None,
     persona_dir: Path | None = None,
     started: float | None = None,
 ) -> list[Memory]:
     """``mode="lexical"``: today's keyword ranker plus the name query (R5, S99),
-    the first ``limit`` results. Shares the emotion-boost/formatting tail below
-    with the semantic mode."""
+    the first ``limit`` results. Shares the formatting tail below with the
+    semantic mode."""
     hits = _keyword_candidates(
-        store, hebbian, query, exclude=exclude, persona_dir=persona_dir, started=started
+        store, hebbian, query, exclude=exclude, only_ids=only_ids, persona_dir=persona_dir, started=started
     )
     return hits[:limit]
 
@@ -170,6 +194,7 @@ def _semantic_top_k(
     *,
     limit: int,
     exclude: frozenset[str],
+    only_ids: frozenset[str] | None = None,
 ) -> _SemanticTopK | None:
     """Top-K semantically matched memories for an ACTIVE search call.
 
@@ -180,7 +205,8 @@ def _semantic_top_k(
     process-cached embedding provider, cosines each against every active
     memory that already has a cached vector under the current model_id (never
     triggers a new embed for an uncached memory, the warm-up contract passive
-    recall uses; ``exclude`` ids are removed first), cuts each paragraph's
+    recall uses; ``exclude`` ids are removed first, and with ``only_ids``, the
+    emotion filter's set, #343, only those are kept), cuts each paragraph's
     pool to the top 50 genuine plus the family in its plain top 50 (spec §4
     S77), merges the cuts (a memory goes to the paragraph with its best
     cosine) and scores each paragraph with ``semantic_recall.rank_and_gate``
@@ -209,8 +235,8 @@ def _semantic_top_k(
     S86), each result gated by its own scale's floor only, each paragraph's
     best genuine memory guaranteed a slot within ``limit`` (S33, S55, S64).
     That order is what the default ``order="relevance"`` returns;
-    ``order="age"`` still re-sorts the matched set by date (and ``emotion``
-    still boosts) in ``search_memories``' unchanged tail (plan P-21), so a
+    ``order="age"`` still re-sorts the matched set by date in
+    ``search_memories``' unchanged tail (plan P-21), so a
     newer monologue-family memory can precede an older genuine one there by
     the caller's own request.
 
@@ -241,6 +267,7 @@ def _semantic_top_k(
             query,
             keyword_words=_keyword_words(query, persona_dir),
             exclude=exclude,
+            only_ids=only_ids,
             log_calibration=False,
         )
         if search is None:
@@ -338,8 +365,12 @@ def search_memories(
     ``exclude_ids`` (already-surfaced + explicitly-rejected ids) are dropped
     before that top-k, so the model can fetch the next tranche.
 
-    If emotion is provided, memories whose emotions dict contains that emotion
-    key are boosted to the front of the result list. Cap at limit.
+    ``emotion`` is a filter (#343): the memories that carry it are found first
+    (``carrying_ids``) and the whole call, both modes and the name query, searches
+    only those, before any pool is cut, so a carrying memory is found however many
+    better matches do not carry it and nothing else is ever returned. When no
+    memory that carries it matches, the result is empty. An ``emotion`` with no
+    letters or digits is no filter.
 
     Retrieval is **bump-free** in both modes: surfacing does not touch
     ``recall_count`` (only opening a memory in full does, through ``open_memory``:
@@ -364,7 +395,8 @@ def search_memories(
         resolved_order — the ordering actually applied ("relevance" or
                           "age" — any non-"age" requested value, including
                           an invalid/garbage one, is reported as "relevance")
-        emotion_filter — the emotion filter (or None)
+        emotion_filter — the emotion the results were filtered by, as asked
+                          (None when no filter was applied)
         count          — number of results returned
         memories       — list of snippet-result dicts (``snippet: true`` + id)
     """
@@ -372,6 +404,7 @@ def search_memories(
     # for the name query's continuation is measured from here.
     started = keyword_budget.now()
     exclude = frozenset(exclude_ids or ())
+    only_ids = carrying_ids(store, persona_dir, emotion) if emotion and canonical_name(emotion) else None
 
     # #231 Fix 3 (owner ruling — resolved_mode must never lie): normalize
     # the requested mode up front rather than echoing it verbatim. Any value
@@ -394,7 +427,7 @@ def search_memories(
     requested_lexical = resolved_mode == "lexical"
     candidates: list[Memory] | None = None
     if resolved_mode == "semantic":
-        semantic = _semantic_top_k(store, persona_dir, query, limit=fetch_limit, exclude=exclude)
+        semantic = _semantic_top_k(store, persona_dir, query, limit=fetch_limit, exclude=exclude, only_ids=only_ids)
         if semantic is None:
             resolved_mode = "lexical"
         else:
@@ -404,7 +437,7 @@ def search_memories(
             # reported mode stays "semantic": at least one semantic result
             # contributed.
             keyword = _keyword_candidates(
-                store, hebbian, query, exclude=exclude, persona_dir=persona_dir, started=started
+                store, hebbian, query, exclude=exclude, only_ids=only_ids, persona_dir=persona_dir, started=started
             )
             # Spec §4, S97/S98: the six result groups in the dev-constants
             # order, each paragraph's guaranteed slot kept first.
@@ -419,6 +452,7 @@ def search_memories(
                 query,
                 limit=fetch_limit,
                 exclude=exclude,
+                only_ids=only_ids,
                 persona_dir=persona_dir,
                 started=started,
             )
@@ -434,36 +468,14 @@ def search_memories(
     if resolved_order == "age":
         candidates = sorted(candidates, key=lambda m: m.created_at, reverse=True)
 
-    if emotion is not None:
-        emotion_lower = emotion.lower().strip()
-        # Partition: emotion-matching memories first, then the rest.
-        # Use id-set membership (O(n)) rather than object identity (O(n²)).
-        emotion_key = canonical_name(emotion_lower)
-        # Names only: a stored emotion whose value is not finite still names the emotion the memory carries. The names are checked
-        # against her vocabulary in ONE batch for all the candidates (spec section 6); a name it discards does not count.
-        from brain.emotion import vocabulary_access
-
-        names_of = {m.id: MemoryStore.stored_emotion_names(m) for m in candidates}
-        used = vocabulary_access.names_used(persona_dir, [n for names in names_of.values() for n in names])
-        boosted = [
-            m
-            for m in candidates
-            if emotion_key in {canonical_name(s) for n in names_of[m.id] if (s := used.get(n)) is not None}
-        ]
-        boosted_ids = {m.id for m in boosted}
-        rest = [m for m in candidates if m.id not in boosted_ids]
-        ordered = boosted + rest
-    else:
-        ordered = candidates
-
-    _reinforce_corecall(hebbian, ordered[: _CORECALL_FANOUT + 1])
-    results = [_snippet_result(m, persona_dir) for m in ordered[:limit]]
+    _reinforce_corecall(hebbian, candidates[: _CORECALL_FANOUT + 1])
+    results = [_snippet_result(m, persona_dir) for m in candidates[:limit]]
 
     return {
         "query": query,
         "mode": resolved_mode,
         "resolved_order": resolved_order,
-        "emotion_filter": emotion,
+        "emotion_filter": emotion if only_ids is not None else None,
         "count": len(results),
         "memories": results,
     }
