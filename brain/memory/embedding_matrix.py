@@ -89,7 +89,7 @@ from pathlib import Path
 import numpy as np
 
 from brain import dev_constants
-from brain.utils.sqlite_open import look_before_connect
+from brain.utils.sqlite_open import PrivateTextConnection, look_before_connect
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +275,7 @@ class EmbeddingMatrix:
             f"{Path(self._db_path).absolute().as_uri()}?mode=ro",
             uri=True,
             timeout=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S,
+            factory=PrivateTextConnection,
         )
         try:
             # Mirror MemoryStore's busy_timeout (WAL is already on the DB)

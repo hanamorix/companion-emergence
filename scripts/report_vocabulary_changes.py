@@ -400,20 +400,26 @@ def report(
 # ------------------------------------------------------------------------------------------------
 
 
+_STOPS = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]  # Windows has no SIGHUP
+
+
+def _ignore_stops() -> None:
+    for signum in _STOPS:
+        signal.signal(signum, signal.SIG_IGN)
+
+
 @contextmanager
 def _stops_as_exit() -> Iterator[None]:
     """A request to stop (Ctrl-C, SIGTERM; SIGHUP where there is one) exits through the `finally` blocks, so the copy is
     removed; after the first, further ones are ignored until the handlers are restored."""
 
     def stop(signum: int, _frame: object) -> None:
-        for other in wanted:
-            signal.signal(other, signal.SIG_IGN)
+        _ignore_stops()
         if signum == signal.SIGINT:
             raise KeyboardInterrupt
         raise SystemExit(128 + signum)
 
-    wanted = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]  # Windows has no SIGHUP
-    previous = {s: signal.signal(s, stop) for s in wanted}
+    previous = {s: signal.signal(s, stop) for s in _STOPS}
     try:
         yield
     finally:
@@ -478,18 +484,21 @@ def run(source: Path, *, shapes: bool) -> list[str]:
             out += ["", "## Warnings the app's code logged", *[f"- {line}" for line in capture.lines]]
         return out
     finally:
-        if home is None:
-            del os.environ["KINDLED_HOME"]
-        else:
-            os.environ["KINDLED_HOME"] = home
-        vocabulary_file.reload_entries(vocabulary_file.default_vocabulary())
-        logger.removeHandler(capture)
-        logger.propagate = propagate
         try:
-            shutil.rmtree(scratch)
-        except OSError as exc:
-            where = "a report-vocabulary-* folder in your temporary directory" if shapes else f"{scratch}: {exc}"
-            print(f"{PROG}: remove the private copy by hand, {where}", file=sys.stderr)
+            _ignore_stops()  # first: a stop further down would skip removing the copy
+        finally:  # a stop that came in before that ignores the next ones itself, so nothing interrupts this part
+            if home is None:
+                del os.environ["KINDLED_HOME"]
+            else:
+                os.environ["KINDLED_HOME"] = home
+            vocabulary_file.reload_entries(vocabulary_file.default_vocabulary())
+            logger.removeHandler(capture)
+            logger.propagate = propagate
+            try:
+                shutil.rmtree(scratch)
+            except OSError as exc:
+                where = "a report-vocabulary-* folder in your temporary directory" if shapes else f"{scratch}: {exc}"
+                print(f"{PROG}: remove the private copy by hand, {where}", file=sys.stderr)
 
 
 class _Parser(argparse.ArgumentParser):

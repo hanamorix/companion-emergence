@@ -117,6 +117,7 @@ def update_audit_state(
                     found = True
                     if (
                         row.decision in _SEND_DECISIONS
+                        and row.kind != "voice_edit_proposal"  # #925: accepting an edit is no conversational reply
                         and new_state == "replied_explicit"
                         and old_state != "replied_explicit"
                     ):

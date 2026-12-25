@@ -2624,6 +2624,7 @@ def build_app(
             applied_edit,
             proposed_texts,
             why_not_applicable,
+            why_not_open,
         )
         from brain.persona_config import PersonaConfig
         from brain.pronouns import resolve
@@ -2664,6 +2665,11 @@ def build_app(
             if user_modified and with_edits != applied.new_text:
                 raise HTTPException(status_code=409, detail=APPLIED_WITH_OTHER_TEXT)
             return {"ok": True, "applied": applied.new_text, "user_modified": applied.user_modified}
+
+        # #926: a "no" stands, and nobody can agree to an edit they never saw.
+        closed = why_not_open(matched)
+        if closed is not None:
+            raise HTTPException(status_code=409, detail=closed)
 
         old_text, proposed_new_text = proposed_texts(matched)
         new_text = with_edits if user_modified else proposed_new_text
@@ -2777,7 +2783,7 @@ def build_app(
             update_audit_state,
         )
         from brain.initiate.memory import update_initiate_memory_for_state
-        from brain.initiate.voice_edit import applied_edit
+        from brain.initiate.voice_edit import NEVER_SHOWN, applied_edit, why_not_open
         from brain.persona_config import PersonaConfig
         from brain.pronouns import resolve
 
@@ -2796,6 +2802,13 @@ def build_app(
         # #907: the edit is already in the voice file; recording a dismissal would be untrue.
         if applied_edit(s.persona_dir, audit_id) is not None:
             return {"ok": True}
+        matched = next(
+            (r for r in iter_initiate_audit_full(s.persona_dir) if r.audit_id == audit_id),
+            None,
+        )
+        # #926: nobody saw it, so nobody turned it away. It isn't applied either way.
+        if matched is not None and why_not_open(matched) == NEVER_SHOWN:
+            return {"ok": True}
         now_iso = datetime.now(UTC).isoformat()
         update_audit_state(
             s.persona_dir,
@@ -2805,10 +2818,6 @@ def build_app(
         )
         # Parallel episodic memory re-render so ambient recall sees the
         # dismissal. Best-effort.
-        matched = next(
-            (r for r in iter_initiate_audit_full(s.persona_dir) if r.audit_id == audit_id),
-            None,
-        )
         if matched is not None:
             try:
                 store = MemoryStore(
@@ -3373,20 +3382,29 @@ def build_app(
             # 60s with no frame, so on each silent interval we emit a keepalive
             # frame to reset its idle timer. `respond_task` always puts the
             # None sentinel in its finally, so the loop still terminates.
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(
-                        chunk_q.get(), timeout=_stream_keepalive_seconds()
-                    )
-                except TimeoutError:
-                    if respond_task.done():
-                        # Turn finished; drain the pending sentinel next pass.
+            try:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            chunk_q.get(), timeout=_stream_keepalive_seconds()
+                        )
+                    except TimeoutError:
+                        if respond_task.done():
+                            # Turn finished; drain the pending sentinel next pass.
+                            continue
+                        await ws.send_json({"type": "keepalive", "at": _now()})
                         continue
-                    await ws.send_json({"type": "keepalive", "at": _now()})
-                    continue
-                if chunk is None:
-                    break
-                await ws.send_json({"type": "reply_chunk", "text": chunk})
+                    if chunk is None:
+                        break
+                    await ws.send_json({"type": "reply_chunk", "text": chunk})
+            except Exception:
+                # The client left (Stop, or a closed window), but the reply cannot be cancelled and is still written. Its
+                # message is on disk already (#301), so the turn keeps the lock until it ends: a new message, a snapshot
+                # or a close would otherwise come between the two. A stopping bridge cancels this wait after its grace time.
+                await asyncio.wait({respond_task})
+                if not respond_task.cancelled() and (failed := respond_task.exception()) is not None:
+                    logger.error("stream failed after the client left session=%s", session_id, exc_info=failed)
+                raise
 
             try:
                 result = await respond_task

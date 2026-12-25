@@ -429,7 +429,7 @@ def test_a_restore_of_a_missing_file_that_reappears_damaged_keeps_the_bytes(pers
     (persona / "s.json.bak1").write_bytes(b'{"b": 2}')
     (persona / "s.json.bak2").write_bytes(b'{"c": 3}')
 
-    def reappears(path, kind, fallbacks, keep_root=None):
+    def reappears(path, kind, fallbacks, keep_root=None, write=True):
         path.write_bytes(b"{nope")  # someone put a damaged file back while the restore waited for the lock
         return None, True
 
