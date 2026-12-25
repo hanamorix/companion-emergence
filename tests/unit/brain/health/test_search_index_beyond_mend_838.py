@@ -28,8 +28,9 @@ from tests.unit.brain.works.test_search_index_838 import _save
 __all__ = ["persona"]  # the fixture
 
 _PLAIN = {  # the integrity check ends in SQLite's plain error and the index cannot be dropped
-    "memories.db": _statement("memories_fts", "content, content=", 'content, tokenize="portar", content='),
-    "works.db": _statement("works_fts", "porter", "portar"),
+    # an unknown option, not an unknown tokenizer: from SQLite 3.47 a tokenizer is loaded only when used, so the drop works
+    "memories.db": _statement("memories_fts", "content, content=", 'content, tokenise="porter", content='),
+    "works.db": _statement("works_fts", "tokenize", "tokenise"),
 }
 _MODULE = {  # the integrity check passes, the index cannot be dropped and takes no write
     name: _statement(name.replace(".db", "_fts"), "fts5(", "fts9(") for name in _PLAIN
@@ -67,7 +68,7 @@ def test_a_first_open_of_a_file_that_cannot_be_checked_stops(persona, name):
 
 def test_a_mend_stopped_by_a_full_disk_stops_nothing(persona, monkeypatch):
     path = _seeded(persona, "memories.db")
-    _spoil(path, "DELETE FROM sqlite_master WHERE name = 'memories_fts_idx'")  # the plain error; a mend would end it
+    _spoil(path, _PLAIN["memories.db"])  # the plain error beside an index that differs: beyond the mend, but for the disk
 
     def full(conn):
         error = sqlite3.OperationalError("database or disk is full")
@@ -158,7 +159,7 @@ def test_a_plain_error_beside_the_app_s_index_is_reported_and_stops_nothing(pers
     path = _seeded(persona, "works.db")
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE VIRTUAL TABLE other USING fts5(x, tokenize='porter')")
-    _spoil(path, _statement("other", "porter", "portar"))
+    _spoil(path, _statement("other", "tokenize", "tokenise"))
 
     WorksStore(path)
 

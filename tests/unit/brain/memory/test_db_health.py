@@ -638,6 +638,9 @@ def test_a_damaged_file_is_not_written_to_before_the_repair_takes_it(tmp_home, m
         conn.executemany("INSERT INTO junk VALUES(?)", [(b"j" * 3000,)] * 60)
         conn.execute("DROP TABLE junk")
         conn.execute("DELETE FROM memories_fts_docsize WHERE id = 5")
+        # a row that every SQLite reports: in some versions the check of memories.db does not look at the free list
+        conn.execute("PRAGMA ignore_check_constraints = 1")
+        conn.execute("UPDATE change_counter SET id = 2")
         leaves = "SELECT pageno FROM dbstat WHERE name = 'memories' AND pagetype = 'leaf' ORDER BY pageno"
         pages = [row[0] for row in conn.execute(leaves)]
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
