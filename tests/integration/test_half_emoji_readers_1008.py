@@ -11,6 +11,7 @@ import pytest
 
 from brain.bridge.chat import ChatMessage, StreamDone, TextDelta
 from brain.bridge.provider import ClaudeCliProvider
+from brain.emotion import vocabulary_access
 from brain.engines._interests import InterestSet
 from brain.engines.consolidation import run_consolidation
 from brain.engines.interest_sweep import run_sweep_tick
@@ -166,3 +167,9 @@ def test_the_description_of_a_feeling(tmp_path: Path, store: MemoryStore) -> Non
     run_vocab_repair(tmp_path, store=store, provider=_says({"emergence": f"like the sea {HALF}"}))
     entry = json.loads(vocabulary.read_text(encoding="utf-8"))["emotions"][0]
     assert _shown(entry["description"]) == ["like the sea ?"]
+
+
+def test_a_description_saved_with_it_earlier_can_be_looked_up() -> None:
+    saved = vocabulary_access.Found(spelling="emergence", category="complex", description=f"like the sea {HALF}", half_life_days=3.0)
+    answer = vocabulary_access.found_to_wire("emergence", saved)
+    assert _shown(answer["description"]) == ["like the sea ?"]
