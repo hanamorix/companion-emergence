@@ -2201,6 +2201,7 @@ def move_database_aside(
     replacement_follows: bool,
     stamp: str | None = None,
     sidecars: tuple[str, ...] | None = None,
+    on_kept: Callable[[Path], None] | None = None,
 ) -> Path | None:
     """Keep a damaged database SET (the file and its ``-journal``, ``-wal`` and ``-shm``) under ``persona_dir/damaged_files/<stamp>/``,
     each file under its own relative path, and return where the main file is kept; None when the set was not completely kept aside,
@@ -2215,7 +2216,8 @@ def move_database_aside(
     first and the main file last, so a stale hot journal never meets the fresh database. ``stamp`` is a ``_filename_safe_timestamp``
     stamp: a caller that keeps a pair (``memories.db`` and ``hebbian.db``, spec 8.7) passes one for both calls so they share one
     folder; none makes a new one. ``sidecars`` moves only those files and leaves the main file where it is (the ``-wal`` and
-    ``-shm`` beside an empty or missing database, ``look_before_connect``); the result is then None.
+    ``-shm`` beside an empty or missing database, ``look_before_connect``); the result is then None. ``on_kept`` is called with
+    where the main file was linked, before the sidecars are moved, which can still fail (#838 B83).
 
     One row on success (kind ``sqlite_integrity_fail``, action ``kept_aside``): ``file`` is the live main file's path relative to the
     persona folder (``known_names.db``, ``kindled_link/kindled_link.db``), never a sidecar's name (B5 Q4). An ``OSError`` writes one
@@ -2245,6 +2247,8 @@ def move_database_aside(
         present = sidecars is None and stat_path(db_path) is not None
         if present and replacement_follows:
             kept = link_aside(db_path, persona_dir, stamp)
+            if on_kept is not None:
+                on_kept(kept)
         for suffix in sidecars or dev_constants.DATABASE_SIDECAR_SUFFIXES:
             sidecar = db_path.with_name(db_path.name + suffix)
             if stat_path(sidecar) is None:

@@ -548,7 +548,15 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             _could_not(persona_dir, name, why)
             failed.add(name)
         else:
-            question_notice.update(persona_dir, lambda data, name=name: data["files"].pop(name, None))
+            # an add-back question takes further folders while the app runs: one that now names a folder which this yes did not
+            # read stays and is asked again (#838 B83)
+            read = set(listed[name].get("folders") or [name])
+
+            def done(data: dict, name: str = name, read: set = read) -> None:
+                if set(data["files"].get(name, {}).get("folders") or [name]) <= read:
+                    data["files"].pop(name, None)
+
+            question_notice.update(persona_dir, done)
             if words:
                 question_notice.add_info(persona_dir, name, words, repaired=True)
         _record_answer(persona_dir, wanted[name], name, "yes")
