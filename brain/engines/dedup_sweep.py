@@ -91,7 +91,7 @@ def _archive_preimage(persona_dir: Path, target: Memory) -> None:
 def removed_lines(persona_dir: Path) -> Iterator[tuple[object, object]]:
     """(memory id, when) for each memory the sweep archived before removing it. The gate's merge lines in the same file are not
     given: their target lives on. The file is never rotated, so it is streamed."""
-    for record in iter_jsonl(persona_dir / _ARCHIVE_FILENAME):
+    for record in iter_jsonl(persona_dir / _ARCHIVE_FILENAME, persona_dir=persona_dir):
         target = record.get("target")
         if record.get("reason") == "dedup_sweep" and isinstance(target, dict):
             yield target.get("id"), record.get("archived_at")

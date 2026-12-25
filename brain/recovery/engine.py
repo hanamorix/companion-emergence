@@ -182,7 +182,7 @@ def _leave_out_deleted(persona_dir: Path, plan: RestorePlan, tally: RowTally | N
     deleted: dict[str, datetime] = {}
 
     def forgotten() -> Iterator[tuple[object, object]]:
-        for entry in graveyard.read_all(persona_dir, read_only=True):
+        for entry in graveyard.read_all(persona_dir):
             yield entry.get("memory_id"), entry.get("forgotten_at_iso")
 
     for lines in (forgotten(), removed_lines(persona_dir)):
