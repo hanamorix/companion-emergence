@@ -32,7 +32,7 @@ from brain.persona_config import PersonaConfig
 from brain.self_model import resolve
 from brain.self_model import state as self_model_state
 from brain.update import overlay
-from tests.source_tree import brain_trees
+from tests.source_tree import brain_sources, brain_trees
 
 _T = "2026-12-01T10:00:00Z"
 
@@ -749,7 +749,7 @@ def _assignments(nodes) -> dict[str, list[ast.AST]]:
 def test_every_read_of_a_declared_file_names_its_entries():
     offending = []
     for rel, tree in brain_trees().items():
-        if rel in _EXEMPT:
+        if rel in _EXEMPT or "read_json" not in brain_sources()[rel]:  # no loader is named: nothing to walk
             continue
         shared = _assignments(tree.body)  # the module's own constants
         scopes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]

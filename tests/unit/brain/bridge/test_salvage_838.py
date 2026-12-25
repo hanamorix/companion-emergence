@@ -1244,19 +1244,35 @@ def _press_next(persona: Path, stamps: Iterator[int]) -> None:
     _press(persona, "yes", next(stamps))
 
 
-@pytest.mark.parametrize("damage", [_gone_links, _garbage("memories.db")], ids=["gone-links", "copy-offered"])
-def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, starts, _no_real_stop, monkeypatch, damage):
-    _pair(persona)
-    _copies(persona)
-    memories = [row[:2] for row in _content_of_memories(persona)]
-    _edit_record(persona, "counter", "memories.db")  # other copies: no restore (#838 B93)
-    if damage is _gone_links:
-        (persona / "hebbian.db.bak1").unlink()
-    damage(persona)
-    start = persona.parent / "start"
-    shutil.copytree(persona, start)
+@pytest.fixture(scope="module", params=[_gone_links, _garbage("memories.db")], ids=["gone-links", "copy-offered"])
+def damaged_start(request, tmp_path_factory) -> tuple[Path, list]:
+    """A damaged persona and its memories, made once: each case of the kill test starts from a copy."""
+    home = tmp_path_factory.mktemp("damaged_start")
+    folder = home / "personas" / "bob"
+    folder.mkdir(parents=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("KINDLED_HOME", str(home))
+        _pair(folder)
+        _copies(folder)
+        memories = [row[:2] for row in _content_of_memories(folder)]
+        _edit_record(folder, "counter", "memories.db")  # other copies: no restore (#838 B93)
+        if request.param is _gone_links:
+            (folder / "hebbian.db.bak1").unlink()
+        request.param(folder)
+    return folder, memories
 
-    for at in range(1, 60):
+
+_KILL_STRIDE = 4  # one case kills after every fourth step, to stay inside the CPU budget; the four cases cover every step
+
+
+@pytest.mark.large_grid(reason="each of two starts, its file steps shared out over four cases for the CPU budget", ids=8)
+@pytest.mark.parametrize("first", range(1, _KILL_STRIDE + 1))
+def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(
+    persona, starts, _no_real_stop, monkeypatch, damaged_start, first
+):
+    start, memories = damaged_start
+
+    for at in range(first, 60, _KILL_STRIDE):
         shutil.rmtree(persona)
         shutil.copytree(start, persona)
         _new_process()
@@ -1278,7 +1294,7 @@ def test_a_salvage_killed_after_any_of_its_file_steps_ends_the_same(persona, sta
         assert _kept(persona, "memories.db.bak1") and not list(persona.glob("*.bak1")), at
         if killer.left > 0:
             break
-    assert 6 < at < 59
+    assert at > 6 and killer.left > 0, at  # the run went past the last step
 
 
 # ---- a damaged value in a row (build answer B62) ---------------------------------------------------------------------------
