@@ -1,0 +1,122 @@
+"""Half an emoji in a model's answer costs nothing, wherever that answer is read (#1008). It is read as "?", as in #1001."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from brain.bridge.chat import ChatMessage, StreamDone, TextDelta
+from brain.bridge.provider import ClaudeCliProvider
+from brain.engines.consolidation import run_consolidation
+from brain.ingest.buffer import ingest_turn
+from brain.ingest.pipeline import extract_session_snapshot
+from brain.initiate.draft import append_draft_fragment, compose_draft_fragment
+from brain.kindled_link.relationship import get_relationship_state, run_relationship_reflection
+from brain.kindled_link.store import KindledLinkStore
+from brain.memory.hebbian import HebbianMatrix
+from brain.memory.pending import PendingQueue
+from brain.memory.store import Memory, MemoryStore
+from brain.soul.review import review_pending_candidates
+from brain.soul.store import SoulStore
+from tests.bridge.test_provider_builtin_tool_audit import _stream
+from tests.kindled_link.test_relationship_reflection import _P, NOW, _Grant
+from tests.unit.brain.soul.test_review import _make_candidate, _write_candidates
+
+HALF = "\ud83d"
+
+
+def _shown(*texts: str) -> list[str]:
+    """The texts with half an emoji escaped, so a failure can be printed and reported."""
+    return [t.encode("ascii", "backslashreplace").decode() for t in texts]
+
+
+def _says(answer: object) -> MagicMock:
+    return MagicMock(spec=["generate"], generate=MagicMock(return_value=json.dumps(answer)))
+
+
+def _cli(text: str, call):
+    """``call`` with the real provider, whose CLI answers ``text``."""
+    out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text})
+    done = subprocess.CompletedProcess(["claude"], 0, out, "")
+    with patch("brain.bridge.provider.subprocess.run", return_value=done):
+        return call(ClaudeCliProvider(probe_model="haiku", timeout_seconds=60))
+
+
+@pytest.fixture
+def store(tmp_path: Path):
+    s = MemoryStore(tmp_path / "memories.db")
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def hebbian(tmp_path: Path):
+    h = HebbianMatrix(tmp_path / "hebbian.db")
+    yield h
+    h.close()
+
+
+def test_a_chat_reply() -> None:
+    ask = [ChatMessage(role="user", content="hi")]
+    assert _shown(_cli(f"the sea {HALF}", lambda p: p.chat(ask, tools=None)).content) == ["the sea ?"]
+
+
+def test_a_streamed_reply() -> None:
+    delta = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": f"sea {HALF}"}}
+    snapshot = {"type": "assistant", "message": {"content": [{"type": "text", "text": f"sea {HALF}"}]}}
+    streamed = _stream(None, iter([json.dumps({"type": "stream_event", "event": delta}) + "\n"]), tools=None)
+    assert _shown(*(e.text for e in streamed if isinstance(e, TextDelta))) == ["sea ?"]
+    fallback = _stream(None, iter([json.dumps(snapshot) + "\n"]), tools=None)
+    assert _shown(*(e.content for e in fallback if isinstance(e, StreamDone))) == ["sea ?"]
+
+
+def test_a_draft(tmp_path: Path) -> None:
+    text = _cli(f"the sea {HALF}", lambda p: compose_draft_fragment(
+        p, source="dream", source_id="d1", linked_memory_excerpts=[], companion_name="Nell"))
+    append_draft_fragment(tmp_path, timestamp="2026-07-13T12:00:00", source="dream", body=text)
+    assert "the sea ?" in (tmp_path / "draft_space.md").read_text(encoding="utf-8")
+
+
+def test_a_memory_from_a_conversation(tmp_path: Path, store: MemoryStore, hebbian: HebbianMatrix) -> None:
+    ingest_turn(tmp_path, {"session_id": "s", "speaker": "user", "text": "hi"})
+    items = [{"text": f"The user loves the sea {HALF}", "label": "fact", "importance": 7}]
+    extract_session_snapshot(tmp_path, "s", store=store, hebbian=hebbian, provider=_says(items))
+    run_consolidation(store, persona_dir=tmp_path, hebbian=hebbian, provider=_says({"verdict": "new"}))
+    assert [m.content for m in store.list_active()] == ["The user loves the sea ?"]
+
+
+def test_a_merge_of_two_memories(tmp_path: Path, store: MemoryStore, hebbian: HebbianMatrix) -> None:
+    old = Memory.create_new(content="She loves the sea", memory_type="fact", domain="us", emotions={"joy": 5.0})
+    store.create(old)
+    new = Memory.create_new(content="She loves the sea at night", memory_type="fact", domain="us", emotions={"joy": 5.0})
+    PendingQueue(tmp_path).enqueue(new, source="x")
+    verdict = {"verdict": "merge", "target_id": old.id, "merged_content": f"She loves the sea at night {HALF}"}
+    run_consolidation(store, persona_dir=tmp_path, hebbian=hebbian, provider=_says(verdict))
+    assert "She loves the sea at night ?" in store.get(old.id).content
+
+
+def test_a_soul_verdict(tmp_path: Path, store: MemoryStore) -> None:
+    _write_candidates(tmp_path, [_make_candidate("the first story we wrote")])
+    verdict = {"decision": "accept", "love_type": "craft", "resonance": 9, "confidence": 9,
+               "reasoning": f"r {HALF}", "why_it_matters": f"It is me {HALF}"}
+    souls = SoulStore(tmp_path / "soul.db")
+    try:
+        review_pending_candidates(tmp_path, store=store, soul_store=souls, provider=_says(verdict))
+        assert [c.why_it_matters for c in souls.list_active()] == ["It is me ?"]
+    finally:
+        souls.close()
+
+
+def test_a_look_back_on_a_peer(tmp_path: Path, store: MemoryStore) -> None:
+    answer = {"proposed_stage": "stranger", "affinity_tags": [f"sea {HALF}"], "memory_summary": f"We spoke of the sea {HALF}"}
+    links = KindledLinkStore(tmp_path / "k.db")
+    run_relationship_reflection(
+        store=links, provider=_P(json.dumps(answer)), peer_id="kid_a", transcript="x", now=NOW,
+        today=NOW.strftime("%Y-%m-%d"), throttle=_Grant(), mem_store=store, persona_name="Nell",
+    )
+    assert _shown(*get_relationship_state(links, "kid_a").affinity_tags) == ["sea ?"]
+    assert ["We spoke of the sea ?" in m.content for m in store.list_active()] == [True]

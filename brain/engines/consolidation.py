@@ -60,7 +60,7 @@ from brain.memory.semantic_recall import build_semantic_candidate_pool
 from brain.memory.store import Memory, MemoryStore, clamp_importance
 from brain.utils.failure_scope import ServiceCallFailed, settle_scope
 from brain.utils.file_lock import file_lock
-from brain.utils.llm_output import find_json_object_block
+from brain.utils.llm_output import find_json_object_block, loads_whole
 from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
@@ -1285,8 +1285,8 @@ def _make_haiku_classifier(sessions: _JudgeSessions) -> Classifier:
         if block is None:
             raise UnusableClassifierReply("no JSON object in the reply", reply)
         try:
-            data = json.loads(block)
-        except (ValueError, RecursionError) as exc:
+            data = loads_whole(block)
+        except ValueError as exc:
             raise UnusableClassifierReply("the reply is not valid JSON", reply) from exc
         if not isinstance(data, dict):
             raise UnusableClassifierReply("the reply JSON is not an object", reply)

@@ -53,6 +53,7 @@ from brain.bridge.chat import (
 from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier
 from brain.bridge.usage_log import log_usage
 from brain.health.json_io import append_jsonl
+from brain.utils.llm_output import whole_text
 from brain.utils.time import format_local, parse_iso_utc
 
 logger = logging.getLogger(__name__)
@@ -104,8 +105,8 @@ _JSON_LINE_ERRORS: tuple[type[BaseException], ...] = (ValueError, RecursionError
 
 def _text_only(value: object) -> str:
     """The value if it is a string, else "". A JSON `null` (or a number) in a text field is not text: `str(None)`
-    would put the literal word "None" into a reply (#467)."""
-    return value if isinstance(value, str) else ""
+    would put the literal word "None" into a reply (#467). Half an emoji reads as "?" (#1008)."""
+    return whole_text(value) if isinstance(value, str) else ""
 
 # The result-frame subtype the CLI reports when --max-budget-usd stops a turn (exit code 1).
 _BUDGET_SUBTYPE: str = "error_max_budget_usd"
@@ -1631,6 +1632,7 @@ class ClaudeCliProvider(LLMProvider):
                             if isinstance(delta, dict) and delta.get("type") == "text_delta":
                                 text = delta.get("text")
                                 if isinstance(text, str):
+                                    text = _text_only(text)
                                     delta_chunks.append(text)
                                     yield TextDelta(text=text)
                     elif t == "assistant":
@@ -1659,7 +1661,7 @@ class ClaudeCliProvider(LLMProvider):
                             for blk in msg_content:
                                 if isinstance(blk, dict) and blk.get("type") == "text":
                                     if isinstance(blk.get("text"), str):
-                                        parts.append(blk["text"])
+                                        parts.append(_text_only(blk["text"]))
                                     else:
                                         dropped_malformed = True
                             joined = "".join(parts)

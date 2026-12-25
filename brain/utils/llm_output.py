@@ -51,7 +51,7 @@ def _whole_texts(value: Any) -> Any:
     return value
 
 
-def _loads_whole(text: str) -> Any:
+def loads_whole(text: str) -> Any:
     """``text`` as JSON, its texts whole. ValueError for anything unusable, an answer nested too deep included."""
     try:
         return _whole_texts(json.loads(text))
@@ -67,7 +67,7 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
     one), but an unrelated object found in a sentence is not.
     """
     try:
-        data = _loads_whole(raw.strip())
+        data = loads_whole(raw.strip())
         in_prose = False
     except ValueError:
         fenced = _JSON_FENCE.search(raw)
@@ -78,7 +78,7 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
             if loose is None:
                 raise ValueError("no JSON object found in response") from None
             matched, text = loose.group(1), loose.group(1)
-        data = _loads_whole(text)
+        data = loads_whole(text)
         in_prose = bool(raw.replace(matched, "", 1).strip())
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")

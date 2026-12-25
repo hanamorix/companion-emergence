@@ -12,7 +12,6 @@ Defense strategy:
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +21,7 @@ from brain.bridge.cli_throttle import ShutdownDeferred, ThrottleDeferred
 from brain.bridge.provider import LLMProvider
 from brain.health.parse_failures import record_parse_failure
 from brain.ingest.types import ExtractedItem
+from brain.utils.llm_output import loads_whole
 
 logger = logging.getLogger(__name__)
 
@@ -148,8 +148,8 @@ def parse_extraction(raw: str | None) -> list[ExtractedItem] | None:
         return None
 
     try:
-        data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
+        data = loads_whole(text[start : end + 1])
+    except ValueError as exc:
         logger.warning("parse_extraction: JSON decode failed: %s | text: %r", exc, text[:200])
         return None
 
