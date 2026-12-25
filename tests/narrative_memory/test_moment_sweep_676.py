@@ -151,17 +151,12 @@ def test_an_unknown_lived_age_holds_the_moments_for_the_next_pass(persona: Path,
     assert [a.title for a in _open(persona)] == ["dream"]
 
 
-def test_the_cursor_is_the_time_just_before_the_logs_were_read(persona: Path) -> None:
-    read_at: list[str] = []
-
-    def sweep(_dir: Path, cursor: str) -> list[_Moment]:
-        assert cursor == _CURSOR
-        read_at.append(datetime.now(UTC).isoformat())
-        return []
-
-    before = datetime.now(UTC).isoformat()
-    _pass(persona, sweep)
-    assert before <= load_or_recover(persona).anchor_cursor_iso <= read_at[0]
+def test_the_cursor_is_the_last_moment_read_not_the_time_of_the_pass(persona: Path) -> None:
+    """So a moment logged while the logs are read, or after a pass whose clock ran ahead, is still to come (#955)."""
+    _pass(persona, [])
+    assert load_or_recover(persona).anchor_cursor_iso == _CURSOR
+    _pass(persona, [_Moment("tea", ("m1",))])
+    assert load_or_recover(persona).anchor_cursor_iso == _LATER
 
 
 def test_a_moment_taken_twice_changes_nothing(persona: Path) -> None:
@@ -311,7 +306,7 @@ def test_with_no_memory_store_nothing_closes_and_moments_are_still_taken(
         result = _pass(persona, [_Moment("dream", ("m1",))], **over)
     state = load_or_recover(persona)
     assert (result["opened"], result["closed"], result["cursor"]) == (1, 0, "moved")
-    assert state.open["stale"].max_member_emotion_normalised == 0.7 and state.anchor_cursor_iso > _LATER
+    assert state.open["stale"].max_member_emotion_normalised == 0.7 and state.anchor_cursor_iso == _LATER
 
     if how != "missing":
         assert _pass(persona)["closed"] == 1 and _grief(persona) == ["arc_close"]

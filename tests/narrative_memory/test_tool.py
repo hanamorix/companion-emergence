@@ -5,7 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.state import ArcsState, append_event, save_state
+from brain.narrative_memory.state import (
+    LOG_FILENAME,
+    ArcsState,
+    append_event,
+    append_events,
+    save_state,
+)
 from brain.narrative_memory.tool import list_open_arcs, recall_arc
 
 
@@ -175,3 +181,13 @@ def test_recall_arc_no_match_falls_back_to_log_scan(tmp_path: Path):
         assert result.get("arc", {}).get("title") == "ancient dream-arc" or any(
             a["title"] == "ancient dream-arc" for a in result.get("arcs", [])
         )
+
+
+def test_recall_arc_does_not_find_an_arc_from_a_write_cut_short(tmp_path: Path):
+    """The pass that wrote it is taken again, and may put the moment in another arc (#955)."""
+    opened = {"event": "arc_opened", "arc_id": "arc_ghost", "title": "ghost", "ts_iso": "2026-01-01T00:00:00+00:00"}
+    append_events(tmp_path, [opened, {**opened, "arc_id": "arc_lost"}])
+    assert recall_arc(query="arc_ghost", persona_dir=tmp_path)["match_type"] != "none"
+    log = tmp_path / LOG_FILENAME
+    log.write_bytes(log.read_bytes().splitlines(keepends=True)[0])
+    assert recall_arc(query="arc_ghost", persona_dir=tmp_path)["match_type"] == "none"

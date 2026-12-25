@@ -35,7 +35,6 @@ from brain.narrative_memory.state import (
     RECENTLY_CLOSED_CAP,
     append_event,
     append_events,
-    drop_cut_short_batch,
     load_or_recover,
     save_state,
 )
@@ -97,7 +96,6 @@ def run_pass(
     real anchor extraction, salience scoring, exemption check, and stores.
     """
     t0 = time.monotonic()
-    drop_cut_short_batch(persona_dir)
     state = load_or_recover(persona_dir)
 
     counts: dict[str, int] = {"opened": 0, "extended": 0, "closed": 0, "evicted": 0}
@@ -114,7 +112,6 @@ def run_pass(
     touched_arc_ids: set[str] = set()
 
     # --- Moment sweep (#676 D2, D4) ---
-    # Read before the logs are, so a moment written while they are read falls after the cursor.
     sweep_time = _now_iso()
     cursor = _parse_ts(state.anchor_cursor_iso)
     moments: list[_MomentLike] = []
@@ -129,8 +126,10 @@ def run_pass(
         until = _parse_ts(sweep_time)
         fresh = [(at, m) for at, m in timed if at is not None and cursor < at <= until]
         moments = [m for _, m in sorted(fresh, key=lambda pair: pair[0])]
-    if cursor_move != "held":
+    if cursor_move == "cutover":
         state.anchor_cursor_iso = sweep_time
+    elif moments:  # the last moment read, not this pass's time: a clock that runs ahead must not skip what follows (#955)
+        state.anchor_cursor_iso = moments[-1].ts_iso
 
     # What this pass opens, adds and evicts, logged in one write before anything grieves or closes (#676 D27). Several
     # moments can share one time, so a rebuilt cursor cannot tell which of them a half-written log had taken.

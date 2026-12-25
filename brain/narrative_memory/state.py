@@ -10,10 +10,7 @@ has not seen, replay arcs.log.jsonl from beginning to rebuild state.
 
 from __future__ import annotations
 
-import json
-import logging
-import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,10 +19,7 @@ from typing import Any
 from brain.felt_time.anchors import _parse_ts
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_json, write_json
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.utils.file_lock import file_lock
 from brain.utils.finite import clamp_nonfinite
-
-_LOG = logging.getLogger(__name__)
 
 # State + log filenames inside persona_dir
 STATE_FILENAME = "arcs_state.json"
@@ -47,8 +41,8 @@ class ArcsState:
     replayed is True iff this state was rebuilt from JSONL log on
     bridge startup (rather than loaded as-is). Cleared on next pass.
 
-    anchor_cursor_iso is the time the last pass that took moments read the
-    moment logs (#676 D4): the next pass takes only moments after it. None:
+    anchor_cursor_iso is the time of the last moment a pass read (#676 D4,
+    #955), at first the cutover: a pass takes only moments after it. None:
     no pass has taken moments yet, so the next one only sets it (the cutover,
     D2). A field of its own because last_pass_ts_iso also moves on a pass that
     took none.
@@ -164,37 +158,6 @@ def append_events(persona_dir: Path, events: Sequence[dict[str, Any]]) -> None:
     append_jsonl(persona_dir / LOG_FILENAME, finite, fsync=True)
 
 
-def drop_cut_short_batch(persona_dir: Path) -> None:
-    """Take an unfinished batch off the end of arcs.log.jsonl (#955). The pass that wrote it never saved its state, so
-    the next one takes the same moments again. Kept, its lines would count as all that pass had to log."""
-    log_path = persona_dir / LOG_FILENAME
-    if not log_path.exists():
-        return
-    with file_lock(log_path), log_path.open("rb+") as fh:
-        start: int | None = None  # where a batch begins that has not reached its last line
-        offset = lines = 0
-        for line in fh:
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                row = None
-            match row:
-                case {"batch": [0, int() as total]} if total > 1:
-                    start, lines = offset, 1
-                case {"batch": [int() as place, int() as total]} if start is not None and place == lines < total - 1:
-                    lines += 1
-                case None if not line.endswith(b"\n"):
-                    pass  # as far as the write got
-                case _:
-                    start = None  # the batch is whole, or this line belongs to none
-            offset += len(line)
-        if start is not None:
-            _LOG.warning("arcs.log.jsonl ends in a write that was cut short: taking its %d whole lines off", lines)
-            fh.truncate(start)
-            fh.flush()
-            os.fsync(fh.fileno())
-
-
 def load_or_recover(persona_dir: Path) -> ArcsState:
     """Load arcs_state.json, falling back to JSONL log replay on miss/corrupt.
 
@@ -236,10 +199,6 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
         ahead = (scan.opened - scan.closed) - loaded_state.open.keys() or scan.closed & loaded_state.open.keys()
         held = raw.get("log_events")  # None: saved by a brain that did not count, so only the times can tell
         if not ahead and not (scan.events > held if isinstance(held, int) else _newer(scan, loaded_state)):
-            cursor_at = _parse_ts(loaded_state.anchor_cursor_iso)
-            if cursor_at is not None and cursor_at > datetime.now(UTC):
-                # A clock that ran ahead set it, and every moment up to then would be skipped (#955).
-                loaded_state.anchor_cursor_iso = _replay_from_log(log_path).anchor_cursor_iso or loaded_state.anchor_cursor_iso
             return loaded_state
 
     if not log_path.exists():
@@ -268,12 +227,28 @@ class _LogScan:
     events: int = 0
 
 
+def whole_events(log_path: Path) -> Iterator[dict[str, Any]]:
+    """The log's events without a batch whose last line is missing (#955). The pass that wrote it never saved its state,
+    so the next one took the same moments again and logged them whole."""
+    batch: list[dict[str, Any]] = []
+    for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+        match event.get("batch"):
+            case [int() as place, int() as total]:
+                batch = [*(batch if place else ()), event]
+                if place == total - 1:
+                    yield from batch
+                    batch = []
+            case _:
+                batch = []
+                yield event
+
+
 def _scan_log(log_path: Path) -> _LogScan:
     newest: str | None = None
     now = datetime.now(UTC)
     ids: dict[str, set[str]] = {"arc_opened": set(), "arc_closed": set()}
     events = 0
-    for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+    for event in whole_events(log_path):
         events += 1
         ts = event.get("ts_iso")
         # A time later than now came from a clock that ran ahead; counting it would rebuild the state on every load.
@@ -316,7 +291,7 @@ def _replay_from_log(log_path: Path) -> ArcsState:
     newest: datetime | None = None
     now = datetime.now(UTC)  # a later event time came from a clock that ran ahead: a cursor there would skip real moments
 
-    for event in iter_jsonl(log_path, recover=Recovery.RAISE):
+    for event in whole_events(log_path):
         at = _parse_ts(event.get("ts_iso"))
         if at is not None and at <= now and (newest is None or at > newest):
             newest = at

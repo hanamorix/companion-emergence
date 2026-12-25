@@ -10,8 +10,9 @@ import pytest
 
 import brain.narrative_memory as narrative_memory
 import brain.narrative_memory.state as narrative_state
+from brain.bridge.central_cadence import GatedJob, JobOutcome, run_central_pass
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.state import LOG_FILENAME, ArcsState, save_state
+from brain.narrative_memory.state import STATE_FILENAME, ArcsState, save_state
 from tests.bridge.test_narrative_pass_moments_676 import (
     _CURSOR,
     _arcs_pass,
@@ -62,11 +63,9 @@ def _pass_cut_short(persona_dir: Path, monkeypatch: pytest.MonkeyPatch, lines: i
             _arcs_pass(persona_dir)
 
 
-_NOT_A_WHOLE_LINE = pytest.mark.no_base_failure(reason="main never counted a lone fragment either; guards the clean-up")
-
-
 @pytest.mark.parametrize(
-    ("lines", "fragment"), [pytest.param(0, 9, marks=_NOT_A_WHOLE_LINE), (1, 0), (3, 9), (4, 0), (6, 0), (6, 9)]
+    ("lines", "fragment"),
+    [pytest.param(0, 9, marks=pytest.mark.no_base_failure(reason="main never counted a lone fragment either")), (1, 0), (3, 9), (4, 0), (6, 0), (6, 9)],
 )
 def test_a_write_cut_short_is_taken_again_whole(
     ready: Path, monkeypatch: pytest.MonkeyPatch, lines: int, fragment: int  # noqa: F811
@@ -81,9 +80,11 @@ def test_a_write_cut_short_is_taken_again_whole(
     _pass_cut_short(ready, monkeypatch, lines, fragment)
     for _ in range(2):
         _arcs_pass(ready)
-    assert _arcs(ready) == [("drift", ["c", "d"]), ("held", ["held1", "z"]), ("stillness", ["a", "b"])]
-    rows = [json.loads(r) for r in (ready / LOG_FILENAME).read_text(encoding="utf-8").splitlines() if r.endswith("}")]
-    assert [r["title"] for r in rows if r["event"] == "arc_opened"] == ["held", "stillness", "drift"], "none logged twice"
+    arcs = [("drift", ["c", "d"]), ("held", ["held1", "z"]), ("stillness", ["a", "b"])]
+    assert _arcs(ready) == arcs
+    for saved in ready.glob(f"{STATE_FILENAME}*"):
+        saved.unlink()
+    assert _arcs(ready) == arcs, "rebuilt from the log, where the cut-short lines still are"
 
 
 def _pass_at(persona_dir: Path, monkeypatch: pytest.MonkeyPatch, clock: datetime) -> None:
@@ -98,25 +99,41 @@ def _pass_at(persona_dir: Path, monkeypatch: pytest.MonkeyPatch, clock: datetime
         _arcs_pass(persona_dir)
 
 
-def _one_pass_five_hours_ahead(persona_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """At 11:00 the clock says 16:00. That pass takes a moment, and closes an arc: a line dated 16:00."""
-    _memory(persona_dir)
-    _hold(persona_dir, "stale", age=100.0)
-    _growth(persona_dir, "emotion_added", "before", ("a",), _TEN + timedelta(minutes=30))
-    _pass_at(persona_dir, monkeypatch, _TEN + timedelta(hours=6))
-    assert _arcs(persona_dir) == [("before", ["a"])]
+@pytest.mark.parametrize("ahead", [3, 5, 48])
+def test_a_moment_after_a_pass_whose_clock_ran_ahead_is_taken(ready: Path, monkeypatch: pytest.MonkeyPatch, ahead: int) -> None:  # noqa: F811
+    """Under the maintenance job's own schedule: its next run is saved ahead too, so it comes after the time that pass saw."""
+    _memory(ready)
+    _hold(ready, "stale", age=100.0)  # closed by the first pass: a line dated ahead
+    _growth(ready, "emotion_added", "before", ("a",), _TEN + timedelta(minutes=30))
+    cadence = ready / "cadence" / "maintenance_cadence.json"
+    cadence.parent.mkdir(exist_ok=True)
+    cadence.write_text(json.dumps({"next_at": _TEN.isoformat()}), encoding="utf-8")
+
+    def look(wall: datetime) -> bool:
+        ran = []
+
+        def job() -> JobOutcome:
+            _pass_at(ready, monkeypatch, wall)
+            ran.append(wall)
+            return JobOutcome.COMPLETED
+
+        jobs = [GatedJob("maintenance", run=job, cadence_file=cadence.name, interval_s=6 * 3600.0)]
+        run_central_pass(ready, jobs, is_idle=lambda: True, slot_available=lambda: True, now_wall=lambda: wall)
+        return bool(ran)
+
+    assert look(_TEN + timedelta(hours=1 + ahead)) and _arcs(ready) == [("before", ["a"])]
+    _growth(ready, "emotion_added", "after", ("b",), _TEN + timedelta(hours=2))  # the clock is right again
+    runs = [hour for hour in range(2, 1 + ahead + 8) if look(_TEN + timedelta(hours=hour))]
+    assert runs == [1 + ahead + 6]
+    assert _arcs(ready) == [("after", ["b"]), ("before", ["a"])]
 
 
-def test_a_moment_after_a_pass_whose_clock_ran_ahead_is_taken(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
-    _one_pass_five_hours_ahead(ready, monkeypatch)
-    _growth(ready, "emotion_added", "after", ("b",), _TEN + timedelta(hours=1, minutes=30))
+def test_a_moment_that_added_nothing_is_not_taken_again(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """It leaves no line in the log. Taken again after its arc closed, it would open a second one."""
+    _memory(ready)
+    _hold(ready, "stale", age=100.0)
+    _growth(ready, "emotion_added", "again", ("stale1",), _TEN + timedelta(minutes=30))
+    _pass_at(ready, monkeypatch, _TEN + timedelta(hours=6))
     _pass_at(ready, monkeypatch, _TEN + timedelta(hours=2))
-    assert _arcs(ready) == [("after", ["b"]), ("before", ["a"])]
-
-
-def test_a_moment_is_taken_when_the_time_reaches_a_line_dated_ahead(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
-    _one_pass_five_hours_ahead(ready, monkeypatch)
-    _pass_at(ready, monkeypatch, _TEN + timedelta(hours=5))
-    _growth(ready, "emotion_added", "after", ("b",), _TEN + timedelta(hours=5, minutes=30))
     _pass_at(ready, monkeypatch, _TEN + timedelta(hours=7))
-    assert _arcs(ready) == [("after", ["b"]), ("before", ["a"])]
+    assert _arcs(ready) == []

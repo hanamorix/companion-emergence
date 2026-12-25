@@ -17,7 +17,6 @@ from brain.narrative_memory.state import (
     ArcsState,
     append_event,
     append_events,
-    drop_cut_short_batch,
     load_or_recover,
     save_state,
 )
@@ -194,26 +193,21 @@ def test_events_written_together_carry_their_place(tmp_path: Path) -> None:
     assert [r.get("batch") for r in rows] == [[0, 2], [1, 2], None]
 
 
-def test_only_an_unfinished_batch_at_the_end_is_taken_off(tmp_path: Path) -> None:
+def test_a_batch_without_its_last_line_counts_as_never_written(tmp_path: Path) -> None:
     log = tmp_path / LOG_FILENAME
-    drop_cut_short_batch(tmp_path)
-    assert not log.exists()
-
     append_events(tmp_path, [_opened("a"), _opened("b"), _opened("c")])
-    whole = log.read_bytes()
-    first, second, third = whole.splitlines(keepends=True)
+    first, second, third = log.read_bytes().splitlines(keepends=True)
     append_event(tmp_path, _opened("alone"))
-    alone = log.read_bytes()[len(whole):]
-    for before in (b"", alone, whole, whole + alone):
-        for cut in (first, first + second, first + second[:9], first + second[:-1], first + second + third[:9]):
-            log.write_bytes(before + cut)
-            drop_cut_short_batch(tmp_path)
-            assert log.read_bytes() == before, (before, cut)
-    # whole, or not a batch's beginning, or followed by something else: left as it is
-    for kept in (whole, whole[:-1], alone, alone[:9], first[:9], whole + alone[:9], second, first + third, first + alone):
-        log.write_bytes(kept)
-        drop_cut_short_batch(tmp_path)
-        assert log.read_bytes() == kept
+    alone = log.read_bytes()[len(first + second + third) :]
+
+    def held(*lines: bytes) -> list[str]:
+        log.write_bytes(b"".join(lines))
+        return sorted(load_or_recover(tmp_path).open)
+
+    assert held(first) == held(first, second) == held(second) == held(first, second, third[:9]) == []
+    assert held(alone, first, second) == held(first, second, alone) == ["alone"], "the end of the log, or lines after it"
+    assert held(first, first, second, third) == ["a", "b", "c"], "taken again whole"
+    assert held(first, b"damaged\n", third) == ["a", "c"], "it was written whole: one bad line costs only itself"
 
 
 def test_the_state_counts_the_log_it_holds(tmp_path: Path) -> None:
