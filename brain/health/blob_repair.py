@@ -9,7 +9,8 @@ A damaged blob is MOVED aside, not linked: renamed into ``damaged_files/<stamp>/
 shared mover (``damaged_files.move_aside``), so its live path is empty and a later read finds a missing file and does not rehash it;
 one ``blob_mismatch`` / ``blob_moved_aside`` row is written (spec 6.1, not throttled). Then the member of ``backups/uploads.zip``
 with that path, when there is one and it hashes to the name, is written back (``blob_put_back``, spec 9.2); with no such member
-the blob counts as missing until the same content is stored again. The root decision (spec 5.1, build answer B3 Q3)
+the blob counts as missing until the same content is stored again or a weekly run finds it in the zip
+(``put_back_missing_upload``, spec 7.9). The root decision (spec 5.1, build answer B3 Q3)
 runs first: only a persona folder that holds the blob keeps anything aside; any other outcome leaves the blob where it is and
 unreadable to the caller, reported in the app's log only. A blob that cannot be read, or cannot be moved, is an I/O fault: one
 throttled ``io_fault`` row per file, and the live file is left as it was.
@@ -241,7 +242,23 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
     return True
 
 
-def _report_mismatch(persona_dir: Path, path: Path, action: AnomalyAction, kept_as: str, detail: str) -> None:
+def put_back_missing_upload(persona_dir: Path, path: Path) -> None:
+    """For the weekly run (#838 7.9, B67): an upload that the uploads zip names and the disk lacks is written back from it, with
+    its row. A zip or a write that fails is reported and the upload stays missing until the next run.
+
+    Accepted edge (P4): an upload that a person deleted by hand comes back. The app itself never deletes one."""
+    try:
+        if stat_path(path) is not None:
+            return
+    except OSError as exc:
+        report_io_fault(persona_dir, path, exc)
+        return
+    if _put_back_from_zip(persona_dir, path):
+        detail = "the stored file was missing and is written back from the uploads backup"
+        _report_mismatch(persona_dir, path, "blob_put_back", None, detail)
+
+
+def _report_mismatch(persona_dir: Path, path: Path, action: AnomalyAction, kept_as: str | None, detail: str) -> None:
     report_anomaly(
         persona_dir,
         BrainAnomaly(
@@ -257,8 +274,8 @@ def _report_mismatch(persona_dir: Path, path: Path, action: AnomalyAction, kept_
 
 
 def _put_back_from_zip(persona_dir: Path, path: Path) -> bool:
-    """Write the blob ``path`` (moved aside) back from ``backups/uploads.zip``; True when its member hashed to the name and is
-    written. A zip or a write that fails is an ``io_fault`` row, and the blob stays missing."""
+    """Write the blob ``path`` (missing, or just moved aside) back from ``backups/uploads.zip``; True when its member hashed to
+    the name and is written. A zip or a write that fails is an ``io_fault`` row, and the blob stays missing."""
     zip_path = persona_dir / dev_constants.BACKUPS_DIRNAME / dev_constants.UPLOADS_BACKUP_ZIP
     try:
         data = read_member(

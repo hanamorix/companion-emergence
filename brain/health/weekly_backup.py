@@ -1,5 +1,5 @@
-"""The weekly backup step (#838 spec 7.8, 7.9): the conversations that have ended move into ``backups/conversations.zip``, and
-every upload not yet in ``backups/uploads.zip`` is added to it.
+"""The weekly backup step (#838 spec 7.8, 7.9): the conversations that have ended move into ``backups/conversations.zip``, every
+upload not yet in ``backups/uploads.zip`` is added to it, and one that it holds and the disk lacks is put back.
 
 A conversation has ended when it has no buffer (a weekly or stale-resume rollover, a session close). This sweep is the only
 thing that moves a copy into the zip. It refreshes the copies with the daily step first, because a rollover and a close write
@@ -9,6 +9,7 @@ settle keeps its loose copies.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -31,13 +32,14 @@ from brain.health.blob_repair import (
     check_blob,
     move_damaged_blob_aside,
     name_sha,
+    put_back_missing_upload,
     read_blob_bytes,
 )
 from brain.health.daily_copy import ACTIVE_FOLDER, ARCHIVE_FOLDER, run_conversation_copies
 from brain.health.json_io import split_jsonl
 from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import read_fault
-from brain.images import image_blob_sha
+from brain.images import image_blob_sha, media_type_to_ext, sniff_media_type
 from brain.ingest.buffer import conversation_file_session
 from brain.utils.damaged_files import link_aside, move_aside
 from brain.utils.file_ops import delete_file, list_dir, read_bytes_stat, stat_path
@@ -111,6 +113,34 @@ def _mark_unread(persona_dir: Path, zip_path: Path) -> None:
     question_notice.update(persona_dir, change)
 
 
+def _conversation_name(_data: bytes, listed: str | None, header: str | None) -> str | None:
+    """The name of a conversation member found again: the list's, else the header's, when it is one this zip is given."""
+    for name in (listed, header):
+        folder, _, file = (name or "").partition("/")
+        if folder in (ACTIVE_FOLDER, ARCHIVE_FOLDER) and conversation_file_session(file) is not None:
+            return name
+    return None
+
+
+def _upload_sha(name: str) -> str | None:
+    """The hash that a member's name carries, when it is a name the app gives an upload."""
+    folder, _, file = name.partition("/")
+    if folder == "images":
+        return image_blob_sha(file)
+    return file if folder == "files" and name_sha(Path(file)) == file else None
+
+
+def _upload_name(data: bytes, listed: str | None, header: str | None) -> str:
+    """The name of an upload found again: its content's. The list's or the header's gives its folder and ending when it carries
+    that hash; else an image that is known by its first bytes goes to ``images/``, anything else to ``files/``."""
+    sha = hashlib.sha256(data).hexdigest()
+    for name in (listed, header):
+        if name is not None and _upload_sha(name) == sha:
+            return name
+    media_type = sniff_media_type(data)
+    return f"files/{sha}" if media_type is None else f"images/{sha}.{media_type_to_ext(media_type)}"
+
+
 def _add_or_rebuild(
     persona_dir: Path,
     zip_path: Path,
@@ -118,6 +148,7 @@ def _add_or_rebuild(
     every: Callable[[], list[str]],
     folder: Path,
     read: Callable[[Path, Path], bytes | None],
+    name_of: Callable[[bytes, str | None, str | None], str | None],
     *,
     unread_before: bool,
     should_stop: Callable[[], bool] | None,
@@ -152,6 +183,7 @@ def _add_or_rebuild(
             ((name, partial(read, persona_dir, folder / name)) for name in names),
             new_bytes=new_bytes,
             before_swap=partial(_set_aside, persona_dir, zip_path),
+            name_of=name_of,
             any_fault_is_damage=fault is not None,
             should_stop=should_stop,
         )
@@ -181,8 +213,19 @@ def _set_aside(persona_dir: Path, zip_path: Path, rebuilt: Rebuilt) -> Path:
     lost = [name for name, size in rebuilt.lost.items() if name not in rebuilt.held and not _intact(persona_dir, name, size)]
     detail = "the zip was damaged and is being made new"
     if rebuilt.list_damaged:
-        detail += "; its list of members could not be read, so what only it held is lost"
+        detail += "; its list of members was damaged"
+    if rebuilt.came_back:
+        detail += f"; members read again by their list entry or header: {rebuilt.came_back}"
     detail += f"; lost from the backup: {', '.join(lost)}" if lost else "; no member that could be named is lost"
+    # An upload is named by its content, so only a conversation's name can be in doubt.
+    by_header = [name for name in rebuilt.header_only if _upload_sha(name) is None]
+    if by_header:
+        detail += f"; under a name that only the header gives: {', '.join(by_header)}"
+    for listed, header, taken in rebuilt.renamed:
+        if _upload_sha(taken) is None:
+            detail += f"; the list names it {listed} and the header {header}, kept as {taken}"
+    if rebuilt.list_partial:
+        detail += "; the list could not be read whole, so others can be missing that cannot be named"
     logger.warning("weekly backup: %s: %s", zip_path, detail)
     report_anomaly(
         persona_dir,
@@ -234,6 +277,7 @@ def _sweep_conversations(persona_dir: Path, zip_path: Path, *, unread_before: bo
         lambda: names,
         copies,
         _bytes_of,
+        _conversation_name,
         unread_before=unread_before,
         should_stop=should_stop,
     )
@@ -255,9 +299,8 @@ def _bytes_of(persona_dir: Path, path: Path) -> bytes | None:
 
 def _uploads(persona_dir: Path) -> list[str]:
     """Every stored upload, as its path relative to the persona folder."""
-    images = [f"images/{name}" for name in list_dir(persona_dir / "images") if image_blob_sha(name) is not None]
-    files = [f"files/{name}" for name in list_dir(persona_dir / "files") if name_sha(Path(name)) == name]
-    return sorted(images + files)
+    names = (f"{folder}/{file}" for folder in ("images", "files") for file in list_dir(persona_dir / folder))
+    return sorted(name for name in names if _upload_sha(name) is not None)
 
 
 def _upload_bytes(persona_dir: Path, path: Path) -> bytes | None:
@@ -290,6 +333,17 @@ def _back_up_uploads(persona_dir: Path, zip_path: Path, *, unread_before: bool, 
         partial(_uploads, persona_dir),
         persona_dir,
         _upload_bytes,
+        _upload_name,
         unread_before=unread_before,
         should_stop=should_stop,
     )
+    # An upload that the zip holds and the disk lacks is put back, at every run: the put-back that is tried when a damaged file
+    # is moved aside can come before there is a good zip.
+    stop = should_stop or (lambda: False)
+    if stop():
+        return
+    for name in sorted(member_names(zip_path)):
+        if stop():
+            return
+        if _upload_sha(name) is not None:
+            put_back_missing_upload(persona_dir, persona_dir / name)

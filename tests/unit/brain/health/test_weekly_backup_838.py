@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import zipfile
 from pathlib import Path
@@ -473,7 +474,8 @@ def test_a_lost_member_that_is_still_on_the_disk_is_not_named(persona: Path) -> 
 def test_no_flipped_byte_loses_a_member_without_saying_so(persona: Path, monkeypatch) -> None:
     """Every byte of a small zip in turn: after one run that adds a file, each old member is either still given or named."""
     target = _zip(persona, "uploads.zip")
-    add_to_zip(target, [("files/a", lambda: b"a" * 8), ("files/b", lambda: b"b" * 8)])
+    a, b = (f"files/{hashlib.sha256(data).hexdigest()}" for data in (b"a" * 8, b"b" * 8))  # an upload is named by its content
+    add_to_zip(target, [(a, lambda: b"a" * 8), (b, lambda: b"b" * 8)])
     whole = target.read_bytes()
     sha = save_image_bytes(persona, PNG, "image/png").sha
     log = persona / dev_constants.HEARTBEAT_LOG_NAME
@@ -486,7 +488,7 @@ def test_no_flipped_byte_loses_a_member_without_saying_so(persona: Path, monkeyp
 
         new = _readable(target)
         said = log.read_text() if log.exists() else ""
-        for name, data in (("files/a", b"a" * 8), ("files/b", b"b" * 8)):
+        for name, data in ((a, b"a" * 8), (b, b"b" * 8)):
             # named as the list has it, which the flip may have changed
             assert new.get(name) == data or "lost from the backup: " in said or "could not be read" in said, (offset, name)
         assert f"images/{sha}.png" in new or "io_fault" in said, offset
@@ -520,6 +522,377 @@ def _flip(path: Path, offset: int) -> None:
 
 def _data_offset(info: zipfile.ZipInfo) -> int:
     return info.header_offset + 30 + len(info.filename) + 10  # the local header, the name, then into the packed bytes
+
+
+# -- whole members behind a damaged list (#838 step 50, B67) --------------------
+
+SEGMENTS = [f"archived_conversations/sess_old.{n:03}.jsonl" for n in range(2)] + ["active_conversations/sess_gone.jsonl"]
+
+
+def _app_members(half: str) -> dict[str, bytes]:
+    """Three members of ``half``'s zip under names the app gives, with nothing of them on the disk."""
+    if half == "conversations":
+        return {name: json.dumps(_turn("a") | {"text": f"turn {i} " * 30}).encode() + b"\n" for i, name in enumerate(SEGMENTS)}
+    blobs = [b"a stored note\n" * 20, PNG + b"first", b"another stored note\n" * 20]
+    folders = [("files/", ""), ("images/", ".png"), ("files/", "")]
+    return {
+        f"{folder}{hashlib.sha256(data).hexdigest()}{ext}": data for data, (folder, ext) in zip(blobs, folders, strict=True)
+    }
+
+
+def _zip_of(persona: Path, half: str, members: dict[str, bytes]) -> Path:
+    target = _zip(persona, f"{half}.zip")
+    add_to_zip(target, [(name, lambda data=data: data) for name, data in members.items()])
+    return target
+
+
+def _one_more(persona: Path, half: str) -> dict[str, bytes]:
+    """A file of the disk that the next run adds, so that it writes the zip."""
+    if half == "uploads":
+        data = PNG + b"new"
+        return {f"images/{save_image_bytes(persona, data, 'image/png').sha}.png": data}
+    _ended_conversation(persona)
+    return {BUFFER_NAME: _copy(persona, BUFFER_NAME).read_bytes(), SEGMENT_NAME: (persona / SEGMENT_NAME).read_bytes()}
+
+
+def _places(target: Path) -> tuple[list[zipfile.ZipInfo], list[int], int]:
+    """The entries of a sound zip, where each stands in the list, and where the end record stands."""
+    with zipfile.ZipFile(target) as zf:
+        infos, at = zf.infolist(), zf.start_dir
+    entries = []
+    for info in infos:
+        entries.append(at)
+        at += 46 + len(info.filename)
+    return infos, entries, at
+
+
+def _poke(path: Path, offset: int, new: bytes) -> None:
+    with open(path, "rb+") as fh:
+        fh.seek(offset)
+        fh.write(new)
+
+
+# (where, offset in it): the second member's entry, the end record, or the second member's own header
+_ENTRY_FIELDS = {
+    "signature": 0, "made-by": 4, "needed": 6, "flags": 8, "method": 10, "time": 12, "crc": 16, "packed-size": 20,
+    "size": 24, "name-length": 28, "extra-length": 30, "comment-length": 32, "disk": 34, "attributes": 38,
+    "place": 42, "name": 46 + 20,
+}
+_END_FIELDS = {"signature": 0, "disk": 4, "list-disk": 6, "count-here": 8, "count": 10, "list-size": 12, "list-place": 16, "comment": 20}
+_HEADER_FIELDS = {"signature": 0, "needed": 4, "flags": 6, "method": 8, "crc": 14, "packed-size": 18, "size": 22, "name-length": 26, "extra-length": 28, "name": 30 + 20}
+_DAMAGED_PARTS = (
+    [("entry", field) for field in _ENTRY_FIELDS]
+    + [("end", field) for field in _END_FIELDS]
+    + [("header", field) for field in _HEADER_FIELDS]
+    + [("cut", "inside-the-list"), ("data", "and-the-list")]
+)
+
+
+@pytest.mark.large_grid(reason="#838 A-47 asks for each part of the list and of the end record, in both zips", ids=72)
+@pytest.mark.parametrize(("where", "field"), _DAMAGED_PARTS, ids=[f"{w}-{f}" for w, f in _DAMAGED_PARTS])
+@pytest.mark.parametrize("half", ZIPS)
+def test_every_whole_member_of_a_damaged_zip_is_in_the_new_one(persona: Path, half: str, where: str, field: str) -> None:
+    members = _app_members(half)
+    target = _zip_of(persona, half, members)
+    infos, entries, end = _places(target)
+    whole = dict(members)
+    if where == "entry":
+        _flip(target, entries[1] + _ENTRY_FIELDS[field])
+    elif where == "end":
+        _flip(target, end + _END_FIELDS[field])
+    elif where == "header":
+        _flip(target, infos[1].header_offset + _HEADER_FIELDS[field])
+    elif where == "cut":
+        target.write_bytes(target.read_bytes()[: entries[1] + 10])
+    else:
+        _flip(target, _data_offset(infos[1]))
+        _flip(target, entries[0])
+        del whole[infos[1].filename]
+    added = _one_more(persona, half)
+
+    run_weekly_backups(persona)
+
+    new = _members(persona, f"{half}.zip")
+    assert new.items() >= (whole | added).items()
+    assert set(new) <= set(members) | set(added)
+    if where == "data":
+        (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+        assert "others can be missing" in row["detail"]
+
+
+@pytest.mark.parametrize(
+    ("damaged", "said", "not_said"),
+    [
+        ("list-signature", ["its list of members was damaged", "header: 3", "only the header gives", "others can be missing"], []),
+        ("list-place", ["its list of members was damaged", "header: 3"], ["others can be missing", "only the header"]),
+        ("one-header", ["header: 1"], ["list of members was damaged", "only the header", "others can be missing"]),
+    ],
+)
+def test_the_row_says_how_the_members_came_back(persona: Path, damaged: str, said: list[str], not_said: list[str]) -> None:
+    target = _zip_of(persona, "conversations", _app_members("conversations"))
+    infos, entries, end = _places(target)
+    _flip(target, {"list-signature": entries[0], "list-place": end + 16, "one-header": infos[1].header_offset}[damaged])
+    _one_more(persona, "conversations")
+
+    run_weekly_backups(persona)
+
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert all(text in row["detail"] for text in said), row["detail"]
+    assert not any(text in row["detail"] for text in not_said), row["detail"]
+    assert "no member that could be named is lost" in row["detail"]
+
+
+def _rename(target: Path, name: str, new: str, *, in_header: bool) -> None:
+    """Write ``new``, of the same length, over ``name`` in its header (the first place) or in its entry (the last)."""
+    data = target.read_bytes()
+    assert len(new) == len(name)
+    _poke(target, data.find(name.encode()) if in_header else data.rfind(name.encode()), new.encode())
+
+
+FIRST, SECOND, BUFFER = SEGMENTS
+OTHER = FIRST.replace(".000.", ".007.")
+NO_NAME = FIRST.replace("archived", "archivad")
+
+
+@pytest.mark.parametrize(
+    ("list_name", "header_name", "list_broken", "kept_as", "said"),
+    [
+        (OTHER, None, False, OTHER, [f"names it {OTHER} and the header {FIRST}, kept as {OTHER}"]),
+        (SECOND, None, False, FIRST, [f"names it {SECOND} and the header {FIRST}, kept as {FIRST}"]),
+        (NO_NAME, None, False, FIRST, []),
+        (None, OTHER, True, OTHER, [f"only the header gives: {OTHER}"]),
+        (NO_NAME, NO_NAME.replace("archivad", "archivid"), False, None, [f"lost from the backup: {NO_NAME}"]),
+    ],
+    ids=["both-count-the-list-wins", "the-list-name-is-a-siblings", "the-list-name-is-none", "no-list", "neither-counts"],
+)
+def test_a_conversation_found_again_is_named_by_the_list_then_its_header(
+    persona: Path, list_name: str | None, header_name: str | None, list_broken: bool, kept_as: str | None, said: list[str]
+) -> None:
+    members = _app_members("conversations")
+    target = _zip_of(persona, "conversations", members)
+    if list_name is not None:
+        _rename(target, FIRST, list_name, in_header=False)
+    if header_name is not None:
+        _rename(target, FIRST, header_name, in_header=True)
+    if list_broken:
+        _flip(target, _places(target)[1][0])
+    added = _one_more(persona, "conversations")
+
+    run_weekly_backups(persona)
+
+    expected = {name: data for name, data in members.items() if name != FIRST} | added
+    if kept_as is not None:
+        expected[kept_as] = members[FIRST]
+    assert _members(persona, "conversations.zip") == expected
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert all(text in row["detail"] for text in said), row["detail"]
+
+
+@pytest.mark.parametrize("kind", ["image", "file"])
+def test_an_upload_whose_names_are_both_damaged_is_named_by_its_content(persona: Path, kind: str) -> None:
+    members = _app_members("uploads")
+    target = _zip_of(persona, "uploads", members)
+    name = next(name for name in members if name.startswith(f"{kind}s/"))
+    for letter, in_header in (("y", True), ("x", False)):
+        _rename(target, name, letter * len(name), in_header=in_header)
+    added = _one_more(persona, "uploads")
+
+    run_weekly_backups(persona)
+
+    assert _members(persona, "uploads.zip") == members | added
+
+
+@pytest.mark.parametrize("field", ["size", "crc"])
+def test_a_member_with_a_wrong_size_or_check_number_is_not_taken(persona: Path, field: str) -> None:
+    members = _app_members("uploads")
+    target = _zip_of(persona, "uploads", members)
+    infos, entries, _end = _places(target)
+    _flip(target, entries[0])  # only the header is left to go by
+    _flip(target, infos[1].header_offset + _HEADER_FIELDS[field])
+    added = _one_more(persona, "uploads")
+
+    run_weekly_backups(persona)
+
+    lost = infos[1].filename
+    assert _members(persona, "uploads.zip") == {n: d for n, d in members.items() if n != lost} | added
+
+
+def test_a_member_of_zip64_size_with_a_damaged_header_comes_back(persona: Path, monkeypatch) -> None:
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 100)  # every member and place here needs the long fields
+    members = _app_members("uploads")
+    target = _zip_of(persona, "uploads", members)
+    infos = _places_of(target)
+    _flip(target, infos[0].header_offset)  # found by its entry, past the header's long field
+    added = _one_more(persona, "uploads")
+
+    run_weekly_backups(persona)
+
+    assert _members(persona, "uploads.zip") == members | added
+    _flip(target, _central_start(target))  # and by the headers, whose sizes are in that field
+    save_image_bytes(persona, PNG + b"later", "image/png")
+
+    run_weekly_backups(persona)
+
+    assert _members(persona, "uploads.zip").items() >= (members | added).items()
+
+
+def _places_of(target: Path) -> list[zipfile.ZipInfo]:
+    with zipfile.ZipFile(target) as zf:
+        return zf.infolist()
+
+
+def _central_start(target: Path) -> int:
+    with zipfile.ZipFile(target) as zf:
+        return zf.start_dir
+
+
+def test_a_member_found_again_leaves_a_different_copy_on_the_disk(persona: Path) -> None:
+    _ended_conversation(persona)
+    target = _zip_of(persona, "conversations", {SEGMENT_NAME: b"what the zip held\n"})
+    _flip(target, _central_start(target))
+
+    run_weekly_backups(persona)
+
+    assert _members(persona, "conversations.zip")[SEGMENT_NAME] == b"what the zip held\n"
+    assert _copy(persona, SEGMENT_NAME).read_bytes() == (persona / SEGMENT_NAME).read_bytes()
+    assert "alarmed_unrecoverable" in _actions(persona)
+
+
+@pytest.mark.parametrize(
+    ("fault", "passing"),
+    [("stop", False), ("a-passing-fault", True), ("a-piece-that-does-not-read", False)],
+)
+def test_a_walk_over_the_headers_that_cannot_finish(persona: Path, monkeypatch, fault: str, passing: bool) -> None:
+    """A stop, or a fault that may pass, publishes nothing; a part of the file that stays unreadable is passed over."""
+    members = _app_members("uploads")
+    target = _zip_of(persona, "uploads", members)
+    infos = _places_of(target)
+    _flip(target, _central_start(target))
+    before = target.read_bytes()
+    third = infos[2].header_offset
+    real = backup_zip._read_at
+
+    def read_at(fh, place: int, size: int) -> bytes:
+        if place == third and fault != "stop":
+            raise OSError(errno.EIO, "Input/output error")
+        return real(fh, place, size)
+
+    monkeypatch.setattr(backup_zip, "_read_at", read_at)
+    asked: list[int] = []
+
+    def rebuild():
+        return backup_zip.rebuild_zip(
+            target,
+            [],
+            new_bytes=lambda _old: 0,
+            before_swap=lambda _rebuilt: target,
+            name_of=weekly_backup._upload_name,
+            any_fault_is_damage=not passing,
+            should_stop=(lambda: asked.append(1) or len(asked) > 1) if fault == "stop" else None,
+        )
+
+    if passing:
+        with pytest.raises(OSError, match="Input/output"):
+            rebuild()
+    else:
+        assert rebuild().published is (fault != "stop")
+
+    if fault == "a-piece-that-does-not-read":
+        assert set(_members(persona, "uploads.zip")) == set(members) - {infos[2].filename}
+    else:
+        assert target.read_bytes() == before and _left(target.parent) == ["uploads.zip"]
+
+
+@pytest.mark.parametrize("state", ["missing-beside-a-sound-zip", "moved-aside-before-the-zip-is-new"])
+def test_an_upload_the_zip_holds_and_the_disk_lacks_is_put_back(persona: Path, state: str) -> None:
+    members = _app_members("uploads")
+    target = _zip_of(persona, "uploads", members)
+    name, data = next(iter(members.items()))
+    (persona / name).parent.mkdir(parents=True, exist_ok=True)
+    if state == "moved-aside-before-the-zip-is-new":
+        (persona / name).write_bytes(b"damaged")
+        _flip(target, _central_start(target))  # nothing can be put back from the zip as it is
+        _one_more(persona, "uploads")
+
+    run_weekly_backups(persona)
+
+    assert (persona / name).read_bytes() == data
+    assert all((persona / other).read_bytes() == members[other] for other in members)
+    assert "blob_put_back" in _actions(persona)
+
+
+def test_a_put_back_that_fails_does_not_stop_the_others(persona: Path) -> None:
+    members = _app_members("uploads")
+    target = _zip_of(persona, "uploads", members)
+    infos = _places_of(target)
+    first = min(members)
+    _flip(target, _data_offset(next(info for info in infos if info.filename == first)))
+
+    run_weekly_backups(persona)
+
+    assert not (persona / first).exists()
+    assert all((persona / name).read_bytes() == members[name] for name in members if name != first)
+
+
+def test_a_stop_leaves_the_put_back_for_the_next_run(persona: Path) -> None:
+    _zip_of(persona, "uploads", _app_members("uploads"))
+
+    run_weekly_backups(persona, lambda: True)
+
+    assert not (persona / "files").exists()
+
+
+def _entry_of(info: zipfile.ZipInfo) -> tuple:
+    """What a whole entry gives."""
+    return info.filename, info.compress_type, info.header_offset, info.CRC, info.compress_size, info.file_size
+
+
+def _random_damage(persona: Path, half: str, rounds: int) -> None:
+    """``rounds`` times: a few random bytes, runs of zeros or a cut in a small zip, then ``rebuild_zip``. A member whose data is
+    whole and whose entry or header is whole is in the new zip; nothing is in it with other bytes; every round ends."""
+    members = _app_members(half)
+    name_of = weekly_backup._upload_name if half == "uploads" else weekly_backup._conversation_name
+    target = _zip_of(persona, half, members)
+    sound = target.read_bytes()
+    listed = {info.filename: info for info in _places_of(target)}
+    spans = {
+        name: (info.header_offset, info.header_offset + 30 + len(name), info.compress_size) for name, info in listed.items()
+    }
+    chance = random.Random(50)
+    for turn in range(rounds):
+        damaged = bytearray(sound)
+        for _ in range(chance.randint(1, 3)):
+            at = chance.randrange(len(damaged))
+            kind = chance.choice(["byte", "byte", "byte", "zeros", "cut"])
+            if kind == "byte":
+                damaged[at] ^= chance.randrange(1, 256)
+            elif kind == "zeros":
+                run = len(damaged[at : at + chance.randint(1, 40)])
+                damaged[at : at + run] = bytes(run)
+            else:
+                del damaged[max(at, 1) :]
+        target.write_bytes(damaged)
+        try:
+            with zipfile.ZipFile(target) as zf:
+                entries = {_entry_of(info) for info in zf.infolist()}
+        except Exception:  # noqa: BLE001 - a damaged list
+            entries = set()
+
+        backup_zip.rebuild_zip(
+            target, [], new_bytes=lambda _old: 0, before_swap=lambda _rebuilt: target, name_of=name_of, any_fault_is_damage=False
+        )
+
+        new = _readable(target)
+        assert set(new.values()) <= set(members.values()), turn
+        for name, (header, data, size) in spans.items():
+            whole_data = damaged[data : data + size] == sound[data : data + size]
+            if whole_data and (damaged[header:data] == sound[header:data] or _entry_of(listed[name]) in entries):
+                assert members[name] in new.values(), (turn, name)
+
+
+@pytest.mark.parametrize("half", ZIPS)
+def test_no_random_damage_loses_a_whole_member_or_takes_wrong_bytes(persona: Path, half: str) -> None:
+    _random_damage(persona, half, 120)
 
 
 def test_a_failed_run_leaves_the_old_zip_and_nothing_unfinished(persona: Path) -> None:
