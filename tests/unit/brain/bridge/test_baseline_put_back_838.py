@@ -192,10 +192,10 @@ def test_the_hourly_job_keeps_the_copy_of_a_database_emptied_while_it_is_copied(
     assert db_copy.copy_databases(persona)
     real = db_copy.open_copy_source
 
-    def emptied_first(path):
+    def emptied_first(path, *options):
         if Path(path) == persona / name:
             Path(path).write_bytes(b"")
-        return real(path)
+        return real(path, *options)
 
     monkeypatch.setattr(db_copy, "open_copy_source", emptied_first)
 
