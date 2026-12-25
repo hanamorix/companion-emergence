@@ -65,7 +65,8 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
     (``path_identity.is_within_authorized``).
 
     Accepted edges (#838 5.1, P4): the persona test is by the spelled path with its parent folder resolved, so a symlink FILE
-    inside the persona folder is ``PERSONA`` whatever it points at, and its kept copy is a second name for the target's bytes;
+    inside the persona folder is ``PERSONA`` whatever it points at, and its kept copy is a second name for the target's bytes
+    unless the caller passes :func:`link_aside` the bytes;
     the persona test is ``Path.relative_to``, case-sensitive, so on a case-insensitive volume a persona folder and a file spelled
     in different case fail it and fall to the home test, which is by file identity (``NONE`` there: nothing is kept aside, the
     repair still runs). Callers derive both from one persona folder, so they agree.

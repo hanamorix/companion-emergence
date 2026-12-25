@@ -17,13 +17,13 @@ evolve without a model rebuild.
 from __future__ import annotations
 
 import logging
-import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from brain import dev_constants, prompt_strings
+from brain.files.path_identity import real_path
 from brain.health import question_notice
 from brain.health.anomaly import BrainAnomaly
 from brain.health.json_io import read_text_result
@@ -149,9 +149,10 @@ def accept_offer(persona_dir: Path, name: str) -> str:
             return ""
         raw = read_bytes_stat(path)[0]
         text, _removed, _gaps = salvage(raw)
-        target = os.path.realpath(path) if is_link(path) else None  # before the write: the link is gone after it
+        linked = is_link(path)
+        target = real_path(path) if linked else None  # before the write: the link is gone after it
         stamp = _filename_safe_timestamp(datetime.now(UTC))
-        kept = link_aside(path, persona_dir, stamp, data=None if target is None else raw)
+        kept = link_aside(path, persona_dir, stamp, data=raw if linked else None)
         # keep_backups=False: the chain holds only damaged copies, or nothing, and the damaged file is kept above
         if text is None:
             save_with_backup_text(path, _default(persona_dir, name), keep_backups=False)
@@ -160,7 +161,7 @@ def accept_offer(persona_dir: Path, name: str) -> str:
     instead = "the starter voice" if name == _NAME else "an empty file"
     done = f"{instead} was written to" if text is None else f"the salvaged {path.stem} is in"  # wording: owner, end of build
     words = f"{done} {path}; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
-    if target is not None:
+    if linked:
         replaced = f"{path} was a link to {target} and is now a plain file; the file it pointed to is not changed."
         words = f"{words}. {replaced}"  # wording: owner, end of build
     return words
