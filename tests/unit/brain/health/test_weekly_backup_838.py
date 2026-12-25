@@ -20,7 +20,7 @@ import pytest
 
 from brain import dev_constants
 from brain.health import backup_zip, weekly_backup
-from brain.health.backup_zip import add_to_zip
+from brain.health.backup_zip import add_to_zip, own_name
 from brain.health.daily_copy import run_daily_copies
 from brain.health.weekly_backup import run_weekly_backups
 from brain.images import read_image_bytes, save_image_bytes
@@ -626,7 +626,7 @@ def test_every_whole_member_of_a_damaged_zip_is_in_the_new_one(persona: Path, ha
 
 @pytest.mark.parametrize(
     "damage",
-    ["every-place-up", "every-place-down", "two-places-swapped", "one-place-moved-over-an-entry", "an-entry-listed-twice", "check-number-and-header-name", "numbers-zeroed"],
+    ["every-place-up", "every-place-down", "two-places-swapped", "one-place-moved-over-an-entry", "an-entry-listed-twice", "check-number-and-header-name", "numbers-zeroed", "stored-and-holding-nothing"],
 )
 def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Path, damage: str) -> None:
     """A damaged place in the list can be another member's header: each keeps its own name, and all come back."""
@@ -646,6 +646,10 @@ def test_a_member_gets_no_name_from_an_entry_that_describes_another(persona: Pat
         _poke(target, entries[0] + 32, struct.pack("<H", entries[2] - entries[1]))
     elif damage == "numbers-zeroed":  # check number and sizes: zipfile would read an empty member with a right check number
         _poke(target, entries[0] + 16, bytes(12))
+    elif damage == "stored-and-holding-nothing":  # packed bytes left: a stored member of no size reads as empty, check right
+        _poke(target, entries[0] + 10, bytes(2))
+        _poke(target, entries[0] + 16, bytes(4))
+        _poke(target, entries[0] + 24, bytes(4))
     elif damage == "an-entry-listed-twice":
         _poke(target, entries[1], target.read_bytes()[entries[0] : entries[1]])
     else:
@@ -708,13 +712,13 @@ NO_NAME = FIRST.replace("archived", "archivad")
 @pytest.mark.parametrize(
     ("list_name", "header_name", "list_broken", "kept_as", "said"),
     [
-        (OTHER, None, False, OTHER, [f"names it {OTHER} and the header {FIRST}, kept as {OTHER}"]),
-        (SECOND, None, False, FIRST, [f"names it {SECOND} and the header {FIRST}, kept as {FIRST}"]),
+        (OTHER, None, False, "own", [f"names it {OTHER} and the header {FIRST}, kept under neither, as {OTHER}."]),
+        (SECOND, None, False, "own", [f"names it {SECOND} and the header {FIRST}, kept under neither, as {SECOND}."]),
         (NO_NAME, None, False, FIRST, []),
         (None, OTHER, True, OTHER, [f"only the header gives: {OTHER}"]),
         (NO_NAME, NO_NAME.replace("archivad", "archivid"), False, None, [f"lost from the backup: {NO_NAME}"]),
     ],
-    ids=["both-count-the-list-wins", "the-list-name-is-a-siblings", "the-list-name-is-none", "no-list", "neither-counts"],
+    ids=["both-count-and-differ", "the-list-name-is-a-siblings", "the-list-name-is-none", "no-list", "neither-counts"],
 )
 def test_a_conversation_found_again_is_named_by_the_list_then_its_header(
     persona: Path, list_name: str | None, header_name: str | None, list_broken: bool, kept_as: str | None, said: list[str]
@@ -732,11 +736,72 @@ def test_a_conversation_found_again_is_named_by_the_list_then_its_header(
     run_weekly_backups(persona)
 
     expected = {name: data for name, data in members.items() if name != FIRST} | added
+    if kept_as == "own":  # under neither name: made from the list's and the text's check number
+        kept_as = own_name(list_name, members[FIRST])
     if kept_as is not None:
         expected[kept_as] = members[FIRST]
     assert _members(persona, "conversations.zip") == expected
     (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
-    assert all(text in row["detail"] for text in said), row["detail"]
+    assert all(text.rstrip(".") in row["detail"] for text in said), row["detail"]
+
+
+@pytest.mark.parametrize(
+    "header_name", [FIRST, SECOND.replace("archived", "archivad")], ids=["both-read-through-the-list", "one-by-the-list-only"]
+)
+def test_two_texts_that_claim_one_name_are_both_kept_under_names_of_their_own(persona: Path, header_name: str) -> None:
+    """Nobody takes the name. The live file is added again under it, and a later rebuild keeps both texts (B80)."""
+    members = _app_members("conversations")
+    target = _zip_of(persona, "conversations", members)
+    _rename(target, SECOND, header_name, in_header=True)
+    _rename(target, SECOND, FIRST, in_header=False)
+    added = _one_more(persona, "conversations")
+
+    run_weekly_backups(persona)
+
+    own = {own_name(FIRST, members[name]): members[name] for name in (FIRST, SECOND)}
+    expected = own | {BUFFER: members[BUFFER]} | added
+    assert _members(persona, "conversations.zip") == expected
+    (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert f"two claimed the name {FIRST}" in row["detail"] and all(name in row["detail"] for name in own), row["detail"]
+    assert "only the header" not in row["detail"], row["detail"]
+
+    (persona / FIRST).write_bytes(members[FIRST])
+    run_daily_copies(persona)
+    run_weekly_backups(persona)
+
+    assert _members(persona, "conversations.zip") == expected | {FIRST: members[FIRST]}
+
+    _flip(target, _places(target)[1][0])  # the list again: every member is now found by its header
+    later = "archived_conversations/sess_two.000.jsonl"
+    (persona / later).write_bytes(members[FIRST])
+    run_daily_copies(persona)
+    run_weekly_backups(persona)
+
+    assert _members(persona, "conversations.zip") == expected | {FIRST: members[FIRST], later: members[FIRST]}
+    header_only = _rows(persona)[-1]["detail"].partition("only the header gives: ")[2].partition(";")[0]
+    assert BUFFER in header_only and not any(name in header_only for name in own), header_only
+
+
+@pytest.mark.parametrize(
+    ("method", "list_broken"),
+    [(zipfile.ZIP_STORED, False), (zipfile.ZIP_DEFLATED, True), (zipfile.ZIP_LZMA, False)],
+    ids=["stored", "deflate-with-a-damaged-list", "lzma"],
+)
+def test_a_zip_packed_again_by_hand_is_read(persona: Path, method: int, list_broken: bool) -> None:
+    members = _app_members("uploads")
+    target = _zip_of(persona, "uploads", members)
+    with zipfile.ZipFile(target, "w", compression=method) as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    if list_broken:
+        _flip(target, _central_start(target))
+    added = _one_more(persona, "uploads")
+
+    run_weekly_backups(persona)
+
+    assert _readable(target) == members | added  # a sound one keeps the packing it has
+    rows = [a["detail"] for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert len(rows) == list_broken and all("no member that could be named is lost" in row for row in rows), rows
 
 
 @pytest.mark.parametrize("kind", ["image", "file"])
@@ -939,8 +1004,14 @@ def _random_damage(persona: Path, half: str, rounds: int) -> None:
         for name, content in new.items():
             original = next(sound_name for sound_name, data in members.items() if data == content)
             header, data, _size = spans[original]
-            # Another name only from a damaged header, or from an entry's damaged name; never one an entry has for another.
-            assert name == original or damaged[header:data] != sound[header:data] or name in listed_names - set(members), turn
+            # Another name only from a damaged header, or from an entry's damaged name; never one an entry has for another,
+            # unless the text is under a name of its own (B80: a name in doubt).
+            assert (
+                name == original
+                or damaged[header:data] != sound[header:data]
+                or name in listed_names - set(members)
+                or name.endswith(own_name("", content))
+            ), turn
         for name, (header, data, size) in spans.items():
             whole_data = damaged[data : data + size] == sound[data : data + size]
             if whole_data and (damaged[header:data] == sound[header:data] or _entry_of(listed[name]) in entries):

@@ -11,8 +11,9 @@ The order is semantic. The pragmas come after the integrity check so that a
 corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
-Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes, after the
-memories FTS check. Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
+Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes. The search
+index of ``memories.db`` is checked at an open only when that check does not pass, and by the bridge at its start (#838
+B90). Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
 mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7). In the
 live pair a short ordinary index is damage too while the pair has a verified copy (`_mend_indexes`).
 
@@ -543,17 +544,19 @@ def _is_covered(db_path: Path) -> bool:
     return db_path.name in {Path(name).name for name in names}
 
 
-def _check_search_index(db_path: Path, works_conn: sqlite3.Connection | None = None) -> None:
-    """The check of a search index: of ``memories.db`` before the integrity check (spec 8.7), and of ``works.db``, on
-    ``works_conn``, after that check has passed (#838 B76). A fault of the check itself does not fail the open; a refusal of its
-    own open (the damage note, or a database that lost changes) does."""
+def check_search_index(db_path: Path, works_conn: sqlite3.Connection | None = None, *, once: bool = True) -> None:
+    """The check of a search index: of ``memories.db`` (#838 B90: at the bridge's start; in any other process when a first
+    open's integrity check does not pass; and in the hourly copy job), and of ``works.db``,
+    on ``works_conn``, after that check has passed (#838 B76). ``once``: the check of ``memories.db`` is made at most once per
+    process. A fault of the check itself does not fail the open; a refusal of its own open (the damage note, or a database
+    that lost changes) does, and so does a database held past the whole wait."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
         if works_conn is None:
-            from brain.memory.db_health import run_fts_health_check_once
+            from brain.memory import db_health
 
-            run_fts_health_check_once(db_path)
+            (db_health.run_fts_health_check_once if once else db_health.run_fts_health_check)(db_path)
         else:
             from brain.works.store import check_and_mend_search_index
 
@@ -710,13 +713,26 @@ def _connect_checked(
     ``asked``: the store passed ``integrity_check=True``. ``first``: this process's first open of the database, which checks
     whatever the store passed; damage that `_check_and_mend` leaves goes to ``check_failed``. A check that could not be made
     (a held or unreadable database) is no damage: it fails only an open that asked for it. A mend that met a lock or a full or
-    read-only disk fails the open either way."""
+    read-only disk fails the open either way.
+
+    When a first open's check of ``memories.db`` does not pass, for any reason but a held database, its search index is checked
+    and the integrity check made once more, before anything is stopped or the open fails (#838 B90: a dropped table of the
+    index reads as "SQL logic error")."""
     from brain.health.anomaly import BrainIntegrityError
 
     if not (asked or first):
         return connect(), False
+    check = partial(_check_and_mend, connect, db_path, caller, timeout=timeout, mends=mends)
     try:
-        return _check_and_mend(connect, db_path, caller, timeout=timeout, mends=mends), True
+        try:
+            return check(), True
+        except BrainIntegrityError as exc:
+            if not (first and Path(db_path).name == "memories.db") or is_lock_error(exc.__cause__):
+                raise
+            # a search-index check that meets a held database is left out: what the integrity check found still counts
+            with suppress(sqlite3.Error):
+                check_search_index(Path(db_path), once=False)
+            return check(), True
     except BrainIntegrityError as exc:
         damaged = integrity_retry.is_damage(exc)
         if str(db_path) != ":memory:" and (damaged or asked):
@@ -912,8 +928,6 @@ def open_store_connection(
                     else:
                         _checking.add(key)
                         try:
-                            if path.name == "memories.db":
-                                _check_search_index(path)
                             conn, checked = open_once(True)
                             if checked:
                                 _checked.add(key)  # else the next open tries again
@@ -921,7 +935,7 @@ def open_store_connection(
 
                                 if path.name == WORKS_DB_FILENAME:
                                     with close_on_error(conn):
-                                        _check_search_index(path, conn)
+                                        check_search_index(path, conn)
                         finally:
                             _checking.discard(key)
         except sqlite3.Error as exc:

@@ -21,7 +21,10 @@ change log and pair record (``sqlite_open.lost_changes``; spec 8.3, build answer
 a new file put in its place, is damage as at an open, and neither copy is replaced. Neither is replaced when the comparison
 cannot be made.
 
-The job writes copies, clears those logs and starts that stop, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
+Before it copies ``memories.db``, and after that comparison, the job checks its search index and makes it anew when it is
+damaged (``sqlite_open.check_search_index``, #838 B90).
+
+The job writes copies, clears those logs, mends that index and starts that stop, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
 restores from the copies and replays the logs onto them. A failure (a backup, a check, a
 publish, a file that cannot be looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its
 persona-relative path, so it counts toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer
@@ -70,6 +73,7 @@ from brain.utils.sqlite_open import (
     CopyStoppedError,
     DatabaseFile,
     check_database_file,
+    check_search_index,
     clear_change_log,
     copy_database,
     database_copy_path,
@@ -133,6 +137,8 @@ def copy_databases(
         # one that is not there, with no copy, is not compared: it has nothing to replace, and it can be one being made
         present = [db for db, state in zip(pair, states, strict=True) if state is DatabaseFile.PRESENT]
         if not any(state in (DatabaseFile.EMPTIED, None) for state in states) and not _may_not_copy(persona_dir, present):
+            if pair[0] in present:
+                _check_memories_index(pair[0])
             if present == pair:
                 pair_kept = _copy_pair(persona_dir, pair, stopping, stop_clearing)
             else:
@@ -206,6 +212,15 @@ def _may_not_copy(persona_dir: Path, present: list[Path]) -> bool:
             hand_over_lost_changes(db, finding, finder="hourly copy")
             return True
     return False
+
+
+def _check_memories_index(db: Path) -> None:
+    """The check of the memories' search index, made each time before ``memories.db`` is copied (#838 B90). A failure does not
+    stop the copy."""
+    try:
+        check_search_index(db, once=False)
+    except (sqlite3.Error, BrainIntegrityError) as exc:  # held or refused: the copy meets and reports what is wrong
+        logger.warning("the search index of %s was not checked (%s)", db, exc)
 
 
 def _temp(db: Path) -> Path:

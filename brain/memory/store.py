@@ -1279,24 +1279,24 @@ class MemoryStore:
         # Index on state — used by forgetting pass to find fading rows fast.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_state ON memories(state)")
         self._conn.commit()
-        # FTS5 integrity-check/rebuild backstop (formerly `_boot_fts_backstop`,
-        # run unconditionally on EVERY open) has moved to a once-per-process
-        # check in `brain.memory.db_health.run_fts_health_check_once`, called
-        # by the shared open at a process's first open of memories.db
-        # (#838 spec 8.7) — not from this constructor, so a later
-        # `MemoryStore()` open never takes the write lock this check needs.
+        # The FTS5 integrity-check/rebuild backstop (formerly `_boot_fts_backstop`,
+        # run unconditionally on EVERY open) is `brain.memory.db_health`, called
+        # at the bridge's start, by the hourly copy job, and by the shared open
+        # when an integrity check does not pass (#838 B90), not from this
+        # constructor, so a later `MemoryStore()` open never takes the write lock
+        # this check needs.
 
     def close(self) -> None:
         """Close the underlying connection. Safe to call multiple times."""
         self._conn.close()
 
     # --- FTS health check (brain.memory.db_health) -----------------------------
-    # The once-per-process FTS check runs on a connection of its own BEFORE any
-    # MemoryStore exists for the persona: constructing one would run the integrity
-    # check (raising instead of classifying) and create the schema (hiding the
-    # `no_schema` and `fts_missing_backfilled` outcomes). So these are static, take
-    # that bare connection, and hold the SQL; db_health decides what the result
-    # means and when to end the transaction.
+    # The FTS check of an open and of the hourly copy job runs on a connection of
+    # its own, never through a MemoryStore: constructing one would run the
+    # integrity check (raising instead of classifying) and create the schema
+    # (hiding the `no_schema` and `fts_missing_backfilled` outcomes). So these are
+    # static, take that bare connection, and hold the SQL; db_health decides what
+    # the result means and when to end the transaction.
 
     @staticmethod
     def connect_for_fts_health(db_path: str | Path) -> sqlite3.Connection:
@@ -1526,9 +1526,9 @@ class MemoryStore:
         another process had mended it just before. Nothing else is checked here, so a failed save never stops the app.
 
         This is done for a new memory only. A change of an old memory's words, a fade, an unfade or a delete that fails over a
-        damaged index fails until the index is mended (the memory stays as it was), and a search of an index damaged after
-        this process's first open can come back empty or with an error until a failed save mends it; where saves still succeed
-        (an emptied index table), until another first open."""
+        damaged index fails until the index is mended (the memory stays as it was), and a search of an index damaged since
+        the last check of it can come back empty or with an error until a save fails, a restart of the bridge or the next
+        hourly copy run (#838 B90)."""
         if str(self._db_path) == ":memory:":
             return False
         # imported here: db_health imports this module
