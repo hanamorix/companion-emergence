@@ -603,6 +603,7 @@ def test_a_time_that_cannot_be_saved_leaves_the_fading_for_the_next_tick(
     assert live_engine.hebbian.weight("a", "b") == pytest.approx(0.48, abs=1e-4)
 
 
+@pytest.mark.no_base_failure(reason="guards the new early save: a dry run must not write it; nothing wrote it before")
 def test_a_dry_run_leaves_the_fading_for_the_next_tick(live_engine: HeartbeatEngine) -> None:
     live_engine.run_tick(trigger="open")  # init
     before = live_engine.state_path.read_bytes()
