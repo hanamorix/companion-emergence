@@ -203,6 +203,15 @@ def run_repair(persona_dir: Path, *, sleep: Callable[[float], None] = time.sleep
     offer.finish()
 
 
+def _sides(db: Path) -> list[str]:
+    """The suffixes of the side files beside ``db`` that hold something of it: a ``-wal`` or ``-journal`` with bytes."""
+    return [
+        suffix
+        for suffix in ("-wal", "-journal")
+        if (side := stat_path(db.with_name(db.name + suffix))) is not None and side.size
+    ]
+
+
 class _KeptAside:
     """What one repair process has kept aside, or has put in place itself, so that a further attempt copies no unchanged kept
     file again, except into a new set (spec 8.7, build answers B66, B83): a repair that fails for days keeps one set, also
@@ -216,6 +225,21 @@ class _KeptAside:
         self._known: dict[tuple[Path, tuple[int, int, int]], tuple[Path, int, int] | bool] = {}
         self.last: dict[Path, Path] = {}  # database or hourly copy -> where its file was last kept
         self.folders: set[str] = set()  # the folders of damaged_files/ filled by this process, persona-relative
+        self._beside: dict[tuple[Path, tuple[int, int, int]], Path] = {}  # as `_known`: where its side files were moved to
+
+    def moved(self, db: Path, key: tuple[int, int, int]) -> None:
+        """The side files of the file in place were moved beside its kept copy."""
+        self._beside[db, key] = self._known[db, key][0]
+
+    def read_beside(self, db: Path) -> Path | None:
+        """The kept copy beside which the ``-wal`` or ``-journal`` of the very file at ``db`` lies, moved there by an attempt
+        that then failed: a salvage reads the file with them (spec 8.7, B83).
+
+        Accepted edges (P4): only the process that moved them knows it, so after a repair that was killed, or with the computer
+        off, the file is read without them (they stay in the kept folder); a new ``-wal`` that another program writes beside
+        the unchanged file is read in the moved one's place."""
+        live = stat_path(db)
+        return None if live is None else self._beside.get((db, live.key))
 
     def kept(self, path: Path, key: tuple[int, int, int], where: Path) -> None:
         made = stat_path(where)
@@ -261,11 +285,7 @@ class _KeptAside:
         dated = root / home.relative_to(root).parts[0]
         for db in databases:
             live = stat_path(db)
-            sides = [
-                suffix
-                for suffix in ("-wal", "-journal")
-                if (side := stat_path(db.with_name(db.name + suffix))) is not None and side.size
-            ]
+            sides = _sides(db)
             if live is not None and not self.holds(db, live, dated):
                 names = ["", "-wal", "-journal"]  # the file goes there, so nothing of an older one may be beside it
             elif live is not None:
@@ -281,10 +301,8 @@ class _KeptAside:
         """Whether every file in place is one that is kept, and still lies where it was kept, or that was put there, unchanged
         (the same file, size and time) with nothing in a ``-wal`` or a ``-journal``."""
         for db in databases:
-            for suffix in ("-wal", "-journal"):
-                side = stat_path(db.with_name(db.name + suffix))
-                if side is not None and side.size:
-                    return False
+            if _sides(db):
+                return False
             live = stat_path(db)
             if live is None:
                 continue
@@ -852,11 +870,12 @@ def _salvage(
             stopped: list[str] = []
             for name, db in zip(group, databases, strict=True):
                 workdir = work / name  # a folder per database: two can share a file name
-                temp, words = _read_member(persona_dir, name, workdir, stopped)
+                beside = aside.read_beside(db)
+                temp, words = _read_member(persona_dir, name, workdir, stopped, beside)
                 if temp is not None:
                     found[name] = temp
                 elif name == PAIR_DATABASES[1] and (
-                    database_file_state(db) is not DatabaseFile.PRESENT or database_holds_no_table(db, workdir)
+                    database_file_state(db) is not DatabaseFile.PRESENT or database_holds_no_table(db, workdir, beside)
                 ):
                     # gone: with neither a change log nor a pair record nothing says that there ever were links (S120)
                     if logs or stat_path(persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME) is not None:
@@ -917,7 +936,9 @@ def _check_room(persona_dir: Path, databases: list[Path]) -> None:
         raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
 
 
-def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]) -> tuple[Path | None, list[str]]:
+def _read_member(
+    persona_dir: Path, name: str, workdir: Path, stopped: list[str], beside: Path | None
+) -> tuple[Path | None, list[str]]:
     """What can be read of one database, as a temp file (None when nothing can), and the question's sentences about it.
     ``stopped`` gets one sentence for each reading in which SQLite's program did not finish (build answer B58). Its
     hourly copy, verified or not, is read too wherever there is one: it is offered when nothing can be read of the database
@@ -933,7 +954,7 @@ def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]
     tally, of_copy_tally = RowTally.new(), RowTally.new()  # of the reading that is offered, and of the copy's
     if database_file_state(db) is DatabaseFile.PRESENT:
         make_dirs(workdir / "live")
-        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally)
+        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally, beside)
     if stat_path(copy) is not None:
         make_dirs(workdir / "copy")
         copy_in_part: list[str] = []
@@ -962,11 +983,18 @@ def _read_member(persona_dir: Path, name: str, workdir: Path, stopped: list[str]
 
 
 def _salvage_one(
-    source: Path, workdir: Path, what: str, needs: str | None, in_part: list[str], stopped: list[str], tally: RowTally
+    source: Path,
+    workdir: Path,
+    what: str,
+    needs: str | None,
+    in_part: list[str],
+    stopped: list[str],
+    tally: RowTally,
+    beside: Path | None = None,
 ) -> Path | None:
     """`salvage_database`, with the sentence about a program that did not finish reading ``what``."""
     why: list[str] = []
-    temp = salvage_database(source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally)
+    temp = salvage_database(source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally, beside=beside)
     stopped.extend(  # wording: owner, end of build
         f"SQLite's recovery program did not finish reading {what} ({reason}), so the damaged file may hold more than was read."
         for reason in why
@@ -1355,6 +1383,7 @@ def _swap(
             live = stat_path(db)
             dated = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp
             held = live is not None and aside.holds(db, live, dated)
+            sides = _sides(db)
             # recorded as soon as the copy is made, also when a side file then cannot be moved
             kept = move_database_aside(
                 db,
@@ -1364,6 +1393,8 @@ def _swap(
                 sidecars=dev_constants.DATABASE_SIDECAR_SUFFIXES if held else None,
                 on_kept=None if live is None or held else partial(aside.kept, db, live.key),
             )
+            if live is not None and _sides(db) != sides:  # moved, also when another side file then was not
+                aside.moved(db, live.key)
             if live is not None and not held and kept is None:
                 raise OSError(f"the damaged {db.name} could not be kept aside")
         where = aside.last.get(db)

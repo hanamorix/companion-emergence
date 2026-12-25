@@ -1159,10 +1159,10 @@ def test_a_full_disk_or_a_held_file_fails_the_attempt_and_never_leads_to_the_old
     before = _bytes(persona)
     fresh = sqlite_open._fresh_copy
 
-    def failing(source, workdir):
+    def failing(source, workdir, beside=None):
         if source == persona / "memories.db":
             raise fault
-        return fresh(source, workdir)
+        return fresh(source, workdir, beside)
 
     monkeypatch.setattr(sqlite_open, "_fresh_copy", failing)
 
@@ -1172,6 +1172,43 @@ def test_a_full_disk_or_a_held_file_fails_the_attempt_and_never_leads_to_the_old
     refused = damage_note.refusal_words(persona)
     assert "failed and is being tried again (memories.db, hebbian.db)" in refused and said in refused
     assert (named is None) or f"({named})" in refused
+
+
+def test_a_further_attempt_reads_the_wal_that_an_earlier_one_moved_aside(persona, starts, _no_real_stop, monkeypatch):
+    _pair(persona)
+    monkeypatch.setattr(db_repair, "_still_damaged", lambda *_: True)  # what is read is under test, not the finding
+    with closing(MemoryStore(persona / "memories.db")) as store, closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        newer = store.create(Memory.create_new(content="newest", memory_type="event", domain="d"))
+        older = _query(persona / "memories.db", "SELECT id FROM memories WHERE content = 'memory 0'")[0][0]
+        links.strengthen(older, newer, delta=0.5)
+        newest = {p: p.read_bytes() for name in PAIR for p in (persona / name, persona / f"{name}-wal")}
+    for path, data in newest.items():  # as a killed app leaves it: the newest of both in the -wal alone
+        path.write_bytes(data)
+    _new_process()
+    link, replace = sqlite_open.link_aside, db_repair.replace_file
+    links_fail, renames_fail = [True], [True, True]
+
+    def failing(real, at, left):
+        def run(*args, **kwargs):
+            if args[at] == persona / "hebbian.db" and left:
+                left.pop()
+                raise PermissionError("held")
+            return real(*args, **kwargs)
+
+        return run
+
+    # the first swap fails at the hebbian link, with memories' -wal moved; two more at the hebbian rename
+    monkeypatch.setattr(sqlite_open, "link_aside", failing(link, 0, links_fail))
+    monkeypatch.setattr(db_repair, "replace_file", failing(replace, 1, renames_fail))
+    _write_note(persona)
+    press = iter(range(1, 20))
+
+    db_repair.run_repair(persona, sleep=_user(*[partial(_press_next, persona, press)] * 12))
+
+    assert not links_fail and not renames_fail and _note(persona) is None
+    assert ("newest",) in _query(persona / "memories.db", "SELECT content FROM memories")
+    edges = _query(persona / "hebbian.db", "SELECT memory_a, memory_b FROM hebbian_edges")
+    assert tuple(sorted((older, newer))) in [tuple(sorted(edge)) for edge in edges]
 
 
 class _KillAt:
