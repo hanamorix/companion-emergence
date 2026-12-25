@@ -15,7 +15,8 @@ This module runs the check explicitly, classifies the result, makes the FTS
 index anew only on real damage, logs what it finds wrong and writes a row for an
 index made anew (#838 spec 6.1, B76). The bridge calls it at its start, at most
 once per process per resolved database path (#838 B90). The shared open calls it
-only when a first open's integrity check of `memories.db` does not pass. The
+only when a first open's integrity check of `memories.db` does not pass, and a check of the live file that ends in
+SQLite's plain error makes it on a plain connection (B89). The
 bridge's hourly copy job makes it before it copies `memories.db`. It also runs after a failed save of
 a new memory (`MemoryStore._mend_search_index`, on the store's own connection).
 
@@ -241,17 +242,18 @@ def run_fts_health_check(db_path: str | Path) -> None:
         conn.close()
 
 
-def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool:
+def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool | None:
     """Check the search index on `conn`, which holds no open transaction, and make it anew when it is damaged. True when the
     check ran to its end and left no damage it found unmended, so that a save which failed is worth making once more; False
-    when it could not be made (a held database) or what it found could not be mended."""
+    when what it found could not be mended; None when it could not be made (a held database) or a fault from outside stopped
+    the mend."""
     resolved = Path(db_path).resolve()
     result, error = _classify_and_run(conn)
     if result in ("healthy", "no_schema"):
         return True
     if result not in _REBUILD_ON:
         logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
-        return result == "fts_missing_backfilled"  # else a held database: the check could not be made
+        return True if result == "fts_missing_backfilled" else None  # else a held database: the check could not be made
     report = partial(_report_rebuilt, resolved, result)
     return mend_search_index(logger, conn, resolved, "memories_fts", result, error, MemoryStore.fts_remake, report)
 
