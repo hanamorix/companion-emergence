@@ -21,7 +21,7 @@ from typing import Any
 from brain import prompt_strings
 from brain.health.parse_failures import record_parse_failure
 from brain.initiate.schemas import Decision, InitiateCandidate
-from brain.utils.llm_output import loads_json_object
+from brain.utils.llm_output import loads_json_object, whole_text
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def compose_subject(
         seg[0] + companion_name + seg[1] + sources_line + seg[2] + tags_line
         + seg[3] + excerpt_block + seg[4]
     )
-    return provider.complete(prompt).strip()
+    return whole_text(provider.complete(prompt)).strip()
 
 
 def compose_tone(
@@ -103,7 +103,7 @@ def compose_tone(
         f"{emotional_line}\n\n"
         "Message (one paragraph):"
     )
-    return provider.complete(prompt).strip()
+    return whole_text(provider.complete(prompt)).strip()
 
 
 def compose_decision(

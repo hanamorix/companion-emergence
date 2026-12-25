@@ -23,6 +23,7 @@ from typing import Literal
 from brain import prompt_strings
 from brain.health.json_io import iter_jsonl, read_jsonl
 from brain.maker.privacy import is_auto_surfaceable
+from brain.utils.llm_output import whole_text
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,7 @@ class FeedEntry:
             "type": self.type,
             "ts": self.ts,
             "opener": self.opener,
-            "body": self.body,
+            "body": whole_text(str(self.body)),  # an entry logged before #1001 can hold half an emoji
             "audit_id": self.audit_id,
         }
 

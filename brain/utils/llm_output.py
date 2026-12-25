@@ -33,6 +33,12 @@ def extract_json_object(raw: str) -> str:
     return loose.group(1)
 
 
+def whole_text(text: str) -> str:
+    """``text`` with "?" for half an emoji (a lone surrogate, which a model's JSON escape can leave): no file, database or
+    answer to the app can hold one, so it would cost the whole message (#1001)."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
     """Like :func:`loads_json_object`, plus whether the object was found INSIDE PROSE.
 
@@ -56,7 +62,7 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
         in_prose = bool(raw.replace(matched, "", 1).strip())
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")
-    return data, in_prose
+    return json.loads(whole_text(json.dumps(data, ensure_ascii=False))), in_prose  # every text in it, however deep
 
 
 def loads_json_object(raw: str) -> dict:
