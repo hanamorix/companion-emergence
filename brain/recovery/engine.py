@@ -272,7 +272,7 @@ def _repair_edges(persona_dir: Path, plan: RestorePlan) -> tuple[int, int]:
     pruned = 0
     try:
         if plan.mode == "source":
-            repaired = _link(hebbian, plan, valid)
+            repaired = sum(1 for _ in _link(hebbian, plan, valid))
         else:
             for mid, neighbours in plan.graveyard_neighbors.items():
                 if mid not in valid:
@@ -293,9 +293,35 @@ def _repair_edges(persona_dir: Path, plan: RestorePlan) -> tuple[int, int]:
     return repaired, pruned
 
 
-def _link(hebbian: HebbianMatrix, plan: RestorePlan, valid: set[str]) -> int:
-    """Make each of the source's links whose two memories exist and that is not there yet; how many were made."""
-    return sum(1 for a, b, w in plan.source_edges if a in valid and b in valid and hebbian.ensure_edge(a, b, w))
+def _link(hebbian: HebbianMatrix, plan: RestorePlan, valid: set[str]) -> Iterator[tuple[str, str]]:
+    """Make each of the source's links whose two memories are in ``valid`` and that is not there yet, giving each as it is
+    made: a caller that collects them knows what was written before a later write failed."""
+    for a, b, w in plan.source_edges:
+        if a in valid and b in valid and hebbian.ensure_edge(a, b, w):
+            yield a, b
+
+
+def _memory_ids(store: MemoryStore) -> set[str]:
+    return {r["id"] for r in store._conn.execute("SELECT id FROM memories")}
+
+
+def _take_out_unused_links(persona_dir: Path, store: MemoryStore, made: list[tuple[str, str]]) -> None:
+    """Take out of the links that a yes wrote those of a memory that did not get in (B95, S27). Never raises, so that a fault
+    that ended the yes stands.
+
+    Accepted edge (P4): when this fails, or the process is killed, such links stay with no memory, which loses nothing: a killed
+    yes is carried out again at the next start and adds the memory under them; a memory the store refuses is never added."""
+    if not made:  # nothing to take out, and no warning about links where the fault came before any was made
+        return
+    try:
+        ids = _memory_ids(store)
+        unused = [pair for pair in made if not ids.issuperset(pair)]
+        if unused:
+            with closing(HebbianMatrix(persona_dir / "hebbian.db")) as hebbian:
+                for a, b in unused:  # the first failure ends it: each write can wait long for a held file
+                    hebbian.remove_edge(a, b)
+    except Exception as exc:  # noqa: BLE001  # json-io: ok -- #838 8.7 step 3 [B95]: the links stay, which loses nothing
+        logger.warning("add-back: links of memories that were not added could not be taken out (%s)", exc)
 
 
 def _create_missing(store: MemoryStore, plan: RestorePlan, unread: list[str] | None = None) -> dict[str, int]:
@@ -486,13 +512,13 @@ def _read_kept(
     persona_dir: Path,
     folders: list[str],
     db: str,
-    reader: Callable[[Path, bool, Callable[[BaseException], bool]], tuple[bool, Callable[[], None]]],
+    reader: Callable[[Path, bool, Callable[[BaseException], bool]], bool],
     unread: list[str],
 ) -> tuple[bool, str | None]:
-    """Run ``reader(folder, alone, held)`` over `_readings`; it gives whether the file gave something or had no fault, and
-    what adds what it read, which is run after it: a fault of the database in place is no fault of the kept file. A file that
-    can never be read is noted in ``unread`` and does not hold the others. Returns whether every different file was read, and
-    the fault of a file that another program holds."""
+    """Run ``reader(folder, alone, held)`` over `_readings`; it only reads, keeps what it read, and gives whether the file gave
+    something or had no fault. Nothing is written here: a fault of the database in place is no fault of the kept file. A file
+    that can never be read is noted in ``unread`` and does not hold the others. Returns whether every different file was read,
+    and the fault of a file that another program holds."""
     # inside: that module loads the offers, which load this one
     from brain.health.unreadable import database_is_held
 
@@ -504,14 +530,12 @@ def _read_kept(
             return database_is_held(file, exc) or database_is_held(wal, exc)
 
         try:
-            worked, add = reader(folder, alone, held)
+            return reader(folder, alone, held)
         except DATABASE_FAULTS as exc:
             if held(exc):
                 raise _HeldFileError(str(exc)) from exc
             unread.append(str(exc))
             return False
-        add()
-        return worked
 
     every = True
     for readings, otherwise in _readings(persona_dir, folders, db):
@@ -528,11 +552,15 @@ def _read_kept(
 
 
 def add_back(persona_dir: Path, name: str) -> str:
-    """A yes: add the memories of the kept-aside databases that the restored one lacks, then the links between memories that
-    exist, from every folder the question names (`_readings`), each adding only what is still missing by then. Nothing held is
-    changed or un-faded, and nothing is pruned. A yes to the offer of a comparison also leaves out the memories that count as
-    deleted (B65, `_leave_out_deleted`) and one that the database holds by then with the same time and text under another id
-    (B77). Raises, so that the question stays, when a ``memories.db`` could not be read or a file is held just now.
+    """A yes: add the memories of the kept-aside databases that the restored one lacks and the links between memories that
+    exist, from every folder the question names (`_readings`), each adding only what is still missing by then. All kept files are
+    read first, then the links are written, for the memories that are there and those about to be added, and then the memories
+    (B95): a forgetting pass judges a memory by its links too, so none is in without them. Nothing held is changed or un-faded,
+    and nothing is pruned. A yes to the offer of a comparison also leaves out the memories that count as deleted (B65,
+    `_leave_out_deleted`) and one that the database holds by then with the same time and text under another id (B77). Raises, so
+    that the question stays, when a ``memories.db`` could not be read or a file is held just now. A held or failing
+    ``hebbian.db``, kept or live, ends it before a memory is in; links that it wrote for a memory that did not get in are taken
+    out (`_take_out_unused_links`).
 
     Accepted edges (P4): after a replay that could not run, a memory forgotten since the restore comes back, because the kept
     file still holds it (#838 6.5, S26, B47 Q4); the owner chose "Add only" knowing that, and it can fade again; a memory whose
@@ -541,10 +569,12 @@ def add_back(persona_dir: Path, name: str) -> str:
     from an older or damaged ``hebbian.db``, or from an ordinary one when the link has weakened away in the file in place
     between the repair and the yes (B77).
 
-    No forgetting pass runs between the memories and their links while this runs: in the bridge it runs on the supervisor's
-    one thread, which also runs that pass, and a start's look runs under the start lock before that thread exists. Accepted
-    edge (P4): when the links then fail (a held ``hebbian.db``, a write that raises), passes until the next yes judge the
-    added memories without them; their last access is that of the add-back."""
+    No forgetting pass runs while this runs: in the bridge it runs on the supervisor's one thread, which also runs that pass,
+    and a start's look runs under the start lock before that thread exists.
+
+    Accepted edge (P4): a live ``hebbian.db`` that cannot be written holds the memories back, as a ``memories.db`` that cannot
+    be written does; if every yes fails until the kept folder goes, they are never added. It takes a fault of 14 days that each
+    start tells the user of, and the other order trades it for a deletion without a word (B95)."""
     entry = question_notice.read(persona_dir)["files"].get(name, {})
     if look_add_back(persona_dir, name, entry) is None:
         return ""
@@ -552,57 +582,58 @@ def add_back(persona_dir: Path, name: str) -> str:
     compared = entry.get("compared") is not None
     unread: list[str] = []
     tally = RowTally.new()
-    added = linked = 0
-    valid: set[str] = set()
+    added = 0
+    memories_read: list[tuple[dict[str, Memory], dict, RowTally]] = []
+    links_read: list[list[tuple[str, str, float]]] = []
 
-    def read_memories(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> tuple[bool, Callable[[], None]]:
+    def read_memories(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> bool:
         accessed: dict = {}
         rows = RowTally.new()
         faults = len(unread)
         found = read_source_memories(folder, unread=unread, tally=rows, accessed=accessed, alone=alone, held=held)
+        memories_read.append((found, accessed, rows))
+        return bool(found) or len(unread) == faults
 
-        def add() -> None:
-            nonlocal added
-            store = MemoryStore(persona_dir / "memories.db")
-            try:
-                there = store._conn.execute("SELECT id, created_at, content FROM memories").fetchall()
-                ids = {r["id"] for r in there}
-                plan = RestorePlan(missing={k: v for k, v in found.items() if k not in ids}, accessed=accessed)
-                rows.replaced[:] = [row for row in rows.replaced if row[1] in plan.missing]
-                if compared:
-                    _leave_out_deleted(persona_dir, plan, rows)
-                    _leave_out_twins(plan, there, rows)
-                added += sum(_create_missing(store, plan, unread).values())
-            finally:
-                store.close()
-                vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked
-            tally.replaced.extend(rows.replaced)
-            tally.left_out.extend(rows.left_out)
-
-        return bool(found) or len(unread) == faults, add
-
-    def read_links(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> tuple[bool, Callable[[], None]]:
+    def read_links(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> bool:
         faults = len(unread)
         edges = read_source_edges(folder, unread=unread, alone=alone, held=held)  # which raises only for a held file
+        links_read.append(edges)
+        return bool(edges) or len(unread) == faults
 
-        def add() -> None:
-            nonlocal linked
-            hebbian = HebbianMatrix(persona_dir / "hebbian.db")
-            try:
-                linked += _link(hebbian, RestorePlan(source_edges=edges), valid)
-            finally:
-                hebbian.close()
-
-        return bool(edges) or len(unread) == faults, add
+    def lacking(store: MemoryStore, found: dict[str, Memory], accessed: dict, rows: RowTally) -> RestorePlan:
+        there = store._conn.execute("SELECT id, created_at, content FROM memories").fetchall()
+        ids = {r["id"] for r in there}
+        plan = RestorePlan(missing={k: v for k, v in found.items() if k not in ids}, accessed=accessed)
+        rows.replaced[:] = [row for row in rows.replaced if row[1] in plan.missing]
+        if compared:
+            _leave_out_deleted(persona_dir, plan, rows)
+            _leave_out_twins(plan, there, rows)
+        return plan
 
     every, held_fault = _read_kept(persona_dir, folders, "memories.db", read_memories, unread)
+    # a hebbian.db that can never be read does not keep the question; a held one does, and no memory goes in before its links
+    links_held = _read_kept(persona_dir, folders, "hebbian.db", read_links, unread)[1]
+    if links_held is not None:
+        held_fault = links_held
+        memories_read.clear()
+    made: list[tuple[str, str]] = []
     store = MemoryStore(persona_dir / "memories.db")
     try:
-        valid.update(r["id"] for r in store._conn.execute("SELECT id FROM memories"))
+        coming = _memory_ids(store).union(*(lacking(store, *read).missing for read in memories_read))
+        with closing(HebbianMatrix(persona_dir / "hebbian.db")) as hebbian:
+            for edges in links_read:
+                for pair in _link(hebbian, RestorePlan(source_edges=edges), coming):
+                    made.append(pair)
+        for found, accessed, rows in memories_read:
+            added += sum(_create_missing(store, lacking(store, found, accessed, rows), unread).values())
+            tally.replaced.extend(rows.replaced)
+            tally.left_out.extend(rows.left_out)
+        valid = _memory_ids(store)
     finally:
+        _take_out_unused_links(persona_dir, store, made)
         store.close()
-    # a hebbian.db that can never be read does not keep the question; a held one does
-    held_fault = _read_kept(persona_dir, folders, "hebbian.db", read_links, unread)[1] or held_fault
+        vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked
+    linked = sum(1 for pair in made if valid.issuperset(pair))
     # a mended memory that the store did not take was not added: it was left out; one left out of one folder can have come from
     # another
     tally.left_out.extend(row for row in tally.replaced if row[1] not in valid)

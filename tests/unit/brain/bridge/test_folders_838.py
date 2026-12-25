@@ -309,12 +309,59 @@ def test_a_held_file_keeps_the_question_and_nothing_older_is_added(persona, monk
         patch.setattr(recovery, reader, _fail_nth(getattr(recovery, reader), 1, busy))
         with pytest.raises(sqlite3.DatabaseError, match="not all of it could be read yet"):
             recovery.add_back(persona, new)
-    assert "older text" not in _contents(persona) and not weights(), "nothing of the older folder is added"
+    held_back = _contents(persona)
+    assert "older text" not in held_back and "newer text" not in held_back and not weights(), "nothing is added"
 
     recovery.add_back(persona, new)
 
     assert "newer text" in _contents(persona) and "older text" not in _contents(persona)
     assert [weight > 0.3 for weight in weights()] == [True], "the newer file's link"
+
+
+@pytest.mark.parametrize(
+    ("fault", "added", "links"),
+    [
+        ("refused", {"one", "three"}, {("one", "two"), ("one", "three")}),
+        ("write", {"one"}, {("one", "two")}),
+        ("removal", {"one"}, {("one", "two"), ("one", "three"), ("three", "two")}),
+        ("links", set(), {("one", "two")}),
+    ],
+)
+def test_the_links_of_a_memory_that_did_not_get_in_are_taken_out(persona, monkeypatch, fault, added, links):
+    """B95: the links go in first. "one - two" was there before the yes."""
+    name = _folder(persona, 1, {"one": "1", "two": "2", "three": "3"})
+    with closing(HebbianMatrix(persona / name / "hebbian.db")) as kept:
+        for pair in (("one", "two"), ("one", "three"), ("two", "three")):
+            kept.strengthen(*pair)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as live:
+        live.strengthen("one", "two")
+    recovery.write_add_back(persona, recovery.add_back_offer(persona, name, frozenset({name}), "then", None))
+    create, ensure = MemoryStore.create, HebbianMatrix.ensure_edge
+    disk = sqlite3.OperationalError("disk I/O error")
+
+    def refusing(store, memory, **kwargs):
+        if memory.id == "two":
+            raise ValueError("refused") if fault == "refused" else disk
+        return create(store, memory, **kwargs)
+
+    def failing(*args):
+        raise sqlite3.OperationalError("the removal failed") if fault == "removal" else disk
+
+    if fault == "links":
+        monkeypatch.setattr(HebbianMatrix, "ensure_edge", lambda self, a, b, w: failing() if a == "three" else ensure(self, a, b, w))
+    else:
+        monkeypatch.setattr(MemoryStore, "create", refusing)
+    if fault == "removal":
+        monkeypatch.setattr(HebbianMatrix, "remove_edge", failing)
+
+    if fault == "refused":
+        assert recovery.add_back(persona, name).startswith("2 memories and 1 links were added back")
+    else:
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            recovery.add_back(persona, name)
+
+    assert set(_ids(persona)) & {"one", "two", "three"} == added
+    assert _links(persona) == links
 
 
 def _folder(persona: Path, days_old: float, memories: dict[str, str] | None = None) -> str:
