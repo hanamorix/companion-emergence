@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from brain.bridge import events
 from brain.bridge.server import build_app
+from brain.health import json_io
 from brain.initiate.audit import append_audit_row, iter_initiate_audit_full
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import AuditRow
@@ -31,6 +32,8 @@ _NO_REPLACEMENT = "It doesn't say what the new text would be."
 _NOT_FOUND = "The text it would replace isn't in the voice file."
 _REPEATED = "The text it would replace appears more than once in the voice file."
 _ALREADY_THERE = "The new text is already in the voice file."
+_DAMAGED = "[placeholder] The voice file is damaged."
+_UNREADABLE = "[placeholder] The voice file can't be read."
 
 
 @pytest.fixture
@@ -99,6 +102,42 @@ def test_the_app_gets_the_whole_edit_and_accept_applies_it(persona: Path, diff: 
     assert r.status_code == 200, r.text
     assert _voice(persona) == _VOICE.replace("one\ntwo", "ONE\nTWO\nTHREE")
     assert _evolutions(persona) == [("one\ntwo", "ONE\nTWO\nTHREE")]
+
+
+@pytest.mark.parametrize(
+    ("break_voice", "arrives", "reason"),
+    [
+        ("damaged-before-it-arrives", _DAMAGED, _DAMAGED),
+        ("damaged-before-accept", None, _DAMAGED),
+        ("unreadable-before-accept", None, _UNREADABLE),
+    ],
+)
+def test_a_voice_file_that_cannot_be_used_is_named_as_the_reason(
+    persona: Path, monkeypatch: pytest.MonkeyPatch, break_voice: str, arrives: str | None, reason: str
+) -> None:
+    """#838 B72: not "the text isn't in the file". Damaged: no backup copy to read instead."""
+    voice = persona / "voice.md"
+    answer = {"diff": "- one\n+ ONE", "old_text": "one", "new_text": "ONE"}
+    if break_voice == "damaged-before-it-arrives":
+        voice.write_bytes(b"\x00")
+    event = _propose(persona, **answer)
+    assert event["cannot_apply"] == arrives
+
+    if break_voice == "damaged-before-accept":
+        voice.write_bytes(b"\x00")
+    if break_voice == "unreadable-before-accept":
+        real = json_io.read_bytes_stat
+
+        def held(path):
+            if Path(path) == voice:
+                raise PermissionError("held by another program")
+            return real(path)
+
+        monkeypatch.setattr(json_io, "read_bytes_stat", held)
+    before = voice.read_bytes()
+    r = _accept(persona, event["audit_id"])
+    assert (r.status_code, r.json()["detail"]) == (409, reason)
+    assert voice.read_bytes() == before
 
 
 @pytest.mark.parametrize(

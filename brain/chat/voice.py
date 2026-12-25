@@ -159,9 +159,15 @@ def read_own_voice(persona_dir: Path) -> str:
     "" when there is no file (nothing is written), and when the file is damaged with no valid copy: the starter template
     ``load_voice`` returns then is not the persona's voice, so it must not be stored or sent as if it were.
     """
+    return read_sound_voice(persona_dir) or ""
+
+
+def read_sound_voice(persona_dir: Path) -> str | None:
+    """:func:`read_own_voice` for a caller that tells the user why: None when the file is damaged with no valid copy. A file
+    that cannot be read raises."""
     if not (persona_dir / "voice.md").exists():
         return ""
     text, anomaly = load_voice(persona_dir)
     if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
-        return ""
+        return None
     return text

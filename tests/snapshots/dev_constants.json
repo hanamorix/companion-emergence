@@ -125,6 +125,7 @@
   "OVERLAY_RENAME_ATTEMPTS": "6",
   "OVERLAY_RENAME_SLEEP_S": "0.11",
   "PASS2_NOBRIDGE_DRAIN_BUDGET_S": "20.0",
+  "PASS2_QUEUE_FILENAME": "'pass2_queue.json'",
   "PENDING_PROCESSING_FILENAME": "'pending_candidates.processing.jsonl'",
   "PENDING_QUEUE_FILENAME": "'pending_candidates.jsonl'",
   "PENDING_SETTLED_FILENAME": "'pending_candidates.settled.jsonl'",

@@ -110,6 +110,7 @@ _QUEUE_FILENAMES = (
     dev_constants.PENDING_PROCESSING_FILENAME,
     dev_constants.PENDING_SETTLED_FILENAME,
     dev_constants.OUTREACH_QUEUE_FILENAME,
+    dev_constants.PASS2_QUEUE_FILENAME,
 )
 
 
