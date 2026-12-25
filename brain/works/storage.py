@@ -11,12 +11,24 @@ make_work_id guarantees hex-only by construction.
 
 from __future__ import annotations
 
+import logging
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
-from brain.health.json_io import read_text_result
-from brain.utils.atomic_write import save_with_backup_text
+from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
+from brain.health.integrity_retry import DATABASE_FAULTS
+from brain.health.json_io import check_text, read_text_result
+from brain.health.report import report_anomaly
+from brain.utils.atomic_write import BadContentError, save_with_backup_text
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, move_aside
+from brain.utils.file_ops import stat_path
+from brain.utils.time import _filename_safe_timestamp
 from brain.works import Work
+from brain.works.location import WORKS_DB_FILENAME, works_db_path
+from brain.works.store import WorksStore
+
+logger = logging.getLogger(__name__)
 
 _ID_REGEX = re.compile(r"^[0-9a-f]{12}$")
 _BACKUP_COUNT = 3
@@ -75,16 +87,8 @@ def _serialize_yaml_value(value: object) -> str:
     return value
 
 
-def write_markdown(persona_dir: Path, work: Work, *, content: str) -> Path:
-    """Write a work as <persona_dir>/data/works/<id>.md with frontmatter.
-
-    Returns the absolute path written. Creates the works/ subdir if missing.
-    Atomic with a backup chain (``save_with_backup_text``) —
-    concurrent writes won't tear and the prior version is preserved as .bak1.
-    """
-    dest = _work_path(persona_dir, work.id)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
+def _page_text(work: Work, content: str) -> str:
+    """The whole text of a work's page: the frontmatter, a blank line, the content."""
     fm_lines = [
         "---",
         f"id: {_serialize_yaml_value(work.id)}",
@@ -98,7 +102,22 @@ def write_markdown(persona_dir: Path, work: Work, *, content: str) -> Path:
         "",
         content,
     ]
-    save_with_backup_text(dest, "\n".join(fm_lines), backup_count=_BACKUP_COUNT, persona_dir=persona_dir)
+    return "\n".join(fm_lines)
+
+
+def write_markdown(persona_dir: Path, work: Work, *, content: str, keep_backups: bool = True) -> Path:
+    """Write a work as <persona_dir>/data/works/<id>.md with frontmatter.
+
+    Returns the absolute path written. Creates the works/ subdir if missing.
+    Atomic with a backup chain (``save_with_backup_text``) —
+    concurrent writes won't tear and the prior version is preserved as .bak1.
+    ``keep_backups=False`` leaves the chain alone: the page replaced is a damaged one.
+    """
+    dest = _work_path(persona_dir, work.id)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    save_with_backup_text(
+        dest, _page_text(work, content), backup_count=_BACKUP_COUNT, keep_backups=keep_backups, persona_dir=persona_dir
+    )
     return dest
 
 
@@ -108,19 +127,80 @@ def read_markdown(persona_dir: Path, work_id: str) -> tuple[Work, str]:
     Returns (Work, content). Frontmatter parsing is permissive: keys with
     empty values become None; word_count is coerced to int.
 
-    A damaged page (an empty one too) comes back from its newest valid backup
-    (#838 3.10). With none it is reported and left as it is, never reset,
-    because it exists nowhere else, and ValueError says so.
+    A damaged page (an empty one too, and one whose header cannot be read) comes
+    back from its newest valid backup (#838 3.10). With none it is written anew
+    from the works database (:func:`_write_anew`), and ValueError says when that
+    cannot be done.
     """
     path = _work_path(persona_dir, work_id)
     if not path.exists():
         raise FileNotFoundError(f"work not found: {path}")
     # the default is not blank so that an empty page counts as damaged; it is never written over a page (reset=False), and the
-    # exists() check above keeps a missing page from being written (accepted: the app deletes no page, so none goes between)
-    res = read_text_result(path, default=lambda: "?", reset=False, persona_dir=persona_dir)
+    # exists() check above keeps a missing page from being written. Accepted: a page goes between only when another read moves a
+    # damaged one aside just then (`_write_anew`, nothing saved for it, which the tools do not reach: they ask for the row first)
+    res = read_text_result(path, default=_no_page, reset=False, persona_dir=persona_dir, validate=_parse_markdown)
     if res.outcome == "defaulted":
-        raise ValueError(f"damaged with no backup to restore, left as it is: {path}")
+        return _write_anew(persona_dir, work_id, path, res.kind)
     return _parse_markdown(res.data)
+
+
+def _no_page() -> str:
+    return "?"
+
+
+def _write_anew(persona_dir: Path, work_id: str, path: Path, kind: str | None) -> tuple[Work, str]:
+    """A damaged page with no valid backup (#838 3.10, B73): write it from the works database, which holds the header's fields
+    and the full text. The damaged page is kept in ``damaged_files/`` and never becomes a backup. With nothing saved for it,
+    damaged bytes are moved there and a page that still reads as text (``kind`` ``schema``) stays. While the database cannot be
+    asked the page stays. ValueError in every case but the first; the next read tries again.
+
+    The page stays where it is until the new one replaces it, so a stop in between leaves it for the next read. Accepted (#838
+    P4): the read's "no valid copy" row goes before the row of this repair; a write that fails leaves one more kept copy at
+    every read."""
+    db = works_db_path(persona_dir)
+    try:
+        if stat_path(db) is None:  # opening would make an empty one, which holds nothing
+            raise FileNotFoundError(f"no works database at {db}")
+        saved = WorksStore(db).saved_page(work_id)
+        # an older database that could not be merged yet may hold the work: nothing found then is no answer
+        if saved is None and stat_path(persona_dir / "data" / WORKS_DB_FILENAME) is not None:
+            raise FileNotFoundError(f"the older works database under {persona_dir / 'data'} is not merged yet")
+    except (*DATABASE_FAULTS, OSError, BrainIntegrityError, ValueError) as exc:
+        raise ValueError(f"damaged, and the works database cannot be asked; left as it is: {path}") from exc
+    if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
+        raise ValueError(f"damaged, and outside the persona folder; left as it is: {path}")
+    now = datetime.now(UTC)
+    stamp = _filename_safe_timestamp(now)
+    if saved is not None:
+        work, content = saved
+        try:  # the read's own check: a saved text that would read as damaged again is not written, or every read would
+            page = check_text(_page_text(work, content).encode("utf-8"), _no_page, _parse_markdown)
+        except (BadContentError, ValueError) as exc:
+            raise ValueError(f"damaged, and the saved text makes no sound page; left as it is: {path}") from exc
+        kept = link_aside(path, persona_dir, stamp).relative_to(persona_dir).as_posix()
+        write_markdown(persona_dir, work, content=content, keep_backups=False)
+        detail = f"the works page was written anew from the works database; the damaged one is kept at {kept}"
+    elif kind != "schema":
+        kept = move_aside(path, persona_dir, stamp).relative_to(persona_dir).as_posix()
+        detail = f"the works database holds nothing for the damaged works page; it is kept at {kept}"
+    else:
+        raise ValueError(f"header cannot be read and the works database holds nothing for it; left as it is: {path}")
+    logger.warning("%s: %s", path, detail)
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=now,
+            file=path.name,
+            kind="schema_mismatch" if kind == "schema" else "json_parse_error",
+            action="kept_aside",
+            quarantine_path=kept,
+            likely_cause="unknown",
+            detail=detail,
+        ),
+    )
+    if saved is None:
+        raise ValueError(detail)
+    return _parse_markdown(page)
 
 
 def _parse_markdown(text: str) -> tuple[Work, str]:

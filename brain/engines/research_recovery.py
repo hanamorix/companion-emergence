@@ -43,7 +43,14 @@ from brain.engines.research import ResearchFire, ResearchLog, build_research_mem
 from brain.engines.research_notes import notes_path, read_notes
 from brain.engines.research_session import parse_session_output
 from brain.health.integrity_retry import DATABASE_FAULTS
-from brain.health.json_io import JsonFileError, append_jsonl, read_json, read_jsonl, write_json
+from brain.health.json_io import (
+    JsonFileError,
+    Recovery,
+    append_jsonl,
+    read_json,
+    read_jsonl,
+    write_json,
+)
 from brain.memory.pending import PendingQueue, route_write
 from brain.memory.store import MemoryStore
 from brain.utils.atomic_write import save_with_backup_text
@@ -88,7 +95,8 @@ def _fire_date(fire: ResearchFire) -> str:
 
 def _load_state(persona_dir: Path) -> dict:
     """The state file, read tolerantly: an unknown key is ignored and a value of the wrong type counts as absent."""
-    data = read_json(persona_dir / STATE_FILE, default=dict, persona_dir=persona_dir)
+    # A file that cannot be read raises, here and in the journal: recovery is put off and nothing is saved over it (#838 B72).
+    data = read_json(persona_dir / STATE_FILE, default=dict, recover=Recovery.CONTENT, persona_dir=persona_dir)
     if not isinstance(data, dict):
         data = {}
     counts = data.get("counts")
@@ -107,14 +115,26 @@ def _queued_recovered(persona_dir: Path) -> list:
     ]
 
 
+def _load_journal(persona_dir: Path) -> dict[str, str]:
+    """Fire key -> memory id, of the fires already recovered; empty with no journal."""
+    path = persona_dir / JOURNAL_FILE
+    if not path.exists():
+        return {}
+    rows = read_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)
+    return {r["key"]: r["memory_id"] for r in rows if "key" in r and "memory_id" in r}
+
+
 def has_recovery_work(persona_dir: Path) -> bool:
     """True while recovery has not finished and the gate has dealt with what the last pass handed it."""
-    if str(persona_dir) in _STALLED or _load_state(persona_dir).get("done"):
+    if str(persona_dir) in _STALLED:
         return False
     try:
+        if _load_state(persona_dir).get("done"):
+            return False
+        _load_journal(persona_dir)
         return not _queued_recovered(persona_dir)
     except (OSError, ValueError) as exc:
-        logger.warning("research recovery waits: the pending queue could not be read (%s)", exc)
+        logger.warning("research recovery waits: a file could not be read (%s)", exc)
         return False
 
 
@@ -155,7 +175,9 @@ def run_recovery(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     """
     try:
         return _run_pass(persona_dir, store)
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, JsonFileError) and exc.kind == "io" and exc.path.name in (STATE_FILE, JOURNAL_FILE):
+            raise  # no stall: the due probe reads both, and the pass is tried again once they do (#838 B72)
         _STALLED.add(str(persona_dir))
         raise
 
@@ -167,8 +189,7 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     log_path = persona_dir / "research_log.json"
     log = ResearchLog.load(log_path, persona_dir=persona_dir) if log_path.exists() else ResearchLog()
     journal_path = persona_dir / JOURNAL_FILE
-    journal = {r["key"]: r["memory_id"] for r in read_jsonl(journal_path, persona_dir=persona_dir) if "key" in r and "memory_id" in r} \
-        if journal_path.exists() else {}
+    journal = _load_journal(persona_dir)
     skipped = set(state.get("skipped", []))
     deferred = _DEFERRED.setdefault(str(persona_dir), set())
     counts = dict.fromkeys(_COUNTERS, 0)

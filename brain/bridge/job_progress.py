@@ -52,6 +52,7 @@ def load_progress(persona_dir: Path, job: str) -> dict:
     """Load ``job``'s saved progress. Missing/corrupt -> ``{}`` (fail toward
     redoing a little work from scratch, never toward silently skipping
     some)."""
+    # Accepted (#838 B72, P4): a read that fails starts the cursor anew; not saving would stop the job with the fault.
     return read_json(_progress_path(persona_dir, job), default=dict, expect=dict, persona_dir=persona_dir)
 
 

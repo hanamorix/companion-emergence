@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from brain.health.json_io import read_json
+from brain.attunement.backfill import read_state_file
 
 log = logging.getLogger(__name__)
 
@@ -34,9 +34,10 @@ def build_attunement_entries(persona_dir: Path) -> list:
     entries: list[FeedEntry] = []
 
     # --- backfill_complete ---
-    state = read_json(
-        persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict, persona_dir=persona_dir
-    )  # missing or unreadable: skipped (the module warns)
+    try:
+        state = read_state_file(persona_dir)
+    except OSError:  # 2.3: the read reported it; no line for it
+        state = {}
     # no windows: the state written in the place of a lost one (#838 B73), and no new news
     if state.get("status") == "complete" and state.get("processed_windows"):
         entries.append(

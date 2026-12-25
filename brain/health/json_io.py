@@ -358,16 +358,23 @@ def _translate_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _check_text(raw: bytes, default: Callable[[], str]) -> str:
+def check_text(raw: bytes, default: Callable[[], str], validate: Callable[[str], object] | None = None) -> str:
     """The text of a valid plain-text copy (#838 spec 2.2): UTF-8, no NUL byte, and not empty unless the reader's default is
     empty. Whitespace-only counts as empty. The damage is judged on the bytes' own text; the text returned has its newlines
     translated as ``read_text`` did (CRLF and a lone CR read back as ``\\n``, B7 TXT), which changes no verdict (CR and LF are
     both whitespace and neither is NUL). No BOM is stripped (a U+FEFF stays in the text, as ``read_text`` kept it); ``default``
-    is called only for a blank file, never on a healthy read."""
+    is called only for a blank file, never on a healthy read. ``validate`` is the reader's own check of that text: a
+    ``ValueError`` makes the copy a damaged one (kind ``schema``)."""
     text = decode_text(raw)
     if not text.strip() and default().strip():
         raise BadContentError("empty", ValueError("empty text file"))
-    return _translate_newlines(text)
+    text = _translate_newlines(text)
+    if validate is not None:
+        try:
+            validate(text)
+        except ValueError as exc:
+            raise BadContentError("schema", exc) from exc
+    return text
 
 
 def _raw_text(raw: bytes, data: Any) -> str:
@@ -426,9 +433,14 @@ def _json_kind(
     return _Kind(check, encode, install, shape=shape)
 
 
-def _text_kind(default: Callable[[], str], reset: bool, shape: entry_repair.Blocks | None = None) -> _Kind:
+def _text_kind(
+    default: Callable[[], str],
+    reset: bool,
+    shape: entry_repair.Blocks | None = None,
+    validate: Callable[[str], object] | None = None,
+) -> _Kind:
     def check(raw: bytes) -> str:
-        return _check_text(raw, default)
+        return check_text(raw, default, validate)
 
     def install(path: Path, text: str) -> None:
         # the platform's text mode (newline=None), as the plain-text default write has always been; the JSON kind writes "\n"
@@ -577,6 +589,7 @@ def read_text_result(
     persona_dir: Path | str | None = None,
     dry_reads: DryRunReads | None = None,
     entries: entry_repair.Blocks | None = None,
+    validate: Callable[[str], object] | None = None,
 ) -> JsonRead:
     """Read a whole plain-text file the app saves and heal it as :func:`read_json_result` heals JSON (``Recovery.HEAL``; #838 spec
     3.10). The one text read; ``JsonRead.data`` is the text. With ``dry_reads`` (a ``--dry-run`` command's collector, as for
@@ -590,7 +603,8 @@ def read_text_result(
     through ``_read``) is installed as the translated text in that mode, so a CRLF fallback ends as a platform-newline file and
     a BOM at its start stays, as a read returns it.
 
-    Damaged: not valid UTF-8, holds a NUL byte, or empty (whitespace only) where ``default()`` is not empty. A damaged file is
+    Damaged: not valid UTF-8, holds a NUL byte, empty (whitespace only) where ``default()`` is not empty, or refused by
+    ``validate`` (:func:`check_text`), which judges the backups too. A damaged file is
     healed by the one heal: the newest valid ``.bak1``..``.bak3``, else, with ``reset=True``, ``default()`` written over it (outcome
     ``restored`` / ``reset``). With ``reset=False`` (``voice.md``) and no valid copy the file is left as it is, nothing is written
     over it, the result is ``default()`` in memory with outcome ``defaulted`` and an ``alarmed_unrecoverable`` anomaly (the offer to
@@ -611,10 +625,14 @@ def read_text_result(
     def translated_default() -> str:
         return _translate_newlines(default())
 
-    kind = _text_kind(default, reset, entries)  # the kind only asks whether the default is blank, which the translation cannot change
+    # the kind only asks whether the default is blank, which the translation cannot change
+    kind = _text_kind(default, reset, entries, validate)
     dry = None
     if dry_reads is not None:
-        repair = partial(read_text_result, path, default=default, reset=reset, persona_dir=dry_reads.persona_dir, entries=entries)
+        repair = partial(
+            read_text_result, path, default=default, reset=reset, persona_dir=dry_reads.persona_dir, entries=entries,
+            validate=validate,
+        )
         dry = _Dry(dry_reads, repair)
     with quiet_reads(dry_reads):
         res = _read(

@@ -312,6 +312,7 @@ def _backoff_path(persona_dir: Path, session_id: str) -> Path:
 def read_backoff(persona_dir: Path, session_id: str) -> dict | None:
     """Return the backoff state ({failures: int, first_failure_at: str}, plus ``failing_end_ts`` when the failing chunk's end
     was recorded) or None if the file is missing, empty, or malformed."""
+    # Accepted (#838 B72, P4): a read that fails starts the failure count anew; not saving would stop it with the fault.
     data = read_json(_backoff_path(persona_dir, session_id), default=dict, expect=dict, persona_dir=persona_dir)
     if "failures" not in data or "first_failure_at" not in data:
         return None
@@ -359,7 +360,9 @@ def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held:
     buffer's damaged lines are kept aside, the readable records of a damaged line taking its place
     (``jsonl_nul_repair.keep_damaged_lines``, whose arguments and count these are). ``NotNow`` when something is lost and not
     put back, or that cannot be told, or the file is busy: the caller then neither rewrites nor deletes. ``marker_held`` and
-    ``lock_held`` name the locks the caller holds for this conversation."""
+    ``lock_held`` name the locks the caller holds for this conversation.
+
+    ``NotNow`` too while the archive marker cannot be read (#838 B72): no batch could be archived, so no fold is made."""
     # lazy: that module imports this one
     from brain.health.daily_copy import run_conversation_copies
 
@@ -367,6 +370,10 @@ def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held:
     held = run_conversation_copies(persona_dir, only={session_id}, marker_held=marker_held, lock_held=lock_held).held
     if held:
         return held.get(session_id) or next(iter(held.values()))
+    try:
+        read_archive_marker(persona_dir, session_id)
+    except OSError:  # json-io: ok -- #838 B72: the read reported it
+        return NotNow(_archive_marker_path(persona_dir, session_id).relative_to(persona_dir).as_posix())
     kept = keep_damaged_lines(persona_dir, _session_path(persona_dir, session_id), marker_held=marker_held, lock_held=lock_held)
     return NotNow(None) if kept is None else kept  # None: another holds the marker, or a damaged line arrived meanwhile
 
@@ -673,7 +680,9 @@ def _archive_marker_path(persona_dir: Path, session_id: str) -> Path:
 
 def read_archive_marker(persona_dir: Path, session_id: str) -> str | None:
     """Return the last completed archive-batch key for this session, or None
-    when the sidecar is missing, empty, or unreadable.
+    when the sidecar is missing or empty. One that cannot be read raises
+    ``OSError``, which puts the batch off (#838 B72); once the second look has
+    moved the marker aside, the batch may be appended once more.
 
     A damaged marker is kept aside for 14 days and an empty one written
     (#838 3.10). Accepted: the batch is then taken as not yet archived, so it
@@ -681,10 +690,7 @@ def read_archive_marker(persona_dir: Path, session_id: str) -> str | None:
     path = _archive_marker_path(persona_dir, session_id)
     if not path.exists():
         return None
-    try:
-        text = read_text_result(path, default=str, persona_dir=persona_dir).data.strip()
-    except OSError:  # json-io: ok -- 2.3: the read reported it; the batch is taken as not yet archived
-        return None
+    text = read_text_result(path, default=str, persona_dir=persona_dir).data.strip()
     return text or None
 
 

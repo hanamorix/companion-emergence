@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from brain.health.entries import Items, Parts, Value
-from brain.health.json_io import JsonRead, read_json_result, write_json
+from brain.health.json_io import JsonRead, Recovery, read_json_result, write_json
 from brain.self_model.gap import UNSET, Gap
 from brain.utils.file_lock import locked_within
 
@@ -156,8 +156,14 @@ _ENTRIES = Parts(
 
 
 def _read(persona_dir: Path) -> JsonRead:
-    """The one read of the state file."""
-    return read_json_result(_state_path(persona_dir), default=_fresh_document, entries=_ENTRIES, persona_dir=persona_dir)
+    """The one read of the state file. One that cannot be read raises ``OSError``, so no writer saves over it (#838 B72)."""
+    return read_json_result(
+        _state_path(persona_dir),
+        default=_fresh_document,
+        recover=Recovery.CONTENT,
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
+    )
 
 
 # ── State dataclass ───────────────────────────────────────────────────────────
@@ -191,7 +197,7 @@ def load_or_recover(persona_dir: Path) -> tuple[SelfModelState, bool]:
     - Valid file    → (loaded state, False)
     - Damaged file  → (the state the repair left, True): a bad gap is taken from
       a backup, and left out only when none has it (#838 3.13).
-    - A file that cannot be read → (fresh state, True)
+    - A file that cannot be read → raises ``OSError``
     """
     res = _read(persona_dir)
     if res.outcome == "missing":
@@ -235,7 +241,10 @@ def windowed_peak_cleared(persona_dir: Path) -> bool:
 
     A missing or unreadable file, or any value other than ``true``, is False.
     """
-    return _read(persona_dir).data.get(_CLEARED_KEY) is True
+    try:
+        return _read(persona_dir).data.get(_CLEARED_KEY) is True
+    except OSError:  # 2.3: the read reported it
+        return False
 
 
 def save(persona_dir: Path, state: SelfModelState, *, windowed_peak_cleared: bool = False) -> None:
