@@ -308,6 +308,13 @@ def database_copy_path(db_path: str | Path) -> Path:
     return _backups(Path(db_path))[0]
 
 
+def database_older_copy_path(db_path: str | Path) -> Path:
+    """Where the older copy of a database is kept: ``<name>.bak2``, taken once a day from the copy (build answer B92)."""
+    from brain.health.json_io import _backups
+
+    return _backups(Path(db_path))[1]
+
+
 def database_file_state(db_path: str | Path) -> DatabaseFile:
     """Look at a database file by existence and size, with no connection (#838 build answer B14). Run it BEFORE anything connects:
     SQLite takes a zero-byte or missing file for an empty database, passes it in ``integrity_check``, and deletes a ``-wal`` beside

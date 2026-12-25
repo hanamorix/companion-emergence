@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,7 +102,7 @@ def _rows(persona: Path) -> list[dict]:
 
 
 def _leftovers(persona: Path) -> list[str]:
-    return sorted(p.relative_to(persona).as_posix() for p in persona.rglob("*.bak1.tmp*"))
+    return sorted(p.relative_to(persona).as_posix() for p in persona.rglob("*.bak?.tmp*"))
 
 
 def test_the_set_is_every_db_by_name_outside_the_skipped_folders(persona):
@@ -167,7 +168,77 @@ def _copied_once(persona: Path) -> dict[str, bytes]:
     assert db_copy.copy_databases(persona) is True
     for name in names:
         _commit(persona / name, "new")
+        (persona / f"{name}.bak2").touch()  # an older copy of today: none is due
     return {name: _bak(persona, name).read_bytes() for name in names}
+
+
+def _older(persona: Path, name: str) -> Path:
+    return persona / f"{name}.bak2"
+
+
+def _copied_with_older_copies(persona: Path, hours: float, aged: list[str]) -> None:
+    """Current copies that end in "old" (the databases one row more, "new"), older copies that hold "older", ``aged``'s ``hours``
+    old."""
+    names = ("memories.db", "hebbian.db", "known_names.db")
+    for name in names:
+        _make(persona / name, "older")
+    assert db_copy.copy_databases(persona) is True
+    for name in names:
+        _older(persona, name).write_bytes(_bak(persona, name).read_bytes())
+        _commit(persona / name, "old")
+    assert db_copy.copy_databases(persona) is True  # renews each .bak1; no older copy is due
+    for name in names:
+        _commit(persona / name, "new")
+    for name in aged:
+        then = time.time() - hours * 3600
+        os.utime(_older(persona, name), (then, then))
+
+
+@pytest.mark.parametrize(
+    "hours, aged, taken",
+    [
+        (23, ["memories.db", "hebbian.db", "known_names.db"], False),
+        (25, ["hebbian.db", "known_names.db"], True),  # one member due takes both
+        (-25, ["memories.db", "known_names.db"], True),
+    ],
+    ids=["young", "a-day-old", "a-day-ahead"],
+)
+def test_the_older_copy_is_taken_from_the_current_one_once_a_day(persona, hours, aged, taken):
+    _copied_with_older_copies(persona, hours, aged)
+    was = {name: _values(_bak(persona, name)) for name in ("memories.db", "hebbian.db", "known_names.db")}
+
+    assert db_copy.copy_databases(persona) is True
+
+    for name, current in was.items():
+        assert _values(_older(persona, name)) == (current if taken else ["older"]), name
+        assert _values(_bak(persona, name))[-1] == "new", name
+    assert _leftovers(persona) == []
+
+
+@pytest.mark.parametrize("why", ["bad-current-copy", "empty-record", "stop"])
+def test_an_older_copy_that_cannot_be_taken_stays(persona, monkeypatch, why):
+    names = ["memories.db", "hebbian.db"]
+    _copied_with_older_copies(persona, 25, names)
+    before = {name: (_older(persona, name).read_bytes(), _bak(persona, name).read_bytes()) for name in names}
+    stop = None
+    if why == "bad-current-copy":
+        _bak(persona, "hebbian.db").write_bytes(b"not a database " * 400)
+    elif why == "empty-record":
+        (persona / RECORD).write_text("{}", encoding="utf-8")
+    else:
+        monkeypatch.setattr(dev_constants, "DB_COPY_STEP_PAGES", 1)
+
+        def stop() -> bool:
+            return True
+
+    assert db_copy.copy_databases(persona, stop) is True
+
+    for name in names:
+        assert _older(persona, name).read_bytes() == before[name][0], name
+        assert (_bak(persona, name).read_bytes() == before[name][1]) is (why == "stop"), name
+    reported = [r["file"] for r in _rows(persona)]
+    assert reported == (["hebbian.db"] if why == "bad-current-copy" else [])
+    assert _leftovers(persona) == []
 
 
 @pytest.mark.parametrize("how", ["check", "backup"])
@@ -451,25 +522,30 @@ def _job(persona: Path, interval: float, should_stop=None):
     return job
 
 
-def test_after_a_discarded_pair_the_job_waits_one_interval(persona, monkeypatch):
+@pytest.mark.parametrize("cut", [False, True], ids=["nothing-cut", "a-later-copy-cut"])
+def test_after_a_discarded_pair_the_job_waits_one_interval_unless_a_later_copy_was_cut(persona, monkeypatch, cut):
     clock = [1000.0]
     kept = [False, True]
     calls: list[float] = []
 
-    def copy(_persona_dir, _should_stop, _stop_clearing):
+    def copy(_persona_dir, should_stop, _stop_clearing):
         calls.append(clock[0])
-        return kept.pop(0)
+        pair_kept = kept.pop(0)
+        if not pair_kept:
+            should_stop()  # a later copy of the same run, cut when this answers yes
+        return pair_kept
 
     monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(supervisor.db_copy, "copy_databases", copy)
-    job = _job(persona, 50.0)
+    job = _job(persona, 50.0, should_stop=lambda: cut and len(calls) == 1)
 
-    assert job.run() is JobOutcome.SKIPPED
+    assert job.run() is (JobOutcome.PAUSED if cut else JobOutcome.SKIPPED)
     clock[0] += 49.0
-    assert job.run() is JobOutcome.SKIPPED
+    assert job.run() is (JobOutcome.COMPLETED if cut else JobOutcome.SKIPPED)
     clock[0] += 1.0
-    assert job.run() is JobOutcome.COMPLETED
-    assert calls == [1000.0, 1050.0]
+    if not cut:
+        assert job.run() is JobOutcome.COMPLETED
+    assert calls == [1000.0, 1049.0 if cut else 1050.0]
 
 
 @pytest.mark.parametrize("stop_at", [2, 4], ids=["in-the-pair's-second-file", "in-a-lone-database"])

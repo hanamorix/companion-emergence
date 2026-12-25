@@ -136,6 +136,7 @@ from brain.utils.sqlite_open import (
     database_copy_path,
     database_file_state,
     database_holds_no_table,
+    database_older_copy_path,
     end_put_back_refusal,
     is_not_the_files_fault,
     keep_existing_links,
@@ -239,9 +240,8 @@ class _KeptAside:
         there = stat_path(known[0])
         return there is not None and (there.size, there.mtime_ns) == known[1:]
 
-    def keep_copy(self, persona_dir: Path, db: Path, stamp: str) -> None:
-        """Keep the hourly copy of ``db`` in the dated folder ``stamp``, unless it is kept there already."""
-        copy = database_copy_path(db)
+    def keep_copy(self, persona_dir: Path, copy: Path, stamp: str) -> None:
+        """Keep ``copy``, a database's copy, in the dated folder ``stamp``, unless it is kept there already."""
         live = stat_path(copy)
         if live is not None and self.holds(copy, live, persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp):
             return
@@ -382,7 +382,7 @@ class _HeldOffer:
             # is that one also after the next hourly copying. Accepted edge (P4): when it cannot be kept, the add-back has no
             # copy.
             try:
-                self.aside.keep_copy(self._persona_dir, self._persona_dir / "memories.db", stamp)
+                self.aside.keep_copy(self._persona_dir, database_copy_path(self._persona_dir / "memories.db"), stamp)
             except OSError as exc:
                 logger.warning("repair: the copy could not be kept beside the damaged database (%s)", exc)
         if not folders:
@@ -1063,7 +1063,7 @@ def _swap_salvaged(
     persona_dir: Path, group: list[str], found: dict[str, Path], stamp: str, aside: _KeptAside
 ) -> None:
     """Swap the salvaged databases of one group in (spec 8.11 step 6). Every hourly copy of the group is kept aside too, read
-    or not (build answers B14, B53), and so is what lies at a ``hebbian.db`` that is gone, which the next open makes new. A
+    or not (build answers B14, B53), and every older copy, neither read nor deleted (build answer B92), and so is what lies at a ``hebbian.db`` that is gone, which the next open makes new. A
     further attempt adds to the folder of an earlier one (``aside``, build answer B83). No log is replayed: the pair's logs
     are moved aside, to be made anew, and the pair record says what is there now."""
     databases = [persona_dir / name for name in group]
@@ -1071,9 +1071,9 @@ def _swap_salvaged(
     stamp = aside.folder(persona_dir, databases) or stamp
     aside.folders.add(f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}")  # for `_count_the_days`
     copies = [copy for db in databases if stat_path(copy := database_copy_path(db)) is not None]
-    for db in databases:  # before the swap: a repair killed after it finds the copy kept
-        if database_copy_path(db) in copies:
-            aside.keep_copy(persona_dir, db, stamp)
+    older = [copy for db in databases if stat_path(copy := database_older_copy_path(db)) is not None]
+    for copy in copies + older:  # before the swap: a repair killed after it finds the copy kept
+        aside.keep_copy(persona_dir, copy, stamp)
     for name in group:
         if name not in found:
             db = persona_dir / name

@@ -7,6 +7,11 @@ copy is there counts too), so a new database needs no list. Each gets ``<name>.b
 is read before and after the two copies, and a commit by anyone else in between discards both new copies. The pair is recorded as
 one unit in ``dev_constants.DB_PAIR_RECORD_FILENAME``.
 
+Each database also has an older copy, ``<name>.bak2`` (build answer B92; :func:`_take_older`): before the new copy, and when
+the older one is missing or a day old by its own file time (``dev_constants.DB_OLDER_COPY_AGE_HOURS``), the current
+``<name>.bak1`` is copied, checked and renamed over it. The pair's are taken together, only when both have a current copy and the
+pair record names them. No step of the app reads the older copy: it is put back by hand (``docs/troubleshooting.md``).
+
 Before any connection each database is looked at (``sqlite_open.database_file_state``). One that is missing or zero bytes is never
 connected to: with a copy it is damaged, reported (``sqlite_integrity_fail``), and its copy is left as it is, and for the pair
 neither copy is replaced; with no copy it is a database not filled yet. Damage in a database that stops the app then runs the stop
@@ -42,6 +47,9 @@ Accepted edges (#838 step 20, P4):
 - [s20 E4] a read-only open of a cleanly closed WAL database, or change log, leaves empty ``-wal`` and ``-shm`` files until its
   next writer closes.
 - [s20 E5] the edges of the empty-or-missing test (``sqlite_open.database_file_state``).
+- [B92] the integrity check of the older copy, like that of a new one, is not stopped by a message.
+- [B92] the two renames of the pair's older copies are not one step: where one ``.bak2`` had been removed by hand and the
+  process is killed between them, the older pair is of two moments until it is next due.
 """
 
 from __future__ import annotations
@@ -49,6 +57,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import time
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
@@ -59,7 +68,7 @@ from brain.bridge import stop_everything
 from brain.health import damage_note
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS
-from brain.health.json_io import write_json
+from brain.health.json_io import Recovery, read_json, write_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import database_is_held
 from brain.memory.embedding_backfill import LEGACY_EMBEDDINGS_DB_FILENAME
@@ -74,6 +83,7 @@ from brain.utils.sqlite_open import (
     copy_database,
     database_copy_path,
     database_file_state,
+    database_older_copy_path,
     hand_over_lost_changes,
     lost_changes,
     open_copy_source,
@@ -134,7 +144,8 @@ def copy_databases(
         present = [db for db, state in zip(pair, states, strict=True) if state is DatabaseFile.PRESENT]
         if not any(state in (DatabaseFile.EMPTIED, None) for state in states) and not _may_not_copy(persona_dir, present):
             if present == pair:
-                pair_kept = _copy_pair(persona_dir, pair, stopping, stop_clearing)
+                if _take_older(persona_dir, pair, stopping):
+                    pair_kept = _copy_pair(persona_dir, pair, stopping, stop_clearing)
             else:
                 for db in present:
                     _copy_one(persona_dir, db, stopping)
@@ -145,7 +156,7 @@ def copy_databases(
             break
         try:
             with retire_guard(persona_dir, db):
-                if _look(persona_dir, db) is DatabaseFile.PRESENT:
+                if _look(persona_dir, db) is DatabaseFile.PRESENT and _take_older(persona_dir, [db], stopping):
                     _copy_one(persona_dir, db, stopping)
         except OSError as exc:  # the guard's lock file
             _report(persona_dir, db, exc)
@@ -208,15 +219,16 @@ def _may_not_copy(persona_dir: Path, present: list[Path]) -> bool:
     return False
 
 
-def _temp(db: Path) -> Path:
-    """Where a copy is made before it replaces ``<name>.bak1``. A fixed name: only the persona's one bridge runs the job, and the
-    next run removes what a killed one left. It does not end in ``.db``, so the walk does not take it for a database."""
-    return db.with_name(db.name + ".bak1.tmp")
+def _temp(copy: Path) -> Path:
+    """Where a copy is made before it replaces ``copy`` (``<name>.bak1`` or ``<name>.bak2``). A fixed name: only the persona's one
+    bridge runs the job, and the next run that makes that copy removes what a killed one left. It does not end in ``.db``, so the
+    walk does not take it for a database."""
+    return copy.with_name(copy.name + ".tmp")
 
 
 def _accept_copy(copy: Path, db: Path) -> None:
-    """The one place a finished copy of ``db`` is accepted as the next ``.bak1``: it raises when the copy must not replace the
-    old one. That is the integrity check, which reads the whole copy (spec 8.3), and a copy with no table: ``db`` had bytes when
+    """The one place a finished copy of ``db`` is accepted as its next ``.bak1`` or ``.bak2``: it raises when the copy must not
+    replace the old one. That is the integrity check, which reads the whole copy (spec 8.3), and a copy with no table: ``db`` had bytes when
     the job looked at it, so it was emptied since. A database still being created waits for the next run."""
     check_database_file(copy, caller=f"database copy of {db.name}")
     with closing(open_copy_source(copy)) as conn:
@@ -224,23 +236,72 @@ def _accept_copy(copy: Path, db: Path) -> None:
             raise BrainIntegrityError(str(db), "the copy holds no tables; the database was emptied while it was copied")
 
 
-def _publish(copy: Path, db: Path) -> None:
-    replace_file(copy, database_copy_path(db))  # atomic-write: ok -- publishes a finished, accepted database copy by rename
+def _publish(temp: Path, copy: Path) -> None:
+    replace_file(temp, copy)  # atomic-write: ok -- publishes a finished, accepted database copy by rename
 
 
-def _report(persona_dir: Path, db: Path, exc: BaseException, *, look_again: bool = True) -> None:
+def _report(persona_dir: Path, db: Path, exc: BaseException, *, note: str | None = None, look_again: bool = True) -> None:
     logger.warning("database copy failed or was discarded for %s (%s)", db, exc)
-    report_io_fault(persona_dir, db, exc, file=relative_to_persona(persona_dir, db).as_posix(), look_again=look_again)
+    file = relative_to_persona(persona_dir, db).as_posix()
+    report_io_fault(persona_dir, db, exc, file=file, note=note, look_again=look_again)
+
+
+def _older_is_due(db: Path) -> bool:
+    """Whether the older copy of ``db`` is missing or a day old, by the wall clock against the file's own time. A time more than
+    a day ahead counts too: a clock set far back."""
+    there = stat_path(database_older_copy_path(db))
+    return there is None or abs(time.time() - there.mtime_ns / 1e9) >= dev_constants.DB_OLDER_COPY_AGE_HOURS * 3600
+
+
+def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[], bool]) -> bool:
+    """When an older copy of ``databases`` (one database, or the pair) is due, copy each current copy over its older one (build
+    answer B92), all or none. False only when ``stopping`` cut it: no further copy starts. A failure is reported and leaves the
+    older copy, and the current copy is still to be made."""
+    temps = [_temp(database_older_copy_path(db)) for db in databases]
+    at = databases[0]  # the database a failure is reported for
+    try:
+        if not any(_older_is_due(db) for db in databases) or any(stat_path(database_copy_path(db)) is None for db in databases):
+            return True
+        if len(databases) > 1:  # an empty record may mean two current copies of two moments: the older ones stay
+            try:
+                record = read_json(
+                    persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME,
+                    default=dict,
+                    recover=Recovery.HEAL,
+                    expect=dict,
+                    persona_dir=persona_dir,
+                )
+            except OSError:  # one that cannot be read counts as empty
+                record = {}
+            if not all(db.name in record for db in databases):
+                return True
+        for at, temp in zip(databases, temps, strict=True):
+            remove_database_files(temp)
+            # immutable: nothing appears beside the current copy
+            with closing(open_copy_source(database_copy_path(at), "&immutable=1")) as source:
+                copy_database(source, temp, stopping)
+        for at, temp in zip(databases, temps, strict=True):
+            _accept_copy(temp, at)
+        for at, temp in zip(databases, temps, strict=True):
+            _publish(temp, database_older_copy_path(at))
+    except CopyStoppedError:
+        return False
+    except _FAILURES as exc:
+        _report(persona_dir, at, exc, note="the older copy was not taken")  # wording: owner, end of build
+    finally:
+        for temp in temps:
+            remove_database_files(temp)
+    return True
 
 
 def _copy_one(persona_dir: Path, db: Path, stopping: Callable[[], bool]) -> None:
-    temp = _temp(db)
+    temp = _temp(database_copy_path(db))
     try:
         remove_database_files(temp)
         with closing(open_copy_source(db)) as source:
             copy_database(source, temp, stopping)
         _accept_copy(temp, db)
-        _publish(temp, db)
+        _publish(temp, database_copy_path(db))
     except CopyStoppedError:
         pass  # no failure: the old copy stays
     except _FAILURES as exc:
@@ -262,7 +323,7 @@ def _copy_pair(
     persona_dir: Path, pair: list[Path], stopping: Callable[[], bool], stop_clearing: Callable[[], bool]
 ) -> bool:
     """Copy the pair as one unit; False if it was discarded because a commit landed while it was being copied."""
-    temps = [_temp(db) for db in pair]
+    temps = [_temp(database_copy_path(db)) for db in pair]
     at = pair[0]  # the database a failure is reported for
     try:
         for temp in temps:
@@ -295,7 +356,7 @@ def _copy_pair(
         at = pair[0]
         write_json(record_path, {})  # no pair while the two publishes are under way: an empty record reads as none (8.3)
         for at, temp in zip(pair, temps, strict=True):
-            _publish(temp, at)
+            _publish(temp, database_copy_path(at))
         at = pair[0]
         write_json(record_path, record)  # last
     except CopyStoppedError:
