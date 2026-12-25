@@ -141,6 +141,20 @@ def update_audit_state(
     return True
 
 
+def awaits_answer(row: dict) -> bool:
+    """Whether this audit row was sent and neither replied to nor dismissed. `update_audit_state` only finds rows in the
+    active log, so the yearly rotation leaves these there (#935). A damaged row does not count: no answer can be
+    recorded on a row that cannot be read, so it goes to its year's archive."""
+    try:
+        sent = AuditRow.from_dict(row)
+        delivery = sent.delivery or {}
+        # Every state, not the current one: `read` can be recorded after an answer.
+        states = [delivery.get("current_state"), *(t.get("to") for t in delivery.get("state_transitions") or [])]
+        return sent.decision in _SEND_DECISIONS and "replied_explicit" not in states and "dismissed" not in states
+    except (AttributeError, KeyError, TypeError):
+        return False
+
+
 def _reply_lag_seconds(send_ts_str: str, reply_at_str: str) -> float | None:
     """Return the non-negative lag in seconds between a send ts and a reply
     transition's `at`, or None on any parse failure or a negative lag."""
@@ -186,13 +200,14 @@ def read_recent_audit(
 
 
 def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:
-    """Yield every audit row across active + yearly archives, chronologically.
+    """Yield every audit row across active + yearly archives.
 
     Mirrors brain.soul.audit.iter_audit_full. Walks
     initiate_audit.YYYY.jsonl.gz archives oldest year -> newest year, then
-    the active file. The active file streams via iter_jsonl; each yearly archive is read
-    whole, one at a time (``log_rotation.read_year_archive``: a damaged archive is repaired
-    first, #838 9.1).
+    the active file, whose first rows can be older than the last archived
+    ones: those still waiting for an answer (#935). The active file streams via iter_jsonl;
+    each yearly archive is read whole, one at a time (``log_rotation.read_year_archive``: a
+    damaged archive is repaired first, #838 9.1).
     """
     for archive_path in year_archives(persona_dir, "initiate_audit"):
         for _text, raw in read_year_archive(archive_path, persona_dir).rows:

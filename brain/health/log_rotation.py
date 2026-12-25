@@ -220,11 +220,15 @@ def rotate_age_archive_yearly(
     now: datetime | None = None,
     timestamp_field: str = "at",
     persona_dir: Path | None = None,
+    keep: Callable[[dict], bool] | None = None,
 ) -> list[Path]:
     """Split ``log_path`` by year; archive cold years to ``.YYYY.jsonl.gz``.
 
     Returns the list of newly-written archive paths. Empty if the log is
     missing or contains only current-year entries.
+
+    An older entry for which ``keep`` is true stays in the active log, until a
+    later call finds it is not (#935).
 
     ``timestamp_field`` is the entry key holding an ISO 8601 timestamp.
     Defaults to ``"at"`` (the convention used by the supervisor's tick
@@ -239,7 +243,7 @@ def rotate_age_archive_yearly(
     stays in the active log of a fail-closed file (#646, S75). Lines without the timestamp field are bucketed
     with the current year (treated as undated → kept in active).
 
-    The active log is rewritten to contain only current-year entries.
+    The active log is rewritten to contain only current-year entries and those ``keep`` holds back.
     Cold-year entries become gzipped archives at
     ``<stem>.<year>.jsonl.gz`` (e.g. ``soul_audit.2024.jsonl.gz``).
 
@@ -256,11 +260,15 @@ def rotate_age_archive_yearly(
     # Read, archive and rewrite under the appenders' lock: a row appended between the read and
     # the rewrite would otherwise be replaced away (#476).
     with _append_lock(log_path):
-        return _rotate_yearly_locked(log_path, now, timestamp_field, persona_dir)
+        return _rotate_yearly_locked(log_path, now, timestamp_field, persona_dir, keep)
 
 
 def _rotate_yearly_locked(
-    log_path: Path, now: datetime, timestamp_field: str, persona_dir: Path | None = None
+    log_path: Path,
+    now: datetime,
+    timestamp_field: str,
+    persona_dir: Path | None,
+    keep: Callable[[dict], bool] | None,
 ) -> list[Path]:
     current_year = now.year
 
@@ -280,6 +288,8 @@ def _rotate_yearly_locked(
     for line in plan.out:
         entry = classify_line(line).data  # None: a line left in place, which stays in the active log
         year = current_year if entry is None else _entry_year(entry, timestamp_field, fallback=current_year)
+        if year < current_year and keep is not None and keep(entry):  # a cold year, so the line has an entry
+            year = current_year
         by_year.setdefault(year, []).append(line)
 
     cold_years = sorted(y for y in by_year if y < current_year)

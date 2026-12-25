@@ -8,7 +8,7 @@ decision the brain made about its own soul.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -29,13 +29,19 @@ def append_audit_entry(
     emotional_summary: str,
     crystallization_id: str | None,
     dry_run: bool,
+    related_memory_ids: Sequence[str] = (),
 ) -> bool:
     """Append one decision entry to <persona_dir>/soul_audit.jsonl.
+
+    ``related`` holds excerpts for people to read. The ids of the memories behind the decision, the one the candidate
+    came from first, go into ``related_memory_ids``: narrative arcs open from them (#676). Rows from before that field
+    have no ids.
 
     Never raises — a write failure logs a warning and returns False.
     The audit trail is permanent; entries are never deleted or modified.
     """
     audit_path = persona_dir / "soul_audit.jsonl"
+    ids = dict.fromkeys(i for i in (candidate.get("memory_id"), *related_memory_ids) if isinstance(i, str) and i)
 
     entry = {
         "ts": datetime.now(UTC).isoformat(),
@@ -50,6 +56,7 @@ def append_audit_entry(
         "reasoning": decision.reasoning,
         "why_it_matters": decision.why_it_matters,
         "related_memories": related,
+        "related_memory_ids": list(ids),
         "emotional_state": emotional_summary,
         "crystallization_id": crystallization_id,
         "dry_run": dry_run,
