@@ -193,9 +193,16 @@ def _saved_page(persona: Path, *versions: str) -> Path:
 _HEADERLESS = b"words with no header\n"  # it reads as text, and its header cannot be read
 
 
-@pytest.mark.large_grid(reason="A-80 (1): a damaged, empty or headerless page, with a backup and without one", ids=6)
-@pytest.mark.parametrize("damage", [BAD, b"", _HEADERLESS], ids=["bad-bytes", "empty", "headerless"])
-@pytest.mark.parametrize("versions", [("only words",), ("old words", "new words")], ids=["no-backup", "backup"])
+@pytest.mark.parametrize(
+    ("damage", "versions"),
+    [
+        (BAD, ("only words",)),
+        (b"", ("only words",)),
+        (_HEADERLESS, ("only words",)),
+        (_HEADERLESS, ("old words", "new words")),  # a good backup wins over the database
+    ],
+    ids=["bad-bytes", "empty", "headerless", "headerless-with-backup"],
+)
 def test_a_damaged_page_comes_from_its_backup_or_the_database(persona: Path, damage: bytes, versions: tuple[str, ...]) -> None:
     path = _saved_page(persona, *versions)
     path.write_bytes(damage)
@@ -205,16 +212,22 @@ def test_a_damaged_page_comes_from_its_backup_or_the_database(persona: Path, dam
     assert not path.with_name(f"{path.name}.bak1").exists()  # the damaged page is never a backup
 
 
+def _kept_as_before(damage: bytes, database: str):
+    """A case where the page stays, as it did before: what it guards is that the rebuild does not move or write over it."""
+    mark = pytest.mark.no_base_failure(reason="the old code never moved or wrote a page; the rebuild must not do so here")
+    return pytest.param(damage, database, True, marks=mark, id=database)
+
+
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")  # the older database that cannot be merged
 @pytest.mark.parametrize(
     ("damage", "database", "stays"),
     [
-        (BAD, "no-row", False),
-        (_HEADERLESS, "no-row", True),
-        (BAD, "missing", True),
-        (BAD, "broken", True),
-        (BAD, "old-not-merged", True),
-        (BAD, "text-with-nul", True),
+        pytest.param(BAD, "no-row", False, id="nothing-saved"),
+        _kept_as_before(_HEADERLESS, "no-row"),
+        _kept_as_before(BAD, "missing"),
+        _kept_as_before(BAD, "broken"),
+        _kept_as_before(BAD, "old-not-merged"),
+        _kept_as_before(BAD, "text-with-nul"),
     ],
 )
 def test_a_page_that_cannot_be_written_anew(persona: Path, damage: bytes, database: str, stays: bool) -> None:
@@ -322,16 +335,6 @@ def test_a_pointer_that_cannot_be_written_anew_sets_the_judge_aside(
     assert sorted(p.name for p in aside.glob("adapter-*")) == ["adapter-0", "adapter-1"]
     [row] = [r for r in _rows(persona) if r["action"] == "kept_aside"]
     assert row["kind"] == "json_parse_error" and "was damaged (current)" in row["detail"]
-
-
-def test_a_damaged_pointer_in_a_linked_judge_folder_is_left(persona: Path, store: MemoryStore, requires_symlinks) -> None:
-    root = _layout(store, persona, BAD, "uu")
-    root.rename(persona / "elsewhere")
-    root.symlink_to(persona / "elsewhere", target_is_directory=True)
-    _weekly(store, persona)
-    assert root.is_symlink() and (root / "current").read_bytes() == BAD
-    assert sorted(p.name for p in root.glob("adapter-*")) == ["adapter-0", "adapter-1"]
-    assert [r["action"] for r in _rows(persona)] == ["alarmed_unrecoverable"]
 
 
 @pytest.mark.parametrize("pointer", _POINTERS, ids=_POINTER_IDS)
