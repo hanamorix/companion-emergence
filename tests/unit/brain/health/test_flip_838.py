@@ -177,6 +177,7 @@ def test_a_closed_arc_whose_close_line_the_log_lost_is_not_opened_again(tmp_path
     assert not state.open and [a.id for a in state.recently_closed] == ["done"]
 
 
+@pytest.mark.no_base_failure(reason="pins that a state an older version wrote is not taken for damaged: the old code reads it too")
 def test_a_state_without_the_moment_cursor_is_not_damaged(tmp_path: Path):
     path = tmp_path / "arcs_state.json"
     old = text({"open": {}, "recently_closed": [], "last_pass_ts_iso": _T})  # as a version before #676 wrote it
