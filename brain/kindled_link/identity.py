@@ -42,7 +42,14 @@ from brain.health.report import report_anomaly, report_io_fault, reporting_io_fa
 from brain.utils.atomic_write import BadContentError, save_bytes_atomic
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, is_link, make_private, read_bytes_stat, stat_path
+from brain.utils.file_ops import (
+    delete_file,
+    is_dangling_link,
+    is_link,
+    make_private,
+    read_bytes_stat,
+    stat_path,
+)
 from brain.utils.time import _filename_safe_timestamp
 
 
@@ -140,8 +147,10 @@ def _write_secret(path: Path, raw: bytes) -> None:
 
 
 def _write_sibling(persona_dir: Path, key_path: Path, raw: bytes) -> bool:
-    """Write the second copy; False, reported, when it could not be."""
+    """Write the second copy; False when it could not be (reported), or is a link whose target is gone (B75: left alone)."""
     sibling = sibling_path(key_path)
+    if question_notice.link_gone(sibling, persona_dir):
+        return False
     try:
         _write_secret(sibling, raw)
         return True
@@ -152,6 +161,8 @@ def _write_sibling(persona_dir: Path, key_path: Path, raw: bytes) -> bool:
 
 def _write_record(persona_dir: Path, key_path: Path, raw: bytes) -> bool:
     record = key_path.with_name(_RECORD_FILENAME)
+    if question_notice.link_gone(record, persona_dir):
+        return False
     try:
         write_json(record, {"fingerprint": _key_id(raw)})
         return True
@@ -234,15 +245,27 @@ def _renew(persona_dir: Path, key_path: Path, raw: bytes) -> bool:
         return False
 
 
+def _no_key_files(key_path: Path) -> bool:
+    """Whether nothing of a key is there: no key, second copy or record, and no link in the place of one (B75: a link whose
+    target is gone never causes a new key). ``stat_path`` raises on a fault: a file that cannot be looked at is never taken for
+    one that is not there."""
+    paths = (key_path, sibling_path(key_path), key_path.with_name(_RECORD_FILENAME))
+    return all(stat_path(p) is None and not is_link(p) for p in paths)
+
+
 def _damaged_copies(key_path: Path) -> list[Path] | None:
     """For a key with neither copy valid: the copies that are there, each damaged (none: both are missing and the record
     says there was a key). None when a copy is a key, or with the key, the copy and the record all missing. ``OSError`` when
-    neither is seen to be a key and one cannot be read: it may still be good, so no new key is asked about or made (B44)."""
+    neither is seen to be a key and one cannot be read: it may still be good, so no new key is asked about or made (B44). A
+    key file that is a link whose target is gone counts as one that cannot be read (B75). A second copy or record that is one
+    counts as not there, so with no key file and only such a record link, linking stays off and nothing is asked."""
     damaged, unread = [], None
     for path in (key_path, sibling_path(key_path)):
         try:
             raw = read_bytes_stat(path)[0]
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if path == key_path and is_dangling_link(path):
+                unread = exc
             continue
         except OSError as exc:
             unread = exc
@@ -324,7 +347,7 @@ def accept_new_key(persona_dir: Path, name: str) -> str:
     copy cannot be read, a good second copy cannot be put back, or a damaged file cannot be kept."""
     key_path = persona_dir / name
     with file_lock(key_path):
-        if all(stat_path(p) is None for p in (key_path, sibling_path(key_path), key_path.with_name(_RECORD_FILENAME))):
+        if _no_key_files(key_path):
             return ""  # nothing of a key is left: the next load makes one, as on a first start
         try:
             _checked_key(persona_dir, key_path)
@@ -451,11 +474,8 @@ class KindledIdentity:
         # check-and-create runs under the key's lock, and the loser loads the winner's key instead of returning the keypair it
         # generated, which would not be the one on disk (#483). The load check runs under the same lock.
         with file_lock(key_path):
-            # stat_path raises on a fault: a file that cannot be looked at is never taken for one that is not there
             with reporting_io_fault(persona_dir, key_path):
-                first = all(
-                    stat_path(p) is None for p in (key_path, sibling_path(key_path), key_path.with_name(_RECORD_FILENAME))
-                )
+                first = _no_key_files(key_path)
             if first:
                 return cls._create_locked(key_path)
             return cls(Ed25519PrivateKey.from_private_bytes(_checked_key(persona_dir, key_path)))
