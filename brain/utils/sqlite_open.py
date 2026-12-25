@@ -545,13 +545,14 @@ def _is_covered(db_path: Path) -> bool:
     return db_path.name in {Path(name).name for name in names}
 
 
-def check_search_index(db_path: Path, conn: sqlite3.Connection | None = None, *, once: bool = True) -> None:
+def check_search_index(db_path: Path, conn: sqlite3.Connection | None = None, *, once: bool = True) -> bool | None:
     """The check of a search index: of ``memories.db`` (#838 B90: at the bridge's start; in any other process when a first
     open's integrity check does not pass; and in the hourly copy job), and of ``works.db`` (#838 B76: after its integrity check
     has passed), and of either when the integrity check of the live file ends in SQLite's plain error (B89). On ``conn`` when
     one is given, the database told by its name; else on an open of its own of ``memories.db``, where ``once`` makes the check
     at most once per process. A fault of the check itself does not fail the open; a refusal of its own open (the damage note,
-    or a database that lost changes) does, and so does a database held past the whole wait."""
+    or a database that lost changes) does, and so does a database held past the whole wait. On ``conn`` it returns what the
+    check returns, None when a fault from outside kept it from its end."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
@@ -562,11 +563,11 @@ def check_search_index(db_path: Path, conn: sqlite3.Connection | None = None, *,
         elif db_path.name == "memories.db":
             from brain.memory import db_health
 
-            db_health.check_and_mend_search_index(conn, db_path)
+            return db_health.check_and_mend_search_index(conn, db_path)
         else:
             from brain.works import store as works_store
 
-            works_store.check_and_mend_search_index(conn, db_path)
+            return works_store.check_and_mend_search_index(conn, db_path)
     except BrainIntegrityError:
         raise
     except Exception as exc:  # noqa: BLE001 - a bug in the check must not lock the user out (spec 8.7)
@@ -694,6 +695,7 @@ def _check_and_mend(
 
     conn = connect()
     live = Path(db_path) == mends
+    outside = False  # a fault from outside kept the search index's mend from its end: handled as before B89
     try:
         try:
             with close_on_error(conn):
@@ -703,13 +705,16 @@ def _check_and_mend(
             if mends is None:
                 raise
             reindexed = _mend_indexes(Path(db_path), exc, timeout, mends)
-            if not (reindexed or (live and _mend_a_search_index(mends, exc, timeout))):
-                raise
+            if not reindexed:
+                tried = _mend_a_search_index(mends, exc, timeout) if live else None
+                if not tried:
+                    outside = tried is False
+                    raise
         conn = connect()
         with close_on_error(conn):
             check_integrity(conn, db_path, caller=caller)
     except BrainIntegrityError as exc:
-        if _is_plain_error(exc) and _differing_search_index(connect) is not None:
+        if not outside and _is_plain_error(exc) and _differing_search_index(connect) is not None:
             raise _index_beyond_mend(db_path) from None
         raise
     if reindexed and live:
@@ -723,19 +728,19 @@ def _is_plain_error(found: BrainIntegrityError) -> bool:
     return getattr(found.__cause__, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
 
 
-def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: float) -> bool:
+def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: float) -> bool | None:
     """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
     error (#838 B89), whoever asked. Only the plain error: a writing connection on a file that is damaged otherwise can lose its
     ``-wal``, which the repair keeps. On a plain connection, so that no open of the store runs a check inside this one. True
-    when it was tried."""
+    when it was tried to its end, False when a fault from outside (a held database, a full disk) stopped it, None when this is
+    no case for it."""
     from brain.works.location import WORKS_DB_FILENAME
 
     if db_path.name not in ("memories.db", WORKS_DB_FILENAME) or not _is_plain_error(found):
-        return False
-    # a search-index check that meets a held database is left out: what the integrity check found still counts
+        return None
     with suppress(sqlite3.Error), closing(sqlite3.connect(db_path, timeout=timeout, factory=PrivateTextConnection)) as conn:
-        check_search_index(db_path, conn)
-    return True
+        return check_search_index(db_path, conn) is not None
+    return False
 
 
 def _differing_search_index(
@@ -842,7 +847,7 @@ def _connect_checked(
 
     When a first open's check of ``memories.db`` does not pass, for any reason but a held database, its search index is checked
     and the integrity check made once more, before anything is stopped or the open fails (#838 B90: a dropped table of the index reads
-    as "SQL logic error")."""
+    as "SQL logic error", which `_check_and_mend` mends itself, B89)."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.works.location import WORKS_DB_FILENAME
 
@@ -853,7 +858,8 @@ def _connect_checked(
         try:
             return check(), True
         except BrainIntegrityError as exc:
-            if not (first and Path(db_path).name == "memories.db") or is_lock_error(exc.__cause__):
+            # the plain error has had its mend inside `check`
+            if not (first and Path(db_path).name == "memories.db") or is_lock_error(exc.__cause__) or _is_plain_error(exc):
                 raise
             # a search-index check that meets a held database is left out: what the integrity check found still counts
             with suppress(sqlite3.Error):
@@ -2168,9 +2174,10 @@ def mend_search_index(
     error: str | None,
     remake: Callable[[sqlite3.Connection], None],
     report: Callable[[], None],
-) -> bool:
+) -> bool | None:
     """Make a search index anew with ``remake``, which commits only an index that passes, after its check found ``found``; the
-    warnings go to the caller's ``log``, the row is ``report``'s. True when nothing found is left unmended.
+    warnings go to the caller's ``log``, the row is ``report``'s. True when nothing found is left unmended, None when a fault
+    from outside kept the mend from its end.
 
     Texts without a single word read as an index that has lost its words (``no_index_words``): nothing is said until the mend
     shows which it was."""
@@ -2188,7 +2195,7 @@ def mend_search_index(
             persona_dir = damage_note.persona_dir_of(db_path)
             fault = RuntimeError(f"the search index could not be rebuilt: {exc}")
             report_io_fault(persona_dir, db_path, fault, file=damage_note.relative_name(persona_dir, db_path))
-        return False
+        return None if is_not_the_files_fault(exc) else False
     if quiet:
         if search_index_lost_its_words(conn, index):
             return True

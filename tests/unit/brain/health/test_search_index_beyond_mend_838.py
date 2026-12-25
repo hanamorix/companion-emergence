@@ -65,6 +65,23 @@ def test_a_first_open_of_a_file_that_cannot_be_checked_stops(persona, name):
     assert _note(persona) is not None
 
 
+def test_a_mend_stopped_by_a_full_disk_stops_nothing(persona, monkeypatch):
+    path = _seeded(persona, "memories.db")
+    _spoil(path, "DELETE FROM sqlite_master WHERE name = 'memories_fts_idx'")  # the plain error; a mend would end it
+
+    def full(conn):
+        error = sqlite3.OperationalError("database or disk is full")
+        error.sqlite_errorcode = sqlite3.SQLITE_FULL
+        raise error
+
+    monkeypatch.setattr(MemoryStore, "fts_remake", staticmethod(full))
+
+    with pytest.raises(BrainIntegrityError):
+        MemoryStore(path)
+
+    assert _note(persona) is None
+
+
 @pytest.mark.parametrize("damage", [_PLAIN, _MODULE], ids=["cannot-be-checked", "takes-no-write"])
 @pytest.mark.parametrize("name", ["memories.db", "works.db"])
 def test_a_failed_save_goes_to_the_repair(persona, name, damage):

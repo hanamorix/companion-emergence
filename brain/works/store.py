@@ -40,6 +40,7 @@ from brain.utils.sqlite_open import (
     check_as_at_a_first_open,
     drop_search_index,
     hand_over_a_search_index,
+    is_not_the_files_fault,
     mend_search_index,
     open_store_connection,
     save_past_a_damaged_index,
@@ -134,10 +135,10 @@ def _works_setup(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
 
 
-def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool:
-    """The check of the search index of ``works.db`` on ``conn``, which holds no open transaction, and its mend, both only after
-    the file's integrity check has passed (#838 B76). True when no damage it found is left unmended; False when the check could
-    not be made or the index could not be mended."""
+def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool | None:
+    """The check of the search index of ``works.db`` on ``conn``, which holds no open transaction, and its mend, after the
+    file's integrity check has passed (#838 B76) or ended in SQLite's plain error (B89). True when no damage it found is left
+    unmended; False when the index could not be read or mended; None when a fault from outside stopped it."""
     db_path = Path(db_path)
     try:
         if not fts_is_the_app_s(conn):
@@ -148,7 +149,7 @@ def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -
             return True
     except DATABASE_FAULTS as exc:
         logger.warning("works_fts check of %s: could_not_check (%s)", db_path, exc)
-        return False
+        return None if is_not_the_files_fault(exc) else False
     report = partial(_report_remade, db_path, found)
     return mend_search_index(logger, conn, db_path, "works_fts", found, None, remake_search_index, report)
 
