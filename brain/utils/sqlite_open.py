@@ -145,6 +145,7 @@ from brain.utils.file_ops import (
     is_writable,
     make_dirs,
     make_writable,
+    read_bytes_at,
     stat_path,
     write_bytes_at,
 )
@@ -2297,7 +2298,11 @@ def move_database_aside(
 # - a lost page of ``sqlite_master`` can leave a table's rows in ``lost_and_found`` only; they stay in the new database (where
 #   the change recording takes it for a table like any other) and are counted for the user with the rest;
 # - SQLite's program reads freed pages too, so rows that were deleted can come back, into their table or ``lost_and_found``:
-#   the line the user is asked with says so.
+#   the line the user is asked with says so;
+# - of the rows the program could not place, only those a key index of their table lists go back (`_place_listed`, #838 B87).
+#   The rest stay in ``lost_and_found``: rows of tables with no key index, rows no index confirms in the other databases and
+#   in tables that hold no memory or link, and every case where Python's reading is the one used, which finds no such rows
+#   (issue 973).
 #
 # Accepted edges of a damaged list of tables (#838 B71, P4; the owner: "I'd leave as built"; issue #973). The list is not
 # mended (the memories' search index aside, which is made anew): entries can be left out or lost, mostly said. Without a
@@ -2495,7 +2500,7 @@ def salvage_database(
     try:
         for reading in (
             _copy_if_sound,
-            partial(_recover_with_program, stopped=stopped, hourly=hourly, tally=tally),
+            partial(_recover_with_program, stopped=stopped, hourly=hourly, tally=tally, expected=expected),
             partial(_read_with_python, hourly=hourly, tally=tally),
         ):
             copy = _fresh_copy(source, workdir)
@@ -2708,7 +2713,13 @@ def _why_unfinished(codes: list[int], errors: Path) -> str | None:
 
 
 def _recover_with_program(
-    copy: Path, out: Path, *, hourly: CopyRows, tally: RowTally, stopped: list[str] | None = None
+    copy: Path,
+    out: Path,
+    *,
+    hourly: CopyRows,
+    tally: RowTally,
+    stopped: list[str] | None = None,
+    expected: tuple[_Layout, _Layout] | None = None,
 ) -> bool:
     """SQLite's program: ``.recover`` of ``copy`` into a new file by the same program, which is then read into ``out`` as
     Python reads (that builds the search indexes anew). The program leaves out, without a word, every row that its table
@@ -2768,11 +2779,17 @@ def _recover_with_program(
         if why is not None and stopped is not None:
             stopped.append(why)
         return False
-    return _read_with_python(recovered, out, hourly=hourly, tally=tally, damaged=copy)
+    return _read_with_python(recovered, out, hourly=hourly, tally=tally, damaged=copy, expected=expected)
 
 
 def _read_with_python(
-    source: Path, out: Path, *, hourly: CopyRows, tally: RowTally, damaged: Path | None = None
+    source: Path,
+    out: Path,
+    *,
+    hourly: CopyRows,
+    tally: RowTally,
+    damaged: Path | None = None,
+    expected: tuple[_Layout, _Layout] | None = None,
 ) -> bool:
     """Read ``source`` table by table into the new file ``out``, past what cannot be read (`readable_rows`). Text that is not
     UTF-8 gets replacement characters: as it was, every read of its row would raise. ``damaged`` is the file SQLite's program
@@ -2789,7 +2806,7 @@ def _read_with_python(
             ) as first:
                 if first is not None:
                     first.text_factory = decoded_text
-                _read_into(src, dst, hourly=hourly, tally=tally, first=first)
+                _read_into(src, dst, hourly=hourly, tally=tally, first=first, expected=expected)
             dst.commit()
     except _CONTENT_FAULTS as exc:
         if not _about_the_data(exc):
@@ -3066,10 +3083,12 @@ def _read_into(
     hourly: CopyRows,
     tally: RowTally,
     first: sqlite3.Connection | None = None,
+    expected: tuple[_Layout, _Layout] | None = None,
 ) -> None:
     """Make ``dst`` from ``src``. ``first`` is the damaged file that ``src``, the output of SQLite's program, was made from
     (#838 8.11 step 2): each table's rows are taken from it first, and then those of ``src`` under a row number it gave no row
-    under. When it cannot be read, ``src``'s rows stand.
+    under. When it cannot be read, ``src``'s rows stand. Last come the rows the program could not place that ``first``'s key
+    indexes list (`_place_listed`, for which ``expected`` is the app's layout of the file).
 
     Accepted edge (P4): two faults in one table, the app's reader reading one row under a number and not reaching the row the
     program has under it, lose the second without a count."""
@@ -3114,6 +3133,8 @@ def _read_into(
         columns = [row[1] for row in dst.execute(f"PRAGMA table_info({_quoted(name)})").fetchall()]
         stored = ", ".join(["id", *(f"c{i}" for i in range(len(columns)))])
         into(f"{name}_content", name, columns=stored, names=["rowid", *columns])
+    if first is not None and expected is not None:
+        _place_listed(src, dst, first, tables.keys() & expected[1].keys(), expected, hourly=hourly, tally=tally)
     if any(name == "sqlite_sequence" for _, name, _ in schema):  # ids that were given out are not given out again
         highest: dict = {}
         for source in sources:
@@ -3130,6 +3151,123 @@ def _read_into(
         except _CONTENT_FAULTS as exc:  # the table was not made as the index needs it: the store makes the index anew
             if not _about_the_data(exc):
                 raise
+
+
+def _free_pages(path: Path) -> set[int] | None:
+    """The pages that the list of free pages of the working copy ``path`` names, with its ``-wal`` taken in; None when the list
+    cannot be followed to its end."""
+    with closing(sqlite3.connect(path, factory=PrivateTextConnection)) as conn:
+        _, logged, taken = conn.execute("PRAGMA wal_checkpoint").fetchone()
+    header = read_bytes_at(path, 0, 40)
+    size = int.from_bytes(header[16:18])
+    size = 65536 if size == 1 else size
+    if logged != taken or size < 512:
+        return None
+    pages = stat_path(path).size // size
+    trunk, free = int.from_bytes(header[32:36]), set()
+    while trunk:
+        if not 1 < trunk <= pages or trunk in free:
+            return None
+        page = read_bytes_at(path, (trunk - 1) * size, size)
+        free.add(trunk)
+        count = int.from_bytes(page[4:8])
+        if count > size // 4 - 2:
+            return None
+        for at in range(8, 8 + 4 * count, 4):
+            leaf = int.from_bytes(page[at : at + 4])
+            if not 1 < leaf <= pages or leaf in free:
+                return None
+            free.add(leaf)
+        trunk = int.from_bytes(page[:4])
+    return free if len(free) == int.from_bytes(header[36:40]) else None
+
+
+def _place_listed(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    first: sqlite3.Connection,
+    tables: Iterable[str],
+    expected: tuple[_Layout, _Layout],
+    *,
+    hourly: CopyRows,
+    tally: RowTally,
+) -> None:
+    """Put the rows that SQLite's program left in ``lost_and_found`` of ``src`` back into their table of ``dst``, where the
+    key index of exactly one of ``tables`` in the damaged file ``first`` lists the row under its number and key (#838 build
+    answer B87). When in doubt a row stays where it is: on a free page, a number or key the table already holds, two rows that
+    differ under one number, more values than the table has columns. Nothing is placed when the list of free pages or the
+    file's list of tables is in doubt. An error of the content ends the placing, and the reading stands."""
+    try:
+        own = {name for (name,) in first.execute("SELECT name FROM sqlite_master")}
+        # the program's table: one the file holds itself is an earlier salvage's, and is left as it is
+        made = [
+            name
+            for (name,) in src.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            if re.fullmatch(rf"{_LOST_AND_FOUND}(_\d+)?", name) and name not in own
+        ]
+        roots = [page for (page,) in first.execute("SELECT rootpage FROM sqlite_master WHERE rootpage > 0")]
+        if not made or len(set(roots)) != len(roots) or not _list_holds_together(first):
+            return
+        if not _as_the_app_makes_it(_layout(first), *expected):
+            return
+        free = _free_pages(Path(first.execute("PRAGMA database_list").fetchone()[2]))
+        if free is None:
+            return
+        keyed = {}  # table: its columns, its key index, and the places of that index's columns among them
+        for table in tables:
+            for _, index, _, origin, _ in first.execute(f"PRAGMA index_list({_quoted(table)})").fetchall():
+                if origin == "pk":
+                    places = [row[1] for row in first.execute(f"PRAGMA index_info({_quoted(index)})").fetchall()]
+                    keyed[table] = list(_columns(first, table)), index, places
+        lost = _quoted(made[0])
+        listed: dict[tuple[str, int], list[tuple]] = {}  # (table, row number): the lost rows' own numbers and values
+        for own_number, _, page, count, number, *values in src.execute(f"SELECT rowid, * FROM {lost}"):  # noqa: S608
+            if number is None or page in free:
+                continue
+            found = []
+            try:
+                for table, (columns, index, places) in keyed.items():
+                    if count <= len(columns) and max(places) < count:
+                        where = " AND ".join(f"{_quoted(columns[at])} = ?" for at in places)
+                        query = f"SELECT 1 FROM {_quoted(table)} INDEXED BY {_quoted(index)} WHERE {where} AND rowid = ?"  # noqa: S608
+                        if first.execute(query, (*(values[at] for at in places), number)).fetchone():
+                            found.append(table)
+            except _CONTENT_FAULTS as exc:  # this row's key cannot be looked up
+                _raise_disk_faults(exc)
+                continue
+            if len(found) == 1:
+                listed.setdefault((found[0], number), []).append((own_number, tuple(values[:count])))
+        # (table, value count): each row once, as the numbers of its copies among the lost rows, and its number and key. Both
+        # are asked for afterwards: a damaged index can list one key under two numbers.
+        batches: dict[tuple[str, int], list[tuple[list[int], dict]]] = {}
+        for (table, number), rows in listed.items():
+            columns, _, places = keyed[table]
+            values = rows[0][1]
+            key = {columns[at]: values[at] for at in places}
+            if len({row for _, row in rows}) == 1 and not (
+                _holds(dst, table, {"rowid": number}) or _holds(dst, table, key)
+            ):
+                copies = [own_number for own_number, _ in rows]
+                batches.setdefault((table, len(values)), []).append((copies, {"rowid": number, **key}))
+        for (table, count), rows in batches.items():
+            # only the columns the row has, so that a row of an older layout gets the app's defaults for the others
+            names = ", ".join(map(_quoted, keyed[table][0][:count]))
+            picked = ", ".join(f"c{at}" for at in range(count))
+            src.execute(f"CREATE TEMP TABLE placing ({names})")
+            src.executemany(
+                f"INSERT INTO temp.placing (rowid, {names}) SELECT id, {picked} FROM {lost} WHERE rowid = ?",  # noqa: S608
+                [(copies[0],) for copies, _ in rows],
+            )
+            _copy_rows([src], dst, "placing", table, hourly=hourly, tally=tally, columns="rowid, *")
+            src.execute("DROP TABLE temp.placing")
+            # what `_copy_rows` did not take stays where it is
+            gone = [(own_number,) for copies, place in rows if _holds(dst, table, place) for own_number in copies]
+            dst.executemany(f"DELETE FROM {lost} WHERE rowid = ?", gone)  # noqa: S608
+        if dst.execute(f"SELECT 1 FROM {lost}").fetchone() is None:  # noqa: S608
+            dst.execute(f"DROP TABLE {lost}")
+    except _CONTENT_FAULTS as exc:
+        _raise_disk_faults(exc)
+        logger.warning("salvage: the rows the program could not place cannot all be looked at (%s)", exc)
 
 
 def _create(dst: sqlite3.Connection, sql: str) -> None:

@@ -2066,3 +2066,147 @@ def test_the_add_back_takes_nothing_from_a_table_that_is_not_as_the_app_makes_it
     memories = read_source_memories(tmp_path, unread=unread)
 
     assert (len(memories), len(edges)) == ((0, 4) if table == "memories" else (5, 0)) and len(unread) == 1
+
+
+# ---- rows the program could not place (#881 step 72, build answer B87) ---------------------------------------------------------
+
+
+def _many(folder: Path, older: bool = False) -> Path:
+    """Memories on many pages; ``older``: written before the columns that the store adds."""
+    path = _three(folder)
+    if older:
+        _drop_added(path)
+    row = {name: value for name, value in _row(path, "a").items() if name != "rowid"}
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executemany(
+            f"INSERT INTO memories ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+            [tuple({**row, "id": f"m{n}", "content": f"{n} " + "x" * 900}.values()) for n in range(300)],
+        )
+    if older:
+        MemoryStore(path).close()  # adds the columns
+    return path
+
+
+def _zero(db: Path, table: str) -> None:
+    """Overwrite the page above ``table``'s leaves."""
+    _overwrite(db, _query(db, f"SELECT rootpage FROM sqlite_master WHERE name = '{table}'")[0][0] - 1)
+
+
+def _delete_a_block(db: Path) -> None:
+    _run(db, "PRAGMA secure_delete = OFF", "DELETE FROM memories WHERE rowid BETWEEN 40 AND 140")
+
+
+@_HAS_PROGRAM
+@pytest.mark.parametrize(
+    ("before", "older"),
+    [(None, False), (_delete_a_block, False), (None, True), (_earlier_salvage, False)],
+    ids=["root", "deleted-stay-deleted", "older-layout", "salvaged-before"],
+)
+def test_rows_that_the_key_index_lists_go_back(tmp_path, monkeypatch, before, older):
+    _use(monkeypatch, "program")
+    path = _many(tmp_path, older)
+    if before:
+        before(path)
+    rows = "SELECT rowid, id, content, state, peak_emotion_intensity FROM memories ORDER BY id"
+    lost = "SELECT name FROM sqlite_master WHERE name LIKE 'lost%' ORDER BY name"
+    original, earlier = _query(path, rows), _query(path, lost)  # an earlier salvage's tables stay, this one's goes
+    _zero(path, "memories")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    assert _query(out, rows) == original
+    if before is not _delete_a_block:  # there the rows of free pages stay where the program put them
+        assert _query(out, lost) == earlier
+
+
+@_HAS_PROGRAM
+def test_a_listed_row_is_mended_or_stays_where_it_is(tmp_path, monkeypatch):
+    _use(monkeypatch, "program")
+    path = _many(tmp_path)
+    _spoil(path, "memories", "UPDATE memories SET importance = 'abc' WHERE id = 'a'")
+    _spoil(path, "memories", "UPDATE memories SET id = '' WHERE id = 'b'")
+    _zero(path, "memories")
+
+    out, tally = _salvaged(path, tmp_path)
+
+    assert _query(out, "SELECT id, importance FROM memories WHERE id IN ('a', 'c') ORDER BY id") == [("a", 0.0), ("c", 7.0)]
+    assert (len(tally.replaced), len(tally.left_out)) == (1, 1)
+    assert _query(out, "SELECT c0 FROM lost_and_found") == [("",)], "a row that was not taken is not thrown away"
+
+
+class _Faulting:
+    """A connection on which looking up the key ``h`` fails."""
+
+    def __init__(self, conn: sqlite3.Connection, fault: sqlite3.Error) -> None:
+        self.conn, self.fault = conn, fault
+
+    def execute(self, sql: str, args: tuple = ()):
+        if args[:1] == ("h",):
+            raise self.fault
+        return self.conn.execute(sql, args)
+
+
+_LOST = [  # (number of values, row number, key, value): each in doubt but the first three, two of which are one row
+    *[(3, 1, "a", "placed"), (3, 4, "d", "twice"), (3, 4, "d", "twice"), (3, 9, "z", "unlisted"), (3, 2, "b", "in two")],
+    *[(3, 3, "c", "differs"), (3, 3, "c", "from this"), (3, 5, "e", "held"), (4, 6, "f", "too wide"), (3, 7, "g", "freed")],
+    (3, 8, "h", "its lookup fails"),
+]
+_WHOLE_LIST = {"a": "placed", "d": "twice", "y": "e"}  # "y" holds the row number that "e" is listed under
+_ONE_PAGE_TWICE = ("PRAGMA writable_schema = ON", "UPDATE sqlite_master SET rootpage = 2 WHERE name = 'u'")
+
+
+@pytest.mark.parametrize(
+    ("spoil", "wanted", "fault", "held"),
+    [
+        pytest.param((), {}, None, _WHOLE_LIST | {"h": "its lookup fails"}, id="sound-list"),
+        pytest.param((), {}, _fault(sqlite3.SQLITE_CORRUPT), _WHOLE_LIST, id="one-lookup-fails"),
+        pytest.param((), {}, _fault(sqlite3.SQLITE_BUSY), None, id="a-held-file-raises"),
+        pytest.param((), {"missing": {}}, None, {"y": "e"}, id="not-the-app-s-tables"),
+        pytest.param(_ONE_PAGE_TWICE, {}, None, {"y": "e"}, id="one-page-twice"),
+    ],
+)
+def test_a_row_in_doubt_is_not_placed(tmp_path, spoil, wanted, fault, held):
+    path = tmp_path / "file.db"
+    tables = [f"CREATE TABLE {name}(k TEXT, v TEXT, w TEXT, PRIMARY KEY(k, w))" for name in ("t", "u")]
+    _run(path, *tables, "CREATE TABLE gone(x)", "DROP TABLE gone", "INSERT INTO u (rowid, k, w) VALUES (2, 'b', 'w')")
+    _run(path, *(f"INSERT INTO t (rowid, k, w) VALUES ({number}, '{key}', 'w')" for number, key in enumerate("abcdefgh", 1)))
+    free_page = path.stat().st_size // 4096  # the dropped table's, the last one
+    _run(path, *spoil)
+    layout = {name: {"k": "TEXT", "v": "TEXT", "w": "TEXT"} for name in ("t", "u")} | wanted
+    lost = "CREATE TABLE lost_and_found(rootpgno, pgno, nfield, id, c0, c1, c2)"
+    paths = [tmp_path / "recovered", tmp_path / "out"]
+    for made in paths:
+        _run(made, lost, *tables, "INSERT INTO t (rowid, k, v, w) VALUES (5, 'y', 'e', 'w')")
+        with closing(sqlite3.connect(made)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO lost_and_found VALUES (0, ?, ?, ?, ?, ?, 'w')",
+                [(free_page if key == "g" else 2, count, number, key, value) for count, number, key, value in _LOST],
+            )
+    hourly = sqlite_open.CopyRows(tmp_path / "no-copy")
+
+    with closing(sqlite3.connect(paths[0])) as src, closing(sqlite3.connect(paths[1])) as dst:
+        with closing(sqlite3.connect(path)) as first:
+            damaged = first if fault is None else _Faulting(first, fault)
+            place = partial(sqlite_open._place_listed, src, dst, damaged, ["t", "u"], (layout, layout))
+            if held is None:
+                with pytest.raises(sqlite3.OperationalError):
+                    place(hourly=hourly, tally=sqlite_open.RowTally.new())
+                return
+            place(hourly=hourly, tally=sqlite_open.RowTally.new())
+        assert dict(dst.execute("SELECT k, v FROM t")) == held
+
+
+def test_the_list_of_free_pages_takes_in_the_wal_and_is_checked(tmp_path):
+    path, kept = tmp_path / "live.db", tmp_path / "kept.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(
+            "PRAGMA journal_mode = WAL; CREATE TABLE t(x); INSERT INTO t VALUES (zeroblob(99999));"
+            "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM t;"
+        )
+        [(count,)] = conn.execute("PRAGMA freelist_count").fetchall()
+        for suffix in ("", "-wal"):
+            shutil.copyfile(f"{path}{suffix}", f"{kept}{suffix}")
+
+    assert len(sqlite_open._free_pages(kept)) == count > 0
+    sqlite_open.write_bytes_at(kept, 39, bytes([count + 1]))  # the header's count of free pages
+    assert sqlite_open._free_pages(kept) is None
