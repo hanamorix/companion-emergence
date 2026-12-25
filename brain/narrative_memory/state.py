@@ -214,7 +214,8 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
     failed before its save. The time check alone misses that, because a seed
     event carries its moment's time, not the pass's. An open arc the log does not
     know (an emptied log) is kept, and a closed arc missing from the state (past
-    the recently_closed cap) never forces a replay.
+    the recently_closed cap) never forces a replay. Nor does an arc the state holds
+    closed whose close line the log has lost: a replay would open it again.
     """
     log_path = persona_dir / LOG_FILENAME
 
@@ -237,7 +238,8 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
     if not log_path.exists():
         return loaded
     scan = _scan_log(log_path, persona_dir=persona_dir)
-    ahead = (scan.opened - scan.closed) - loaded.open.keys() or scan.closed & loaded.open.keys()
+    lacks = (scan.opened - scan.closed) - loaded.open.keys() - {arc.id for arc in loaded.recently_closed}
+    ahead = lacks or scan.closed & loaded.open.keys()
     if not ahead and not _newer(scan, loaded):
         return loaded
 

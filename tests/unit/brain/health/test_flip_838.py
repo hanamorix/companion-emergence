@@ -167,7 +167,18 @@ def test_a_repaired_snapshot_is_replayed_at_every_load_until_a_pass_saves(tmp_pa
     assert json.loads((tmp_path / "arcs_state.json").read_bytes())["last_pass_ts_iso"] is None
 
 
-def test_a_state_without_the_moment_cursor_is_healthy_and_a_damaged_cursor_comes_from_the_backup(tmp_path: Path):
+def test_a_closed_arc_whose_close_line_the_log_lost_is_not_opened_again(tmp_path: Path):
+    (tmp_path / "arcs.log.jsonl").write_bytes((json.dumps(_events("done")[0]) + "\n").encode())
+    saved = {"open": {}, "recently_closed": [_arc("done")], "last_pass_ts_iso": "2030-01-01T00:00:00+00:00"}
+    (tmp_path / "arcs_state.json").write_bytes(text(saved))
+
+    state = load_or_recover(tmp_path)
+
+    assert not state.open and [a.id for a in state.recently_closed] == ["done"]
+
+
+def test_a_state_without_the_moment_cursor_is_healthy_and_a_damaged_cursor_is_repaired_from_the_backup(tmp_path: Path):
+    # no log here: with one, the repair forces a replay and the cursor is the log's (#676 D19)
     path = tmp_path / "arcs_state.json"
     old = text({"open": {}, "recently_closed": [], "last_pass_ts_iso": _T})  # as a version before #676 wrote it
     path.write_bytes(old)
