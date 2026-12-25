@@ -108,6 +108,22 @@ def _rows(persona: Path) -> list[tuple[str, str]]:
     return [(a["kind"], a["file"]) for line in log.read_text(encoding="utf-8").splitlines() for a in json.loads(line)["anomalies"]]
 
 
+def test_the_open_sets_the_log_to_be_written_through(tmp_path, monkeypatch):
+    """By the statement: this SQLite is already built to write through, so the setting's value alone would show nothing."""
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite_open.sqlite3, "connect", traced)
+    with closing(_open(tmp_path / "data.db")) as conn:
+        assert conn.execute("PRAGMA chg_log.synchronous").fetchone()[0] == 2
+    assert "PRAGMA chg_log.synchronous = FULL" in statements
+
+
 def test_every_row_change_of_every_ordinary_table_is_one_log_row_and_moves_the_counter(tmp_path):
     db = tmp_path / "data.db"
     _raw(

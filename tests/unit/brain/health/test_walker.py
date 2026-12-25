@@ -143,33 +143,26 @@ def test_walk_corrupt_voicecraft_quarantines_and_heals(tmp_path: Path) -> None:
     assert "Good prior content" in (persona / "voicecraft.md").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("damaged", [b"caf\xe9 \xff", b"# Voice Craft\n\x00 torn"], ids=["bad-utf8", "nul"])
-def test_a_damaged_voicecraft_with_no_backup_is_left_and_reported(tmp_path: Path, damaged: bytes) -> None:
-    """It is written by hand (#838 3.10 [S218]): never reset, nothing kept aside, a row in the log."""
-    persona = _setup_persona(tmp_path)
-    (persona / "voicecraft.md").write_bytes(damaged)
-
-    anomalies = walk_persona(persona)
-
-    assert [a.action for a in anomalies if a.file == "voicecraft.md"] == ["alarmed_unrecoverable"]
-    assert (persona / "voicecraft.md").read_bytes() == damaged
-    assert not (persona / "damaged_files").exists()
-    assert "voicecraft.md" in (persona / "heartbeats.log.jsonl").read_text()
-
-
-def test_the_notice_about_voicecraft_stays_closed_until_a_start_and_goes_when_the_file_is_sound(tmp_path, capsys) -> None:
+def test_the_notice_about_a_linked_voicecraft_stays_closed_until_a_start_and_goes_when_the_file_is_sound(
+    tmp_path, capsys, requires_symlinks
+) -> None:
+    """#838 3.10, B69: the one file left as it is. No question, nothing kept aside, nothing changed behind the link."""
     persona = tmp_path / "personas" / "bob"
     persona.mkdir(parents=True)
-    craft = persona / "voicecraft.md"
-    craft.write_bytes(b"caf\xe9")
+    craft, outside = persona / "voicecraft.md", tmp_path / "outside.md"
+    outside.write_bytes(b"caf\xe9")
+    craft.symlink_to(outside)
     notice = persona / "questions.json"
 
     def shown() -> list[str]:
         return [e["why"] for e in question_notice.read(persona)["info"] if e["file"] == "voicecraft.md"]
 
-    walk_persona(persona)
+    anomalies = walk_persona(persona)
+    assert [a.action for a in anomalies if a.file == "voicecraft.md"] == ["alarmed_unrecoverable"]
     (first,) = shown()
     assert str(craft) in first and "codec can't decode" in first  # the path and what is wrong in it
+    assert question_notice.read(persona)["files"]["voicecraft.md"]["question"] == question_notice.HAND_WRITTEN
+    assert outside.read_bytes() == b"caf\xe9" and craft.is_symlink() and not (persona / "damaged_files").exists()
     before = notice.read_bytes()
     walk_persona(persona)
     run_unreadable_pass(persona)
@@ -193,11 +186,34 @@ def test_the_notice_about_voicecraft_stays_closed_until_a_start_and_goes_when_th
     assert shown() == [] and "voicecraft.md" not in question_notice.read(persona)["files"]
 
 
-def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(tmp_path, monkeypatch) -> None:
+def test_a_linked_voicecraft_put_back_from_its_backup_keeps_that_news_and_loses_the_box(tmp_path, requires_symlinks) -> None:
+    persona = _bob(tmp_path)
+    craft, outside = persona / "voicecraft.md", tmp_path / "outside.md"
+    outside.write_bytes(b"caf\xe9")
+    craft.symlink_to(outside)
+    walk_persona(persona)
+    (persona / "voicecraft.md.bak1").write_bytes(b"mine")
+
+    walk_persona(persona)
+
+    assert "put back from its backup" in _told(persona)["voicecraft.md"]
+    assert len(question_notice.read(persona)["info"]) == 1 and question_notice.read(persona)["files"] == {}
+    assert outside.read_bytes() == b"caf\xe9"
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
+def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(
+    tmp_path, monkeypatch, request, linked
+) -> None:
     persona = tmp_path / "personas" / "bob"
     persona.mkdir(parents=True)
     craft = persona / "voicecraft.md"
-    craft.write_bytes(b"caf\xe9")
+    if linked:
+        request.getfixturevalue("requires_symlinks")
+        (tmp_path / "outside.md").write_bytes(b"caf\xe9")
+        craft.symlink_to(tmp_path / "outside.md")
+    else:
+        craft.write_bytes(b"caf\xe9")
     walk_persona(persona)
 
     real = io.open
@@ -209,7 +225,8 @@ def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(tm
 
     monkeypatch.setattr(io, "open", refused)
     monkeypatch.setattr("builtins.open", refused)
-    run_unreadable_pass(persona)
+    run_unreadable_pass(persona)  # the look takes the question back
+    walk_persona(persona)  # and the next read notes the fault, as for voice.md
 
     notice = question_notice.read(persona)
     assert notice["files"]["voicecraft.md"]["question"] == "replace" and notice["info"] == []
@@ -226,53 +243,109 @@ def _told(persona: Path) -> dict[str, str]:
     return {e["file"]: e["why"] for e in question_notice.read(persona)["info"]}
 
 
+def _kept(persona: Path, name: str) -> list[bytes]:
+    return [path.read_bytes() for path in (persona / "damaged_files").glob(f"*/{name}")]
+
+
+@pytest.mark.large_grid(reason="B69: each way d_mode.json is damaged or put back, read first by either of its two readers", ids=8)
+@pytest.mark.parametrize("first", ["walk", "reflection"])
 @pytest.mark.parametrize(
-    "damaged, wrong", [(b'{"mode": "\xff"}', "codec can't decode"), (b'{"mode": ', "Expecting value")], ids=["bad-byte", "unparsable"]
+    "damaged, backup",
+    [
+        pytest.param(b'{"mode": "\xff"}', None, id="bad-byte"),
+        pytest.param(b'{"mode": ', None, id="unparsable"),
+        pytest.param(b"[1]", None, id="not-an-object"),
+        pytest.param(b'{"mode": ', "adaptive", id="backup"),
+    ],
 )
-def test_a_damaged_d_mode_with_no_backup_is_left_reported_and_told(tmp_path, capsys, damaged, wrong) -> None:
-    """#838 3.10 [S229]: never reset; its own box says the path, what is wrong and that the standard value is used."""
+def test_a_damaged_d_mode_is_put_back_or_reset_and_told_by_either_reader(tmp_path, first, damaged, backup) -> None:
+    """#838 3.10, B69: one record, so put back or reset whole; the notice says the value now and where the damaged file is."""
     persona = _bob(tmp_path)
     d_mode = persona / "d_mode.json"
     d_mode.write_bytes(damaged)
+    if backup:
+        (persona / "d_mode.json.bak1").write_text(json.dumps({"mode": backup}), encoding="utf-8")
+    value = backup or "stateless"
 
-    anomalies = walk_persona(persona)
+    if first == "walk":
+        actions = [a.action for a in walk_persona(persona) if a.file == "d_mode.json"]
+        assert actions == ["restored_from_bak1" if backup else "reset_to_default"]
+    assert load_d_mode(persona) == value
+    walk_persona(persona)
 
-    assert [a.action for a in anomalies if a.file == "d_mode.json"] == ["alarmed_unrecoverable"]
-    why = _told(persona)["d_mode.json"]
-    assert why.count(str(d_mode)) == 1 and wrong in why and why.endswith("Until then the app uses the standard value.")
-    assert load_d_mode(persona) == "stateless" and d_mode.read_bytes() == damaged
-    assert "d_mode.json" in (persona / "heartbeats.log.jsonl").read_text()
-    assert cli.main(["health", "check", "--persona", "bob"]) == 2
-    assert "d_mode.json" in capsys.readouterr().out
+    assert json.loads(d_mode.read_text(encoding="utf-8")) == {"mode": value}
+    assert _kept(persona, "d_mode.json") == [damaged]
+    (why,) = [e["why"] for e in question_notice.read(persona)["info"]]
+    assert f'mode is now "{value}"' in why and str(persona / "damaged_files") in why
+    assert question_notice.read(persona)["files"] == {}
 
 
-def test_each_hand_written_file_has_its_own_notice(tmp_path) -> None:
+def test_a_linked_d_mode_becomes_a_plain_file_and_what_it_pointed_at_is_not_touched(tmp_path, requires_symlinks) -> None:
     persona = _bob(tmp_path)
-    craft, d_mode = persona / "voicecraft.md", persona / "d_mode.json"
-    craft.write_bytes(b"caf\xe9")
-    d_mode.write_bytes(b"[1]")
+    d_mode, outside = persona / "d_mode.json", tmp_path / "outside.json"
+    outside.write_bytes(b"{")
+    d_mode.symlink_to(outside)
+
     walk_persona(persona)
-    assert sorted(_told(persona)) == ["d_mode.json", "voicecraft.md"]
 
-    d_mode.write_text('{"mode": "adaptive"}', encoding="utf-8")
-    run_unreadable_pass(persona)
-    assert list(_told(persona)) == ["voicecraft.md"]
+    assert not d_mode.is_symlink() and json.loads(d_mode.read_text(encoding="utf-8")) == {"mode": "stateless"}
+    assert outside.read_bytes() == b"{"
 
-    d_mode.write_bytes(b"[1]")
+
+def test_both_hand_written_files_damaged_at_once_get_the_question_and_the_notice(tmp_path) -> None:
+    persona = _bob(tmp_path)
+    (persona / "voicecraft.md").write_bytes(b"caf\xe9")
+    (persona / "d_mode.json").write_bytes(b"[1]")
+
     walk_persona(persona)
-    (persona / "question_request_1.json").write_text(
-        json.dumps({"question": "replace", "answer": "close", "files": ["d_mode.json"]})
-    )
-    run_unreadable_pass(persona)
-    walk_persona(persona)
-    assert list(_told(persona)) == ["voicecraft.md"]
 
-    run_unreadable_pass(persona, at_start=True)
-    assert sorted(_told(persona)) == ["d_mode.json", "voicecraft.md"]
-
-    craft.write_text("sound again", encoding="utf-8")
-    run_unreadable_pass(persona)
+    assert {name: e["question"] for name, e in question_notice.read(persona)["files"].items()} == {"voicecraft.md": "voice"}
     assert list(_told(persona)) == ["d_mode.json"]
+
+
+@pytest.mark.large_grid(reason="B69: an old entry, open or closed, for each file and each reader that can meet it first", ids=10)
+@pytest.mark.parametrize("state", ["ask", "no"])
+@pytest.mark.parametrize(
+    "name, damaged, first",
+    [
+        ("voicecraft.md", b"caf\xe9", "start"),
+        ("voicecraft.md", b"caf\xe9", "walk"),
+        ("d_mode.json", b"[1]", "start"),
+        ("d_mode.json", b"[1]", "walk"),
+        ("d_mode.json", b"[1]", "reflection"),
+    ],
+    ids=["voicecraft-start", "voicecraft-walk", "d_mode-start", "d_mode-walk", "d_mode-reflection"],
+)
+def test_an_entry_of_the_version_before_keeps_no_question_out_and_takes_no_notice_with_it(
+    tmp_path, name, damaged, first, state
+) -> None:
+    persona = _bob(tmp_path)
+    (persona / name).write_bytes(damaged)
+    old = "it is left as it is"
+    (persona / "questions.json").write_text(
+        json.dumps(
+            {
+                "files": {name: {"question": "hand_written", "state": state}},
+                "info": [{"question": "replace", "file": name, "why": old, "at": "2026-12-01T00:00:00+00:00"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    if first == "start":
+        run_unreadable_pass(persona, at_start=True)
+    elif first == "walk":
+        walk_persona(persona)
+    else:
+        load_d_mode(persona)
+    walk_persona(persona)
+
+    notice = question_notice.read(persona)
+    assert old not in [e["why"] for e in notice["info"]]
+    if name == "voicecraft.md":
+        assert notice["files"][name]["question"] == "voice" and notice["files"][name]["state"] == "ask"
+    else:
+        assert notice["files"] == {} and list(_told(persona)) == [name] and "repaired" in _told(persona)[name]
 
 
 @pytest.mark.parametrize(
@@ -300,42 +373,31 @@ def test_an_unreadable_hand_written_file_goes_as_an_unreadable_file(tmp_path, mo
 
     assert [a.kind for a in anomalies if a.file == name] == ["io_fault"]
     assert any(a.file == "memories.db" for a in anomalies)
-    assert question_notice.read(persona)["files"][name]["question"] == "replace" and _told(persona) == {}
+    assert question_notice.read(persona)["files"][name]["question"] == "replace"
+    # the repair's own notice from the first walk stays; an unreadable file gets none
+    assert list(_told(persona)) == ([name] if name == "d_mode.json" and damaged_first else [])
     assert load_d_mode(persona) == "stateless"
 
 
-@pytest.mark.parametrize(
-    "files, actions",
-    [
-        pytest.param(
-            {"d_mode.json": '{"mode": "sideways"}'},
-            [],
-            id="unknown-word",
-            marks=pytest.mark.no_base_failure(reason="pin: a sound file with an unknown word stays in the log alone (B59 Q1)"),
-        ),
-        pytest.param(
-            {"d_mode.json": "{", "d_mode.json.bak1": '{"mode": "adaptive"}'}, ["restored_from_bak1"], id="good-backup"
-        ),
-    ],
-)
-def test_a_d_mode_that_needs_no_notice(tmp_path, files, actions) -> None:
+@pytest.mark.no_base_failure(reason="pin: a sound file with an unknown word stays in the log alone (B59 Q1)")
+def test_a_d_mode_with_an_unknown_word_gets_no_notice(tmp_path) -> None:
     persona = _bob(tmp_path)
-    for name, text in files.items():
-        (persona / name).write_text(text, encoding="utf-8")
+    (persona / "d_mode.json").write_text('{"mode": "sideways"}', encoding="utf-8")
 
     anomalies = walk_persona(persona)
 
-    assert [a.action for a in anomalies if a.file == "d_mode.json"] == actions
-    assert _told(persona) == {}
+    assert [a for a in anomalies if a.file == "d_mode.json"] == [] and _told(persona) == {}
 
 
-def test_walk_empty_voicecraft_is_not_damaged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sound", [b"", b" \n\n"], ids=["empty", "blank"])
+def test_walk_empty_voicecraft_is_not_damaged(tmp_path: Path, sound: bytes) -> None:
     """An empty file is damage only where the reader's default is not empty (#838 spec 2.2); voicecraft's default is empty."""
     persona = _setup_persona(tmp_path)
-    (persona / "voicecraft.md").write_text("", encoding="utf-8")
+    (persona / "voicecraft.md").write_bytes(sound)
     (persona / "voicecraft.md.bak1").write_text("an older copy", encoding="utf-8")
     assert all(a.file != "voicecraft.md" for a in walk_persona(persona))
-    assert (persona / "voicecraft.md").read_bytes() == b""
+    assert (persona / "voicecraft.md").read_bytes() == sound
+    assert question_notice.read(persona)["files"] == {} and _told(persona) == {}
 
 
 @pytest.mark.no_base_failure(reason="pin: the old walker's exists() checks already kept a missing voice.md and voicecraft.md missing; the text read would create them")

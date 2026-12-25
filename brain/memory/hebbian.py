@@ -24,12 +24,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from brain.utils.log_throttle import count_throttled
+from brain.utils.log_throttle import count_throttled, warn_throttled
 from brain.utils.sqlite_open import (
+    database_counter,
+    decay_links,
     default_profile,
-    is_lock_error,
     open_store_connection,
-    write_in_slices,
 )
 
 if TYPE_CHECKING:
@@ -116,25 +116,60 @@ class HebbianMatrix:
         Only a transaction opened here is rolled back. If one was already open on
         this connection (nothing in this class leaves one open, so only a caller
         using ``_conn`` directly), nothing is rolled back here: a failed statement
-        is undone by SQLite, but if the COMMIT itself fails, this write and the
-        caller's earlier work both stay pending in the caller's transaction, for
-        the caller to commit or roll back. On success it is committed, as before.
+        is undone by SQLite, and a COMMIT that fails leaves this write and the
+        caller's earlier work to SQLite, which keeps them pending in the caller's
+        transaction or ends it (as when the change log refuses its part). On
+        success it is committed, as before.
         The rollback guard catches only ``Exception``: a KeyboardInterrupt during
         rollback is left to propagate rather than be swallowed.
+
+        A commit can fail when the change of the links already stands and only its
+        change-log row is missing: their file is written before the log (#838 spec
+        8.4, build answer B64). So after a commit that SQLite refused, with no
+        transaction open any more and the counter higher than when this write
+        began, the write is done, with a line in the log. Raised instead, the
+        heartbeat would not save its time and each tick would take the whole span
+        off again for as long as the log cannot be written.
+
+        Accepted edges [B64]: another writer that gets in between the refusal and
+        the look at the counter can make one span of the decay, one strengthening
+        or one clean-up be missed, no more. A decay left without its row is left
+        out of a replay like any such change, when the replay runs at all: the
+        links then keep that span's weakening too much.
         """
         opened = not self._conn.in_transaction
         if opened:
             self._conn.execute("BEGIN IMMEDIATE")
+        committing = False
         try:
+            began_at = database_counter(self._conn)  # read under the write lock
             yield
+            committing = True
             self._conn.commit()
-        except BaseException:
+        except BaseException as exc:
             if opened:
                 try:
                     self._conn.rollback()
                 except Exception:  # noqa: BLE001 — never mask the original error
                     log.warning("hebbian: rollback after a failed write also failed", exc_info=True)
+            if committing and isinstance(exc, sqlite3.Error) and self._landed(began_at):
+                warn_throttled(
+                    log, "hebbian:commit-refused",
+                    "hebbian: the links' change is saved, but not its row in the change log (%s)",
+                    exc, exc_info=False,
+                )
+                return
             raise
+
+    def _landed(self, began_at: int) -> bool:
+        """True when a refused commit left the change standing: no transaction is
+        open (one would show its own unsaved number) and the counter has moved."""
+        if self._conn.in_transaction:
+            return False
+        try:
+            return database_counter(self._conn) > began_at
+        except sqlite3.Error:
+            return False
 
     def strengthen(self, a: str, b: str, delta: float = 0.1) -> None:
         """Add `delta` to the weight of edge (a, b), capped at MAX_WEIGHT.
@@ -203,49 +238,19 @@ class HebbianMatrix:
     def decay_all(self, rate: float) -> None:
         """Subtract `rate` from every weight, floored at 0.
 
-        `rate` must be non-negative. A negative rate would inflate every
-        weight in one scheduled run — silent corruption for
-        dream/heartbeat cycles. ValueError guards the sign.
+        `rate` must be a finite number of 0 or more. A negative rate would
+        inflate every weight in one scheduled run — silent corruption for
+        dream/heartbeat cycles. ValueError guards it.
 
-        Written in several short transactions with a pause between them, so
-        that another writer gets in (``write_in_slices``; #838 spec 8.4). The
-        links there are when it starts are lowered; one changed meanwhile is
-        lowered with the piece it falls in, or not at all. A piece that cannot
-        be written (the lock not free in time, a full disk) ends the decay
-        with a warning; the finished pieces stay.
+        One statement in one transaction, and one row in the change log for all
+        of it (``decay_links``; #838 spec 8.4, build answer B64).
 
-        Accepted edges [B57]: killed or failed during or after the decay,
-        before the tick saved its time, the next tick lowers the finished
-        pieces a second time for that span; links that miss a span after a
-        failure keep that much more.
+        Accepted edge [B57]: a tick that ends after the decay and before its
+        time is saved lets the next tick take that span off again, and so at
+        each tick for as long as the time cannot be saved.
         """
-        if rate < 0.0:
-            raise ValueError(f"decay rate must be non-negative, got {rate!r}")
-        lowered_to = 0  # rowids start at 1
-        try:
-            end = self._conn.execute("SELECT MAX(rowid) FROM hebbian_edges").fetchone()[0]
-
-            def lower_slice(rows: int) -> bool:
-                nonlocal lowered_to
-                upper = self._conn.execute(
-                    "SELECT MAX(rowid) FROM (SELECT rowid FROM hebbian_edges"
-                    " WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?)",
-                    (lowered_to, end, rows),
-                ).fetchone()[0]
-                if upper is None:  # no link left up to the end
-                    return True
-                self._conn.execute(
-                    "UPDATE hebbian_edges SET weight = MAX(weight - ?, 0.0) WHERE rowid > ? AND rowid <= ?",
-                    (rate, lowered_to, upper),
-                )
-                lowered_to = upper
-                return upper >= end
-
-            write_in_slices(self._conn, self._write, lower_slice)
-        except sqlite3.OperationalError as exc:
-            if not (is_lock_error(exc) or getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_FULL):
-                raise
-            log.warning("hebbian: the links' decay ended early; any link not reached misses this span (%s)", exc)
+        with self._write():
+            decay_links(self._conn, rate)
 
     def garbage_collect(self, threshold: float = 0.01) -> int:
         """Remove edges with weight < threshold. Returns the count removed."""

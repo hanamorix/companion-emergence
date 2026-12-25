@@ -47,9 +47,11 @@ Change recording (spec 8.4) and the compare at open (spec 8.6), as build answers
 ordinary table, before the store's setup and again after it. A layout change whose filling is worked out from the rows themselves
 runs with no trigger and no log (`unrecorded_transaction`). Each row change raises the database's one-row `change_counter` and is one row of `<name>_changes` under that
 number: the operation, a layout id (`<name>_layouts`: table, key columns, columns), the key `k0..` (the OLD key of an update or
-delete, the new key of an insert) and the new row `v0..`; a delete holds the key and the time. The log columns have no declared
-type, so SQLite keeps each value's storage class and value and nothing is encoded. A connection that cannot record installs
-triggers that only raise the counter, by 2, which leaves a break in the log's numbers. The open never fails because of the log.
+delete, the new key of an insert) and the new row `v0..`; a delete holds the key and the time. The links' decay is the one
+change of many rows that is one log row, kind `decay` with its amount in `k0`, and raises the counter by 2 (`decay_links`, build
+answer B64). The log columns have no declared type, so SQLite keeps each value's storage class and value and nothing is
+encoded. A connection that cannot record installs triggers that only raise the counter, by 2, which leaves a break in the
+log's numbers. The open never fails because of the log.
 The compare at open (spec 8.6) acts before this connection writes anything: a database behind its log or behind its newest copy
 is damage, so the open hands it to the repair (`_hand_over`) and is refused; a database ahead of both by more than one is intact
 and makes one copy due. A log that is no database any more is moved aside and a new one made (`_attach_log`). The clustering is
@@ -67,7 +69,8 @@ Accepted edges of change recording (#838 step 21, P4):
   or folder) does not open, reading included, and everything that needs it fails meanwhile, the start of the app too.
 - [S42, S43, B17] changes made without a log row cannot be replayed: until the next good copy a damaged database can be restored
   only from its last copy. A database and its log that both lose their newest changes, and the one change a crash between the two
-  commits leaves unlogged, are not seen.
+  commits leaves unlogged, are not seen. A decay of the links is a change like any other here (the links then keep that span's
+  weakening too much), but one that lands without its row by such a crash is seen: it counts two.
 - [B18 Q2, S42, S137] a database that lost saved changes, whose log cannot be read at the opens that follow: see `_finding`.
 - A connection that began without recording stays so until it closes.
 - A cleared log keeps its size on disk; SQLite reuses the freed pages.
@@ -106,13 +109,14 @@ import enum
 import errno
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -152,9 +156,12 @@ _LOG_SCHEMA = "chg_log"  # the name the log file is attached as
 _COUNTER_TABLE = "change_counter"
 _TRIGGER_PREFIX = "chg_"
 _RECORDING_MARK = "chg_recording"  # a TEMP table: this connection asked for its changes to be recorded
-# The first statement of every trigger: what one row change adds to the counter.
+# The first statement of every trigger: what one row change adds to the counter. The links' decay adds by two, once.
 _COUNT_RECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 1"
-_COUNT_UNRECORDED = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 2"
+_COUNT_BY_TWO = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 2"
+# The links' decay (spec 8.4, B64): the one statement that the write and the replay both run.
+_LINKS_TABLE = "hebbian_edges"
+_DECAY = f"UPDATE main.{_LINKS_TABLE} SET weight = MAX(weight - ?, 0.0)"  # noqa: S608 (own names)
 # What a refused open of a rebuildable database found damaged says.
 _PUT_BACK_PENDING = "refused: damaged, put-back pending"  # wording: owner, end of build
 # [#838 B18 Q1] Left out of the change log, recorded and counted by nobody: the clustering, which the six-hourly job computes
@@ -1019,6 +1026,8 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
                     raise PermissionError(errno.EACCES, "not writable", str(path))
             if _attached_log(conn) is None:
                 conn.execute(f"ATTACH DATABASE ? AS {_LOG_SCHEMA}", (str(log_path),))
+                # each commit is written through to the log before it returns, whatever SQLite was built with (B64)
+                conn.execute(f"PRAGMA {_LOG_SCHEMA}.synchronous = FULL")
             tables = conn.execute(f"SELECT name FROM {_LOG_SCHEMA}.sqlite_master WHERE type = 'table'").fetchall()
             for row in tables:
                 conn.execute(f"SELECT rowid FROM {_LOG_SCHEMA}.{_quoted(row[0])} ORDER BY rowid DESC LIMIT 1").fetchone()
@@ -1035,9 +1044,10 @@ def _attach_log(conn: sqlite3.Connection, db_path: Path, *, move_unusable: bool 
                 # not touch, and then damage to the database before a good copy that holds those writes is made; the gap comes
                 # again after every copy for as long as the old connection writes. A repair then undoes that process's changes
                 # since the last good copy, without a word when, counting from the copy, it never made two changes in a row
-                # before or between the app's and made at most one at the end, or, however many it made at the end, when the
-                # damaged database's counter cannot be read; otherwise the replay says that changes are missing (8.7). One
-                # failing disk can damage both files. Nothing is built for it.
+                # before or between the app's and made at most one at the end (a decay of the links counts as two), or, however
+                # many it made at the end, when the damaged database's counter cannot be read: a decay of the links is then left
+                # out like any other change, and the links keep that span's weakening too much. Otherwise the replay says that
+                # changes are missing (8.7). One failing disk can damage both files. Nothing is built for it.
                 logger.warning("the change log %s is damaged (%s); setting it aside", log_path, exc)
                 try:
                     set_change_log_aside(db_path, db_path.parent, _filename_safe_timestamp(datetime.now(UTC)))
@@ -1075,7 +1085,8 @@ def _start_change_recording(
     The open never fails because of the log (#838 build answer B17): after the usual lock wait it goes on without recording,
     whatever the fault. While changes are made without a log row, a damaged database can be restored only from its last good
     copy, with no replay in full, so everything since that copy is at risk; and if the unrecorded changes are the last ones made
-    and the damaged file's counter cannot be read, the replay leaves them out unseen (two failures lining up, S42, accepted)."""
+    and the damaged file's counter cannot be read, the replay leaves them out unseen (two failures lining up, S42, accepted). A
+    decay of the links made so is left out like any other change: the links keep that span's weakening too much."""
     try:
         # reads the schema, so a file that is no database, or one held against readers, fails here
         conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_RECORDING_MARK} (x)")
@@ -1209,7 +1220,7 @@ def _install_change_recording(conn: sqlite3.Connection, db_path: Path, *, dry_re
         try:
             layout_ids = _prepare_log(conn, log_path.stem, f"{db_path.stem}_layouts", tables)
             # Read the log first: a write that lands between the two reads can then only raise the counter.
-            ahead = _log_high_water(conn, log_path.stem) > _database_counter(conn)
+            ahead = _log_high_water(conn, log_path.stem) > database_counter(conn)
         except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
             layout_ids = None
             # preparing the log locks the database too: a lock with the log free is the database's. The usual wait has just
@@ -1311,7 +1322,7 @@ def _create_trigger(conn: sqlite3.Connection, op: str, event: str, table: _Table
 
 def _create_counting_triggers(conn: sqlite3.Connection, table: _Table) -> None:
     for op, event, _ in _EVENTS:
-        _create_trigger(conn, op, event, table, f"{_COUNT_UNRECORDED};")
+        _create_trigger(conn, op, event, table, f"{_COUNT_BY_TWO};")
 
 
 def _create_recording_triggers(conn: sqlite3.Connection, log: str, table: _Table, layout: int) -> None:
@@ -1343,9 +1354,54 @@ def _drop_recording_triggers(conn: sqlite3.Connection) -> None:
             conn.execute(f"DROP TRIGGER temp.{_quoted(row[0])}")
 
 
+# ---- The links' decay (#838 spec 8.4, build answer B64) -----------------------------------------------------------------------
+
+
+def _is_decay_amount(amount: object) -> bool:
+    """True for an amount a decay can have: a finite number of 0 or more."""
+    return isinstance(amount, (int, float)) and 0 <= amount < math.inf
+
+
+def decay_links(conn: sqlite3.Connection, amount: float) -> None:
+    """Take ``amount`` from the weight of every link, never below 0, inside the write transaction the caller has open.
+
+    One statement, and one row in the change log for all of it: kind ``decay``, the amount in ``k0``, no row per link. The
+    counter moves by two, once, and the row takes the second number, so a lost row leaves a break the replay does not go over.
+    The trigger on a changed link is taken off for the statement, on this connection alone, and made again from its own text.
+    A connection that only counts does the same and writes no row. Nothing is put back by hand after a failure: the rollback of
+    the caller's transaction brings the trigger back with everything else.
+
+    Accepted edge (P4): inside a transaction that the caller goes on to commit after a failure here, the trigger can be left
+    off for the life of the connection. No code of the app calls this inside a transaction of its own."""
+    if not _is_decay_amount(amount):
+        raise ValueError(f"decay rate must be a finite non-negative number, got {amount!r}")
+    if amount == 0 or conn.execute(f"SELECT 1 FROM main.{_LINKS_TABLE} LIMIT 1").fetchone() is None:
+        return
+    name = f"{_TRIGGER_PREFIX}update_{_LINKS_TABLE}"
+    found = conn.execute("SELECT sql FROM temp.sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).fetchone()
+    if found is None:  # a connection that records and counts nothing
+        conn.execute(_DECAY, (amount,))
+        return
+    trigger = found[0]
+    conn.execute(f"DROP TRIGGER temp.{_quoted(name)}")
+    conn.execute(_DECAY, (amount,))
+    conn.execute(trigger.replace("CREATE TRIGGER", "CREATE TEMP TRIGGER", 1))  # SQLite keeps the text without TEMP
+    conn.execute(_COUNT_BY_TWO)
+    if _COUNT_BY_TWO in trigger:  # it only counts
+        return
+    log = _attached_log(conn).stem
+    layouts = f"{log.removesuffix('_changes')}_layouts"
+    conn.execute(
+        f"INSERT INTO {_LOG_SCHEMA}.{_quoted(log)} (seq, op, layout, k0) VALUES ((SELECT seq FROM {_COUNTER_TABLE}), 'decay', "  # noqa: S608
+        f"(SELECT max(id) FROM {_LOG_SCHEMA}.{_quoted(layouts)} WHERE tbl = ?), ?)",
+        (_LINKS_TABLE, amount),
+    )
+
+
 # ---- The numbering (#838 build answer B17): the database gives the numbers, inside each write --------------------------------
-# A recorded change raises the counter by 1 and takes the new value as its log row's number; an unrecorded one raises it by 2
-# and leaves a break in the log's numbers. So a row's number is the counter at its change, whichever connections are open, and
+# A recorded change of a row raises the counter by 1 and takes the new value as its log row's number; an unrecorded one raises
+# it by 2 and leaves a break in the log's numbers. The links' decay raises it by 2 once, however many links there are, and its
+# one row takes the second number (B64). So a row's number is the counter at its change, whichever connections are open, and
 # nothing ever restarts the numbering. The log column is AUTOINCREMENT only so that its stored highest number
 # (``sqlite_sequence``) outlives a clearing.
 
@@ -1367,7 +1423,7 @@ def _has_counter(conn: sqlite3.Connection) -> bool:
     return found.fetchone() is not None
 
 
-def _database_counter(conn: sqlite3.Connection) -> int:
+def database_counter(conn: sqlite3.Connection) -> int:
     """The number the database's counter holds; 0 for a database that was never recorded."""
     if not _has_counter(conn):
         return 0
@@ -1378,7 +1434,7 @@ def _database_counter(conn: sqlite3.Connection) -> int:
 def stored_counter(path: str | Path) -> int:
     """The counter held in a database file, read with no write (the copy job records it for each copy of the pair)."""
     with closing(open_copy_source(path)) as conn:
-        return _database_counter(conn)
+        return database_counter(conn)
 
 
 def _log_high_water(conn: sqlite3.Connection, log: str) -> int:
@@ -1419,8 +1475,9 @@ def _newest_copy_counter(db_path: Path, dry_reads: DryRunReads | None = None) ->
 
 def _finding(database: int, log: int | None, copy: int | None) -> str | None:
     """Spec 8.6 and build answer B17, by direction; ``log`` is None for a connection that cannot record. A database ahead by
-    exactly one is a crash between the two commits. How far it is ahead is measured from the larger of the log's stored highest
-    number and the newest copy's counter: a break the copy already covers is none.
+    exactly one is a crash between the two commits (two, when the commit was a decay of the links: reported as short). How far
+    it is ahead is measured from the larger of the log's stored highest number and the newest copy's counter: a break the copy
+    already covers is none.
 
     Accepted edge (#838 B18 Q2, S42, S137), where the two numbers are compared: a database that lost saved changes while its log
     cannot be read. The unrecorded changes made meanwhile raise the counter past the log's highest number, so when the log can be
@@ -1461,7 +1518,7 @@ def _compare_change_counter(
             except integrity_retry.DATABASE_FAULTS as exc:
                 _report_unrecorded(db_path, log_path, exc)
                 _detach_log(conn)
-        return _finding(_database_counter(conn), log, copy)
+        return _finding(database_counter(conn), log, copy)
 
     try:
         finding = look()
@@ -1540,51 +1597,30 @@ def _file_uri(db_path: str | Path, mode: str) -> str:
     return f"{Path(db_path).absolute().as_uri()}?mode={mode}"
 
 
-def write_in_slices(
-    conn: sqlite3.Connection,
-    transaction: Callable[[], AbstractContextManager[object]],
-    write_slice: Callable[[int], bool],
-) -> None:
-    """Make a large write on ``conn`` in slices, one transaction a slice, with a pause between them that a waiting writer gets
-    in. ``transaction`` gives the context manager of one write transaction; ``write_slice(rows)`` writes at most ``rows`` rows
-    inside it and returns True when nothing is left.
-
-    The next slice's row count comes from how long the last one held the write lock, its commit included (a commit costs with
-    the bytes it writes or frees). The shortest hold since the last one-row slice is what a commit costs on this disk whatever
-    its size; a slice aims to hold the lock no more than ``CHANGE_LOG_CLEAR_SLICE_S`` past that, so a slow disk never keeps the
-    slices at one row. The count at most doubles, from one row. The checkpoint runs after the commit, with the lock free, so the
-    automatic one is off meanwhile; its setting is put back at the end."""
-    autocheckpoint = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
-    conn.execute("PRAGMA wal_autocheckpoint = 0")
-    try:
-        rows, shortest = 1, float("inf")
-        while True:
-            with transaction():
-                started = time.monotonic()
-                done = write_slice(rows)
-            held = time.monotonic() - started
-            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            if done:
-                return
-            # measured again at every one-row slice: a disk that turns slower would else hold the slices at one row for good
-            shortest = held if rows == 1 else min(shortest, held)
-            grown = held - shortest
-            fits = rows * dev_constants.CHANGE_LOG_CLEAR_SLICE_S / grown if grown else 2 * rows
-            rows = max(1, int(min(2 * rows, fits)))
-            time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
-    finally:
-        conn.execute(f"PRAGMA wal_autocheckpoint = {int(autocheckpoint)}")
-
-
 def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
-    """Delete the rows numbered ``up_to`` or below, lowest first, in slices (`write_in_slices`)."""
+    """Delete the rows numbered ``up_to`` or below, lowest first, one transaction a slice. The next slice's row count comes from
+    how long the last one held the write lock, its commit included (a commit costs with the bytes it frees). The shortest hold
+    since the last one-row slice is what a commit costs on this disk whatever its size; a slice aims to hold the lock no more
+    than ``CHANGE_LOG_CLEAR_SLICE_S`` past that, so a slow disk never keeps the slices at one row. The count at most doubles,
+    from one row. The checkpoint runs after the commit, with the lock free."""
     table = _quoted(log)
     delete = f"DELETE FROM {table} WHERE seq IN (SELECT seq FROM {table} WHERE seq <= ? ORDER BY seq LIMIT ?)"  # noqa: S608
-
-    def delete_slice(rows: int) -> bool:
-        return conn.execute(delete, (up_to, rows)).rowcount < rows
-
-    write_in_slices(conn, partial(_write_transaction, conn), delete_slice)
+    conn.execute("PRAGMA wal_autocheckpoint = 0")
+    rows, shortest = 1, float("inf")
+    while True:
+        with _write_transaction(conn):
+            started = time.monotonic()
+            deleted = conn.execute(delete, (up_to, rows)).rowcount
+        held = time.monotonic() - started
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        if deleted < rows:
+            return
+        # measured again at every one-row slice: a disk that turns slower would else hold the slices at one row for good
+        shortest = held if rows == 1 else min(shortest, held)
+        grown = held - shortest
+        fits = rows * dev_constants.CHANGE_LOG_CLEAR_SLICE_S / grown if grown else 2 * rows
+        rows = max(1, int(min(2 * rows, fits)))
+        time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
 
 
 def clear_change_log(db_path: str | Path, up_to: int) -> None:
@@ -1645,17 +1681,20 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
     one transaction LEFT OPEN for the caller to commit (the pair is committed together or not at all).
 
     Plain SQL, never a store method, each row as the operation it was, by its key, in the order of the numbers; the values go
-    from the log to the table inside SQLite, so each keeps its storage class and value. The counter is set to the last number.
+    from the log to the table inside SQLite, so each keeps its storage class and value. A ``decay`` row runs the decay's own
+    statement with its amount at its place. The counter is set to the last number.
 
     ``ReplayImpossibleError`` when the replay would not be in full: the log is missing, damaged or cannot be read; two or more
-    numbers are missing in a row (one is the crash between the two commits, S43); ``damaged``, the damaged file's counter, is
-    more than one above the last number the log gave out; or a layout is not what the copy or the triggers have. A statement
-    that fails raises its ``sqlite3.Error``, which `is_not_the_files_fault` tells apart.
+    numbers are missing in a row (one is the crash between the two commits, S43), or three or more in front of a ``decay`` row,
+    which stands for two numbers; ``damaged``, the damaged file's counter, is more than one above the last number the log gave
+    out; a decay's amount is none a decay can have; or a layout is not what the copy or the triggers have. A statement that
+    fails raises its ``sqlite3.Error``, which `is_not_the_files_fault` tells apart.
 
     Accepted edges (#838 step 24b, P4):
     - an ``INSERT OR REPLACE`` replays as a delete and an insert, and the new row can get another ``rowid`` than it had (only
       ``cost_series_verdicts`` is written so, and nothing reads its rowid);
-    - one lost change is not seen: a memory removed by it comes back (S43)."""
+    - one lost change is not seen: a memory removed by it comes back (S43). A lost ``decay`` row is seen, unless it was the
+      last one and the damaged file's counter cannot be read: the links then keep that span's weakening too much."""
     log_path = _change_log_path(Path(db_path))
     log = log_path.stem
     try:
@@ -1668,11 +1707,11 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
         source = f"{_LOG_SCHEMA}.{_quoted(log)}"
         if conn.execute(f"SELECT 1 FROM {_LOG_SCHEMA}.sqlite_master WHERE name = ?", (log,)).fetchone() is None:
             raise ReplayImpossibleError("the change log holds no record")
-        copy = _database_counter(conn)
+        copy = database_counter(conn)
         rows = conn.execute(f"SELECT seq, op, layout FROM {source} WHERE seq > ? ORDER BY seq", (copy,)).fetchall()
         last = copy
-        for seq, _, _ in rows:
-            if seq - last > 2:
+        for seq, op, _ in rows:
+            if seq - last > (3 if op == "decay" else 2):  # a decay's row stands for its two numbers (B64)
                 raise ReplayImpossibleError("changes are missing from the change log")
             last = seq
         high = _log_high_water(conn, log)
@@ -1739,6 +1778,7 @@ def _replay_statements(
         f"(SELECT {', '.join(values)} FROM {source} WHERE seq = :seq) WHERE {where}",
         "delete": f"DELETE FROM {target} WHERE {where}",  # noqa: S608
         "present": f"SELECT 1 FROM {target} WHERE {where}",  # noqa: S608
+        "amount": f"SELECT k0 FROM {source} WHERE seq = :seq",  # noqa: S608 (a decay's row)
     }
 
 
@@ -1748,6 +1788,12 @@ def _apply(conn: sqlite3.Connection, statements: dict[str, str], op: str, seq: i
     at = {"seq": seq}
     if op == "delete":
         conn.execute(statements["delete"], at)
+        return
+    if op == "decay":
+        amount = conn.execute(statements["amount"], at).fetchone()[0]
+        if not _is_decay_amount(amount):
+            raise ReplayImpossibleError(f"the change log holds a decay of {amount!r}")
+        conn.execute(_DECAY, (amount,))
         return
     if op not in ("insert", "update"):
         raise ReplayImpossibleError(f"the change log holds an unknown operation: {op!r}")
