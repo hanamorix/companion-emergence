@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from brain import dev_constants
 from brain.kindled_link import store as store_module
 from brain.kindled_link.store import KindledLinkStore
@@ -61,6 +63,7 @@ def test_a_debit_from_a_clock_that_ran_ahead_refills_from_the_first_look(tmp_pat
     assert abs(s.get_disclosure_budget("kid_a", now + timedelta(days=1)) - 0.5) < 1e-9
 
 
+@pytest.mark.no_base_failure(reason="guards that the fix of #1007 leaves a right time alone when the clock is behind")
 def test_a_look_under_a_clock_that_is_behind_refills_nothing(tmp_path):
     """The stored time is right then. Moved back, it would count the time the clock was behind as time to recover."""
     s = _store(tmp_path)

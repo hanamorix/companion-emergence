@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from brain import dev_constants
 from brain.kindled_link.store import KindledLinkStore
 
@@ -61,6 +63,7 @@ def test_a_feeling_from_a_clock_that_ran_ahead_fades_from_the_first_look(tmp_pat
     assert abs(s.get_peer_emotion_accumulated("kid_a", now + timedelta(hours=12)) - 0.3) < 1e-9
 
 
+@pytest.mark.no_base_failure(reason="guards that the fix of #1007 leaves a right time alone when the clock is behind")
 def test_a_look_under_a_clock_that_is_behind_fades_nothing(tmp_path):
     s = KindledLinkStore(tmp_path / "k.db")
     now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
