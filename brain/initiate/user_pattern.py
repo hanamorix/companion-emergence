@@ -596,7 +596,7 @@ def compute_user_presence(persona_dir: Path, *, _now: datetime | None = None) ->
 
     try:
         cadence = load_cadence(persona_dir, _PRESENCE_DAILY_CADENCE_FILENAME)
-        if is_due(cadence, now=now):
+        if is_due(cadence, now=now, interval_s=_PRESENCE_DAILY_INTERVAL_S):
             _run_daily_presence_recompute(persona_dir, _now=now)
             save_cadence(
                 persona_dir,
