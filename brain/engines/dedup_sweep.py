@@ -26,13 +26,13 @@ provider unless a judge is explicitly supplied.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.engines.consolidation import _ARCHIVE_FILENAME, _normalize, matchable_types, merge_type
-from brain.health.json_io import append_jsonl
+from brain.health.json_io import append_jsonl, iter_jsonl
 from brain.memory.store import Memory, MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -86,6 +86,15 @@ def _archive_preimage(persona_dir: Path, target: Memory) -> None:
     }
     path = persona_dir / _ARCHIVE_FILENAME
     append_jsonl(path, rec, nonfinite="null")
+
+
+def removed_lines(persona_dir: Path) -> Iterator[tuple[object, object]]:
+    """(memory id, when) for each memory the sweep archived before removing it. The gate's merge lines in the same file are not
+    given: their target lives on. The file is never rotated, so it is streamed."""
+    for record in iter_jsonl(persona_dir / _ARCHIVE_FILENAME, persona_dir=persona_dir):
+        target = record.get("target")
+        if record.get("reason") == "dedup_sweep" and isinstance(target, dict):
+            yield target.get("id"), record.get("archived_at")
 
 
 def _write_report(persona_dir: Path, report: Report) -> None:

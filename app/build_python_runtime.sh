@@ -35,12 +35,25 @@ PY_VERSION="3.13.1"
 # Astral's manifest tag — pinned for reproducibility. Update by
 # checking https://github.com/astral-sh/python-build-standalone/releases
 PBS_TAG="20250115"
+# SQLite's own command-line program (#897). Its `.recover` salvages a damaged database.
+# macOS and Windows take sqlite.org's ready-made one. The ready-made Linux one needs
+# glibc 2.38, newer than the Ubuntu 22.04 (2.35) our Linux release is built on, so
+# Linux compiles it here from sqlite.org's source (the "amalgamation"). Bumped by hand:
+# take the new version, the year in its address and the three SHA3-256 values from
+# https://sqlite.org/download.html (docs/release-checklist.md, "Packaging/versioning").
+# A platform without a SQLITE_ZIP value gets no copy.
+SQLITE_VERSION="3.55.0"
+SQLITE_YEAR="2026"
+SQLITE_ZIP=""
+SQLITE_SHA3=""
 
 # Host platform → python-build-standalone target triple + paths.
 case "$(uname -s)/$(uname -m)" in
   Darwin/arm64)
     PBS_TARGET="aarch64-apple-darwin"
     HOST_OS="unix"
+    SQLITE_ZIP="tools-osx-arm64"
+    SQLITE_SHA3="0317daee1cd64cae4f4e2dd7b973ee5a1a2cb1cbdd070bfc8e14b86be36a0510"
     ;;
   Darwin/x86_64)
     PBS_TARGET="x86_64-apple-darwin"
@@ -49,6 +62,8 @@ case "$(uname -s)/$(uname -m)" in
   Linux/x86_64)
     PBS_TARGET="x86_64-unknown-linux-gnu"
     HOST_OS="unix"
+    SQLITE_ZIP="amalgamation"
+    SQLITE_SHA3="d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214"
     ;;
   Linux/aarch64 | Linux/arm64)
     PBS_TARGET="aarch64-unknown-linux-gnu"
@@ -57,6 +72,8 @@ case "$(uname -s)/$(uname -m)" in
   MINGW*/x86_64 | MSYS*/x86_64 | CYGWIN*/x86_64)
     PBS_TARGET="x86_64-pc-windows-msvc-shared"
     HOST_OS="windows"
+    SQLITE_ZIP="tools-win-x64"
+    SQLITE_SHA3="44f171f4e6a60b71f07863c30047862cf0a0d0dc980e9db2c11bb14ed447d890"
     ;;
   *)
     echo "[build] unsupported platform $(uname -s)/$(uname -m)" >&2
@@ -95,9 +112,10 @@ TMP_TAR="$(mktemp -t pbs-XXXX.tar.gz)"
 TMP_SUMS="$(mktemp -t pbs-sums-XXXX)"
 TMP_REQ="$(mktemp -t companion-runtime-reqs-XXXX.txt)"
 TMP_VERIFY="$(mktemp -d -t companion-runtime-verify-XXXX)"
+TMP_SQLITE="$(mktemp -d -t companion-runtime-sqlite-XXXX)"
 cleanup() {
   rm -f "$TMP_TAR" "$TMP_SUMS" "$TMP_REQ"
-  rm -rf "$TMP_VERIFY"
+  rm -rf "$TMP_VERIFY" "$TMP_SQLITE"
 }
 trap cleanup EXIT
 
@@ -170,6 +188,54 @@ fi
 
 echo "[build] python sanity check"
 "$PY_BIN" --version
+
+# 2b. Put the pinned `sqlite3` program beside the interpreter, where
+# brain/utils/sqlite_program.py looks for it (#897). Nothing else is taken from the
+# zip. The bundled Python checks the SHA3-256, which `shasum` can't compute. The hash
+# catches a damaged or changed download; it does not prove origin.
+if [ -n "$SQLITE_ZIP" ]; then
+  # sqlite.org writes 3.55.0 as 3550000 in its file names.
+  IFS=. read -r SQLITE_X SQLITE_Y SQLITE_Z <<< "$SQLITE_VERSION"
+  SQLITE_NUMBER="$(printf '%d%02d%02d00' "$SQLITE_X" "$SQLITE_Y" "$SQLITE_Z")"
+  SQLITE_URL="https://sqlite.org/${SQLITE_YEAR}/sqlite-${SQLITE_ZIP}-${SQLITE_NUMBER}.zip"
+  echo "[build] downloading ${SQLITE_URL}"
+  if ! curl -fsSL --retry 3 -o "$TMP_SQLITE/sqlite.zip" "$SQLITE_URL"; then
+    echo "[build] FAIL: download ${SQLITE_URL}" >&2
+    exit 1
+  fi
+  SQLITE_BIN="$(dirname "$PY_BIN")/sqlite3"
+  SQLITE_FILES="sqlite3"
+  if [ "$HOST_OS" = "windows" ]; then SQLITE_BIN="$SQLITE_BIN.exe"; SQLITE_FILES="sqlite3.exe"; fi
+  if [ "$SQLITE_ZIP" = "amalgamation" ]; then SQLITE_FILES="shell.c sqlite3.c sqlite3.h"; fi
+  (
+    cd "$TMP_SQLITE"
+    CE_SHA3="$SQLITE_SHA3" CE_FILES="$SQLITE_FILES" "$PY_BIN" -I -B -c "
+import hashlib, os, sys, zipfile
+from pathlib import Path
+expected, actual = os.environ['CE_SHA3'], hashlib.sha3_256(Path('sqlite.zip').read_bytes()).hexdigest()
+if actual != expected:
+    sys.exit(f'[build] FAIL: SHA3-256 mismatch for the sqlite zip: expected {expected}, got {actual}')
+with zipfile.ZipFile('sqlite.zip') as zipped:
+    for name in os.environ['CE_FILES'].split():
+        (member,) = [m for m in zipped.namelist() if m.rsplit('/', 1)[-1] == name]
+        Path(name).write_bytes(zipped.read(member))
+print('[build] sha3-256 verified:', actual[:16])
+"
+    if [ "$SQLITE_ZIP" = "amalgamation" ]; then
+      # `.recover` needs DBPAGE_VTAB; FTS5 is what memories.db's search index uses.
+      echo "[build] compiling sqlite3"
+      cc -Os -s -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_DBPAGE_VTAB \
+        -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE \
+        shell.c sqlite3.c -lm -o sqlite3
+    fi
+    install -m 755 "$(basename "$SQLITE_BIN")" "$SQLITE_BIN"
+  )
+  # The ready-made macOS program contains linenoise, whose licence wants its notice
+  # shipped. scripts/check_bundled_sqlite3.py fails when one needs it and has none.
+  if [ "$SQLITE_ZIP" = "tools-osx-arm64" ]; then
+    install -m 644 "$REPO_ROOT/app/sqlite3-NOTICE.txt" "$(dirname "$SQLITE_BIN")/"
+  fi
+fi
 
 # 3. Build the brain wheel from the source tree
 echo "[build] uv build -> wheel"
@@ -420,6 +486,13 @@ if [ "$HOST_OS" = "unix" ]; then
   file "$PY_BIN" || true
 fi
 "$PY_BIN" -c "import platform, sys; print('  executable:', sys.executable); print('  machine:', platform.machine())"
+
+# Last, on what actually ships (after the prune): the brain finds the program, it
+# runs, and `.recover` salvages a small database damaged in four ways (#897).
+if [ -n "$SQLITE_ZIP" ]; then
+  echo "[build] verify the bundled sqlite3 program"
+  "$PY_BIN" -B -P "$REPO_ROOT/scripts/check_bundled_sqlite3.py"
+fi
 
 SIZE_KB="$(du -sk "$RUNTIME_DIR" | cut -f1)"
 SIZE="$(du -sh "$RUNTIME_DIR" | cut -f1)"

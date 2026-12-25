@@ -18,10 +18,11 @@ The tuned judge's entry, listed under its pointer's path, stands for a fault on 
 names (3.10): the pass makes the judge's own second look and marks a fault still there as lasting, for the next judge step to
 rebuild; a start does neither.
 
-The two queues (the pending queue's three files and the outreach queue) are the one exception to "at the maintenance pass": the
-write or the gate run that meets the fault moves the file straight into ``damaged_files/``, under its own name with the date
-behind it (:func:`move_queue_aside`), and goes on with a fresh one. The queue's own code takes it in from there once it reads;
-one that still cannot be read after 14 days is deleted by the clean-up (owner S159).
+The queues (the pending queue's three files, the outreach queue and the pass 2 queue) are the one exception to "at the
+maintenance pass": the write, gate run or drain step that meets the fault moves the file straight into ``damaged_files/``, under
+its own name with the date behind it (:func:`move_queue_aside`), and goes on with a fresh one. The queue's own code takes it in
+from there once it reads (the pass 2 drain runs its entries from the set-aside file itself); one that still cannot be read
+after 14 days is deleted by the clean-up (owner S159).
 
 Beside the replace offer, the notice holds the offers of ``voice.md`` and ``voicecraft.md``, the add-back and the new link key (6.5): the finder
 makes each one, and the looks and the answers go through ``OFFERS`` here.
@@ -225,7 +226,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "attunement/learned_patterns.jsonl",
             "attunement/backfill_state.json",
             "attunement/current_read.json",
-            "pass2_queue.json",
+            dev_constants.PASS2_QUEUE_FILENAME,
             "forgetting_state.json",
             "research_log.json",
             "research_recovery_state.json",
@@ -1005,7 +1006,7 @@ def queue_leftovers(live: Path) -> list[Path]:
     Accepted edge (#838 2.3, P4): while ``damaged_files/`` cannot be listed, every gate run and outreach review stops and tries
     again next time (the two small jobs that run with the review stand still with it). No memory is lost; no message is
     reviewed or sent, and once 6 wait, new ones of some kinds are refused, as always at 6. The app makes this folder itself,
-    and no such case has been reported."""
+    and no such case has been reported. The pass 2 drain goes on with its queue instead (B72)."""
     folder = live.parent / dev_constants.DAMAGED_FILES_DIRNAME
     with reporting_io_fault(live.parent, folder):
         names = list_dir(folder)

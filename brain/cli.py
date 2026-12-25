@@ -47,6 +47,7 @@ from brain.health.json_io import (
 from brain.health.report import report_row
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
+from brain.memory.judge_lora import champion_dir
 from brain.memory.store import Memory, MemoryStore
 from brain.migrator.cli import build_parser as _build_migrate_parser
 from brain.paths import (
@@ -129,7 +130,10 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
         return
     try:
         # wording: owner, end of build
-        answer = _prompt_yes_no("Repair the damaged files now?")
+        stops = {Path(name).name for name in damage_note.STOPPING_DATABASES}
+        stop = any(found.state in DATABASE_STATES and found.path.name in stops for found in damaged)
+        warning = " A yes can stop the app while a database is repaired." if stop else ""
+        answer = _prompt_yes_no(f"Repair the damaged files now?{warning}")
     except (OSError, ValueError, RuntimeError):  # no terminal to read from (stdin captured, closed or gone): the same as end of input, no
         answer = False
     if not answer:
@@ -1663,7 +1667,11 @@ def _health_show_handler(args: argparse.Namespace) -> int:
         qpath = t.get("quarantine_path")
         print(f"    {ts_str}  {f}  {action}  (cause: {cause})")
         if qpath:
-            print(f"             forensic: {qpath}")
+            # wording: owner, end of build
+            found = Path(qpath)  # a judge folder that could not be moved is set aside beside itself, and goes the same way
+            kept = dev_constants.DAMAGED_FILES_DIRNAME in found.parts or found.name.startswith(f"{champion_dir(persona_dir).name}.")
+            said = f" (kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days)" if kept else ""
+            print(f"             forensic: {qpath}{said}")
 
     return 0
 
@@ -2399,8 +2407,9 @@ def _drain_pass2_at_exit(persona_dir: Path) -> None:
             on_progress=_print_progress,
             time_budget_s=dev_constants.PASS2_NOBRIDGE_DRAIN_BUDGET_S,
         )
-    except ThrottleDeferred as exc:
-        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain.
+    except (ThrottleDeferred, OSError) as exc:  # json-io: ok -- #838 2.3, B72: the queue fault is reported; the exit goes on
+        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain. So does a queue
+        # that cannot be saved: an item that cannot be taken out must not run again here.
         print(f"pass-2: stopped early ({exc}); the rest stays queued")
 
 

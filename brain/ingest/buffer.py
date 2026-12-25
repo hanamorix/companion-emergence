@@ -28,6 +28,7 @@ from brain.health.json_io import (
     encode_jsonl,
     iter_jsonl_reversed,
     read_json,
+    read_json_result,
     read_jsonl,
     read_text_result,
     write_json,
@@ -778,13 +779,15 @@ def acquire_compaction_lock(
     except FileExistsError:
         # Held — decide whether it is stale and reapable.
         reap = False
-        holder = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)  # empty/torn payload (or unreadable): not alive
+        read = read_json_result(path, default=dict, expect=dict, persona_dir=persona_dir)  # empty/torn payload: not alive
+        holder = read.data
         try:
             holder_pid = int(holder.get("pid", -1))
         except (TypeError, ValueError):
             holder_pid = -1
         holder_token = holder.get("token") if isinstance(holder.get("token"), str) else None
-        if holder_pid <= 0 or not process_identity.holder_alive(holder_pid, holder_token):
+        # A holder that cannot be read ("defaulted") is not taken as dead: only the age test below takes its lock (#838 2.3).
+        if read.outcome != "defaulted" and (holder_pid <= 0 or not process_identity.holder_alive(holder_pid, holder_token)):
             reap = True
         else:
             try:

@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from brain import dev_constants
 from brain.health import question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly
 from brain.health.json_io import (
@@ -286,7 +287,8 @@ def _offer_new_key(persona_dir: Path, key_path: Path) -> None:
         return
     if damaged is None:
         return
-    kept = " The damaged files are kept." if damaged else ""  # wording: owner, end of build
+    days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
+    kept = f" The damaged files are kept for {days} days." if damaged else ""  # wording: owner, end of build
     why = (  # wording: owner, end of build
         "The link key cannot be repaired. If a new key is made, everyone paired with this kindled has to pair again. "
         f"Make a new key?{kept}"

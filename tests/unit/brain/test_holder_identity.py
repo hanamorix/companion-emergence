@@ -101,6 +101,31 @@ def test_compaction_lock_reused_pid_is_reaped_live_holder_kept(tmp_path, sleeper
     assert buffer.acquire_compaction_lock(pd, "s1") is False  # (c) old format, live pid, fresh mtime
 
 
+_OLD_LOCK = pytest.param(
+    3600, True, id="old", marks=pytest.mark.no_base_failure(reason="#838 B72: the age test stays; only the recent case changes")
+)
+
+
+@pytest.mark.parametrize(("age_s", "taken"), [pytest.param(0, False, id="recent"), _OLD_LOCK])
+def test_a_compaction_lock_that_cannot_be_read_is_taken_by_age_alone(tmp_path, monkeypatch, age_s, taken):
+    """#838 2.3, B72: a holder that cannot be read is not taken as dead."""
+    from brain.health import json_io
+    from brain.ingest import buffer
+
+    pd = tmp_path / "p"
+    (pd / "active_conversations").mkdir(parents=True)
+    path = buffer._compacting_lock_path(pd, "s1")
+    path.write_text(json.dumps({"pid": 1, "ts": "x"}))
+    then = path.stat().st_mtime - age_s
+    os.utime(path, (then, then))
+
+    def held(_path):
+        raise PermissionError("held by another program")
+
+    monkeypatch.setattr(json_io, "read_bytes_stat", held)
+    assert buffer.acquire_compaction_lock(pd, "s1") is taken
+
+
 def test_compaction_lock_new_format_parses_for_an_old_reader(tmp_path):
     from brain.ingest import buffer
 

@@ -11,9 +11,11 @@ from pathlib import Path
 
 import pytest
 
+from brain import dev_constants
 from brain.health import sidecar_sweep
 from brain.health.sidecar_sweep import sweep_stale_sidecars
-from brain.utils.time import _filename_safe_timestamp
+from brain.utils.damaged_files import until_words
+from brain.utils.time import _filename_safe_timestamp, to_local
 
 _NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
 
@@ -71,6 +73,31 @@ def _folder(persona: Path, name: str, *, files: tuple[str, ...] = ("memories.db"
             ts = (_NOW - timedelta(days=mtime_age_days)).timestamp()
             os.utime(target, (ts, ts))
     return folder
+
+
+_NOON = "2026-01-01T12-00-00.000000Z"
+
+
+_UNTIL = f" until {to_local(datetime(2026, 1, 15, 12, tzinfo=UTC)).date().isoformat()}"  # the local day
+
+
+@pytest.mark.parametrize(
+    ("kept", "words"),
+    [
+        (f"damaged_files/{_NOON}", _UNTIL),
+        (Path("/k/bob/damaged_files") / _NOON / "data" / "works.db", _UNTIL),
+        (f"damaged_files/pending_writes.jsonl.{_NOON}", ""),
+        ("works.db", ""),
+    ],
+    ids=["the-folder", "a-file-in-it", "a-queue-file", "not-kept-aside"],
+)
+def test_what_is_kept_aside_is_named_with_the_day_it_goes(kept, words) -> None:
+    assert until_words(kept) == words
+
+
+def test_the_window_says_the_days_the_sweep_keeps_a_file() -> None:
+    source = Path(__file__).parents[4] / "app" / "src" / "lib" / "damageNote.ts"
+    assert f"const KEPT_DAYS = {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS};" in source.read_text(encoding="utf-8")
 
 
 def test_stamp_folders_are_deleted_only_when_more_than_14_days_old(tmp_path: Path) -> None:

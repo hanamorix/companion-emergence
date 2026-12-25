@@ -269,7 +269,7 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
             f"nell status --persona {args.install_as}",
             f"nell memory list --persona {args.install_as} --limit 10",
         ],
-        next_steps_install_cmd="(none — copy complete; relaunch Companion Emergence)",
+        next_steps_install_cmd="relaunch Companion Emergence",
         crystallizations_migrated=preflight["crystallization_count"],
         crystallizations_skipped_reason=None,
         creative_dna_migrated=False,

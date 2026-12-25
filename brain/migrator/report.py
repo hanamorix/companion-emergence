@@ -223,11 +223,10 @@ def format_report(report: MigrationReport) -> str:
         if report.next_steps_install_cmd:
             if step > 1:
                 lines.append("")
-            # A kindled that was installed is started; anything else is still to be installed.  # wording: owner, end of build
-            started = "nell chat " in report.next_steps_install_cmd
-            lines.append(f"  {step}. Start it:" if started else f"  {step}. When satisfied, install as a persona:")
+            installs = "--install-as" in report.next_steps_install_cmd  # any other command starts an installed one
+            lines.append(f"  {step}. When satisfied, install as a persona:" if installs else f"  {step}. Start it:")  # wording: owner, end of build
             lines.append(f"       {report.next_steps_install_cmd}")
-            if "--install-as" in report.next_steps_install_cmd:
+            if installs:
                 lines.append(f"       {INSTALL_AS_NEEDS_FORCE}")
 
     if report.uncounted:

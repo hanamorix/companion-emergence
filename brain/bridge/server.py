@@ -93,7 +93,7 @@ from brain.chat.session import (
     create_session,
     get_or_hydrate_session,
 )
-from brain.chat.voice import read_own_voice
+from brain.chat.voice import read_sound_voice
 from brain.emotion import engine as emotion_engine
 from brain.emotion import vocabulary, vocabulary_access, vocabulary_file
 from brain.emotion.engine_state_names import run_state_names_pass
@@ -2620,6 +2620,7 @@ def build_app(
             APPLIED_WITH_OTHER_TEXT,
             MAYBE_APPLIED,
             PASSAGE_NOT_FOUND,
+            VOICE_UNREADABLE,
             applied_edit,
             proposed_texts,
             why_not_applicable,
@@ -2672,8 +2673,11 @@ def build_app(
         # don't record a transition we can't honour. The actual file write
         # happens after the audit update — see comment below.
         voice_path = s.persona_dir / "voice.md"
-        # "" for a damaged file with no valid copy, so the starter template is never written over the persona's own file
-        current = read_own_voice(s.persona_dir)
+        # None for a damaged file with no valid copy, so the starter template is never written over the persona's own file
+        try:
+            current = read_sound_voice(s.persona_dir)
+        except OSError as exc:  # json-io: ok -- #838 B72: the read wrote its row; the user is told why Accept can't run
+            raise HTTPException(status_code=409, detail=VOICE_UNREADABLE) from exc
         refusal = why_not_applicable(matched, current, with_edits if user_modified else None)
         # An accept that stopped before it saved the evolution looks like this. The state and the text can also have come from
         # elsewhere, so nothing is recorded as applied; the reason only says that it may have been.

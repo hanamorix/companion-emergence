@@ -547,6 +547,15 @@ class Memory:
         )
 
 
+# The memories' search index and its vocabulary. The salvage makes them with these too, never with what a damaged file says of
+# them.
+SEARCH_TABLES = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    content, content='memories', content_rowid='rowid'
+)""",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_vocab USING fts5vocab('memories_fts', 'row')",
+)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -899,16 +908,14 @@ CREATE TABLE IF NOT EXISTS judge_knob_calibration (
 -- External-content FTS5 shadow index (P2 relevance overhaul). `memories` is a
 -- rowid table (id TEXT PRIMARY KEY → implicit integer rowid), so external
 -- content with content_rowid='rowid' indexes only `content` (no duplication).
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-    content, content='memories', content_rowid='rowid'
-);
+-- (the statement, and the vocabulary's below, are `SEARCH_TABLES`)
+""" + ";\n".join(SEARCH_TABLES) + """;
 
 -- Tier-1 passive-recall salience: zero-dependency corpus IDF straight from
 -- SQLite's own fts5vocab shadow of memories_fts ('row' mode → one row per
 -- term with its document frequency in column `doc`). Virtual/read-only (no
 -- storage, no write path); must be created AFTER memories_fts since it
 -- indexes that table's content.
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_vocab USING fts5vocab('memories_fts', 'row');
 
 -- Schema-level sync triggers: they live in the DB and fire on WHICHEVER
 -- connection performs the write, so every one of the ~15 MemoryStore
@@ -927,6 +934,23 @@ CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories
 END;
 """
 
+
+# The columns of ``memories`` that an older file lacks until the store opens it, with what each is added as. The salvage reads
+# the names too (#838 S235).
+ADDED_COLUMNS = {
+    "state": "TEXT NOT NULL DEFAULT 'active'",
+    "content_snapshot": "TEXT",
+    "recall_count": "REAL NOT NULL DEFAULT 0",
+    "peak_emotion_intensity": "REAL NOT NULL DEFAULT 0.0",  # filled too: `_add_peak_column`
+    # F1 (#259): nullable with no default; the embedding backfill picks the rows up.
+    "embedding": "BLOB",
+    "embedding_model_id": "TEXT",
+    "cluster_id": "INTEGER",
+    "cluster_model_id": "TEXT",
+}
+# Columns a file can hold that this version does not make. A table or column that a later version stops making belongs here, or
+# the salvage takes every older file for a damaged one (#838 S235).
+FORMER_COLUMNS = {"judge_selftune_state": {"consumed_through_id": "INTEGER"}}
 
 _ALLOWED_FILTER_COLUMNS = frozenset({"domain", "memory_type"})
 
@@ -1178,29 +1202,13 @@ class MemoryStore:
         # CREATE TABLE IF NOT EXISTS leaves pre-existing tables alone, so
         # we check for missing columns + add them with their defaults.
         existing = {row[1] for row in self._conn.execute("PRAGMA table_info(memories)").fetchall()}
-        if "state" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN state TEXT NOT NULL DEFAULT 'active'"
-            )
-        if "content_snapshot" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN content_snapshot TEXT")
-        if "recall_count" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN recall_count REAL NOT NULL DEFAULT 0"
-            )
-        if "peak_emotion_intensity" not in existing:
-            self._add_peak_column(conn, seed="emotions_json" in existing)
-        # F1 (#259): embedding/cluster columns. Nullable, no default — existing
-        # rows land NULL and are picked up by the embedding backfill (a later
-        # increment); this migration step only guarantees the columns exist.
-        if "embedding" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN embedding BLOB")
-        if "embedding_model_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN embedding_model_id TEXT")
-        if "cluster_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN cluster_id INTEGER")
-        if "cluster_model_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN cluster_model_id TEXT")
+        for column, declared in ADDED_COLUMNS.items():
+            if column in existing:
+                continue
+            if column == "peak_emotion_intensity":
+                self._add_peak_column(conn, seed="emotions_json" in existing)
+            else:
+                self._conn.execute(f"ALTER TABLE memories ADD COLUMN {column} {declared}")
         # F2b (#276 §5): score_scale migration for a `calibration_log` table
         # that pre-dates this column (I9 — legacy DBs keep working; never
         # drop/rewrite). Same idempotent existing-columns-check pattern as
@@ -1300,6 +1308,14 @@ class MemoryStore:
     def fts_rebuild(conn: sqlite3.Connection) -> None:
         """Rebuild the FTS5 index from the `memories` table. The caller ends the transaction."""
         rebuild_search_index(conn, "memories_fts")
+
+    @staticmethod
+    def fts_make_and_rebuild(conn: sqlite3.Connection) -> None:
+        """Make the search index, and nothing else of the schema, on a database that holds ``memories`` and none, and fill it
+        (a salvage's new file, #838 8.11). The caller ends the transaction."""
+        for statement in SEARCH_TABLES:
+            conn.execute(statement)
+        MemoryStore.fts_rebuild(conn)
 
     @staticmethod
     def fts_create_schema_and_rebuild(conn: sqlite3.Connection) -> None:
@@ -1455,38 +1471,10 @@ class MemoryStore:
 
         Returns the new row's rowid (`cursor.lastrowid`), which the caller hands to the emotion engine after the commit.
         """
-        try:
-            metadata_json = json.dumps(memory.metadata)
-        except TypeError as exc:
-            raise TypeError(
-                f"Memory.metadata for id={memory.id!r} contains non-JSON-serialisable values: {exc}"
-            ) from exc
+        columns = _memory_columns(memory)
         cursor = self._conn.execute(
-            """
-            INSERT INTO memories (
-                id, content, memory_type, domain, emotions_json, tags_json,
-                importance, score, created_at, last_accessed_at, active,
-                metadata_json, peak_emotion_intensity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                memory.id,
-                memory.content,
-                memory.memory_type,
-                memory.domain,
-                json.dumps(memory._stored_emotions),
-                json.dumps(memory.tags),
-                memory.importance,
-                memory._stored_score,
-                memory.created_at.isoformat(),
-                memory.last_accessed_at.isoformat() if memory.last_accessed_at else None,
-                1 if memory.active else 0,
-                metadata_json,
-                max(
-                    [memory._stored_peak]
-                    + [float(v) for v in memory._stored_emotions.values()]
-                ),
-            ),
+            f"INSERT INTO memories ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",  # noqa: S608
+            tuple(columns.values()),
         )
         return cursor.lastrowid
 
@@ -4237,6 +4225,30 @@ class MemoryStore:
             params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_memory(row) for row in rows]
+
+
+def _memory_columns(memory: Memory) -> dict[str, Any]:
+    """The columns of a new memory's row and their values, as `MemoryStore` writes them; the salvage fills a damaged column
+    with the same values (#838 8.11)."""
+    try:
+        metadata_json = json.dumps(memory.metadata)
+    except TypeError as exc:
+        raise TypeError(f"Memory.metadata for id={memory.id!r} contains non-JSON-serialisable values: {exc}") from exc
+    return {
+        "id": memory.id,
+        "content": memory.content,
+        "memory_type": memory.memory_type,
+        "domain": memory.domain,
+        "emotions_json": json.dumps(memory._stored_emotions),
+        "tags_json": json.dumps(memory.tags),
+        "importance": memory.importance,
+        "score": memory._stored_score,
+        "created_at": memory.created_at.isoformat(),
+        "last_accessed_at": memory.last_accessed_at.isoformat() if memory.last_accessed_at else None,
+        "active": 1 if memory.active else 0,
+        "metadata_json": metadata_json,
+        "peak_emotion_intensity": max([memory._stored_peak] + [float(v) for v in memory._stored_emotions.values()]),
+    }
 
 
 def _row_to_memory(row: sqlite3.Row) -> Memory:

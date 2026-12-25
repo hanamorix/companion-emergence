@@ -142,7 +142,7 @@ def test_nothing_is_replaced_without_a_yes_for_a_question(persona, locked, case)
         path = _unreadable(persona, locked, "interests.json")
         _answer(persona, "yes", "interests.json", "voice.md", "../bob/persona_config.json")
     elif case == "other question":
-        _answer(persona, "yes", "persona_config.json", question="salvage")
+        _answer(persona, "yes", "persona_config.json", question="not_built")
     elif case == "malformed":
         (persona / "question_request_0000000000001.json").write_text("{", encoding="utf-8")
 

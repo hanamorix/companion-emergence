@@ -1,0 +1,84 @@
+name: macos-app-check
+
+# Builds the real macOS .app and runs the bundled `sqlite3` program from inside it
+# (#897). runtime-build.yml already checks the program in the runtime folder on all
+# three systems; only a built .app shows that it also runs from inside our ad-hoc
+# signed bundle, with and without the quarantine attribute a browser download gets.
+# macOS runners are scarce, so this runs only when what goes into the bundle changes.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - app/build_python_runtime.sh
+      - app/src-tauri/tauri.conf.json
+      - .github/workflows/macos-app-check.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-app-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: sqlite3 inside the macOS app
+    runs-on: macos-15  # the release.yml macOS runner
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.13 (for `uv build`)
+        run: uv python install 3.13
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Install Node 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - name: Frontend dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the .app (runs build_python_runtime.sh via beforeBuildCommand)
+        working-directory: app
+        run: pnpm tauri build --bundles app
+
+      - name: Signatures of the app, its Python and sqlite3
+        run: |
+          APP="$PWD/app/src-tauri/target/release/bundle/macos/Companion Emergence.app"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          for signed in "$APP" "$APP/Contents/Resources/python-runtime/bin/python3" "$APP/Contents/Resources/python-runtime/bin/sqlite3"; do
+            codesign -dv --verbose=4 "$signed"
+          done
+          otool -L "$APP/Contents/Resources/python-runtime/bin/sqlite3"
+
+      - name: Run it from inside the app
+        run: '"$APP/Contents/Resources/python-runtime/bin/python3" -B -P scripts/check_bundled_sqlite3.py'
+
+      - name: Run it from inside the app, quarantined as a browser download is
+        run: |
+          # Whether this runner enforces Gatekeeper at all: with assessments off, this step proves less than on a user's Mac.
+          spctl --status || true
+          xattr -r -w com.apple.quarantine "0081;00000000;Safari;" "$APP"
+          xattr -p com.apple.quarantine "$APP/Contents/Resources/python-runtime/bin/sqlite3"
+          "$APP/Contents/Resources/python-runtime/bin/python3" -B -P scripts/check_bundled_sqlite3.py
