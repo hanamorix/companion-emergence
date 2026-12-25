@@ -319,22 +319,12 @@ def _felt_time_recovered(persona_dir: Path) -> bool:
         return _flag_failed("felt_time_recovered")
 
 
-def _sendable(rows: list[dict]) -> list[dict]:
-    """The rows with "?" for half an emoji, which a model's JSON escape can leave in her words: the answer can't be encoded
-    with one in it, and the whole state would fail with it."""
-    return [
-        {key: value.encode("utf-8", "replace").decode("utf-8") if isinstance(value, str) else value
-         for key, value in row.items()}
-        for row in rows
-    ]
-
-
 def _build_messages_waiting(persona_dir: Path, *, now: datetime) -> list[dict]:
     """`audit.waiting_messages`, or [] with a throttled warning when it can't be read."""
     try:
         from brain.initiate.audit import waiting_messages
 
-        return _sendable(waiting_messages(persona_dir, now=now))
+        return waiting_messages(persona_dir, now=now)
     except Exception:  # noqa: BLE001
         warn_throttled(logger, "persona_state:messages_waiting", "persona_state: messages_waiting read failed")
         return []
@@ -345,7 +335,7 @@ def _build_voice_edits_waiting(persona_dir: Path) -> list[dict]:
     try:
         from brain.initiate.voice_edit import waiting_proposals
 
-        return _sendable(waiting_proposals(persona_dir))
+        return waiting_proposals(persona_dir)
     except Exception:  # noqa: BLE001
         warn_throttled(logger, "persona_state:voice_edits_waiting", "persona_state: voice_edits_waiting read failed")
         return []

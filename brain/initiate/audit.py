@@ -150,12 +150,13 @@ def waiting_messages(persona_dir: Path, *, now: datetime) -> list[dict[str, str]
         if at < now - timedelta(hours=24):
             break
         if raw.get("kind") != "voice_edit_proposal" and awaits_answer(raw):
+            row = AuditRow.from_dict(raw)
             shown = {
-                "audit_id": raw["audit_id"],
-                "body": raw["tone_rendered"],
-                "urgency": "notify" if raw["decision"] == "send_notify" else "quiet",
-                "state": (raw.get("delivery") or {}).get("current_state") or "delivered",
-                "timestamp": raw["ts"],
+                "audit_id": row.audit_id,
+                "body": row.tone_rendered,
+                "urgency": "notify" if row.decision == "send_notify" else "quiet",
+                "state": (row.delivery or {}).get("current_state") or "delivered",
+                "timestamp": row.ts,
             }
             if all(isinstance(value, str) for value in shown.values()):  # a damaged row is left out by itself
                 waiting.append(shown)
