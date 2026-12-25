@@ -26,7 +26,7 @@ from brain import dev_constants, process_identity
 from brain.bridge import daemon, db_repair, kill, shutdown_progress, state_file, stop_everything
 from brain.bridge.stop_everything import _kill_command as real_kill_command
 from brain.emotion import engine_files
-from brain.health import damage_note, db_copy
+from brain.health import damage_note, db_copy, question_notice
 from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
@@ -752,9 +752,94 @@ def test_a_note_whose_damage_is_gone_is_removed_and_nothing_is_moved(persona, st
 
     assert _note(persona) is None and len(starts) == 1 and _contents(persona) == before
     assert not (persona / dev_constants.DAMAGED_FILES_DIRNAME).exists()
-    assert [r["file"] for r in _rows(persona) if r["action"] == "damage_not_found"] == [NOTE]
+    named = "hebbian.db" if since is _hebbian_gone_without_a_trace else NOTE
+    assert [r["file"] for r in _rows(persona) if r["action"] == "damage_not_found"] == [named]
     assert not list(persona.glob("*.restore.tmp")) and not list(persona.glob("question_request*"))
     assert not (persona / dev_constants.SALVAGE_DIRNAME).exists()
+
+
+# ---- a start without memories is told (build answer B61) ---------------------------------------------------------------------
+
+
+def _never_had_a_memory(persona: Path) -> None:
+    MemoryStore(persona / "memories.db").close()
+    HebbianMatrix(persona / "hebbian.db").close()
+
+
+def _gone(persona: Path, name: str) -> None:
+    """A pair with a memory and nothing to compare it with, one of the two moved away and its -wal left."""
+    _remember(persona, "old")
+    shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+    (persona / name).unlink()
+    (persona / f"{name}-wal").write_bytes(b"not yet in the file " * 100)
+
+
+def _empty_works(persona: Path) -> None:
+    with closing(sqlite3.connect(persona / "works.db")) as conn:
+        conn.execute("CREATE TABLE t(x)")
+
+
+def _beside_a_lost_one(persona: Path) -> None:
+    _never_had_a_memory(persona)
+    (persona / "works.db").write_bytes(GARBAGE)
+
+
+@pytest.mark.parametrize(
+    ("make", "noted", "told", "rows"),
+    [
+        pytest.param(_never_had_a_memory, PAIR, {"memories.db": "holds no memories"},
+                     {"memories.db": "no entries", "hebbian.db": "no entries"}, id="never-had-a-memory"),
+        pytest.param(lambda p: _gone(p, "memories.db"), PAIR, {"memories.db": "under the name memories.db-wal"},
+                     {"memories.db": "gone"}, id="memories-gone"),
+        pytest.param(lambda p: _gone(p, "hebbian.db"), PAIR, {"hebbian.db": "best done at once"},
+                     {"hebbian.db": "gone"}, id="links-gone"),
+        pytest.param(_empty_works, ["works.db"], {}, {"works.db": "no entries"}, id="other-empty"),
+        pytest.param(_beside_a_lost_one, [*PAIR, "works.db"], {"memories.db": "holds no memories"},
+                     {"memories.db": "no entries", "hebbian.db": "no entries"}, id="note-stays-for-another"),
+    ],
+)  # fmt: skip
+def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, noted, told, rows):
+    make(persona)
+    _new_process()
+    _write_note(persona, noted)
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    info = {entry["file"]: entry["why"] for entry in question_notice.read(persona)["info"]}
+    assert info.keys() == told.keys() and all(words in info[name] for name, words in told.items())
+    said = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "damage_not_found"}
+    assert said.keys() == rows.keys() and all(words in said[name] for name, words in rows.items())
+    stays = (_note(persona) or {}).get("databases")
+    assert (stays, len(starts)) == ((["works.db"], 0) if make is _beside_a_lost_one else (None, 1))
+    for kept in _kept(persona, "*-wal"):
+        assert str(kept) in info[kept.name[:-4]] and " until " in info[kept.name[:-4]]
+
+
+@pytest.mark.parametrize(
+    ("module", "name", "exc", "notices"),
+    [
+        pytest.param(question_notice, "add_info", Killed(), 1, id="killed-before-the-notice"),
+        pytest.param(damage_note, "remove_note", Killed(), 1, id="killed-before-the-note-goes"),
+        pytest.param(question_notice, "add_info", OSError("full"), 0, id="notice-cannot-be-written"),
+    ],
+)
+def test_the_notice_is_written_once_and_holds_up_no_start(persona, starts, _no_real_stop, monkeypatch, module, name,
+                                                          exc, notices):  # fmt: skip
+    _gone(persona, "memories.db")
+    # a set-aside queue file, whose name in damaged_files/ is no date
+    (persona / dev_constants.DAMAGED_FILES_DIRNAME / "pending.jsonl.2026-01-01T00-00-00Z").mkdir(parents=True)
+    _write_note(persona)
+    monkeypatch.setattr(module, name, _fail_nth(getattr(module, name), 1, exc))
+    if isinstance(exc, Killed):
+        with pytest.raises(Killed):
+            db_repair.run_repair(persona, sleep=_no_sleep)
+        _new_process()
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    entries = question_notice.read(persona)["info"]
+    assert _note(persona) is None and len(starts) == 1 and len(entries) == notices
+    assert all("memories.db-wal" in entry["why"] for entry in entries)
 
 
 def _held_by_a_writer(persona: Path, monkeypatch) -> Callable[[], None]:
