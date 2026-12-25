@@ -88,8 +88,9 @@ def compute_active_session_hours(
     - If the last turn was ``idle_minutes`` ago or more, the session isn't
       currently live — the buffer contributes 0.0 (stale / orphan guard). The
       default (5 min) answers "is a chat going on right now?". The body-state
-      tool passes ``_SESSION_GAP_MINUTES``: a turn is saved after its reply, so
-      a tool call after a pause sees only the turns before it (#959).
+      tool passes ``_SESSION_GAP_MINUTES`` (#959): the last saved turn is older
+      than 5 minutes in a reply that takes longer, or when saving the person's
+      message failed, and the session is not over then.
     - Otherwise the session started at the head of the *latest contiguous run*
       of turns: walking back from the most recent turn, the run ends at the
       first gap >= ``_SESSION_GAP_MINUTES`` (30 min). A buffer that spans an

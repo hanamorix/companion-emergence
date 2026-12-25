@@ -240,7 +240,7 @@ def test_boot_says_how_long_the_session_has_lasted(tmp_path: Path) -> None:
 
 
 def test_a_pause_ends_the_session_for_her_only_after_half_an_hour(tmp_path: Path) -> None:
-    """#959: a turn is saved after its reply, so a tool call after a pause sees only the turns before it."""
+    """#959: in a reply that takes longer than 5 minutes, the last saved turn is older than that."""
     import json
     from datetime import UTC, datetime, timedelta
 
