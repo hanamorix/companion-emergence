@@ -539,12 +539,13 @@ def _tell_of_no_entries(persona_dir: Path, names: list[str]) -> dict[str, str]:
 
     Accepted edges (P4):
     - another database that is there, sound and empty, is an ordinary state for a kindled that never used it: the row says so,
-      the window nothing;
-    - behind a folder that links outside the persona folder that ``-wal`` cannot be kept aside, and the attempt fails until
-      the folder is back;
-    - a sound, empty ``memories.db`` beside an hourly copy that holds memories, with neither the change log nor the pair record
-      left to compare them, passes like any other: the notice does not name that copy, and the next hourly copying writes over
-      it."""
+      the window nothing, also when it is a file of no bytes whose ``-wal`` was kept aside;
+    - behind a folder that links outside the persona folder nothing is moved (spec 8.7): a ``-wal`` there stays, the notice
+      says nothing of it, and that database's next open meets it as before.
+
+    Not covered by B61: a sound, empty ``memories.db`` beside an hourly copy that holds memories, with neither the change log
+    nor the pair record left to compare them, passes like any other; the notice does not name that copy, and the next hourly
+    copying writes over it."""
     no_entries = {}
     for name in names:
         db = persona_dir / name
@@ -553,7 +554,7 @@ def _tell_of_no_entries(persona_dir: Path, names: list[str]) -> dict[str, str]:
             rows = row_counts(db)
             if rows.get("memories") if memories else any(rows.values()):
                 continue
-        else:
+        elif keep_aside_decision(db, persona_dir) is KeepAside.PERSONA:
             look_before_connect(db, "repair")
         missing = stat_path(db) is None
         if missing or memories:
@@ -577,7 +578,7 @@ def _tell_of_no_file(persona_dir: Path, name: str, missing: bool) -> None:
         why = f"{gone}."
     else:
         now = gone if missing else "the file there now holds no memories"  # wording: owner, end of build
-        why = f"this file was named as damaged on {local_display(str(found_at))}. Now {now}."  # wording: owner, end of build
+        why = f"this file was named as damaged on {local_display(str(found_at))}; {now}."  # wording: owner, end of build
     why += (  # wording: owner, end of build
         " If somebody moved the old file away, you can put it back: make a copy of it and keep that somewhere else; quit the "
         f"app; move the new {db}, with the files beside it whose names begin with {db.name}-, out of the folder; put the old "
@@ -927,8 +928,8 @@ def _noted(persona_dir: Path) -> list[str]:
     """The databases to repair. A note that reads but does not say which is rebuilt by testing the six (spec 8.5); an
     ``OSError`` on reading it is a failed attempt, the note left.
 
-    Accepted edge (#838 B61, P4; two faults at once): such a note with a database gone and nothing that shows it names nothing,
-    so it goes with no word of that database."""
+    Not covered by B61 (two faults at once): such a note with a database gone and nothing that shows it names nothing, so it
+    goes with no word of that database."""
     try:
         named = damage_note.read_note(persona_dir).get("databases", [])
         names = [name for name in named if name in damage_note.STOPPING_DATABASES]
@@ -1104,10 +1105,9 @@ def _counter_left_as_it_is(db: Path) -> int | None:
     """``db``'s counter, read so that no file is made or changed beside it (the swap refuses a ``-wal`` beside a temp file);
     None when it cannot be read."""
     try:
-        counter = stored_counter(db, untouched_uri_options(db))
+        return stored_counter(db, untouched_uri_options(db))
     except (OSError, *integrity_retry.DATABASE_FAULTS):
         return None
-    return counter if type(counter) is int else None
 
 
 def _found_words(found: recovery.Found) -> str:

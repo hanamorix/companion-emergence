@@ -758,14 +758,6 @@ def test_a_note_whose_damage_is_gone_is_removed_and_nothing_is_moved(persona, st
     assert not (persona / dev_constants.SALVAGE_DIRNAME).exists()
 
 
-# ---- a start without memories is told (build answer B61) ---------------------------------------------------------------------
-
-
-def _never_had_a_memory(persona: Path) -> None:
-    MemoryStore(persona / "memories.db").close()
-    HebbianMatrix(persona / "hebbian.db").close()
-
-
 def _gone(persona: Path, name: str) -> None:
     """A pair with a memory and nothing to compare it with, one of the two moved away and its -wal left."""
     _remember(persona, "old")
@@ -779,23 +771,30 @@ def _empty_works(persona: Path) -> None:
         conn.execute("CREATE TABLE t(x)")
 
 
-def _beside_a_lost_one(persona: Path) -> None:
-    _never_had_a_memory(persona)
+def _gone_behind_a_link(persona: Path) -> None:
+    (persona / "data").mkdir()
+    (persona / "data" / "works.db-wal").write_bytes(b"left")
+    _move_behind_a_link(persona, "data", persona.parent / "outside")
+
+
+def _never_had_a_memory_beside_a_lost_one(persona: Path) -> None:
+    MemoryStore(persona / "memories.db").close()
+    HebbianMatrix(persona / "hebbian.db").close()
     (persona / "works.db").write_bytes(GARBAGE)
 
 
 @pytest.mark.parametrize(
     ("make", "noted", "told", "rows"),
     [
-        pytest.param(_never_had_a_memory, PAIR, {"memories.db": "holds no memories"},
-                     {"memories.db": "no entries", "hebbian.db": "no entries"}, id="never-had-a-memory"),
         pytest.param(lambda p: _gone(p, "memories.db"), PAIR, {"memories.db": "under the name memories.db-wal"},
                      {"memories.db": "gone"}, id="memories-gone"),
         pytest.param(lambda p: _gone(p, "hebbian.db"), PAIR, {"hebbian.db": "best done at once"},
                      {"hebbian.db": "gone"}, id="links-gone"),
         pytest.param(_empty_works, ["works.db"], {}, {"works.db": "no entries"}, id="other-empty"),
-        pytest.param(_beside_a_lost_one, [*PAIR, "works.db"], {"memories.db": "holds no memories"},
-                     {"memories.db": "no entries", "hebbian.db": "no entries"}, id="note-stays-for-another"),
+        pytest.param(_gone_behind_a_link, ["data/works.db"], {"data/works.db": "no such file"}, {"data/works.db": "gone"},
+                     id="gone-behind-a-link", marks=pytest.mark.skipif(sys.platform == "win32", reason="makes a link")),
+        pytest.param(_never_had_a_memory_beside_a_lost_one, [*PAIR, "works.db"], {"memories.db": "holds no memories"},
+                     {"memories.db": "no entries", "hebbian.db": "no entries"}, id="never-had-one-and-the-note-stays"),
     ],
 )  # fmt: skip
 def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, noted, told, rows):
@@ -810,7 +809,7 @@ def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, n
     said = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "damage_not_found"}
     assert said.keys() == rows.keys() and all(words in said[name] for name, words in rows.items())
     stays = (_note(persona) or {}).get("databases")
-    assert (stays, len(starts)) == ((["works.db"], 0) if make is _beside_a_lost_one else (None, 1))
+    assert (stays, len(starts)) == ((["works.db"], 0) if "works.db" in noted and len(noted) > 1 else (None, 1))
     for kept in _kept(persona, "*-wal"):
         assert str(kept) in info[kept.name[:-4]] and " until " in info[kept.name[:-4]]
 
@@ -826,8 +825,7 @@ def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, n
 def test_the_notice_is_written_once_and_holds_up_no_start(persona, starts, _no_real_stop, monkeypatch, module, name,
                                                           exc, notices):  # fmt: skip
     _gone(persona, "memories.db")
-    # a set-aside queue file, whose name in damaged_files/ is no date
-    (persona / dev_constants.DAMAGED_FILES_DIRNAME / "pending.jsonl.2026-01-01T00-00-00Z").mkdir(parents=True)
+    (persona / dev_constants.DAMAGED_FILES_DIRNAME / "pending.jsonl.2026-01-01T00-00-00Z").mkdir(parents=True)  # no date
     _write_note(persona)
     monkeypatch.setattr(module, name, _fail_nth(getattr(module, name), 1, exc))
     if isinstance(exc, Killed):

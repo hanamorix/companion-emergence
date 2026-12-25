@@ -1469,8 +1469,7 @@ def _has_counter(conn: sqlite3.Connection) -> bool:
 
 def database_counter(conn: sqlite3.Connection) -> int:
     """The number the database's counter holds; 0 for a database that was never recorded, and for one whose counter holds no
-    number: the triggers' ``seq + 1`` reads such a value as 0, and compared as it stands it would fail every open (#838 B61, an
-    old file that is put back)."""
+    whole number: compared as it stands, such a value would fail every open (#838 B61, an old file that is put back)."""
     if not _has_counter(conn):
         return 0
     row = conn.execute(f"SELECT seq FROM main.{_COUNTER_TABLE}").fetchone()
