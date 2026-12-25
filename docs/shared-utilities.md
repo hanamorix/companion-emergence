@@ -93,6 +93,9 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `queue_file_of` | brain/utils/damaged_files.py | The one reading of a set-aside queue file's name (`<name>.<stamp>[-n]`): `(queue file name, date)` or None; the take-ins and the clean-up use it. |
 | `link_aside` | brain/utils/damaged_files.py | The one linker into `damaged_files/<stamp>/`: keeps a file's bytes by a hard link (a copy with times and mode where links are unsupported) WITHOUT moving it, so the live path is never absent; a taken name gets `-<n>`; `FileNotFoundError` for a vanished file. |
 | `relative_to_persona` | brain/utils/damaged_files.py | A file's path relative to the persona folder (both resolved): the kept-aside path is built from it and report rows name a file by it (build answer B5 Q4). |
+| `stamp_folders` | brain/utils/damaged_files.py | The dated folders of `damaged_files/` with their dates; queue files are not among them. |
+| `kept_until` | brain/utils/damaged_files.py | The day a set-aside entry is deleted; with `folder=` the later of the name's date and the stamp folder's own (`folder_date`), which a database repair moves forward (build answer B66). |
+| `database_is_held` | brain/health/unreadable.py | Whether a fault met on a database says that another program holds it, also where Windows gives a held file as "cannot open". |
 
 ### `brain/health/blob_repair.py`
 

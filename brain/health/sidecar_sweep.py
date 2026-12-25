@@ -16,9 +16,10 @@ Three families accumulate in the persona folder and nothing reaped them (the fir
 
 * ``damaged_files/<stamp>/`` — what a repair kept aside (#838, spec 5.1 to 5.3). One subfolder per
   repair event, dated by its NAME (the stamp), never by a file's modified time: a hard link, a ``copystat`` copy and a
-  rename keep the damaged file's old time, so a modified-time rule would delete a file just set aside. A subfolder is
-  deleted whole when its date is more than ``DAMAGED_FILES_MAX_AGE_DAYS`` before ``now``; a name that is not a stamp, or a stamp dated
-  ahead of ``now``, is left alone and logged.
+  rename keep the damaged file's old time, so a modified-time rule would delete a file just set aside. Where the FOLDER's
+  own date is later, that one counts: a database repair moves it forward by the time it kept the app off (8.7, B66). A
+  subfolder is deleted whole when its date is more than ``DAMAGED_FILES_MAX_AGE_DAYS`` before ``now``; a name that is not a
+  stamp, or a date ahead of ``now``, is left alone and logged.
 
 * ``damaged_files/<queue file>.<stamp>`` — a queue file that could not be read (#838 2.3), waiting to be taken in. Dated by
   the stamp in its name in the same way; a ``.processing`` file and the ``.settled`` of the same stamp are one. Past
@@ -59,11 +60,12 @@ logger = logging.getLogger(__name__)
 _PATTERNS = ("*.lock.stale-*", "*.corrupt-*")
 
 
-def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:
-    """Whether ``stamp``, the date of ``entry``, is more than ``max_age_days`` before ``now``. A date that cannot be read, or
-    one ahead of ``now``, is not: it is logged."""
+def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float, *, dated_folder: Path | None = None) -> bool:
+    """Whether ``stamp``, the date of ``entry``, is more than ``max_age_days`` before ``now``; with ``dated_folder``, a stamp
+    folder of ``damaged_files/``, by the later of that date and the folder's own (`kept_until`). A date that cannot be read,
+    or one ahead of ``now``, is not: it is logged."""
     try:
-        left = kept_until(stamp, max_age_days) - now
+        left = kept_until(stamp, max_age_days, folder=dated_folder) - now
     except ValueError:
         warn_throttled(logger, f"sidecar_sweep:damaged_files:{entry.name}", "sidecar sweep: the date in the name of %s is not a stamp; left alone", entry, exc_info=False)
         return False
@@ -72,12 +74,15 @@ def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float) -> boo
     return left < timedelta(0)
 
 
-def _delete_if_expired(persona_dir: Path, entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:
-    """Delete the set-aside folder ``entry``, dated ``stamp``, when it is old enough; True when it was. One that cannot be
-    deleted, or only in part, is reported."""
+def _delete_if_expired(
+    persona_dir: Path, entry: Path, stamp: str, now: datetime, max_age_days: float, *, own_date: bool = False
+) -> bool:
+    """Delete the set-aside folder ``entry``, dated ``stamp``, when it is old enough (``own_date``: see `_expired`); True when
+    it was. One that cannot be deleted, or only in part, is reported."""
     try:
         st = stat_path(entry)
-        if st is None or not st.is_dir or not _expired(entry, stamp, now, max_age_days):
+        dated = entry if own_date else None
+        if st is None or not st.is_dir or not _expired(entry, stamp, now, max_age_days, dated_folder=dated):
             return False  # only folders are set-aside folders
         delete_tree(entry)
     except (OSError, ValueError) as exc:
@@ -136,7 +141,7 @@ def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: floa
             batch = dev_constants.PENDING_PROCESSING_FILENAME if marks else live
             queued.setdefault((stamp, batch), []).append((marks, entry))
             continue
-        if _delete_if_expired(persona_dir, entry, name, now_utc, max_age_days):
+        if _delete_if_expired(persona_dir, entry, name, now_utc, max_age_days, own_date=True):
             removed.append(entry)
     for (stamp, _batch), files in queued.items():
         files.sort()  # the entries ahead of their marks

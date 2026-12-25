@@ -338,7 +338,7 @@ def _log_held_on_windows(monkeypatch) -> None:
         return real(conn, log)
 
     monkeypatch.setattr(sqlite_open, "_log_high_water", refused)
-    monkeypatch.setattr(db_repair, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
+    monkeypatch.setattr(unreadable, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
 
 
 @pytest.mark.parametrize(
@@ -883,9 +883,9 @@ def test_the_comparison_gives_up_at_the_first_disk_fault(monkeypatch, comparing)
     unread: list[str] = []
     if comparing:
         with pytest.raises(sqlite3.OperationalError):
-            source_reader._readable_rows(None, "memories", "*", unread, comparing)
+            source_reader._readable_rows(None, "memories", "*", unread, comparing, None)
     else:
-        source_reader._readable_rows(None, "memories", "*", unread, comparing)
+        source_reader._readable_rows(None, "memories", "*", unread, comparing, None)
     assert (len(told), len(unread)) == ((1, 0) if comparing else (3, 3))
 
 
