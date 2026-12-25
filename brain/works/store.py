@@ -28,16 +28,39 @@ from __future__ import annotations
 import logging
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
-from brain.utils.sqlite_open import open_store_connection, strict_wal_profile
+from brain.health import damage_note
+from brain.health.anomaly import BrainAnomaly
+from brain.health.integrity_retry import DATABASE_FAULTS
+from brain.health.report import report_anomaly
+from brain.utils.sqlite_open import (
+    check_as_at_a_first_open,
+    drop_search_index,
+    mend_search_index,
+    open_store_connection,
+    save_past_a_damaged_index,
+    search_index_is_the_app_s,
+    search_index_lost_its_words,
+    strict_wal_profile,
+    write_transaction,
+)
 from brain.works import Work
 
 logger = logging.getLogger(__name__)
 
 _SCHEMA_VERSION = 2
 
+_SEARCH_TABLE = """CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
+    id UNINDEXED,
+    title,
+    summary,
+    content,
+    tokenize='porter unicode61'
+);"""
+SEARCH_NAMES = ("works_fts",)
 
 _SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS works (
@@ -59,13 +82,7 @@ CREATE TABLE IF NOT EXISTS works (
 CREATE INDEX IF NOT EXISTS idx_works_created_at ON works(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_works_type       ON works(type);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
-    id UNINDEXED,
-    title,
-    summary,
-    content,
-    tokenize='porter unicode61'
-);
+{_SEARCH_TABLE}
 
 PRAGMA user_version = {_SCHEMA_VERSION};
 """
@@ -112,6 +129,59 @@ def _works_setup(conn: sqlite3.Connection) -> None:
     """The works tail of an open: rows by name, foreign keys on."""
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+
+
+def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool:
+    """The check of the search index of ``works.db`` on ``conn``, which holds no open transaction, and its mend, both only after
+    the file's integrity check has passed (#838 B76). True when no damage it found is left unmended; False when the check could
+    not be made or the index could not be mended."""
+    db_path = Path(db_path)
+    try:
+        if not search_index_is_the_app_s(conn, _SCHEMA_SQL, SEARCH_NAMES):
+            found = "changed_statement"
+        elif search_index_lost_its_words(conn, "works_fts"):
+            found = "no_index_words"
+        else:
+            return True
+    except DATABASE_FAULTS as exc:
+        logger.warning("works_fts check of %s: could_not_check (%s)", db_path, exc)
+        return False
+    report = partial(_report_remade, db_path, found)
+    return mend_search_index(logger, conn, db_path, "works_fts", found, None, _remake_search_index, report)
+
+
+def _remake_search_index(conn: sqlite3.Connection) -> None:
+    """Make the search index of ``works.db`` anew around its own texts, the only copy of some of them: committed only when the
+    new index passes and holds as many texts as were read. A text that cannot be read or written back raises, and what was
+    there stays."""
+    with write_transaction(conn):
+        # A plain read, which raises over a row it cannot read, inside the transaction, so that no work saved in between is
+        # lost. By `rowid`: `id` reads NULL when the table's statement lost its PRIMARY KEY.
+        texts = conn.execute("SELECT rowid, c0, c1, c2, c3 FROM works_fts_content").fetchall()
+        drop_search_index(conn, SEARCH_NAMES)
+        conn.execute(_SEARCH_TABLE)
+        conn.executemany("INSERT INTO works_fts (rowid, id, title, summary, content) VALUES (?, ?, ?, ?, ?)", texts)
+        conn.execute("INSERT INTO works_fts(works_fts) VALUES('integrity-check')")
+        written = conn.execute("SELECT COUNT(*) FROM works_fts_content").fetchone()[0]
+        if written != len(texts) or not search_index_is_the_app_s(conn, _SCHEMA_SQL, SEARCH_NAMES):
+            raise sqlite3.DatabaseError("the new search index does not pass its check")
+
+
+def _report_remade(db_path: Path, found: str) -> None:
+    """The row of a search index of ``works.db`` made anew (#838 spec 6.1, B76). It raises no alarm."""
+    persona_dir = damage_note.persona_dir_of(db_path)
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=damage_note.relative_name(persona_dir, db_path),
+            kind="schema_mismatch",
+            action="indexes_rebuilt",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=f"the search index was rebuilt ({found})",  # wording: owner, end of build
+        ),
+    )
 
 
 class WorksStore:
@@ -196,10 +266,13 @@ class WorksStore:
             both observe "row absent" and both insert).
           - If either INSERT raises mid-tx, the rollback is total — works
             and works_fts stay in sync (no orphan row in either table).
+
+        A save that fails as over a damaged search index is tried once more after `_mend_search_index`.
         """
         content_path = f"data/works/{work.id}.md"
         conn = self._connect()
-        try:
+
+        def save() -> bool:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = conn.execute("SELECT 1 FROM works WHERE id = ?", (work.id,))
@@ -248,8 +321,25 @@ class WorksStore:
                 except sqlite3.Error:
                     pass
                 raise
+
+        try:
+            return save_past_a_damaged_index(conn, save, partial(self._mend_search_index, conn))
         finally:
             conn.close()
+
+    def _mend_search_index(self, conn: sqlite3.Connection) -> bool:
+        """What the first open of ``works.db`` does, in the same order, when the save of a new work failed as it does over a
+        damaged index (#838 B76, B86): the integrity check included, so damage to the file goes to the repair and stops the app
+        here as at an open; then the search index, checked and mended on ``conn``. True when no damage found is left unmended.
+
+        Accepted (P4):
+        - only the save of a new work mends: a delete, a search and the merge of the old file (`brain/works/location.py`) do
+          not, and a mend that met a held database is not made again in this process until a save fails;
+        - over many a changed statement of the index the integrity check itself fails with a plain SQL error, which is no
+          damage to it, so nothing is compared or mended and every save fails;
+        - an index whose module name is damaged, or an own table whose name changed letter case in its statement, cannot be
+          dropped: the mend fails and is reported."""
+        return check_as_at_a_first_open(self._path, "WorksStore") and check_and_mend_search_index(conn, self._path)
 
     def delete(self, work_id: str) -> None:
         """Delete a work index row and its FTS row.

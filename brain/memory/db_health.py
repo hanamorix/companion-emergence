@@ -29,8 +29,8 @@ the transaction). The SQL that opens the connection and writes (the
 checks, the mend, the schema-and-backfill) lives in `MemoryStore`
 (`connect_for_fts_health`, `fts_*`): the store is the only writer of
 memories.db, and `tests/unit/test_memories_db_single_writer.py` keeps it so.
-What any search index takes (the comparison of statements, the drop) is in
-`sqlite_open`.
+What any search index takes (the comparison of statements, the drop, the mend
+with its warnings) is in `sqlite_open`.
 """
 
 from __future__ import annotations
@@ -39,13 +39,14 @@ import logging
 import sqlite3
 import threading
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from brain.health.anomaly import BrainAnomaly
 from brain.health.integrity_retry import DATABASE_FAULTS
-from brain.health.report import report_anomaly, report_io_fault
+from brain.health.report import report_anomaly
 from brain.memory.store import MemoryStore
-from brain.utils.sqlite_open import is_lock_error, search_index_lost_its_words
+from brain.utils.sqlite_open import mend_search_index, search_index_lost_its_words
 
 logger = logging.getLogger(__name__)
 
@@ -244,24 +245,11 @@ def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -
     result, error = _classify_and_run(conn)
     if result in ("healthy", "no_schema"):
         return True
-    # Memories without a single word read as an index that has lost its words: nothing is said until the mend shows which.
-    if result != "no_index_words":
-        logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
     if result not in _REBUILD_ON:
-        return result == "fts_missing_backfilled"  # else a held database: the check could not be made
-    try:
-        MemoryStore.fts_remake(conn)
-    except DATABASE_FAULTS as exc:
-        logger.warning("memories_fts check of %s: %s (%s)", resolved, "rebuild_failed", exc)
-        if not is_lock_error(exc):  # a held database is a lock and no damage
-            report_io_fault(resolved.parent, resolved, RuntimeError(f"the search index could not be rebuilt: {exc}"))
-        return False
-    if result == "no_index_words":
-        if search_index_lost_its_words(conn, "memories_fts"):
-            return True  # memories without a single word: nothing is left unmended
         logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
-    _report_rebuilt(resolved, result)
-    return True
+        return result == "fts_missing_backfilled"  # else a held database: the check could not be made
+    report = partial(_report_rebuilt, resolved, result)
+    return mend_search_index(logger, conn, resolved, "memories_fts", result, error, MemoryStore.fts_remake, report)
 
 
 def _report_rebuilt(db_path: Path, result: str) -> None:

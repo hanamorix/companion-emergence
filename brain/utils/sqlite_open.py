@@ -542,15 +542,21 @@ def _is_covered(db_path: Path) -> bool:
     return db_path.name in {Path(name).name for name in names}
 
 
-def _check_search_index(db_path: Path) -> None:
-    """The memories FTS check, before the integrity check (spec 8.7). A fault of the check itself does not fail the open; a
-    refusal of its own open (the damage note, or a database that lost changes) does."""
+def _check_search_index(db_path: Path, works_conn: sqlite3.Connection | None = None) -> None:
+    """The check of a search index: of ``memories.db`` before the integrity check (spec 8.7), and of ``works.db``, on
+    ``works_conn``, after that check has passed (#838 B76). A fault of the check itself does not fail the open; a refusal of its
+    own open (the damage note, or a database that lost changes) does."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
-        from brain.memory.db_health import run_fts_health_check_once
+        if works_conn is None:
+            from brain.memory.db_health import run_fts_health_check_once
 
-        run_fts_health_check_once(db_path)
+            run_fts_health_check_once(db_path)
+        else:
+            from brain.works.store import check_and_mend_search_index
+
+            check_and_mend_search_index(works_conn, db_path)
     except BrainIntegrityError:
         raise
     except Exception as exc:  # noqa: BLE001 - a bug in the check must not lock the user out (spec 8.7)
@@ -717,6 +723,20 @@ def _connect_checked(
         if damaged or asked:
             raise
         return connect(), False
+
+
+def check_as_at_a_first_open(db_path: Path, caller: str) -> bool:
+    """What a first open of ``db_path`` does before its search-index check, again, for a database into which a save has just
+    failed (#838 B76): the damage note, the look before a connect, then the integrity check with its mend of the ordinary
+    indexes, and on damage ``check_failed`` (the stop) and the raise. True when the check passed."""
+    _refuse_or_record(db_path)
+    if not look_before_connect(db_path, caller):
+        return False
+    wait_s = strict_wal_profile().busy_timeout_s
+    connect = partial(sqlite3.connect, db_path, timeout=wait_s, factory=PrivateTextConnection)
+    conn, checked = _connect_checked(connect, db_path, caller, False, True, timeout=wait_s, mends=db_path)
+    conn.close()
+    return checked
 
 
 def untouched_uri_options(db_path: Path) -> str:
@@ -896,6 +916,11 @@ def open_store_connection(
                             conn, checked = open_once(True)
                             if checked:
                                 _checked.add(key)  # else the next open tries again
+                                from brain.works.location import WORKS_DB_FILENAME
+
+                                if path.name == WORKS_DB_FILENAME:
+                                    with close_on_error(conn):
+                                        _check_search_index(path, conn)
                         finally:
                             _checking.discard(key)
         except sqlite3.Error as exc:
@@ -1986,6 +2011,44 @@ def drop_search_index(conn: sqlite3.Connection, names: tuple[str, ...], table: s
     for (name,) in left:
         if name.lower().startswith(f"{names[0]}_"):
             conn.execute(f"DROP TABLE main.{_quoted(name)}")
+
+
+def mend_search_index(
+    log: logging.Logger,
+    conn: sqlite3.Connection,
+    db_path: Path,
+    index: str,
+    found: str,
+    error: str | None,
+    remake: Callable[[sqlite3.Connection], None],
+    report: Callable[[], None],
+) -> bool:
+    """Make a search index anew with ``remake``, which commits only an index that passes, after its check found ``found``; the
+    warnings go to the caller's ``log``, the row is ``report``'s. True when nothing found is left unmended.
+
+    Texts without a single word read as an index that has lost its words (``no_index_words``): nothing is said until the mend
+    shows which it was."""
+    quiet = found == "no_index_words"
+    if not quiet:
+        log.warning(f"{index} check of %s: %s (%s)", db_path, found, error)
+    try:
+        remake(conn)
+    except integrity_retry.DATABASE_FAULTS as exc:
+        log.warning(f"{index} check of %s: %s (%s)", db_path, "rebuild_failed", exc)
+        if not is_lock_error(exc):  # a held database is a lock and no damage
+            from brain.health import damage_note
+            from brain.health.report import report_io_fault
+
+            persona_dir = damage_note.persona_dir_of(db_path)
+            fault = RuntimeError(f"the search index could not be rebuilt: {exc}")
+            report_io_fault(persona_dir, db_path, fault, file=damage_note.relative_name(persona_dir, db_path))
+        return False
+    if quiet:
+        if search_index_lost_its_words(conn, index):
+            return True
+        log.warning(f"{index} check of %s: %s (%s)", db_path, found, error)
+    report()
+    return True
 
 
 def may_come_from_a_damaged_index(exc: BaseException) -> bool:

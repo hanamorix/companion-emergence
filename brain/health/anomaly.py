@@ -105,7 +105,7 @@ _DATABASE_ACTIONS = frozenset(
 LEGAL_PAIRS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "json_parse_error": _FILE_ACTIONS | {"voice_offered", "voice_answered", "records_put_back"},
-        "schema_mismatch": _FILE_ACTIONS,
+        "schema_mismatch": _FILE_ACTIONS | {"indexes_rebuilt"},  # `indexes_rebuilt`: the search index of works.db made anew (B76)
         "sqlite_integrity_fail": frozenset({"alarmed_unrecoverable", "kept_aside"}) | _DATABASE_ACTIONS,
         "io_fault": frozenset(
             {
