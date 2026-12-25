@@ -627,6 +627,40 @@ def test_a_held_database_at_the_check_leaves_the_failed_integrity_check_standing
         MemoryStore(db)
 
 
+def test_a_damaged_file_is_not_written_to_before_the_repair_takes_it(tmp_home, monkeypatch):
+    db = tmp_home / "memories.db"
+    with closing(MemoryStore(db)) as store:
+        for i in range(400):
+            store.create(_mem(f"apple {i} " + "x" * 300))
+    _new_process()
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:  # free pages, and a search index one entry short
+        conn.execute("CREATE TABLE junk(b)")
+        conn.executemany("INSERT INTO junk VALUES(?)", [(b"j" * 3000,)] * 60)
+        conn.execute("DROP TABLE junk")
+        conn.execute("DELETE FROM memories_fts_docsize WHERE id = 5")
+        leaves = "SELECT pageno FROM dbstat WHERE name = 'memories' AND pagetype = 'leaf' ORDER BY pageno"
+        pages = [row[0] for row in conn.execute(leaves)]
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    data = bytearray(db.read_bytes())
+    size, trunk = int.from_bytes(data[16:18], "big"), int.from_bytes(data[32:36], "big")
+    at = (trunk - 1) * size + 4  # the first free-list page: how many free pages it lists, then their numbers
+    listed = int.from_bytes(data[at : at + 4], "big")
+    for i, page in enumerate(pages[3 : 3 + listed]):  # it now lists pages that hold memories
+        data[at + 4 + 4 * i : at + 8 + 4 * i] = page.to_bytes(4, "big")
+    db.write_bytes(bytes(data))
+
+    def stop(path, exc, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(sqlite_open, "check_failed", stop)
+
+    with pytest.raises(BrainIntegrityError):
+        MemoryStore(db)
+
+    with closing(sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM memories NOT INDEXED WHERE content LIKE 'apple %'").fetchone()[0] == 400
+
+
 def test_the_bridges_start_checks_the_search_index(tmp_home, monkeypatch):
     MemoryStore(_seeded_db(tmp_home)).close()  # as a service start, which opens it before the app is built
     ran: list = []
