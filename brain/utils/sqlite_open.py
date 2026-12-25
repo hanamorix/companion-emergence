@@ -310,6 +310,13 @@ def database_copy_path(db_path: str | Path) -> Path:
     return _backups(Path(db_path))[0]
 
 
+def database_older_copy_path(db_path: str | Path) -> Path:
+    """Where the older copy of a database is kept: ``<name>.bak2``, taken once a day from the copy (build answer B92)."""
+    from brain.health.json_io import _backups
+
+    return _backups(Path(db_path))[1]
+
+
 def database_file_state(db_path: str | Path) -> DatabaseFile:
     """Look at a database file by existence and size, with no connection (#838 build answer B14). Run it BEFORE anything connects:
     SQLite takes a zero-byte or missing file for an empty database, passes it in ``integrity_check``, and deletes a ``-wal`` beside
@@ -1683,7 +1690,7 @@ def _log_high_water(conn: sqlite3.Connection, log: str) -> int:
     return 0 if row is None else row[0]
 
 
-def _newest_copy_counter(db_path: Path, dry_reads: DryRunReads | None = None) -> int | None:
+def newest_copy_counter(db_path: Path, dry_reads: DryRunReads | None = None) -> int | None:
     """The counter the newest good copy of this database holds, from the pair record; None when there is no usable record (a
     database outside the pair, a missing, empty or damaged record, or one without both counters)."""
     if db_path.name not in PAIR_DATABASES:
@@ -1748,7 +1755,7 @@ def _compare_change_counter(
     nobody can write either file."""
 
     def look() -> str | None:
-        copy = _newest_copy_counter(db_path, dry_reads)  # first: a copy published meanwhile cannot then be newer than the counter
+        copy = newest_copy_counter(db_path, dry_reads)  # first: a copy published meanwhile cannot then be newer than the counter
         log = None
         if _attached_log(conn) is not None:
             try:
@@ -1804,7 +1811,7 @@ def lost_changes(
     if db_path.name not in PAIR_DATABASES:
         return None
     log_path = _change_log_path(db_path)
-    copy = _newest_copy_counter(db_path)
+    copy = newest_copy_counter(db_path)
     there = database_file_state(db_path) is DatabaseFile.PRESENT
     options = (lambda path: "") if beside_writers else untouched_uri_options
     source = (

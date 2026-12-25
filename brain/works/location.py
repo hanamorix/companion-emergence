@@ -26,6 +26,7 @@ from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     OpenProfile,
     database_copy_path,
+    database_older_copy_path,
     look_before_connect,
     open_store_connection,
 )
@@ -149,7 +150,7 @@ def _check(conn: sqlite3.Connection, *, has_fts: bool) -> None:
 def _retire(legacy: Path) -> None:
     """Fold the old file's write-ahead log into it, then keep it as ``.migrated`` (or the next free ``.migrated.N``).
 
-    Its hourly copy is renamed with it, and first, so that a retired file is not read as a missing database whose copy is there
+    Its two copies are renamed with it, and first, so that a retired file is not read as a missing database whose copy is there
     (#838 build answer B14)."""
     conn = _open(legacy)
     try:
@@ -165,9 +166,9 @@ def _retire(legacy: Path) -> None:
     while target.exists():
         n += 1
         target = legacy.with_name(f"{legacy.name}{_RETIRED_SUFFIX}.{n}")
-    # The copy, then the database, then any -journal / -wal / -shm left beside it (a -journal only while another handle is in a
+    # The copies, then the database, then any -journal / -wal / -shm left beside it (a -journal only while another handle is in a
     # transaction, and it belongs with the file).
-    moves = [(database_copy_path(legacy), database_copy_path(target))]
+    moves = [(copy_path(legacy), copy_path(target)) for copy_path in (database_copy_path, database_older_copy_path)]
     moves += [
         (legacy.with_name(legacy.name + suffix), target.with_name(target.name + suffix))
         for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES)

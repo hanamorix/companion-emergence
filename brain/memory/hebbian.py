@@ -283,6 +283,11 @@ class HebbianMatrix:
             )
         return cur.rowcount
 
+    def remove_edge(self, a: str, b: str) -> None:
+        """Delete edge (a, b), if it is there."""
+        with self._write():
+            self._conn.execute("DELETE FROM hebbian_edges WHERE memory_a = ? AND memory_b = ?", _canonical(a, b))
+
     def ensure_edge(self, a: str, b: str, weight: float) -> bool:
         """Create edge (a, b) at `weight` only if it does not already exist.
 

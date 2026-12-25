@@ -323,7 +323,7 @@ def _record_unreadable(monkeypatch) -> None:
     def refused(db_path, dry_reads=None):
         raise PermissionError("no right to read the pair record")
 
-    monkeypatch.setattr(sqlite_open, "_newest_copy_counter", refused)
+    monkeypatch.setattr(sqlite_open, "newest_copy_counter", refused)
 
 
 def _log_held_on_windows(monkeypatch) -> None:
