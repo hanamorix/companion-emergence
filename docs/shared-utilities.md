@@ -132,7 +132,8 @@ A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sh
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `OpenProfile` (class) | brain/utils/sqlite_open.py:82 | Settings that differ per store: busy timeout, journal mode and WAL-failure policy, autocommit, read-only, and `record_changes` (change log and compare at open, #838 spec 8.4, 8.6). |
+| `PrivateTextConnection` (class) | brain/utils/sqlite_open.py:153 | The `factory=` of every `sqlite3.connect` in the brain: the error for a text that is not valid UTF-8 leaves the text out. A test holds every call to it, and names the places that set a `text_factory` of their own. |
+| `OpenProfile` (class) | brain/utils/sqlite_open.py:217 | Settings that differ per store: busy timeout, journal mode and WAL-failure policy, autocommit, read-only, and `record_changes` (change log and compare at open, #838 spec 8.4, 8.6). |
 | `PAIR_DATABASES` | brain/utils/sqlite_open.py | `memories.db` and `hebbian.db`: recorded, compared, copied and restored together. |
 | `unrecorded_transaction` | brain/utils/sqlite_open.py | One write transaction with no recording trigger and no change log, for a layout change whose filling is worked out from the rows themselves (#838 spec 8.4, the peak column). |
 | `is_lock_error` | brain/utils/sqlite_open.py | True when a SQLite error says someone else held a database (busy or locked). |

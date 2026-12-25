@@ -438,52 +438,52 @@ GOLDEN: dict[str, dict] = {
         },
     },
     "open:hebbian:file:True": {
-        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
+        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 30.0}}],
         "traces": [
-            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
         ],
         "error": None,
         "end_state": {
             "journal_mode": "wal",
-            "busy_timeout": 5000,
+            "busy_timeout": 30000,
             "foreign_keys": 0,
             "row_factory": "None",
             "isolation_level": "",
         },
     },
     "open:hebbian:file:False": {
-        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
-        "traces": [["PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]],
+        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 30.0}}],
+        "traces": [["PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]],
         "error": None,
         "end_state": {
             "journal_mode": "wal",
-            "busy_timeout": 5000,
+            "busy_timeout": 30000,
             "foreign_keys": 0,
             "row_factory": "None",
             "isolation_level": "",
         },
     },
     "open:hebbian:memory:True": {
-        "connects": [{"args": [":memory:"], "kwargs": {"timeout": 5.0}}],
+        "connects": [{"args": [":memory:"], "kwargs": {"timeout": 30.0}}],
         "traces": [
-            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
         ],
         "error": None,
         "end_state": {
             "journal_mode": "memory",
-            "busy_timeout": 5000,
+            "busy_timeout": 30000,
             "foreign_keys": 0,
             "row_factory": "None",
             "isolation_level": "",
         },
     },
     "open:hebbian:memory:False": {
-        "connects": [{"args": [":memory:"], "kwargs": {"timeout": 5.0}}],
-        "traces": [["PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]],
+        "connects": [{"args": [":memory:"], "kwargs": {"timeout": 30.0}}],
+        "traces": [["PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]],
         "error": None,
         "end_state": {
             "journal_mode": "memory",
-            "busy_timeout": 5000,
+            "busy_timeout": 30000,
             "foreign_keys": 0,
             "row_factory": "None",
             "isolation_level": "",
@@ -588,7 +588,7 @@ GOLDEN: dict[str, dict] = {
         ],
     },
     "notsqlite:hebbian": {
-        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
+        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 30.0}}],
         "traces": [[]],
         "error": [
             "BrainIntegrityError",
@@ -596,7 +596,7 @@ GOLDEN: dict[str, dict] = {
         ],
     },
     "notok:hebbian": {
-        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
+        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 30.0}}],
         "traces": [["PRAGMA main.integrity_check"]],
         "error": [
             "BrainIntegrityError",
@@ -648,14 +648,14 @@ GOLDEN: dict[str, dict] = {
         },
     },
     "walfail:hebbian": {
-        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 5.0}}],
+        "connects": [{"args": ["<TMP>/hebbian.db"], "kwargs": {"timeout": 30.0}}],
         "traces": [
-            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 5000"]
+            ["PRAGMA main.integrity_check", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 30000"]
         ],
         "error": None,
         "end_state": {
             "journal_mode": "delete",
-            "busy_timeout": 5000,
+            "busy_timeout": 30000,
             "foreign_keys": 0,
             "row_factory": "None",
             "isolation_level": "",

@@ -125,7 +125,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, NoReturn
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
 from brain import dev_constants
 from brain.health import integrity_retry
@@ -148,6 +148,27 @@ if TYPE_CHECKING:
     from brain.health.json_io import DryRunReads
 
 logger = logging.getLogger(__name__)
+
+
+class PrivateTextConnection(sqlite3.Connection):
+    """The ``factory=`` of every ``sqlite3.connect`` in the brain (#930, #939).
+
+    For a text that is not valid UTF-8, the driver raises an error that quotes it. That text is a memory, and the error is
+    written to logs, `/health`, tool results and records. Here it is the same error type without the text.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.text_factory = _decode_text
+
+
+def _decode_text(raw: bytes) -> str:
+    try:
+        return str(raw, "utf-8")
+    except UnicodeDecodeError:
+        pass  # raised outside the handler: Python's own error holds the text too, and would be kept as the context
+    del raw  # a traceback that shows local variables would show it
+    raise sqlite3.OperationalError("Could not decode to UTF-8 (text left out)")
 
 
 # The only journal-mode statements this module runs: the profile picks one by name, so no other text reaches the PRAGMA.
@@ -588,7 +609,11 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
         if _database_copies_ok(damage_note.persona_dir_of(live), list(PAIR_DATABASES)):
             return False
     try:
-        with closing(sqlite3.connect(_file_uri(db_path, "rw"), uri=True, timeout=timeout, isolation_level=None)) as conn:
+        with closing(
+            sqlite3.connect(
+                _file_uri(db_path, "rw"), uri=True, timeout=timeout, isolation_level=None, factory=PrivateTextConnection
+            )
+        ) as conn:
             with _write_transaction(conn):
                 if _index_holds_more(conn):
                     return False
@@ -819,7 +844,7 @@ def open_store_connection(
     recording = profile.record_changes and on_disk
 
     def connect() -> sqlite3.Connection:
-        return sqlite3.connect(target, **options)
+        return sqlite3.connect(target, factory=PrivateTextConnection, **options)
 
     path = Path(db_path)
     mends = path if on_disk else None
@@ -1580,7 +1605,11 @@ def lost_changes(db_path: str | Path, held: Callable[[Path, BaseException], bool
     log_path = _change_log_path(db_path)
     copy = _newest_copy_counter(db_path)
     there = database_file_state(db_path) is DatabaseFile.PRESENT
-    source = open_copy_source(db_path, untouched_uri_options(db_path)) if there else sqlite3.connect(":memory:", uri=True)
+    source = (
+        open_copy_source(db_path, untouched_uri_options(db_path))
+        if there
+        else sqlite3.connect(":memory:", uri=True, factory=PrivateTextConnection)
+    )
     with closing(source) as conn:
         log = None
         try:
@@ -1693,7 +1722,11 @@ def clear_change_log(db_path: str | Path, up_to: int) -> None:
     try:
         if stat_path(log_path) is None:
             return
-        with closing(sqlite3.connect(_file_uri(log_path, "rw"), uri=True, timeout=default_profile().busy_timeout_s)) as conn:
+        with closing(
+            sqlite3.connect(
+                _file_uri(log_path, "rw"), uri=True, timeout=default_profile().busy_timeout_s, factory=PrivateTextConnection
+            )
+        ) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
                 return
             _clear_in_slices(conn, log, up_to)
@@ -1785,7 +1818,8 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
             _create_counter(conn)
             conn.execute(f"UPDATE main.{_COUNTER_TABLE} SET seq = ?", (max(last, high),))
     except (KeyError, TypeError, ValueError) as exc:  # a layout or a row that is not what the triggers write
-        raise ReplayImpossibleError(f"the change log cannot be applied: {exc!r}") from exc
+        # not `!r`: a `UnicodeDecodeError` (SQLite's own error text, `DATABASE_FAULTS`) shows the bytes it could not decode there
+        raise ReplayImpossibleError(f"the change log cannot be applied: {type(exc).__name__}: {exc}") from exc
 
 
 def _check_log(log_path: Path, db_path: Path) -> None:
@@ -1902,7 +1936,11 @@ def open_copy_source(db_path: str | Path, uri_options: str = "") -> sqlite3.Conn
     its ``PRAGMA data_version`` is read with no transaction open. No pragma is set (the store's journal mode stays as it is).
     ``uri_options``: more URI parameters (``&name=value``), for a dry run's check, which must leave the side files alone."""
     return sqlite3.connect(
-        _file_uri(db_path, "ro") + uri_options, uri=True, isolation_level=None, timeout=default_profile().busy_timeout_s
+        _file_uri(db_path, "ro") + uri_options,
+        uri=True,
+        isolation_level=None,
+        timeout=default_profile().busy_timeout_s,
+        factory=PrivateTextConnection,
     )
 
 
@@ -1914,7 +1952,9 @@ def check_database_file(
     `open_copy_source`). ``mends``: see `_check_and_mend`."""
 
     def connect() -> sqlite3.Connection:
-        return open_copy_source(path, uri_options) if read_only else sqlite3.connect(str(path))
+        if read_only:
+            return open_copy_source(path, uri_options)
+        return sqlite3.connect(str(path), factory=PrivateTextConnection)
 
     _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends).close()
 
@@ -1933,7 +1973,7 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
     dest = Path(dest)
     if stat_path(dest) is not None:
         raise FileExistsError(errno.EEXIST, "database copy destination exists", str(dest))
-    target = sqlite3.connect(str(dest))
+    target = sqlite3.connect(str(dest), factory=PrivateTextConnection)
     try:
         source.backup(target)
         target.close()
@@ -2112,6 +2152,7 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
     from brain.memory.store import ADDED_COLUMNS, FORMER_COLUMNS, MemoryStore
     from brain.soul.store import SoulStore
     from brain.works import store as works
+    from brain.works.location import WORKS_DB_FILENAME
 
     memories, hebbian = PAIR_DATABASES
     memory = ":memory:"
@@ -2125,7 +2166,7 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
         setups, tables = (HebbianMatrix.layout_setup(memory), _create_counter), ("hebbian_edges",)
     elif name == "crystallizations.db":
         setups, tables = (SoulStore.layout_setup(memory),), ("crystallizations",)
-    elif name == "works.db":
+    elif name == WORKS_DB_FILENAME:
         setups = (lambda conn: conn.executescript(works._SCHEMA_SQL),)
         tables, added = ("works", "works_fts"), {"works": works.ADDED_COLUMNS}
     elif name == dev_constants.KNOWN_NAMES_DB_FILENAME:
@@ -2134,7 +2175,7 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
         setups, added = (KindledLinkStore.layout_setup(memory),), {"peers": ADDED_PEER_COLUMNS}
     else:
         return None
-    with closing(sqlite3.connect(memory)) as conn:
+    with closing(sqlite3.connect(memory, factory=PrivateTextConnection)) as conn:
         for setup in setups:
             setup(conn)
         known = _layout(conn)
@@ -2262,7 +2303,7 @@ def database_holds_no_table(source: Path, workdir: Path) -> bool:
     copy = _fresh_copy(source, workdir)
     try:
         check_database_file(copy, caller="salvage")
-        with closing(sqlite3.connect(copy)) as conn:
+        with closing(sqlite3.connect(copy, factory=PrivateTextConnection)) as conn:
             return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'").fetchone() is None
     except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
         if not _about_the_data(exc):
@@ -2285,7 +2326,7 @@ def _reads_to_the_end(copy: Path) -> bool:
         faults.append(exc)
 
     try:
-        with closing(sqlite3.connect(copy)) as conn:
+        with closing(sqlite3.connect(copy, factory=PrivateTextConnection)) as conn:
             conn.text_factory = decoded_text
             schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
             if not all(isinstance(value, str) for entry in schema for value in entry):
@@ -2342,7 +2383,7 @@ def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] 
 
     try:
         check_database_file(out, caller="salvage")
-        with closing(sqlite3.connect(out)) as conn:
+        with closing(sqlite3.connect(out, factory=PrivateTextConnection)) as conn:
             if not _list_holds_together(conn):
                 return False
             if expected is not None and not _as_the_app_makes_it(_layout(conn), *expected):
@@ -2362,7 +2403,7 @@ def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] 
 def _drop_triggers(path: Path) -> None:
     """Leave the stored triggers out of a salvaged database: the only ones are the memories store's, which its next open makes
     again (``CREATE TRIGGER IF NOT EXISTS`` would leave a damaged one in place)."""
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(sqlite3.connect(path, factory=PrivateTextConnection)) as conn, conn:
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
             conn.execute(f"DROP TRIGGER {_quoted(name)}")
 
@@ -2491,9 +2532,14 @@ def _read_with_python(
     UTF-8 gets replacement characters: as it was, every read of its row would raise. ``damaged`` is the file SQLite's program
     made ``source`` from: its rows go in first (`_read_into`)."""
     try:
-        with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(out)) as dst:
+        with (
+            closing(sqlite3.connect(source, factory=PrivateTextConnection)) as src,
+            closing(sqlite3.connect(out, factory=PrivateTextConnection)) as dst,
+        ):
             src.text_factory = decoded_text
-            with closing(sqlite3.connect(damaged)) if damaged is not None else nullcontext() as first:
+            with (
+                closing(sqlite3.connect(damaged, factory=PrivateTextConnection)) if damaged is not None else nullcontext()
+            ) as first:
                 if first is not None:
                     first.text_factory = decoded_text
                 _read_into(src, dst, hourly=hourly, tally=tally, first=first)
@@ -3099,9 +3145,9 @@ def keep_existing_links(memories: Path, hebbian: Path) -> None:
     from brain.memory.hebbian import MAX_WEIGHT
 
     # Ids are compared as their bytes: a damaged one that is not UTF-8 must not stop the salvage.
-    with closing(sqlite3.connect(memories)) as conn:
+    with closing(sqlite3.connect(memories, factory=PrivateTextConnection)) as conn:
         ids = {row[0] for row in conn.execute("SELECT CAST(id AS BLOB) FROM memories")}
-    with closing(sqlite3.connect(hebbian)) as conn, conn:
+    with closing(sqlite3.connect(hebbian, factory=PrivateTextConnection)) as conn, conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'hebbian_edges'").fetchone() is None:
             return
         conn.create_function("is_memory", 1, ids.__contains__, deterministic=True)
@@ -3119,7 +3165,7 @@ def keep_existing_links(memories: Path, hebbian: Path) -> None:
 
 def salvaged_row_counts(path: Path) -> dict[str, int]:
     """The rows of each table of a salvaged database, without SQLite's, the search indexes' and the change counter."""
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(sqlite3.connect(path, factory=PrivateTextConnection)) as conn:
         schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall()
         virtual = {name: sql for name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
         return {

@@ -40,7 +40,12 @@ from brain.migrator.left_out import ImportStopped, LeftOut, left_out, stops_impo
 from brain.migrator.report import MigrationReport
 from brain.paths import get_persona_dir
 from brain.utils import file_ops
-from brain.utils.sqlite_open import DatabaseFile, database_file_state, untouched_uri_options
+from brain.utils.sqlite_open import (
+    DatabaseFile,
+    PrivateTextConnection,
+    database_file_state,
+    untouched_uri_options,
+)
 
 
 @dataclass(frozen=True)
@@ -84,7 +89,9 @@ def _count_rows(db: Path, table: str) -> int:
     # memdb-single-writer reader exception: only a SELECT COUNT(*) of a SOURCE persona's
     # tables (memories.db among them) for the migrate preflight. It stays outside
     # MemoryStore for now (owner ruling); the scanner is tests/unit/test_memories_db_single_writer.py.
-    conn = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro{untouched_uri_options(db)}", uri=True)
+    conn = sqlite3.connect(
+        f"{db.absolute().as_uri()}?mode=ro{untouched_uri_options(db)}", uri=True, factory=PrivateTextConnection
+    )
     try:
         return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
     finally:
