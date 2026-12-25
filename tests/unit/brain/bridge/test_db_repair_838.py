@@ -104,8 +104,12 @@ def _damage(path: Path) -> None:
     path.write_bytes(GARBAGE)
 
 
-def _write_note(persona: Path, databases: list[str] = PAIR) -> None:
-    damage_note.write_note(persona, list(databases), "test")
+def _write_note(persona: Path, databases: list[str] | str = PAIR) -> None:
+    """A note that names ``databases``; a text is written as it is."""
+    if isinstance(databases, str):
+        (persona / NOTE).write_text(databases, encoding="utf-8")
+    else:
+        damage_note.write_note(persona, list(databases), "test")
 
 
 def _note(persona: Path) -> dict | None:
@@ -460,6 +464,7 @@ def test_a_note_that_no_longer_parses_is_rebuilt_from_the_files(persona, starts,
         _assert_restored(persona)
     else:
         assert _note(persona) is None and not _kept(persona, "memories.db")
+        assert not question_notice.read(persona)["info"]  # the memories are there: nothing to tell
 
 
 def test_a_note_that_cannot_be_read_from_disk_is_kept(persona, starts, _no_real_stop, monkeypatch):
@@ -866,6 +871,10 @@ def _never_had_a_memory_beside_a_lost_one(persona: Path) -> None:
                      id="gone-behind-a-link", marks=pytest.mark.skipif(sys.platform == "win32", reason="makes a link")),
         pytest.param(_never_had_a_memory_beside_a_lost_one, [*PAIR, "works.db"], {"memories.db": "holds no memories"},
                      {"memories.db": "no entries", "hebbian.db": "no entries"}, id="never-had-one-and-the-note-stays"),
+        pytest.param(lambda p: _gone(p, "memories.db"), "{ not json", {"memories.db": "record of damage could not be read"},
+                     {"memories.db": "gone"}, id="note-unreadable"),
+        pytest.param(_never_had_a_memory_beside_a_lost_one, '{"databases": []}', {"memories.db": "could not be read"},
+                     {"memories.db": "no entries", "hebbian.db": "no entries"}, id="note-names-nothing-beside-a-lost-one"),
     ],
 )  # fmt: skip
 def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, noted, told, rows):
@@ -880,24 +889,26 @@ def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, n
     said = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "damage_not_found"}
     assert said.keys() == rows.keys() and all(words in said[name] for name, words in rows.items())
     stays = (_note(persona) or {}).get("databases")
-    assert (stays, len(starts)) == ((["works.db"], 0) if "works.db" in noted and len(noted) > 1 else (None, 1))
+    lost_one_stays = make is _never_had_a_memory_beside_a_lost_one
+    assert (stays, len(starts)) == ((["works.db"], 0) if lost_one_stays else (None, 1))
     for kept in _kept(persona, "*-wal"):
         assert str(kept) in info[kept.name[:-4]] and " until " in info[kept.name[:-4]]
 
 
 @pytest.mark.parametrize(
-    ("module", "name", "exc", "notices"),
+    ("module", "name", "exc", "notices", "noted"),
     [
-        pytest.param(question_notice, "add_info", Killed(), 1, id="killed-before-the-notice"),
-        pytest.param(damage_note, "remove_note", Killed(), 1, id="killed-before-the-note-goes"),
-        pytest.param(question_notice, "add_info", OSError("full"), 0, id="notice-cannot-be-written"),
+        pytest.param(question_notice, "add_info", Killed(), 1, PAIR, id="killed-before-the-notice"),
+        pytest.param(damage_note, "remove_note", Killed(), 1, PAIR, id="killed-before-the-note-goes"),
+        pytest.param(damage_note, "remove_note", Killed(), 1, "{", id="unreadable-and-killed-before-the-note-goes"),
+        pytest.param(question_notice, "add_info", OSError("full"), 0, PAIR, id="notice-cannot-be-written"),
     ],
 )
 def test_the_notice_is_written_once_and_holds_up_no_start(persona, starts, _no_real_stop, monkeypatch, module, name,
-                                                          exc, notices):  # fmt: skip
+                                                          exc, notices, noted):  # fmt: skip
     _gone(persona, "memories.db")
     (persona / dev_constants.DAMAGED_FILES_DIRNAME / "pending.jsonl.2026-01-01T00-00-00Z").mkdir(parents=True)  # no date
-    _write_note(persona)
+    _write_note(persona, noted)
     monkeypatch.setattr(module, name, _fail_nth(getattr(module, name), 1, exc))
     if isinstance(exc, Killed):
         with pytest.raises(Killed):

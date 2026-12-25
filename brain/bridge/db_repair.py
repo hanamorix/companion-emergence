@@ -648,7 +648,7 @@ def _report_no_entries(persona_dir: Path, no_entries: dict[str, str]) -> None:
 
 
 def _tell_of_no_entries(persona_dir: Path, names: list[str]) -> dict[str, str]:
-    """For the databases of ``names``, which passed the look: which are gone or hold no entries, as name to the row's words
+    """For the databases of ``names``, which are not repaired: which are gone or hold no entries, as name to the row's words
     (build answer B61). The window is told of each that is gone, and of a ``memories.db`` without a memory, faded ones counted.
     A ``-wal`` left beside a file that is gone is kept aside first, by the look every open makes; a look that fails fails the
     attempt.
@@ -682,7 +682,8 @@ def _tell_of_no_entries(persona_dir: Path, names: list[str]) -> dict[str, str]:
 def _tell_of_no_file(persona_dir: Path, name: str, missing: bool) -> None:
     """The window's information notice of a database that is gone, or of a ``memories.db`` that holds no memory, with the way to
     put an old file back (build answer B61). It carries the note's time, so a repair that is killed before the note goes writes
-    no second one. A notice that cannot be written is logged: the start goes on.
+    no second one. A notice that cannot be written is logged: the start goes on. With a note that names no database, the words
+    say that the record of damage could not be read (build answer B81).
 
     The words for ``memories.db`` meet those of the older-file notice (:func:`_tell_of_older`): an old file that is older than
     the app's records of the new one is replaced again, as that notice says."""
@@ -690,10 +691,13 @@ def _tell_of_no_file(persona_dir: Path, name: str, missing: bool) -> None:
     memories = name == PAIR_DATABASES[0]
     found_at = damage_note.noted_field(persona_dir, "found_at")
     gone = "there is no such file now, and a new, empty one is made"  # wording: owner, end of build
-    if not memories:
+    now = gone if missing else "the file there now holds no memories"  # wording: owner, end of build
+    if not damage_note.noted_databases(persona_dir):
+        unread = "the app's record of damage could not be read, so it cannot be told what it named"  # wording: owner
+        why = f"{unread}; {now}."
+    elif not memories:
         why = f"{gone}."
     else:
-        now = gone if missing else "the file there now holds no memories"  # wording: owner, end of build
         why = f"this file was named as damaged on {local_display(str(found_at))}; {now}."  # wording: owner, end of build
     why += (  # wording: owner, end of build
         " If somebody moved the old file away, you can put it back: make a copy of it and keep that somewhere else; quit the "
@@ -1042,8 +1046,17 @@ def _noted(persona_dir: Path) -> list[str]:
     """The databases to repair. A note that reads but does not say which is rebuilt by testing the six (spec 8.5); an
     ``OSError`` on reading it is a failed attempt, the note left.
 
-    Not covered by B61 (two faults at once): such a note with a database gone and nothing that shows it names nothing, so it
-    goes with no word of that database."""
+    Such a note is first made anew with no database in it, so that it carries the time of this repair; then, when the pair is
+    not repaired, its two files are looked at as :func:`_tell_of_no_entries` does, so that a repair that finds nothing does not
+    end without a word of a lost ``memories.db`` (build answer B81).
+
+    Accepted edges (P4):
+    - another database that is gone, with nothing that shows it, is named nowhere and goes with no word;
+    - a repair stopped between the look and the note's removal writes the look's rows again, the notice not;
+    - on a full disk the note cannot be made anew, so the app stays off until there is room;
+    - a note that read but named nothing loses the time it had, so the kept folders' days move by this repair's time only;
+    - the pair is not compared with its change log here: an emptied ``memories.db`` whose log is there is told of, and the
+      next open finds it behind the log and restores it, the notice then out of date."""
     try:
         named = damage_note.read_note(persona_dir).get("databases", [])
         names = [name for name in named if name in damage_note.STOPPING_DATABASES]
@@ -1055,9 +1068,15 @@ def _noted(persona_dir: Path) -> list[str]:
         names = []
     if names:
         return names
+    # a note that a repair has already made anew keeps its time: the notice is then written once
+    if damage_note.noted_field(persona_dir, "finder") != "repair":
+        with file_lock(damage_note.note_path(persona_dir)):
+            damage_note.write_note(persona_dir, [], "repair", state="restoring")
     failed = [name for name in sorted(damage_note.STOPPING_DATABASES) if _is_broken(persona_dir / name)]
     if any(name in PAIR_DATABASES for name in failed):
         failed = list(PAIR_DATABASES) + [name for name in failed if name not in PAIR_DATABASES]
+    else:  # before the note names anything, so that a look that fails is made again
+        _report_no_entries(persona_dir, _tell_of_no_entries(persona_dir, list(PAIR_DATABASES)))
     if failed:
         # A temp beside a database says that its swap may be half made, which no look can tell: it counts as begun.
         # Accepted edges (#838 B55, P4; two faults at once): a salvage's half-made swap leaves no such temp, and a note made
