@@ -238,6 +238,14 @@ def fsync_file(path: Path) -> None:
         os.fsync(fh.fileno())
 
 
+@contextlib.contextmanager
+def flushing_handle(path: Path) -> Iterator[Callable[[], None]]:
+    """A function that flushes the data of a file another writer is filling, through one handle held open meanwhile. The
+    handle must close after that writer's: on POSIX, closing any handle of a file drops the process's locks on it."""
+    with open(path, "rb+") as fh:  # writable: Windows flushes no read-only handle
+        yield partial(getattr(os, "fdatasync", os.fsync), fh.fileno())  # Windows and macOS have no fdatasync
+
+
 # Per-writer temp files (#389). Two savers of one path used to share one
 # ``<name>.new`` and one ``<name>.bak1.new``, so one could unlink or replace the
 # other's in-flight temp and the loser raised FileNotFoundError. Every save now

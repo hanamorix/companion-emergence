@@ -204,6 +204,9 @@ WEEKLY_BACKUP_CADENCE_FILE: str = "weekly_backup_cadence.json"
 # The hourly database copy job's cadence file. The compare at open writes it due at once when a change log is missing changes
 # (#838 spec 8.6, `brain.utils.sqlite_open`).
 DB_COPY_CADENCE_FILE: str = "db_copy_cadence.json"
+# How many pages the hourly copy takes in one step, between two of which the new file is flushed and a stop is asked (#838 B91;
+# 1 MiB of 4 KiB pages, the size tried there). Tracked on #645.
+DB_COPY_STEP_PAGES: int = 256
 BACKUP_ZIP_INTERVAL_HOURS: float = 168.0
 # The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
 # A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).

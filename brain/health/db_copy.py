@@ -28,9 +28,13 @@ persona-relative path, so it counts toward the alarm's recurring threshold and d
 B5 Q4). A failed backup or check, and a discarded pair, keep the old copy and record; a publish or record write that fails part way
 can leave the empty record and one new copy.
 
+A reply must not wait for the copy (B91): each database is copied in flushed steps, between two of which the caller's stop is
+asked (``sqlite_open.copy_database``). A stopped copy publishes nothing. The clearing of a change log asks too, between two of
+its slices. A message does not stop the check of a finished copy, the publishing, or the slice that is running.
+
 Accepted edges (#838 step 20, P4):
-- [s20 E1] ``Connection.backup`` retries a locked source without a bound (``sqlite_open``'s module docstring), so a stuck holder
-  stalls the supervisor thread.
+- [B91] the stop is asked before a database is looked at, so a yes before one that would not have been copied (emptied, gone
+  since the walk) still counts as a copy not started: one extra run.
 - [s20 E2] a read-only open cannot roll back a hot journal (``known_names.db``, journal mode DELETE): the copy fails and is
   reported, and the next run after a writer opened the file copies it.
 - [s20 E3] the empty record written before the first publish keeps a half-published pair unnamed, so the repair restores nothing
@@ -63,6 +67,7 @@ from brain.utils.damaged_files import is_skipped_dir_name, relative_to_persona
 from brain.utils.file_ops import replace_file, stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
+    CopyStoppedError,
     DatabaseFile,
     check_database_file,
     clear_change_log,
@@ -108,10 +113,13 @@ def database_files(persona_dir: Path) -> list[Path]:
     return sorted(found)
 
 
-def copy_databases(persona_dir: Path, should_stop: Callable[[], bool] | None = None) -> bool:
+def copy_databases(
+    persona_dir: Path, should_stop: Callable[[], bool] | None = None, stop_clearing: Callable[[], bool] = lambda: False
+) -> bool:
     """Copy every database of the persona folder to its ``.bak1``; False if the pair was discarded because one of the two was
     written while they were being copied (every other database is still copied). After ``should_stop`` turns true no further
-    copy starts. The pair is copied as one when both are there; a lone member is copied like any other and no record is written,
+    copy starts, and one under way with steps left ends at its next step, with nothing of it published. ``stop_clearing`` is the same question for
+    the clearing of the change logs, asked apart because a clearing cut short is no copy cut short. The pair is copied as one when both are there; a lone member is copied like any other and no record is written,
     and when one member is emptied, cannot be looked at or may not replace its copy (:func:`_may_not_copy`), neither is
     copied."""
     stopping = should_stop if should_stop is not None else (lambda: False)
@@ -126,10 +134,10 @@ def copy_databases(persona_dir: Path, should_stop: Callable[[], bool] | None = N
         present = [db for db, state in zip(pair, states, strict=True) if state is DatabaseFile.PRESENT]
         if not any(state in (DatabaseFile.EMPTIED, None) for state in states) and not _may_not_copy(persona_dir, present):
             if present == pair:
-                pair_kept = _copy_pair(persona_dir, pair)
+                pair_kept = _copy_pair(persona_dir, pair, stopping, stop_clearing)
             else:
                 for db in present:
-                    _copy_one(persona_dir, db)
+                    _copy_one(persona_dir, db, stopping)
     for db in databases:
         if db in handled:
             continue
@@ -138,7 +146,7 @@ def copy_databases(persona_dir: Path, should_stop: Callable[[], bool] | None = N
         try:
             with retire_guard(persona_dir, db):
                 if _look(persona_dir, db) is DatabaseFile.PRESENT:
-                    _copy_one(persona_dir, db)
+                    _copy_one(persona_dir, db, stopping)
         except OSError as exc:  # the guard's lock file
             _report(persona_dir, db, exc)
     return pair_kept
@@ -225,14 +233,16 @@ def _report(persona_dir: Path, db: Path, exc: BaseException, *, look_again: bool
     report_io_fault(persona_dir, db, exc, file=relative_to_persona(persona_dir, db).as_posix(), look_again=look_again)
 
 
-def _copy_one(persona_dir: Path, db: Path) -> None:
+def _copy_one(persona_dir: Path, db: Path, stopping: Callable[[], bool]) -> None:
     temp = _temp(db)
     try:
         remove_database_files(temp)
         with closing(open_copy_source(db)) as source:
-            copy_database(source, temp)
+            copy_database(source, temp, stopping)
         _accept_copy(temp, db)
         _publish(temp, db)
+    except CopyStoppedError:
+        pass  # no failure: the old copy stays
     except _FAILURES as exc:
         _report(persona_dir, db, exc)
     finally:
@@ -248,7 +258,9 @@ def _data_version(conn: sqlite3.Connection) -> int:
     return conn.execute("PRAGMA data_version").fetchone()[0]
 
 
-def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
+def _copy_pair(
+    persona_dir: Path, pair: list[Path], stopping: Callable[[], bool], stop_clearing: Callable[[], bool]
+) -> bool:
     """Copy the pair as one unit; False if it was discarded because a commit landed while it was being copied."""
     temps = [_temp(db) for db in pair]
     at = pair[0]  # the database a failure is reported for
@@ -267,7 +279,7 @@ def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
                 for db, source, temp in zip(pair, sources, temps, strict=True):
                     at = db
                     copied_at.append(iso_utc(datetime.now(UTC)))
-                    copy_database(source, temp)
+                    copy_database(source, temp, stopping)
                 for db, source in zip(pair, sources, strict=True):
                     at = db
                     after.append(_data_version(source))
@@ -286,11 +298,13 @@ def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
             _publish(temp, at)
         at = pair[0]
         write_json(record_path, record)  # last
+    except CopyStoppedError:
+        pass  # raised before anything was published: the old pair and record stay
     except _FAILURES as exc:
         _report(persona_dir, at, exc)
     else:  # only when the whole pair is published: up to each copy's own counter, never the live one
         for db in pair:
-            clear_change_log(db, record[db.name]["counter"])
+            clear_change_log(db, record[db.name]["counter"], stop_clearing)
     finally:
         for temp in temps:
             remove_database_files(temp)
