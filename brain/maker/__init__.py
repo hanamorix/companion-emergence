@@ -43,7 +43,7 @@ def run_maker_tick(
 
     try:
         prior = load_charge(persona_dir)
-    except JsonFileError:  # json-io: ok -- #838 B72: the read reported it; the charge waits and nothing is saved
+    except JsonFileError:  # #838 B72: the read reported it; the charge waits and nothing is saved
         return
     soul_now = soul_pending_count(persona_dir)
     soul_delta = max(0, soul_now - prior.prior_soul_count)

@@ -33,7 +33,7 @@ def _imp(mod: str):
 # name -> (relative file, call(pd), mode, what a missing file returns (checked by `==` unless None))
 READERS = {
     "forgetting._load_forgetting_state": (
-        "forgetting_state.json", lambda pd: _imp("brain.forgetting")._load_forgetting_state(pd), "DEFAULT", {}),
+        "forgetting_state.json", lambda pd: _imp("brain.forgetting")._load_forgetting_state(pd), "CONTENT", {}),
     "forgetting._load_migration_grace": (
         "source-manifest.json", lambda pd: _imp("brain.forgetting")._load_migration_grace(pd), "DEFAULT", (None, 0.0)),
     "soul_candidate_repair._load_state": (

@@ -499,7 +499,7 @@ def _change_current_gap(persona_dir: Path, change: Callable[[Gap], None]) -> dic
     except LockTimeoutError as exc:
         logger.warning("reconcile_self_read: %s; nothing was changed", exc)
         return {"error": _busy_text(exc)}
-    except JsonFileError as exc:  # json-io: ok -- #838 B72: the state cannot be read; nothing was changed
+    except JsonFileError as exc:  # #838 B72: the state cannot be read; nothing was changed
         return _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
     return None
 

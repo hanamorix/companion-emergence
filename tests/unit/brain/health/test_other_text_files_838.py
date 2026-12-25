@@ -157,7 +157,7 @@ def test_the_backfill_dry_run_writes_no_row_and_no_notice_for_an_unreadable_curs
 
 @pytest.mark.parametrize("name", ["cursor", "work", "backfill", "marker"])
 def test_an_io_fault_is_not_taken_for_damage(persona: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    """The session cursor and a page raise it; the backfill and the archive marker read it as none, as they did."""
+    """The session cursor, a page and the archive marker raise it; the backfill reads it as none, as it did."""
     if name == "work":
         path = _saved_page(persona, "words")
         read = lambda: read_work(WORK_ID, persona_dir=persona)  # noqa: E731
@@ -172,7 +172,7 @@ def test_an_io_fault_is_not_taken_for_damage(persona: Path, monkeypatch: pytest.
         raise PermissionError(errno.EACCES, "locked")
 
     monkeypatch.setattr(json_io, "read_bytes_stat", refuse)
-    if name in ("cursor", "work"):
+    if name in ("cursor", "work", "marker"):
         with pytest.raises(OSError):
             read()
     else:

@@ -243,7 +243,7 @@ def windowed_peak_cleared(persona_dir: Path) -> bool:
     """
     try:
         return _read(persona_dir).data.get(_CLEARED_KEY) is True
-    except OSError:  # json-io: ok -- 2.3: the read reported it
+    except OSError:  # 2.3: the read reported it
         return False
 
 

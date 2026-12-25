@@ -36,7 +36,7 @@ def build_attunement_entries(persona_dir: Path) -> list:
     # --- backfill_complete ---
     try:
         state = read_state_file(persona_dir)
-    except OSError:  # json-io: ok -- 2.3: the read reported it; no line for it
+    except OSError:  # 2.3: the read reported it; no line for it
         state = {}
     # no windows: the state written in the place of a lost one (#838 B73), and no new news
     if state.get("status") == "complete" and state.get("processed_windows"):
