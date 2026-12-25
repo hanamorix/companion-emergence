@@ -11,7 +11,10 @@ import pytest
 
 from brain.bridge.chat import ChatMessage, StreamDone, TextDelta
 from brain.bridge.provider import ClaudeCliProvider
+from brain.engines._interests import InterestSet
 from brain.engines.consolidation import run_consolidation
+from brain.engines.interest_sweep import run_sweep_tick
+from brain.health.vocab_repair import run_vocab_repair
 from brain.ingest.buffer import ingest_turn
 from brain.ingest.pipeline import extract_session_snapshot
 from brain.initiate.draft import append_draft_fragment, compose_draft_fragment
@@ -24,6 +27,14 @@ from brain.soul.review import review_pending_candidates
 from brain.soul.store import SoulStore
 from tests.bridge.test_provider_builtin_tool_audit import _stream
 from tests.kindled_link.test_relationship_reflection import _P, NOW, _Grant
+from tests.unit.brain.engines.test_research import (
+    DEFAULT_INTERESTS_PATH,
+    ScriptedProvider,
+    _build_engine,
+    _interest_dict,
+    _write_interests,
+)
+from tests.unit.brain.health.test_vocab_repair import _stub_entry, _write_vocab
 from tests.unit.brain.soul.test_review import _make_candidate, _write_candidates
 
 HALF = "\ud83d"
@@ -120,3 +131,38 @@ def test_a_look_back_on_a_peer(tmp_path: Path, store: MemoryStore) -> None:
     )
     assert _shown(*get_relationship_state(links, "kid_a").affinity_tags) == ["sea ?"]
     assert ["We spoke of the sea ?" in m.content for m in store.list_active()] == [True]
+
+
+def test_an_interest_she_is_offered(tmp_path: Path, store: MemoryStore) -> None:
+    path = tmp_path / "interests.json"
+    _write_interests(path, [_interest_dict(topic="tides", related_keywords=["tides"])])
+    answer = {"new": [{"topic": "sea glass", "keywords": [f"sea {HALF}", "glass"], "why": "w"}], "retire": []}
+    swept = run_sweep_tick(
+        store=store, provider=_says(answer), interests_path=path, default_interests_path=DEFAULT_INTERESTS_PATH, now=NOW)
+    assert swept == {"spawned": 1, "retired": 0, "error": None}
+    glass = next(i for i in InterestSet.load(path, default_path=DEFAULT_INTERESTS_PATH).interests if i.topic == "sea glass")
+    assert _shown(*glass.related_keywords) == ["sea ?", "glass"]
+
+
+def test_an_interest_saved_with_it_earlier_does_not_stop_her_research(tmp_path: Path, store: MemoryStore) -> None:
+    broken = _interest_dict(id="i2", topic=f"sea {HALF}", related_keywords=[f"sea {HALF}"])
+    bare = _interest_dict(id="i3", topic=HALF, related_keywords=[])
+    _write_interests(tmp_path / "interests.json", [_interest_dict(), broken, bare])
+    reply = ScriptedProvider(['{"choice": "i1", "why": "w"}', "Notes on the sea."])
+    result = _build_engine(tmp_path, store, provider=reply).run_tick(trigger="manual", days_since_human_override=5.0)
+    assert result.fired is not None and result.fired.interest_id == "i1"
+
+
+def test_a_first_interest_from_her_voice(tmp_path: Path, store: MemoryStore) -> None:
+    _write_interests(tmp_path / "interests.json", [])
+    (tmp_path / "voice.md").write_text("I love the sea.", encoding="utf-8")
+    _build_engine(tmp_path, store, provider=_says([f"sea {HALF}"]))._seed_interests_from_voice()
+    found = InterestSet.load(tmp_path / "interests.json", default_path=DEFAULT_INTERESTS_PATH).interests
+    assert _shown(*(i.topic for i in found)) == ["sea ?"]
+
+
+def test_the_description_of_a_feeling(tmp_path: Path, store: MemoryStore) -> None:
+    vocabulary = _write_vocab(tmp_path, [_stub_entry("emergence")])
+    run_vocab_repair(tmp_path, store=store, provider=_says({"emergence": f"like the sea {HALF}"}))
+    entry = json.loads(vocabulary.read_text(encoding="utf-8"))["emotions"][0]
+    assert _shown(entry["description"]) == ["like the sea ?"]

@@ -7,7 +7,6 @@ cadence (supervisor) + throttle (background_slot).
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +14,7 @@ from pathlib import Path
 from brain import prompt_strings
 from brain.engines._interests import InterestSet, interests_lock, spawn_interest
 from brain.health.parse_failures import record_parse_failure
-from brain.utils.llm_output import extract_json_object
+from brain.utils.llm_output import extract_json_object, loads_whole
 from brain.utils.memory import list_conversation_memories
 
 logger = logging.getLogger(__name__)
@@ -71,7 +70,7 @@ def run_sweep_tick(
         prompt = seg[0] + listing + seg[1] + _lived_sample(store) + seg[2]
         raw = provider.generate(prompt, system=_SYSTEM)
         try:
-            data = json.loads(extract_json_object(raw))
+            data = loads_whole(extract_json_object(raw))
             if not isinstance(data, dict):
                 raise ValueError(f"expected a JSON object, got {type(data).__name__}")
         except ValueError as exc:
