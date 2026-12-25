@@ -22,6 +22,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -2275,6 +2276,8 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
     with closing(HebbianMatrix(persona / "hebbian.db")) as matrix:
         for one, other in every:
             matrix.strengthen(one, other, delta=0.5)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as matrix:
+        matrix.strengthen("b", "gone", delta=0.5)  # no such memory
     forgotten = {"memory_id": "m50", "forgotten_at_iso": "2026-03-01T00:00:00+00:00"}
     (persona / "forgotten_memories.jsonl").write_text(json.dumps(forgotten) + "\n", encoding="utf-8")
     _new_process()
@@ -2288,6 +2291,7 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
     if confirmed:  # a deleted block: its rows stand on free pages, where no index lists them
         _delete_a_block(path)
         kept = {i for (i,) in _query(path, ids)}
+        _zero(persona / "hebbian.db", "hebbian_edges")  # its key index puts every link back, the one without a memory too
     else:  # the key index is damaged too
         _zero(path, "sqlite_autoindex_memories_1")
     _zero(path, "memories")
@@ -2319,6 +2323,36 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
     else:
         assert {"a", "m80", "m90"} <= got <= before | {"new"} and ("new" in got) is copy
         assert links_in == (every if copy else every - {("a", "m50")})
+
+
+@_HAS_PROGRAM
+@pytest.mark.parametrize(
+    ("code", "confirmed", "state"),
+    [(sqlite3.SQLITE_ERROR, True, None), (sqlite3.SQLITE_IOERR, True, "failed"),
+     (sqlite3.SQLITE_ERROR, False, "cannot_be_read_or_fixed")],
+    ids=["content-fault", "disk-fault", "nothing-confirmed"],
+)  # fmt: skip
+def test_a_fault_while_the_offer_is_prepared(persona, starts, _no_real_stop, monkeypatch, code, confirmed, state):
+    _use(monkeypatch, "program")
+    path = _many(persona)
+    HebbianMatrix(persona / "hebbian.db").close()
+    _new_process()
+    if confirmed:
+        _delete_a_block(path)
+    else:
+        _zero(path, "sqlite_autoindex_memories_1")
+    _zero(path, "memories")
+    _write_note(persona)
+    fault = sqlite3.OperationalError("no such table: lost_and_found")
+    fault.sqlite_errorcode = code
+    monkeypatch.setattr(db_repair, "put_unconfirmed", Mock(side_effect=fault))
+
+    with contextlib.suppress(Killed):  # a failed attempt is tried again for ever
+        db_repair.run_repair(persona, sleep=_user(*[lambda: _press(persona, "yes", 1)] * (state is None)))
+
+    note = _note(persona)
+    assert (note and note["state"]) == state
+    assert state is not None or "could not be prepared" in (persona / dev_constants.HEARTBEAT_LOG_NAME).read_text()
 
 
 @_HAS_PROGRAM
@@ -2368,16 +2402,21 @@ def test_only_rows_that_look_like_memories_are_offered(tmp_path, spoil, offered)
     del row["rowid"]
     full = list(row.values())
     older = full[: len(full) - len(sqlite_open._app_layouts("memories.db")[1]["memories"]) + 13]
-    values = [full, older, [None, *full[1:]], [*full[:6], "abc", *full[7:]], full[:12], [*full, "extra"]]
+    values = [full, older, [None, *full[1:]], [*full[:6], "abc", *full[7:]], full[:12], [*full, "extra"], full, full]
     wide = len(full) + 1
     recovered, out = tmp_path / "recovered", tmp_path / "out"
     shutil.copyfile(path, out)
-    with closing(sqlite3.connect(recovered)) as conn, conn:
-        conn.execute(f"CREATE TABLE lost_and_found(rootpgno, pgno, nfield, id, {', '.join(f'c{n}' for n in range(wide))})")
-        for number, found in enumerate(values, 1):
-            marks = ", ".join("?" * (4 + wide))
-            padded = [*found, *[None] * (wide - len(found))]
-            conn.execute(f"INSERT INTO lost_and_found VALUES ({marks})", (0, 2, len(found), 50 + number, *padded))
+    table = f"CREATE TABLE lost_and_found(rootpgno, pgno, nfield, id, {', '.join(f'c{n}' for n in range(wide))})"
+    for made in (recovered, out):  # the program's file, and the new file with its copy of the table
+        with closing(sqlite3.connect(made)) as conn, conn:
+            conn.execute(table)
+            for number, found in enumerate(values, 1):
+                marks = ", ".join("?" * (4 + wide))
+                padded = [*found, *[None] * (wide - len(found))]
+                conn.execute(f"INSERT INTO lost_and_found VALUES ({marks})", (0, 2, len(found), 50 + number, *padded))
+    # a text that is not UTF-8, which the copy step writes into the new file as ordinary text
+    _run(recovered, "UPDATE lost_and_found SET c1 = CAST(X'ff' AS TEXT) WHERE rowid = 7")
+    _run(out, "DELETE FROM lost_and_found WHERE rowid = 8")  # placed: taken from the new file's table
     expected = sqlite_open._expected_layout(path)
     if spoil == "tables":
         expected = ({**expected[0], "gone": {}}, expected[1])
@@ -2386,6 +2425,7 @@ def test_only_rows_that_look_like_memories_are_offered(tmp_path, spoil, offered)
     offer: list = []
 
     with closing(sqlite3.connect(recovered)) as src, closing(sqlite3.connect(out)) as dst:
+        src.text_factory = sqlite_open.decoded_text
         with closing(sqlite3.connect(path)) as first:
             hourly, tally = sqlite_open.CopyRows(tmp_path / "no-copy"), sqlite_open.RowTally.new()
             sqlite_open._place_listed(src, dst, first, ["memories"], expected, hourly=hourly, tally=tally, offer=offer)

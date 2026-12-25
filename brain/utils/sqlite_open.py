@@ -2466,7 +2466,8 @@ def move_database_aside(
 # - SQLite's program reads freed pages too, so rows that were deleted can come back, into their table or ``lost_and_found``:
 #   the line the user is asked with says so;
 # - of the rows the program could not place, those a key index of their table lists go back (`_place_listed`, #838 B87), and
-#   the user is asked about the others that look like memories or links (B87Q). The rest stay in ``lost_and_found``: rows of
+#   the user is asked about the others that look like memories or links (B87Q; not when preparing that question meets an error
+#   of the content, which gets a report row). The rest stay in ``lost_and_found``: rows of
 #   tables with no key index, rows no index confirms in the other databases and in tables that hold no memory or link, of two
 #   differing rows for one memory or link those that the list of free pages does not decide between (`choose_unconfirmed`),
 #   and every case where Python's reading is the one used, which finds no such rows (issue 973).
@@ -3549,8 +3550,12 @@ def _collect_unconfirmed(
     offer: list[Unconfirmed],
 ) -> None:
     """Add to ``offer`` each row of the program's table ``made`` that looks like a memory or a link (#838 B87Q): as many values
-    as the table has columns, or an older layout of it, and none of them damaged. Rows that were placed are among them; their
-    key is held, and `choose_unconfirmed` leaves them out."""
+    as the table has columns, or an older layout of it, and none of them damaged. Only rows that still stand in ``dst``'s own
+    copy of the table: a placed row was taken from it (and the table with its last row), whatever becomes of the row later.
+    The values are ``src``'s, where a text that is not UTF-8 still shows as damaged."""
+    if dst.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (made,)).fetchone() is None:
+        return
+    unplaced = {number for (number,) in dst.execute(f"SELECT rowid FROM {_quoted(made)}")}  # noqa: S608
     for table, database in _OFFERED.items():
         if table not in tables:
             continue
@@ -3558,7 +3563,7 @@ def _collect_unconfirmed(
         least = len(_app_layouts(database)[0][table])  # as first made: without the columns that the store adds
         info = column_info(dst, table)
         for own_number, _, page, count, number, *values in src.execute(f"SELECT rowid, * FROM {_quoted(made)}"):  # noqa: S608
-            if number is None or not least <= count <= len(columns):
+            if own_number not in unplaced or number is None or not least <= count <= len(columns):
                 continue
             row = dict(zip(columns[:count], values[:count], strict=True))
             if not any(_damaged(table, column, info[column], value) for column, value in row.items()):
