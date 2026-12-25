@@ -1471,7 +1471,8 @@ class MemoryStore:
         A failed write is rolled back when this call opened the transaction it ran in (a transaction the caller already
         had open is left as it was), so a failure does not leave one open for the next writer. A write that fails as over a
         damaged search index is the exception: any open transaction is rolled back, the index is checked and mended
-        (`_mend_search_index`), and when that leaves no damage unmended the memory is written once more.
+        (`_mend_search_index`), and when that leaves no damage unmended the memory is written once more. A caller's earlier
+        writes in that transaction are then lost although this call succeeds, so no caller holds one across it.
 
         After the commit, when `fold` is true, the emotion engine is told (`on_memory_committed`): the hook applies the
         memory's own emotions to the engine's state under its lock (a commit is never queued) and never raises into this call. `fold=False` is for a write that is not new

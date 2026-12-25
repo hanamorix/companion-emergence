@@ -340,7 +340,8 @@ class WorksStore:
         - an index whose module name is damaged, or whose name (or an own table's) changed letter case in its statement, cannot
           be dropped: the mend fails and is reported;
         - a repair that finishes between this save's connect and the check here would leave the second save in the file kept
-          aside (a repair first ends every other process, so this takes a repair that could not)."""
+          aside (a repair first ends every process it knows of, so this takes one it does not, such as a command whose run
+          record could not be written)."""
         return check_as_at_a_first_open(self._path, "WorksStore") and check_and_mend_search_index(conn, self._path)
 
     def delete(self, work_id: str) -> None:
