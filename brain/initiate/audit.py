@@ -209,13 +209,10 @@ def read_recent_d_calls(
     for rec in iter_jsonl(path, recover=Recovery.RAISE):
         try:
             row = DCallRow.from_dict(rec)
-        except KeyError:
+            recent = datetime.fromisoformat(row.ts) >= cutoff
+        except (KeyError, TypeError, ValueError):  # a damaged row, or a time without a zone
             continue
-        try:
-            row_ts = datetime.fromisoformat(row.ts)
-        except ValueError:
-            continue
-        if row_ts >= cutoff:
+        if recent:
             yield row
 
 
@@ -258,9 +255,10 @@ def run_calibration_closer_tick(
     for call in read_recent_d_calls(persona_dir, window_hours=24 * 90, now=now):
         at = datetime.fromisoformat(call.ts)
         for d in call.decisions:
-            if d.get("candidate_id"):
-                decided[d["candidate_id"]] = (at, call, d)
-                came_up.setdefault((d.get("source"), d.get("source_id")), []).append(at)
+            if all(isinstance(d.get(key), str) for key in ("candidate_id", "source", "source_id")):
+                came_up.setdefault((d["source"], d["source_id"]), []).append(at)
+                if d.get("decision"):
+                    decided[d["candidate_id"]] = (at, call, d)
     seen_ids = {r.candidate_id for r in read_recent_calibration_rows(persona_dir, limit=sys.maxsize)}
     decided = {cid: v for cid, v in decided.items() if cid not in seen_ids}
     if not decided:

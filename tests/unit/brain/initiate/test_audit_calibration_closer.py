@@ -115,6 +115,64 @@ def test_an_impulse_still_waiting_counts_as_come_up_again(tmp_path: Path, tick: 
     assert [r.filtered_recurred for r in _closed(tmp_path)] == [True]
 
 
+@pytest.mark.parametrize("answer", [{"raw": "not json"}, {}], ids=["unreadable", "none for it"])
+def test_an_impulse_that_came_up_again_without_a_decision_counts_as_come_up_again(
+    tmp_path: Path, tick: Tick, answer: dict
+) -> None:
+    held = _emit(tmp_path, "d1")
+    tick((1, "filter"))
+    again = _NOW + timedelta(hours=12)
+    _emit(tmp_path, "d1", again)
+    for i in range(3):  # an unreadable answer is tried three times before the candidate goes through
+        tick(at=again + timedelta(minutes=15 * i), decision="hold", **answer)
+    assert read_candidates(tmp_path) == []
+    tick(at=_NOW + timedelta(hours=61))
+    assert [(r.candidate_id, r.filtered_recurred) for r in _closed(tmp_path)] == [(held, True)]
+
+
+def test_another_source_with_the_same_id_is_not_the_same_impulse(tmp_path: Path, tick: Tick) -> None:
+    _emit(tmp_path, "d1")
+    tick((1, "filter"))
+    emit_initiate_candidate(
+        tmp_path, kind="message", source="reflex_firing", source_id="d1", semantic_context=SemanticContext(),
+        now=_NOW + timedelta(hours=12),
+    )
+    run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(hours=49))
+    assert [r.filtered_recurred for r in _closed(tmp_path)] == [False]
+
+
+def test_an_answer_weeks_later_counts(tmp_path: Path, tick: Tick) -> None:
+    _emit(tmp_path, "d1")
+    tick((1, "promote"))
+    _answer(tmp_path, "replied_explicit", _NOW + timedelta(minutes=5))
+    run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(days=30))
+    assert [r.promoted_to_state for r in _closed(tmp_path)] == ["replied_explicit"]
+
+
+def test_the_last_decision_for_a_candidate_counts(tmp_path: Path, tick: Tick) -> None:
+    """One that stays queued because a chat began is decided on again."""
+    _emit(tmp_path, "d1")
+    tick((1, "promote"))
+    log = tmp_path / "initiate_d_calls.jsonl"
+    row = json.loads(log.read_text(encoding="utf-8"))
+    later = {**row, "ts": (_NOW + timedelta(hours=1)).isoformat()}
+    later["decisions"] = [{**row["decisions"][0], "decision": "filter"}]
+    log.write_text("".join(json.dumps(r) + "\n" for r in (row, later)), encoding="utf-8")
+    run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(hours=60))
+    assert [r.decision for r in _closed(tmp_path)] == ["filter"]
+
+
+def test_no_decision_is_counted_twice_however_many_there_are(tmp_path: Path, tick: Tick) -> None:
+    for i in range(24):
+        _emit(tmp_path, f"d{i}")
+    for i in range(8):
+        tick(*((n, "filter") for n in (1, 2, 3)), at=_NOW + timedelta(minutes=i))
+    assert read_candidates(tmp_path) == []
+    for hours in (49, 50):
+        run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(hours=hours))
+    assert len(list(read_recent_calibration_rows(tmp_path, limit=100))) == 24
+
+
 def test_an_impulse_held_back_before_a_week_away_still_counts(tmp_path: Path, tick: Tick) -> None:
     _emit(tmp_path, "d1")
     tick((1, "filter"))
@@ -126,7 +184,7 @@ def test_only_the_decisions_that_were_followed_are_recorded(tmp_path: Path, tick
     first, second = _emit(tmp_path, "d1"), _emit(tmp_path, "d2")
     tick((1, "filter"), (1, "promote"), (7, "filter"), decision="hold")  # a repeat, a number that is not there, none for d2
     (call,) = read_recent_d_calls(tmp_path, window_hours=1, now=_NOW)
-    assert [(d["candidate_id"], d["decision"]) for d in call.decisions] == [(first, "filter")]
+    assert [(d["candidate_id"], d["decision"]) for d in call.decisions] == [(first, "filter"), (second, None)]
     assert [r.candidate_id for r in read_recent_audit(tmp_path, window_hours=1, now=_NOW)] == [second]
 
 
@@ -136,7 +194,9 @@ def test_a_row_from_before_this_and_a_damaged_one_are_read(tmp_path: Path, tick:
     log = tmp_path / "initiate_d_calls.jsonl"
     row = json.loads(log.read_text(encoding="utf-8"))
     old = {k: v for k, v in row.items() if k != "decisions"}
+    odd = [{"ts": None}, {"ts": "2026-11-28T10:00:00"}, {"decisions": [{"candidate_id": ["x"], "decision": "filter"}]}]
     lines = [old, {**row, "decisions": 5}, {**row, "decisions": [None, {"decision": "filter"}]}, row]
+    lines += [{**row, **o} for o in odd]
     log.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
     tick(at=_NOW + timedelta(hours=49))
     assert len(_closed(tmp_path)) == 1
@@ -162,3 +222,16 @@ def test_a_waiting_impulse_with_a_damaged_time_stops_nothing(tmp_path: Path, tic
     queue.write_text(json.dumps({**json.loads(queue.read_text(encoding="utf-8")), "ts": "soon"}) + "\n", encoding="utf-8")
     run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(hours=49))
     assert len(_closed(tmp_path)) == 1
+
+
+def test_a_track_record_that_cannot_be_kept_stops_no_message(
+    tmp_path: Path, tick: Tick, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("brain.initiate.review.run_calibration_closer_tick", fail)
+    _emit(tmp_path, "d1")
+    tick((1, "promote"))
+    assert read_candidates(tmp_path) == []
+    assert "track record" in caplog.text

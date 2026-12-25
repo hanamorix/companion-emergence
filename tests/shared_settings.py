@@ -150,7 +150,6 @@ MODEL_LITERAL_ALLOW: tuple[tuple[str, str, str], ...] = (
     ("initiate/adaptive.py", "sonnet", "literal_subscript"),
     ("initiate/d_call_schema.py", "haiku", "literal_subscript"),
     ("initiate/d_call_schema.py", "sonnet", "literal_subscript"),
-    ("initiate/audit.py", "haiku", "dget_default"),
     ("initiate/reflection.py", "haiku", "label_keyword"),
     ("initiate/reflection.py", "sonnet", "label_keyword"),
     ("initiate/reflection.py", "haiku", "label_param_default"),

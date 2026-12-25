@@ -397,7 +397,10 @@ def run_initiate_review_tick(
     processing does not block the others.
     """
     now = now or datetime.now(UTC)
-    run_calibration_closer_tick(persona_dir, now=now)
+    try:
+        run_calibration_closer_tick(persona_dir, now=now)
+    except Exception:
+        logger.exception("initiate review tick: could not bring the gate's track record up to date")
     run_resonance_tick(persona_dir, now=now, is_rest_state=is_rest_state)
     candidates = read_candidates(persona_dir)[:cap_per_tick]
 
@@ -492,17 +495,18 @@ def run_initiate_review_tick(
                 )
             else:
                 decided[candidates[d.candidate_index - 1].candidate_id] = d
+        # A candidate without a decision is recorded too (`decision` null): its impulse did come up.
         dcall.decisions = [
             {
                 "candidate_id": c.candidate_id,
                 "source": c.source,
                 "source_id": c.source_id,
-                "decision": decided[c.candidate_id].decision,
-                "confidence": decided[c.candidate_id].confidence,
-                "reason": decided[c.candidate_id].reason,
+                "decision": d.decision if d else None,
+                "confidence": d.confidence if d else None,
+                "reason": d.reason if d else None,
             }
             for c in candidates
-            if c.candidate_id in decided
+            for d in (decided.get(c.candidate_id),)
         ]
         append_d_call_row(persona_dir, dcall)
 
