@@ -2278,9 +2278,9 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
     _run(path, "UPDATE memories SET content = '' WHERE id = 'm90'")
     ids = "SELECT id FROM memories"
     before = {i for (i,) in _query(path, ids)}
-    if copy:  # that the restore cannot use: there is no record of the pair
+    if copy:  # that the restore cannot use
         _copies(persona)
-        (persona / dev_constants.DB_PAIR_RECORD_FILENAME).unlink()
+        _edit_record(persona, "counter", "memories.db")
         _run(path, "UPDATE memories SET id = 'new', content = 'after the copy' WHERE id = 'm200'")
     if confirmed:  # a deleted block: its rows stand on free pages, where no index lists them
         _delete_a_block(path)
