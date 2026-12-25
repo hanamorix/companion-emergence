@@ -104,6 +104,27 @@ def test_a_state_that_cannot_be_read_does_not_count_the_history_again(tmp_path: 
     assert build_attunement_entries(persona) == []
 
 
+def test_with_the_patterns_unreadable_too_the_state_waits_and_the_history_is_learned_again(tmp_path: Path, monkeypatch):
+    """#838 B73: the state is left while it cannot be told what was learned; once the patterns are moved aside (no backup)
+    nothing is learned, so the state goes too and a backfill is due."""
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    persona = tmp_path / "personas" / "bob"
+    (persona / "attunement").mkdir(parents=True)
+    _seed_buffer(persona, n_turns=15)
+    locked = Locked(monkeypatch)
+    paths = [persona / "attunement" / name for name in ("backfill_state.json", "learned_patterns.jsonl")]
+    for path in paths:
+        path.write_text("{}\n")
+        locked.lock(path)
+        question_notice.note(path)
+
+    run_unreadable_pass(persona)
+    assert [path.exists() for path in paths] == [True, False]
+    run_unreadable_pass(persona)
+
+    assert not paths[0].exists() and should_run_backfill(persona) is True
+
+
 def test_triggers_when_prior_state_is_corrupt(tmp_path: Path):
     _seed_buffer(tmp_path, n_turns=15)
     (tmp_path / "attunement").mkdir(parents=True, exist_ok=True)

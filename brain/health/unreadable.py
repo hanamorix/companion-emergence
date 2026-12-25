@@ -1010,13 +1010,15 @@ def _backfill_done(persona_dir: Path, mode: int) -> tuple[bytes, AnomalyAction, 
     pass does not count what was learned a second time. None when nothing was learned yet: then the file is moved aside like any
     other and the backfill starts anew.
 
+    While the learned patterns cannot be read either it cannot be told: the read raises, so the state stays where it is until a
+    later pass, by which the patterns have been restored or moved aside.
+
     Accepted edges (#838 B73, P4): an unfinished pass is not gone on with, and a supplementary pass for newer categories does not
-    run; with the learned patterns unreadable at the same time it cannot be told, so the state is written as "done", and patterns
-    that are then moved aside (no backup) are not learned from the history again."""
+    run."""
     # at the call: it imports json_io, which imports this module
     from brain.attunement import backfill
 
-    data =backfill.done_state_if_learned(persona_dir)
+    data = backfill.done_state_if_learned(persona_dir)
     return None if data is None else (data, "reset_to_default", mode)
 
 

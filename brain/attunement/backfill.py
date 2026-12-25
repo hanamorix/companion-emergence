@@ -126,19 +126,17 @@ def _state_path(persona_dir: Path) -> Path:
 
 
 def done_state_if_learned(persona_dir: Path) -> bytes | None:
-    """The bytes of a state that says the backfill is done, when patterns have been learned (or cannot be read), else None.
+    """The bytes of a state that says the backfill is done, when patterns have been learned, else None. Raises ``OSError``
+    while the learned patterns cannot be read.
 
     Written by the look at unreadable files in the place of a state that is lost (#838 B73): a pass over the history it already
     covered would count the same evidence again. No windows are recorded, so no feed line comes of it."""
     from brain.attunement.schemas import BackfillState
     from brain.attunement.store import read_learned_patterns
 
-    try:
-        if not read_learned_patterns(persona_dir):
-            return None
-    except OSError:  # json-io: ok -- #838 B73: it cannot be told; the read noted the file, and nothing is counted twice
-        pass
-    state = BackfillState(
+    if not read_learned_patterns(persona_dir):
+        return None
+    state =BackfillState(
         started_at=_now_iso_str(_datetime.now(UTC)),
         total_windows=0,
         sampled_windows=0,
