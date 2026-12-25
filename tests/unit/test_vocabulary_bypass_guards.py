@@ -103,11 +103,17 @@ def literal_sites(trees: Mapping[str, ast.Module], defining: frozenset[str]) -> 
     for rel, tree in trees.items():
         if rel in defining:
             continue
-        docs = _docstring_nodes(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
-                if _NAME_TOKEN.search(node.value) and not any(c.isspace() for c in node.value):
-                    hits.append((rel, node.lineno))
+        named = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _NAME_TOKEN.search(node.value)
+            and not any(c.isspace() for c in node.value)
+        ]
+        if named:  # the docstrings are looked for only here: a second walk of every file is over the CPU budget
+            docs = _docstring_nodes(tree)
+            hits.extend((rel, node.lineno) for node in named if id(node) not in docs)
     return hits
 
 
