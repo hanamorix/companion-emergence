@@ -82,7 +82,8 @@ def _outcome(read, path: Path, **kw) -> object:
     try:
         return read(path, **kw).data
     except OSError as exc:
-        return (type(exc).__name__, str(exc).replace(str(path.parent), "<folder>"))
+        folder = str(path.parent)  # the system's own words quote it, on Windows with each backslash doubled
+        return (type(exc).__name__, str(exc).replace(folder, "<folder>").replace(repr(folder)[1:-1], "<folder>"))
 
 
 @pytest.mark.large_grid(reason="B70: each policy takes its own way for a missing file and for an unreadable one", ids=16)

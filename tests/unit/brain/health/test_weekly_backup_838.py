@@ -10,6 +10,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import struct
 import zipfile
@@ -480,7 +481,9 @@ def test_no_flipped_byte_loses_a_member_without_saying_so(persona: Path, monkeyp
     whole = target.read_bytes()
     sha = save_image_bytes(persona, PNG, "image/png").sha
     log = persona / dev_constants.HEARTBEAT_LOG_NAME
-    for offset in range(len(whole)):
+    # Every digit of a member's name takes one path, so of each run of them only the first and the last are flipped.
+    inner = {i for found in re.finditer(rb"[0-9a-f]{64}", whole) for i in range(found.start() + 1, found.end() - 1)}
+    for offset in sorted(set(range(len(whole))) - inner):
         target.write_bytes(whole)
         _flip(target, offset)
         log.unlink(missing_ok=True)

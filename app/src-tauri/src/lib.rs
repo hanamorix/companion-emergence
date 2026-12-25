@@ -3610,7 +3610,7 @@ mod question_notice_tests {
             (notice, None, Some(("question_request_0000000000001.json", answer("close", "i.json"))), &all, vec![]),
             // not an answer: a half-written one, one of another question, an unknown answer
             (notice, None, Some(("question_request_0000000000001.json.tmp-7", answer("yes", "a.json"))), &all, told()),
-            (notice, None, Some(("question_request_0000000000001.json", answer("yes", "a.json").replace("replace", "salvage"))), &all, told()),
+            (notice, None, Some(("question_request_0000000000001.json", answer("yes", "a.json").replace("replace", "perhaps"))), &all, told()),
             (notice, None, Some(("question_request_0000000000001.json", answer("maybe", "a.json"))), &all, told()),
         ];
         for (index, (content, note, waiting, ask, told)) in cases.into_iter().enumerate() {
