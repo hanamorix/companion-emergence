@@ -29,9 +29,9 @@ If you're running the AppImage and update still hangs:
 
 ## The background service will not install from an AppImage
 
-An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. **install systemd supervisor** in the Connection panel refuses for that reason and leaves any installed service as it was. So does `nell service install` when the `nell` it would use is inside that folder. Typed through the AppImage's `nell` terminal shortcut, when `~/.local/bin/nell` is the first `nell` on your PATH, it is not refused: the service then runs the shortcut script (`~/.local/bin/nell`).
+An AppImage runs from a temporary folder (`/tmp/.mount_*`) that disappears when the app closes, so a systemd service pointing into it could not start. So the Connection panel offers no **install systemd supervisor** button in the AppImage; it shows the removal commands below instead. `nell service install` refuses for that reason and leaves any installed service as it was, with or without `--dry-run`, when the `nell` it would use is inside that folder. Typed through the AppImage's `nell` terminal shortcut, when `~/.local/bin/nell` is the first `nell` on your PATH, it is not refused: the service then runs the shortcut script (`~/.local/bin/nell`). Nobody has tested that way yet, on any Linux.
 
-Install the `.deb` package to run the brain as a background service. With the AppImage you do not need the service: with none installed, the app starts the brain itself when you open it.
+On Debian or Ubuntu, install the `.deb` package to run the brain as a background service. Elsewhere, such as on Fedora or Arch, there is no tested background service from the AppImage yet. With the AppImage you do not need the service: with none installed, the app starts the brain itself when you open it.
 
 An earlier version could install a service that points into the temporary folder. **While that service is installed, the app may not be able to start the brain**, because it starts an installed service only through systemd. To check (replace `<persona>` with your companion's name):
 
@@ -47,7 +47,7 @@ rm ~/.config/systemd/user/companion-emergence-<persona>.service
 systemctl --user daemon-reload
 ```
 
-Use these commands rather than `nell service uninstall`, which currently fails on Linux.
+`nell service uninstall --persona <persona>` does the same. It failed on Linux in earlier versions; the commands above work on any version.
 
 ## Where are the logs?
 
@@ -64,8 +64,10 @@ Key files to look at:
 - `<persona>/dreams.log.jsonl` — every dream (offline reflection)
 - `<persona>/soul_audit.jsonl` — soul-review decisions (kept forever)
 - `bridge-<persona>.log` — bridge daemon stdout / stderr (in the log dir above)
-- `cli.log` — the details behind the `WARNING: …` and `ERROR: …` lines a `nell` command prints in a terminal, tracebacks included (in the log dir above). The terminal shows one line per warning. When the file passes 5 MB it is compressed to `cli.log.1.gz`, and three of those are kept. Two things don't go here: what a running bridge logs (that is in `runtime-<persona>.log`) and a command that stopped on an unexpected error (next line)
+- `cli.log` — the details behind the `WARNING: …` and `ERROR: …` lines a `nell` command prints in a terminal, tracebacks included (in the log dir above). The terminal shows one line per warning, and names this file after the first. When the file passes 5 MB it is compressed to `cli.log.1.gz`, and three of those are kept. Two things don't go here: what a running bridge logs (that is in `runtime-<persona>.log`) and a command that stopped on an unexpected error (next line)
 - `cli-crash.log` — the traceback of a `nell` command that stopped on an unexpected error (in the log dir above)
+
+When a memory's text in the database is damaged (not valid UTF-8), SQLite would put that text in its error message. The brain leaves it out: the line reads `Could not decode to UTF-8 (text left out)`, and in a log the traceback shows which read failed. A log written by an older version can still hold such a text, so read it through before you share it. The other logs hold her own words by design (dreams, soul reviews, tool calls).
 
 ## Which build is running, and which one was?
 
