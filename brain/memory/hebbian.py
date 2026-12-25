@@ -24,6 +24,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from brain import dev_constants
 from brain.utils.log_throttle import count_throttled, warn_throttled
 from brain.utils.sqlite_open import (
     database_counter,
@@ -83,11 +84,21 @@ class HebbianMatrix:
         # PRAGMA integrity_check and take a lightweight WAL open (the same
         # parameter MemoryStore has). The open sequence (integrity check, WAL,
         # busy_timeout) is shared: see brain.utils.sqlite_open.
+        # A write here waits as long as one to memories.db (the two are written by the same callers), and so does its
+        # change log, attached to this connection. Opening and reading do not wait for a writer, except a first open
+        # that has to write (the counter, the log's layout, the mend of an index). Accepted (#838 B77W): a tool that
+        # strengthens links in a reply (`add_memory`, `search_memories`) can wait up to 30 s. A search that is slow
+        # already and then waits for a long decay can pass its 45 s, and two long waits after one another, one for
+        # each database, can pass the 60 s after which the Claude program ends the turn. Nothing stored is lost.
         self._conn: sqlite3.Connection = open_store_connection(
             db_path,
             caller="HebbianMatrix",
             integrity_check=integrity_check,
-            profile=replace(default_profile(), record_changes=True),  # every row change is logged (#838 spec 8.4)
+            profile=replace(
+                default_profile(),
+                busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S,
+                record_changes=True,  # every row change is logged (#838 spec 8.4)
+            ),
             setup=self._finish_open,
             dry_reads=dry_reads,  # a `--dry-run` command's collector
         )
