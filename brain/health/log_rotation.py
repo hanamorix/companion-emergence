@@ -220,7 +220,7 @@ def rotate_age_archive_yearly(
     abort on one bad row. Lines without the timestamp field are bucketed
     with the current year (treated as undated → kept in active).
 
-    The active log is rewritten to contain only current-year entries.
+    The active log is rewritten to contain only current-year entries and those ``keep`` holds back.
     Cold-year entries become gzipped archives at
     ``<stem>.<year>.jsonl.gz`` (e.g. ``soul_audit.2024.jsonl.gz``).
 

@@ -78,29 +78,42 @@ def test_a_reply_after_the_rotation_is_recorded_and_the_row_goes_at_the_next_one
     assert row.delivery is not None and row.delivery["current_state"] == "replied_explicit"
 
 
+def _rotated(persona_dir: Path, decision: str, delivery: Any) -> tuple[list[str], list[str]]:
+    """An old row with this decision and delivery and a new one, rotated: the live log and the archive."""
+    append_jsonl(persona_dir / "initiate_audit.jsonl", _row("old", decision, delivery))
+    append_jsonl(persona_dir / "initiate_audit.jsonl", _row("new", "hold", None, ts="2027-01-01T00:30:00+00:00"))
+    _rotate(persona_dir)
+    return _live(persona_dir), [r["audit_id"] for r in read_jsonl(persona_dir / "initiate_audit.2026.jsonl.gz")]
+
+
 @pytest.mark.parametrize(
-    ("decision", "delivery", "stays"),
+    ("decision", "delivery"),
     [
-        ("send_quiet", _states("delivered"), True),
-        ("send_notify", None, True),  # it is sent even when the delivery could not be written
-        ("send_notify", _states("delivered", "unanswered"), True),  # a late reply is still a reply
-        ("send_notify", _states("delivered", "replied_explicit", "read"), False),  # answered, wherever it stands
-        ("send_notify", _states("delivered", "dismissed"), False),
-        ("hold", None, False),
-        ("send_notify", "damaged", False),
-        ("send_notify", {"current_state": ["x"], "state_transitions": [3]}, False),
+        ("send_quiet", _states("delivered")),
+        ("send_notify", None),  # it is sent even when the delivery could not be written
+        ("send_notify", _states("delivered", "unanswered")),  # a late reply is still a reply
     ],
 )
-def test_only_what_was_sent_and_has_no_answer_stays(tmp_path: Path, decision: str, delivery: Any, stays: bool) -> None:
-    log = tmp_path / "initiate_audit.jsonl"
-    append_jsonl(log, _row("old", decision, delivery))
-    append_jsonl(log, _row("new", "hold", None, ts="2027-01-01T00:30:00+00:00"))
-    _rotate(tmp_path)
-    assert _live(tmp_path) == (["old", "new"] if stays else ["new"])
-    archive = tmp_path / "initiate_audit.2026.jsonl.gz"
-    assert [r["audit_id"] for r in (read_jsonl(archive) if archive.exists() else [])] == ([] if stays else ["old"])
+def test_what_was_sent_and_has_no_answer_stays(tmp_path: Path, decision: str, delivery: Any) -> None:
+    assert _rotated(tmp_path, decision, delivery) == (["old", "new"], [])
 
 
+@pytest.mark.no_base_failure(reason="every old row was archived before #935; this holds that these still are")
+@pytest.mark.parametrize(
+    ("decision", "delivery"),
+    [
+        ("send_notify", _states("delivered", "replied_explicit", "read")),  # answered, wherever it stands
+        ("send_notify", _states("delivered", "dismissed")),
+        ("hold", None),
+        ("send_notify", "damaged"),
+        ("send_notify", {"current_state": ["x"], "state_transitions": [3]}),
+    ],
+)
+def test_everything_else_is_archived_as_before(tmp_path: Path, decision: str, delivery: Any) -> None:
+    assert _rotated(tmp_path, decision, delivery) == (["new"], ["old"])
+
+
+@pytest.mark.no_base_failure(reason="the soul log was archived whole before #935; this holds that it still is")
 def test_the_soul_log_is_still_archived_whole(tmp_path: Path) -> None:
     append_jsonl(tmp_path / "soul_audit.jsonl", _row("old", "send_notify", None))
     _rotate(tmp_path)
@@ -114,3 +127,15 @@ def test_a_damaged_row_waits_for_nothing_and_never_stops_the_rotation(damage: di
     whole = _row("ia_1", "send_notify", _states("delivered"))
     assert awaits_answer(whole)
     assert not awaits_answer({**whole, **damage})
+
+
+def test_a_sent_row_that_cannot_be_read_whole_goes_into_the_archive(tmp_path: Path) -> None:
+    """Recording an answer rewrites the live log with the rows it can read, so this one would be lost there."""
+    from brain.initiate.audit import awaits_answer
+
+    row = _row("ia_1", "send_notify", _states("delivered"))
+    del row["subject"]
+    assert not awaits_answer(row)
+    append_jsonl(tmp_path / "initiate_audit.jsonl", row)
+    _rotate(tmp_path)
+    assert read_jsonl(tmp_path / "initiate_audit.2026.jsonl.gz") == [row]
