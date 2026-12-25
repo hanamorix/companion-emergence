@@ -333,6 +333,7 @@ def test_a_damaged_column_the_fix_does_not_touch_does_not_stop_start_up(tmp_path
 
 def test_a_failure_part_way_through_the_updates_rolls_the_earlier_rows_back(tmp_path: Path) -> None:
     persona = _persona(tmp_path, _memory("a", "making", {"pride": 0.2}), _memory("b", "making", {"pride": 0.3}))
+    MemoryStore(persona / "memories.db").close()  # the process's first open drops a trigger on `memories` that is not the app's
     _raw(persona, "CREATE TRIGGER fail_b BEFORE UPDATE ON memories WHEN OLD.id = 'b' BEGIN SELECT RAISE(ABORT, 'refused'); END")
     with pytest.raises(sqlite3.DatabaseError, match="refused"):
         nudge_scale_fix.scale_up_small_feelings(persona)
