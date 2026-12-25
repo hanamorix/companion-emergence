@@ -48,6 +48,7 @@ from brain.initiate.emit import read_candidates, remove_candidate
 from brain.initiate.gates import check_send_allowed
 from brain.initiate.memory import write_initiate_memory
 from brain.initiate.reflection import (
+    DDecision,
     DProviderError,
     DRateLimitError,
     DTimeoutError,
@@ -475,6 +476,34 @@ def run_initiate_review_tick(
             # 3-failure promote-all below is not reached; the cadence retries next tick.
             logger.info("initiate review: D-reflection deferred: %s", exc)
             return
+        # candidate_index is the number the candidate was shown under in D's user message ("[1]", "[2]", ...), counting
+        # from 1 (#841). The first decision for a candidate counts; one candidate gets one outcome.
+        decided: dict[str, DDecision] = {}
+        for d in result.decisions:
+            if not 1 <= d.candidate_index <= len(candidates):
+                logger.warning(
+                    "D returned out-of-range candidate_index=%d (queue len=%d); skipping decision",
+                    d.candidate_index,
+                    len(candidates),
+                )
+            elif candidates[d.candidate_index - 1].candidate_id in decided:
+                logger.warning(
+                    "D returned a second decision for candidate_index=%d; keeping the first", d.candidate_index
+                )
+            else:
+                decided[candidates[d.candidate_index - 1].candidate_id] = d
+        dcall.decisions = [
+            {
+                "candidate_id": c.candidate_id,
+                "source": c.source,
+                "source_id": c.source_id,
+                "decision": decided[c.candidate_id].decision,
+                "confidence": decided[c.candidate_id].confidence,
+                "reason": decided[c.candidate_id].reason,
+            }
+            for c in candidates
+            if c.candidate_id in decided
+        ]
         append_d_call_row(persona_dir, dcall)
 
         if not result.decisions and dcall.failure_type is not None:
@@ -512,8 +541,6 @@ def run_initiate_review_tick(
                 return
             if dcall.failure_type == "rate_limit":
                 # Demote all to draft_space, remove from queue.
-                from brain.initiate.reflection import DDecision
-
                 for c in candidates:
                     synthetic = DDecision(
                         candidate_index=0,
@@ -531,35 +558,13 @@ def run_initiate_review_tick(
                 # Unknown failure type — promote all as safe default.
                 promote_ids = {c.candidate_id for c in candidates}
         else:
-            # Build the set of promoted candidate IDs from D's decisions. candidate_index is the number the
-            # candidate was shown under in D's user message ("[1]", "[2]", ...), counting from 1 (#841).
             promote_ids: set[str] = set()
-            decided_indices: set[int] = set()  # 0-based positions a decision was applied to
-            for d in result.decisions:
-                if not 1 <= d.candidate_index <= len(candidates):
-                    logger.warning(
-                        "D returned out-of-range candidate_index=%d (queue len=%d); skipping decision",
-                        d.candidate_index,
-                        len(candidates),
-                    )
-                    continue
-                idx = d.candidate_index - 1
-                if idx in decided_indices:
-                    # The first decision for a candidate counts; one candidate gets one outcome (#841).
-                    logger.warning(
-                        "D returned a second decision for candidate_index=%d; keeping the first", d.candidate_index
-                    )
-                    continue
-                decided_indices.add(idx)
-                c = candidates[idx]
-                if d.decision == "filter":
+            for c in candidates:
+                d = decided.get(c.candidate_id)
+                if d is not None and d.decision == "filter":
                     demote_to_draft_space(persona_dir, candidate=c, decision=d, now=now)
                     remove_candidate(persona_dir, c.candidate_id)
-                else:
-                    promote_ids.add(c.candidate_id)
-            # Any candidate not covered by a D decision is promoted (safe default).
-            for i, c in enumerate(candidates):
-                if i not in decided_indices:
+                else:  # promoted, or not covered by a D decision (safe default)
                     promote_ids.add(c.candidate_id)
 
         # --- Three-prompt composition loop (promoted candidates only) -------
