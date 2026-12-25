@@ -276,7 +276,7 @@ export interface MessageWaiting {
   timestamp: string;
 }
 
-/** One of `PersonaState.voice_edits_waiting`:the fields its `initiate_delivered` event had. */
+/** One of `PersonaState.voice_edits_waiting`: the fields its `initiate_delivered` event had. */
 export interface VoiceEditWaiting {
   audit_id: string;
   body: string;

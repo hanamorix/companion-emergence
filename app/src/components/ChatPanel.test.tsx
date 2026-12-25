@@ -1203,6 +1203,14 @@ describe("ChatPanel — her messages waiting for an answer (#936)", () => {
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "show_initiate_notification")).toEqual([]);
   });
 
+  it("a message that is added leaves the cards already shown, and what was typed in them", () => {
+    const { rerender } = render(panel([waiting("a")]));
+    fireEvent.change(within(cards()[0]).getByLabelText(/^Reply to Nell$/i), { target: { value: "half a" } });
+    rerender(panel([waiting("a"), waiting("b")]));
+    expect(cards()).toHaveLength(2);
+    expect(within(cards()[0]).getByLabelText(/^Reply to Nell$/i)).toHaveValue("half a");
+  });
+
   it("a card closed here stays closed, although a state read before that still lists it", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
     const { rerender } = render(panel([waiting("a"), waiting("b")]));

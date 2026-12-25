@@ -77,3 +77,20 @@ def test_only_an_answer_or_the_close_button_ends_it(persona: Path, states: list[
         for state in states:
             _say(client, "ia_1", state)
         assert [(w["audit_id"], w["state"]) for w in _waiting(client)] == ([("ia_1", states[-1])] if comes_back else [])
+
+
+def test_half_an_emoji_in_her_words_does_not_break_the_state(persona: Path) -> None:
+    append_jsonl(persona / "initiate_audit.jsonl", _row("ia_1", 2, tone_rendered="hi \ud83d"))
+    edit = _row("ia_2", 1, kind="voice_edit_proposal", tone_rendered="shall I? \ud83d", diff="- a\n+ b", decision="send_notify")
+    append_jsonl(persona / "initiate_audit.jsonl", edit)
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        assert [w["body"] for w in _waiting(client)] == ["hi ?"]
+        assert [w["body"] for w in client.get("/persona/state").json()["voice_edits_waiting"]] == ["shall I? ?"]
+
+
+@pytest.mark.parametrize("damage", [{"tone_rendered": {"x": 1}}, {"tone_rendered": None}, {"audit_id": 7}])
+def test_a_row_whose_text_is_not_text_is_left_out(persona: Path, damage: dict[str, Any]) -> None:
+    append_jsonl(persona / "initiate_audit.jsonl", _row("ia_1", 3))
+    append_jsonl(persona / "initiate_audit.jsonl", {**_row("ia_2", 2), **damage})
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        assert [w["audit_id"] for w in _waiting(client)] == ["ia_1"]
