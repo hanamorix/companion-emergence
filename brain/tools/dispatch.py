@@ -317,7 +317,7 @@ def dispatch(
             arguments = {**arguments, "session_hours": session_hours_float}
         else:
             # Caller didn't provide session_hours — the LLM never knows
-            # the session age and the MCP tool schema doesn't ask. Inject
+            # the session age, and the tool schema says to leave it out. Inject
             # the same live value the UI's /persona/state body block
             # already uses (active-conversation-buffer age), so the
             # brain's self-read matches what the panel shows. Bug

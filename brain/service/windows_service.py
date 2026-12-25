@@ -551,13 +551,26 @@ def start_service(*, persona: str) -> subprocess.CompletedProcess[str]:
     return run_schtasks(["/Run", "/TN", task_name(persona)])
 
 
-def uninstall_service(*, persona: str, keep_xml: bool = False) -> Path:
+def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     """Remove the scheduled task; optionally keep the cached XML."""
     paths = paths_for_persona(persona)
     # #456 (C54): no /End here. The CLI stops a running bridge first through its own request and watcher; /End is only
     # the kill path's step after an ignored hard exit (it would cut in-flight work).
-    run_schtasks(["/Delete", "/TN", paths.task_name, "/F"])
-    if not keep_xml and paths.xml_path.exists():
+    deleted = run_schtasks(["/Delete", "/TN", paths.task_name, "/F"])
+    listing = run_schtasks(["/Query", "/FO", "CSV", "/NH"]) if deleted.returncode != 0 else None
+    # A failed query of one task reads the same whether it is missing or refused (and its text is translated), so
+    # a full list that answers and does not have the task is the best sign that it is gone (#924). Not checked on a real
+    # Windows: whether that list leaves out a task this user may not read.
+    if listing is not None and (
+        run_schtasks(["/Query", "/TN", paths.task_name]).returncode == 0
+        or listing.returncode != 0
+        or f'"\\{paths.task_name}"'.casefold() in (listing.stdout or "").casefold()
+    ):
+        raise WindowsServiceCommandError(
+            f"{_format_schtasks_error('/Delete', deleted)}; the task is still registered, or that could not be "
+            "checked, so nothing was removed"
+        )
+    if not keep_config and paths.xml_path.exists():
         paths.xml_path.unlink()
     return paths.xml_path
 
@@ -591,13 +604,35 @@ def service_status(*, persona: str) -> ServiceStatus:
     )
 
 
+def task_path() -> str:
+    """The PATH the installed task gets (#924). It sets none of its own, so Task Scheduler gives it the logged-on
+    user's: the machine Path, then the user Path, from the registry. Off Windows, this process's PATH."""
+    try:
+        import winreg
+    except ImportError:
+        return os.environ.get("PATH", "")
+    parts: list[str] = []
+    for root, sub_key in (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+    ):
+        try:
+            with winreg.OpenKey(root, sub_key) as key:
+                value = winreg.QueryValueEx(key, "Path")[0]
+        except OSError:  # no such value: an account with no Path of its own
+            continue
+        if isinstance(value, str):  # a registry value can be of any type
+            parts.append(value)
+    return os.pathsep.join(parts)
+
+
 def doctor_checks(
     *,
     persona: str,
     nell_path: str | None = None,
-    env_path: str = DEFAULT_WINDOWS_PATH,
+    env_path: str | None = None,
 ) -> list[DoctorCheck]:
-    """Non-mutating preflight before installing."""
+    """Non-mutating preflight before installing. ``env_path`` is ignored: the task sets no PATH (``task_path``)."""
     import sys as _sys
 
     checks: list[DoctorCheck] = []
@@ -669,7 +704,8 @@ def doctor_checks(
         log_detail = str(exc)
     checks.append(DoctorCheck("log_dir", log_ok, log_detail))
 
-    claude_path = _which_in_path("claude.exe", env_path) or _which_in_path("claude", env_path)
+    search_path = task_path()
+    claude_path = _which_in_path("claude.exe", search_path) or _which_in_path("claude", search_path)
     checks.append(
         DoctorCheck(
             "claude_cli",

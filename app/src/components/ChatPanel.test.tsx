@@ -54,6 +54,7 @@ vi.mock("../expressions", () => ({
 
 import { ChatPanel } from "./ChatPanel";
 import { acceptVoiceEdit, rejectVoiceEdit, fetchActiveSession, fetchChatHistory, newSession, closeSession, snapshotSession, uploadImage } from "../bridge";
+import type { VoiceEditWaiting } from "../bridge";
 import { streamChat } from "../streamChat";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -1166,6 +1167,81 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
       expect(screen.queryByRole("dialog", { name: /voice edit proposal/i })).toBeNull();
     });
     expect(mockedRejectVoiceEdit).toHaveBeenCalledWith("nell", "ve_reject_ok");
+  });
+});
+
+// ── #925: the edits /persona/state says are waiting for an answer ──────────
+describe("ChatPanel — voice edits waiting for an answer (#925)", () => {
+  const waiting = (audit_id: string, over: Partial<VoiceEditWaiting> = {}): VoiceEditWaiting => ({
+    audit_id, body: `why ${audit_id}`, diff: "", old_text: "old line", new_text: "new line", cannot_apply: null, ...over,
+  });
+  const dialogs = () => screen.queryAllByRole("dialog", { name: /voice edit proposal/i });
+  const press = (dialog: HTMLElement, name: RegExp) =>
+    act(async () => { fireEvent.click(within(dialog).getByRole("button", { name })); });
+  let emit: (e: Record<string, unknown> & { type: string }) => void = () => undefined;
+  const stream = { subscribe: (h: typeof emit) => { emit = h; return () => undefined; } };
+  const panel = (edits: VoiceEditWaiting[] | undefined) => (
+    <ChatPanel persona="nell" eventStream={stream} waitingVoiceEdits={edits} />
+  );
+
+  beforeEach(() => {
+    vi.mocked(acceptVoiceEdit).mockReset().mockResolvedValue({ ok: true });
+    vi.mocked(rejectVoiceEdit).mockReset().mockResolvedValue({ ok: true });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows every one, in the brain's order, and tells the brain nothing by showing them", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.mocked(invoke).mockClear();
+    const { container, rerender } = render(panel(undefined));
+    expect(dialogs()).toHaveLength(0);
+    rerender(panel([waiting("a"), waiting("b", { old_text: "gone", cannot_apply: "The text is gone." })]));
+    expect(dialogs()).toHaveLength(2);
+    expect([...container.querySelectorAll(".voice-edit-panel__rationale")].map((p) => p.textContent)).toEqual(["why a", "why b"]);
+    expect(dialogs()[0].querySelector(".voice-edit-panel__diff")?.textContent).toBe("- old line+ new line");
+    expect(within(dialogs()[1]).getAllByRole("button").map((b) => b.textContent)).toEqual(["Reject"]);
+    expect(dialogs()[1]).toHaveTextContent("This edit can't be applied. The text is gone.");
+
+    await press(dialogs()[0], /^accept$/i);
+    expect(acceptVoiceEdit).toHaveBeenCalledWith("nell", "a", null);
+    expect(dialogs()).toHaveLength(1);
+    expect(dialogs()[0]).toHaveTextContent("why b");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "show_initiate_notification")).toEqual([]);
+  });
+
+  it.each(["event first", "state first"])("shows one that comes both ways once, and keeps what the user typed (%s)", async (order) => {
+    const event = { type: "initiate_delivered", kind: "voice_edit_proposal", ...waiting("a") };
+    const { rerender } = render(panel(order === "state first" ? [waiting("a")] : []));
+    await act(async () => emit(event));
+    expect(dialogs()).toHaveLength(1);
+    await press(dialogs()[0], /accept with edits/i);
+    fireEvent.change(within(dialogs()[0]).getByRole("textbox"), { target: { value: "my own words" } });
+    rerender(panel([waiting("a")]));
+    rerender(panel([waiting("a"), waiting("b")]));
+    expect(dialogs()).toHaveLength(2);
+    expect(within(dialogs()[0]).getByRole("textbox")).toHaveValue("my own words");
+  });
+
+  it.each([/^accept$/i, /^reject$/i])("a state read before the answer doesn't bring it back (%s)", async (button) => {
+    const { rerender } = render(panel([waiting("a")]));
+    await press(dialogs()[0], button);
+    expect(dialogs()).toHaveLength(0);
+    rerender(panel([waiting("a")]));
+    expect(dialogs()).toHaveLength(0);
+  });
+
+  it("a refusal stays when the next state still lists the edit", async () => {
+    vi.mocked(acceptVoiceEdit).mockResolvedValue({ ok: false, cannotApply: "You already rejected it." });
+    const { rerender } = render(panel([waiting("a")]));
+    await press(dialogs()[0], /^accept$/i);
+    rerender(panel([waiting("a")]));
+    expect(dialogs()).toHaveLength(1);
+    expect(dialogs()[0]).toHaveTextContent("This edit can't be applied. You already rejected it.");
   });
 });
 

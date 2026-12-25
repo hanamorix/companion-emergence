@@ -169,7 +169,8 @@ def _refusal(persona: str, reason: str) -> str:
     )
     message = (
         f"{reason}, so the systemd service was not installed. "
-        "Install the .deb package to run the brain as a background service"
+        "On Debian or Ubuntu, install the .deb package to run the brain as a background service; "
+        "elsewhere there is no tested background service from the AppImage yet"
     )
     if not paths.unit_path.exists():
         return f"{message}; with the AppImage, the app starts the brain itself when you open it"
@@ -181,6 +182,13 @@ def _refusal(persona: str, reason: str) -> str:
         f"systemctl --user disable --now {paths.unit_name}; "
         f'rm "{paths.unit_path}"; systemctl --user daemon-reload'
     )
+
+
+def refuse_unstable_nell_path(persona: str, nell_path: str | Path) -> None:
+    """Raise the install refusal (#411) for a ``nell`` whose path will not last. ``--dry-run`` calls this too."""
+    reason = unstable_nell_path_reason(nell_path)
+    if reason is not None:
+        raise SystemdConfigError(_refusal(persona, reason))
 
 
 def build_systemd_unit_text(
@@ -342,9 +350,7 @@ def install_service(
     from brain.service import lifecycle
 
     # #411: refuse before anything is stopped, cleared or written, so an installed unit stays as it was.
-    reason = unstable_nell_path_reason(nell_path)
-    if reason is not None:
-        raise SystemdConfigError(_refusal(persona, reason))
+    refuse_unstable_nell_path(persona, nell_path)
     lifecycle.before_install(persona)
     unit_path = write_systemd_unit(
         persona=persona,
@@ -373,14 +379,25 @@ def start_service(*, persona: str) -> subprocess.CompletedProcess[str]:
     return run_systemctl(["start", service_unit_name(persona)])
 
 
-def uninstall_service(*, persona: str, keep_unit: bool = False) -> Path:
+def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     """Disable + stop the unit, remove its file unless requested."""
     paths = paths_for_persona(persona)
-    # ``disable --now`` covers stop + disable in one call. Ignore
-    # failure here so a half-broken state can still be cleaned up.
-    run_systemctl(["disable", "--now", paths.unit_name])
+    # ``disable --now`` covers stop + disable in one call. A failure does not
+    # stop the removal, so a half-broken state can still be cleaned up.
+    disabled = run_systemctl(["disable", "--now", paths.unit_name])
+    if disabled.returncode != 0 and paths.unit_path.exists():
+        # #924: e.g. no user bus (su, some SSH logins). The service may still be running.
+        if keep_config:  # then the service itself has not changed; `nell service uninstall` says if it stopped the brain
+            raise SystemdCommandError(_format_systemctl_error("disable --now", disabled))
+        logger.warning(
+            "systemctl could not stop or disable %s (%s); if it is still running, stop it with: "
+            "systemctl --user stop %s",
+            paths.unit_name,
+            disabled.stderr.strip(),
+            paths.unit_name,
+        )
 
-    if not keep_unit and paths.unit_path.exists():
+    if not keep_config and paths.unit_path.exists():
         paths.unit_path.unlink()
         # daemon-reload to make systemd notice the file is gone.
         run_systemctl(["daemon-reload"])
@@ -459,7 +476,12 @@ def doctor_checks(
         resolved_nell = resolve_nell_path(nell_path)
         checks.append(DoctorCheck("nell_path", True, str(resolved_nell)))
         reason = unstable_nell_path_reason(resolved_nell)
-        detail = f"{reason}; install the .deb package" if reason else "systemd executable path is stable"
+        detail = (
+            f"{reason}; on Debian or Ubuntu, install the .deb package; elsewhere there is no tested background "
+            "service from the AppImage yet"
+            if reason
+            else "systemd executable path is stable"
+        )
         checks.append(DoctorCheck("nell_path_stable", reason is None, detail))
     except SystemdConfigError as exc:
         checks.append(DoctorCheck("nell_path", False, str(exc)))
