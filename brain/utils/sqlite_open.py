@@ -1468,11 +1468,12 @@ def _has_counter(conn: sqlite3.Connection) -> bool:
 
 
 def database_counter(conn: sqlite3.Connection) -> int:
-    """The number the database's counter holds; 0 for a database that was never recorded."""
+    """The number the database's counter holds; 0 for a database that was never recorded, and for one whose counter holds no
+    whole number: compared as it stands, such a value would fail every open (#838 B61, an old file that is put back)."""
     if not _has_counter(conn):
         return 0
     row = conn.execute(f"SELECT seq FROM main.{_COUNTER_TABLE}").fetchone()
-    return 0 if row is None else row[0]
+    return row[0] if row is not None and type(row[0]) is int else 0
 
 
 def stored_counter(path: str | Path, uri_options: str = "") -> int:
@@ -1751,10 +1752,9 @@ def readable_counter(db_path: str | Path) -> int | None:
     try:
         if database_file_state(db_path) is not DatabaseFile.PRESENT:
             return None
-        counter = stored_counter(db_path)
+        return stored_counter(db_path)
     except (OSError, *integrity_retry.DATABASE_FAULTS):
         return None
-    return counter if type(counter) is int else None
 
 
 def is_not_the_files_fault(exc: sqlite3.Error) -> bool:
@@ -3163,9 +3163,10 @@ def keep_existing_links(memories: Path, hebbian: Path) -> None:
         )
 
 
-def salvaged_row_counts(path: Path) -> dict[str, int]:
-    """The rows of each table of a salvaged database, without SQLite's, the search indexes' and the change counter."""
-    with closing(sqlite3.connect(path, factory=PrivateTextConnection)) as conn:
+def row_counts(path: Path) -> dict[str, int]:
+    """The rows of each table of a database, without SQLite's, the search indexes' and the change counter; read so that nothing
+    in the file or beside it is written."""
+    with closing(open_copy_source(path, untouched_uri_options(path))) as conn:
         schema = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall()
         virtual = {name: sql for name, sql in schema if sql.upper().startswith("CREATE VIRTUAL")}
         return {

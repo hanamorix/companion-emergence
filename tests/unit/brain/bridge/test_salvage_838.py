@@ -11,6 +11,7 @@ import contextlib
 import errno
 import json
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -450,11 +451,10 @@ def _damage(path: Path, spoil: Callable[[bytearray, list[int], list[int]], set[s
 
 
 def _ruin(data: bytearray, page: int) -> set[str]:
-    lost = {
-        f"row {number:05d} "
-        for number in range(1, 3001)
-        if f"row {number:05d} x".encode() in data[4096 * (page - 1) : 4096 * page]
-    }
+    """Ruin ``page`` and give the texts its rows held. Only the start of each live cell is read: a SQLite that does not zero
+    what it frees leaves old copies of rows, which live elsewhere now, in the rest of the page."""
+    found = (re.search(rb"(row \d{5} )x", data[at : at + 40]) for at in _cells(data, page))
+    lost = {match[1].decode() for match in found if match}
     data[4096 * (page - 1) : 4096 * page] = b"\xff" * 4096
     return lost
 

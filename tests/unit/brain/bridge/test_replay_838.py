@@ -7,6 +7,7 @@ run.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import random
@@ -39,6 +40,7 @@ from tests.unit.brain.bridge.test_db_repair_838 import (
     Killed,
     _damage,
     _kept,
+    _killed_at_the_question,
     _new_process,
     _no_sleep,
     _note,
@@ -775,6 +777,52 @@ def test_a_comparison_that_tells_nothing_says_so_and_the_repair_ends(persona, st
     row = _memory_rows_row(persona)
     assert "it cannot be told whether unrecorded changes are lost with it" in row and "replaced file holds" not in row
     assert not _offers(persona)
+
+
+@pytest.mark.large_grid(reason="A-12: each kind of old file, put back before and after the first hourly copy", ids=8)
+@pytest.mark.parametrize("copied", [False, True], ids=["before-the-first-copy", "after-it"])
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(lambda db: None, id="sound"),
+        pytest.param(lambda db: _zero_a_table_page(db, "cluster_centroids"), id="damaged"),
+        pytest.param(lambda db: _sql(db, "DROP TABLE change_counter"), id="no-counter"),
+        pytest.param(lambda db: _sql(db, "UPDATE change_counter SET seq = 'x'"), id="unreadable-counter"),
+    ],
+)
+def test_an_old_memories_file_put_back_is_in_use_or_asked_about(persona, starts, _no_real_stop, spoil, copied):
+    """A-12, B61: moved away, a new one made in its place and used, then put back by the notice's steps."""
+    db, aside = persona / "memories.db", persona / "moved-away"
+    _new(persona, "the old one")
+    _link(persona, "x", "y")
+    spoil(db)
+    db.rename(aside)
+    shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+    _write_note(persona)
+    _repair(persona)
+    _new_process()
+    _new(persona, "since")
+    _new(persona, "since too")
+    if copied:
+        _copy(persona)
+    for suffix in ("", "-wal", "-shm"):
+        (persona / f"memories.db{suffix}").unlink(missing_ok=True)
+    aside.rename(db)
+
+    _new_process()
+    with contextlib.suppress(BrainIntegrityError):
+        MemoryStore(db).close()
+    if _note(persona) is not None:
+        with contextlib.suppress(Killed):
+            db_repair.run_repair(persona, sleep=_killed_at_the_question)
+
+    note = _note(persona)
+    if note is not None:  # asked: the salvage of what reads of the old file
+        assert "memories.db (1 memories)" in note["words"]
+        return
+    for name in _offers(persona):
+        recovery.add_back(persona, name)
+    assert "the old one" in _ids(persona)
 
 
 _EARLIER, _AT, _LATER = "2026-01-01T00:00:00+00:00", "2026-02-01T00:00:00+00:00", "2026-03-01T00:00:00+00:00"

@@ -25,8 +25,8 @@ const readDamageNotices = vi.fn(async () => ({
   offers: [] as { question: string; file: string; why: string }[],
   info: [] as { file: string; why: string }[],
 }));
-vi.mock("../../lib/damageNote", () => ({
-  NO_NOTICES: { damage: null, ask: [], offers: [], info: [] },
+vi.mock("../../lib/damageNote", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/damageNote")>()),
   readDamageNotices: () => readDamageNotices(),
   damageNoticeMessage: () => "repairing",
 }));
