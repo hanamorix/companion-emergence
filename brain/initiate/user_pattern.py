@@ -217,8 +217,10 @@ def _compute_ignore_streak_bounded(
         year = archive.name.split(".")[1]
         if len(rows) >= window_n_max or _has_resolution([r for r in rows if str(r.get("ts"))[:4] > year]):
             break
-        have = {r.get("audit_id") for r in rows}  # both hold a row while a rotation is unfinished
-        rows = [*(r for r in read_jsonl(archive) if r.get("audit_id") not in have), *rows]
+        # A rotation cut short leaves a row in both, and then maybe two versions of it in the archive; the newest counts.
+        have = {r.get("audit_id") for r in rows}
+        archived = {r.get("audit_id"): r for r in read_jsonl(archive)}
+        rows = [*(r for audit_id, r in archived.items() if audit_id not in have), *rows]
     return _ignore_streak_from_rows(rows)
 
 

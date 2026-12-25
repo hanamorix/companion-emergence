@@ -165,23 +165,19 @@ def read_recent_audit(
     # A row is archived under the year as its ts is written; a day covers one written with another UTC offset.
     first_year = (cutoff - timedelta(days=1)).year
     archives = [a for a in year_archives(path) if int(a.name.split(".")[1]) >= first_year]
-    rows: list[tuple[datetime, AuditRow]] = []
-    live: set[str] = set()  # while a rotation is unfinished an archive holds the same rows; the live one is the newer
-    for log in (path, *archives):
+    # A rotation cut short leaves a row in the archive and the active file; the last version read, the newest, counts.
+    rows: dict[str, tuple[datetime, AuditRow]] = {}
+    for log in (*archives, path):
         for rec in iter_jsonl(log, recover=Recovery.RAISE if log == path else Recovery.DEFAULT):
             try:
                 row = AuditRow.from_dict(rec)
                 row_ts = datetime.fromisoformat(row.ts)
-                if row_ts < cutoff or (log != path and row.audit_id in live):
-                    continue
+                if row_ts >= cutoff:
+                    rows[row.audit_id] = (row_ts, row)
             except (KeyError, TypeError, ValueError):  # a time without an offset cannot be compared
                 continue
-            if log == path:
-                live.add(row.audit_id)
-            rows.append((row_ts, row))
     # The active file can hold rows older than an archived one: those still waiting for an answer (#935).
-    rows.sort(key=lambda r: r[0])
-    for _ts, row in rows:
+    for _ts, row in sorted(rows.values(), key=lambda r: r[0]):
         yield row
 
 

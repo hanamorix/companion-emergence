@@ -147,3 +147,13 @@ def test_a_row_whose_time_is_damaged_is_passed_over(tmp_path: Path, ts: Any) -> 
     (tmp_path / "initiate_audit.2026.jsonl.gz").write_bytes(gzip.compress((json.dumps(row) + "\n").encode()))
     _log(tmp_path, row, _row("new", "hold", None, ts="2027-01-01T00:10:00+00:00"))
     assert _ids(tmp_path, 24) == ["new"]
+
+
+def test_a_row_archived_in_two_versions_counts_once_as_it_ended(tmp_path: Path) -> None:
+    """A rotation cut short, then an answer, then a rotation that worked: the archive holds the row before and after."""
+    archived = [_sent("a", "delivered", _EVENING), _sent("a", "dismissed", _EVENING)]
+    (tmp_path / "initiate_audit.2026.jsonl.gz").write_bytes(gzip.compress("".join(json.dumps(r) + "\n" for r in archived).encode()))
+    _log(tmp_path, _row("new", "hold", None, ts="2027-01-01T00:10:00+00:00"))
+    rows = [(r.audit_id, (r.delivery or {}).get("current_state")) for r in read_recent_audit(tmp_path, window_hours=24, now=_NEW_YEAR)]
+    assert rows == [("a", "dismissed"), ("new", None)]
+    assert _compute_ignore_streak_bounded(tmp_path) == 1
