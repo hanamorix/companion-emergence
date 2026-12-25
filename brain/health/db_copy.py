@@ -18,8 +18,8 @@ new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported t
 
 Before it copies either database of the pair, together or alone, the job makes the comparison every open makes, counter against
 change log and pair record (``sqlite_open.lost_changes``; spec 8.3, build answer B81): a database that lost changes, an older or
-a new file put in its place, is damage as at an open, and neither copy is replaced. So is nothing when the comparison cannot be
-made.
+a new file put in its place, is damage as at an open, and neither copy is replaced. Neither is replaced when the comparison
+cannot be made.
 
 The job writes copies, clears those logs and starts that stop, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
 restores from the copies and replays the logs onto them. A failure (a backup, a check, a

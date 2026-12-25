@@ -57,6 +57,7 @@ import enum
 import gzip
 import hashlib
 import logging
+import os
 import sqlite3
 import zlib
 from collections.abc import Sequence
@@ -818,7 +819,7 @@ def read_fault(path: Path) -> OSError | None:
 def database_held(path: Path, exc: BaseException) -> bool:
     """Whether ``exc``, met on the database ``path``, says that another program holds it: what the repair and the hourly copy
     give ``sqlite_open.lost_changes``. Windows gives a held file to SQLite as "cannot open" or a disk error, so for those the
-    file is read plainly and asked about."""
+    file is read and asked about."""
     if isinstance(exc, OSError):
         return held_or_full(path, exc)
     cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
@@ -830,7 +831,17 @@ def database_held(path: Path, exc: BaseException) -> bool:
     if not isinstance(code, int) or code & 0xFF not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR):
         return False
     fault = read_fault(path)
-    return fault is not None and held_or_full(path, fault)
+    if fault is not None and held_or_full(path, fault):
+        return True
+    if os.name != "nt":
+        return False  # a plain handle, closed, would drop this process's POSIX locks (`_database_fault`)
+    # `read_fault` asks a database through SQLite, whose error does not say that the file is held: on Windows open it plainly
+    try:
+        with open_read(path) as stream:
+            stream.read(1)
+    except OSError as plain:
+        return held_or_full(path, plain)
+    return False
 
 
 def _report(persona_dir: Path, path: Path, exc: BaseException) -> None:

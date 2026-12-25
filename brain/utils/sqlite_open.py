@@ -1615,7 +1615,8 @@ def lost_changes(
 ) -> str | None:
     """What the open's comparison says ``db_path`` has lost (`_finding`: "behind_copy" or "log_ahead"), None when nothing, told
     with none of the open's effects, for the repair's look before it changes anything (spec 8.5) and the hourly copy's before
-    it replaces a copy (8.3): nothing is stopped, reported, moved or made. A missing database counts as 0 and is not made; a
+    it replaces a copy (8.3): nothing is stopped, reported or moved, and no database or log is made (with ``beside_writers``
+    their empty ``-wal`` and ``-shm`` can be). A missing database counts as 0 and is not made; a
     log that is not there is not made; a log that cannot be read counts as none, as at the open, which detaches it. A log that
     another program holds (``held``) raises. A pair record that cannot be read raises its ``OSError``: the database could then
     not be compared with its copy, which is not a pass.
