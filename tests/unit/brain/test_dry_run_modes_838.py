@@ -364,7 +364,7 @@ def test_service_install_and_recover_dry_runs_read_no_persona_file(
 
 # Files a mode reads beside the JSON ones of `_ROUTES`. A missing database is left out of the table: with a copy it is damage.
 _ALSO_READ = {
-    "dream": ["dreams.log.jsonl", "state/emotion_state.json", "memories.db"],
+    "dream": ["dreams.log.jsonl", "state/emotion_state.json", "memories.db", dev_constants.DB_PAIR_RECORD_FILENAME],
     "heartbeat": ["heartbeats.log.jsonl", "state/emotion_state.json", "memories.db"],
     "reflex": ["state/emotion_state.json", "memories.db"],
     "research": ["memories.db"],
@@ -385,7 +385,7 @@ _PARITY = [
     for mode, (_argv, expected) in _ROUTES.items()
     for name in [*sorted(expected), *_ALSO_READ[mode]]
     for state in ("missing", "unreadable")
-    if not (state == "missing" and name.endswith((".db", ".jsonl")))
+    if not (state == "missing" and name.endswith((".db", ".jsonl", dev_constants.DB_PAIR_RECORD_FILENAME)))
 ]
 # rows with the file missing where a dry run already did what the real one does: no backup stood in for it, or the backup held the default
 _MISSING_AS_BEFORE = {
@@ -459,6 +459,7 @@ def test_a_dry_run_does_what_the_real_run_does_with_a_file_that_is_not_damaged(
     (home / "tunables.toml").write_text("", encoding="utf-8")
     for log in ("dreams.log.jsonl", "heartbeats.log.jsonl"):
         (persona / log).write_text("", encoding="utf-8")
+    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).write_text("{}", encoding="utf-8")
     for other, content in _OTHER.items():
         (persona / (other + ".bak1")).write_text(json.dumps(content), encoding="utf-8")
     keep = tmp_path / "keep"
