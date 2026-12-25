@@ -40,7 +40,7 @@ import io
 import logging
 import shutil
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -193,11 +193,15 @@ def rotate_age_archive_yearly(
     log_path: Path,
     now: datetime | None = None,
     timestamp_field: str = "at",
+    keep: Callable[[dict], bool] | None = None,
 ) -> list[Path]:
     """Split ``log_path`` by year; archive cold years to ``.YYYY.jsonl.gz``.
 
     Returns the list of newly-written archive paths. Empty if the log is
     missing or contains only current-year entries.
+
+    An older entry for which ``keep`` is true stays in the active log, until a
+    later call finds it is not (#935).
 
     ``timestamp_field`` is the entry key holding an ISO 8601 timestamp.
     Defaults to ``"at"`` (the convention used by the supervisor's tick
@@ -221,10 +225,12 @@ def rotate_age_archive_yearly(
     # Read, archive and rewrite under the appenders' lock: a row appended between the read and
     # the rewrite would otherwise be replaced away (#476).
     with _append_lock(log_path):
-        return _rotate_yearly_locked(log_path, now, timestamp_field)
+        return _rotate_yearly_locked(log_path, now, timestamp_field, keep)
 
 
-def _rotate_yearly_locked(log_path: Path, now: datetime, timestamp_field: str) -> list[Path]:
+def _rotate_yearly_locked(
+    log_path: Path, now: datetime, timestamp_field: str, keep: Callable[[dict], bool] | None
+) -> list[Path]:
     current_year = now.year
 
     # Bucket entries by year. We read the whole file once into year buckets;
@@ -236,6 +242,8 @@ def _rotate_yearly_locked(log_path: Path, now: datetime, timestamp_field: str) -
     # skipped with a warning by the module; the line text is kept exactly as read.
     for line, entry in iter_jsonl_raw(log_path, recover=Recovery.RAISE):
         year = _entry_year(entry, timestamp_field, fallback=current_year)
+        if year < current_year and keep is not None and keep(entry):
+            year = current_year
         by_year.setdefault(year, []).append(line)
 
     cold_years = sorted(y for y in by_year if y < current_year)

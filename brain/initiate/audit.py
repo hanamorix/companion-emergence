@@ -117,6 +117,18 @@ def update_audit_state(
                 logger.debug("update_audit_state: fold_reply_lag failed", exc_info=True)
 
 
+def awaits_answer(row: dict) -> bool:
+    """Whether this audit row was sent and neither replied to nor dismissed. `update_audit_state` only finds rows in the
+    active log, so the yearly rotation leaves these there (#935). A damaged row does not count."""
+    delivery = row.get("delivery") or {}
+    try:
+        # Every state, not the current one: `read` can be recorded after an answer.
+        states = [delivery.get("current_state"), *(t.get("to") for t in delivery.get("state_transitions") or [])]
+        return row.get("decision") in _SEND_DECISIONS and "replied_explicit" not in states and "dismissed" not in states
+    except (AttributeError, TypeError):
+        return False
+
+
 def _reply_lag_seconds(send_ts_str: str, reply_at_str: str) -> float | None:
     """Return the non-negative lag in seconds between a send ts and a reply
     transition's `at`, or None on any parse failure or a negative lag."""
