@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import secrets
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from brain import dev_constants
@@ -514,11 +514,13 @@ class KindledLinkStore:
         ).fetchone()
         return row["cu"] if row and row["cu"] else None
 
-    def _counted_from(self, table: str, row: sqlite3.Row, peer_id: str, now: datetime) -> str:
-        """``row``'s ``updated_at``, moved to ``now`` in the table when it lies ahead: it was written while the computer's clock
-        ran ahead, and the refill or the fading would wait until that date (#1007)."""
+    def _counted_from(self, table: str, row: sqlite3.Row, peer_id: str, now: datetime, recovery: timedelta) -> str:
+        """``row``'s ``updated_at``, moved to ``now`` in the table when it lies at least one full ``recovery`` ahead: it was
+        written while the computer's clock ran ahead, and the refill or the fading would wait until that date (#1007).
+        Less than that is left to pass: the clock may be behind now instead, and moving a right time back would count the
+        difference as time to recover."""
         stored = lenient_utc(row["updated_at"])
-        if stored is None or stored <= now:
+        if stored is None or stored - now < recovery:
             return row["updated_at"]
         self._conn.execute(  # not over a newer write: only the time that was read
             f"UPDATE {table} SET updated_at = ? WHERE peer_id = ? AND updated_at = ?",
@@ -535,7 +537,8 @@ class KindledLinkStore:
         ).fetchone()
         if row is None:
             return dev_constants.KINDLED_LINK_BUDGET_MAX
-        return self._refilled(row["budget"], self._counted_from("disclosure_budget", row, peer_id, now), now)
+        full = timedelta(days=dev_constants.KINDLED_LINK_BUDGET_MAX / dev_constants.KINDLED_LINK_BUDGET_REFILL_PER_DAY)
+        return self._refilled(row["budget"], self._counted_from("disclosure_budget", row, peer_id, now, full), now)
 
     def debit_disclosure_budget(
         self, peer_id: str, amount: float, now: datetime
@@ -599,7 +602,10 @@ class KindledLinkStore:
         ).fetchone()
         if row is None:
             return 0.0
-        return self._decayed_window(row["accumulated"], self._counted_from("peer_emotion_window", row, peer_id, now), now)
+        window = timedelta(hours=dev_constants.KINDLED_LINK_PEER_EMOTION_WINDOW_HOURS)
+        return self._decayed_window(
+            row["accumulated"], self._counted_from("peer_emotion_window", row, peer_id, now, window), now
+        )
 
     def add_peer_emotion(self, peer_id: str, magnitude: float, now: datetime) -> float:
         if not math.isfinite(magnitude):  # defense-in-depth (stage-6 review)

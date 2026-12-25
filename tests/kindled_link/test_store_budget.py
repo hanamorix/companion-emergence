@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 from brain import dev_constants
+from brain.kindled_link import store as store_module
 from brain.kindled_link.store import KindledLinkStore
 
 
@@ -58,3 +59,28 @@ def test_a_debit_from_a_clock_that_ran_ahead_refills_from_the_first_look(tmp_pat
     s.close()
     s = _store(tmp_path)  # it is stored, so it holds after a restart too
     assert abs(s.get_disclosure_budget("kid_a", now + timedelta(days=1)) - 0.5) < 1e-9
+
+
+def test_a_look_under_a_clock_that_is_behind_refills_nothing(tmp_path):
+    """The stored time is right then. Moved back, it would count the time the clock was behind as time to recover."""
+    s = _store(tmp_path)
+    now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
+    s.debit_disclosure_budget("kid_a", 1.0, now)
+    s.get_disclosure_budget("kid_a", now - timedelta(days=1))
+    assert s.get_disclosure_budget("kid_a", now) == 0.0
+
+
+def test_a_debit_made_during_the_read_keeps_its_time(tmp_path, monkeypatch):
+    s, other = _store(tmp_path), _store(tmp_path)
+    now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
+    s.debit_disclosure_budget("kid_a", 1.0, now + timedelta(days=365))
+
+    def read_while_another_process_debits(value):
+        other._conn.execute("UPDATE disclosure_budget SET budget = 0.25, updated_at = ?", ((now + timedelta(hours=1)).isoformat(),))
+        other._conn.commit()
+        return datetime.fromisoformat(value)
+
+    monkeypatch.setattr(store_module, "lenient_utc", read_while_another_process_debits)
+    s.get_disclosure_budget("kid_a", now)
+    monkeypatch.undo()
+    assert s.get_disclosure_budget("kid_a", now + timedelta(hours=1)) == 0.25
