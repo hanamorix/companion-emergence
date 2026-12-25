@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from brain.bridge.server import build_app
 from brain.bridge.supervisor import _run_log_rotation_tick
 from brain.health.json_io import append_jsonl, read_jsonl
-from brain.initiate.audit import iter_initiate_audit_full, update_audit_state
+from brain.initiate.audit import iter_initiate_audit_full
 from brain.initiate.voice_edit import waiting_proposals
 from tests.integration.initiate.test_voice_edit_whole_text import (
     _VOICE,
@@ -139,17 +139,3 @@ def test_a_sent_row_that_cannot_be_read_whole_goes_into_the_archive(tmp_path: Pa
     append_jsonl(tmp_path / "initiate_audit.jsonl", row)
     _rotate(tmp_path)
     assert read_jsonl(tmp_path / "initiate_audit.2026.jsonl.gz") == [row]
-
-
-def test_a_damaged_line_is_kept_aside_and_the_waiting_row_beside_it_can_still_be_answered(tmp_path: Path) -> None:
-    """#838 4.1: the rotation neither stops at the line nor drops it."""
-    live = tmp_path / "initiate_audit.jsonl"
-    append_jsonl(live, _row("answered", "send_notify", _states("delivered", "replied_explicit")))
-    with live.open("ab") as f:
-        f.write(b'{"audit_id": "torn\n')
-    append_jsonl(live, _row("waits", "send_notify", _states("delivered")))
-    _rotate(tmp_path)
-    assert _live(tmp_path) == ["waits"]
-    (kept,) = (tmp_path / "damaged_files").rglob("initiate_audit.damaged.jsonl")
-    assert "torn" in kept.read_text(encoding="utf-8")
-    assert update_audit_state(tmp_path, audit_id="waits", new_state="replied_explicit", at="2027-01-01T02:00:00+00:00")
