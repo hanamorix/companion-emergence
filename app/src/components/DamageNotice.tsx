@@ -7,6 +7,7 @@
  * - One question for all the files whose backups may be put in their place, with one yes or no for the list. A press leaves
  *   an answer file for the brain and closes the question; a "no" stays closed until the brain asks again. After a yes the
  *   bridge is started if there is none.
+ * - The soul list, which has no backup to put back, with its own yes or no (#838 B73).
  * - The settings file's own question, with its own yes or no.
  * - Each offer (a salvage of voice.md or of a damaged database, the memories to add back, a new link key), with its own yes
  *   or no. The database salvage's question stays after a "no".
@@ -35,6 +36,8 @@ import {
   readDamageNotices,
   SETTINGS_FILE,
   settingsQuestionMessage,
+  SOUL_LIST_FILE,
+  soulListQuestionMessage,
   unsavedMessage,
   type DamageNotices,
 } from "../lib/damageNote";
@@ -129,28 +132,42 @@ export function DamageNotice({ persona, onYes }: Props) {
   const { damage, ask, offers, info, settings } = notices;
   if (!damage && ask.length === 0 && offers.length === 0 && info.length === 0 && !settings) return null;
   const line = damage && damageNoticeMessage(damage, offers.some((offer) => offer.question === "salvage"));
+  // The soul list has no backup: a yes to put backups back must not be a yes to start it anew (#838 B73).
+  const restorable = ask.filter((file) => file !== SOUL_LIST_FILE);
   return (
     // Keyed by persona, so that another kindled gets new boxes.
     <div key={persona} style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "40vh", overflowY: "auto" }}>
       {line && <NoticeBox testId="damage-notice">{line}</NoticeBox>}
-      {ask.length > 0 && (
+      {restorable.length > 0 && (
         <AnswerBox
           testId="damage-question"
           answers={[
             ["Yes", "yes"],
             ["No", "no"],
           ]}
-          send={(answer) => press(answer, ask)}
+          send={(answer) => press(answer, restorable)}
         >
-          <div>{questionMessage(ask)}</div>
+          <div>{questionMessage(restorable)}</div>
           <ul style={{ maxHeight: 80, overflowY: "auto", textAlign: "left", margin: "4px 0" }}>
-            {ask.map((file) => (
+            {restorable.map((file) => (
               <li key={file}>{file}</li>
             ))}
           </ul>
-          {databaseWarnings(ask).map((warning) => (
+          {databaseWarnings(restorable).map((warning) => (
             <div key={warning}>{warning}</div>
           ))}
+        </AnswerBox>
+      )}
+      {ask.includes(SOUL_LIST_FILE) && (
+        <AnswerBox
+          testId="soul-list-question"
+          answers={[
+            ["Yes", "yes"],
+            ["No", "no"],
+          ]}
+          send={(answer) => press(answer, [SOUL_LIST_FILE])}
+        >
+          <div>{soulListQuestionMessage()}</div>
         </AnswerBox>
       )}
       {settings && (

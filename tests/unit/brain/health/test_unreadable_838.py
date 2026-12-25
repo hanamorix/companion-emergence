@@ -115,9 +115,10 @@ def _rows(persona: Path) -> list[dict]:
         ("felt_time_state.json", "felt_time_state.json.bak2", OLD, "restored_from_bak2"),
         ("forgotten_memories.jsonl", "backups/forgotten_memories.jsonl", OLD, "restored_from_copy"),
         ("forgetting_state.json", "forgetting_state.json.bak1", OLD, "restored_from_bak1"),
-        # no valid backup: restored class is left, a rebuildable file is moved aside
-        ("source-manifest.json", None, None, None),
-        ("research_log.json", None, None, None),
+        # no valid backup: moved aside (B73); the pass 2 queue is left to its own code
+        ("source-manifest.json", None, b"", "reset_to_default"),
+        ("research_log.json", None, b"", "reset_to_default"),
+        ("pass2_queue.json", None, None, None),
         ("arcs_state.json", None, b"", "reset_to_default"),
         ("active_conversations/poison/s1.span.jsonl", None, b"", "reset_to_default"),
         ("active_conversations/s1.cursor", None, b"", "reset_to_default"),
@@ -158,6 +159,14 @@ def test_the_pass_applies_each_files_class(persona, locked, name, copy, expected
     assert [k.read_bytes() for k in _kept(persona)] == [NEW]  # the unreadable bytes are kept
     assert [(r["kind"], r["action"]) for r in _rows(persona)] == [("io_fault", action)]
     assert question_notice.noted(persona) == []
+
+
+def test_a_lock_or_temp_beside_a_set_aside_queue_file_is_not_one(persona):
+    dated = "initiate_candidates.jsonl.2026-01-02T03-04-05Z"
+    for name in (dated, f"{dated}.lock", f"{dated}.t1-ab.new"):
+        _write(persona / "damaged_files" / name, b"{}")
+
+    assert [p.name for p in unreadable.queue_leftovers(persona / "initiate_candidates.jsonl")] == [dated]
 
 
 @pytest.mark.parametrize(

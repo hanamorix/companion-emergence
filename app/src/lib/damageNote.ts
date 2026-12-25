@@ -29,7 +29,7 @@ export const CANNOT_FIX = "cannot_be_read_or_fixed";
 
 export interface DamageNotices {
   damage: DamageNote | null;
-  /** The files to ask about, in one question. */
+  /** The files to ask about: in one question, but for the soul list, which has its own. */
   ask: string[];
   /** The offers with their own yes or no (voice.md, the memories to add back, the link key), in the brain's words. */
   offers: { question: string; file: string; why: string }[];
@@ -75,11 +75,18 @@ export async function answerQuestion(
   await invoke("write_question_answer", { persona, answer, files, question });
 }
 
+/** The one file of the ask list that has no backup to put back: a yes starts it anew, so it is asked about by itself. */
+export const SOUL_LIST_FILE = "soul_candidates.jsonl";
+
 /** How long the brain keeps a damaged file: DAMAGED_FILES_MAX_AGE_DAYS of brain/dev_constants.py (a test ties the two). */
 const KEPT_DAYS = 14;
 const KEPT = `What is there now is kept for ${KEPT_DAYS} days.`;
 
-/** PLACEHOLDER WORDING (#838, I10): the two questions, the database sentences, an information entry, an answer that was not
+export function soulListQuestionMessage(): string {
+  return `[placeholder] ${SOUL_LIST_FILE} cannot be read and has no backup. Start the list anew? Memories it protected can then be forgotten. ${KEPT}`;
+}
+
+/** PLACEHOLDER WORDING (#838, I10): the questions, the database sentences, an information entry, an answer that was not
  *  saved, and the buttons Yes, No and Close. */
 export function questionMessage(files: string[]): string {
   return `[placeholder] ${files.length} file(s) cannot be read. Put the newest backup of each in its place? ${KEPT}`;

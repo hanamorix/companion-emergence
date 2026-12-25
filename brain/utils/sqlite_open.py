@@ -120,7 +120,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -1127,6 +1127,8 @@ def _start_change_recording(
     except integrity_retry.DATABASE_FAULTS as exc:
         _report_database(db_path, exc, "the open fails")
         raise
+    # the database is written through like its log (B74): one that lags its log after a power cut reads as damaged (8.6)
+    conn.execute("PRAGMA main.synchronous = FULL")
     log_path = _change_log_path(db_path)
     try:
         log_there = dry_reads is None or stat_path(log_path) is not None
@@ -1402,11 +1404,9 @@ def decay_links(conn: sqlite3.Connection, amount: float) -> None:
     One statement, and one row in the change log for all of it: kind ``decay``, the amount in ``k0``, no row per link. The
     counter moves by two, once, and the row takes the second number, so a lost row leaves a break the replay does not go over.
     The trigger on a changed link is taken off for the statement, on this connection alone, and made again from its own text.
-    A connection that only counts does the same and writes no row. Nothing is put back by hand after a failure: the rollback of
-    the caller's transaction brings the trigger back with everything else.
-
-    Accepted edge (P4): inside a transaction that the caller goes on to commit after a failure here, the trigger can be left
-    off for the life of the connection. No code of the app calls this inside a transaction of its own."""
+    A connection that only counts does the same and writes no row. A savepoint is set before the trigger is taken off, and a
+    failure goes back to it, so that weights, counter, trigger and row are as before also in a transaction that the caller goes
+    on to commit; what the caller did in it stays (B74)."""
     if not _is_decay_amount(amount):
         raise ValueError(f"decay rate must be a finite non-negative number, got {amount!r}")
     if amount == 0 or conn.execute(f"SELECT 1 FROM main.{_LINKS_TABLE} LIMIT 1").fetchone() is None:
@@ -1417,19 +1417,29 @@ def decay_links(conn: sqlite3.Connection, amount: float) -> None:
         conn.execute(_DECAY, (amount,))
         return
     trigger = found[0]
-    conn.execute(f"DROP TRIGGER temp.{_quoted(name)}")
-    conn.execute(_DECAY, (amount,))
-    conn.execute(trigger.replace("CREATE TRIGGER", "CREATE TEMP TRIGGER", 1))  # SQLite keeps the text without TEMP
-    conn.execute(_COUNT_BY_TWO)
-    if _COUNT_BY_TWO in trigger:  # it only counts
-        return
-    log = _attached_log(conn).stem
-    layouts = f"{log.removesuffix('_changes')}_layouts"
-    conn.execute(
-        f"INSERT INTO {_LOG_SCHEMA}.{_quoted(log)} (seq, op, layout, k0) VALUES ((SELECT seq FROM {_COUNTER_TABLE}), 'decay', "  # noqa: S608
-        f"(SELECT max(id) FROM {_LOG_SCHEMA}.{_quoted(layouts)} WHERE tbl = ?), ?)",
-        (_LINKS_TABLE, amount),
-    )
+    conn.execute("SAVEPOINT links_decay")
+    try:
+        conn.execute(f"DROP TRIGGER temp.{_quoted(name)}")
+        conn.execute(_DECAY, (amount,))
+        conn.execute(trigger.replace("CREATE TRIGGER", "CREATE TEMP TRIGGER", 1))  # SQLite keeps the text without TEMP
+        conn.execute(_COUNT_BY_TWO)
+        if _COUNT_BY_TWO not in trigger:  # it records: one that only counts writes no row
+            log = _attached_log(conn).stem
+            layouts = f"{log.removesuffix('_changes')}_layouts"
+            conn.execute(
+                f"INSERT INTO {_LOG_SCHEMA}.{_quoted(log)} (seq, op, layout, k0) VALUES ((SELECT seq FROM {_COUNTER_TABLE}), "  # noqa: S608
+                f"'decay', (SELECT max(id) FROM {_LOG_SCHEMA}.{_quoted(layouts)} WHERE tbl = ?), ?)",
+                (_LINKS_TABLE, amount),
+            )
+        conn.execute("RELEASE links_decay")
+    except BaseException:
+        if conn.in_transaction:  # SQLite may have ended it, and the savepoint with it
+            # Should the going back itself fail (a failing disk), the first error is raised and nothing more is done: a caller
+            # that then commits keeps what the decay had done, and may be left without the trigger.
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK TO links_decay")
+                conn.execute("RELEASE links_decay")
+        raise
 
 
 # ---- The numbering (#838 build answer B17): the database gives the numbers, inside each write --------------------------------

@@ -195,6 +195,12 @@ def _dumps(
         return json.dumps(_null_nonfinite(data, encode_default), **kwargs)
 
 
+def json_bytes(data: Any, *, sort_keys: bool = False) -> bytes:
+    """The bytes ``write_json`` writes for ``data``, for a caller that puts them over a file itself."""
+    text = _dumps(data, indent=2, sort_keys=sort_keys, encode_default=None, nonfinite="raise")
+    return (text + "\n").encode("utf-8")
+
+
 class Recovery(enum.Enum):
     DEFAULT = "default"
     # CONTENT: bad content is healed as under DEFAULT, but an I/O fault raises JsonFileError(kind="io") exactly as

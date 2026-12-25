@@ -3,7 +3,7 @@
 A member is named by the file's path relative to the persona folder and is compressed with bzip2. A member is added once and
 never replaced. A zip is never changed in place: its members are added to a copy, each is read back right after it is written,
 the copy is checked, and only then does it take the zip's place. ``add_to_zip`` leaves a zip that cannot be read, or fails its
-check, byte for byte; the weekly step then makes a new one from what still reads (``rebuild_zip``). A run that is asked to stop
+check, byte for byte; the weekly step then makes a new one from the members that are still whole (``rebuild_zip``). A run that is asked to stop
 between two files publishes what it has; the next one adds the rest.
 """
 
@@ -19,16 +19,18 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
+from functools import partial
+from itertools import chain
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 
 from brain.utils.atomic_write import copy_synced, fsync_dir, fsync_file
 from brain.utils.file_ops import delete_file, make_dirs, open_read, replace_file, stat_path
 
 # What zipfile raises for a zip or a member that cannot be read (a damaged compression method or encryption flag included:
-# ``LZMAError``, ``RuntimeError``; a damaged place in the list, when the list is written again: ``struct.error``); a caller
-# sees one OSError.
-_ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, struct.error, EOFError, ValueError, RuntimeError)
+# ``LZMAError``, ``RuntimeError``; a damaged place in the list, when the list is written again: ``struct.error``; an absurd
+# one, when it is sought: ``OverflowError``); a caller sees one OSError.
+_ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, struct.error, EOFError, ValueError, RuntimeError, OverflowError)
 
 
 @contextmanager
@@ -41,10 +43,14 @@ def _as_os_error(zip_path: Path) -> Iterator[None]:
 
 def _lists_all(zf: zipfile.ZipFile) -> bool:
     """Whether the list of members read holds as many as the zip's end record says. ``zipfile`` does not compare them, so a
-    changed length in the list drops the members behind it without an error. (Private names of ``zipfile``: its one reading of
+    changed length in the list drops the members behind it without an error. A name listed twice hides another member, so
+    the names are what is counted (the app never adds one twice). An empty list behind other bytes is not whole
+    either: an end record that lost both its count and its size reads so. (Private names of ``zipfile``: its one reading of
     the end record, zip64 included.)"""
+    if not zf.infolist() and zf.start_dir:
+        return False
     end = zipfile._EndRecData(zf.fp)
-    return end is None or len(zf.infolist()) == end[zipfile._ECD_ENTRIES_TOTAL]
+    return end is None or len(zf.NameToInfo) == end[zipfile._ECD_ENTRIES_TOTAL]
 
 
 def _open(zip_path: Path) -> zipfile.ZipFile:
@@ -73,13 +79,22 @@ def read_member(zip_path: Path, name: str, check: Callable[[bytes], bool] | None
     with _as_os_error(zip_path), zipfile.ZipFile(zip_path) as zf:
         if name not in zf.namelist():
             return None
-        data = zf.read(name)
+        data = zf.read(_as_written(zf.getinfo(name)))
     return data if check is None or check(data) else None
+
+
+def _as_written(info: zipfile.ZipInfo) -> zipfile.ZipInfo:
+    """``info``; ``BadZipFile`` for an entry or header that is not as the app writes one: bzip2, which packs even nothing into
+    some bytes. ``zipfile`` reads one with no packed bytes as an empty member with a right check number (a run of zeros makes
+    one), and a damaged method can end in an error of a decompressor the app does not use."""
+    if info.compress_type != zipfile.ZIP_BZIP2 or not info.compress_size:
+        raise zipfile.BadZipFile(f"damaged entry for {info.orig_filename}")
+    return info
 
 
 def _test_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
     """Read one member to its end, so that ``zipfile`` checks its CRC; raises for a member that cannot be read."""
-    with zf.open(info) as fh:
+    with zf.open(_as_written(info)) as fh:
         while fh.read(io.DEFAULT_BUFFER_SIZE):
             pass
 
@@ -220,13 +235,92 @@ def _access_denied(path: Path) -> bool:
     return False
 
 
+def _read_at(fh: BinaryIO, place: int, size: int) -> bytes:
+    fh.seek(place)
+    return fh.read(size)
+
+
+def _header_at(fh: BinaryIO, place: int) -> tuple[zipfile.ZipInfo, int] | None:
+    """The member header at ``place``, in ``zipfile``'s layout, and where its data starts; None where there is none.
+    (Private names of ``zipfile``, here and in ``_unpack``.)"""
+    raw = _read_at(fh, place, zipfile.sizeFileHeader)
+    if len(raw) != zipfile.sizeFileHeader or not raw.startswith(zipfile.stringFileHeader):
+        return None
+    header = struct.unpack(zipfile.structFileHeader, raw)
+    name = fh.read(header[zipfile._FH_FILENAME_LENGTH])
+    info = zipfile.ZipInfo()
+    info.orig_filename = name.decode("utf-8", "replace")  # the app's names are ASCII
+    info.header_offset = place
+    info.compress_type = header[zipfile._FH_COMPRESSION_METHOD]
+    info.CRC = header[zipfile._FH_CRC]
+    info.compress_size = header[zipfile._FH_COMPRESSED_SIZE]
+    info.file_size = header[zipfile._FH_UNCOMPRESSED_SIZE]
+    info.extra = fh.read(header[zipfile._FH_EXTRA_FIELD_LENGTH])
+    info._decodeExtra(zlib.crc32(name))  # the sizes of a zip64 member
+    return info, fh.tell()
+
+
+def _unpack(fh: BinaryIO, start: int, info: zipfile.ZipInfo) -> bytes | None:
+    """The data at ``start`` as ``zipfile``'s own reader unpacks it and tests its check number, read in pieces; None for a
+    length that is not ``info.file_size``."""
+    _as_written(info)
+    fh.seek(start)
+    data = bytearray()
+    with zipfile.ZipExtFile(fh, "r", info) as member:
+        while piece := member.read(io.DEFAULT_BUFFER_SIZE):
+            data += piece
+    return bytes(data) if len(data) == info.file_size else None
+
+
+def _header_places(fh: BinaryIO, size: int, attempt: Callable) -> Iterator[int]:
+    """Every place in the first ``size`` bytes where a member header's first bytes stand, read in pieces; a piece that does not
+    read is passed over. The next one is looked for right behind the last, not where a size says, which may be wrong."""
+    signature = zipfile.stringFileHeader
+    for start in range(0, size, io.DEFAULT_BUFFER_SIZE):
+        piece = attempt(partial(_read_at, fh, start, io.DEFAULT_BUFFER_SIZE + len(signature) - 1)) or b""
+        at = piece.find(signature)
+        while at >= 0:
+            yield start + at
+            at = piece.find(signature, at + 1)
+
+
+def _look_again(
+    fh: BinaryIO, size: int, missing: list[zipfile.ZipInfo], list_partial: bool, taken: set[int], attempt: Callable
+) -> Iterator[tuple[int, bytes | None, zipfile.ZipInfo | None, str | None]]:
+    """The members that did not read in the usual way (#838 7.9, B67), as ``(place, data or None, list entry, header's name)``:
+    first by the list's own entry, whose name length says where the data starts, whatever the header says; then, when the list
+    was not read whole or one is still not ``taken``, by the headers, those at the places the list names first. One result per
+    entry and per header place, so that the caller can stop between two."""
+    listed = {info.header_offset: info for info in missing}
+    all_back = len(taken) + len(missing)  # counted, not looked up by place: a damaged entry can give another member's place
+    for info in missing:
+        header = attempt(partial(_header_at, fh, info.header_offset))
+        name = info.orig_filename.encode("utf-8" if info.flag_bits & zipfile._MASK_UTF_FILENAME else "cp437")
+        zip64 = 20 if info.file_size * 1.05 > zipfile.ZIP64_LIMIT else 0  # ``writestr``'s own rule for its extra field
+        start = info.header_offset + zipfile.sizeFileHeader + len(name) + zip64
+        data = attempt(partial(_unpack, fh, start, info))
+        yield info.header_offset, data, info, None if header is None else header[0].orig_filename
+    if not list_partial and len(taken) == all_back:
+        return
+    for place in chain(listed, _header_places(fh, size, attempt)):
+        header = None if place in taken else attempt(partial(_header_at, fh, place))
+        if header is None:
+            yield place, None, None, None
+        else:
+            yield place, attempt(partial(_unpack, fh, header[1], header[0])), listed.get(place), header[0].orig_filename
+
+
 class Rebuilt(NamedTuple):
     """What ``rebuild_zip`` made of a damaged zip."""
 
     held: dict[str, bool]  # per name read from the disk, as ``add_to_zip`` returns it
-    lost: dict[str, int]  # the old zip's listed members that no longer read, each with the size its list gives
-    list_damaged: bool  # its list could not be read, or not whole: what only it held is not known
+    lost: dict[str, int]  # the old zip's listed members that did not come back, each with the size its list gives
+    list_damaged: bool  # its list could not be read, or not whole, or no member read through it
     published: bool = True  # False: a stop was asked for, and nothing was changed
+    list_partial: bool = False  # not read whole: there can be members that nothing names
+    came_back: int = 0  # members taken over by their list entry or their header
+    header_only: tuple[str, ...] = ()  # of those, the names that no entry of the list gives
+    renamed: tuple[tuple[str, str, str], ...] = ()  # (list's name, header's name, the one taken) where the two differ
 
 
 def rebuild_zip(
@@ -235,30 +329,46 @@ def rebuild_zip(
     *,
     new_bytes: Callable[[set[str]], int],
     before_swap: Callable[[Rebuilt], Path],
+    name_of: Callable[[bytes, str | None, str | None], str | None],
     any_fault_is_damage: bool,
     should_stop: Callable[[], bool] | None = None,
 ) -> Rebuilt | None:
     """Make ``zip_path``, which is damaged, new from its members that still read and from ``sources`` (#838 spec 7.8). None, with
     nothing changed, when no damage is found in it.
 
-    A member of the old zip is taken over with its check number. A held file or no room raises; so does another fault with an
+    A member of the old zip is taken over with its check number. One that does not read in the usual way, or that a damaged list
+    no longer names, is looked for by ``_look_again`` and taken when its check number and its size are right, under the name
+    ``name_of(data, the name of the list's entry for that place when the entry has that check number and size, the header's
+    name)`` gives, or not at all when that is None. A name that
+    another member already holds does not count for a second one. A held file or no room raises; so does another fault with an
     error number (one that may pass), unless ``any_fault_is_damage`` (the file could not be read at the last weekly run either),
     where it only loses what it keeps from being read. ``new_bytes(old names)`` is about what ``sources`` will add, for the look
     at the free space. ``before_swap`` sets the old zip aside and says so, and returns where it is kept: until then the old zip
     stays in place, and the new one that takes it holds every member the old one still gave.
 
-    ``should_stop`` is asked before each old member and each source. A stop publishes nothing: the old zip stays (accepted,
-    P4: that run's work is lost)."""
+    ``should_stop`` is asked before each old member, between two headers and before each source. A stop publishes nothing: the
+    old zip stays (accepted, P4: that run's work is lost).
+
+    What stays lost (P4; for good only when the original is gone too): a member whose data is damaged, and one whose header is
+    damaged behind a damaged list. Behind a damaged list, a header name damaged into another name of the app's (a segment's
+    number) also keeps the whole member of that name out, when it comes first: nothing says which of the two is right. Two
+    damages in one entry can leave the row naming its garbled name as lost although the member came back."""
     should_stop = should_stop or (lambda: False)
 
     def unless_damage(exc: OSError) -> None:
         if held_or_full(zip_path, exc) or not (any_fault_is_damage or exc.errno in (None, errno.EINVAL)):
             raise exc
 
+    def attempt(read: Callable):
+        """``read()`` of the old zip; None where what it reads is damaged. Any other fault raises, and nothing is published."""
+        try:
+            with _as_os_error(zip_path):
+                return read()
+        except OSError as exc:
+            unless_damage(exc)
+            return None
+
     old: zipfile.ZipFile | None = None
-    # Accepted edge (#838 B59, 7.9): members with whole data behind a damaged list are not searched for; what only they held is
-    # lost from the backup, and the old zip is kept 14 days. An upload on the disk goes into the new zip here; a conversation
-    # whose file is on the disk comes back with a later daily copy and weekly run.
     list_damaged = False
     try:
         with _as_os_error(zip_path):
@@ -269,8 +379,13 @@ def rebuild_zip(
         list_damaged = True
     staged = zip_path.with_name(f"{zip_path.name}.next")
     written: dict[str, int] = {}
+    found_again: set[tuple[int, int]] = set()  # the check number and size of each member taken by entry or header
     held: dict[str, bool] = {}
-    lost: dict[str, int] = {}
+    missing: list[zipfile.ZipInfo] = []  # listed, and did not read through the list
+    taken: set[int] = set()  # the places whose member is in the new file
+    came_back = 0
+    header_only: list[str] = []
+    renamed: list[tuple[str, str, str]] = []
     stopped = Rebuilt({}, {}, list_damaged, published=False)
     try:
         infos = [] if old is None else old.infolist()
@@ -293,14 +408,55 @@ def rebuild_zip(
                     return stopped
                 try:
                     with _as_os_error(zip_path):
-                        data = old.read(info)
+                        data = old.read(_as_written(info))
                 except OSError as exc:
                     unless_damage(exc)
-                    lost[info.filename] = info.file_size
+                    missing.append(info)
                     continue
-                put(info.filename, data)
-            if not (list_damaged or lost):
+                if info.filename not in written:  # a damaged list can name one member twice
+                    put(info.filename, data)
+                taken.add(info.header_offset)
+            list_partial = list_damaged
+            # A list that opens while no member reads through it is damaged too (one wrong byte in the end record).
+            list_damaged = list_partial or (bool(infos) and len(missing) == len(infos))
+            if not (list_damaged or missing):
                 return None
+            listed_names = {info.filename for info in infos}
+            with attempt(partial(open_read, zip_path)) or io.BytesIO() as fh:
+                size = 0 if found is None else found.size
+                for place, data, entry, header_name in _look_again(fh, size, missing, list_partial, taken, attempt):
+                    if should_stop():
+                        return stopped
+                    if data is None:
+                        continue
+                    listed_name = None
+                    # An entry names the member found at its place only when it describes it: a damaged place can be another's.
+                    # One of its two numbers is enough where the header has no name that counts.
+                    if entry is not None:
+                        same = (entry.CRC == zlib.crc32(data)) + (entry.file_size == len(data))
+                        if same == 2 or (same and name_of(data, None, header_name) is None):
+                            listed_name = entry.filename
+                    name = name_of(data, None if listed_name in written else listed_name, header_name)
+                    if name is None or name in written:  # of two for one name, the first: the list's come first
+                        continue
+                    put(name, data)
+                    found_again.add((zlib.crc32(data), len(data)))
+                    taken.add(place)
+                    came_back += 1
+                    if name not in listed_names:
+                        header_only.append(name)
+                    if (
+                        None not in (listed_name, header_name)
+                        and listed_name != header_name
+                        and name_of(data, listed_name, None) == listed_name
+                        and name_of(data, None, header_name) == header_name
+                    ):
+                        renamed.append((listed_name, header_name, name))
+            lost = {
+                info.filename: info.file_size
+                for info in missing  # by what was found again, not by place
+                if info.filename not in written and (info.CRC, info.file_size) not in found_again
+            }
             for name, read in sources:
                 if should_stop():
                     return stopped
@@ -316,7 +472,15 @@ def rebuild_zip(
         fsync_file(staged)
         if old is not None:
             old.close()  # Windows renames no open file
-        rebuilt = Rebuilt(held, lost, list_damaged)
+        rebuilt = Rebuilt(
+            held,
+            lost,
+            list_damaged,
+            list_partial=list_partial,
+            came_back=came_back,
+            header_only=tuple(header_only),
+            renamed=tuple(renamed),
+        )
         kept = before_swap(rebuilt)
         try:
             replace_file(staged, zip_path)  # atomic-write: ok -- publishes the finished, checked zip by rename

@@ -263,8 +263,7 @@ def _set_aside_queues(persona_dir: Path) -> list[tuple[Path, list[dict[str, Any]
     found = []
     for path in files:
         try:
-            # Other names that start like a set-aside file (a repair's lock, a save's temp file) end in no stamp. Accepted
-            # edge (#838 2.3, P4): such a lock stays in damaged_files/ when its file is deleted; lock files are never deleted.
+            # A name with no stamp is not one of the app's own: nothing runs from it.
             parse_filename_safe_timestamp(queue_file_of(path.name)[1])
         except ValueError:
             continue

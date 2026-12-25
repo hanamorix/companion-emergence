@@ -15,6 +15,7 @@ import pytest
 from brain import cli, dev_constants
 from brain.bridge import daemon, runner, state_file, stop_everything
 from brain.bridge import supervisor as supervisor_module
+from brain.forgetting import SoulExemptionsUnavailableError, _load_soul_linked_ids
 from brain.health import damage_note, db_copy, question_notice, unreadable
 from brain.health.backup_zip import add_to_zip
 from brain.health.damage_note import noted_databases, write_note_once
@@ -353,6 +354,49 @@ def test_a_single_linked_file_is_only_reported(persona, locked, tmp_path, name):
 
     assert (persona / name).is_symlink() and locked.holds(target) and _state(persona, name) == "found_once"
     assert (persona / "heartbeats.log.jsonl").exists()
+
+
+SOUL = "soul_candidates.jsonl"
+CANDIDATE = b'{"memory_id": "m1", "status": "pending"}\n'
+
+
+def _held_back(persona: Path) -> bool:
+    """Whether forgetting is paused because it cannot tell which memories the soul list protects."""
+    try:
+        _load_soul_linked_ids(persona)
+    except SoulExemptionsUnavailableError:
+        return True
+    return False
+
+
+def test_the_soul_list_with_no_backup_is_moved_only_on_a_yes(persona, locked):
+    """B73: a no changes nothing and is asked again at the next start; the memory it names is not let go before the yes."""
+    path = _unreadable(persona, locked, SOUL, CANDIDATE)
+    run_unreadable_pass(persona, at_start=True)
+    _answer(persona, "no", SOUL)
+    run_unreadable_pass(persona)
+    assert locked.holds(path) and _kept(persona) == [] and _held_back(persona)
+
+    run_unreadable_pass(persona, at_start=True)
+    assert _state(persona, SOUL) == "ask"
+    _answer(persona, "yes", SOUL, stamp=2)
+    answer_requests(persona)
+
+    assert not path.exists() and [k.name for k in _kept(persona)] == [SOUL] and not _held_back(persona)
+
+
+def test_a_yes_does_not_move_a_soul_list_that_became_a_link(persona, locked, tmp_path):
+    path = _unreadable(persona, locked, SOUL, CANDIDATE)
+    run_unreadable_pass(persona, at_start=True)
+    _answer(persona, "yes", SOUL)
+    target = _write(tmp_path.parent / f"{tmp_path.name}-soul", CANDIDATE)
+    path.unlink()
+    path.symlink_to(target)
+    locked.lock(target)
+
+    answer_requests(persona)
+
+    assert path.is_symlink() and _kept(persona) == []
 
 
 def test_a_single_linked_queue_file_is_not_moved_aside(persona, locked, tmp_path):
