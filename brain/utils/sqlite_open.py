@@ -1808,7 +1808,8 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
             _create_counter(conn)
             conn.execute(f"UPDATE main.{_COUNTER_TABLE} SET seq = ?", (max(last, high),))
     except (KeyError, TypeError, ValueError) as exc:  # a layout or a row that is not what the triggers write
-        raise ReplayImpossibleError(f"the change log cannot be applied: {exc!r}") from exc
+        # not `!r`: a `UnicodeDecodeError` (SQLite's own error text, `DATABASE_FAULTS`) shows the bytes it could not decode there
+        raise ReplayImpossibleError(f"the change log cannot be applied: {type(exc).__name__}: {exc}") from exc
 
 
 def _check_log(log_path: Path, db_path: Path) -> None:

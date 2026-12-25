@@ -30,6 +30,10 @@ from tests.unit.brain.emotion._engine_support import make_persona, row
 ROOT = Path(__file__).resolve().parents[2]
 SECRET = "zqsecret"
 CLEAN = "Could not decode to UTF-8 (text left out)"
+# The named exceptions to `PrivateTextConnection`'s `text_factory`. The salvage, the add-back and the recovery read a damaged
+# file and its hourly copy, and keep a text that is not UTF-8 with replacement characters in the bad places (#838 S233). Their
+# `decoded_text` raises for no value, so no error of theirs can quote one.
+READS_BAD_TEXT_ON_PURPOSE = frozenset({"brain/recovery/engine.py", "brain/recovery/source_reader.py", "brain/utils/sqlite_open.py"})
 
 
 @pytest.fixture
@@ -110,7 +114,12 @@ def test_every_connection_the_brain_opens_leaves_damaged_text_out() -> None:
             if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("sqlite3.connect"):
                 if not any(k.arg == "factory" and ast.unparse(k.value) == "PrivateTextConnection" for k in node.keywords):
                     missing.append(where)
-    assert missing == [], "pass factory=PrivateTextConnection (brain/utils/sqlite_open.py)"
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "text_factory" for t in node.targets):
+                value = ast.unparse(node.value)
+                own = value == "_decode_text" and name == "brain/utils/sqlite_open.py"  # PrivateTextConnection itself
+                if not own and not (value == "decoded_text" and name in READS_BAD_TEXT_ON_PURPOSE):
+                    missing.append(where)
+    assert missing == [], "pass factory=PrivateTextConnection (brain/utils/sqlite_open.py) and set no other text_factory"
 
 
 @pytest.mark.no_base_failure(reason="holds that ordinary text still reads as it did")

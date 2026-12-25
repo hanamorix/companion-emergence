@@ -542,10 +542,26 @@ def test_a_waiting_edit_from_before_the_two_texts_is_read_from_its_diff(persona:
     )
 
 
-def test_a_voice_file_that_cannot_be_read_does_not_take_the_state_down(persona: Path) -> None:
+@pytest.mark.parametrize("held", [False, True], ids=["damaged", "held-by-another-program"])
+def test_a_voice_file_that_cannot_be_used_does_not_take_the_state_down(
+    persona: Path, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    """A damaged file with no copy: the edit waits with the reason Accept gives (#838 B72). One that cannot be read at all:
+    no edit waits, and the state still answers."""
+    voice = persona / "voice.md"
     _propose(persona, diff="", old_text="one", new_text="ONE")
-    (persona / "voice.md").write_bytes(b"\xff\xfe\xff")
-    assert _waiting(persona) == []
+    if held:
+        real = json_io.read_bytes_stat
+
+        def refused(path):
+            if Path(path) == voice:
+                raise PermissionError("held by another program")
+            return real(path)
+
+        monkeypatch.setattr(json_io, "read_bytes_stat", refused)
+    else:
+        voice.write_bytes(b"\xff\xfe\xff")
+    assert [w["cannot_apply"] for w in _waiting(persona)] == ([] if held else [_DAMAGED])
 
 
 def _seed_reply_average(persona: Path) -> None:

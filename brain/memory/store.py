@@ -3985,7 +3985,7 @@ class MemoryStore:
         ):
             try:
                 emotions = json.loads(stored)
-            except ValueError:
+            except (TypeError, ValueError, RecursionError):  # RecursionError: nested past the parser's limit
                 continue
             if isinstance(emotions, dict) and emotions:
                 found[memory_id] = list(emotions)
