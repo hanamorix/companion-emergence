@@ -32,7 +32,12 @@ import numpy as np
 from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
-from brain.utils.sqlite_open import OpenProfile, close_on_error, open_store_connection
+from brain.utils.sqlite_open import (
+    OpenProfile,
+    PrivateTextConnection,
+    close_on_error,
+    open_store_connection,
+)
 from brain.utils.time import lenient_utc
 
 if TYPE_CHECKING:
@@ -1270,7 +1275,7 @@ class MemoryStore:
         connect and as a pragma, and nothing else (no integrity check, no schema, no WAL
         change). The connection is closed if the pragma raises."""
         timeout_s = dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S
-        conn = sqlite3.connect(str(db_path), timeout=timeout_s)
+        conn = sqlite3.connect(str(db_path), timeout=timeout_s, factory=PrivateTextConnection)
         with close_on_error(conn):
             conn.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)}")
         return conn

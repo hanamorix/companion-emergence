@@ -91,6 +91,7 @@ from brain.memory.name_rules import (
     stopword_name_occurrence_ok,
 )
 from brain.utils.file_lock import file_lock
+from brain.utils.sqlite_open import PrivateTextConnection
 
 logger = logging.getLogger(__name__)
 
@@ -527,7 +528,7 @@ def _read_rows(path: Path) -> KnownNames:
     uri = path.absolute().as_uri() + "?mode=ro"
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0)
+        conn = sqlite3.connect(uri, uri=True, timeout=0, factory=PrivateTextConnection)
         rows = conn.execute("SELECT name_lower FROM known_names").fetchall()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
@@ -609,7 +610,7 @@ def listed_display_forms(persona_dir: Path | str | None, text: str) -> list[str]
         if not lowers:
             return []
         path = known_names_path(persona_dir)
-        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, factory=PrivateTextConnection)
         try:
             display: dict[str, str] = {}
             for lower in lowers:
@@ -681,7 +682,7 @@ def _transact(path: Path, op):  # noqa: ANN001, ANN202 - op(conn) -> any
     Caller holds the file lock."""
     # No timeout argument: SQLite's own default busy wait (S88). memories.db's 30 s
     # constant is sized for its clustering writes and does not apply to this file.
-    conn = sqlite3.connect(str(path), isolation_level=None)
+    conn = sqlite3.connect(str(path), isolation_level=None, factory=PrivateTextConnection)
     try:
         mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
         if mode is None or str(mode[0]).lower() != "delete":
@@ -965,7 +966,7 @@ def confirm_readd(
 def _read_pending(path: Path) -> str | None:
     """The pending S137 question's name, read-only (never creates the file); None
     when there is none (no table, no row)."""
-    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, factory=PrivateTextConnection)
     try:
         try:
             row = conn.execute("SELECT name_lower FROM pending_readd WHERE slot = 1").fetchone()
@@ -1031,7 +1032,7 @@ def _confirmed_corrupt(path: Path) -> bool:
     """
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(str(path))
+        conn = sqlite3.connect(str(path), factory=PrivateTextConnection)
         row = conn.execute("PRAGMA quick_check").fetchone()
     except sqlite3.OperationalError:
         return False
