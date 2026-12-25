@@ -304,7 +304,7 @@ class ReflexLog:
     @classmethod
     def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> ReflexLog:
         """Load the log; a damaged one is repaired fire by fire, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
-        nothing is healed: the walk's copy is read and a damaged file is recorded in the collector."""
+        nothing is written or healed: a damaged file is read from its backups and recorded in the collector."""
         def _default_factory() -> dict:
             return {"version": 1, "fires": []}
 

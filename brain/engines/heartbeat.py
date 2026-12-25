@@ -281,8 +281,8 @@ class HeartbeatState:
           - Damaged file → repaired entry by entry, so one bad field does not restart every timer (the damaged copy is kept
             under damaged_files/ of ``persona_dir``). If nothing in the file or a backup can be read it is reset and None is
             returned: the engine treats it as the first-ever tick and reinitialises.
-          - With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the walk's copy is parsed, a damaged
-            file is recorded in the collector, and the anomaly is None.
+          - With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is written or repaired: a damaged file is read from
+            its backups and recorded in the collector, and the anomaly is None.
         """
         if not path.exists():
             return None, None
@@ -296,7 +296,7 @@ class HeartbeatState:
             dry_reads=dry_reads,
             persona_dir=persona_dir,
         )
-        if res.outcome in ("reset", "defaulted"):  # "defaulted": a dry run's walk found no copy that reads
+        if res.outcome in ("reset", "defaulted"):  # "defaulted": a dry run of a damaged file found no copy that reads
             return None, res.anomaly
         return cls._parse_state_data(res.data), res.anomaly
 

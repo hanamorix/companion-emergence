@@ -410,7 +410,9 @@ def _problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> dic
 
 def _note_problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> None:
     """Persist the file's notice for every bridge, once per file change (best effort); one with nothing left to say goes,
-    so that the window, which reads the notice and not the file, stops asking."""
+    so that the window, which reads the notice and not the file, stops asking. A dry run writes nothing (#838 3.6)."""
+    if question_notice.dry_running():
+        return
     try:
         record = _problem(path, res, registry)
         if record is None:

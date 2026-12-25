@@ -327,6 +327,10 @@ def look_before_connect(db_path: str | Path, caller: str, dry_refuse: Callable[.
             from brain.health.report import report_io_fault
 
             report_io_fault(persona_dir, db_path, exc, file=damage_note.relative_name(persona_dir, db_path))
+        else:
+            from brain.health import question_notice
+
+            question_notice.note(db_path, persona_dir)  # a dry run: named in its report, nothing written
         raise sqlite3.OperationalError(f"unable to open database file: {exc}") from exc
     if state is DatabaseFile.EMPTIED:
         exc = BrainIntegrityError(str(db_path), "the database file is missing or empty while a copy of it exists")
@@ -862,8 +866,11 @@ def open_store_connection(
                         finally:
                             _checking.discard(key)
         except sqlite3.Error as exc:
-            if on_disk and dry_reads is None:  # a dry run writes no row (spec 6.4)
-                _report_disk_fault(path, exc)
+            if on_disk:
+                from brain.health.json_io import quiet_reads
+
+                with quiet_reads(dry_reads):  # a dry run writes no row (spec 6.4), it names the file
+                    _report_disk_fault(path, exc)
             raise
         if before is None or _file_id(path) == before:
             return conn

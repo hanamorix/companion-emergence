@@ -15,12 +15,11 @@ from typing import Any
 from brain import dev_constants
 from brain.health.entries import Items, Members, Parts, Value, writable
 from brain.health.json_io import (
-    DryRunReads,
     JsonFileError,
     JsonRead,
     Recovery,
-    dry_kwargs,
     read_json_result,
+    read_json_walk,
     write_json,
 )
 from brain.state_compat import from_known_fields
@@ -419,17 +418,15 @@ def _state_from_data(data: object) -> FeltTimeState:
     return state
 
 
-def read_state_file(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> JsonRead:
+def read_state_file(persona_dir: Path) -> JsonRead:
     """The one read of `felt_time_state.json`: a damaged file is repaired entry by entry, a missing one comes back from its
-    backups. ``{}`` with outcome "missing" when there is no file and no copy; raises ``JsonFileError`` when nothing reads.
-    ``dry_reads`` makes it the shared read-only form."""
-    path, dry = persona_dir / STATE_FILENAME, dry_kwargs(dry_reads)
-    return read_json_result(path, default=dict, recover=Recovery.RESTORE, entries=_ENTRIES, persona_dir=persona_dir, **dry)  # json-io: ok -- 10.2
+    backups. ``{}`` with outcome "missing" when there is no file and no copy; raises ``JsonFileError`` when nothing reads."""
+    path = persona_dir / STATE_FILENAME
+    return read_json_result(path, default=dict, recover=Recovery.RESTORE, entries=_ENTRIES, persona_dir=persona_dir)  # json-io: ok -- 10.2
 
 
 def _read_state(persona_dir: Path) -> tuple[dict, bool] | None:
     """(the saved state's data, whether it is the live file as it stood); None when nothing can be read."""
-    live = True
     try:
         result = read_state_file(persona_dir)
     except JsonFileError as exc:
@@ -437,11 +434,11 @@ def _read_state(persona_dir: Path) -> tuple[dict, bool] | None:
             # Accepted edge (P4): also a writer that keeps changing the file under the repair ends here.
             return None
         # A disk fault is not damage, and the backups may well read (10.2: the replay runs only when nothing can be read).
-        live = False
-        result = read_state_file(persona_dir, dry_reads=DryRunReads(persona_dir))
+        walk = read_json_walk(persona_dir / STATE_FILENAME, entries=_ENTRIES)
+        return None if walk.source is None else (walk.data, False)
     if result.outcome in ("missing", "defaulted"):
         return None
-    return result.data, live and result.outcome == "ok"
+    return result.data, result.outcome == "ok"
 
 
 def read_energy_level(persona_dir: Path) -> float:
