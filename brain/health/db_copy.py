@@ -71,7 +71,7 @@ from brain.bridge import stop_everything
 from brain.health import damage_note
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS
-from brain.health.json_io import Recovery, read_json, write_json
+from brain.health.json_io import write_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import database_is_held
 from brain.memory.embedding_backfill import LEGACY_EMBEDDINGS_DB_FILENAME
@@ -90,6 +90,7 @@ from brain.utils.sqlite_open import (
     database_older_copy_path,
     hand_over_lost_changes,
     lost_changes,
+    newest_copy_counter,
     open_copy_source,
     refuse_until_put_back,
     remove_database_files,
@@ -277,19 +278,9 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
     try:
         if not any(_older_is_due(db) for db in databases) or any(stat_path(database_copy_path(db)) is None for db in databases):
             return True
-        if len(databases) > 1:  # an empty record may mean two current copies of two moments: the older ones stay
-            try:
-                record = read_json(
-                    persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME,
-                    default=dict,
-                    recover=Recovery.HEAL,
-                    expect=dict,
-                    persona_dir=persona_dir,
-                )
-            except OSError:  # one that cannot be read counts as empty
-                record = {}
-            if not all(db.name in record for db in databases):
-                return True
+        # an empty record may mean two current copies of two moments: the older ones stay
+        if len(databases) > 1 and any(newest_copy_counter(db) is None for db in databases):
+            return True
         for at, temp in zip(databases, temps, strict=True):
             remove_database_files(temp)
             # immutable: nothing appears beside the current copy

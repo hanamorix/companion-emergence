@@ -239,7 +239,7 @@ def test_an_older_copy_that_cannot_be_taken_stays(persona, monkeypatch, why):
     else:
         monkeypatch.setattr(dev_constants, "DB_COPY_STEP_PAGES", 1)
 
-        answers = iter([True])  # one message: a current copy started after it would go through
+        answers = iter([False, True])  # yes once, in the older copy: a current copy started after it would go through
         stop = lambda: next(answers, False)  # noqa: E731
 
     assert db_copy.copy_databases(persona, stop) is True
