@@ -1006,7 +1006,7 @@ def queue_leftovers(live: Path) -> list[Path]:
     Accepted edge (#838 2.3, P4): while ``damaged_files/`` cannot be listed, every gate run and outreach review stops and tries
     again next time (the two small jobs that run with the review stand still with it). No memory is lost; no message is
     reviewed or sent, and once 6 wait, new ones of some kinds are refused, as always at 6. The app makes this folder itself,
-    and no such case has been reported."""
+    and no such case has been reported. The pass 2 drain goes on with its queue instead (B72)."""
     folder = live.parent / dev_constants.DAMAGED_FILES_DIRNAME
     with reporting_io_fault(live.parent, folder):
         names = list_dir(folder)

@@ -25,8 +25,8 @@ Two DIFFERENT locks, both the existing ``brain.utils.file_lock.file_lock``
 primitive applied to different sidecar paths:
 
 * ``pass2_queue.json.lock`` (blocking) — guards every read-modify-write of
-  the queue FILE itself: each ``enqueue()`` append and each drained item's
-  pop-after-process. Held briefly per operation, never across a dispatched
+  the queue FILE itself and of the files set aside from it: each ``enqueue()``
+  append and each drained item's pop-after-process. Held briefly per operation, never across a dispatched
   item's own run (which can take up to ~137s, 2-plan.md §4.1) — that would
   block a concurrent enqueue for the whole item. A drainer always re-reads
   the file fresh under this lock before removing an item BY ID, so an
@@ -373,7 +373,7 @@ def _dispatch(record: dict[str, Any], *, persona_dir: Path, write_read: bool = T
                 persona_dir=persona_dir,
             )
         except ThrottleDeferred:
-            raise  # #456/#473: "not now": stop the drain before the pop; the record stays at the head
+            raise  # #456/#473: "not now": stop the drain before the record is taken out; it stays where it is
         except Exception:  # noqa: BLE001 — an item failure must not kill the drain
             log.error(
                 "pass2_queue item failed (id=%s, kind=monologue); continuing",
@@ -507,8 +507,8 @@ def drain_in_own_thread(persona_dir: Path) -> None:
     checks only a reply or a stop (``reply_gate_open``), never the heartbeat. A reply that stops the drain with work left
     makes it wait again; it ends when the queue is empty, a stop was requested, another process holds the drain lock
     (``drain_all_locked`` returned 0), the reply gate cannot answer (fails closed: no spinning on it), or an item raised
-    a refusal (``ThrottleDeferred``: expired login, stopping): that item stays at the head of the saved queue and waits for
-    the next reply's thread or the next start (there is no retry trigger by design).
+    a refusal (``ThrottleDeferred``: expired login, stopping): that item stays where it is (the head of the saved queue, or
+    its set-aside file) and waits for the next reply's thread or the next start (there is no retry trigger by design).
 
     Edge (L2 item 32): an item queued in the instant before an earlier thread lets go of the drain lock gets a ``drained == 0``
     from its own thread. The earlier thread looks at the queue length again after its drain returns, so it takes that item;
@@ -548,7 +548,7 @@ def drain_in_own_thread(persona_dir: Path) -> None:
                 refused_with_free_slot = True  # the slot was released just after the refusal: try once more
     except cli_throttle.ThrottleDeferred as exc:
         # Accepted edge (principles P4; #650 / draft PR #655, commit note on the bug round step 6 commit): after a
-        # refusal such as an expired login, this thread ends and the refused item waits at the head of the saved queue for
+        # refusal such as an expired login, this thread ends and the refused item waits where it is for
         # the next reply's thread or the next start. Nothing retries it in between, by design: a retry trigger would be a
         # new mechanism. Rare (a login that expired while work was queued) and nothing is lost, the item stays saved.
         log.info("pass-2 thread ended: %s; the queue stays saved", exc)

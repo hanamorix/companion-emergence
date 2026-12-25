@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
+from brain import cli as brain_cli
 from brain import dev_constants
 from brain.bridge import cli_throttle
 from brain.chat import pass2_queue, tool_loop
@@ -171,6 +172,22 @@ def test_a_queue_that_cannot_be_moved_is_not_saved_over(tmp_path, held, monkeypa
 
     assert _queue(tmp_path).read_bytes() == before
     assert "pass2_queue.json" in _rows(tmp_path)
+
+
+@pytest.mark.parametrize("exit_drain", [True, False], ids=["exit-drain", "direct"])
+def test_a_removal_from_a_queue_that_cannot_be_read_or_moved_saves_nothing(tmp_path, held, monkeypatch, exit_drain) -> None:
+    """The entry ran and cannot be taken out: the queue keeps what it holds, and the --no-bridge exit does not crash."""
+    ran: list[str] = []
+    pass2_queue.enqueue(_probe("a", ran, lambda: held(_queue(tmp_path))), persona_dir=tmp_path)
+    pass2_queue.enqueue(_probe("b", ran), persona_dir=tmp_path)
+    monkeypatch.setattr(unreadable, "move_aside", _refuse)
+    if exit_drain:
+        brain_cli._drain_pass2_at_exit(tmp_path)
+    else:
+        with pytest.raises(OSError):
+            pass2_queue.drain_all_locked(tmp_path)
+    assert ran == ["a"]
+    assert _ids(_queue(tmp_path)) == ["a", "b"]
 
 
 def _no_lock(monkeypatch: pytest.MonkeyPatch) -> None:
