@@ -20,6 +20,7 @@ from brain.health import damage_note, question_notice, unreadable, walker
 from brain.health.alarm import compute_pending_alarms
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.recovery import engine as recovery
 from tests.unit.brain.bridge.test_db_repair_838 import (
     PAIR,
     Killed,
@@ -268,6 +269,27 @@ def test_after_a_kill_the_offer_names_the_folder_with_the_damaged_original(
     assert any(one.read_bytes() == original for one in kept if one.exists())
     _press(persona, "add_back", "yes", folder)
     assert _contents(persona) == ["latest", "newer", "newest", "old"]
+
+
+def test_a_yes_keeps_a_question_that_took_a_folder_it_did_not_read(persona, monkeypatch):
+    """Build answer B83."""
+    name = "damaged_files/20261223T000000.000000Z"
+    _pair(persona, {}, [])
+    _pair(persona / name, {"a": "good"}, [])
+    question_notice.offer(persona, "add_back", name, "why", folders=[name])
+    real = recovery.add_back
+
+    def add_back(*args):  # a further folder comes in while the yes runs
+        words = real(*args)
+        question_notice.update(persona, lambda data: data["files"][name]["folders"].append("damaged_files/later"))
+        return words
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "add_back", add_back)
+        _press(persona, "add_back", "yes", name)
+    assert _offer(persona)[0] == name and _contents(persona) == ["good"]
+    _press(persona, "add_back", "yes", name, 2)
+    assert _files(persona) == {}
 
 
 def _unwritable_notice(monkeypatch) -> list[bool]:

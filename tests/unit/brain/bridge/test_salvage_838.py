@@ -1573,11 +1573,12 @@ def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
     kept = persona / name
     kept.mkdir(parents=True)
     path = _three(kept)
+    _run(path, "UPDATE memories SET content_snapshot = 'full b' WHERE id = 'b'")
     if copy:
         shutil.copy(path, sqlite_open.database_copy_path(path))
     _spoil(path, "memories", "UPDATE memories SET importance = NULL WHERE id = 'a'")  # held already: not counted
     _spoil(path, "memories", "UPDATE memories SET content = NULL WHERE id = 'c'")
-    # not taken over, or set anew by the add-back: nothing of it is counted
+    # the last access is set anew by the add-back: nothing of it is counted
     _spoil(path, "memories", "UPDATE memories SET recall_count = 'abc', state = x'00', last_accessed_at = 'no time' WHERE id = 'b'")
     with closing(MemoryStore(persona / "memories.db")) as store:
         memory = Memory.create_new(content="held", memory_type="event", domain="d")
@@ -1589,7 +1590,9 @@ def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
     rows = _query(persona / "memories.db", "SELECT id, content, importance FROM memories ORDER BY id")
     added = [("b", "text b", 7.0)] + ([("c", "text c", 7.0)] if copy else [])
     assert [row for row in rows if row[0] != "a"] == added and rows[0][1] == "held"
-    counts = (1, 0) if copy else (0, 1)
+    faded = _query(persona / "memories.db", "SELECT state, content_snapshot, recall_count FROM memories WHERE id = 'b'")
+    assert faded == [("fading", "full b", 2.0 if copy else 0.0)]
+    counts = (2, 0) if copy else (1, 1)
     assert words.endswith(
         f"In memories.db, entries with a damaged value that was replaced: {counts[0]}. "
         f"Entries that could be read and were left out: {counts[1]}."

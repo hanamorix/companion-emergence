@@ -1717,8 +1717,20 @@ def _build_gated_jobs(
             nonlocal copy_not_before
             if time.monotonic() < copy_not_before:
                 return JobOutcome.SKIPPED
-            pair_kept = db_copy.copy_databases(persona_dir, should_stop)
-            if should_stop is not None and should_stop():
+            stopped = False
+
+            def stop_or_chat() -> bool:
+                return (should_stop is not None and should_stop()) or not cli_throttle.is_chat_idle()
+
+            def stop_copying() -> bool:
+                """A stop, or a chat that is not idle (#838 B91). Once yes it stays yes, and it is asked only where a yes
+                leaves a copy cut short or not started."""
+                nonlocal stopped
+                stopped = stopped or stop_or_chat()
+                return stopped
+
+            pair_kept = db_copy.copy_databases(persona_dir, stop_copying, stop_or_chat)
+            if stopped:
                 return JobOutcome.PAUSED
             if pair_kept:
                 return JobOutcome.COMPLETED

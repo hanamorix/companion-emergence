@@ -89,6 +89,7 @@ from argparse import Namespace
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from brain import dev_constants
@@ -114,6 +115,7 @@ from brain.utils.damaged_files import (
 )
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import (
+    PathStat,
     delete_file,
     delete_tree,
     is_writable,
@@ -200,27 +202,79 @@ def run_repair(persona_dir: Path, *, sleep: Callable[[float], None] = time.sleep
 
 
 class _KeptAside:
-    """What one repair process has kept aside, or has put in place itself, so that a further attempt keeps no file a second
-    time (spec 8.7, build answer B66): a repair that fails for days keeps one set.
-
-    Accepted edges (P4):
-    - a ``-wal`` that cannot be moved for days is not one of them, because nothing may be in a ``-wal``: each attempt then
-      keeps a set, a link to the same file where the disk can do that and a copy where it cannot;
-    - a file this process put there is kept no second time, because it can be made again from the copy and the log; when the
-      log is lost before the next attempt, that attempt puts the bare copy over it and what only the log held is gone."""
+    """What one repair process has kept aside, or has put in place itself, so that a further attempt copies no unchanged kept
+    file again, except into a new set (spec 8.7, build answers B66, B83): a repair that fails for days keeps one set, also
+    at a ``-wal`` that cannot be moved, and what is kept only later goes beside the kept copy it belongs to
+    (:meth:`folder`)."""
 
     def __init__(self) -> None:
-        # (database, the key of the file that was in place) -> where it is kept; None for a file that was put there
-        self._known: dict[tuple[Path, tuple[int, int, int]], Path | None] = {}
-        self.last: dict[Path, Path] = {}  # database -> where its file was last kept
+        # (database or hourly copy, the key of the file that was in place) -> where it is kept, with the size and time of the
+        # kept file as it was made (a disk can keep coarser times); for a file that was put there, whether the change log was
+        # replayed into it
+        self._known: dict[tuple[Path, tuple[int, int, int]], tuple[Path, int, int] | bool] = {}
+        self.last: dict[Path, Path] = {}  # database or hourly copy -> where its file was last kept
         self.folders: set[str] = set()  # the folders of damaged_files/ filled by this process, persona-relative
 
-    def kept(self, db: Path, key: tuple[int, int, int], where: Path) -> None:
-        self._known[db, key] = where
-        self.last[db] = where
+    def kept(self, path: Path, key: tuple[int, int, int], where: Path) -> None:
+        made = stat_path(where)
+        self._known[path, key] = (where, made.size, made.mtime_ns)
+        self.last[path] = where
 
-    def put(self, db: Path, key: tuple[int, int, int]) -> None:
-        self._known[db, key] = None
+    def put(self, db: Path, key: tuple[int, int, int], replayed: bool) -> None:
+        self._known[db, key] = replayed
+
+    def forget_put(self, databases: list[Path], *, replayed_only: bool = False) -> None:
+        """A file put at one of ``databases`` (``replayed_only``: one with the change log in it) is kept like any other."""
+        self._known = {
+            (path, key): known
+            for (path, key), known in self._known.items()
+            if path not in databases or not isinstance(known, bool) or (replayed_only and not known)
+        }
+
+    def holds(self, path: Path, live: PathStat, dated: Path | None = None) -> bool:
+        """Whether the file ``live`` at ``path`` has a kept copy (under ``dated``, when given) that is as it was made."""
+        known = self._known.get((path, live.key))
+        if not isinstance(known, tuple) or (dated is not None and not known[0].is_relative_to(dated)):
+            return False
+        there = stat_path(known[0])
+        return there is not None and (there.size, there.mtime_ns) == known[1:]
+
+    def keep_copy(self, persona_dir: Path, db: Path, stamp: str) -> None:
+        """Keep the hourly copy of ``db`` in the dated folder ``stamp``, unless it is kept there already."""
+        copy = database_copy_path(db)
+        live = stat_path(copy)
+        if live is not None and self.holds(copy, live, persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp):
+            return
+        where = link_aside(copy, persona_dir, stamp)
+        self.kept(copy, live.key, where)
+
+    def folder(self, persona_dir: Path, databases: list[Path]) -> str | None:
+        """The stamp of the dated folder that a further attempt on ``databases`` adds to: the one of their kept copy, else of
+        a kept hourly copy. None, for a new set, when there is none, or when the folder has a file of a name that would have
+        to go there: a ``-wal`` or ``-journal`` joins a kept database only while the file in place is that very file."""
+        paths = [*databases, *(database_copy_path(db) for db in databases)]
+        home = next((self.last[path] for path in paths if path in self.last), None)
+        if home is None:
+            return None
+        root = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
+        dated = root / home.relative_to(root).parts[0]
+        for db in databases:
+            live = stat_path(db)
+            sides = [
+                suffix
+                for suffix in ("-wal", "-journal")
+                if (side := stat_path(db.with_name(db.name + suffix))) is not None and side.size
+            ]
+            if live is not None and not self.holds(db, live, dated):
+                names = ["", "-wal", "-journal"]  # the file goes there, so nothing of an older one may be beside it
+            elif live is not None:
+                names = sides
+            else:
+                names = ["", *sides] if sides else []
+            kept = dated / db.relative_to(persona_dir)
+            if any(stat_path(kept.with_name(kept.name + suffix)) is not None for suffix in names):
+                return None
+        return dated.name
 
     def already(self, databases: list[Path]) -> bool:
         """Whether every file in place is one that is kept, and still lies where it was kept, or that was put there, unchanged
@@ -233,13 +287,8 @@ class _KeptAside:
             live = stat_path(db)
             if live is None:
                 continue
-            if (db, live.key) not in self._known:
+            if not isinstance(self._known.get((db, live.key)), bool) and not self.holds(db, live):
                 return False
-            where = self._known[db, live.key]
-            if where is not None:
-                there = stat_path(where)
-                if there is None or (there.size, there.mtime_ns) != (live.size, live.mtime_ns):
-                    return False
         return True
 
 
@@ -262,10 +311,12 @@ class _HeldOffer:
       the damaged file, leaves a ``-wal`` older than the file it is read with: both are read, and links that had weakened
       away, and an older text, can come back;
     - where the disk has no hard links and the repair was killed between the copy of ``memories.db`` and the move of its
-      ``-wal``, with an older version then writing that ``-wal`` into the file, the first copy is read by itself, and what was
-      deleted in that ``-wal`` can come back;
-    - a folder added while a yes is being carried out (a question written late, after the app has started) leaves with the
-      question that the yes settles, unread;
+      ``-wal``, with an older version then writing that ``-wal`` into the file, the first copy is read by itself. A yes of a
+      comparison leaves out what was deleted, by the records that forgetting and the dedup sweep write before they delete.
+      After a replay that could not run such a memory can come back (S26): one forgotten after the hourly copy, and one
+      deleted in that ``-wal`` when the first copy's time was not set (cut off, or killed before its time was copied). As
+      elsewhere, a memory forgotten a second time, and one in a list of deleted memories that cannot be read, are not left
+      out;
     - when one attempt could not replay the log and a later one could, the words say more than was lost, and a deleted memory
       can come back with the yes, as after any replay that could not run (S26)."""
 
@@ -313,8 +364,8 @@ class _HeldOffer:
 
     def make(self, stamp: str, copied: str, lost: str | None, found: recovery.Found | None = None) -> None:
         """Before the first file of the pair is moved, at every attempt: write the question when there is a reason (``lost``,
-        see `recovery.add_back_offer`, or memories or links ``found``), and add this attempt's folder to it when it is there
-        already. None when there was no damaged ``memories.db``, or an empty one."""
+        see `recovery.add_back_offer`, or memories or links ``found``), and add the folder that this attempt writes to when it is
+        there already. None when there was no damaged ``memories.db``, or an empty one."""
         reason = lost is not None or (found is not None and bool(found.memories or found.links))
         if not reason and not self._asked():
             return
@@ -331,7 +382,7 @@ class _HeldOffer:
             # is that one also after the next hourly copying. Accepted edge (P4): when it cannot be kept, the add-back has no
             # copy.
             try:
-                link_aside(database_copy_path(self._persona_dir / "memories.db"), self._persona_dir, stamp)
+                self.aside.keep_copy(self._persona_dir, self._persona_dir / "memories.db", stamp)
             except OSError as exc:
                 logger.warning("repair: the copy could not be kept beside the damaged database (%s)", exc)
         if not folders:
@@ -836,8 +887,7 @@ def _salvage(
         stamp = _filename_safe_timestamp(datetime.now(UTC))
         for group, found, _ in ready:
             damage_note.set_begun(persona_dir, group)
-            aside.folders.add(f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}")  # for `_count_the_days`
-            _swap_salvaged(persona_dir, group, found, stamp)
+            _swap_salvaged(persona_dir, group, found, stamp, aside)
             restored.update(group)  # done: a retry of a later step does not salvage it again
             _leave_the_note(persona_dir, group)
         for path, _ in _salvage_answers(persona_dir):
@@ -1009,13 +1059,21 @@ def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Call
     return False
 
 
-def _swap_salvaged(persona_dir: Path, group: list[str], found: dict[str, Path], stamp: str) -> None:
+def _swap_salvaged(
+    persona_dir: Path, group: list[str], found: dict[str, Path], stamp: str, aside: _KeptAside
+) -> None:
     """Swap the salvaged databases of one group in (spec 8.11 step 6). Every hourly copy of the group is kept aside too, read
-    or not (build answers B14, B53), and so is what lies at a ``hebbian.db`` that is gone, which the next open makes new. No
-    log is replayed: the pair's logs are moved aside, to be made anew, and the pair record says what is there now."""
-    copies = [copy for name in group if stat_path(copy := database_copy_path(persona_dir / name)) is not None]
-    for copy in copies:  # before the swap: a repair killed after it finds the copy kept
-        link_aside(copy, persona_dir, stamp)
+    or not (build answers B14, B53), and so is what lies at a ``hebbian.db`` that is gone, which the next open makes new. A
+    further attempt adds to the folder of an earlier one (``aside``, build answer B83). No log is replayed: the pair's logs
+    are moved aside, to be made anew, and the pair record says what is there now."""
+    databases = [persona_dir / name for name in group]
+    aside.forget_put(databases)  # what a salvage puts in place cannot be made again: a later attempt keeps it
+    stamp = aside.folder(persona_dir, databases) or stamp
+    aside.folders.add(f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}")  # for `_count_the_days`
+    copies = [copy for db in databases if stat_path(copy := database_copy_path(db)) is not None]
+    for db in databases:  # before the swap: a repair killed after it finds the copy kept
+        if database_copy_path(db) in copies:
+            aside.keep_copy(persona_dir, db, stamp)
     for name in group:
         if name not in found:
             db = persona_dir / name
@@ -1023,15 +1081,13 @@ def _swap_salvaged(persona_dir: Path, group: list[str], found: dict[str, Path], 
             for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
                 if stat_path(db.with_name(db.name + suffix)) is not None:
                     raise OSError(f"{db.name}{suffix} could not be moved aside")
-    # a new record at every call, so that each attempt keeps a set: what a salvage puts in place cannot be made again
-    _swap(persona_dir, list(found), list(found.values()), stamp, _KeptAside())
+    _swap(persona_dir, list(found), list(found.values()), stamp, aside)
     for copy in copies:  # before the record, which must not match a copy that stays
         delete_file(copy)
     for name in group:  # the temps of a restore that was tried first: left, they would read as a half-made swap
         remove_database_files(_temp(persona_dir / name))
     if group != list(PAIR_DATABASES):
         return
-    databases = [persona_dir / name for name in group]
     logs = _logs_there(databases)
     if logs:
         for db in databases:
@@ -1161,6 +1217,9 @@ def _restore(
     temps, record = _verified_temps(persona_dir, databases)
     pair = names == list(PAIR_DATABASES)
     lost = _replay(databases, temps) if pair else None  # why the logged changes could not be replayed
+    aside = _KeptAside() if offer is None else offer.aside
+    if lost is not None:  # what an earlier attempt's replay put in place cannot be made again now (B83)
+        aside.forget_put(databases, replayed_only=True)
     logs: list[Path] = []  # to be moved aside below
     if lost is not None:
         temps, record = _verified_temps(persona_dir, databases)  # the copies as they are: nothing half replayed
@@ -1179,7 +1238,7 @@ def _restore(
         for name, db in zip(names, databases, strict=True)
     }
     found = None
-    aside = _KeptAside() if offer is None else offer.aside
+    stamp = aside.folder(persona_dir, databases) or stamp
     if offer is not None:
         if pair and lost is None:
             begun = damage_note.begun_of(damage_note.read_note(persona_dir))
@@ -1187,7 +1246,7 @@ def _restore(
         damage_note.set_begun(persona_dir, names)  # nothing is moved when this cannot be written
         if pair:
             offer.make(stamp, times["memories.db"], lost, found)
-    _swap(persona_dir, names, temps, stamp, aside, older)
+    _swap(persona_dir, names, temps, stamp, aside, older, replayed=pair and lost is None)
     for name, db in zip(names, databases, strict=True):
         copied = times[name]
         usual: AnomalyAction = "database_restored" if lost is None else "restored_without_replay"
@@ -1262,11 +1321,19 @@ def _found_words(found: recovery.Found) -> str:
 
 
 def _swap(
-    persona_dir: Path, names: list[str], temps: list[Path], stamp: str, aside: _KeptAside, older: object = None
+    persona_dir: Path,
+    names: list[str],
+    temps: list[Path],
+    stamp: str,
+    aside: _KeptAside,
+    older: object = None,
+    *,
+    replayed: bool = False,
 ) -> None:
-    """Keep the databases of one group aside and rename ``temps`` over them (spec 8.7 step 3 (d)). Nothing is kept when all
-    that lies in place is kept already (``aside``, build answer B66). ``older`` is the name of the database whose kept file the
-    note is to say."""
+    """Keep the databases of one group aside in the dated folder ``stamp`` and rename ``temps`` over them (spec 8.7 step 3
+    (d)). Nothing is kept when all that lies in place is kept already (``aside``, build answer B66); of a database that is
+    kept in that folder already only the side files go there (B83). ``older`` is the name of the database whose kept file the
+    note is to say; ``replayed``, that ``temps`` hold the change log."""
     databases = [persona_dir / name for name in names]
     for temp in temps:  # after the last thing that writes them: a replay, a check's mend or the salvage
         for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
@@ -1281,11 +1348,19 @@ def _swap(
                 delete_file(db.with_name(db.name + suffix))
         else:
             live = stat_path(db)
-            kept = move_database_aside(db, persona_dir, replacement_follows=True, stamp=stamp)
-            if live is not None:
-                if kept is None:
-                    raise OSError(f"the damaged {db.name} could not be kept aside")
-                aside.kept(db, live.key, kept)
+            dated = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp
+            held = live is not None and aside.holds(db, live, dated)
+            # recorded as soon as the copy is made, also when a side file then cannot be moved
+            kept = move_database_aside(
+                db,
+                persona_dir,
+                replacement_follows=True,
+                stamp=stamp,
+                sidecars=dev_constants.DATABASE_SIDECAR_SUFFIXES if held else None,
+                on_kept=None if live is None or held else partial(aside.kept, db, live.key),
+            )
+            if live is not None and not held and kept is None:
+                raise OSError(f"the damaged {db.name} could not be kept aside")
         where = aside.last.get(db)
         if name == older and where is not None:
             damage_note.set_older_kept(persona_dir, where.relative_to(persona_dir).as_posix())
@@ -1296,7 +1371,7 @@ def _swap(
     for db, temp in zip(databases, temps, strict=True):  # memories first, then hebbian
         key = stat_path(temp).key
         replace_file(temp, db)  # atomic-write: ok -- publishes a checked database over the damaged one by rename
-        aside.put(db, key)
+        aside.put(db, key, replayed)
 
 
 def _tell_of_older(persona_dir: Path, name: str, where: str, copied: str, lost: str | None) -> None:
@@ -1445,6 +1520,9 @@ def put_back_rebuildable(persona_dir: Path) -> None:
     - a process that still has the old file open keeps writing to the moved one (S79);
     - damage that appears after the bridge's first open of the file is found at its next start;
     - a copy cut to zero bytes by the disk passes its check and is put back as an empty database.
+
+    The one set of B83 is a repair process's: a pass remembers nothing of the one before, so at a ``-wal`` that cannot be
+    moved each pass keeps the file again.
     """
     for name in sorted(damage_note.REBUILDABLE_DATABASES):
         db = persona_dir / name

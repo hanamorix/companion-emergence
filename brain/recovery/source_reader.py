@@ -17,6 +17,7 @@ from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory.hebbian import MAX_WEIGHT
 from brain.memory.store import Memory, _coerce_utc
 from brain.utils.sqlite_open import (
+    _MEMORY_STATES,
     CopyRows,
     DatabaseFile,
     PrivateTextConnection,
@@ -29,6 +30,7 @@ from brain.utils.sqlite_open import (
     mend_row,
     open_copy_source,
     readable_rows,
+    state_without_word,
     table_as_made,
     untouched_uri_options,
 )
@@ -36,7 +38,10 @@ from brain.utils.sqlite_open import (
 logger = logging.getLogger(__name__)
 
 # The columns of a source memory that the add-back takes over (the last access is set anew): what damage holds in any other is
-# not looked at.
+# not looked at. Not taken over: the search vector and the cluster, each with its model (their own jobs make them anew),
+# ``protected`` (nothing reads it), the last access of a memory and of a link (set to the time of the add-back, so a returned
+# one is judged as newer, never as weaker) and the other tables of ``memories.db`` (#838 S26, S247). Accepted edge (P4): a
+# faded memory whose snapshot the file no longer has comes back without its full text.
 _ADDED = frozenset(
     {
         "id",
@@ -51,6 +56,9 @@ _ADDED = frozenset(
         "active",
         "metadata_json",
         "peak_emotion_intensity",
+        "state",
+        "content_snapshot",
+        "recall_count",
     }
 )
 
@@ -207,6 +215,12 @@ def _memory_of(d: dict) -> Memory | None:
             last_accessed = _coerce_utc(la)
         except ValueError:
             last_accessed = None
+    # Only what may be stored: the writer of the new row puts these three in as they are. A snapshot that is not text is
+    # dropped, on ``--from`` without a message (the add-back has mended or counted it before).
+    snapshot = d.get("content_snapshot")
+    snapshot = snapshot if isinstance(snapshot, str) else None
+    state = d.get("state")
+    recalls = d.get("recall_count")
     return Memory.from_stored_row(
         id=mid,
         content=content,
@@ -220,9 +234,9 @@ def _memory_of(d: dict) -> Memory | None:
         last_accessed_at=last_accessed,
         active=bool(d.get("active", 1)),
         metadata=_loads_dict(d.get("metadata_json")),
-        state=d.get("state") or "active",
-        content_snapshot=d.get("content_snapshot"),
-        recall_count=float(d.get("recall_count") or 0.0),
+        state=state if state in _MEMORY_STATES else state_without_word(snapshot),
+        content_snapshot=snapshot,
+        recall_count=float(recalls) if isinstance(recalls, (int, float)) else 0.0,
         peak_emotion_intensity=float(d.get("peak_emotion_intensity") or 0.0),
     )
 

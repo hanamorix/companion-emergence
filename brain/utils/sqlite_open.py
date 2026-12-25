@@ -82,10 +82,11 @@ Accepted edges of change recording (#838 step 21, P4):
 - A log that another process locks after the open, or that is damaged past the pages an open reads, fails the data write that
   meets it (spec 8.4: a connection that records never changes a row without its log row).
 
-Accepted edges of `copy_database`: `Connection.backup` retries a locked source without a bound (a stuck holder stalls the thread that
-called it); the copy of a WAL database is itself flagged WAL, so while it is open it makes `-wal` and `-shm` files beside it, which the
-last close removes; a crash between the backup and the caller's publish leaves the temp file (and those sidecars) where the caller put
-it, so the caller removes them before its next copy.
+Accepted edges of `copy_database`: in its one-step form `Connection.backup` retries a locked source without a bound (a stuck holder
+stalls the thread that called it; the form that may be stopped fails after the busy timeout, at the read that takes its snapshot); a
+rollback-journal source holds its writers off for the whole copy; the copy of a WAL database is itself flagged WAL, so while it is
+open it makes `-wal` and `-shm` files beside it, which the last close removes; a crash between the backup and the caller's publish
+leaves the temp file (and those sidecars) where the caller put it, so the caller removes them before its next copy.
 
 Accepted edges of `move_database_aside` (#838 s19 E1, P4): in rename mode (`replacement_follows=False`) the sidecars move before the main
 file, so a stale journal never meets a fresh database; if the main file's move then fails the sidecars are already in the stamp folder
@@ -131,7 +132,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
 from brain import dev_constants
 from brain.health import integrity_retry
-from brain.utils.atomic_write import copy_synced
+from brain.utils.atomic_write import copy_synced, flushing_handle
 from brain.utils.damaged_files import (
     KeepAside,
     keep_aside_decision,
@@ -1748,7 +1749,7 @@ def _file_uri(db_path: str | Path, mode: str) -> str:
     return f"{Path(db_path).absolute().as_uri()}?mode={mode}"
 
 
-def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
+def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int, should_stop: Callable[[], bool]) -> None:
     """Delete the rows numbered ``up_to`` or below, lowest first, one transaction a slice. The next slice's row count comes from
     how long the last one held the write lock, its commit included (a commit costs with the bytes it frees). The shortest hold
     since the last one-row slice is what a commit costs on this disk whatever its size; a slice aims to hold the lock no more
@@ -1764,7 +1765,7 @@ def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
             deleted = conn.execute(delete, (up_to, rows)).rowcount
         held = time.monotonic() - started
         conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        if deleted < rows:
+        if deleted < rows or should_stop():
             return
         # measured again at every one-row slice: a disk that turns slower would else hold the slices at one row for good
         shortest = held if rows == 1 else min(shortest, held)
@@ -1774,13 +1775,14 @@ def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
         time.sleep(dev_constants.CHANGE_LOG_CLEAR_SLICE_S)
 
 
-def clear_change_log(db_path: str | Path, up_to: int) -> None:
+def clear_change_log(db_path: str | Path, up_to: int, should_stop: Callable[[], bool] = lambda: False) -> None:
     """Delete the rows numbered ``up_to`` or below from the change log of ``db_path`` (spec 8.3).
 
     ``up_to`` is the counter stored in the database's newly published copy, never the live one: every row's number is the counter at
     its change (build answer B17), so a change made after the copy has a higher number and stays. Only the log file is opened, so the database is not locked. A store's write needs the log's write lock, so
     the rows go in slices, lowest numbers first, each its own transaction, with a pause between them that a waiting writer's
-    retries fall into (a clearing cut short leaves the higher rows, and the next one takes them). The log's highest number
+    retries fall into; between two slices ``should_stop`` is asked (#838 B91). A clearing cut short leaves the higher rows, and
+    the next one takes them. The log's highest number
     (``sqlite_sequence``) stays. A log that is not there, or was never prepared, has nothing to clear. A failure is reported and
     never raised: the copy stands, and a later clearing takes the rows."""
     db_path = Path(db_path)
@@ -1796,7 +1798,7 @@ def clear_change_log(db_path: str | Path, up_to: int) -> None:
         ) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
                 return
-            _clear_in_slices(conn, log, up_to)
+            _clear_in_slices(conn, log, up_to, should_stop)
     except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
         from brain.health.report import report_io_fault
 
@@ -2150,8 +2152,13 @@ def check_database_file(
     _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends).close()
 
 
-def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
-    """Copy the database ``source`` has open into a NEW file ``dest`` with ``sqlite3.Connection.backup`` (every page, one step).
+class CopyStoppedError(Exception):
+    """`copy_database` was asked to stop: no failure, and nothing of the copy is left."""
+
+
+def copy_database(source: sqlite3.Connection, dest: str | Path, should_stop: Callable[[], bool] | None = None) -> None:
+    """Copy the database ``source`` has open into a NEW file ``dest`` with ``sqlite3.Connection.backup`` (every page, one step;
+    with ``should_stop``, in steps that raise `CopyStoppedError` when it answers yes, `_backup_in_steps`).
 
     The standard-library copy sees the WAL's committed pages, which a byte copy of the main file does not. It is the copy and
     nothing else (spec 8.3, 8.10): no integrity check, no publishing over an older copy; the caller makes the check when its own
@@ -2166,8 +2173,11 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
         raise FileExistsError(errno.EEXIST, "database copy destination exists", str(dest))
     target = sqlite3.connect(str(dest), factory=PrivateTextConnection)
     try:
-        source.backup(target)
-        target.close()
+        if should_stop is None:
+            source.backup(target)
+            target.close()
+        else:
+            _backup_in_steps(source, target, dest, should_stop)
     except BaseException:
         try:
             target.close()
@@ -2177,6 +2187,27 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
         raise
 
 
+def _backup_in_steps(
+    source: sqlite3.Connection, target: sqlite3.Connection, dest: Path, should_stop: Callable[[], bool]
+) -> None:
+    """The copy a reply must not wait for (#838 B91): each step's pages are flushed before the next, so no large amount is left
+    to be written out at the end, and between two steps ``should_stop`` is asked. ``target`` is closed here."""
+    with flushing_handle(dest) as flush:
+
+        def after_step(status: int, remaining: int, _total: int) -> None:
+            flush()
+            if status == sqlite3.SQLITE_OK and remaining and should_stop():  # a failed step stays the failure it is
+                raise CopyStoppedError
+
+        source.execute("BEGIN")  # one read snapshot: without it a commit by another process starts the copy over
+        try:
+            source.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # the read that takes it
+            source.backup(target, pages=dev_constants.DB_COPY_STEP_PAGES, progress=after_step)
+        finally:
+            target.close()  # before the flushing handle: closing that one drops this process's locks on the file
+            source.rollback()
+
+
 def move_database_aside(
     db_path: str | Path,
     persona_dir: str | Path,
@@ -2184,6 +2215,7 @@ def move_database_aside(
     replacement_follows: bool,
     stamp: str | None = None,
     sidecars: tuple[str, ...] | None = None,
+    on_kept: Callable[[Path], None] | None = None,
 ) -> Path | None:
     """Keep a damaged database SET (the file and its ``-journal``, ``-wal`` and ``-shm``) under ``persona_dir/damaged_files/<stamp>/``,
     each file under its own relative path, and return where the main file is kept; None when the set was not completely kept aside,
@@ -2198,7 +2230,8 @@ def move_database_aside(
     first and the main file last, so a stale hot journal never meets the fresh database. ``stamp`` is a ``_filename_safe_timestamp``
     stamp: a caller that keeps a pair (``memories.db`` and ``hebbian.db``, spec 8.7) passes one for both calls so they share one
     folder; none makes a new one. ``sidecars`` moves only those files and leaves the main file where it is (the ``-wal`` and
-    ``-shm`` beside an empty or missing database, ``look_before_connect``); the result is then None.
+    ``-shm`` beside an empty or missing database, ``look_before_connect``); the result is then None. ``on_kept`` is called with
+    where the main file was linked, before the sidecars are moved, which can still fail (#838 B83).
 
     One row on success (kind ``sqlite_integrity_fail``, action ``kept_aside``): ``file`` is the live main file's path relative to the
     persona folder (``known_names.db``, ``kindled_link/kindled_link.db``), never a sidecar's name (B5 Q4). An ``OSError`` writes one
@@ -2228,6 +2261,8 @@ def move_database_aside(
         present = sidecars is None and stat_path(db_path) is not None
         if present and replacement_follows:
             kept = link_aside(db_path, persona_dir, stamp)
+            if on_kept is not None:
+                on_kept(kept)
         for suffix in sidecars or dev_constants.DATABASE_SIDECAR_SUFFIXES:
             sidecar = db_path.with_name(db_path.name + suffix)
             if stat_path(sidecar) is None:
@@ -2955,8 +2990,7 @@ def mend_row(
     row (None when it has to be left out), the damaged columns, and its key (its row number where the table has none).
 
     A value comes from the row with the same key in the hourly copy (``copy_row``), never the one with the same row number.
-    A memory's ``state`` alone asks no copy: 'fading' when the row holds a ``content_snapshot``, else 'active' (#838 S273: a
-    faded memory keeps its full text there, and made active it would fade again and lose it).
+    A memory's ``state`` alone asks no copy: it goes by the row's own snapshot (`state_without_word`).
     Without a value from the copy, text that is no UTF-8 stays, with its replacement characters, when it passes the other
     tests (#838 S233). Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
     usable id, text or time, and a row of any other table, is left out. ``refused``: columns a CHECK of the new table refused.
@@ -3006,8 +3040,14 @@ def mend_row(
         if "embedding_model_id" in lacking and "embedding" in mended:
             mended["embedding"] = None
     if state:  # last: a ``content_snapshot`` that was itself mended counts
-        mended["state"] = "active" if mended.get("content_snapshot") is None else "fading"
+        mended["state"] = state_without_word(mended.get("content_snapshot"))
     return mended, damaged, key
+
+
+def state_without_word(snapshot: object) -> str:
+    """The ``state`` of a memory whose own is neither word: 'fading' when there is a ``content_snapshot``, else 'active'
+    (#838 S273: a faded memory keeps its full text there, and made active it would fade again and lose it)."""
+    return "active" if snapshot is None else "fading"
 
 
 def _filled(row: dict) -> dict | None:
@@ -3024,11 +3064,7 @@ def _filled(row: dict) -> dict | None:
         columns = _memory_columns(memory)
     except (TypeError, ValueError, OverflowError):  # a feeling that is no number: not what is being filled in
         columns = _memory_columns(_memory_of({**row, "content": "-", "emotions_json": None}))
-    return columns | {
-        "content_snapshot": memory.content_snapshot,
-        "recall_count": memory.recall_count,
-        "protected": 0,
-    }
+    return columns | {"protected": 0}
 
 
 def _shadows(name: str, virtual: dict[str, str]) -> bool:

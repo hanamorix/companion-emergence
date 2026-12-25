@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,7 +13,7 @@ def _seed_current(persona: Path):
                     domain="us", created_at=datetime(2026, 4, 2, tzinfo=UTC)))
     s.create(Memory(id="faded", content="short summary", memory_type="conversation",
                     domain="us", created_at=datetime(2026, 4, 2, tzinfo=UTC)))
-    # create() ignores `state`; force 'faded' into fading state via SQL.
+    # Force 'faded' into fading state via SQL.
     s._conn.execute(
         "UPDATE memories SET state='fading', content_snapshot='stale snapshot' WHERE id='faded'"
     )
@@ -56,6 +57,32 @@ def test_source_mode_restores_missing_and_unfades(tmp_path):
     assert refaded.content_snapshot is None
     assert s.get("keep").content == "kept"
     s.close()
+
+
+def test_from_a_source_keeps_fading_and_stores_only_what_may_be_stored(tmp_path):
+    """#838 B82: a source memory's fading comes with it, and no summary is written over a full text."""
+    # id -> the source's (state, snapshot, recall count), and what the persona then holds; it holds the "held" ones faded
+    cases = {
+        "faded": (("fading", "full", 3), ("s", "fading", "full", 3)),
+        "odd": (("odd", "full", "abc"), ("s", "fading", "full", 0)),
+        "blob": (("odd", b"x", 0), ("s", "active", None, 0)),
+        "held": (("fading", "full", 0), ("full", "active", None, 0)),
+        "held-lost": (("fading", None, 0), ("old", "fading", "s", 0)),
+    }
+    for name, held in (("src", cases), ("Canary", ["held", "held-lost"])):
+        (tmp_path / name).mkdir()
+        store = MemoryStore(tmp_path / name / "memories.db")
+        for mid in held:
+            state, snapshot, recalls = cases[mid][0] if name == "src" else ("fading", "s", 0)
+            store.create(Memory(id=mid, content="s" if name == "src" else "old", memory_type="event", domain="d",
+                                state=state, content_snapshot=snapshot, recall_count=recalls, created_at=datetime.now(UTC)))  # fmt: skip
+        store.close()
+
+    _apply_memory_restores(tmp_path / "Canary", _build_restore_plan(tmp_path / "Canary", source_dir=tmp_path / "src"))
+
+    rows = sqlite3.connect(tmp_path / "Canary" / "memories.db").execute(
+        "SELECT id, content, state, content_snapshot, recall_count FROM memories")  # fmt: skip
+    assert {row[0]: row[1:] for row in rows} == {mid: then for mid, (_, then) in cases.items()}
 
 
 def test_graveyard_mode_restores_from_summary(tmp_path):
