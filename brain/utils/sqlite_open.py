@@ -2485,6 +2485,7 @@ def salvage_database(
     in_part: list[str] | None = None,
     stopped: list[str] | None = None,
     tally: RowTally | None = None,
+    beside: Path | None = None,
 ) -> Path | None:
     """A new database in ``workdir`` with what can be read of ``source``, which passes the integrity check; None when nothing
     can be read of it (no table at all, or every reading fails). ``needs`` names a table without which it is not the database
@@ -2519,14 +2520,14 @@ def salvage_database(
             partial(_recover_with_program, stopped=stopped, hourly=hourly, tally=tally),
             partial(_read_with_python, hourly=hourly, tally=tally),
         ):
-            copy = _fresh_copy(source, workdir)
+            copy = _fresh_copy(source, workdir, beside)
             remove_database_files(out)
             tally.clear()
             sound = reading is _copy_if_sound
             if reading(copy, out) and _is_salvage(out, needs, expected, sound=sound):
                 _drop_triggers(out)
                 if in_part is not None and not sound:
-                    if not _reads_to_the_end(_fresh_copy(source, workdir)) or _lacks(out, expected):
+                    if not _reads_to_the_end(_fresh_copy(source, workdir, beside)) or _lacks(out, expected):
                         in_part.append(source.name)
                 return out
             if shutil.disk_usage(workdir).free < stat_path(source).size:  # the program and SQLite do not say "disk full" apart
@@ -2538,12 +2539,12 @@ def salvage_database(
             remove_database_files(workdir / name)
 
 
-def database_holds_no_table(source: Path, workdir: Path) -> bool:
+def database_holds_no_table(source: Path, workdir: Path, beside: Path | None = None) -> bool:
     """True when ``source`` opens cleanly and holds no table, which is what a refused open leaves behind (build answer B53).
     A held file, a full disk or a disk error raises."""
     from brain.health.anomaly import BrainIntegrityError
 
-    copy = _fresh_copy(source, workdir)
+    copy = _fresh_copy(source, workdir, beside)
     try:
         check_database_file(copy, caller="salvage")
         with closing(sqlite3.connect(copy, factory=PrivateTextConnection)) as conn:
@@ -2623,11 +2624,15 @@ def _reads_to_the_end(copy: Path) -> bool:
     return True
 
 
-def _fresh_copy(source: Path, workdir: Path) -> Path:
+def _fresh_copy(source: Path, workdir: Path, beside: Path | None = None) -> Path:
+    """``source`` with its side files, copied into ``workdir``. ``beside`` is a kept copy of it: a side file that is not
+    beside ``source``, or holds nothing there, is taken from beside that."""
     copy = workdir / _SALVAGE_COPY
     remove_database_files(copy)
     for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
         part = source.with_name(source.name + suffix)
+        if beside is not None and suffix and ((there := stat_path(part)) is None or not there.size):
+            part = beside.with_name(beside.name + suffix)
         if stat_path(part) is not None:
             copy_synced(part, target := copy.with_name(copy.name + suffix))
             make_writable(target)  # it keeps the mode of a file that may not be written; Windows then refuses its delete
