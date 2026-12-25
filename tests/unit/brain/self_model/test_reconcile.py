@@ -895,9 +895,12 @@ def test_an_undo_whose_save_fails_returns_an_error_instead_of_raising(tmp_path: 
     _after_the_state_change(monkeypatch, both)
     result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
 
-    assert result == {"error": f"{_CHANGE_STEM}: something could not be read or saved."}
+    assert result == {
+        "error": f"{_CHANGE_STEM}: something could not be read or saved. "
+        "The gap itself could not be reopened, so it still counts as acknowledged."  # the owner's yes on the wording: #956
+    }
     gap = load_or_recover(tmp_path)[0].current_gap
-    assert gap is not None and gap.status == "acknowledged"  # the undo could not be saved
+    assert gap is not None and gap.status == "acknowledged"  # as the text says
     assert load_audit(tmp_path)["reconciles_called"] == 0
 
 
