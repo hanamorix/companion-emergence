@@ -13,13 +13,15 @@ source_ref as an audit-trail string, not a seek offset, so this is fine.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.felt_time.state import Anchor
+from brain.health.json_io import iter_jsonl
 from brain.health.jsonl_reader import iter_jsonl_skipping_corrupt
+from brain.health.log_rotation import year_archives
 
 
 def _parse_ts(text: object) -> datetime | None:
@@ -109,10 +111,7 @@ def extract_all_with_meta(persona_dir: Path) -> tuple[list[Anchor], ExtractMeta]
     dream_ids: dict[str, str] = {}
     skipped = 0
     for type_, src in _SOURCES.items():
-        path = persona_dir / src.filename
-        # enumerate wraps the canonical reader to produce a valid-entry-index
-        # for source_ref (1-based, contiguous over non-corrupt dicts).
-        for entry_idx, entry in enumerate(iter_jsonl_skipping_corrupt(path), start=1):
+        for source_ref, entry in _rows(persona_dir / src.filename):
             if src.events is not None and entry.get("event") not in src.events:
                 continue
             if src.counts is not None and not src.counts(entry):
@@ -128,7 +127,6 @@ def extract_all_with_meta(persona_dir: Path) -> tuple[list[Anchor], ExtractMeta]
                 continue
             if src.label_key is not None and not label:
                 continue
-            source_ref = f"{src.filename}:{entry_idx}"
             if src.id_key is not None and isinstance(entry.get(src.id_key), str):
                 dream_ids[source_ref] = entry[src.id_key]
             keyed.append((parsed, len(keyed), Anchor(
@@ -142,6 +140,17 @@ def extract_all_with_meta(persona_dir: Path) -> tuple[list[Anchor], ExtractMeta]
     # so "newest" picks it (#676 D22).
     keyed.sort(key=lambda k: (k[0], k[1]))
     return [a for _, _, a in keyed], ExtractMeta(dream_ids=dream_ids, skipped_rows=skipped)
+
+
+def _rows(log_path: Path) -> Iterator[tuple[str, dict]]:
+    """(source_ref, row) for every valid row of a log, its year archives first: the rotation moves a year's rows whether
+    they were read or not (#954). An unreadable log raises; an archive that cannot be read gives the rows before the
+    damage and a warning, because it never heals and would stop felt time for good."""
+    for archive in year_archives(log_path):
+        for idx, row in enumerate(iter_jsonl(archive), start=1):
+            yield f"{archive.name}:{idx}", row
+    for idx, row in enumerate(iter_jsonl_skipping_corrupt(log_path), start=1):
+        yield f"{log_path.name}:{idx}", row
 
 
 def scan_since(persona_dir: Path, since_ts: str | None) -> list[Anchor]:

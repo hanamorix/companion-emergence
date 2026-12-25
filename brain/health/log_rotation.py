@@ -42,7 +42,7 @@ import shutil
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.health.json_io import Recovery, iter_jsonl_raw, write_jsonl
@@ -53,9 +53,14 @@ from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
-# The old year stays in the active log this long into January. Felt time reads only that log, some time after a row is
-# written, or days when the computer was off over New Year (#954).
-_YEAR_END_GRACE = timedelta(days=7)
+
+def year_archives(log_path: Path) -> list[Path]:
+    """The year archives of ``log_path`` (``<stem>.<year>.jsonl.gz``), oldest first; none for a log that has none.
+
+    The yearly rotation moves rows whether anyone has read them or not, so a reader that must miss nothing reads
+    these before the active log (#954).
+    """
+    return sorted(log_path.parent.glob(f"{log_path.stem}.[0-9][0-9][0-9][0-9]{log_path.suffix}.gz"))
 
 
 @contextmanager
@@ -201,8 +206,7 @@ def rotate_age_archive_yearly(
     """Split ``log_path`` by year; archive cold years to ``.YYYY.jsonl.gz``.
 
     Returns the list of newly-written archive paths. Empty if the log is
-    missing or contains only current-year entries. Last year counts as current
-    until 8 January (``_YEAR_END_GRACE``).
+    missing or contains only current-year entries.
 
     ``timestamp_field`` is the entry key holding an ISO 8601 timestamp.
     Defaults to ``"at"`` (the convention used by the supervisor's tick
@@ -230,7 +234,7 @@ def rotate_age_archive_yearly(
 
 
 def _rotate_yearly_locked(log_path: Path, now: datetime, timestamp_field: str) -> list[Path]:
-    current_year = (now - _YEAR_END_GRACE).year
+    current_year = now.year
 
     # Bucket entries by year. We read the whole file once into year buckets;
     # for soul_audit (low volume) this is fine, and the alternative
