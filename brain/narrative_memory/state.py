@@ -216,6 +216,8 @@ def load_or_recover(persona_dir: Path) -> ArcsState:
     know (an emptied log) is kept, and a closed arc missing from the state (past
     the recently_closed cap) never forces a replay. Nor does an arc the state holds
     closed whose close line the log has lost: a replay would open it again.
+    Accepted: a replay forced for another reason still opens such an arc, and past
+    the cap the state no longer holds it, so it forces one.
     """
     log_path = persona_dir / LOG_FILENAME
 
