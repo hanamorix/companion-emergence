@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -9,9 +12,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from brain.bridge.cli_throttle import ShutdownDeferred
+from brain.bridge.provider_auth import ProviderAuthDeferred
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import EmotionalSnapshot, SemanticContext
+from brain.memory.store import Memory, MemoryStore
 
 # A fixed non-UTC zone (not the host's OS timezone): check_send_allowed treats a
 # non-zero offset as already user-local and reads the wall-clock hour directly,
@@ -209,6 +215,81 @@ def test_review_tick_handles_compose_exception_as_error_decision(
     # Candidate is dropped from the queue (the fresh emission next event
     # will rejoin if still relevant).
     assert read_candidates(tmp_path) == []
+
+
+@pytest.mark.parametrize(("refusal", "calls_before_it"), [(ShutdownDeferred, 1), (ProviderAuthDeferred, 0)])
+def test_a_refused_call_keeps_every_reach_out_for_the_next_run(
+    tmp_path: Path, monkeypatch, refusal: type[Exception], calls_before_it: int
+) -> None:
+    """#1014: "not now" (the bridge is stopping, the login expired) is no failed composition: the refusal goes on to the
+    central pass, which runs the job again, and nothing is written or removed."""
+    monkeypatch.setattr("brain.initiate.review.reflection_run", _promote_all_reflection_run)
+    for i in range(2):
+        emit_initiate_candidate(
+            tmp_path, kind="message", source="dream", source_id=f"dream_{i}", emotional_snapshot=_snap(), semantic_context=_ctx()
+        )
+    waiting = [c.candidate_id for c in read_candidates(tmp_path)]
+    provider = MagicMock(complete=MagicMock(side_effect=["a subject"] * calls_before_it + [refusal("not now")] * 2))
+    with pytest.raises(refusal):
+        run_initiate_review_tick(tmp_path, provider=provider, voice_template="x", cap_per_tick=3)
+    assert provider.complete.call_count == calls_before_it + 1  # the second one is not tried either
+    assert [c.candidate_id for c in read_candidates(tmp_path)] == waiting
+    assert not (tmp_path / "initiate_audit.jsonl").exists()
+
+    answers = ["subject", "tone", '{"decision": "send_quiet", "reasoning": "x"}'] * 2
+    run_initiate_review_tick(
+        tmp_path, provider=MagicMock(complete=MagicMock(side_effect=answers)), voice_template="x", cap_per_tick=3
+    )
+    assert read_candidates(tmp_path) == []
+    rows = (tmp_path / "initiate_audit.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(row)["candidate_id"] for row in rows] == waiting
+
+
+@pytest.mark.parametrize(("first_answer", "recalls"), [
+    (RuntimeError("boom"), 0),
+    pytest.param("a subject", 1, marks=pytest.mark.no_base_failure(reason="guards that a written reach-out still counts")),
+])
+def test_a_memory_counts_as_recalled_once_the_model_has_answered(
+    tmp_path: Path, monkeypatch, first_answer: str | Exception, recalls: int
+) -> None:
+    """#1014: like a dream or a research run (#587), a call that fails showed her no memory."""
+    monkeypatch.setattr("brain.initiate.review.reflection_run", _promote_all_reflection_run)
+    with contextlib.closing(MemoryStore(tmp_path / "memories.db")) as store:
+        memory = Memory.create_new(content="the harbour at dusk", memory_type="conversation", domain="us", emotions={"love": 5.0})
+        store.create(memory)
+    emit_initiate_candidate(
+        tmp_path, kind="message", source="dream", source_id="dream_abc", emotional_snapshot=_snap(),
+        semantic_context=SemanticContext(linked_memory_ids=[memory.id], topic_tags=["dream"]),
+    )
+    provider = MagicMock(complete=MagicMock(side_effect=[first_answer, "tone", '{"decision": "hold", "reasoning": "x"}']))
+    run_initiate_review_tick(tmp_path, provider=provider, voice_template="x", cap_per_tick=3)
+    assert "the harbour at dusk" in provider.complete.call_args_list[0].args[0]
+    with contextlib.closing(MemoryStore(tmp_path / "memories.db")) as store:
+        assert store.get(memory.id, bump=False).recall_count == recalls
+
+
+@pytest.mark.no_base_failure(reason="guards the count of #1014: there was no count after the answer before")
+def test_a_recall_that_cannot_be_counted_does_not_cost_the_message(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("brain.initiate.review.reflection_run", _promote_all_reflection_run)
+    with contextlib.closing(MemoryStore(tmp_path / "memories.db")) as store:
+        memory = Memory.create_new(content="the harbour at dusk", memory_type="conversation", domain="us", emotions={"love": 5.0})
+        store.create(memory)
+    emit_initiate_candidate(
+        tmp_path, kind="message", source="dream", source_id="dream_abc", emotional_snapshot=_snap(),
+        semantic_context=SemanticContext(linked_memory_ids=[memory.id], topic_tags=["dream"]),
+    )
+
+    real_get = MemoryStore.get
+
+    def _locked_when_counting(self, memory_id, *, bump=True):
+        if bump:
+            raise sqlite3.OperationalError("database is locked")
+        return real_get(self, memory_id, bump=bump)
+
+    monkeypatch.setattr(MemoryStore, "get", _locked_when_counting)
+    run_initiate_review_tick(tmp_path, provider=_fake_provider("hold"), voice_template="x", cap_per_tick=3)
+    row = json.loads((tmp_path / "initiate_audit.jsonl").read_text(encoding="utf-8"))
+    assert row["decision"] == "hold", row["decision_reasoning"]
 
 
 def test_review_tick_no_op_when_queue_empty(tmp_path: Path) -> None:
