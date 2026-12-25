@@ -189,6 +189,7 @@ def test_a_damaged_row_hides_only_itself(tmp_path):
     assert _last_talk(tmp_path) == "\nSam: hello\nYou: hi"
 
 
+@pytest.mark.no_base_failure(reason="main never read the folder outside a try either; the first version of #951 did")
 def test_a_folder_that_cannot_be_listed_does_not_stop_the_note(tmp_path, monkeypatch):
     from brain.ingest import buffer
 
