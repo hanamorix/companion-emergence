@@ -205,17 +205,20 @@ def _compute_ignore_streak_bounded(
     rows = _read_ignore_streak_window(persona_dir, window_n)
     if not _has_resolution(rows):
         rows = _read_ignore_streak_window(persona_dir, window_n_max)
-        # The yearly rotation archives the dismissed and answered ones, so the streak goes on in there (#975).
-        for archive in reversed(year_archives(audit_path)):
-            if _has_resolution(rows) or len(rows) >= window_n_max:
-                break
-            rows = [*read_jsonl(archive), *rows]
         if not _has_resolution(rows):
             log.debug(
                 "ignore-streak: no resolution found within window_n_max=%d rows; "
                 "returning saturated count",
                 window_n_max,
             )
+    # The yearly rotation archives what was dismissed or answered, so the streak goes on in there (#975). Only a resolution
+    # from after an archive's year ends it: an older one can still be live, waiting for a clearer answer (#935).
+    for archive in reversed(year_archives(audit_path)):
+        year = archive.name.split(".")[1]
+        if len(rows) >= window_n_max or _has_resolution([r for r in rows if str(r.get("ts"))[:4] > year]):
+            break
+        have = {r.get("audit_id") for r in rows}  # both hold a row while a rotation is unfinished
+        rows = [*(r for r in read_jsonl(archive) if r.get("audit_id") not in have), *rows]
     return _ignore_streak_from_rows(rows)
 
 

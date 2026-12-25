@@ -166,18 +166,19 @@ def read_recent_audit(
     first_year = (cutoff - timedelta(days=1)).year
     archives = [a for a in year_archives(path) if int(a.name.split(".")[1]) >= first_year]
     rows: list[tuple[datetime, AuditRow]] = []
-    for log in (*archives, path):
+    live: set[str] = set()  # while a rotation is unfinished an archive holds the same rows; the live one is the newer
+    for log in (path, *archives):
         for rec in iter_jsonl(log, recover=Recovery.RAISE if log == path else Recovery.DEFAULT):
             try:
                 row = AuditRow.from_dict(rec)
-            except KeyError:
-                continue
-            try:
                 row_ts = datetime.fromisoformat(row.ts)
-            except ValueError:
+                if row_ts < cutoff or (log != path and row.audit_id in live):
+                    continue
+            except (KeyError, TypeError, ValueError):  # a time without an offset cannot be compared
                 continue
-            if row_ts >= cutoff:
-                rows.append((row_ts, row))
+            if log == path:
+                live.add(row.audit_id)
+            rows.append((row_ts, row))
     # The active file can hold rows older than an archived one: those still waiting for an answer (#935).
     rows.sort(key=lambda r: r[0])
     for _ts, row in rows:

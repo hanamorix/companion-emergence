@@ -4,6 +4,7 @@ question reaches into. Driven through the supervisor's real rotation tick."""
 from __future__ import annotations
 
 import gzip
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -103,3 +104,45 @@ def test_only_the_year_archives_of_that_log_are_listed_oldest_first(tmp_path: Pa
     for name in ("a.2027.jsonl.gz", "a.2026.jsonl.gz", "a.jsonl", "a.1.gz", "a.2026.jsonl.gz.tmp", "a.2026 2.jsonl.gz", "ab.2025.jsonl.gz"):
         (tmp_path / name).write_bytes(b"")
     assert [p.name for p in year_archives(tmp_path / "a.jsonl")] == ["a.2026.jsonl.gz", "a.2027.jsonl.gz"]
+
+
+def _sent(audit_id: str, state: str, ts: str) -> dict[str, Any]:
+    return _row(audit_id, "send_notify", _states("delivered", state), ts=ts)
+
+
+def test_an_old_unclear_answer_does_not_hide_the_dismissals_after_it(tmp_path: Path) -> None:
+    """The unclear one still waits for an answer, so it stays live while the newer dismissals are archived (#935)."""
+    _log(tmp_path, _sent("unclear", "acknowledged_unclear", "2026-12-01T10:00:00+00:00"))
+    _log(tmp_path, *(_sent(f"d{d}", "dismissed", f"2026-12-{d}T10:00:00+00:00") for d in range(10, 15)))
+    _rotate(tmp_path)
+    assert _compute_ignore_streak_bounded(tmp_path) == 5
+    _log(tmp_path, _sent("june", "dismissed", "2027-06-01T10:00:00+00:00"))
+    assert _compute_ignore_streak_bounded(tmp_path) == 6
+    _log(tmp_path, _sent("reply", "replied_explicit", "2027-06-02T10:00:00+00:00"))
+    assert _compute_ignore_streak_bounded(tmp_path) == 0
+
+
+def test_a_rotation_that_was_cut_short_counts_nothing_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The archive is written before the live log is shortened, so for a while both hold the row."""
+    _log(tmp_path, _sent("a", "dismissed", _EVENING), _sent("b", "dismissed", "2026-12-31T23:30:00+00:00"))
+    soul = {"ts": _EVENING, "crystallization_id": "k", "candidate_text": "kept", "decision": "accept", "dry_run": False}
+    append_jsonl(tmp_path / "soul_audit.jsonl", soul)
+
+    def no_rewrite(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("brain.health.log_rotation.write_jsonl", no_rewrite)
+    _rotate(tmp_path)
+    assert len(read_jsonl(tmp_path / "initiate_audit.2026.jsonl.gz")) == len(read_jsonl(tmp_path / "initiate_audit.jsonl")) == 2
+    assert _ids(tmp_path, 24) == ["a", "b"]
+    assert _compute_ignore_streak_bounded(tmp_path) == 2
+    assert [e.body for e in build_soul_entries(tmp_path, limit=5)] == ["kept"]
+
+
+@pytest.mark.parametrize("ts", [None, 5, "2026-12-31T23:00:00"])
+def test_a_row_whose_time_is_damaged_is_passed_over(tmp_path: Path, ts: Any) -> None:
+    """In an archive it would stay for good, and an error here keeps her from writing at all."""
+    row = {**_row("bad", "send_notify", None), "ts": ts}
+    (tmp_path / "initiate_audit.2026.jsonl.gz").write_bytes(gzip.compress((json.dumps(row) + "\n").encode()))
+    _log(tmp_path, row, _row("new", "hold", None, ts="2027-01-01T00:10:00+00:00"))
+    assert _ids(tmp_path, 24) == ["new"]

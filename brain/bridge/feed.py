@@ -291,7 +291,8 @@ def build_soul_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
     for log in (path, *reversed(year_archives(path))):
         if len(crystallized) >= limit:
             break
-        crystallized += [r for r in read_jsonl(log) if r.get("crystallization_id")]
+        have = [r["crystallization_id"] for r in crystallized]  # both hold a row while a rotation is unfinished
+        crystallized += [r for r in read_jsonl(log) if r.get("crystallization_id") and r["crystallization_id"] not in have]
     crystallized.sort(key=lambda r: r.get("ts") or "", reverse=True)
     crystallized = crystallized[:limit]
 
