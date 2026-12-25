@@ -443,6 +443,24 @@ def test_link_reflection_waits_for_chat_and_runs_on_the_first_free_tick(persona_
     assert json.loads(state.read_text(encoding="utf-8"))["last_run"] == (_T0 + timedelta(minutes=10)).isoformat()
 
 
+def test_every_paired_peer_gets_its_daily_reflection(persona_dir, link_tick):
+    """#927: the first peer's reflection used to count for all of them."""
+    from brain.kindled_link.store import KindledLinkStore, kindled_db_path
+
+    store = KindledLinkStore(kindled_db_path(persona_dir))
+    store.upsert_peer(
+        peer_id="kid_b", identity_pub_hex="11" * 32, fingerprint="kid_b", consent_state="paired",
+        relay_url="https://relay.test", relay_mailbox="mbx_b", now=_T0,
+    )
+    store.close()
+    model = _Model(_UNCHANGED)
+    calls: list[int] = []
+    for n in (0, 1, 24 * 12):  # the link ticks every 5 minutes
+        link_tick(model, n)
+        calls.append(len(model.prompts))
+    assert calls == [2, 2, 4]
+
+
 def test_link_reflection_that_loses_the_slot_after_the_check_stays_due(persona_dir, link_tick, slot_lost_after_the_check):
     state = persona_dir / "kindled_link" / "relationship_cadence.json"
     model = _Model(_UNCHANGED)
