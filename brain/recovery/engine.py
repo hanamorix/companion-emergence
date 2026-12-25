@@ -660,7 +660,7 @@ def add_back(persona_dir: Path, name: str) -> str:
     if unread:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
         until = _with_day(persona_dir, until_words(name), folders)
-        words += f"; part of the damaged files, kept{until}, could not be read, so not all may be back"  # wording: owner
+        words += f"; part of what is kept{until} could not be read, so not all may be back"  # wording: owner
     mended = mended_words("memories.db", tally)
     if mended is not None:
         words += f". {mended}"  # wording: owner, end of build
