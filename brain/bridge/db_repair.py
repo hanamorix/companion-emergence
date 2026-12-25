@@ -130,12 +130,14 @@ from brain.utils.file_ops import (
     stat_path,
 )
 from brain.utils.sqlite_open import (
+    _CONTENT_FAULTS,
     PAIR_DATABASES,
     DatabaseFile,
     OpenProfile,
     ReplayImpossibleError,
     RowTally,
     Unconfirmed,
+    _about_the_data,
     _change_log_path,
     check_database_file,
     choose_unconfirmed,
@@ -1009,13 +1011,21 @@ def _salvage(
             unfinished += stopped
             more = None
             if offered and not lost:  # only the pair's databases have rows that are offered
-                more = _with_unconfirmed(persona_dir, found, offered)
                 memories = PAIR_DATABASES[0]
+                try:
+                    more = _with_unconfirmed(persona_dir, found, offered)
+                except (*_CONTENT_FAULTS, BrainIntegrityError) as exc:
+                    # the offer is left out, and the salvage goes on without it; a disk or lock fault fails the attempt
+                    if not _about_the_data(exc):
+                        raise
+                    logger.warning("salvage: the rows that nothing confirms cannot be prepared (%s)", exc)
+                    detail = "the rows in it that nothing confirms could not be prepared to be asked about"  # wording: owner, end of build
+                    _report(persona_dir, memories, "kept_aside", detail)
                 # a damaged file that counted only for its offered rows gives nothing when all of those are left out
                 if (
                     memories in offered
                     and offered[memories][0] == found[memories]
-                    and not row_counts(more.found[memories])["memories"]
+                    and not row_counts((found if more is None else more.found)[memories])["memories"]
                 ):
                     lost.append(memories)
             if lost:
