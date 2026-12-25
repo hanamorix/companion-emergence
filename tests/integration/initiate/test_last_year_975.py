@@ -122,6 +122,7 @@ def test_an_old_unclear_answer_does_not_hide_the_dismissals_after_it(tmp_path: P
     assert _compute_ignore_streak_bounded(tmp_path) == 0
 
 
+@pytest.mark.no_base_failure(reason="the old code reads no archive, so it cannot count a row twice; this guards the new reading")
 def test_a_rotation_that_was_cut_short_counts_nothing_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The archive is written before the live log is shortened, so for a while both hold the row."""
     _log(tmp_path, _sent("a", "dismissed", _EVENING), _sent("b", "dismissed", "2026-12-31T23:30:00+00:00"))
