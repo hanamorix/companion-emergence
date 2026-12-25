@@ -192,13 +192,16 @@ def test_real_offline_load_makes_no_request_on_first_load_of_a_day(site: str, hf
 # Hugging Face to convert the weights, `local_files_only` or not. The thread outlives the load, so the scripts wait for it.
 # ---------------------------------------------------------------------------
 
-_WAIT_FOR_THREADS = """
+_NOTE_THREADS = """
     import threading
-    started = [t.name for t in threading.enumerate() if "conversion" in t.name]
-    for thread in threading.enumerate():
-        if thread is not threading.current_thread() and "conversion" in thread.name:
-            thread.join(60)
-    print(json.dumps({"requests": requests, "threads": started, "score_is_float": isinstance(score, float)}))
+    before = set(threading.enumerate())
+"""
+# Any new thread, not only one with "conversion" in its name: a later transformers may name it differently.
+_WAIT_FOR_THREADS = """
+    started = [t for t in threading.enumerate() if t not in before and not t.daemon]  # a daemon one: a progress bar
+    for thread in started:
+        thread.join(60)
+    print(json.dumps({"requests": requests, "threads": [t.name for t in started], "score_is_float": isinstance(score, float)}))
 """
 
 
@@ -219,7 +222,7 @@ def bin_only_cache(hf_cache: Path) -> Path:
 @pytest.mark.xdist_group("torch-training")
 @pytest.mark.parametrize("site", [_JUDGE_SITE, _FULL_SCORER_SITE], ids=["judge-init", "load-full-scorer"])
 def test_an_offline_load_of_bin_weights_asks_for_no_conversion(site: str, bin_only_cache: Path, tmp_path: Path) -> None:
-    result = _run(site + _WAIT_FOR_THREADS, tmp_path, {"TEST_HF_CACHE": str(bin_only_cache)})
+    result = _run(_NOTE_THREADS + site + _WAIT_FOR_THREADS, tmp_path, {"TEST_HF_CACHE": str(bin_only_cache)})
 
     assert result["requests"] == [], f"an offline load made requests: {[r['url'] for r in result['requests']]}"
     assert result["threads"] == []
