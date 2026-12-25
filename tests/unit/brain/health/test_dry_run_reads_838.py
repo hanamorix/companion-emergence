@@ -36,26 +36,19 @@ def _setup(tmp_path: Path, state: str) -> Path:
         bak.write_text(json.dumps(_BACKUP), encoding="utf-8")
     elif state == "damaged_no_copy":
         path.write_bytes(DAMAGED_BYTES)
-    elif state == "missing_with_backup":
-        bak.write_text(json.dumps(_BACKUP), encoding="utf-8")
-    elif state == "unreadable":
-        path.mkdir()  # a directory where the file should be: an I/O fault, not damage
     return path
 
 
-# state -> (data the read returns, the copy named when the main was found damaged, or "not recorded")
+# state -> (data the read returns, the copy named, or "not recorded" for a file that is not damaged)
 _CASES = {
     "healthy": (_MAIN, "not recorded"),
     "damaged_with_backup": (_BACKUP, "bak1"),
     "damaged_no_copy": (_DEFAULT, None),
-    "missing_with_backup": (_BACKUP, "not recorded"),  # a missing file is not damage (spec 2.2)
-    "missing_no_copy": (_DEFAULT, "not recorded"),
-    "unreadable": (_DEFAULT, "unreadable"),
 }
 
 
 @pytest.mark.parametrize("state", list(_CASES))
-def test_a_read_with_a_collector_walks_writes_nothing_and_records_a_present_unusable_main(state: str, tmp_path: Path) -> None:
+def test_a_read_with_a_collector_walks_for_a_damaged_file_and_writes_nothing(state: str, tmp_path: Path) -> None:
     path = _setup(tmp_path, state)
     reads = DryRunReads(tmp_path)
     before = folder_listing(tmp_path)
@@ -67,20 +60,61 @@ def test_a_read_with_a_collector_walks_writes_nothing_and_records_a_present_unus
         assert reads.damaged == ()
     else:
         (found,) = reads.damaged
-        assert (found.path, found.state, found.copy) == (path, "unreadable" if copy == "unreadable" else "damaged", None if copy == "unreadable" else copy)
-        assert (found.repair is None) == (copy == "unreadable")  # a yes cannot fix an I/O fault
+        assert (found.path, found.state, found.copy) == (path, "damaged", copy)
+        assert found.repair is not None
 
 
+_PARTS = entries.Parts({"v": entries.Members(lambda _v: None)})
+
+_READS = {
+    "heal": lambda p, **kw: read_json_result(p, default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=p.parent, **kw),
+    "restore": lambda p, **kw: read_json_result(p, default=dict, recover=Recovery.RESTORE, expect=dict, persona_dir=p.parent, **kw),
+    "default": lambda p, **kw: read_json_result(p, default=dict, recover=Recovery.DEFAULT, expect=dict, **kw),
+    "content": lambda p, **kw: read_json_result(p, default=dict, recover=Recovery.CONTENT, expect=dict, **kw),
+    "raise": lambda p, **kw: read_json_result(p, recover=Recovery.RAISE, expect=dict, **kw),
+    "entries": lambda p, **kw: read_json_result(p, default=dict, recover=Recovery.HEAL, entries=_PARTS, persona_dir=p.parent, **kw),
+    "entries restore": lambda p, **kw: read_json_result(p, default=dict, recover=Recovery.RESTORE, entries=_PARTS, persona_dir=p.parent, **kw),
+    "text": lambda p, **kw: read_text_result(p, default=lambda: "standard", persona_dir=p.parent, **kw),
+}
+
+
+def _outcome(read, path: Path, **kw) -> object:
+    try:
+        return read(path, **kw).data
+    except OSError as exc:
+        return (type(exc).__name__, str(exc).replace(str(path.parent), "<folder>"))
+
+
+@pytest.mark.large_grid(reason="B70: each policy takes its own way for a missing file and for an unreadable one", ids=16)
 @pytest.mark.parametrize("state", ["missing", "unreadable"])
-def test_without_a_usable_main_the_walk_takes_a_bad_entry_from_the_next_backup(state: str, tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("kind", list(_READS))
+def test_a_file_that_is_not_damaged_reads_in_a_dry_run_as_in_the_real_run(kind: str, state: str, tmp_path: Path) -> None:
+    """B70: beside a backup holding another value, the dry read's value or error is the real read's on a copy of the folder;
+    nothing is written, and only an unreadable file is recorded."""
+    dry_dir, real_dir = tmp_path / "dry", tmp_path / "real"
+    for folder in (dry_dir, real_dir):
+        folder.mkdir()
+        if state == "unreadable":
+            (folder / "thing.json").mkdir()
+        (folder / "thing.json.bak1").write_text(json.dumps({"v": {"a": "backup"}}), encoding="utf-8")
+    reads = DryRunReads(dry_dir)
+    before = folder_listing(dry_dir)
+
+    dry = _outcome(_READS[kind], dry_dir / "thing.json", dry_reads=reads)
+
+    assert folder_listing(dry_dir) == before
+    assert dry == _outcome(_READS[kind], real_dir / "thing.json")
+    assert [(f.path.name, f.state, f.repair) for f in reads.damaged] == ([("thing.json", "unreadable", None)] if state == "unreadable" else [])
+
+
+def test_a_damaged_file_with_entries_takes_a_bad_entry_from_the_next_backup(tmp_path: Path, capsys) -> None:
     def text(value: object) -> None:
         if not isinstance(value, str):
             raise ValueError("not text")
 
     shape = entries.Parts({"items": entries.Members(text)})
     path = tmp_path / "thing.json"
-    if state == "unreadable":
-        path.mkdir()
+    path.write_bytes(DAMAGED_BYTES)
     path.with_name("thing.json.bak1").write_text(json.dumps({"items": {"a": "new", "b": 5}}), encoding="utf-8")
     path.with_name("thing.json.bak2").write_text(json.dumps({"items": {"a": "old", "b": "old"}}), encoding="utf-8")
     reads = DryRunReads(tmp_path)
@@ -88,21 +122,9 @@ def test_without_a_usable_main_the_walk_takes_a_bad_entry_from_the_next_backup(s
 
     assert read_json(path, default=dict, entries=shape, dry_reads=reads) == {"items": {"a": "new", "b": "old"}}
     assert folder_listing(tmp_path) == before
-    assert [f.copy for f in reads.damaged] == (["merged"] if state == "unreadable" else [])
+    assert [f.copy for f in reads.damaged] == ["merged"]
     offer_dry_run_repairs(reads, tmp_path, ask=False)
-    said = capsys.readouterr().err
-    assert ("backups" in said, "copy merged" in said) == (state == "unreadable", False)
-
-
-def test_an_unreadable_file_with_entries_still_takes_its_healthy_backup(tmp_path: Path) -> None:
-    path = tmp_path / "thing.json"
-    path.mkdir()
-    kept = {"v": {"a": "backup"}}
-    path.with_name("thing.json.bak1").write_text(json.dumps(kept), encoding="utf-8")
-    reads = DryRunReads(tmp_path)
-
-    assert read_json(path, default=dict, entries=entries.Parts({"v": entries.Members(lambda _v: None)}), dry_reads=reads) == kept
-    assert [f.copy for f in reads.damaged] == ["bak1"]
+    assert "good entries were read together with the backups" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("recover", [Recovery.CONTENT, Recovery.RAISE, Recovery.RESTORE])

@@ -68,7 +68,7 @@ class UserPreferences:
 
         Returns (instance, anomaly_or_None). Missing file → defaults, no anomaly.
         Corrupt file → restore from .bak1/.bak2/.bak3 or reset (kept under damaged_files/ of ``persona_dir``).
-        With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the read walks and records a damaged file.
+        With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is written or repaired, and a damaged file is recorded.
         """
         res = read_json_result(
             path, default=_default_user_preferences_dict, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir
@@ -104,9 +104,9 @@ def read_raw_keys(path: Path, *, dry_reads: DryRunReads | None = None, persona_d
     Used by HeartbeatConfig.load to distinguish "file omits this field, fall
     back to heartbeat_config.json" from "file sets this field to its default
     value, override heartbeat_config.json". Returns empty set for a missing or unreadable file,
-    corrupt JSON or a non-object payload. With ``dry_reads`` (a ``--dry-run`` command's collector) the read is the read-only walk:
+    corrupt JSON or a non-object payload. With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is written:
     a damaged file is recorded in the collector (a later load of the same file by ``UserPreferences.load`` supplies the repair
-    a yes makes) and the keys of the copy the walk read are returned; a file that cannot be read is the empty set there too.
+    a yes makes) and the keys of the backup read in its place are returned; a file that cannot be read is the empty set there too.
     """
     # DEFAULT (#838 B60): a file that cannot be read is the empty set, as a missing one, so the heartbeat's tick and `nell research`
     # go on; the same holds for a fault met while a damaged file is repaired. The fault is reported as any unreadable file, and

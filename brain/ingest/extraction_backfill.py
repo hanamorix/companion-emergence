@@ -190,7 +190,7 @@ def _rows_of(persona_dir: Path, sid: str, cutoff: datetime, *, dry_reads: DryRun
 
 def _user_name(persona_dir: Path, dry_reads: DryRunReads | None = None) -> str | None:
     """``persona_config.json``'s ``user_name``, through the config loader (a damaged file is repaired). ``dry_reads`` (a dry
-    run's collector) makes the read the read-only walk and records a damaged file, writing nothing."""
+    run's collector) makes the read write nothing and records a damaged file."""
     path = persona_dir / "persona_config.json"
     if not path.is_file():
         return None
@@ -961,8 +961,8 @@ def planned_calls(persona_dir: Path, mode: str, *, restart: bool = False) -> int
 def dry_run_text(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> str:
     """Both modes' plans, built in memory: per session the targets, characters, chunks (= model calls) and date range.
     No model call, no file or directory created, no lock taken. ``dry_reads`` is the command's collector: its whole-file reads
-    (``persona_config.json``, the chunked-since marker file, the ``.rolled_to`` and ``.cursor`` files) are the read-only walk and
-    a damaged one is recorded in it."""
+    (``persona_config.json``, the chunked-since marker file, the ``.rolled_to`` and ``.cursor`` files) write nothing and a damaged
+    or unreadable one is recorded in it."""
     now = datetime.now(UTC)
     cutoff = now.isoformat()
     session_cutoffs = _session_cutoffs(persona_dir, now, dry_reads)
