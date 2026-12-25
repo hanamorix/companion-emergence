@@ -366,6 +366,39 @@ def test_an_arc_grieves_only_when_there_was_something_to_lose(persona: Path) -> 
     assert grief == {"grown", "lost"}
 
 
+def _grief_block(persona: Path) -> str:
+    from brain.grief.prompt import render_grief_block
+
+    store = MemoryStore(persona / "memories.db")
+    try:
+        return render_grief_block(persona, store)
+    finally:
+        store.close()
+
+
+def test_the_grief_block_names_no_arc_that_simply_passed(persona: Path) -> None:
+    """The block reads the closed arcs, not the grief that was written, so it has to know the difference (D25)."""
+    _hold(persona, _arc("passed", _memory(persona, love=9.0), title="passed", age=100.0))
+    assert _pass(persona, lived=200.0)["closed"] == 1
+    assert "passed" not in _grief_block(persona)
+
+    _hold(persona, _arc("grown", "m1", _memory(persona, love=8.0), title="grown", age=100.0, seed_memory_ids=("m1",)))
+    assert _pass(persona, lived=200.0)["closed"] == 1
+    assert "the arc 'grown'" in _grief_block(persona)
+    assert [e["had_loss"] for e in _events(persona, "arc_closed")] == [False, True], "a rebuild from the log knows it too"
+
+
+def test_a_close_that_cannot_tell_what_was_lost_still_closes(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _broken(*_args: Any) -> bool:
+        raise OSError("disk")
+
+    _hold(persona, _arc("a", "m1", _memory(persona, love=9.0), age=100.0, seed_memory_ids=("m1",)))
+    monkeypatch.setattr(nm, "_had_something_to_lose", _broken)
+    assert _pass(persona, lived=200.0)["closed"] == 1
+    (arc,) = load_or_recover(persona).recently_closed
+    assert arc.had_loss is False and _grief(persona) == []
+
+
 def test_with_the_forgotten_memories_unreadable_nothing_closes(persona: Path) -> None:
     """Whether an arc lost a memory is written there: closed without it, the arc would never grieve (D23, D25)."""
     from brain.forgetting.graveyard import GRAVEYARD_FILENAME

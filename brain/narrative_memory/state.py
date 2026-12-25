@@ -98,6 +98,7 @@ def _arc_to_dict(arc: Arc) -> dict[str, Any]:
             if arc.dominant_non_grief_emotion is not None
             else None
         ),
+        "had_loss": arc.had_loss,
     }
 
 
@@ -129,6 +130,7 @@ def _arc_from_dict(d: dict[str, Any]) -> Arc:
         ),
         max_member_emotion_normalised=float(d.get("max_member_emotion_normalised") or 0.0),
         dominant_non_grief_emotion=dom,
+        had_loss=d.get("had_loss") is True,
     )
 
 
@@ -334,6 +336,7 @@ def _replay_from_log(log_path: Path) -> ArcsState:
                 members=arc.members,
                 max_member_emotion_normalised=weight,
                 dominant_non_grief_emotion=dominant,
+                had_loss=event.get("had_loss") is True,
             )
             state.recently_closed.append(closed)
 

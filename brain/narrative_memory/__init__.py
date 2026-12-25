@@ -373,11 +373,17 @@ def run_pass(
             if reason is None:
                 continue
 
+            try:
+                had_loss = _had_something_to_lose(arc, store_for_grief, grave_by_id)
+            except Exception:  # noqa: BLE001 - one damaged member must not keep every arc open
+                _LOG.exception("narrative_memory: cannot tell what arc_id=%s lost; it closes without grief", arc_id)
+                had_loss = False
             closed = _replace(
                 _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id),
                 state="closed",
                 closed_at_iso=_now_iso(),
                 lived_age_at_close=lived_age_now,
+                had_loss=had_loss,
             )
             state.recently_closed.append(closed)
             del state.open[arc_id]
@@ -396,6 +402,7 @@ def run_pass(
                     "dominant_non_grief_emotion": (
                         list(closed.dominant_non_grief_emotion) if closed.dominant_non_grief_emotion is not None else None
                     ),
+                    "had_loss": closed.had_loss,
                 },
             )
             counts["closed"] += 1
@@ -406,7 +413,7 @@ def run_pass(
             try:
                 from brain import grief as _grief
 
-                if _had_something_to_lose(closed, store_for_grief, grave_by_id):
+                if closed.had_loss:
                     _grief.handle_arc_close(
                         arc=closed, persona_dir=persona_dir, store=store_for_grief
                     )
@@ -573,6 +580,7 @@ def _replace(arc: Arc, **changes: Any) -> Arc:
         dominant_non_grief_emotion=changes.get(
             "dominant_non_grief_emotion", arc.dominant_non_grief_emotion
         ),
+        had_loss=changes.get("had_loss", arc.had_loss),
     )
 
 

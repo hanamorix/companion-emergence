@@ -121,6 +121,23 @@ def test_a_rebuilt_closed_arc_keeps_its_weight(tmp_path: Path) -> None:
     assert weights == {"a": (0.8, ("love", 8.0)), "b": (0.0, None)}
 
 
+def test_a_closed_arc_keeps_whether_it_had_something_to_lose(tmp_path: Path) -> None:
+    """Through the state file and through a rebuild; a file or event from before the field says no."""
+    for arc_id, extra in {"yes": {"had_loss": True}, "no": {"had_loss": False}, "old": {}, "damaged": {"had_loss": "true"}}.items():
+        append_event(tmp_path, _opened(arc_id))
+        append_event(tmp_path, _closed(arc_id, **extra))
+    rebuilt = load_or_recover(tmp_path)
+    assert {a.id: a.had_loss for a in rebuilt.recently_closed} == {"yes": True, "no": False, "old": False, "damaged": False}
+
+    save_state(tmp_path, dataclasses.replace(rebuilt, last_pass_ts_iso=datetime.now(UTC).isoformat()))
+    saved = load_or_recover(tmp_path)
+    assert not saved.replayed and [a.had_loss for a in saved.recently_closed] == [True, False, False, False]
+    raw = json.loads((tmp_path / STATE_FILENAME).read_text(encoding="utf-8"))
+    del raw["recently_closed"][0]["had_loss"]
+    (tmp_path / STATE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
+    assert load_or_recover(tmp_path).recently_closed[0].had_loss is False
+
+
 @pytest.mark.no_base_failure(reason="pins that the rebuild does not raise on a damaged weight; base ignored the keys")
 @pytest.mark.parametrize("dominant", ["love", ["love"], ["love", "much"], 3, {"love": 8}])
 def test_a_damaged_weight_on_a_close_event_is_dropped(tmp_path: Path, dominant: object) -> None:

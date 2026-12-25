@@ -86,7 +86,7 @@ The numbers stay as they are [D12]:
 - a close writes an `arc_close` grief breadcrumb when `ARC_CLOSE_SCALE` (7.0) × the strongest member emotion is at least `THRESHOLD` (3.0), and only when the arc had something to lose [D25];
 - a forgotten member of an open arc fires today's `recall_touch` grief, as today.
 
-An arc had something to lose when it had grown beyond its first moment (it holds a member it did not open with), or when one of its members was forgotten (it is in the graveyard and no longer in the store) [D25]. A moment that simply passes leaves no grief, however strongly it was felt.
+An arc had something to lose when it had grown beyond its first moment (it holds a member it did not open with), or when one of its members was forgotten (it is in the graveyard and no longer in the store) [D25]. A moment that simply passes leaves no grief, however strongly it was felt. The close records the answer on the arc and in its `arc_closed` event as `had_loss`, and the grief block names only closed arcs that had something to lose; an arc or event without the field counts as no [DERIVED from D25].
 
 Note (not a decision): today's `all_members_lost` close (`not arc.members`) is left as it is. No path empties an arc's members, because lost members stay listed, so it does not fire.
 
@@ -110,7 +110,7 @@ Membership keeps the hebbian-or-embedding test and reads hebbian only through `H
   - the forgetting graveyard (lost members).
 - **Feeds:**
   - `narrative_weight`, which feeds the lived-age rate and forgetting's fade gate (D9);
-  - the arcs ambient block (`brain/narrative_memory/prompt.py`, volatile tail);
+  - the arcs ambient block (`brain/narrative_memory/prompt.py`, volatile tail), whose `current:` line has a comma after the title instead of an em-dash [D30];
   - the felt-time arc lines (`arc_anchors` from `arcs.log.jsonl`); a newer arc row also restarts felt time's current stretch (#676 D12, D18);
   - the MCP tools `get_narrative_threads` and `get_arc_detail`;
   - grief breadcrumbs (memories) and the grief block;
@@ -152,7 +152,7 @@ Every test runs in a temp `KINDLED_HOME` with the real writers. The live persona
 - **D10, D11:** a 300-character label becomes a title of at most 60 characters ending in `…` at a word boundary; a 70-character single word becomes 59 characters plus `…`; two moments with the same text make one arc, the second extending the first; a label with a line break is one line; an empty-label dream opens no arc.
 - **D12:** a quiet arc closes as `stale_72h` at 72 lived hours, not before; a close whose strongest member feels 5/10 writes an `arc_close` breadcrumb, and one at 4/10 does not, both for arcs that had grown.
 - **D23 and D25:** with the graveyard unreadable nothing closes either, because whether an arc lost a memory is written there; it closes, with grief, on the next pass that can read it.
-- **D25:** an arc felt at 9/10 that closes with only the memories it opened with writes no grief; one that grew, or lost a member to forgetting, does.
+- **D25:** an arc felt at 9/10 that closes with only the memories it opened with writes no grief and is not named in the grief block; one that grew, or lost a member to forgetting, does.
 - **D27:** for every write of a pass, a pass that dies before or after it is followed by one that ends with the same arcs, through the real supervisor pass and moment reader; a moment dated later than the pass is not taken yet.
 - **D17 (through path):** `DreamEngine` with `FakeProvider` writes a dream, then the felt-time tick runs, then `_run_narrative_memory_pass`. The arc opens with its seeds, the open arc gives a non-zero `narrative_weight`, a growth moment naming its seed extends it, and after 72 lived hours with no joins it closes and writes grief for a strong member.
 - **D8, measured pre-ship (guarded-change):** a read-only replay of the reference persona's log ids and timestamps reports the figures below. It also reads each seed memory's emotion values from `memories.db`, through `MemoryStore` (I4), and converts wall hours to lived hours with her current lived-age-to-wall ratio. It uses seeds only, labelled as a lower bound, and reports counts and durations only:
