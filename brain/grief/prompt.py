@@ -214,7 +214,8 @@ def _count_recent_lost(grave_entries: list[dict]) -> int:
 
 
 def _read_closed_arcs(persona_dir: Path) -> list[dict]:
-    """Read closed narrative arcs from the narrative-memory state.
+    """Read the closed narrative arcs that had something to lose from the narrative-memory state. A moment that
+    simply passed is no loss, so the block never names it (#676 D25).
 
     Returns a list of dicts shaped for the ranker: id, title, closed_at_iso,
     max_member_emotion_normalised. Recovers gracefully if narrative-memory
@@ -229,6 +230,8 @@ def _read_closed_arcs(persona_dir: Path) -> list[dict]:
 
     out: list[dict] = []
     for arc in getattr(state, "recently_closed", []) or []:
+        if not arc.had_loss:
+            continue
         # max_member_emotion_normalised — Phase 7 adds this field at arc-close time.
         # If absent on older arcs, fall back to 0.0 (buckets as "light", excluded).
         max_e = getattr(arc, "max_member_emotion_normalised", None) or 0.0

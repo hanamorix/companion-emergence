@@ -86,7 +86,6 @@ from brain.engines import interest_sweep, research_recovery
 from brain.felt_time import FeltTime, TickContext
 from brain.felt_time.lived_age import IntensityDrivers
 from brain.forgetting import run_pass as forgetting_run_pass
-from brain.health.json_io import Recovery, iter_jsonl
 from brain.health.jsonl_nul_repair import (
     run_jsonl_nul_repair as _jsonl_nul_repair_run,
 )
@@ -2746,109 +2745,10 @@ def _run_narrative_memory_pass(
     # Local imports keep the module-load surface light — narrative_memory
     # is only exercised on the (slow) soul-review cadence.
     from brain.felt_time import FeltTime
-    from brain.felt_time.anchors import scan_since as anchors_scan_since
     from brain.forgetting import SoulExemptionsUnavailableError, _load_soul_linked_ids
     from brain.forgetting.policy import is_exempt as forgetting_is_exempt
     from brain.forgetting.salience import score as forgetting_salience
-
-    # Felt-time anchor type -> (JSONL filename, label key) for the arc seed sweep. Empty on
-    # purpose (#676 D9): narrative arcs and grief from dream, growth and soul moments wait for
-    # the second spec (#825), which first stamps each moment with the lived age felt time saw
-    # it at and reconnects this sweep to brain.felt_time.anchors._SOURCES (the one source
-    # map). Kept as an empty mapping, not deleted, because _adapt_anchors reads it: the sweep
-    # yields nothing, and the rest of the pass (membership, staleness of existing arcs) runs.
-    anchor_sources: dict[str, tuple[str, str]] = {}
-
-    class _AnchorAdapter:
-        """Narrative-memory `_AnchorLike` view over a felt-time Anchor.
-
-        Pulls seed_memory_ids + lived_age_hours from the raw JSONL entry the
-        anchor's source_ref points at; falls back to empty tuple / 0.0 when
-        absent. The orchestrator silently skips anchors with empty
-        seed_memory_ids (see brain/narrative_memory/__init__.py:108).
-        """
-
-        def __init__(
-            self,
-            *,
-            anchor_type: str,
-            ref: str,
-            label: str,
-            ts_iso: str,
-            lived_age_hours: float,
-            seed_memory_ids: tuple[str, ...],
-        ) -> None:
-            self.type = anchor_type
-            self.ref = ref
-            self.label = label
-            self.ts_iso = ts_iso
-            self.lived_age_hours = lived_age_hours
-            self.seed_memory_ids = seed_memory_ids
-
-    def _extract_seed_memory_ids(entry: dict) -> tuple[str, ...]:
-        """Best-effort: pluck a memory-id list from a JSONL anchor entry.
-
-        Each anchor source uses a slightly different field name; we accept
-        any of the known shapes. Returns empty tuple when no field matches,
-        which causes the orchestrator to skip the anchor cleanly.
-        """
-        for key in ("seed_memory_ids", "linked_memory_ids", "evidence_memory_ids", "memory_ids"):
-            val = entry.get(key)
-            if isinstance(val, (list, tuple)) and val:
-                return tuple(str(x) for x in val)
-        single = entry.get("memory_id")
-        if isinstance(single, str) and single:
-            return (single,)
-        return ()
-
-    def _adapt_anchors(persona_dir: Path, last_pass_ts: str | None) -> list[_AnchorAdapter]:
-        """Convert felt-time Anchors into narrative_memory _AnchorLike views.
-
-        Iterates the underlying JSONL once per source so we can pluck
-        per-entry seed_memory_ids + lived_age_hours alongside the matched
-        anchor. Covers dream / growth / soul.
-        """
-        if not anchor_sources:  # #676 D9: no moment source mapped, so skip reading the logs at all
-            return []
-        felt_anchors = anchors_scan_since(persona_dir, last_pass_ts)
-        # Index felt anchors by (filename, idx_1based) for fast match.
-        wanted: dict[tuple[str, int], object] = {}
-        for fa in felt_anchors:
-            if fa.type not in anchor_sources:
-                continue
-            try:
-                filename, _ = fa.source_ref.rsplit(":", 1)
-                idx = int(_)
-            except (ValueError, AttributeError):
-                continue
-            wanted[(filename, idx)] = fa
-
-        adapted: list[_AnchorAdapter] = []
-        for anchor_type, (filename, _label_key) in anchor_sources.items():
-            path = persona_dir / filename
-            for entry_idx, entry in enumerate(iter_jsonl(path, recover=Recovery.RAISE), start=1):
-                fa = wanted.get((filename, entry_idx))
-                if fa is None:
-                    continue
-                seed_ids = _extract_seed_memory_ids(entry)
-                if not seed_ids:
-                    # Skip anchors we can't seed — orchestrator would too.
-                    continue
-                lived = entry.get("lived_age_hours")
-                if not isinstance(lived, (int, float)):
-                    lived = 0.0
-                adapted.append(
-                    _AnchorAdapter(
-                        anchor_type=anchor_type,
-                        ref=fa.source_ref,
-                        label=fa.label,
-                        ts_iso=fa.ts,
-                        lived_age_hours=float(lived),
-                        seed_memory_ids=seed_ids,
-                    )
-                )
-        adapted.sort(key=lambda a: a.ts_iso)
-        return adapted
+    from brain.narrative_memory.moments import sweep_moments
 
     # Soul-linked ids. Fail closed like the forgetting pass (#392): arcs built on an empty exemption
     # set would pull soul-linked memories in, so skip. Read before any store is opened so a skip
@@ -2860,11 +2760,16 @@ def _run_narrative_memory_pass(
         return
 
     with ExitStack() as stack:
-        store = MemoryStore(persona_dir / "memories.db")
-        stack.callback(store.close)
+        # With no store the pass still takes moments, so none is lost, but joins no memories and closes nothing (#676 D23).
+        store: MemoryStore | None = None
+        try:
+            store = MemoryStore(persona_dir / "memories.db")
+            stack.callback(store.close)
+        except Exception:  # noqa: BLE001
+            logger.warning("narrative-memory pass: memories.db cannot be opened", exc_info=True)
         hebbian = HebbianMatrix(persona_dir / "hebbian.db")
         stack.callback(hebbian.close)
-        matrix = build_embedding_matrix(store.db_path)
+        matrix = build_embedding_matrix(store.db_path) if store is not None else None
 
         # FeltTime read — get_state() is cheap, doesn't tick.
         felt_time_state = FeltTime(persona_dir=persona_dir).get_state()
@@ -2893,7 +2798,7 @@ def _run_narrative_memory_pass(
         embeddings_view = _EmbeddingsByMemoryId()
 
         def _candidate_pool(_persona_dir, *, opened_at_iso: str):
-            return store.list_since_iso(opened_at_iso, include_fading=True)
+            return store.list_since_iso(opened_at_iso, include_fading=True) if store is not None else []
 
         def _salience(memory, *, ctx=None):
             return forgetting_salience(
@@ -2915,13 +2820,16 @@ def _run_narrative_memory_pass(
         narrative_memory_run_pass(
             persona_dir,
             event_bus=event_bus,
-            anchor_sweep=_adapt_anchors,
+            anchor_sweep=lambda directory, cursor_iso: sweep_moments(
+                directory, cursor_iso, store=store, felt_dream=felt_time_state.anchors.get("dream")
+            ),
             candidate_pool=_candidate_pool,
             salience_score=_salience,
             is_exempt=_is_exempt,
             hebbian=hebbian,
             embeddings=embeddings_view,
             felt_time_state=felt_time_state,
+            store_available=store is not None,
         )
 
 
