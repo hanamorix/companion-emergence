@@ -15,6 +15,12 @@ durable fix. No per-item idempotency mechanism is built (S76 dissolves the
 round-3/round-4 red-team findings against the prior per-store-marker design
 by not building it, per the owner's direct ruling).
 
+A queue file that cannot be read (#838 2.3, build answer B72) is moved into
+``damaged_files/`` by the write or drain step that meets it, and nothing is ever
+saved over a read that failed. A later drain runs its entries from that file,
+before the queued ones, once it reads; after 14 days unreadable the clean-up
+takes it. No fault of the queue or its lock reaches a reply.
+
 Two DIFFERENT locks, both the existing ``brain.utils.file_lock.file_lock``
 primitive applied to different sidecar paths:
 
@@ -49,7 +55,8 @@ wait_until_drained(persona_dir, timeout_s) -> bool
 drain_all_locked(persona_dir, *, should_pause=None, on_progress=None,
                  time_budget_s=None) -> int
     Take ``pass2_drain.lock`` (non-blocking); drain queued items serially,
-    peek -> dispatch -> pop-and-persist, until the queue is empty or
+    peek -> dispatch -> pop-and-persist (set-aside files' entries first),
+    until the queue is empty or
     ``should_pause``/``time_budget_s`` says stop (checked AFTER every item,
     including the first — never before/during one). Returns the count run.
     Two callers in this codebase: pass 2's own short-lived thread
@@ -78,10 +85,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from brain import dev_constants
 from brain.health.entries import Items
 from brain.health.json_io import JsonRead, read_json_result, write_json
+from brain.health.report import report_io_fault, reporting_io_fault
+from brain.health.unreadable import move_queue_aside, queue_leftovers
+from brain.utils.damaged_files import queue_file_of
 from brain.utils.file_lock import file_lock
-from brain.utils.log_throttle import count_throttled
+from brain.utils.file_ops import delete_file
+from brain.utils.log_throttle import count_throttled, warn_throttled
+from brain.utils.time import parse_filename_safe_timestamp
 
 log = logging.getLogger(__name__)
 
@@ -113,7 +126,7 @@ def new_record_id() -> str:
 
 
 def _queue_path(persona_dir: Path) -> Path:
-    return Path(persona_dir) / "pass2_queue.json"
+    return Path(persona_dir) / dev_constants.PASS2_QUEUE_FILENAME
 
 
 def _check_record(record: dict) -> None:
@@ -127,10 +140,10 @@ def _check_record(record: dict) -> None:
 _ENTRIES = Items(_check_record, name=lambda record: record["id"])
 
 
-def _read_queue_unlocked(persona_dir: Path) -> JsonRead:
-    """Read the queue file. Missing or unreadable -> empty list (fail toward no
-    backlog rather than wedging a drainer on a bad file); a damaged one is repaired, and counted (#501): records can be left out."""
-    read = read_json_result(_queue_path(persona_dir), default=list, entries=_ENTRIES, persona_dir=persona_dir)
+def _read_unlocked(path: Path, persona_dir: Path) -> JsonRead:
+    """Read the queue file, or one set aside from it. Missing or unreadable -> empty list, told apart by the outcome
+    ("defaulted": unreadable); a damaged one is repaired, and counted (#501): records can be left out."""
+    read = read_json_result(path, default=list, entries=_ENTRIES, persona_dir=persona_dir)
     if read.outcome in ("restored", "reset"):
         count_throttled(
             log, "pass2_queue:damaged_file", logging.WARNING,
@@ -140,27 +153,31 @@ def _read_queue_unlocked(persona_dir: Path) -> JsonRead:
 
 
 def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
-    return _read_queue_unlocked(persona_dir).data
+    return _read_unlocked(_queue_path(persona_dir), persona_dir).data
 
 
-def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:
+def _save_unlocked(path: Path, items: list[dict[str, Any]]) -> None:
     """Atomic temp+replace write (never a torn read of a partial file).
 
     The file keeps no backup copy, by the owner's choice (#838 spec 7.2): ``enqueue`` saves through this and runs on the reply
     path (inside the tool loop), and a backup would copy the whole file and fsync the copy on every save.
     """
-    write_json(_queue_path(persona_dir), items, indent=None, fsync=False)
+    write_json(path, items, indent=None, fsync=False)
 
 
-def _replace_queue_unlocked(persona_dir: Path, read: JsonRead, items: list[dict[str, Any]]) -> None:
-    """Save ``items`` over the file ``read`` came from. If that file could not be read, its items are lost now that it is
-    replaced, and only now (#501): a read alone, or a save that fails, leaves them where they are."""
-    _save_queue_unlocked(persona_dir, items)
+def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:
+    _save_unlocked(_queue_path(persona_dir), items)
+
+
+def _read_for_save_unlocked(persona_dir: Path) -> list[dict[str, Any]] | None:
+    """The queue's entries, to be saved back or run. A queue that cannot be read is moved into ``damaged_files/`` (#838 2.3)
+    and the name is read again. None when that read did not succeed either: nothing may then be saved over the file."""
+    queue = _queue_path(persona_dir)
+    read = _read_unlocked(queue, persona_dir)
     if read.outcome == "defaulted":
-        count_throttled(
-            log, "pass2_queue:damaged_file", logging.WARNING,
-            "pass2_queue: the saved queue could not be read and was replaced; its items are lost",
-        )
+        move_queue_aside(persona_dir, [queue])
+        read = _read_unlocked(queue, persona_dir)
+    return None if read.outcome == "defaulted" else read.data
 
 
 def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
@@ -172,30 +189,43 @@ def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
     OLDEST and log a WARNING (memory-safety backstop, unchanged from before
     this revision — applied to the persisted list now instead of an
     in-memory deque).
+
+    No fault of the queue file or of its lock raises: this runs on the reply path, and the finished reply must not be lost
+    with the item. A fault is reported (#838 6.1) and the item is not queued.
     """
     persona_dir = Path(persona_dir)
-    with _lock, file_lock(_queue_path(persona_dir)):
-        read = _read_queue_unlocked(persona_dir)
-        items = read.data
-        full = len(items) >= _MAX_QUEUE
-        if full:
-            dropped = items.pop(0)
-            log.warning(
-                "pass2_queue overflow (cap=%d); dropped oldest (id=%s, kind=%s)",
-                _MAX_QUEUE,
-                dropped.get("id"),
-                dropped.get("kind"),
-            )
-        items.append(record)
-        _replace_queue_unlocked(persona_dir, read, items)
-        if full:  # #501: dropped only once the shorter queue is saved
-            count_throttled(log, "pass2_queue:full", logging.DEBUG, "pass2_queue: dropped an item, the queue is full")
+    queue = _queue_path(persona_dir)
+    try:
+        with _lock, file_lock(queue):
+            items = _read_for_save_unlocked(persona_dir)
+            if items is None:  # the read wrote the file's row
+                warn_throttled(
+                    log, "pass2_queue:not_saved",
+                    "pass2_queue: the saved queue cannot be read; the new item is not saved", exc_info=False,
+                )
+                return
+            full = len(items) >= _MAX_QUEUE
+            if full:
+                dropped = items.pop(0)
+                log.warning(
+                    "pass2_queue overflow (cap=%d); dropped oldest (id=%s, kind=%s)",
+                    _MAX_QUEUE,
+                    dropped.get("id"),
+                    dropped.get("kind"),
+                )
+            items.append(record)
+            _save_queue_unlocked(persona_dir, items)
+            if full:  # #501: dropped only once the shorter queue is saved
+                count_throttled(log, "pass2_queue:full", logging.DEBUG, "pass2_queue: dropped an item, the queue is full")
+    except OSError as exc:  # json-io: ok -- #838 2.3, B72: reported; no queue fault reaches the reply
+        report_io_fault(persona_dir, queue, exc)
 
 
 def _peek_head_locked(persona_dir: Path) -> dict[str, Any] | None:
-    """Fresh read of the queue file; return the head item or None if empty."""
-    with _lock, file_lock(_queue_path(persona_dir)):
-        items = _load_queue_unlocked(persona_dir)
+    """Fresh read of the queue file; return the head item, or None if it is empty or cannot be read."""
+    queue = _queue_path(persona_dir)
+    with reporting_io_fault(persona_dir, queue), _lock, file_lock(queue):
+        items = _read_for_save_unlocked(persona_dir)
     return items[0] if items else None
 
 
@@ -203,16 +233,82 @@ def _pop_by_id_locked(persona_dir: Path, item_id: str) -> None:
     """Remove the item with this id from a FRESH read of the queue file,
     then persist — never from a stale snapshot (C31b): a concurrent enqueue
     landing between the peek and this pop is preserved because this removal
-    keys on id, not position, against whatever the file holds right now."""
-    with _lock, file_lock(_queue_path(persona_dir)):
-        read = _read_queue_unlocked(persona_dir)
-        items = [it for it in read.data if it.get("id") != item_id]
-        _replace_queue_unlocked(persona_dir, read, items)
+    keys on id, not position, against whatever the file holds right now.
+
+    Raises ``OSError`` (reported) when the item could not be taken out, which ends the drain: the same item must not run
+    again and again."""
+    queue = _queue_path(persona_dir)
+    with reporting_io_fault(persona_dir, queue), _lock, file_lock(queue):
+        items = _read_for_save_unlocked(persona_dir)
+        if items is None:
+            raise OSError("the saved queue cannot be read; the item stays in it")
+        _save_queue_unlocked(persona_dir, [it for it in items if it.get("id") != item_id])
+
+
+# Entries of a queue file that was set aside because it could not be read (#838 2.3): a drain runs them from that file, before
+# the queued ones, and takes each out as it has run, so none has to fit under the queue's limit.
+
+
+def _set_aside_queues(persona_dir: Path) -> list[tuple[Path, list[dict[str, Any]]]]:
+    """The set-aside queue files that read and hold entries, oldest first, each with its entries. An empty one is deleted.
+
+    Each is written back as it was read before anything runs from it: a file that cannot be rewritten would otherwise run its
+    entries at every drain. A damaged one is repaired by the read, as the queue is: its good entries run.
+    """
+    queue = _queue_path(persona_dir)
+    try:
+        files = queue_leftovers(queue)
+    except OSError:  # json-io: ok -- queue_leftovers wrote the row; the queue itself is drained as ever
+        return []
+    found = []
+    for path in files:
+        try:
+            # Other names that start like a set-aside file (a repair's lock, a save's temp file) end in no stamp. Accepted
+            # edge (#838 2.3, P4): such a lock stays in damaged_files/ when its file is deleted; lock files are never deleted.
+            parse_filename_safe_timestamp(queue_file_of(path.name)[1])
+        except ValueError:
+            continue
+        try:
+            with _lock, file_lock(queue):
+                read = _read_unlocked(path, persona_dir)
+                if read.outcome in ("defaulted", "missing"):
+                    continue
+                if read.data:
+                    _save_unlocked(path, read.data)
+                    found.append((path, read.data))
+                else:
+                    delete_file(path)
+        except OSError as exc:  # json-io: ok -- #838 2.3, B72: reported; the file stays for a later drain
+            report_io_fault(persona_dir, path, exc)
+    return found
+
+
+def _take_out_of_set_aside(persona_dir: Path, path: Path, item_id: str) -> bool:
+    """Take the entry that has run out of the set-aside file ``path``, and delete the file once a read that succeeded finds
+    nothing left in it. False when that did not happen: the rest of the file then waits for a later drain."""
+    try:
+        with _lock, file_lock(_queue_path(persona_dir)):
+            read = _read_unlocked(path, persona_dir)
+            if read.outcome in ("defaulted", "missing"):  # nothing is saved or deleted over a read that failed
+                return False
+            items = [it for it in read.data if it.get("id") != item_id]
+            _save_unlocked(path, items)
+            if not items:
+                delete_file(path)  # a failure leaves it empty, so nothing runs twice
+    except OSError as exc:  # json-io: ok -- #838 2.3, B72: reported; the file stays for a later drain
+        report_io_fault(persona_dir, path, exc)
+        return False
+    return True
 
 
 def _queue_len_locked(persona_dir: Path) -> int:
-    with _lock, file_lock(_queue_path(persona_dir)):
-        return len(_load_queue_unlocked(persona_dir))
+    queue = _queue_path(persona_dir)
+    try:
+        with _lock, file_lock(queue):
+            return len(_load_queue_unlocked(persona_dir))
+    except OSError as exc:  # json-io: ok -- #838 2.3, B72: reported; the probe after a reply must not raise
+        report_io_fault(persona_dir, queue, exc)
+        return 0
 
 
 def queue_length(persona_dir: Path) -> int:
@@ -252,9 +348,11 @@ def wait_until_drained(persona_dir: Path, timeout_s: float) -> bool:
         cli_throttle.wait_for_background_release(seen, remaining)
 
 
-def _dispatch(record: dict[str, Any], *, persona_dir: Path) -> None:
+def _dispatch(record: dict[str, Any], *, persona_dir: Path, write_read: bool = True) -> None:
     """Map a record's "kind" to today's two run bodies — UNCHANGED bodies
-    and signatures (S76): no ``item_id`` kwarg added anywhere.
+    (S76): no ``item_id`` kwarg added anywhere. ``write_read`` False (an entry
+    from a set-aside file, which may be older than work already run) keeps the
+    attunement run from writing ``current_read.json``, the prompt's "right now".
 
     Deferred import: ``tool_loop`` imports this module at top level (it
     calls ``enqueue``), so importing ``tool_loop`` back at THIS module's
@@ -296,6 +394,7 @@ def _dispatch(record: dict[str, Any], *, persona_dir: Path) -> None:
                 record["user_message"],
                 record["reply_text"],
                 buffer_slice,
+                write_read=write_read,
             )
         except ThrottleDeferred:
             raise  # #456/#473: as above
@@ -346,6 +445,9 @@ def drain_all_locked(
     completion before the budget is ever seen as exceeded — the real
     worst-case bound is ``time_budget_s`` + one item's duration, not
     ``time_budget_s`` alone (round-7 minor).
+
+    Entries of set-aside queue files run first, by the same steps. A queued item that cannot be taken out of the queue ends
+    the drain with an ``OSError`` (``_pop_by_id_locked``).
     """
     persona_dir = Path(persona_dir)
     with file_lock(persona_dir / "pass2_drain", blocking=False) as acquired:
@@ -353,7 +455,28 @@ def drain_all_locked(
             return 0  # another process is already draining (S77) — leave the queue alone
         start = time.monotonic()
         done = 0
-        total = _queue_len_locked(persona_dir)
+        set_aside = _set_aside_queues(persona_dir)
+        total = _queue_len_locked(persona_dir) + sum(len(items) for _path, items in set_aside)
+
+        def stop_here() -> bool:
+            """Count the item just run; True when the drain stops after it."""
+            nonlocal done
+            done += 1
+            if on_progress is not None:
+                on_progress(done, total)
+            if should_pause is not None and should_pause():
+                return True
+            return time_budget_s is not None and (time.monotonic() - start) > time_budget_s
+
+        for path, items in set_aside:
+            for item in items:
+                # A refusal ("not now") propagates before the entry is taken out, so it stays in its file.
+                _dispatch(item, persona_dir=persona_dir, write_read=False)
+                taken = _take_out_of_set_aside(persona_dir, path, item["id"])
+                if stop_here():
+                    return done
+                if not taken:
+                    break
         while True:
             item = _peek_head_locked(persona_dir)
             if item is None:
@@ -370,12 +493,7 @@ def drain_all_locked(
             # small." See #240 (emotion-system untangle) for the durable
             # fix.
             _pop_by_id_locked(persona_dir, item["id"])
-            done += 1
-            if on_progress is not None:
-                on_progress(done, total)
-            if should_pause is not None and should_pause():
-                break
-            if time_budget_s is not None and (time.monotonic() - start) > time_budget_s:
+            if stop_here():
                 break
         return done
 

@@ -2393,8 +2393,9 @@ def _drain_pass2_at_exit(persona_dir: Path) -> None:
             on_progress=_print_progress,
             time_budget_s=dev_constants.PASS2_NOBRIDGE_DRAIN_BUDGET_S,
         )
-    except ThrottleDeferred as exc:
-        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain.
+    except (ThrottleDeferred, OSError) as exc:  # json-io: ok -- #838 2.3, B72: the queue fault is reported; the exit goes on
+        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain. So does a queue
+        # that cannot be saved: an item that cannot be taken out must not run again here.
         print(f"pass-2: stopped early ({exc}); the rest stays queued")
 
 

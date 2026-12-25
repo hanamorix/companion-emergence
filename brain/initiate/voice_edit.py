@@ -20,6 +20,8 @@ PASSAGE_REPEATED = "The text it would replace appears more than once in the voic
 ALREADY_THERE = "The new text is already in the voice file."
 APPLIED_WITH_OTHER_TEXT = "It was already applied, with other text."
 MAYBE_APPLIED = "An earlier Accept may have applied it already."
+VOICE_DAMAGED = "[placeholder] The voice file is damaged."  # wording: owner, end of build
+VOICE_UNREADABLE = "[placeholder] The voice file can't be read."  # wording: owner, end of build
 
 
 def without_blank_edges(text: str) -> str:
@@ -27,8 +29,11 @@ def without_blank_edges(text: str) -> str:
     return re.sub(r"\A(?:[ \t]*\n)+|(?:\n[ \t]*)+\Z", "", text.replace("\r\n", "\n"))
 
 
-def why_not_applicable(row: AuditRow, voice: str, with_edits: str | None = None) -> str | None:
-    """The reason the edit in `row` can't be made in `voice`, or None when it can. `with_edits` is the user's own new text."""
+def why_not_applicable(row: AuditRow, voice: str | None, with_edits: str | None = None) -> str | None:
+    """The reason the edit in `row` can't be made in `voice`, or None when it can. `with_edits` is the user's own new text.
+    `voice` None: the voice file is damaged."""
+    if voice is None:
+        return VOICE_DAMAGED
     old_text, new_text = proposed_texts(row)
     return _refusal(old_text, with_edits or new_text, row.diff, voice)
 
