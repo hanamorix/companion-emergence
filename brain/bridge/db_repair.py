@@ -203,8 +203,11 @@ class _KeptAside:
     """What one repair process has kept aside, or has put in place itself, so that a further attempt keeps no file a second
     time (spec 8.7, build answer B66): a repair that fails for days keeps one set.
 
-    Accepted edge (P4): a ``-wal`` that cannot be moved for days is not one of them, because nothing may be in a ``-wal``:
-    each attempt then keeps a set, a link to the same file where the disk can do that and a copy where it cannot."""
+    Accepted edges (P4):
+    - a ``-wal`` that cannot be moved for days is not one of them, because nothing may be in a ``-wal``: each attempt then
+      keeps a set, a link to the same file where the disk can do that and a copy where it cannot;
+    - a file this process put there is kept no second time, because it can be made again from the copy and the log; when the
+      log is lost before the next attempt, that attempt puts the bare copy over it and what only the log held is gone."""
 
     def __init__(self) -> None:
         # (database, the key of the file that was in place) -> where it is kept; None for a file that was put there
@@ -258,6 +261,11 @@ class _HeldOffer:
     - a repair killed after a ``-wal`` was moved and before the copy is in place, with an older version then writing on into
       the damaged file, leaves a ``-wal`` older than the file it is read with: both are read, and links that had weakened
       away, and an older text, can come back;
+    - where the disk has no hard links and the repair was killed between the copy of ``memories.db`` and the move of its
+      ``-wal``, with an older version then writing that ``-wal`` into the file, the first copy is read by itself, and what was
+      deleted in that ``-wal`` can come back;
+    - a folder added while a yes is being carried out (a question written late, after the app has started) leaves with the
+      question that the yes settles, unread;
     - when one attempt could not replay the log and a later one could, the words say more than was lost, and a deleted memory
       can come back with the yes, as after any replay that could not run (S26)."""
 
@@ -335,6 +343,7 @@ class _HeldOffer:
         elif self._lost is not None:
             offer = offer._replace(why=self._lost, compared=False)
         self._held = offer
+        self._seen = False  # its own folder is not made yet: that does not count as gone
         self._write()
 
     def _asked(self) -> bool:
@@ -349,16 +358,17 @@ class _HeldOffer:
         question)."""
         folders = set(self.aside.folders) | (set(self._held.folders) if self._held is not None else set())
         since = lenient_utc(damage_note.noted_field(self._persona_dir, "found_at"))
+        kept = {f for f in folders if stat_path(self._persona_dir / f / "memories.db") is not None}
         if since is not None:
             try:
-                folders.update(
+                kept.update(
                     f"{dev_constants.DAMAGED_FILES_DIRNAME}/{folder.name}"
                     for made, folder in stamp_folders(self._persona_dir)
-                    if made >= since
+                    if made >= since and stat_path(folder / "memories.db") is not None
                 )
             except OSError as exc:  # the question then names what this process knows of
                 logger.warning("repair: the kept files of %s cannot be looked through (%s)", self._persona_dir.name, exc)
-        return {f for f in folders if stat_path(self._persona_dir / f / "memories.db") is not None}
+        return kept
 
     def _kept_is_there(self) -> bool:
         return any(stat_path(self._persona_dir / f / "memories.db") is not None for f in self._held.folders)

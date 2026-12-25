@@ -550,6 +550,7 @@ def add_back(persona_dir: Path, name: str) -> str:
     def read_memories(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> tuple[bool, Callable[[], None]]:
         accessed: dict = {}
         rows = RowTally.new()
+        faults = len(unread)
         found = read_source_memories(folder, unread=unread, tally=rows, accessed=accessed, alone=alone, held=held)
 
         def add() -> None:
@@ -570,7 +571,7 @@ def add_back(persona_dir: Path, name: str) -> str:
             tally.replaced.extend(rows.replaced)
             tally.left_out.extend(rows.left_out)
 
-        return True, add
+        return bool(found) or len(unread) == faults, add
 
     def read_links(folder: Path, alone: bool, held: Callable[[BaseException], bool]) -> tuple[bool, Callable[[], None]]:
         faults = len(unread)

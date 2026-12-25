@@ -259,30 +259,47 @@ def test_what_is_mended_between_two_attempts_of_one_process_is_asked_about(perso
     assert seen[0] == 0 and "mended by hand" in _contents(persona)
 
 
-@pytest.mark.parametrize("held", [False, True], ids=["damaged-for-good", "held-at-the-first-yes"])
-def test_a_kept_file_that_cannot_be_read(persona, starts, _no_real_stop, monkeypatch, held):
-    """A ``hebbian.db`` that never reads keeps no question; a held file does, and nothing older of it is added meanwhile."""
+def test_a_links_file_that_never_reads_keeps_no_question(persona, starts, _no_real_stop):
     _base(persona)
     with closing(sqlite3.connect(persona / "memories.db", isolation_level=None)) as conn:
         _unrecorded(conn, "unrecorded")
-    if not held:
-        (persona / "hebbian.db").write_bytes(b"not a database " * 400)
+    (persona / "hebbian.db").write_bytes(b"not a database " * 400)
     _begin(persona)
     _repair(persona)
     ((name, _entry),) = _questions(persona).items()
-    if not held:
-        assert "could not be read" in recovery.add_back(persona, name)
-    else:
-        with monkeypatch.context() as patch:
-            busy = sqlite3.OperationalError("database is locked")
-            busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
-            patch.setattr(recovery, "read_source_memories", _fail_nth(recovery.read_source_memories, 1, busy))
-            with pytest.raises(sqlite3.DatabaseError, match="not all of it could be read yet"):
-                recovery.add_back(persona, name)
-        assert "unrecorded" not in _contents(persona)
-        recovery.add_back(persona, name)
 
+    assert "could not be read" in recovery.add_back(persona, name)
     assert "unrecorded" in _contents(persona)
+
+
+@pytest.mark.parametrize("db", PAIR)
+def test_a_held_file_keeps_the_question_and_nothing_older_is_added(persona, monkeypatch, db):
+    """The newest folder's file is held at the first yes: an older text added once would stay, so it waits for the second."""
+    _remember(persona, "in place")
+    old = _folder(persona, 2, {"one": "older text", "two": "second"})
+    new = _folder(persona, 1, {"one": "newer text", "two": "second"})
+    for name, weight in ((old, 0.2), (new, 0.4)):
+        with closing(HebbianMatrix(persona / name / "hebbian.db")) as links:
+            links.strengthen("one", "two", delta=weight)
+    question_notice.offer(persona, "add_back", new, "why", folders=[old, new])
+
+    def weights() -> list[float]:
+        with closing(sqlite3.connect(persona / "hebbian.db")) as conn:
+            return [row[0] for row in conn.execute("SELECT weight FROM hebbian_edges WHERE memory_a = 'one'")]
+
+    with monkeypatch.context() as patch:
+        busy = sqlite3.OperationalError("database is locked")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        reader = "read_source_memories" if db == "memories.db" else "read_source_edges"
+        patch.setattr(recovery, reader, _fail_nth(getattr(recovery, reader), 1, busy))
+        with pytest.raises(sqlite3.DatabaseError, match="not all of it could be read yet"):
+            recovery.add_back(persona, new)
+    assert "older text" not in _contents(persona) and not weights(), "nothing of the older folder is added"
+
+    recovery.add_back(persona, new)
+
+    assert "newer text" in _contents(persona) and "older text" not in _contents(persona)
+    assert [weight > 0.3 for weight in weights()] == [True], "the newer file's link"
 
 
 def _folder(persona: Path, days_old: float, memories: dict[str, str] | None = None) -> str:
@@ -351,6 +368,24 @@ def test_a_question_held_in_memory_keeps_the_words_of_a_lost_log_and_every_folde
     assert entry["folders"] == sorted(f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}" for stamp in stamps)
 
 
+def test_the_question_takes_a_folder_that_is_not_filled_yet_after_the_kept_ones_are_gone(persona):
+    """``damaged_files/`` emptied by hand between two attempts: the next attempt writes its folder before it fills it."""
+    _remember(persona, "in place")
+    _write_note(persona)
+    offer = db_repair._HeldOffer(persona, lambda seconds: None)
+    first, second = (_filename_safe_timestamp(datetime.now(UTC) + timedelta(seconds=n)) for n in (1, 2))
+    kept = persona / dev_constants.DAMAGED_FILES_DIRNAME
+    (kept / first).mkdir(parents=True)
+    shutil.copyfile(persona / "memories.db", kept / first / "memories.db")
+    offer.make(first, "then", None, recovery.Found(1, 0, False))
+    shutil.rmtree(kept)
+
+    offer.make(second, "then", None, recovery.Found(1, 0, False))
+
+    ((_name, entry),) = _questions(persona).items()
+    assert f"{dev_constants.DAMAGED_FILES_DIRNAME}/{second}" in entry["folders"]
+
+
 @pytest.mark.parametrize(
     ("written_later", "expected"),
     [(False, [("new", False), ("old", False)]), (True, [("new", True), ("new", False), ("old", False)])],
@@ -374,8 +409,9 @@ def test_which_file_is_read_with_which_wal(persona, written_later, expected):
     assert [otherwise and otherwise[1] for _, otherwise in readings] == [None if written_later else True, None]
 
 
+@pytest.mark.parametrize("raises", [True, False], ids=["it-raises", "nothing-and-a-fault"])
 @pytest.mark.parametrize("db", PAIR)
-def test_a_file_that_never_reads_with_its_wal_is_read_alone(persona, monkeypatch, db):
+def test_a_file_that_never_reads_with_its_wal_is_read_alone(persona, monkeypatch, db, raises):
     _remember(persona, "in place")
     name = _folder(persona, 1, {"kept": "from the file alone"})
     with closing(HebbianMatrix(persona / name / "hebbian.db")) as links:
@@ -385,9 +421,12 @@ def test_a_file_that_never_reads_with_its_wal_is_read_alone(persona, monkeypatch
     real = getattr(recovery, reader)
 
     def read(folder, *, alone, **kwargs):
-        if not alone:
+        if alone:
+            return real(folder, alone=alone, **kwargs)
+        if raises:
             raise sqlite3.DatabaseError("database disk image is malformed")
-        return real(folder, alone=alone, **kwargs)
+        kwargs["unread"].append("a part that does not read")
+        return {} if db == "memories.db" else []
 
     monkeypatch.setattr(recovery, reader, read)
     question_notice.offer(persona, "add_back", name, "why", folders=[name])
