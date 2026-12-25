@@ -561,7 +561,7 @@ def test_reconcile_cooldown_suppresses_channel_on_next_live_tick(tmp_path: Path)
     from brain.self_model.reconcile import is_channel_in_cooldown, reconcile_self_read
 
     provider = FakeProvider()
-    base = datetime(2026, 6, 1, tzinfo=UTC)
+    base = datetime.now(UTC)  # reconcile_self_read stamps its cooldown with the real clock
 
     persona_dir = _persona_dir(tmp_path)
 
