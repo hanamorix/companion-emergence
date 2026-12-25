@@ -129,7 +129,10 @@ def _build_restore_plan(
         if mid not in current_ids:
             plan.missing[mid] = mem
         elif mid in faded_ids:
-            plan.unfade[mid] = mem.content
+            # never a summary over a full text: a faded source memory has its full text in the snapshot, or not at all
+            full = mem.content_snapshot if mem.state == "fading" else mem.content
+            if full:
+                plan.unfade[mid] = full
     if tally is not None:
         tally.replaced[:] = [row for row in tally.replaced if row[1] in plan.missing]
         tally.left_out[:] = [row for row in tally.left_out if row[1] not in current_ids]
@@ -536,7 +539,12 @@ def add_back(persona_dir: Path, name: str) -> str:
     id the fault changed is then added under the changed one, so it is there twice until the dedup sweep merges it. The links
     are added whether or not the comparison counted them, so a link that had weakened away can come back and weakens again: one
     from an older or damaged ``hebbian.db``, or from an ordinary one when the link has weakened away in the file in place
-    between the repair and the yes (B77)."""
+    between the repair and the yes (B77).
+
+    No forgetting pass runs between the memories and their links while this runs: in the bridge it runs on the supervisor's
+    one thread, which also runs that pass, and a start's look runs under the start lock before that thread exists. Accepted
+    edge (P4): when the links then fail (a held ``hebbian.db``, a write that raises), passes until the next yes judge the
+    added memories without them; their last access is that of the add-back."""
     entry = question_notice.read(persona_dir)["files"].get(name, {})
     if look_add_back(persona_dir, name, entry) is None:
         return ""
