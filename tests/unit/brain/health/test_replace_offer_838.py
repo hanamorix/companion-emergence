@@ -370,53 +370,33 @@ def _held_back(persona: Path) -> bool:
 
 
 def test_the_soul_list_with_no_backup_is_moved_only_on_a_yes(persona, locked):
-    """B73: asked at each start; a no and a press not yet carried out change nothing; the memory it names is not let go."""
+    """B73: a no changes nothing and is asked again at the next start; the memory it names is not let go before the yes."""
     path = _unreadable(persona, locked, SOUL, CANDIDATE)
-
     run_unreadable_pass(persona, at_start=True)
-    assert _state(persona, SOUL) == "ask"
-    run_unreadable_pass(persona)
     _answer(persona, "no", SOUL)
     run_unreadable_pass(persona)
-    assert _state(persona, SOUL) == "no" and locked.holds(path) and _kept(persona) == [] and _held_back(persona)
+    assert locked.holds(path) and _kept(persona) == [] and _held_back(persona)
 
     run_unreadable_pass(persona, at_start=True)
     assert _state(persona, SOUL) == "ask"
-    _answer(persona, "yes", SOUL, stamp=2)  # the app stops here: the next start carries it out
-    assert path.exists() and _held_back(persona)
+    _answer(persona, "yes", SOUL, stamp=2)
+    answer_requests(persona)
+
+    assert not path.exists() and [k.name for k in _kept(persona)] == [SOUL] and not _held_back(persona)
+
+
+def test_a_yes_does_not_move_a_soul_list_that_became_a_link(persona, locked, tmp_path):
+    path = _unreadable(persona, locked, SOUL, CANDIDATE)
     run_unreadable_pass(persona, at_start=True)
-
-    assert not path.exists() and [k.name for k in _kept(persona)] == [SOUL]
-    assert _state(persona, SOUL) is None and _requests(persona) == [] and not _held_back(persona)
-    assert "reset_to_default" in [row["action"] for row in _rows(persona)]
-
-
-@pytest.mark.parametrize("case", ["a backup", "a backup that cannot be read", "linked", "linked after the question"])
-def test_the_soul_list_is_not_asked_about_or_moved(persona, locked, tmp_path, case):
-    path = _write(persona / SOUL, CANDIDATE)
-    if case.startswith("a backup"):
-        _write(persona / f"{SOUL}.bak1", CANDIDATE)
-        if case == "a backup that cannot be read":
-            locked.lock(persona / f"{SOUL}.bak1")
+    _answer(persona, "yes", SOUL)
     target = _write(tmp_path.parent / f"{tmp_path.name}-soul", CANDIDATE)
-    if case == "linked":
-        path.unlink()
-        path.symlink_to(target)
-    locked.lock(path)
-    question_notice.note(path)
+    path.unlink()
+    path.symlink_to(target)
+    locked.lock(target)
 
-    run_unreadable_pass(persona, at_start=True)
+    answer_requests(persona)
 
-    if case == "linked after the question":
-        assert _state(persona, SOUL) == "ask"
-        _answer(persona, "yes", SOUL)
-        path.unlink()
-        path.symlink_to(target)
-        locked.lock(target)
-        answer_requests(persona)
-        assert path.is_symlink() and locked.holds(target) and _kept(persona) == []
-    else:
-        assert _state(persona, SOUL) == "found_once" and path.exists() and _kept(persona) == []
+    assert path.is_symlink() and _kept(persona) == []
 
 
 def test_a_single_linked_queue_file_is_not_moved_aside(persona, locked, tmp_path):

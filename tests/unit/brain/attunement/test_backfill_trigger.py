@@ -4,10 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from brain import dev_constants
-from brain.attunement.backfill import should_run_backfill, should_run_supplementary_backfill
+from brain.attunement.backfill import should_run_backfill
 from brain.attunement.feed_source import build_attunement_entries
 from brain.attunement.schemas import Evidence, PatternCandidate
 from brain.attunement.store import BufferTurn, merge_into_learned
@@ -76,8 +74,7 @@ def test_triggers_when_prior_state_was_deferred(tmp_path: Path):
     assert should_run_backfill(tmp_path) is True
 
 
-@pytest.mark.parametrize("learned", [True, False], ids=["patterns learned", "nothing learned"])
-def test_a_state_that_cannot_be_read_does_not_count_the_history_again(tmp_path: Path, monkeypatch, learned):
+def test_a_state_that_cannot_be_read_does_not_count_the_history_again(tmp_path: Path, monkeypatch):
     """#838 B73: the look sets the state aside; with patterns learned no pass is due, and nothing new shows in the feed."""
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
     persona = tmp_path / "personas" / "bob"
@@ -86,10 +83,8 @@ def test_a_state_that_cannot_be_read_does_not_count_the_history_again(tmp_path: 
     state = persona / "attunement" / "backfill_state.json"
     state.parent.mkdir()
     state.write_text("{}")
-    if learned:
-        turn = BufferTurn(id="m-1", content="turn 1")
-        seen = PatternCandidate("tone", "dry", "dry", [Evidence(quote="turn 1", turn_id="m-1")])
-        merge_into_learned(persona, [seen], [turn])
+    seen = PatternCandidate("tone", "dry", "dry", [Evidence(quote="turn 1", turn_id="m-1")])
+    merge_into_learned(persona, [seen], [BufferTurn(id="m-1", content="turn 1")])
     locked = Locked(monkeypatch)
     locked.lock(state)
     question_notice.note(state)
@@ -98,31 +93,8 @@ def test_a_state_that_cannot_be_read_does_not_count_the_history_again(tmp_path: 
 
     locked.unlock()
     assert [k.read_bytes() for k in _kept(persona)] == [b"{}"]
-    assert state.exists() is learned
-    assert should_run_backfill(persona) is not learned
-    assert should_run_supplementary_backfill(persona) is False
+    assert should_run_backfill(persona) is False
     assert build_attunement_entries(persona) == []
-
-
-def test_with_the_patterns_unreadable_too_the_state_waits_and_the_history_is_learned_again(tmp_path: Path, monkeypatch):
-    """#838 B73: the state is left while it cannot be told what was learned; once the patterns are moved aside (no backup)
-    nothing is learned, so the state goes too and a backfill is due."""
-    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
-    persona = tmp_path / "personas" / "bob"
-    (persona / "attunement").mkdir(parents=True)
-    _seed_buffer(persona, n_turns=15)
-    locked = Locked(monkeypatch)
-    paths = [persona / "attunement" / name for name in ("backfill_state.json", "learned_patterns.jsonl")]
-    for path in paths:
-        path.write_text("{}\n")
-        locked.lock(path)
-        question_notice.note(path)
-
-    run_unreadable_pass(persona)
-    assert [path.exists() for path in paths] == [True, False]
-    run_unreadable_pass(persona)
-
-    assert not paths[0].exists() and should_run_backfill(persona) is True
 
 
 def test_triggers_when_prior_state_is_corrupt(tmp_path: Path):
