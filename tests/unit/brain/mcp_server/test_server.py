@@ -250,13 +250,22 @@ def test_a_tool_call_with_half_an_emoji_is_answered_and_arrives_readable(tmp_pat
         monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=server_in))
         monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=server_out))
         monkeypatch.setattr("brain.mcp_server.register_tools", _echo_tool)
-        server = threading.Thread(target=run_server, args=(_seed_persona(tmp_path),))
+        persona = _seed_persona(tmp_path)
+
+        def _serve() -> None:
+            try:
+                run_server(persona)
+            finally:
+                server_out.close()  # a server that dies ends the reading below instead of leaving it waiting
+
+        server = threading.Thread(target=_serve)
         server.start()
         client_out.write(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
         client_out.flush()
         waiting = set(range(len(texts) + 1))
         while waiting:
-            answer = json.loads(client_in.readline())
+            line = client_in.readline()
+            answer = json.loads(line) if line else {"method": "the server is gone"}
             if "method" in answer:  # the library's notice of a message it dropped: that call gets no answer
                 break
             waiting.discard(answer["id"])
