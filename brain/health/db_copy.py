@@ -10,7 +10,8 @@ one unit in ``dev_constants.DB_PAIR_RECORD_FILENAME``.
 Each database also has an older copy, ``<name>.bak2`` (build answer B92; :func:`_take_older`): before the new copy, and when
 the older one is missing or a day old by its own file time (``dev_constants.DB_OLDER_COPY_AGE_HOURS``), the current
 ``<name>.bak1`` is copied, checked and renamed over it. The pair's are taken together, only when both have a current copy and the
-pair record names them. No step of the app reads the older copy: it is put back by hand (``docs/troubleshooting.md``).
+pair record names them. None is taken that would leave the disk too little room for the next current copy. No step of the app
+reads the older copy: it is put back by hand (``docs/troubleshooting.md``).
 
 Before any connection each database is looked at (``sqlite_open.database_file_state``). One that is missing or zero bytes is never
 connected to: with a copy it is damaged, reported (``sqlite_integrity_fail``), and its copy is left as it is, and for the pair
@@ -53,15 +54,20 @@ Accepted edges (#838 step 20, P4):
 - [B92] the integrity check of the older copy, like that of a new one, is not stopped by a message.
 - [B92] the two renames of the pair's older copies are not one step: where one ``.bak2`` had been removed by hand and the
   process is killed between them, the older pair is of two moments until it is next due.
+- [#838 step 84] the room for the next current copy is looked at when an older copy is taken and not kept afterwards. Growth
+  of the databases, or anything else that fills the disk, can later leave too little, and an existing ``.bak2`` is not given
+  up for it: the current copy then stays as it is, and is reported each run, until there is room again.
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import shutil
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -151,7 +157,7 @@ def copy_databases(
             if pair[0] in present:
                 _check_memories_index(pair[0])
             if present == pair:
-                if _take_older(persona_dir, pair, stopping):
+                if _take_older(persona_dir, pair, stopping, databases):
                     pair_kept = _copy_pair(persona_dir, pair, stopping, stop_clearing)
             else:
                 for db in present:
@@ -163,7 +169,7 @@ def copy_databases(
             break
         try:
             with retire_guard(persona_dir, db):
-                if _look(persona_dir, db) is DatabaseFile.PRESENT and _take_older(persona_dir, [db], stopping):
+                if _look(persona_dir, db) is DatabaseFile.PRESENT and _take_older(persona_dir, [db], stopping, databases):
                     _copy_one(persona_dir, db, stopping)
         except OSError as exc:  # the guard's lock file
             _report(persona_dir, db, exc)
@@ -269,10 +275,16 @@ def _older_is_due(db: Path) -> bool:
     return there is None or abs(time.time() - there.mtime_ns / 1e9) >= dev_constants.DB_OLDER_COPY_AGE_HOURS * 3600
 
 
-def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[], bool]) -> bool:
+def _bytes(paths: Iterable[Path]) -> int:
+    """The size of those of ``paths`` that are there, together."""
+    return sum(there.size for path in paths if (there := stat_path(path)) is not None)
+
+
+def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[], bool], every: list[Path]) -> bool:
     """When an older copy of ``databases`` (one database, or the pair) is due, copy each current copy over its older one (build
     answer B92), all or none. False only when ``stopping`` cut it: no further copy starts. A failure is reported and leaves the
-    older copy, and the current copy is still to be made."""
+    older copy, and the current copy is still to be made. No room is such a failure: after it the disk must still hold the
+    largest current copy that any of ``every`` database, or the pair, needs next."""
     temps = [_temp(database_older_copy_path(db)) for db in databases]
     at = databases[0]  # the database a failure is reported for
     try:
@@ -281,6 +293,14 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
         # an empty record may mean two current copies of two moments: the older ones stay
         if len(databases) > 1 and any(newest_copy_counter(db) is None for db in databases):
             return True
+        # What a current copy will hold is its database and the -wal; a long -wal overstates it, which leaves out the older
+        # copy rather than the current one.
+        pair = [persona_dir / name for name in PAIR_DATABASES]
+        largest = max(_bytes(p for db in group for p in (db, db.with_name(db.name + "-wal"))) for group in [pair, *([db] for db in every)])
+        # the older copy is written from the current one, and its rename frees the one it replaces
+        left = shutil.disk_usage(persona_dir).free - _bytes(map(database_copy_path, databases))
+        if left + _bytes(map(database_older_copy_path, databases)) < largest:
+            raise OSError(errno.ENOSPC, "not enough free space for it and the next current copy", str(persona_dir))
         for at, temp in zip(databases, temps, strict=True):
             remove_database_files(temp)
             # immutable: nothing appears beside the current copy

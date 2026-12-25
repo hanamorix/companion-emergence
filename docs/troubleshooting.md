@@ -92,7 +92,7 @@ The app keeps two copies of each database in the persona's folder:
 - `<name>.bak1`, the current copy, made about once an hour.
 - `<name>.bak2`, the older copy, taken from the current one about once a day.
 
-The date on a `.bak2` file is when it was taken. What is in it is older than that: about an hour of use, longer if the app had been off. The app does not tell you when to use it, and never uses it by itself.
+The date on a `.bak2` file is when it was taken. What is in it is older than that: about an hour of use, longer if the app had been off. The app does not tell you when to use it, and never uses it by itself. When the disk is nearly full, no new older copy is taken, so it can be much older, or not there at all.
 
 To put it back:
 

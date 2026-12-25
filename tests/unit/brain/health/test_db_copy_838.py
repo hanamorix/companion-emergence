@@ -252,6 +252,31 @@ def test_an_older_copy_that_cannot_be_taken_stays(persona, monkeypatch, why):
     assert _leftovers(persona) == []
 
 
+@pytest.mark.parametrize(("spare", "taken"), [(2.5, False), (5.5, True)], ids=["nearly-full", "room"])  # in databases' sizes
+def test_the_older_copy_never_takes_the_room_of_the_current_one(persona, monkeypatch, spare, taken):
+    names, unit, real = ["memories.db", "hebbian.db", "known_names.db"], 1_000_000, db_copy.copy_database
+    for name in names:
+        _make(persona / name, "x" * unit)
+    # an emulated disk: it holds the databases, a current copy of each, and ``spare`` more (#838 step 84)
+    free = lambda: int((6 + spare) * unit) - sum(p.stat().st_size for p in persona.rglob("*") if p.is_file())  # noqa: E731
+    def copy_if_it_fits(source, dest, stop):
+        if Path(source.execute("PRAGMA database_list").fetchone()[2]).stat().st_size > free():
+            raise OSError("disk is full")
+        real(source, dest, stop)
+
+    monkeypatch.setattr(db_copy.shutil, "disk_usage", lambda path: SimpleNamespace(free=free()))
+    monkeypatch.setattr(db_copy, "copy_database", copy_if_it_fits)
+    for run in range(4):
+        for name in names:
+            _commit(persona / name, f"run {run}")
+            if run == 3 and taken:
+                os.utime(_older(persona, name), (time.time() - 25 * 3600,) * 2)
+        db_copy.copy_databases(persona)
+        assert [_values(_bak(persona, name))[-1] for name in names] == [f"run {run}"] * 3
+    older = [_values(_older(persona, name))[-1] for name in names if _older(persona, name).exists()]
+    assert older == (["run 2"] * 3 if taken else []) and bool(_rows(persona)) is not taken  # left out means reported
+
+
 @pytest.mark.parametrize("how", ["check", "backup"])
 @pytest.mark.parametrize("bad", ["kindled_link/kindled_link.db", "hebbian.db"], ids=["single", "pair-member"])
 def test_a_failed_copy_keeps_the_old_copy_and_is_reported(persona, monkeypatch, how, bad):

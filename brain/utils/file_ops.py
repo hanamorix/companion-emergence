@@ -18,6 +18,7 @@ This module sits below ``brain.utils.atomic_write`` and ``brain.health``: at imp
 
 from __future__ import annotations
 
+import filecmp
 import os
 import shutil
 import stat
@@ -117,6 +118,13 @@ def same_file(path: str | Path, other: str | Path) -> bool:
         return os.path.samefile(path, other)
     except FileNotFoundError:
         return False
+
+
+def same_bytes(path: str | Path, other: str | Path) -> bool:
+    """True when the two files hold the same bytes, read now: :mod:`filecmp`'s cache, keyed on sizes and times, can answer
+    for bytes that are not there any more on a disk with coarse times."""
+    filecmp.clear_cache()
+    return filecmp.cmp(path, other, shallow=False)
 
 
 def is_mount(path: str | Path) -> bool:
