@@ -16,7 +16,12 @@ neither copy is replaced; with no copy it is a database not filled yet. Damage i
 Once the pair and its record are published, each of the two change logs is cleared up to the counter stored in that database's
 new copy (``sqlite_open.clear_change_log``); a clearing that fails is reported there and the copy stands.
 
-The job writes copies and clears those logs, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
+Before it copies either database of the pair, together or alone, the job makes the comparison every open makes, counter against
+change log and pair record (``sqlite_open.lost_changes``; spec 8.3, build answer B81): a database that lost changes, an older or
+a new file put in its place, is damage as at an open, and neither copy is replaced. Neither is replaced when the comparison
+cannot be made.
+
+The job writes copies, clears those logs and starts that stop, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
 restores from the copies and replays the logs onto them. A failure (a backup, a check, a
 publish, a file that cannot be looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its
 persona-relative path, so it counts toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer
@@ -30,7 +35,8 @@ Accepted edges (#838 step 20, P4):
   reported, and the next run after a writer opened the file copies it.
 - [s20 E3] the empty record written before the first publish keeps a half-published pair unnamed, so the repair restores nothing
   from it.
-- [s20 E4] a read-only open of a cleanly closed WAL database leaves empty ``-wal`` and ``-shm`` files until its next writer closes.
+- [s20 E4] a read-only open of a cleanly closed WAL database, or change log, leaves empty ``-wal`` and ``-shm`` files until its
+  next writer closes.
 - [s20 E5] the edges of the empty-or-missing test (``sqlite_open.database_file_state``).
 """
 
@@ -51,6 +57,7 @@ from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import write_json
 from brain.health.report import report_anomaly, report_io_fault
+from brain.health.unreadable import database_is_held
 from brain.memory.embedding_backfill import LEGACY_EMBEDDINGS_DB_FILENAME
 from brain.utils.damaged_files import is_skipped_dir_name, relative_to_persona
 from brain.utils.file_ops import replace_file, stat_path
@@ -62,6 +69,8 @@ from brain.utils.sqlite_open import (
     copy_database,
     database_copy_path,
     database_file_state,
+    hand_over_lost_changes,
+    lost_changes,
     open_copy_source,
     refuse_until_put_back,
     remove_database_files,
@@ -103,20 +112,23 @@ def copy_databases(persona_dir: Path, should_stop: Callable[[], bool] | None = N
     """Copy every database of the persona folder to its ``.bak1``; False if the pair was discarded because one of the two was
     written while they were being copied (every other database is still copied). After ``should_stop`` turns true no further
     copy starts. The pair is copied as one when both are there; a lone member is copied like any other and no record is written,
-    and when one member is emptied or cannot be looked at, neither is copied."""
+    and when one member is emptied, cannot be looked at or may not replace its copy (:func:`_may_not_copy`), neither is
+    copied."""
     stopping = should_stop if should_stop is not None else (lambda: False)
     databases = database_files(persona_dir)
     pair = [persona_dir / name for name in PAIR_DATABASES]
     pair_kept = True
     handled: list[Path] = []
-    if all(db in databases for db in pair) and not stopping():
+    if any(db in databases for db in pair) and not stopping():
         handled = pair
         states = [_look(persona_dir, db) for db in pair]
-        if states == [DatabaseFile.PRESENT, DatabaseFile.PRESENT]:
-            pair_kept = _copy_pair(persona_dir, pair)
-        elif not any(state in (DatabaseFile.EMPTIED, None) for state in states):
-            for db, state in zip(pair, states, strict=True):
-                if state is DatabaseFile.PRESENT:
+        # one that is not there, with no copy, is not compared: it has nothing to replace, and it can be one being made
+        present = [db for db, state in zip(pair, states, strict=True) if state is DatabaseFile.PRESENT]
+        if not any(state in (DatabaseFile.EMPTIED, None) for state in states) and not _may_not_copy(persona_dir, present):
+            if present == pair:
+                pair_kept = _copy_pair(persona_dir, pair)
+            else:
+                for db in present:
                     _copy_one(persona_dir, db)
     for db in databases:
         if db in handled:
@@ -170,6 +182,22 @@ def _act_on_emptied(persona_dir: Path, db: Path, relative: str) -> None:
         refuse_until_put_back(db)
     elif relative in damage_note.STOPPING_DATABASES:
         stop_everything.stop_for_damage(persona_dir, damage_note.databases_to_note(relative), "hourly copy")
+
+
+def _may_not_copy(persona_dir: Path, present: list[Path]) -> bool:
+    """Whether the comparison of ``present`` with their change logs and the pair record says that no copy of the pair may be
+    replaced: one lost changes, which is damage as at an open, or one could not be compared (reported; a pair record that
+    cannot be read under its own name, as at the open)."""
+    for db in present:
+        try:
+            finding = lost_changes(db, database_is_held, beside_writers=True)
+        except _FAILURES as exc:
+            _report(persona_dir, persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME if isinstance(exc, OSError) else db, exc)
+            return True
+        if finding is not None:
+            hand_over_lost_changes(db, finding, finder="hourly copy")
+            return True
+    return False
 
 
 def _temp(db: Path) -> Path:

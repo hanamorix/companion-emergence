@@ -57,6 +57,7 @@ import enum
 import gzip
 import hashlib
 import logging
+import os
 import sqlite3
 import zlib
 from collections.abc import Sequence
@@ -840,7 +841,19 @@ def database_is_held(path: Path, exc: BaseException) -> bool:
     if not isinstance(code, int) or code & 0xFF not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR):
         return False
     fault = read_fault(path)
-    return fault is not None and held_or_full(path, fault)
+    if fault is not None and held_or_full(path, fault):
+        return True
+    if os.name != "nt":
+        return False  # a plain handle, closed, would drop this process's POSIX locks (`_database_fault`)
+    # `read_fault` asks a database through SQLite, whose error does not say that the file is held: on Windows open it plainly.
+    # The open alone, with no read: a failing disk's read error can look like a held file there (`held_or_full`), and a damaged
+    # database taken for held is never restored. A program that locks only a byte range is not told as holding it.
+    try:
+        with open_read(path):
+            pass
+    except OSError as plain:
+        return held_or_full(path, plain)
+    return False
 
 
 def _report(persona_dir: Path, path: Path, exc: BaseException) -> None:

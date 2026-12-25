@@ -39,8 +39,9 @@ The other operations on a database that every store shares are written here once
 `reindex`, `copy_database` (the copy of a live database, with `sqlite3.Connection.backup`) and `move_database_aside` (the mover that
 keeps a damaged database set under `damaged_files/`). Each store passes its own path or connection; no store copies one.
 
-The hourly copy job (`brain.health.db_copy`, spec 8.3) looks at each database with `database_file_state` before it connects, opens
-its sources with `open_copy_source` and checks each copy with `check_database_file`.
+The hourly copy job (`brain.health.db_copy`, spec 8.3) looks at each database with `database_file_state` before it connects,
+compares the pair with `lost_changes` before it replaces their copies, opens its sources with `open_copy_source` and checks each
+copy with `check_database_file`.
 
 Change recording (spec 8.4) and the compare at open (spec 8.6), as build answers B17 and B21 set them. A profile with
 `record_changes` (memories.db, hebbian.db) attaches `<folder>/change_log/<name>_changes.db` and installs TEMP triggers on every
@@ -1168,9 +1169,8 @@ def _hand_over(
 
     refusal = BrainIntegrityError(str(db_path), _LOST_CHANGES[finding])
     if dry_reads is None:
-        _report_lost_changes(db_path, finding)
         conn.close()  # before the stop, which may end this process
-        check_failed(db_path, refusal, finder=finder, older=True)
+        hand_over_lost_changes(db_path, finding, finder=finder)
     else:
         from brain.bridge import stop_everything
         from brain.health import damage_note
@@ -1185,6 +1185,15 @@ def _hand_over(
             lambda: stop_everything.stop_for_damage(persona_dir, list(PAIR_DATABASES), "dry run", older=older),
         )
     raise refusal
+
+
+def hand_over_lost_changes(db_path: str | Path, finding: str, *, finder: str) -> None:
+    """What an open and the hourly copy do with a finding of `_finding` that says changes were lost: the alarm row, then the note
+    and the stop through ``check_failed``. The caller has closed its connection to the database."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    _report_lost_changes(Path(db_path), finding)
+    check_failed(db_path, BrainIntegrityError(str(db_path), _LOST_CHANGES[finding]), finder=finder, older=True)
 
 
 def _make_copy_due(persona_dir: Path) -> None:
@@ -1601,20 +1610,31 @@ def _compare_change_counter(
         return None
 
 
-def lost_changes(db_path: str | Path, held: Callable[[Path, BaseException], bool]) -> str | None:
+def lost_changes(
+    db_path: str | Path, held: Callable[[Path, BaseException], bool], *, beside_writers: bool = False
+) -> str | None:
     """What the open's comparison says ``db_path`` has lost (`_finding`: "behind_copy" or "log_ahead"), None when nothing, told
-    with none of the open's effects, for the repair's look before it changes anything (spec 8.5): nothing is stopped, reported,
-    moved or made. A missing database counts as 0 and is not made; a log that is not there is not made; a log that cannot be
-    read counts as none, as at the open, which detaches it. A log that another program holds (``held``) raises. A pair record
-    that cannot be read raises its ``OSError``: the database could then not be compared with its copy, which is not a pass."""
+    with none of the open's effects, for the repair's look before it changes anything (spec 8.5) and the hourly copy's before
+    it replaces a copy (8.3): nothing is stopped, reported or moved, and no database or log is made (with ``beside_writers``
+    their empty ``-wal`` and ``-shm`` can be). A missing database counts as 0 and is not made; a
+    log that is not there is not made; a log that cannot be read counts as none, as at the open, which detaches it. A log that
+    another program holds (``held``) raises. A pair record that cannot be read raises its ``OSError``: the database could then
+    not be compared with its copy, which is not a pass.
+
+    ``beside_writers`` (the hourly copy): both files are opened plain read-only. `untouched_uri_options` reads a file with no
+    ``-wal`` as unchanging, so a writer that starts meanwhile would show in the log and not in the database: a false finding,
+    which would stop a healthy app.
+
+    As at the open, a replaced file whose counter is not below the log and the record passes."""
     db_path = Path(db_path)
     if db_path.name not in PAIR_DATABASES:
         return None
     log_path = _change_log_path(db_path)
     copy = _newest_copy_counter(db_path)
     there = database_file_state(db_path) is DatabaseFile.PRESENT
+    options = (lambda path: "") if beside_writers else untouched_uri_options
     source = (
-        open_copy_source(db_path, untouched_uri_options(db_path))
+        open_copy_source(db_path, options(db_path))
         if there
         else sqlite3.connect(":memory:", uri=True, factory=PrivateTextConnection)
     )
@@ -1627,8 +1647,8 @@ def lost_changes(db_path: str | Path, held: Callable[[Path, BaseException], bool
                 raise
             log_there = False
         if log_there:
-            try:  # not a byte of the log's side files changes either: it can lie behind a linked folder
-                uri = _file_uri(log_path, "ro") + untouched_uri_options(log_path)
+            try:  # for the repair not a byte of the log's side files changes either: it can lie behind a linked folder
+                uri = _file_uri(log_path, "ro") + options(log_path)
                 conn.execute(f"ATTACH DATABASE ? AS {_LOG_SCHEMA}", (uri,))
                 log = _log_high_water(conn, log_path.stem)
             except integrity_retry.DATABASE_FAULTS as exc:

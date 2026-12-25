@@ -104,8 +104,12 @@ def _damage(path: Path) -> None:
     path.write_bytes(GARBAGE)
 
 
-def _write_note(persona: Path, databases: list[str] = PAIR) -> None:
-    damage_note.write_note(persona, list(databases), "test")
+def _write_note(persona: Path, databases: list[str] | str = PAIR) -> None:
+    """A note that names ``databases``; a text is written as it is."""
+    if isinstance(databases, str):
+        (persona / NOTE).write_text(databases, encoding="utf-8")
+    else:
+        damage_note.write_note(persona, list(databases), "test")
 
 
 def _note(persona: Path) -> dict | None:
@@ -176,6 +180,77 @@ def test_a_damaged_pair_is_restored_from_its_copies_and_started(persona, starts,
     assert set(restored) == set(PAIR) and all(record[name]["copied_at"] in restored[name] for name in PAIR)
     assert all("recorded after it were made again" in text and "not in it" not in text for text in restored.values())
     _assert_restored(persona)
+
+
+def _put_in_place(db: Path, content: bytes) -> None:
+    """As a person does with the app closed: the file, without the side files of the one it replaces."""
+    for suffix in ("-wal", "-shm"):
+        db.with_name(db.name + suffix).unlink(missing_ok=True)
+    db.write_bytes(content)
+
+
+@pytest.mark.parametrize("new_file", [False, True], ids=["older", "new-and-empty"])
+@pytest.mark.parametrize("gone", [RECORD, dev_constants.CHANGE_LOG_DIRNAME], ids=["log-there", "record-there"])
+def test_the_copy_job_keeps_the_copy_from_a_replaced_database(persona, starts, _no_real_stop, gone, new_file):
+    """#838 B81: the job runs before any open."""
+    _remember(persona, "old")
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    assert db_copy.copy_databases(persona)
+    copies = {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR}
+    if new_file:
+        MemoryStore(persona.parent / "memories.db").close()
+        older = (persona.parent / "memories.db").read_bytes()
+    _put_in_place(persona / "memories.db", older)
+    (persona / gone).unlink() if gone == RECORD else shutil.rmtree(persona / gone)
+    _new_process()
+
+    db_copy.copy_databases(persona)
+
+    assert {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR} == copies
+    assert _note(persona)["databases"] == PAIR
+    if gone != RECORD:  # without the record the repair has no verified copy and asks, as after an open
+        sqlite_open._run_recorded.clear()
+        shutil.rmtree(persona / dev_constants.COMMAND_RUNS_DIRNAME, ignore_errors=True)
+        db_repair.run_repair(persona, sleep=_no_sleep)
+        _assert_restored(persona)
+
+
+def test_a_lone_pair_member_behind_its_log_keeps_its_copy(persona, _no_real_stop):
+    MemoryStore(persona / "memories.db").close()
+    older = (persona / "memories.db").read_bytes()
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new(content="newer", memory_type="event", domain="d"))
+    db_copy.copy_databases(persona)
+    copy = (persona / "memories.db.bak1").read_bytes()
+    _put_in_place(persona / "memories.db", older)
+
+    db_copy.copy_databases(persona)
+
+    assert (persona / "memories.db.bak1").read_bytes() == copy
+
+
+def test_a_writer_that_starts_during_the_comparison_is_no_finding(persona, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    real, writers = sqlite_open.stat_path, []
+
+    def write_then_stat(path):
+        if Path(path).name == "memories_changes.db" and not writers:
+            writers.append(None)  # the writer's own open comes here too
+            writers[0] = MemoryStore(persona / "memories.db")
+            writers[0].create(Memory.create_new(content="live", memory_type="event", domain="d"))
+        return real(path)
+
+    monkeypatch.setattr(sqlite_open, "stat_path", write_then_stat)
+    with closing(sqlite3.connect(persona / "memories.db")) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # closed cleanly: no -wal when the comparison looks
+
+    db_copy.copy_databases(persona)
+    writers[0].close()
+
+    assert _note(persona) is None
+    with closing(sqlite3.connect(persona / "memories.db.bak1")) as conn:
+        assert ("live",) in conn.execute("SELECT content FROM memories").fetchall()
 
 
 @pytest.mark.parametrize("name", ["known_names.db", "crystallizations.db", "kindled_link/kindled_link.db", "data/works.db"])
@@ -389,6 +464,7 @@ def test_a_note_that_no_longer_parses_is_rebuilt_from_the_files(persona, starts,
         _assert_restored(persona)
     else:
         assert _note(persona) is None and not _kept(persona, "memories.db")
+        assert not question_notice.read(persona)["info"]  # the memories are there: nothing to tell
 
 
 def test_a_note_that_cannot_be_read_from_disk_is_kept(persona, starts, _no_real_stop, monkeypatch):
@@ -795,6 +871,10 @@ def _never_had_a_memory_beside_a_lost_one(persona: Path) -> None:
                      id="gone-behind-a-link", marks=pytest.mark.skipif(sys.platform == "win32", reason="makes a link")),
         pytest.param(_never_had_a_memory_beside_a_lost_one, [*PAIR, "works.db"], {"memories.db": "holds no memories"},
                      {"memories.db": "no entries", "hebbian.db": "no entries"}, id="never-had-one-and-the-note-stays"),
+        pytest.param(lambda p: _gone(p, "memories.db"), "{ not json", {"memories.db": "record of damage could not be read"},
+                     {"memories.db": "gone"}, id="note-unreadable"),
+        pytest.param(_never_had_a_memory_beside_a_lost_one, '{"databases": []}', {"memories.db": "could not be read"},
+                     {"memories.db": "no entries", "hebbian.db": "no entries"}, id="note-names-nothing-beside-a-lost-one"),
     ],
 )  # fmt: skip
 def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, noted, told, rows):
@@ -809,24 +889,26 @@ def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, n
     said = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == "damage_not_found"}
     assert said.keys() == rows.keys() and all(words in said[name] for name, words in rows.items())
     stays = (_note(persona) or {}).get("databases")
-    assert (stays, len(starts)) == ((["works.db"], 0) if "works.db" in noted and len(noted) > 1 else (None, 1))
+    lost_one_stays = make is _never_had_a_memory_beside_a_lost_one
+    assert (stays, len(starts)) == ((["works.db"], 0) if lost_one_stays else (None, 1))
     for kept in _kept(persona, "*-wal"):
         assert str(kept) in info[kept.name[:-4]] and " until " in info[kept.name[:-4]]
 
 
 @pytest.mark.parametrize(
-    ("module", "name", "exc", "notices"),
+    ("module", "name", "exc", "notices", "noted"),
     [
-        pytest.param(question_notice, "add_info", Killed(), 1, id="killed-before-the-notice"),
-        pytest.param(damage_note, "remove_note", Killed(), 1, id="killed-before-the-note-goes"),
-        pytest.param(question_notice, "add_info", OSError("full"), 0, id="notice-cannot-be-written"),
+        pytest.param(question_notice, "add_info", Killed(), 1, PAIR, id="killed-before-the-notice"),
+        pytest.param(damage_note, "remove_note", Killed(), 1, PAIR, id="killed-before-the-note-goes"),
+        pytest.param(damage_note, "remove_note", Killed(), 1, "{", id="unreadable-and-killed-before-the-note-goes"),
+        pytest.param(question_notice, "add_info", OSError("full"), 0, PAIR, id="notice-cannot-be-written"),
     ],
 )
 def test_the_notice_is_written_once_and_holds_up_no_start(persona, starts, _no_real_stop, monkeypatch, module, name,
-                                                          exc, notices):  # fmt: skip
+                                                          exc, notices, noted):  # fmt: skip
     _gone(persona, "memories.db")
     (persona / dev_constants.DAMAGED_FILES_DIRNAME / "pending.jsonl.2026-01-01T00-00-00Z").mkdir(parents=True)  # no date
-    _write_note(persona)
+    _write_note(persona, noted)
     monkeypatch.setattr(module, name, _fail_nth(getattr(module, name), 1, exc))
     if isinstance(exc, Killed):
         with pytest.raises(Killed):
