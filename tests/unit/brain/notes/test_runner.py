@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -138,14 +139,22 @@ def test_one_very_long_message_is_cut_after_a_sentence(tmp_path):
     [
         ("今日は庭で働いた。" * 200, "今日は庭で働いた。" * 110),  # no space after the stop
         ('She said "stay." ' * 100, ('She said "stay." ' * 58).strip()),
-        ("- one thing\n" * 100, ("- one thing " * 82).strip()),  # a list: every line is a whole one
+        ("- one thing\n" * 100, "- one thing " * 81 + "- one thing…"),  # no stop: at the end of a line
+        ("Dear you. " + "a line that goes on\n" * 80, "Dear you. " + "a line that goes on " * 48 + "a line that goes on…"),  # a pasted mail
+        ("Hello." + " \n" * 1500 + "This is it. " * 100, "Hello. " + ("This is it. " * 82).strip()),  # empty lines take no room
         ("Ask Dr. " + "word " * 300, "Ask Dr. " + "word " * 195 + "word…"),  # a cut there would leave almost nothing
     ],
-    ids=["japanese", "closing_quote", "list", "abbreviation"],
+    ids=["japanese", "closing_quote", "list", "wrapped_lines", "empty_lines", "abbreviation"],
 )
 def test_a_long_message_is_cut_where_something_ends(tmp_path, text, shown):
     result = _last_talk(tmp_path, ("s", "user", text), user_name="Dr. Sam")
     assert result == f"\nDr. Sam: {shown}" and len(result) <= 1001
+
+
+def test_a_long_run_of_dots_does_not_hold_her_up(tmp_path):
+    began = time.process_time()
+    assert _last_talk(tmp_path, ("s", "user", "." * 20_000)) == "\nSam: " + "." * 994 + "…"
+    assert time.process_time() - began < 1.5  # it took 5 s when the whole message was searched
 
 
 @pytest.mark.parametrize("folded", [False, True], ids=["closed", "folded_into_a_summary"])

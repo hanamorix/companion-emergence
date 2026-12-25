@@ -56,3 +56,32 @@ def test_an_unreadable_file_does_not_hide_the_others(tmp_path: Path) -> None:
 def test_nothing_saved_yet(tmp_path: Path) -> None:
     assert buffer.last_conversation_turns(tmp_path) == []
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_conversation_archived_while_it_is_read_is_still_found(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "archived_conversations"
+    folder.mkdir()
+    _active(tmp_path, "s", _row("user", "hello", 1))
+    listed = buffer.archived_files_written_since
+
+    def then_archive(persona_dir: Path, since) -> list[Path]:
+        files = listed(persona_dir, since)
+        write_jsonl(folder / "s.jsonl", [_row("user", "hello", 1)])
+        (tmp_path / "active_conversations" / "s.jsonl").unlink(missing_ok=True)
+        return files
+
+    monkeypatch.setattr(buffer, "archived_files_written_since", then_archive)
+    assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["hello"]
+
+
+def test_only_that_conversations_archive_is_read_in_full(tmp_path: Path, monkeypatch) -> None:
+    """After a restore every archive is a new file."""
+    folder = tmp_path / "archived_conversations"
+    folder.mkdir()
+    for day in (10, 11, 12):
+        write_jsonl(folder / f"old{day}.jsonl", [_row("user", "older", 0, day=day)])
+    write_jsonl(folder / "s.jsonl", [_row("user", "hello", 1)])
+    read, read_jsonl = [], buffer.read_jsonl
+    monkeypatch.setattr(buffer, "read_jsonl", lambda path, **kw: read.append(path.name) or read_jsonl(path, **kw))
+    assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["hello"]
+    assert read == ["s.jsonl"]

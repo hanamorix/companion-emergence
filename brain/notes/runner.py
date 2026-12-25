@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 
 _DREAM_LIMIT = 3
 _LAST_TALK_CHARS = 1000
-# A stop with its closing quote, before a space; a stop of a script that puts no space after it; the end of a line.
-_SENTENCE_END = re.compile(r"[.!?…]+[\"'”’»)\]]*(?=\s)|[。！？।؟]+[”’」』)]*|\n")
+# A stop with its closing quote, before a space; a stop of a script that puts no space after it.
+_SENTENCE_END = re.compile(r"[.!?…]+[\"'”’»)\]]*(?=\s)|[。！？।؟]+[”’」』)]*")
 
 # Text externalized to prompt_strings.toml [notes.runner] (issue #129 stage 2c).
 _WIRE_NOTE_BACK_MESSAGE_SEGMENTS = prompt_strings.register_segments(
@@ -55,14 +55,16 @@ def _emotion_summary(store: Any) -> str:
 
 
 def _cut(text: str, room: int) -> str:
-    """`text` up to the last sentence or line that ends within `room`; when that would drop more than half of it, up to a
-    word, with an ellipsis."""
-    ends = [m.end() for m in _SENTENCE_END.finditer(text) if m.end() <= room]
+    """`text` up to the last sentence that ends within `room`. When that would leave less than half of it: up to the end of
+    a line, else of a word, else all that fits, with an ellipsis."""
+    text = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+    # Only what can fit is searched: the pattern is slow on a long run of stops.
+    ends = [m.end() for m in _SENTENCE_END.finditer(text[: room + 1]) if m.end() <= room]
     if ends and ends[-1] * 2 >= room:
         return text[: ends[-1]]
     head = text[: room - 1]
-    space = max(head.rfind(" "), head.rfind("\n"))
-    return (head[:space] if space * 2 >= room else head).rstrip() + "…"
+    cut = next((at for at in (head.rfind("\n"), head.rfind(" ")) if at * 2 >= room), len(head))
+    return head[:cut] + "…"
 
 
 def _last_session_summary(persona_dir: Path, user_name: str | None) -> str:

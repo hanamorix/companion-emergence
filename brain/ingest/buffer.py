@@ -609,25 +609,35 @@ def last_conversation_turns(persona_dir: Path) -> list[dict]:
     last = last_user_turn_ts(persona_dir)
     if last is None:
         return []
-    # The file with that turn was last written at or after it, so no archive older than that is opened.
-    archived = [(_archived_file_session(p.name), p) for p in archived_files_written_since(persona_dir, last)]
-    files = [(key[0], p) for key, p in sorted((key, p) for key, p in archived if key is not None)]
-    files += [(sid, persona_dir / "active_conversations" / f"{sid}.jsonl") for sid in list_active_sessions(persona_dir)]
-    sessions: dict[str, dict[tuple, dict]] = {}
-    newest = ""
-    for session_id, path in files:
+
+    def read(path: Path) -> list[dict]:
         try:
-            rows = read_jsonl(path, recover=Recovery.RAISE)
+            return read_jsonl(path, recover=Recovery.RAISE)
         except Exception:
             logger.exception("last_conversation_turns: %s cannot be read; skipped", path.name)
-            continue
-        for row in rows:
-            speaker, text = row.get("speaker"), row.get("text")
-            if speaker == "user" and lenient_utc(row.get("ts")) == last:
-                newest = session_id
-            if speaker in ("user", "assistant") and isinstance(text, str) and text.strip():
-                sessions.setdefault(session_id, {})[(str(row.get("ts")), speaker, text)] = row
-    return list(sessions.get(newest, {}).values())
+            return []
+
+    # The active files before the archive: rows only move from the first to the second, so none is missed in between.
+    folder = persona_dir / "active_conversations"
+    active = {sid: read(folder / f"{sid}.jsonl") for sid in list_active_sessions(persona_dir)}
+    archived: dict[str, list[tuple[int, Path]]] = {}
+    for path in archived_files_written_since(persona_dir, _EPOCH):
+        if (parsed := _archived_file_session(path.name)) is not None:
+            archived.setdefault(parsed[0], []).append((parsed[1], path))
+    newest = next(
+        (sid for sid, rows in active.items() if any(r.get("speaker") == "user" and lenient_utc(r.get("ts")) == last for r in rows)),
+        None,
+    )
+    if newest is None:  # its archive was last written at or after that turn, so no older one is opened
+        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := _archived_file_session(p.name))}
+        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid) == last), "")
+    rows = [row for _, path in sorted(archived.get(newest, [])) for row in read(path)] + active.get(newest, [])
+    turns = {
+        (str(row.get("ts")), row["speaker"], row["text"]): row
+        for row in rows
+        if row.get("speaker") in ("user", "assistant") and isinstance(row.get("text"), str) and row["text"].strip()
+    }
+    return list(turns.values())
 
 
 # --- Archive commit marker (Bug 3: idempotent archive-under-crash-retry) -----
