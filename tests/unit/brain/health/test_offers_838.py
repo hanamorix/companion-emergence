@@ -392,7 +392,7 @@ def test_a_yes_adds_what_the_restored_database_lacks(persona, starts, _no_real_s
     assert _files(persona) == {}
     (why,) = _info(persona)
     assert why.startswith("3 memories were added back")
-    assert "part of the damaged files, kept until 2" in why  # the kept hebbian.db is the damaged one
+    assert "part of what is kept until 2" in why  # the kept hebbian.db is the damaged one
     assert not (persona / "source-manifest.json").exists()
     assert sum(row[2] == "add_back_answered" for row in _rows(persona)) == 2
 

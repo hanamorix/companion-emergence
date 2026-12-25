@@ -246,9 +246,11 @@ class Found(NamedTuple):
     unsure: bool
 
 
-def compare_with_copy(persona_dir: Path, memories: Path, links: Path | None) -> Found:
+def compare_with_copy(persona_dir: Path, memories: Path, links: Path | None, source: Path | None = None) -> Found:
     """Compare the damaged pair in place with the finished copies ``memories`` and ``links`` (None: the links in place do not
     pass the repair's look and are not counted), by the add-back's own comparison. The files are only read; nothing is raised.
+    With ``source`` (a salvage's unused hourly copy, B94) the folder ``source`` is compared instead of the pair in place, and
+    ``links`` None means that there are no links to compare, so nothing is unsure for it.
 
     What it cannot find, lost when no record holds it (accepted, S15, S26; P4): a change of a memory that both files hold, a
     deletion, a change of a link's weight, the links of a damaged ``hebbian.db``, the tuning results in other tables of
@@ -258,7 +260,7 @@ def compare_with_copy(persona_dir: Path, memories: Path, links: Path | None) -> 
     try:
         plan = _build_restore_plan(
             persona_dir,
-            source_dir=persona_dir,
+            source_dir=source or persona_dir,
             read_only=True,
             unread=unread,
             restored=(memories, links),
@@ -268,7 +270,7 @@ def compare_with_copy(persona_dir: Path, memories: Path, links: Path | None) -> 
         return Found(0, 0, True)
     if unread:
         logger.warning("repair: comparing %s, %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
-    return Found(len(plan.missing), len(plan.source_edges), bool(unread) or plan.unmade or links is None)
+    return Found(len(plan.missing), len(plan.source_edges), bool(unread) or plan.unmade or (source is None and links is None))
 
 
 def _repair_edges(persona_dir: Path, plan: RestorePlan) -> tuple[int, int]:
@@ -372,20 +374,31 @@ class AddBack(NamedTuple):
     name: str  # its entry in the notice: a kept folder, persona-relative
     why: str
     found_at: str | None
-    compared: bool  # made from the comparison after a full replay: its yes leaves out what was deleted
+    compared: bool  # made from a comparison (after a full replay, or of an unused copy): its yes leaves out what was deleted
     folders: frozenset[str]  # every kept-aside folder of this finding, persona-relative
+    unused: bool = False  # of a salvage's unused hourly copy (B94): its words replace those of a question that stands
 
 
-def add_back_offer(persona_dir: Path, name: str, folders: frozenset[str], copied: str, lost: str | None) -> AddBack:
+def add_back_offer(
+    persona_dir: Path, name: str, folders: frozenset[str], copied: str, lost: str | None, *, unused: bool = False
+) -> AddBack:
     """The offer to add the memories of the damaged ``memories.db`` back, made before the repair moves it, so its words hold
     before and after the swap. ``folders`` are the kept-aside folders, ``name`` one of them, ``copied`` the copy's time,
     ``lost`` why the logged changes cannot be redone; None when they were, and the comparison found what only the damaged file
-    holds. The day in the words is set where they are written (`_with_day`)."""
+    holds. With ``unused`` the offer is of what only a salvage's unused hourly copy holds, made at ``copied`` (``lost`` None,
+    #838 8.11, B94). The day in the words is set where they are written (`_with_day`)."""
     try:
         found_at = damage_note.read_note(persona_dir).get("found_at")
     except (OSError, ValueError):  # json-io: ok -- #838 spec 8.5: then this is taken for new damage
         found_at = None
-    if lost is None:
+    if unused:
+        what = (  # wording: owner, end of build
+            f"The hourly copy, {copied}, was not used, and it, or for a database without one the replaced file, holds memories "
+            "or links which the repaired database does not have. It may be from another moment, so some of them may be older "
+            "than what you have, or changed since. Ones that you had forgotten or that were merged are left out where the app "
+            "has a record of it, and others that were deleted on purpose may be among them. Add them back from the kept copy? "
+        )
+    elif lost is None:
         what = (  # wording: owner, end of build
             f"The database is put back from the copy of {copied}, with the changes recorded after it. The file that is replaced "
             "holds memories or links which the repaired database does not have. Add them back from the kept damaged file? "
@@ -398,9 +411,9 @@ def add_back_offer(persona_dir: Path, name: str, folders: frozenset[str], copied
         )
     why = (  # wording: owner, end of build
         f"{what}An added memory can carry damage that no check catches. "
-        f"The damaged file is kept{until_words(name)}, and this question goes with it."
+        f"The {'copy' if unused else 'damaged file'} is kept{until_words(name)}, and this question goes with it."
     )
-    return AddBack(name, why, found_at, lost is None, folders)
+    return AddBack(name, why, found_at, lost is None, folders, unused)
 
 
 def _made(folder: str) -> datetime:
@@ -446,7 +459,7 @@ def has_add_back(persona_dir: Path, found_at: object) -> bool:
 def write_add_back(persona_dir: Path, offer: AddBack) -> None:
     """Write ``offer`` into the question notice: one question for one finding (#838 8.7, build answer B66). The one that is
     there takes the folders as well, keeps its answer, and takes the words and the kind of an offer after a log that could not
-    be replayed. ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
+    be replayed, or of an unused copy (B94). ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
     missing: list[bool] = []
 
     def change(data: dict[str, Any]) -> None:
@@ -455,9 +468,11 @@ def write_add_back(persona_dir: Path, offer: AddBack) -> None:
             missing.append(True)
             return
         entry = data["files"][name]
-        if not offer.compared:
+        if offer.unused or not offer.compared:
             entry["why"] = offer.why
             entry.pop("compared", None)
+            if offer.compared:
+                entry["compared"] = "yes"
         entry["folders"] = sorted({*(entry.get("folders") or [name]), *offer.folders})
         entry["why"] = _with_day(persona_dir, str(entry.get("why")), entry["folders"])
 
@@ -662,7 +677,7 @@ def add_back(persona_dir: Path, name: str) -> str:
     if unread:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
         until = _with_day(persona_dir, until_words(name), folders)
-        words += f"; part of the damaged files, kept{until}, could not be read, so not all may be back"  # wording: owner
+        words += f"; part of what is kept{until} could not be read, so not all may be back"  # wording: owner
     mended = mended_words("memories.db", tally)
     if mended is not None:
         words += f". {mended}"  # wording: owner, end of build

@@ -27,7 +27,10 @@ import pytest
 
 from brain import dev_constants
 from brain.bridge import daemon, db_repair, stop_everything
-from brain.health import damage_note, db_copy
+from brain.engines import dedup_sweep
+from brain.forgetting import graveyard
+from brain.forgetting.salience import SalienceInputs
+from brain.health import damage_note, db_copy, question_notice
 from brain.health.anomaly import BrainIntegrityError
 from brain.kindled_link.store import KindledLinkStore
 from brain.memory import db_health, known_names
@@ -2407,3 +2410,154 @@ def test_of_differing_rows_the_one_off_a_free_page_is_offered(tmp_path):
     chosen = sqlite_open.choose_unconfirmed(offer, path, "memories")
 
     assert [[one.number for one in copies] for copies in chosen] == [[1, 2], [4]]
+
+
+@_HAS_PROGRAM
+@pytest.mark.parametrize("answer", ["no", "yes"])
+def test_the_unused_copy_is_compared_with_what_the_second_answer_puts_in(
+    persona, starts, _no_real_stop, monkeypatch, answer
+):
+    _use(monkeypatch, "program")
+    path = _many(persona)
+    HebbianMatrix(persona / "hebbian.db").close()
+    _new_process()
+    every = {i for (i,) in _query(path, "SELECT id FROM memories")}
+    _copies(persona)
+    _edit_record(persona, "counter", "memories.db")  # no restore; the damaged file is read, the copy is not used
+    _delete_a_block(path)
+    _zero(path, "memories")
+    _write_note(persona)
+    compare, found = recovery.compare_with_copy, []
+    monkeypatch.setattr(recovery, "compare_with_copy", lambda *args: found.append(compare(*args)) or found[-1])
+
+    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1), lambda: _press(persona, answer, 2)))
+
+    missing = every - {i for (i,) in _query(path, "SELECT id FROM memories")}
+    assert ("m80" in missing) is (answer == "no")
+    assert [new.memories for new in found] == [len(missing)], "only what the yes did not put in is offered again"
+    [folder] = _offers(persona)  # a no does not drop it
+    recovery.add_back(persona, folder)
+    assert {i for (i,) in _query(path, "SELECT id FROM memories")} == every
+
+
+# ---- what only an unused hourly copy holds (build answer B94) ----------------------------------------------------------------
+
+
+def _older_pair_beside_a_copy(persona: Path) -> dict[str, str]:
+    """An older, damaged ``memories.db`` of ``old`` and ``kept`` with a ``hebbian.db`` whose only link, to ``new``, is in its
+    ``-wal``; a sound hourly copy that also holds ``new``, ``forgotten`` and ``merged``; the pair's record lost and its change
+    logs unreadable."""
+    ids: dict[str, str] = {}
+
+    def create(*names: str) -> None:
+        with closing(MemoryStore(persona / "memories.db")) as store:
+            for name in names:
+                ids[name] = store.create(Memory.create_new(content=name, memory_type="event", domain="d"))
+
+    create("old", "kept")
+    older = (persona / "memories.db").read_bytes()
+    create("new", "forgotten", "merged")
+    with closing(HebbianMatrix(persona / "hebbian.db")) as matrix:
+        matrix.strengthen(ids["old"], ids["new"], delta=0.5)
+        links = {suffix: (persona / f"hebbian.db{suffix}").read_bytes() for suffix in ("", "-wal")}
+        for other in ("kept", "forgotten", "merged"):
+            matrix.strengthen(ids["old"], ids[other], delta=0.5)
+    _copies(persona)
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        graveyard.append(
+            persona, memory=store.get(ids["forgotten"]), salience_at_drop=0.0, lived_age_hours=0.0, reason="test",
+            inputs=SalienceInputs(emotion=0.0, hebbian=0.0, recall=0.0, soul=0.0, freshness=0.0),
+        )
+        dedup_sweep._archive_preimage(persona, store.get(ids["merged"]))
+    (persona / "memories.db").write_bytes(older)
+    for suffix, data in links.items():
+        (persona / f"hebbian.db{suffix}").write_bytes(data)
+    (persona / "hebbian.db-shm").unlink(missing_ok=True)
+    (persona / dev_constants.DB_PAIR_RECORD_FILENAME).unlink()
+    for log in (persona / dev_constants.CHANGE_LOG_DIRNAME).glob("*.db"):
+        log.write_bytes(GARBAGE)
+    _bad_index(persona / "memories.db", "idx_memories_domain")
+    _new_process()
+    _write_note(persona)
+    return ids
+
+
+def _offers(persona: Path) -> dict[str, dict]:
+    files = question_notice.read(persona)["files"]
+    return {name: entry for name, entry in files.items() if entry["question"] == question_notice.ADD_BACK}
+
+
+@pytest.mark.parametrize(
+    ("without", "memories", "links"),
+    [
+        pytest.param(None, {"new"}, {"kept", "new"}, id="both-copies"),
+        pytest.param("hebbian.db", {"new"}, {"new"}, id="no-hebbian-copy"),
+        pytest.param("memories.db", set(), {"kept"}, id="no-memories-copy"),
+    ],
+)
+def test_what_only_an_unused_copy_holds_is_offered_and_added_back(
+    persona, starts, _no_real_stop, monkeypatch, without, memories, links
+):
+    ids = _older_pair_beside_a_copy(persona)
+    if without:
+        (persona / f"{without}.bak1").unlink()
+    else:  # a question already stands, and the first swap fails: one question and one folder for the copy all the same
+        standing = "damaged_files/2020-01-01T00-00-00Z"
+        offer = recovery.add_back_offer(persona, standing, frozenset({standing}), "then", "the log is lost")
+        recovery.write_add_back(persona, offer._replace(found_at=_note(persona)["found_at"]))
+        swap, failed = db_repair._swap, []
+
+        def fails_once(*args, **kwargs):
+            if not failed:
+                failed.append(True)
+                raise OSError(errno.EIO, "the disk")
+            swap(*args, **kwargs)
+
+        monkeypatch.setattr(db_repair, "_swap", fails_once)
+    waits = iter(range(1, 2000))
+
+    def press(_seconds: float) -> None:
+        stamp = next(waits)
+        if _note(persona)["state"] == "salvage_question":
+            _press(persona, "yes", stamp)
+
+    db_repair.run_repair(persona, sleep=press)
+
+    [(folder, entry)] = _offers(persona).items()
+    assert len(entry["folders"]) == (1 if without else 2)
+    assert entry["compared"] == "yes" and "by the file's own date, was not used" in entry["why"]
+    if without == "memories.db":  # filled with a copy: the live file is never the kept one
+        assert not (persona / without).samefile(persona / next(f for f in entry["folders"]) / without)
+    recovery.add_back(persona, folder)
+    names = {mid: name for name, mid in ids.items()}
+    found = {names[mid] for [mid] in _query(persona / "memories.db", "SELECT id FROM memories")}
+    assert found == {"old", "kept"} | memories
+    edges = _query(persona / "hebbian.db", "SELECT memory_a, memory_b FROM hebbian_edges")
+    assert {names[b] if names[a] == "old" else names[a] for a, b in edges} == links
+
+
+@pytest.mark.parametrize("copies", ["nothing-new", "damaged", "unreadable"])
+def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, starts, _no_real_stop, monkeypatch, copies):
+    _older_pair_beside_a_copy(persona)
+    if copies == "nothing-new":  # no copy of the memories, and the copy of the links holds none
+        (persona / "memories.db.bak1").unlink()
+        _run(persona / "hebbian.db.bak1", "DELETE FROM hebbian_edges")
+    elif copies == "damaged":
+        for name in PAIR:
+            (persona / f"{name}.bak1").write_bytes(GARBAGE)
+    else:
+        holds = db_repair.copy_holds_its_table
+
+        def fails(path: Path, name: str) -> bool:
+            if path.name.endswith(".bak1"):
+                raise OSError(errno.EIO, "the disk")
+            return holds(path, name)
+
+        monkeypatch.setattr(db_repair, "copy_holds_its_table", fails)
+
+    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1)))
+
+    assert _note(persona) is None and starts == ["bob"] and not _offers(persona)
+    assert len(_kept(persona, "memories.db")) == 1, "the swap's own folder alone"
+    log = (persona / dev_constants.HEARTBEAT_LOG_NAME).read_text(encoding="utf-8")
+    assert log.count("it cannot be told what the hourly copy holds") == {"nothing-new": 0, "damaged": 2, "unreadable": 1}[copies]
