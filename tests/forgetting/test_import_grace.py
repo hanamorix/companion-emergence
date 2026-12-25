@@ -1,8 +1,11 @@
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from brain.forgetting import run_pass
 from brain.memory.store import Memory, MemoryStore
+from tests.unit.brain.bridge.test_central_cadence import _persona, _real_jobs
 
 
 class _Bus:
@@ -55,3 +58,22 @@ def test_post_migration_memory_not_grace_exempt_and_fades(tmp_path):
     store.close()
     # native zero-salience memory is NOT import-exempt → fades to 'fading'
     assert mem.state == "fading"
+
+
+@pytest.mark.parametrize(("backup", "state"), [(True, "active"), (False, "fading")], ids=["backup", "no-backup"])
+def test_maintenance_takes_an_unreadable_import_record_from_its_backup(tmp_path, backup, state):
+    persona = _persona(tmp_path)
+    (persona / "felt_time_state.json").write_text('{"lived_age_hours": 10.0}')
+    (persona / "source-manifest.json").mkdir()  # a read of a directory is an I/O fault on every OS
+    if backup:
+        (persona / "source-manifest.json.bak1").write_text('{"migrated_at_utc": "2026-05-01T00:00:00Z"}')
+    store = MemoryStore(persona / "memories.db")
+    old = datetime(2026, 4, 1, tzinfo=UTC)
+    store.create(Memory(id="V", content="victim", memory_type="conversation", domain="us", created_at=old, importance=0.0))
+    store.close()
+
+    {job.name: job for job in _real_jobs(persona)}["maintenance"].run()
+
+    store = MemoryStore(persona / "memories.db")
+    assert store.get("V").state == state
+    store.close()
