@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import enum
 import errno
+import io
 import os
 import re
 import shutil
@@ -64,7 +65,8 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
     (``path_identity.is_within_authorized``).
 
     Accepted edges (#838 5.1, P4): the persona test is by the spelled path with its parent folder resolved, so a symlink FILE
-    inside the persona folder is ``PERSONA`` whatever it points at, and its kept copy is a second name for the target's bytes;
+    inside the persona folder is ``PERSONA`` whatever it points at, and its kept copy is a second name for the target's bytes
+    unless the caller passes :func:`link_aside` the bytes;
     the persona test is ``Path.relative_to``, case-sensitive, so on a case-insensitive volume a persona folder and a file spelled
     in different case fail it and fall to the home test, which is by file identity (``NONE`` there: nothing is kept aside, the
     repair still runs). Callers derive both from one persona folder, so they agree.
@@ -177,7 +179,7 @@ def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     raise OSError(errno.EEXIST, f"no free kept-aside name for {path}")
 
 
-def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None) -> Path:
+def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None, data: bytes | None = None) -> Path:
     """Keep ``path``'s bytes at ``kept_aside_path(persona_dir, path, stamp)`` WITHOUT moving the live file; a taken name gets ``-<n>``.
 
     A hard link (a copy, with its times and mode, where links are unsupported): the live path is never absent, so a reader that
@@ -187,6 +189,9 @@ def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
 
     ``source`` is the file kept when it is not ``path`` itself (as in :func:`move_aside`): the settings file lies in the home and
     is kept under a persona folder's name for it, and a linked one is kept as the file the link leads to.
+
+    With ``data``, the bytes the caller read, they are what is kept, as a file of its own and no link: for a ``path`` that is a
+    link, which a hard link would only repeat (#838 B73).
 
     A private key (``.key``) is made owner-only BEFORE it is linked or copied (a hard link shares the file's mode), and the
     copy fallback creates its copy owner-only, so no kept copy of a key is wider, even for an instant (#838 9.3).
@@ -199,19 +204,24 @@ def link_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
     for attempt in range(100):
         # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
         target = kept_aside_path(persona_dir, path, stamp, attempt)
+        if data is None:
+            try:
+                os.link(source, target)
+                return target
+            except FileExistsError:
+                continue
+            except FileNotFoundError:
+                raise
+            except OSError:
+                pass  # links unsupported or refused: fall back to a copy
         try:
-            os.link(source, target)
-            return target
-        except FileExistsError:
-            continue
-        except FileNotFoundError:
-            raise
-        except OSError:
-            pass  # links unsupported or refused: fall back to a copy
-        try:
-            with open(source, "rb") as src, open(target, "xb", opener=lambda p, flags: os.open(p, flags, created_mode)) as dst:
+            with (
+                open(source, "rb") if data is None else io.BytesIO(data) as src,
+                open(target, "xb", opener=lambda p, flags: os.open(p, flags, created_mode)) as dst,
+            ):
                 shutil.copyfileobj(src, dst)
-            shutil.copystat(source, target)
+            if data is None:
+                shutil.copystat(source, target)
             return target
         except FileExistsError:
             continue
