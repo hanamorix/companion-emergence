@@ -81,10 +81,11 @@ Accepted edges of change recording (#838 step 21, P4):
 - A log that another process locks after the open, or that is damaged past the pages an open reads, fails the data write that
   meets it (spec 8.4: a connection that records never changes a row without its log row).
 
-Accepted edges of `copy_database`: `Connection.backup` retries a locked source without a bound (a stuck holder stalls the thread that
-called it); the copy of a WAL database is itself flagged WAL, so while it is open it makes `-wal` and `-shm` files beside it, which the
-last close removes; a crash between the backup and the caller's publish leaves the temp file (and those sidecars) where the caller put
-it, so the caller removes them before its next copy.
+Accepted edges of `copy_database`: in its one-step form `Connection.backup` retries a locked source without a bound (a stuck holder
+stalls the thread that called it; the form that may be stopped fails after the busy timeout, at the read that takes its snapshot); a
+rollback-journal source holds its writers off for the whole copy; the copy of a WAL database is itself flagged WAL, so while it is
+open it makes `-wal` and `-shm` files beside it, which the last close removes; a crash between the backup and the caller's publish
+leaves the temp file (and those sidecars) where the caller put it, so the caller removes them before its next copy.
 
 Accepted edges of `move_database_aside` (#838 s19 E1, P4): in rename mode (`replacement_follows=False`) the sidecars move before the main
 file, so a stale journal never meets a fresh database; if the main file's move then fails the sidecars are already in the stamp folder
@@ -130,7 +131,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
 from brain import dev_constants
 from brain.health import integrity_retry
-from brain.utils.atomic_write import copy_synced
+from brain.utils.atomic_write import copy_synced, flushing_handle
 from brain.utils.damaged_files import (
     KeepAside,
     keep_aside_decision,
@@ -2136,8 +2137,13 @@ def check_database_file(
     _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends).close()
 
 
-def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
-    """Copy the database ``source`` has open into a NEW file ``dest`` with ``sqlite3.Connection.backup`` (every page, one step).
+class CopyStopped(Exception):
+    """`copy_database` was asked to stop: no failure, and nothing of the copy is left."""
+
+
+def copy_database(source: sqlite3.Connection, dest: str | Path, should_stop: Callable[[], bool] | None = None) -> None:
+    """Copy the database ``source`` has open into a NEW file ``dest`` with ``sqlite3.Connection.backup`` (every page, one step;
+    with ``should_stop``, in steps that raise `CopyStopped` when it answers yes, `_backup_in_steps`).
 
     The standard-library copy sees the WAL's committed pages, which a byte copy of the main file does not. It is the copy and
     nothing else (spec 8.3, 8.10): no integrity check, no publishing over an older copy; the caller makes the check when its own
@@ -2152,8 +2158,11 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
         raise FileExistsError(errno.EEXIST, "database copy destination exists", str(dest))
     target = sqlite3.connect(str(dest), factory=PrivateTextConnection)
     try:
-        source.backup(target)
-        target.close()
+        if should_stop is None:
+            source.backup(target)
+            target.close()
+        else:
+            _backup_in_steps(source, target, dest, should_stop)
     except BaseException:
         try:
             target.close()
@@ -2161,6 +2170,27 @@ def copy_database(source: sqlite3.Connection, dest: str | Path) -> None:
             logger.debug("closing the copy of %s after a failed backup also failed", dest, exc_info=True)
         remove_database_files(dest)
         raise
+
+
+def _backup_in_steps(
+    source: sqlite3.Connection, target: sqlite3.Connection, dest: Path, should_stop: Callable[[], bool]
+) -> None:
+    """The copy a reply must not wait for (#838 B91): each step's pages are flushed before the next, so no large amount is left
+    to be written out at the end, and between two steps ``should_stop`` is asked. ``target`` is closed here."""
+    with flushing_handle(dest) as flush:
+
+        def after_step(_status: int, remaining: int, _total: int) -> None:
+            flush()
+            if remaining and should_stop():
+                raise CopyStopped
+
+        source.execute("BEGIN")  # one read snapshot: without it a commit by another process starts the copy over
+        try:
+            source.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # the read that takes it
+            source.backup(target, pages=dev_constants.DB_COPY_STEP_PAGES, progress=after_step)
+        finally:
+            target.close()  # before the flushing handle: closing that one drops this process's locks on the file
+            source.rollback()
 
 
 def move_database_aside(
