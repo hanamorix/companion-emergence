@@ -26,6 +26,7 @@ from brain.memory import db_health
 from brain.memory import store as memory_store
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import sqlite_open
+from brain.utils.failure_scope import failure_scope
 from brain.utils.sqlite_open import OpenProfile
 from tests.thread_support import finish_threads, release_at_teardown
 
@@ -219,7 +220,7 @@ def test_c37c_count_mismatch_rebuilds_and_logs_then_next_start_is_healthy(tmp_ho
     _run_check(db)
     lines = _health_log_lines(tmp_home, persona)
     assert len(lines) == 1
-    assert lines[0]["result"] == "count_mismatch"
+    assert lines[0]["result"] == "damaged"  # FTS5's own check at rank 1 sees the missing row before the count does
     assert _rows(db.parent) == [("schema_mismatch", "reconstructed_from_memories", "memories.db")]
 
     conn2 = sqlite3.connect(str(db))
@@ -315,7 +316,7 @@ def test_c37d_malformed_disk_image_logs_and_reports_rebuild_failure(tmp_home, mo
     _run_check(db)
 
     results = [line["result"] for line in _health_log_lines(tmp_home, persona)]
-    assert results == ["count_mismatch", "rebuild_failed"]
+    assert results == ["damaged", "rebuild_failed"]
 
 
 def test_c37d_a_truncated_database_does_not_open_for_the_check(tmp_home):
@@ -360,6 +361,9 @@ class _FakeConnRaisingOnIntegrityCheck:
         self.executed.append(sql)
         if "busy_timeout" in sql:
             return None
+        if "sqlite_master" in sql:  # the comparison of statements: nothing listed
+            self.executed.pop()
+            return sqlite3.connect(":memory:", factory=sqlite3.Connection).execute("SELECT 1 WHERE 0")
         if "integrity-check" in sql:
             exc = sqlite3.OperationalError(self._message)
             if self._errorcode is not None:
@@ -391,7 +395,7 @@ def test_non_corruption_database_error_is_could_not_check_not_damaged():
     assert error == "unable to open database file"
     # Exactly one execute call (the integrity-check itself) — no rebuild
     # statement was ever issued for this non-corruption error.
-    assert fake.executed == ["INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')"]
+    assert fake.executed == ["INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)"]
 
 
 def test_fts_vtable_corruption_is_damaged_whatever_the_message_says():
@@ -435,6 +439,7 @@ def test_non_corruption_database_error_end_to_end_logs_but_does_not_rebuild(tmp_
     profile = OpenProfile(dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S)
     monkeypatch.setattr(memory_store, "memories_profile", lambda: profile)
     monkeypatch.setattr(db_health.sqlite3, "connect", lambda *a, **kw: fake)
+    monkeypatch.setattr(MemoryStore, "fts_is_the_app_s", staticmethod(lambda conn: True))  # it makes a database
     sqlite_open._checked.add(str(tmp_home / "memories.db"))  # the check runs inside the first open, after this claim
 
     db_health.run_fts_health_check_once(tmp_home / "memories.db")
@@ -448,7 +453,7 @@ def test_non_corruption_database_error_end_to_end_logs_but_does_not_rebuild(tmp_
     )
     assert fake.executed == [
         expected_pragma,
-        "INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')",
+        "INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)",
     ]
     assert fake.closed
 
@@ -520,6 +525,131 @@ def test_c37e_healthy_logs_nothing(tmp_home):
     db = _seeded_db(tmp_home, n=5)
     _run_check(db)
     assert _health_log_lines(tmp_home, persona) == []
+
+
+# ---------------------------------------------------------------------------
+# #838 B76: damage that opens cleanly and passes `integrity_check`.
+# ---------------------------------------------------------------------------
+
+
+def _statement(name: str, old: str, new: str) -> str:
+    return f"UPDATE sqlite_master SET sql = replace(sql, '{old}', '{new}') WHERE name = '{name}'"
+
+
+_STRUCTURE = "UPDATE memories_fts_data SET block = x'00' WHERE id = 10"
+_TRIGGER = _statement("memories_fts_ai", "rowid, content) VALUES", "rowid, contenu) VALUES")
+
+
+def _spoil(db: Path, statement: str) -> None:
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute(statement)
+    conn.commit()
+    conn.execute("CREATE TABLE zz(x)")  # so that an open connection reads the list of tables again
+    conn.execute("DROP TABLE zz")
+    conn.close()
+
+
+def _found(store: MemoryStore, word: str) -> int:
+    return store._conn.execute("SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?", (word,)).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(_statement("memories_fts_docsize", "PRIMARY", "PRI\rARY"), id="table-statement"),
+        pytest.param(_statement("memories_fts", "    content,", "    contenu,"), id="column-name"),
+        pytest.param(_STRUCTURE, id="structure-record"),
+        pytest.param(_TRIGGER, id="trigger"),
+        pytest.param("DELETE FROM memories_fts_idx", id="no-index-words"),
+    ],
+)
+def test_the_first_open_mends_the_index(tmp_home, damage):
+    db = _seeded_db(tmp_home)
+    _spoil(db, damage)
+
+    _run_check(db)
+
+    assert _rows(db.parent) == [("schema_mismatch", "reconstructed_from_memories", "memories.db")]
+    _new_process()
+    store = MemoryStore(db)
+    try:
+        store.create(_mem("pear"))
+        assert _found(store, "apple OR pear") == 6
+    finally:
+        store.close()
+    assert _health_log_lines(tmp_home, tmp_home.name) == []  # sound at the next start
+
+
+@pytest.mark.parametrize("damage", [None, "DELETE FROM sqlite_master WHERE type = 'trigger'"], ids=["wordless", "no-triggers"])
+def test_a_sound_index_is_not_reported(tmp_home, damage):
+    db = tmp_home / "memories.db"
+    store = MemoryStore(db)
+    store.create(_mem("... !!" if damage is None else "apple"))  # without a word the index has nowhere to look, rightly
+    store.close()
+    if damage:
+        _spoil(db, damage)  # a salvaged file has no triggers until its store is opened
+    _new_process()
+
+    _run_check(db)
+
+    assert _health_log_lines(tmp_home, tmp_home.name) == [] and _rows(db.parent) == []
+
+
+@pytest.mark.parametrize(("damage", "write"), [(_STRUCTURE, "create"), (_TRIGGER, "grief")])
+def test_a_failed_save_mends_the_index_and_saves(tmp_home, damage, write):
+    db = _seeded_db(tmp_home)
+    store = MemoryStore(db)
+    try:
+        _spoil(db, damage)  # after this process's first-open check
+        memory = _mem("pear")
+        if write == "create":
+            store.create(memory)
+        else:
+            memory.metadata["grief_referent_id"] = "lost"
+            assert store.create_grief_touch_unless_recent(memory, hours=1) == memory.id
+        assert _found(store, "apple OR pear") == 6
+    finally:
+        store.close()
+    assert _rows(db.parent) == [("schema_mismatch", "reconstructed_from_memories", "memories.db")]
+
+
+def test_a_mend_that_cannot_be_made_leaves_the_save_as_it_failed(tmp_home, monkeypatch):
+    db = _seeded_db(tmp_home)
+    store = MemoryStore(db)
+    try:
+        _spoil(db, _STRUCTURE)
+
+        def fail(conn):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        monkeypatch.setattr(MemoryStore, "fts_rebuild", staticmethod(fail))  # after the drop
+
+        with pytest.raises(sqlite3.IntegrityError) as raised:
+            store.create(_mem("pear"))
+
+        assert failure_scope(raised.value) == "environment"  # a queued memory stays queued
+        assert not store._conn.in_transaction
+        # the failed mend left the index and its triggers where they were
+        assert store._conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'").fetchone()[0] == 3
+    finally:
+        store.close()
+
+
+def test_a_held_database_is_no_fault_of_the_index(tmp_home, monkeypatch):
+    db = _seeded_db(tmp_home)
+    _spoil(db, _statement("memories_fts_docsize", "PRIMARY", "PRI\rARY"))  # found without a write, so the mend meets the lock
+    blocker = sqlite3.connect(db)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        monkeypatch.setattr(dev_constants, "MEMORIES_DB_BUSY_TIMEOUT_S", 0.3)
+        _run_check(db)
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert [line["result"] for line in _health_log_lines(tmp_home, tmp_home.name)] == ["changed_statement", "rebuild_failed"]
+    assert _rows(db.parent) == []
 
 
 # ---------------------------------------------------------------------------

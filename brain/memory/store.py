@@ -35,9 +35,13 @@ from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
 from brain.utils.sqlite_open import (
     OpenProfile,
+    drop_search_index,
     open_store_connection,
     rebuild_search_index,
+    save_past_a_damaged_index,
+    search_index_is_the_app_s,
     unrecorded_transaction,
+    write_transaction,
 )
 from brain.utils.time import lenient_utc
 
@@ -547,13 +551,28 @@ class Memory:
         )
 
 
-# The memories' search index and its vocabulary. The salvage makes them with these too, never with what a damaged file says of
-# them.
+# The memories' search index and its vocabulary, and the triggers that keep it. The salvage and the mend make them with these,
+# never with what a damaged file says of them.
+SEARCH_NAMES = ("memories_fts", "memories_vocab")
 SEARCH_TABLES = (
     """CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     content, content='memories', content_rowid='rowid'
 )""",
     "CREATE VIRTUAL TABLE IF NOT EXISTS memories_vocab USING fts5vocab('memories_fts', 'row')",
+)
+SEARCH_TRIGGERS = (
+    """CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+END""",
 )
 
 _SCHEMA = """
@@ -920,18 +939,8 @@ CREATE TABLE IF NOT EXISTS judge_knob_calibration (
 -- Schema-level sync triggers: they live in the DB and fire on WHICHEVER
 -- connection performs the write, so every one of the ~15 MemoryStore
 -- connections maintains the index atomically within its own transaction.
-CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, content)
-        VALUES ('delete', old.rowid, old.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, content)
-        VALUES ('delete', old.rowid, old.content);
-    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
+-- (the statements are `SEARCH_TRIGGERS`)
+""" + ";\n".join(SEARCH_TRIGGERS) + """;
 """
 
 
@@ -1304,8 +1313,36 @@ class MemoryStore:
 
     @staticmethod
     def fts_integrity_check(conn: sqlite3.Connection) -> None:
-        """Run the FTS5 integrity-check command; raises `sqlite3.DatabaseError` on damage."""
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')")
+        """Run the FTS5 integrity-check command; raises `sqlite3.DatabaseError` on damage. Rank 1 compares the index with the
+        memories' texts too: a text changed without its trigger reads as damage of the index, which is then made from the text
+        as it now is (#838 B76)."""
+        conn.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)")
+
+    @staticmethod
+    def fts_is_the_app_s(conn: sqlite3.Connection) -> bool:
+        """False when a statement of the search index, or a trigger on `memories`, is not the one the app makes."""
+        return search_index_is_the_app_s(conn, _SCHEMA, SEARCH_NAMES, "memories")
+
+    @staticmethod
+    def fts_row_counts(conn: sqlite3.Connection) -> tuple[int, int]:
+        """The memories, and the texts in their index (read from `_docsize`: the external-content index counts the memories)."""
+        memories = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        return memories, conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0]
+
+    @staticmethod
+    def fts_remake(conn: sqlite3.Connection) -> None:
+        """The one mend of the search index, for a connection with no open transaction: everything of it is dropped, made anew
+        and filled from the memories, and committed only when the new index passes; otherwise this raises and what was there
+        stays."""
+        with write_transaction(conn):
+            MemoryStore.fts_drop(conn)
+            MemoryStore.fts_make_and_rebuild(conn)
+            for statement in SEARCH_TRIGGERS:
+                conn.execute(statement)
+            MemoryStore.fts_integrity_check(conn)
+            memories, indexed = MemoryStore.fts_row_counts(conn)
+            if memories != indexed or not MemoryStore.fts_is_the_app_s(conn):
+                raise sqlite3.DatabaseError("the new search index does not pass its check")
 
     @staticmethod
     def fts_rebuild(conn: sqlite3.Connection) -> None:
@@ -1314,9 +1351,9 @@ class MemoryStore:
 
     @staticmethod
     def fts_drop(conn: sqlite3.Connection) -> None:
-        """Drop the search index and its vocabulary; a statement or table of it that damage made unloadable raises."""
-        conn.execute("DROP TABLE IF EXISTS memories_vocab")
-        conn.execute("DROP TABLE IF EXISTS memories_fts")
+        """Drop the search index, its vocabulary and every trigger on `memories`; a statement or table of it that damage made
+        unloadable raises."""
+        drop_search_index(conn, SEARCH_NAMES, "memories")
 
     @staticmethod
     def fts_make_and_rebuild(conn: sqlite3.Connection) -> None:
@@ -1432,7 +1469,9 @@ class MemoryStore:
         `checked_emotions` itself (`add_memory`, which gates on the checked feelings) so the check runs once.
 
         A failed write is rolled back when this call opened the transaction it ran in (a transaction the caller already
-        had open is left as it was), so a failure does not leave one open for the next writer.
+        had open is left as it was), so a failure does not leave one open for the next writer. A write that fails as over a
+        damaged search index is the exception: any open transaction is rolled back, the index is checked and mended
+        (`_mend_search_index`), and when it was mended the memory is written once more.
 
         After the commit, when `fold` is true, the emotion engine is told (`on_memory_committed`): the hook applies the
         memory's own emotions to the engine's state under its lock (a commit is never queued) and never raises into this call. `fold=False` is for a write that is not new
@@ -1468,12 +1507,33 @@ class MemoryStore:
         """
         if check_names:
             memory = self.checked(memory)
-        with self._rolls_back_on_error():
-            rowid = self._insert_memory_row(memory)
-            self._conn.commit()
+
+        def save() -> int | None:
+            with self._rolls_back_on_error():
+                rowid = self._insert_memory_row(memory)
+                self._conn.commit()
+            return rowid
+
+        rowid = save_past_a_damaged_index(self._conn, save, self._mend_search_index)
         if fold:
             self._notify_committed(memory, rowid)
         return memory.id
+
+    def _mend_search_index(self) -> bool:
+        """Check the search index on this store's own connection and mend it, when the save of a new memory failed as it does
+        over a damaged index (#838 B76); True when it was mended. Nothing else is checked here, so a failed save never stops
+        the app.
+
+        This is done for a new memory only. A change of an old memory's words, a fade, an unfade or a delete that fails over a
+        damaged index fails until the index is mended (the memory stays as it was), and a search of an index damaged after
+        this process's first open can come back empty or with an error until a failed save mends it; where saves still succeed
+        (an emptied index table), until another first open."""
+        if str(self._db_path) == ":memory:":
+            return False
+        # imported here: db_health imports this module
+        from brain.memory.db_health import check_and_mend_search_index
+
+        return check_and_mend_search_index(self._conn, self._db_path)
 
     def _insert_memory_row(self, memory: Memory) -> int | None:
         """The one INSERT of a memory row, uncommitted: `create` and `create_grief_touch_unless_recent` both run it, so the column list is written once.
@@ -4211,7 +4271,8 @@ class MemoryStore:
         engine is told nothing). After the commit, when `fold` is true, the engine hears of the row as `create` tells it.
 
         Raises RuntimeError when the connection is already inside a transaction, as its siblings do, and, on any
-        database error inside the transaction, rolls back and raises it again.
+        database error inside the transaction, rolls back and raises it again (over a damaged search index, after a mend,
+        the transaction runs once more, as in `create`).
         """
         referent_id = memory.metadata.get("grief_referent_id")
         if not isinstance(referent_id, str) or not referent_id:
@@ -4221,16 +4282,23 @@ class MemoryStore:
         if self._recent_grief_touch_exists(referent_id, hours):
             return None
         memory = self.checked(memory)  # before the write lock is taken, and only when a touch will be written
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            if self._recent_grief_touch_exists(referent_id, hours):
+
+        def save() -> int | None:  # None: a touch is there and nothing is written
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._recent_grief_touch_exists(referent_id, hours):
+                    self._conn.rollback()
+                    return None
+                rowid = self._insert_memory_row(memory)
+                self._conn.commit()
+            except BaseException:
                 self._conn.rollback()
-                return None
-            rowid = self._insert_memory_row(memory)
-            self._conn.commit()
-        except BaseException:
-            self._conn.rollback()
-            raise
+                raise
+            return rowid
+
+        rowid = save_past_a_damaged_index(self._conn, save, self._mend_search_index)
+        if rowid is None:
+            return None
         if fold:
             self._notify_committed(memory, rowid)
         return memory.id
