@@ -75,6 +75,78 @@ def test_note_prompt_carries_persona_identity(tmp_path):
     assert "You are Nell" in seen["prompt"]
 
 
+def _last_talk(tmp_path, *turns, user_name="Sam"):
+    """What the note prompt says about their last time together, for turns `(session, speaker, text[, ts])` saved as chat saves
+    them."""
+    from brain.ingest.buffer import ingest_turn
+
+    persona_dir, folder = tmp_path / "persona", tmp_path / "Notes"
+    persona_dir.mkdir(exist_ok=True)
+    folder.mkdir(exist_ok=True)
+    for i, (session, speaker, text, *ts) in enumerate(turns):
+        stamp = ts[0] if ts else f"2026-06-14T10:{i:02d}:00+00:00"
+        ingest_turn(persona_dir, {"session_id": session, "speaker": speaker, "text": text, "ts": stamp})
+    seen = {}
+
+    class _CaptureProvider:
+        def complete(self, prompt):
+            seen["prompt"] = prompt
+            return json.dumps({"subject": "the sea", "body": "I thought of you."})
+
+    cfg = _Cfg(str(folder))
+    cfg.user_name = user_name
+    make_note_and_wire(persona_dir=persona_dir, config=cfg, provider=_CaptureProvider(), now=datetime(2026, 6, 15, tzinfo=UTC))
+    return seen["prompt"].split("Your last time together: ")[1].split("\n\nWrite in your own voice")[0]
+
+
+def test_the_note_prompt_shows_the_last_messages_with_names(tmp_path):
+    """#951: the reader looked for a field the conversation file does not have, so she was always told "(a while ago)"."""
+    assert _last_talk(
+        tmp_path,
+        ("s", "summary", "What was said before."),
+        ("s", "user", "I planted the tulips today."),
+        ("s", "image", "[image opened, stored at images/x.png]"),
+        ("s", "user", ""),
+        ("s", "assistant", "Which colour\ndid you choose?"),
+        ("s", "user", "Yellow. Off to bed now!"),
+    ) == "\nSam: I planted the tulips today.\nYou: Which colour did you choose?\nSam: Yellow. Off to bed now!"
+
+
+def test_the_note_prompt_takes_the_newest_conversation(tmp_path):
+    assert _last_talk(
+        tmp_path,
+        ("z", "user", "older", "2026-06-13T10:00:00+00:00"),
+        ("m", "user", "newest", "2026-06-14T10:00:00Z"),
+        ("a", "user", "oldest", "2026-06-12T10:00:00+00:00"),
+        ("b", "summary", "only a summary", "2026-06-14T12:00:00+00:00"),
+    ) == "\nSam: newest"
+
+
+def test_the_note_prompt_keeps_whole_messages_within_the_size(tmp_path):
+    long = "A sentence of words. " * 40  # 839 characters once trimmed
+    shown = _last_talk(tmp_path, ("s", "user", "too much"), ("s", "assistant", long), ("s", "user", "x" * 140), user_name=None)
+    assert shown == f"\nYou: {long.strip()}\nUser: {'x' * 140}"
+
+
+def test_one_very_long_message_is_cut_after_a_sentence(tmp_path):
+    shown = _last_talk(tmp_path, ("s", "user", "before"), ("s", "assistant", "A sentence of words. " * 100))
+    assert shown.startswith("\nYou: A sentence") and shown.endswith("words.") and 900 < len(shown) <= 1001
+
+
+def test_an_unreadable_conversation_does_not_hide_the_others(tmp_path, monkeypatch):
+    from brain.ingest import buffer
+
+    real = buffer.read_session
+
+    def read(persona_dir, session_id):
+        if session_id == "bad":
+            raise OSError("unreadable")
+        return real(persona_dir, session_id)
+
+    monkeypatch.setattr(buffer, "read_session", read)
+    assert _last_talk(tmp_path, ("good", "user", "hello"), ("bad", "user", "secret")) == "\nSam: hello"
+
+
 # ---- emotion rework B1 PR 3: the note nudge is on the 0-10 scale once the engine is live ----
 
 

@@ -20,10 +20,12 @@ from brain import prompt_strings
 from brain.bridge import cli_throttle as _cli_throttle
 from brain.notes import compose as _compose
 from brain.notes import write as _write
+from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
 _DREAM_LIMIT = 3
+_LAST_TALK_CHARS = 1000
 
 # Text externalized to prompt_strings.toml [notes.runner] (issue #129 stage 2c).
 _WIRE_NOTE_BACK_MESSAGE_SEGMENTS = prompt_strings.register_segments(
@@ -50,19 +52,36 @@ def _emotion_summary(store: Any) -> str:
     return f"peak intensity {peak:.1f}" if peak else ""
 
 
-def _last_session_summary(persona_dir: Path) -> str:
-    try:
-        from brain.ingest.buffer import list_active_sessions, read_session
-        sessions = list_active_sessions(persona_dir)
-        if not sessions:
-            return ""
-        turns = read_session(persona_dir, sessions[-1])
-    except Exception:
-        logger.exception("notes.runner: reading last session failed")
-        return ""
-    texts = [str(t.get("content", "")) for t in turns if t.get("content")]
-    joined = " ".join(texts)[-400:]
-    return joined.strip()
+def _last_session_summary(persona_dir: Path, user_name: str | None) -> str:
+    """The last whole messages of the newest conversation, a line each with who said it, up to _LAST_TALK_CHARS (#951)."""
+    from brain.bridge.provider import _narrative_name
+    from brain.engines.daemon_state import _truncate_at_sentence
+    from brain.ingest import buffer
+
+    names = {"user": _narrative_name(user_name) or "User", "assistant": "You"}  # not the summary and image rows
+    newest: list[dict] = []
+    newest_at = datetime.min.replace(tzinfo=UTC)
+    for session_id in buffer.list_active_sessions(persona_dir):
+        try:
+            turns = [t for t in buffer.read_session(persona_dir, session_id) if t.get("speaker") in names and t.get("text")]
+        except Exception:
+            logger.exception("notes.runner: reading a session failed")
+            continue
+        at = lenient_utc(turns[-1].get("ts")) if turns else None
+        if at and at > newest_at:
+            newest, newest_at = turns, at
+
+    lines: list[str] = []
+    room = _LAST_TALK_CHARS
+    for turn in reversed(newest):
+        line = f"{names[turn['speaker']]}: {' '.join(str(turn['text']).split())}"
+        if len(line) > room:
+            if lines:
+                break
+            line = _truncate_at_sentence(line, room)
+        lines.append(line)
+        room -= len(line) + 1
+    return "".join(f"\n{line}" for line in reversed(lines))
 
 
 def make_note_and_wire(*, persona_dir: Path, config: Any, provider: Any,
@@ -85,7 +104,7 @@ def make_note_and_wire(*, persona_dir: Path, config: Any, provider: Any,
         emotion_summary = _emotion_summary(store)
     finally:
         store.close()
-    last_session_summary = _last_session_summary(persona_dir)
+    last_session_summary = _last_session_summary(persona_dir, getattr(config, "user_name", None))
 
     # Compose (the LLM call) runs INSIDE the held background slot so the
     # concurrency cap + chat-yield apply to it — mirroring maker (defer #57).
