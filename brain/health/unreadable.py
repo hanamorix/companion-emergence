@@ -845,10 +845,12 @@ def database_is_held(path: Path, exc: BaseException) -> bool:
         return True
     if os.name != "nt":
         return False  # a plain handle, closed, would drop this process's POSIX locks (`_database_fault`)
-    # `read_fault` asks a database through SQLite, whose error does not say that the file is held: on Windows open it plainly
+    # `read_fault` asks a database through SQLite, whose error does not say that the file is held: on Windows open it plainly.
+    # The open alone, with no read: a failing disk's read error can look like a held file there (`held_or_full`), and a damaged
+    # database taken for held is never restored. A program that locks only a byte range is not told as holding it.
     try:
-        with open_read(path) as stream:
-            stream.read(1)
+        with open_read(path):
+            pass
     except OSError as plain:
         return held_or_full(path, plain)
     return False
