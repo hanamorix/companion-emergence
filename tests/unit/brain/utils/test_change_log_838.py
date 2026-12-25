@@ -709,7 +709,12 @@ def _count_busy_waits(monkeypatch) -> list[str]:
             run = super().commit
             return counted(lambda _sql: run(), self, "COMMIT")
 
-    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, factory=Counted, **k))
+    def counting(*a, **k):
+        # on top of the class the open asked for, if it asked for one
+        k["factory"] = type("Counted", (Counted, k.get("factory", sqlite3.Connection)), {})
+        return connect(*a, **k)
+
+    monkeypatch.setattr(sqlite3, "connect", counting)
     return waits
 
 

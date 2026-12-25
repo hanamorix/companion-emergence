@@ -52,7 +52,7 @@ def waiting_proposals(persona_dir: Path) -> list[dict[str, str | None]]:
     left out by itself."""
     rows = []
     # Backwards: this reader skips a damaged line with one throttled warning that doesn't quote it, and the app asks often.
-    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl"):
+    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl", persona_dir=persona_dir):
         if raw.get("kind") != "voice_edit_proposal":
             continue
         with suppress(*_BAD_ROW):

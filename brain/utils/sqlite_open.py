@@ -2142,6 +2142,7 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
     from brain.memory.store import ADDED_COLUMNS, FORMER_COLUMNS, MemoryStore
     from brain.soul.store import SoulStore
     from brain.works import store as works
+    from brain.works.location import WORKS_DB_FILENAME
 
     memories, hebbian = PAIR_DATABASES
     memory = ":memory:"
@@ -2155,8 +2156,8 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
         setups, tables = (HebbianMatrix.layout_setup(memory), _create_counter), ("hebbian_edges",)
     elif name == "crystallizations.db":
         setups, tables = (SoulStore.layout_setup(memory),), ("crystallizations",)
-    elif name == "works.db":
-        setups = (lambda conn: conn.executescript(works._SCHEMA_SQL),)
+    elif name == WORKS_DB_FILENAME:
+        setups =(lambda conn: conn.executescript(works._SCHEMA_SQL),)
         tables, added = ("works", "works_fts"), {"works": works.ADDED_COLUMNS}
     elif name == dev_constants.KNOWN_NAMES_DB_FILENAME:
         setups, tables = (known_names._ensure_tables,), ("known_names",)

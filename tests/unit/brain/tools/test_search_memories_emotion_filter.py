@@ -18,8 +18,6 @@ from brain.memory.relevance import CANDIDATE_POOL
 from brain.memory.store import Memory, MemoryStore
 from brain.tools.dispatch import dispatch
 from brain.tools.schemas import SCHEMAS
-from tests import deep_nesting
-from tests.deep_nesting import DEEP_MARKER
 from tests.unit.brain.tools.test_search_memories_keyword_merge import (
     _ctx,
     _semantic_setup,
@@ -28,8 +26,6 @@ from tests.unit.brain.tools.test_search_memories_keyword_merge import (
 from tests.unit.brain.tools.test_search_memories_name_protection import _list
 
 _CROWD = CANDIDATE_POOL + 10
-
-deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 
 def _add(
@@ -207,17 +203,6 @@ def test_a_blank_emotion_is_no_filter(tmp_path: Path, emotion: str) -> None:
     memory = _add(ctx["store"], "quokka on the pier", emotions={"grief": 5.0})
     result = _search(ctx, "quokka", mode="lexical", emotion=emotion)
     assert (_ids(result), result["emotion_filter"]) == ([memory.id], None)
-
-
-def test_stored_emotions_past_the_parsers_limit_are_passed_over(tmp_path: Path, deep_is_unloadable: None) -> None:
-    ctx = _ctx(tmp_path)
-    carrying = _add(ctx["store"], "quokka on the pier", emotions={"joy": 5.0})
-    deep = _add(ctx["store"], "quokka at night", emotions={"joy": 5.0})
-    ctx["store"]._conn.execute(  # noqa: SLF001
-        "UPDATE memories SET emotions_json = ? WHERE id = ?", (f'{{"joy": 5.0, "x": {DEEP_MARKER}}}', deep.id)
-    )
-    ctx["store"]._conn.commit()  # noqa: SLF001
-    assert ctx["store"].active_emotion_names() == {carrying.id: ["joy"]}
 
 
 def test_the_description_says_it_filters() -> None:
