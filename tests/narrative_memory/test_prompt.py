@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from brain.narrative_memory.arc import Arc, ArcMember
@@ -111,3 +112,16 @@ def test_render_more_than_two_arcs_caps_with_plus_n_more(tmp_path: Path):
 def test_render_missing_state_file_returns_cold_start(tmp_path: Path):
     out = render_current_arc_block(tmp_path)
     assert "none open" in out
+
+
+def test_the_current_arc_line_reads_as_approved(tmp_path: Path):
+    """The companion reads this line in every chat; its wording is the owner's (#676 D30: a comma, no em-dash)."""
+    now = datetime.now(UTC)
+    arc = _arc(
+        "a", "the long stair", member_count=8,
+        opened_iso=(now - timedelta(days=4)).isoformat(), last_extended_iso=(now - timedelta(hours=3)).isoformat(),
+    )
+    save_state(tmp_path, ArcsState(open={"a": arc}, last_pass_ts_iso=now.isoformat()))
+    assert render_current_arc_block(tmp_path) == (
+        'arcs\n  current: "the long stair", opened 4 lived-days ago, 8 memories, last extended 3 lived-hours ago'
+    )

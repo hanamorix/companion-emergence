@@ -18,6 +18,7 @@ import warnings
 from pathlib import Path
 
 from brain.utils.file_lock import file_lock
+from brain.utils.sqlite_open import PrivateTextConnection
 
 WORKS_DB_FILENAME = "works.db"
 _LEGACY_SUBDIR = "data"
@@ -66,7 +67,9 @@ def _copy_rows(live: Path, legacy: Path) -> None:
     from brain.works.store import WorksStore
 
     WorksStore(live)  # the live schema (and its v1 → v2 columns) exists before anything is copied into it
-    conn = sqlite3.connect(str(live), timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None)
+    conn = sqlite3.connect(
+        str(live), timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None, factory=PrivateTextConnection
+    )
     try:
         conn.execute("ATTACH DATABASE ? AS old", (str(legacy),))
         old_tables = {r[0] for r in conn.execute("SELECT name FROM old.sqlite_master WHERE type = 'table'")}
@@ -110,7 +113,9 @@ def _check(conn: sqlite3.Connection, *, has_fts: bool) -> None:
 
 def _retire(legacy: Path) -> None:
     """Fold the old file's write-ahead log into it, then keep it as ``.migrated`` (or the next free ``.migrated.N``)."""
-    conn = sqlite3.connect(str(legacy), timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None)
+    conn = sqlite3.connect(
+        str(legacy), timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None, factory=PrivateTextConnection
+    )
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         try:

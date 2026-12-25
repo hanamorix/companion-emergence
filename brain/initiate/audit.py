@@ -100,6 +100,7 @@ def update_audit_state(
                     found = True
                     if (
                         row.decision in _SEND_DECISIONS
+                        and row.kind != "voice_edit_proposal"  # #925: accepting an edit is no conversational reply
                         and new_state == "replied_explicit"
                         and old_state != "replied_explicit"
                     ):
@@ -114,6 +115,20 @@ def update_audit_state(
                 presence_state.fold_reply_lag(persona_dir, lag_seconds)
             except Exception:
                 logger.debug("update_audit_state: fold_reply_lag failed", exc_info=True)
+
+
+def awaits_answer(row: dict) -> bool:
+    """Whether this audit row was sent and neither replied to nor dismissed. `update_audit_state` only finds rows in the
+    active log, so the yearly rotation leaves these there (#935). A damaged row does not count: recording an answer
+    rewrites that log with the rows it can read, and would drop it."""
+    try:
+        sent = AuditRow.from_dict(row)
+        delivery = sent.delivery or {}
+        # Every state, not the current one: `read` can be recorded after an answer.
+        states = [delivery.get("current_state"), *(t.get("to") for t in delivery.get("state_transitions") or [])]
+        return sent.decision in _SEND_DECISIONS and "replied_explicit" not in states and "dismissed" not in states
+    except (AttributeError, KeyError, TypeError):
+        return False
 
 
 def _reply_lag_seconds(send_ts_str: str, reply_at_str: str) -> float | None:
@@ -161,11 +176,12 @@ def read_recent_audit(
 
 
 def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:
-    """Yield every audit row across active + yearly archives, chronologically.
+    """Yield every audit row across active + yearly archives.
 
     Mirrors brain.soul.audit.iter_audit_full. Walks
     initiate_audit.YYYY.jsonl.gz archives oldest year -> newest year, then
-    the active file. Streaming via iter_jsonl so memory stays
+    the active file, whose first rows can be older than the last archived
+    ones: those still waiting for an answer (#935). Streaming via iter_jsonl so memory stays
     bounded.
     """
     if persona_dir.exists():
