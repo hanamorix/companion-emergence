@@ -84,6 +84,30 @@ Where to see it:
 
 It holds no path, user name or computer name, so it is safe to paste into a bug report.
 
+<!-- PLACEHOLDER wording, owner at end of build -->
+## Going back to the older copy of a database
+
+The app keeps two copies of each database in the persona's folder:
+
+- `<name>.bak1`, the current copy, made about once an hour.
+- `<name>.bak2`, the older copy, taken from the current one about once a day.
+
+The date on a `.bak2` file is when it was taken. What is in it is older than that: about an hour of use, longer if the app had been off. The app does not tell you when to use it, and never uses it by itself.
+
+To put it back:
+
+1. Check that the `.bak2` files you need are there. For memories and links you need both `memories.db.bak2` and `hebbian.db.bak2`.
+2. Quit the app and stop the background service: `nell supervisor stop --persona <name>`.
+3. Move these out of the persona's folder, and keep them. If `database_damage.json` is there, move it first: a repair that is still waiting goes by it.
+   - For memories and links, always both: `memories.db`, `hebbian.db`, every file whose name begins with `memories.db-` or `hebbian.db-`, `memories.db.bak1`, `hebbian.db.bak1`, `db_pair_copy.json` and the folder `change_log`.
+   - For another database: `<name>`, every file whose name begins with `<name>-`, and `<name>.bak1`.
+4. Copy (do not rename) each `.bak2` to the database's own name. For example, copy `memories.db.bak2` to `memories.db`.
+5. Start the app.
+
+After putting back memories and links, the app's damage report notes for each of the two that the change log holds fewer changes than the database. That is expected after these steps.
+
+What was saved since the older copy is only in the files you moved out. If `db_pair_copy.json` and `change_log` stay in place, the app takes the older file for damage and puts the current copy back over it.
+
 ## Memories forgotten before the #362 fix
 
 Until #369, the forgetting pass treated a memory that soul review had accepted like any other. It could fade the memory, and later drop it, even though a crystallisation was built on it. #369 stops that going forward. It does not bring back what was already lost. In a read-only check of one long-lived persona, about 40% of its soul-accepted memories were already gone and none were mid-fade. The crystallisations themselves are intact. The episodic memories behind them are what went.

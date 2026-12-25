@@ -1735,6 +1735,10 @@ def _build_gated_jobs(
             if pair_kept:
                 return JobOutcome.COMPLETED
             # A write during the pair's copy: the cadence does not advance, so without this wait every idle pass would copy again.
+            # A run whose pair was discarded and whose later copy a message or a stop cut is PAUSED above, with no wait (B97): a
+            # write alone cuts nothing, so a writer cannot make the job copy without end, and after a message the next run waits
+            # for the idle lull. Every run takes the pair first and the others in a fixed order, with no resume point, so a run
+            # with nothing cut reaches every database; one stays unrefreshed only while every run is cut before its publish.
             copy_not_before = time.monotonic() + db_copy_interval_s
             return JobOutcome.SKIPPED
 
