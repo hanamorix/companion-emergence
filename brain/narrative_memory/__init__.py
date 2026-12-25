@@ -353,6 +353,8 @@ def run_pass(
 
     # --- Close sweep ---
     try:
+        from brain import grief as _grief
+
         # A close reads what its arc felt from the store and whether it lost a memory from the graveyard. Without either it
         # would never grieve (#676 D23, D25): wait a pass. The graveyard is only read when the store is open.
         for arc_id, arc in list(state.open.items()) if grave_by_id is not None else ():
@@ -385,6 +387,11 @@ def run_pass(
                 lived_age_at_close=lived_age_now,
                 had_loss=had_loss,
             )
+            # The grief comes first: a closed arc is never looked at again, so one closed without its grief would never
+            # get it (#953). When it cannot be saved now, this arc and the rest wait for the next pass.
+            if had_loss and not _grief.handle_arc_close(arc=closed, persona_dir=persona_dir, store=store_for_grief):
+                _LOG.warning("narrative_memory: the grief for arc_id=%s could not be saved; it stays open for now", arc_id)
+                break
             state.recently_closed.append(closed)
             del state.open[arc_id]
             append_event(
@@ -406,19 +413,6 @@ def run_pass(
                 },
             )
             counts["closed"] += 1
-
-            # Fault-isolated grief write — after the state mutation + JSONL append.
-            # handle_arc_close is internally fault-isolated; this outer try guards
-            # only against import-time failures on brain.grief.
-            try:
-                from brain import grief as _grief
-
-                if closed.had_loss:
-                    _grief.handle_arc_close(
-                        arc=closed, persona_dir=persona_dir, store=store_for_grief
-                    )
-            except Exception:
-                _LOG.exception("grief.handle_arc_close failed for arc_id=%s", arc_id)
 
         # --- Weight of the arcs still open (#676 D9) ---
         # Felt time and forgetting read it from the saved state between passes.

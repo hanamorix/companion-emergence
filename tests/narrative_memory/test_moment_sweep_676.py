@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -397,6 +398,56 @@ def test_a_close_that_cannot_tell_what_was_lost_still_closes(persona: Path, monk
     assert _pass(persona, lived=200.0)["closed"] == 1
     (arc,) = load_or_recover(persona).recently_closed
     assert arc.had_loss is False and _grief(persona) == []
+
+
+def _grieving(persona: Path, *arc_ids: str) -> None:
+    """Stale arcs that had something to lose."""
+    _hold(persona, *(_arc(i, "m1", _memory(persona, love=9.0), title=i, age=100.0, seed_memory_ids=("m1",)) for i in arc_ids))
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError("database is locked"), OSError(28, "No space left on device")])
+def test_an_arc_whose_grief_cannot_be_saved_stays_open_until_it_can(
+    persona: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    """Closed first, it would never be grieved: the next pass no longer looks at it (#953)."""
+    _grieving(persona, "a", "b")
+
+    def broken(*_args: Any, **_kwargs: Any) -> str:
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MemoryStore, "create", broken)
+        assert _pass(persona, lived=200.0)["closed"] == 0
+    assert [a.id for a in _open(persona)] == ["a", "b"] and _events(persona, "arc_closed") == []
+
+    assert _pass(persona, lived=200.0)["closed"] == 2
+    assert _open(persona) == [] and _grief(persona) == ["arc_close"] * 2
+
+
+def test_a_close_that_failed_after_its_grief_does_not_grieve_twice(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _grieving(persona, "a")
+
+    def broken(*_args: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nm, "append_event", broken)
+        with pytest.raises(OSError):
+            _pass(persona, lived=200.0)
+    assert _grief(persona) == ["arc_close"], "the grief comes first (#953)"
+
+    assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == ["arc_close"]
+
+
+@pytest.mark.no_base_failure(reason="pins what the change leaves alone: an error that trying again cannot heal still closes (#953)")
+def test_grief_that_can_never_be_written_does_not_keep_its_arc_open(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _grieving(persona, "a")
+
+    def broken(**_kwargs: Any) -> str:
+        raise ValueError("not a memory")
+
+    monkeypatch.setattr("brain.grief.breadcrumb.write_breadcrumb", broken)
+    assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == []
 
 
 def test_with_the_forgotten_memories_unreadable_nothing_closes(persona: Path) -> None:

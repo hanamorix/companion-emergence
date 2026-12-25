@@ -4191,6 +4191,14 @@ class MemoryStore:
                 return True
         return False
 
+    def arc_close_grief_exists(self, arc_id: str) -> bool:
+        """True if the close of this arc was already grieved, so a close that is tried again does not grieve twice (#953)."""
+        for row in self._conn.execute("SELECT metadata_json FROM memories WHERE memory_type = 'grief_event'"):
+            meta = _safe_load_metadata(row["metadata_json"])
+            if meta.get("grief_subtype") == "arc_close" and meta.get("grief_referent_id") == arc_id:
+                return True
+        return False
+
     def create_grief_touch_unless_recent(self, memory: Memory, *, hours: float, fold: bool = True) -> str | None:
         """Insert a grief touch unless one for the same referent was created within the last `hours`; the check and the insert are one step (#342).
 

@@ -21,6 +21,7 @@ Spec: the 2026-05-19 grief design, never committed and lost (#797).
 from __future__ import annotations
 
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -91,8 +92,11 @@ def handle_arc_close(
     arc: Any,
     persona_dir: Path,
     store: MemoryStore,
-) -> None:
+) -> bool:
     """Write an arc-close grief breadcrumb if intensity >= THRESHOLD.
+
+    False when it could not be saved now and may be later (the database is locked, the disk is full): the caller keeps the
+    arc open and tries again (#953). True otherwise, also when there is nothing to write or it can never be written.
 
     Expects the arc to carry two fields populated at close time by
     narrative_memory:
@@ -106,8 +110,8 @@ def handle_arc_close(
     try:
         max_member = float(getattr(arc, "max_member_emotion_normalised", None) or 0.0)
         intensity = breadcrumb.compute_arc_close_intensity(arc_max_member_emotion=max_member)
-        if intensity < policy.THRESHOLD:
-            return
+        if intensity < policy.THRESHOLD or store.arc_close_grief_exists(getattr(arc, "id", "?")):
+            return True
         residue = getattr(arc, "dominant_non_grief_emotion", None)
         breadcrumb.write_breadcrumb(
             store=store,
@@ -118,5 +122,9 @@ def handle_arc_close(
             content=breadcrumb.arc_close_phrase(getattr(arc, "title", "")),
             residue_emotion=residue,
         )
+    except (sqlite3.Error, OSError):
+        log.exception("grief.handle_arc_close could not save the grief for arc_id=%s", getattr(arc, "id", "?"))
+        return False
     except Exception:
         log.exception("grief.handle_arc_close failed for arc_id=%s", getattr(arc, "id", "?"))
+    return True
