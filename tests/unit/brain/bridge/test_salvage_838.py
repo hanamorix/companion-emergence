@@ -1,8 +1,8 @@
 """#838 step 34 (spec 8.11, 8.12; A-51, A-59, A-60, A-63): the salvage of a damaged database that has no verified copy.
 
 Synthetic persona "bob" only. The "program" reading uses the machine's own ``sqlite3`` in the place of the bundled one (the
-pinned 3.55.0 is checked by the build that ships it) and is skipped where there is none. The repair's ``sleep`` is replaced:
-it is where the test is the user, so no test waits.
+pinned 3.55.0 is checked by the build that ships it) and is skipped where there is none with ``.recover``. The repair's
+``sleep`` is replaced: it is where the test is the user, so no test waits.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import re
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
@@ -42,8 +43,21 @@ from brain.works.store import WorksStore
 PAIR = ["memories.db", "hebbian.db"]
 NOTE = dev_constants.DAMAGE_NOTE_FILENAME
 GARBAGE = b"not a database " * 400
-SQLITE3 = shutil.which("sqlite3")
-_HAS_PROGRAM = pytest.mark.skipif(SQLITE3 is None, reason="no sqlite3 program on this machine")
+
+
+def _program_with_recover() -> str | None:
+    """The machine's ``sqlite3`` when its ``.recover`` runs; macOS's own is built without it."""
+    found = shutil.which("sqlite3")
+    if found is None:
+        return None
+    done = subprocess.run(
+        [found, ":memory:", ".recover"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False
+    )
+    return found if done.returncode == 0 else None
+
+
+SQLITE3 = _program_with_recover()
+_HAS_PROGRAM = pytest.mark.skipif(SQLITE3 is None, reason="no sqlite3 program with .recover on this machine")
 READINGS = [pytest.param("program", marks=_HAS_PROGRAM), "python"]
 
 
