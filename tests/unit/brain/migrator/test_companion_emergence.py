@@ -10,6 +10,7 @@ from brain.migrator.companion_emergence import (
     preflight_companion_emergence,
 )
 from brain.migrator.install_swap import OutputRefused
+from brain.migrator.report import format_report
 
 
 def _make_v012_persona(root: Path, name: str = "canary") -> Path:
@@ -125,6 +126,9 @@ def test_migrate_copies_dir_and_writes_app_config(tmp_path, monkeypatch):
     assert report.memories_migrated == 1
     assert report.bytes_copied > 0
     assert report.source_kind == "companion-emergence"
+    # it is installed: nothing is left to install
+    text = format_report(report)
+    assert "Start it:\n       relaunch Companion Emergence\n" in text and "install as a persona" not in text
 
 
 def test_migrate_refuses_without_force_on_existing_target(tmp_path, monkeypatch):

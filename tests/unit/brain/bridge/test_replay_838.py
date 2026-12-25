@@ -7,6 +7,7 @@ run.
 
 from __future__ import annotations
 
+import errno
 import json
 import random
 import shutil
@@ -20,11 +21,16 @@ import pytest
 
 from brain import dev_constants
 from brain.bridge import db_repair
+from brain.engines import dedup_sweep
+from brain.forgetting import graveyard
+from brain.forgetting.salience import SalienceInputs
 from brain.health import damage_note, db_copy, question_notice, unreadable
 from brain.health.anomaly import BrainIntegrityError
 from brain.health.sidecar_sweep import kept_until, sweep_stale_sidecars
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.recovery import engine as recovery
+from brain.recovery import source_reader
 from brain.utils import sqlite_open
 from brain.utils.time import _filename_safe_timestamp, local_display, to_local
 from tests.unit.brain.bridge.test_db_repair_838 import (
@@ -48,6 +54,8 @@ __all__ = ["persona", "starts"]  # the fixtures
 
 LOGS = {"memories.db": "memories_changes", "hebbian.db": "hebbian_changes"}
 NOT_COMPARED = {"cluster_id", "cluster_model_id"}  # the clustering is the copy's after a restore (8.4)
+_INPUTS = SalienceInputs(emotion=0.0, hebbian=0.0, recall=0.0, soul=0.0, freshness=0.0)
+_HELD_MOVE = pytest.mark.skipif(sys.platform == "win32", reason="a held file cannot be moved on Windows, so the log stays")
 
 
 def _log_path(persona: Path, name: str) -> Path:
@@ -309,9 +317,98 @@ def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so
     assert _info(persona, name) == []
 
 
+def _record_unreadable(monkeypatch) -> None:
+    def refused(db_path, dry_reads=None):
+        raise PermissionError("no right to read the pair record")
+
+    monkeypatch.setattr(sqlite_open, "_newest_copy_counter", refused)
+
+
+def _log_held_on_windows(monkeypatch) -> None:
+    held = sqlite3.OperationalError("unable to open database file")
+    held.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+    real, calls = sqlite_open._log_high_water, []
+
+    def refused(conn, log):
+        calls.append(log)
+        if len(calls) == 1:
+            raise held
+        return real(conn, log)
+
+    monkeypatch.setattr(sqlite_open, "_log_high_water", refused)
+    monkeypatch.setattr(db_repair, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
+
+
+@pytest.mark.parametrize(
+    ("spoil", "behind"),
+    [
+        pytest.param(_record_unreadable, True, id="record-unreadable-log-ahead"),
+        pytest.param(_record_unreadable, False, id="record-unreadable-sound"),
+        pytest.param(_log_held_on_windows, True, id="log-held"),
+    ],
+)
+def test_a_comparison_that_cannot_be_made_never_passes(persona, starts, _no_real_stop, monkeypatch, spoil, behind):
+    """An unreadable pair record, or a held change log, is a failed attempt, whatever the database then turns out to be."""
+    _remember(persona, "old")
+    _new_process()
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    _copy(persona)
+    if behind:
+        for suffix in ("-wal", "-shm"):
+            (persona / f"memories.db{suffix}").unlink(missing_ok=True)
+        (persona / "memories.db").write_bytes(older)
+    _write_note(persona)
+    waited: list = []
+
+    with monkeypatch.context() as patch:
+
+        def sleep(seconds: float) -> None:
+            waited.append(_note(persona)["state"])
+            assert len(waited) < 3, "still failing"
+            patch.undo()  # the fault passes
+
+        spoil(patch)
+        _new_process()
+        db_repair.run_repair(persona, sleep=sleep)
+
+    assert waited == ["failed"] and _note(persona) is None
+    assert ("damage_not_found" in [r["action"] for r in _rows(persona)]) == (not behind)
+    with closing(sqlite3.connect(persona / "memories.db")) as conn:
+        assert sorted(row[0] for row in conn.execute("SELECT content FROM memories")) == ["newer", "old"]
+
+
+@pytest.mark.parametrize(
+    ("noted", "damaged", "said"),
+    [
+        pytest.param(None, False, "memories.db", id="found-by-the-look"),
+        pytest.param("hebbian.db", True, None, id="not-found-again"),
+    ],
+)
+def test_the_note_s_older_is_what_the_look_finds(persona, starts, _no_real_stop, noted, damaged, said):
+    _remember(persona, "old")
+    _new_process()
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    _copy(persona)
+    if damaged:
+        _damage(persona / "memories.db")
+    else:
+        for suffix in ("-wal", "-shm"):
+            (persona / f"memories.db{suffix}").unlink(missing_ok=True)
+        (persona / "memories.db").write_bytes(older)
+    damage_note.write_note(persona, list(PAIR), "test", older=noted)
+
+    _repair(persona)
+
+    told = [r["file"] for r in _rows(persona) if r["detail"].startswith("the database was older")]
+    assert told == ([said] if said else [])
+
+
 def test_a_notice_without_the_kept_place_names_the_folder_and_no_day(persona, starts, _no_real_stop, monkeypatch):
     _remember(persona, "old")
     _copy(persona)
+    _damage(persona / "memories.db")  # not compared, so the finder's "older" stays
     damage_note.write_note(persona, list(PAIR), "test", older="memories.db")
     monkeypatch.setattr(damage_note, "set_older_kept", lambda *args: None)  # as a note that cannot be written leaves it
 
@@ -326,6 +423,7 @@ def test_a_repair_without_a_notice_still_ends(persona, starts, _no_real_stop, mo
     _remember(persona, "old")
     _copy(persona)
     unwritable = cause == "the-notice-cannot-be-written"
+    _damage(persona / "memories.db")
     damage_note.write_note(persona, list(PAIR), "test", older="memories.db" if unwritable else None)
     if unwritable:
 
@@ -341,8 +439,8 @@ def test_a_repair_without_a_notice_still_ends(persona, starts, _no_real_stop, mo
     assert ("could not tell the user that memories.db of bob was older" in caplog.text) == unwritable
 
 
-def test_what_an_older_version_wrote_is_lost_and_reported_as_a_full_restore(persona, starts, _no_real_stop):
-    """S196, an accepted edge: a version without the change log moves neither the counter nor the log."""
+def test_what_an_older_version_changed_is_lost_and_nothing_is_offered(persona, starts, _no_real_stop):
+    """S196, what stays lost: a change of a memory both files hold, by a version without the change log."""
     _remember(persona, "old")
     expected = _copy(persona)
     _sql(persona / "memories.db", "UPDATE memories SET content = 'written by the older version'")
@@ -356,11 +454,13 @@ def test_what_an_older_version_wrote_is_lost_and_reported_as_a_full_restore(pers
 
     assert _state(persona) == expected
     assert "database_restored" in _actions(persona) and "restored_without_replay" not in _actions(persona)
+    assert not _offers(persona)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a held file cannot be moved on Windows, so the log is not set aside")
-def test_writes_into_a_log_that_was_moved_aside_are_undone_without_a_word(persona, starts, _no_real_stop):
-    """S191, an accepted edge: a process that held the damaged log goes on writing into the moved file, in turns with the app."""
+def test_changes_written_into_a_moved_log_are_undone_and_nothing_is_offered(persona, starts, _no_real_stop):
+    """S191, what stays lost: a change of a memory both files hold, by a process that held the damaged log and goes on writing
+    into the moved file, in turns with the app."""
     _remember(persona, "held")
     _remember(persona, "app")
     _copy(persona)
@@ -387,6 +487,358 @@ def test_writes_into_a_log_that_was_moved_aside_are_undone_without_a_word(person
     assert "database_restored" in _actions(persona) and "restored_without_replay" not in _actions(persona)
     found = dict(_sql(persona / "memories.db", "SELECT content, importance FROM memories"))
     assert found["app"] == 0.75 and found["held"] != 0.75
+    assert not _offers(persona)
+
+
+# --- The comparison before a restore (B65) ---------------------------------------------------------------------------
+
+
+def _offers(persona: Path) -> dict:
+    files = question_notice.read(persona)["files"]
+    return {name: entry for name, entry in files.items() if entry["question"] == question_notice.ADD_BACK}
+
+
+def _memory_rows_row(persona: Path) -> str:
+    (detail,) = [r["detail"] for r in _rows(persona) if r["action"] == "database_restored" and r["file"] == "memories.db"]
+    return detail
+
+
+def _ids(persona: Path) -> dict[str, str]:
+    """Content to id of the memories in place."""
+    return {content: mid for mid, content in _sql(persona / "memories.db", "SELECT id, content FROM memories")}
+
+
+def _links(persona: Path) -> set[tuple]:
+    return set(_sql(persona / "hebbian.db", "SELECT memory_a, memory_b FROM hebbian_edges"))
+
+
+def _pair_of(a: str, b: str) -> tuple[str, str]:
+    return (a, b) if a < b else (b, a)
+
+
+def _new(persona: Path, content: str) -> str:
+    """A memory made by the app, recorded."""
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        return store.create(Memory.create_new(content=content, memory_type="event", domain="d"))
+
+
+def _link(persona: Path, a: str, b: str) -> None:
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.strengthen(a, b, delta=0.2)
+
+
+def _forget(persona: Path, mid: str) -> None:
+    """As the forgetting pass does: the line first, then the row and its links."""
+    with closing(MemoryStore(persona / "memories.db")) as store, closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        graveyard.append(persona, memory=store.get(mid, bump=False), salience_at_drop=0.0, inputs=_INPUTS,
+                         lived_age_hours=1.0, reason="test")  # fmt: skip
+        store.hard_delete(mid)
+        links.remove_memory(mid)
+
+
+def _merge_away(persona: Path, keep: str, drop: str) -> None:
+    """As the dedup sweep does."""
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        dedup_sweep._merge_pair(
+            store, persona, dedup_sweep.Report(), keep=store.get(keep, bump=False), drop=store.get(drop, bump=False)
+        )
+
+
+def _plain_insert(persona: Path, mid: str, content: str) -> None:
+    """A memory written with no record of it, as an older version of the app writes."""
+    with closing(sqlite3.connect(persona / "memories.db", isolation_level=None)) as conn:
+        conn.execute(
+            "INSERT INTO memories (id, content, memory_type, domain, emotions_json, tags_json, created_at) "
+            "VALUES (?, ?, 'event', 'd', '{}', '[]', ?)",
+            (mid, content, datetime.now(UTC).isoformat()),
+        )
+
+
+def _older_version_wrote(persona: Path, old: str) -> tuple[set, set]:
+    _plain_insert(persona, "by-older", "by the older version")
+    _sql(persona / "hebbian.db", f"INSERT INTO hebbian_edges (memory_a, memory_b, weight) VALUES "
+         f"('{_pair_of(old, 'by-older')[0]}', '{_pair_of(old, 'by-older')[1]}', 0.5)")  # fmt: skip
+    return {"by the older version"}, {_pair_of(old, "by-older")}
+
+
+def _into_a_moved_memories_log(persona: Path, old: str) -> tuple[set, set]:
+    _new_process()
+    with closing(MemoryStore(persona / "memories.db")) as held:
+        stamp = _filename_safe_timestamp(datetime.now(UTC))
+        sqlite_open.set_change_log_aside(persona / "memories.db", persona, stamp)
+        _new(persona, "app before")
+        held.create(Memory.create_new(content="held", memory_type="event", domain="d"))
+        _new(persona, "app after")
+    return {"held"}, set()
+
+
+def _into_a_moved_links_log(persona: Path, old: str) -> tuple[set, set]:
+    one, two, three = _ids(persona)["old"], _ids(persona)["second"], _ids(persona)["third"]
+    _new_process()
+    with closing(HebbianMatrix(persona / "hebbian.db")) as held:
+        stamp = _filename_safe_timestamp(datetime.now(UTC))
+        sqlite_open.set_change_log_aside(persona / "hebbian.db", persona, stamp)
+        _link(persona, one, two)
+        held.strengthen(two, three, delta=0.2)
+        _link(persona, one, two)
+    return set(), {_pair_of(two, three)}
+
+
+def _brought_back_by_an_older_recover(persona: Path, old: str) -> tuple[set, set]:
+    """A forgotten memory, back under its id with its last access set, written with no record; the other forgotten one, back as
+    it was before it was forgotten, stays out."""
+    second, third = _ids(persona)["second"], _ids(persona)["third"]
+    rows = {mid: _sql(persona / "memories.db", f"SELECT * FROM memories WHERE id = '{mid}'")[0] for mid in (second, third)}
+    for mid in rows:
+        _forget(persona, mid)
+    with closing(sqlite3.connect(persona / "memories.db", isolation_level=None)) as conn:
+        for row in rows.values():
+            conn.execute(f"INSERT INTO memories VALUES ({', '.join('?' * len(row))})", row)
+        conn.execute("UPDATE memories SET last_accessed_at = ? WHERE id = ?", (datetime.now(UTC).isoformat(), second))
+    return {"second"}, set()
+
+
+@pytest.mark.parametrize(
+    "unrecorded",
+    [
+        _older_version_wrote,
+        pytest.param(_into_a_moved_memories_log, marks=_HELD_MOVE),
+        pytest.param(_into_a_moved_links_log, marks=_HELD_MOVE),
+        _brought_back_by_an_older_recover,
+    ],
+)
+def test_what_no_record_holds_is_found_offered_and_brought_back(persona, starts, _no_real_stop, unrecorded):
+    """A-31: a full replay leaves these out; the damaged file still shows them."""
+    old = _new(persona, "old")
+    second = _new(persona, "second")
+    _new(persona, "third")
+    _link(persona, old, second)
+    _copy(persona)
+    memories, links = unrecorded(persona, old)
+    # damaged in a table the comparison does not read, so the links in place still pass their look
+    _zero_a_table_page(persona / "memories.db", "cluster_centroids")
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert memories.isdisjoint(_ids(persona)) and links.isdisjoint(_links(persona)), "the replay did not have them"
+    assert f"only the replaced file holds {len(memories)} memories and {len(links)} links" in _memory_rows_row(persona)
+    assert "cannot be told" not in _memory_rows_row(persona)
+    ((name, entry),) = _offers(persona).items()
+    assert entry["compared"] == "yes"
+    before = set(_ids(persona))
+    words = recovery.add_back(persona, name)
+    assert set(_ids(persona)) - before == memories and links <= _links(persona)
+    assert words.startswith(f"{len(memories)} memories and {len(links)} links were added back")
+
+
+def _with_an_older_memories_file(persona: Path, mids: dict) -> None:
+    """An older ``memories.db`` put back by hand: it holds what was forgotten and merged away since."""
+    older = (persona / "memories.db").read_bytes()
+    _copy(persona)
+    _forget(persona, mids["second"])
+    _merge_away(persona, mids["old"], mids["third"])
+    _copy(persona)
+    for suffix in ("-wal", "-shm"):
+        (persona / f"memories.db{suffix}").unlink(missing_ok=True)
+    (persona / "memories.db").write_bytes(older)
+
+
+def _with_an_older_page(persona: Path, mids: dict) -> None:
+    """A lost write brings the memories' table page back to before the deletions."""
+    path = persona / "memories.db"
+    _sql(path, "PRAGMA wal_checkpoint(TRUNCATE)")
+    root = _sql(path, "SELECT rootpage FROM sqlite_master WHERE name = 'memories'")[0][0]
+    size = _sql(path, "PRAGMA page_size")[0][0]
+    page = path.read_bytes()[(root - 1) * size : root * size]
+    _copy(persona)
+    _forget(persona, mids["second"])
+    _merge_away(persona, mids["old"], mids["third"])
+    _sql(path, "PRAGMA wal_checkpoint(TRUNCATE)")
+    data = bytearray(path.read_bytes())
+    data[(root - 1) * size : root * size] = page
+    path.write_bytes(data)
+
+
+def _with_ordinary_deletions(persona: Path, mids: dict) -> None:
+    _link(persona, mids["old"], mids["third"])
+    _copy(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.decay_all(0.1)  # one row of the log for every link (B64)
+        links.garbage_collect(0.15)
+    _forget(persona, mids["second"])
+    _merge_away(persona, mids["old"], mids["third"])
+    _zero_a_table_page(persona / "memories.db", "cluster_centroids")
+
+
+def _with_a_changed_id(persona: Path, mids: dict) -> None:
+    _copy(persona)
+    _sql(persona / "memories.db", f"UPDATE memories SET id = 'changed by the fault' WHERE id = '{mids['second']}'")
+    _zero_a_table_page(persona / "memories.db", "cluster_centroids")
+
+
+def _with_an_older_links_file(persona: Path, mids: dict) -> None:
+    """An older ``hebbian.db`` put back by hand shows a link that has weakened away since: links are not counted."""
+    _link(persona, mids["second"], mids["third"])
+    _sql(persona / "hebbian.db", "PRAGMA wal_checkpoint(TRUNCATE)")
+    older = (persona / "hebbian.db").read_bytes()
+    _copy(persona)
+    with closing(HebbianMatrix(persona / "hebbian.db")) as links:
+        links.decay_all(1.0)
+        assert links.garbage_collect(0.01)
+    _copy(persona)
+    for suffix in ("-wal", "-shm"):
+        (persona / f"hebbian.db{suffix}").unlink(missing_ok=True)
+    (persona / "hebbian.db").write_bytes(older)
+
+
+@pytest.mark.parametrize(
+    ("life", "sure"),
+    [
+        (_with_an_older_memories_file, False),  # its counter is behind: it cannot be told apart from a cut -wal
+        (_with_an_older_page, True),
+        (_with_ordinary_deletions, True),
+        (_with_a_changed_id, True),
+        (_with_an_older_links_file, False),
+    ],
+)
+def test_a_healthy_life_is_offered_nothing(persona, starts, _no_real_stop, life, sure):
+    mids = {content: _new(persona, content) for content in ("old", "second", "third")}
+    _link(persona, mids["old"], mids["second"])
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.get(mids["second"])  # recalled; "third" never is
+    life(persona, mids)
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert _note(persona) is None and not _offers(persona)
+    row = _memory_rows_row(persona)
+    assert ("only the replaced file holds 0 memories and 0 links" in row) is sure
+    assert ("cannot be told" in row) is not sure
+
+
+def test_a_cut_write_ahead_log_is_not_counted_as_nothing(persona, starts, _no_real_stop):
+    """The ``-wal`` holds a write made after the copy and its header is damaged: SQLite drops it without a word."""
+    _remember(persona, "old")
+    _copy(persona)
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new(content="in the wal", memory_type="event", domain="d"))
+        main = (persona / "memories.db").read_bytes()
+        wal = (persona / "memories.db-wal").read_bytes()
+    (persona / "memories.db").write_bytes(main)
+    (persona / "memories.db-wal").write_bytes(bytes(32) + wal[32:])
+    (persona / "memories.db-shm").unlink(missing_ok=True)
+    _write_note(persona)
+
+    _repair(persona)
+
+    assert "in the wal" in _ids(persona), "the replay has it"
+    assert "it cannot be told whether unrecorded changes are lost with it" in _memory_rows_row(persona)
+    assert not _offers(persona)
+
+
+def _page_of_zeros(persona: Path, monkeypatch) -> None:
+    _zero_a_table_page(persona / "memories.db")
+
+
+def _cannot_be_opened(persona: Path, monkeypatch) -> None:
+    _damage(persona / "memories.db")
+
+
+def _comparison_raises(persona: Path, monkeypatch) -> None:
+    def fail(*args, **kwargs):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(recovery, "read_source_memories", fail)
+    _zero_a_table_page(persona / "memories.db", "cluster_centroids")
+
+
+def _already_begun(persona: Path, monkeypatch) -> None:
+    """A repair process that was killed after it had begun: what lies in place can be its own copy."""
+    _zero_a_table_page(persona / "memories.db", "cluster_centroids")
+    _write_note(persona)
+    damage_note.set_begun(persona, PAIR)
+
+
+@pytest.mark.parametrize("damage", [_page_of_zeros, _cannot_be_opened, _comparison_raises, _already_begun])
+def test_a_comparison_that_tells_nothing_says_so_and_the_repair_ends(persona, starts, _no_real_stop, monkeypatch, damage):
+    _remember(persona, "old")
+    expected = _copy(persona)
+    damage(persona, monkeypatch)
+    if _note(persona) is None:
+        _write_note(persona)
+
+    _repair(persona)
+
+    assert _note(persona) is None and len(starts) == 1 and _state(persona) == expected
+    row = _memory_rows_row(persona)
+    assert "it cannot be told whether unrecorded changes are lost with it" in row and "replaced file holds" not in row
+    assert not _offers(persona)
+
+
+_EARLIER, _AT, _LATER = "2026-01-01T00:00:00+00:00", "2026-02-01T00:00:00+00:00", "2026-03-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("accessed", "lines", "deleted"),
+    [
+        (_EARLIER, [("forgotten", _AT)], True),
+        (_EARLIER, [("dedup_sweep", _AT)], True),
+        (_LATER, [("forgotten", _AT), ("dedup_sweep", _AT)], False),
+        (None, [("forgotten", _AT)], True),
+        ("", [("dedup_sweep", _AT)], True),
+        ("2026-01-01T00:00:00", [("forgotten", _AT)], True),  # no time zone
+        ("no date", [("forgotten", _AT)], False),
+        (7, [("forgotten", _AT)], False),
+        (_EARLIER, [("forgotten", "no date")], False),
+        (None, [("forgotten", None)], False),
+        (_EARLIER, [("merged_at_the_gate", _AT)], False),
+        (_EARLIER, [], False),
+        (_EARLIER, [("unreadable", _AT)], False),
+    ],
+)
+def test_what_counts_as_deleted(persona, accessed, lines, deleted):
+    for kind, when in lines:
+        if kind in ("forgotten", "unreadable"):
+            line = {"memory_id": "m", "forgotten_at_iso": when}
+            path = persona / graveyard.GRAVEYARD_FILENAME
+        else:
+            line = {"reason": kind, "archived_at": when, "target": {"id": "m"}}
+            path = persona / "consolidation_archive.jsonl"
+        if kind == "unreadable":
+            path.mkdir()  # a folder where the list belongs: it counts as empty
+        else:
+            with path.open("a", encoding="utf-8") as out:
+                out.write(json.dumps(line) + "\n")
+    plan = recovery.RestorePlan(missing={"m": None}, accessed={"m": accessed})
+
+    recovery._leave_out_deleted(persona, plan)
+
+    assert ("m" not in plan.missing) is deleted
+
+
+@pytest.mark.parametrize("comparing", [True, False], ids=["comparison", "add-back"])
+def test_the_comparison_gives_up_at_the_first_disk_fault(monkeypatch, comparing):
+    """A disk error is not met again row by row (B65); the add-back reads on as before."""
+    told: list = []
+
+    def rows(conn, table, on_fault, columns):
+        for _ in range(3):
+            fault = sqlite3.OperationalError("disk I/O error")
+            fault.sqlite_errorcode = sqlite3.SQLITE_IOERR
+            told.append(fault)
+            on_fault(fault)
+        return iter(())
+
+    monkeypatch.setattr(source_reader, "readable_rows", rows)
+    unread: list[str] = []
+    if comparing:
+        with pytest.raises(sqlite3.OperationalError):
+            source_reader._readable_rows(None, "memories", "*", unread, comparing)
+    else:
+        source_reader._readable_rows(None, "memories", "*", unread, comparing)
+    assert (len(told), len(unread)) == ((1, 0) if comparing else (3, 3))
 
 
 def _state_of_copies(persona: Path) -> dict:

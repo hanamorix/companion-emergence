@@ -17,12 +17,12 @@ Three families accumulate in the persona folder and nothing reaped them (the fir
 * ``damaged_files/<stamp>/`` — what a repair kept aside (#838, spec 5.1 to 5.3). One subfolder per
   repair event, dated by its NAME (the stamp), never by a file's modified time: a hard link, a ``copystat`` copy and a
   rename keep the damaged file's old time, so a modified-time rule would delete a file just set aside. A subfolder is
-  deleted whole when its date is more than ``MAX_AGE_DAYS`` before ``now``; a name that is not a stamp, or a stamp dated
+  deleted whole when its date is more than ``DAMAGED_FILES_MAX_AGE_DAYS`` before ``now``; a name that is not a stamp, or a stamp dated
   ahead of ``now``, is left alone and logged.
 
 * ``damaged_files/<queue file>.<stamp>`` — a queue file that could not be read (#838 2.3), waiting to be taken in. Dated by
   the stamp in its name in the same way; a ``.processing`` file and the ``.settled`` of the same stamp are one. Past
-  ``MAX_AGE_DAYS`` they are left while the entries file is there and every file of them reads, so that the next take-in gets
+  ``DAMAGED_FILES_MAX_AGE_DAYS`` they are left while the entries file is there and every file of them reads, so that the next take-in gets
   them; otherwise the entries are deleted first and the marks after, and a delete that fails stops there (entries without
   their marks would be worked on a second time). Marks alone are deleted (owner S159).
 
@@ -49,26 +49,14 @@ from brain import dev_constants
 from brain.health.report import report_io_fault
 from brain.health.unreadable import read_fault
 from brain.memory.judge_lora import champion_dir
-from brain.utils.damaged_files import queue_file_of
+from brain.utils.damaged_files import kept_until, queue_file_of
 from brain.utils.file_ops import delete_file, delete_tree, list_dir, stat_path
 from brain.utils.log_throttle import warn_throttled
-from brain.utils.time import lenient_utc, parse_filename_safe_timestamp
+from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
-# ponytail: one fixed shelf life; make it an ops tunable if anyone asks.
-MAX_AGE_DAYS = 14
 _PATTERNS = ("*.lock.stale-*", "*.corrupt-*")
-
-
-def kept_until(stamp: str, max_age_days: float = MAX_AGE_DAYS) -> datetime:
-    """The moment after which a set-aside entry dated ``stamp`` is deleted. ``ValueError`` when ``stamp`` is not a stamp, or
-    one so late that there is no such moment."""
-    made = parse_filename_safe_timestamp(stamp)
-    try:
-        return made + timedelta(days=max_age_days)
-    except OverflowError as exc:
-        raise ValueError(f"no date {max_age_days} days after {stamp!r}") from exc
 
 
 def _expired(entry: Path, stamp: str, now: datetime, max_age_days: float) -> bool:
@@ -168,13 +156,15 @@ def _sweep_damaged_files(persona_dir: Path, *, now: datetime, max_age_days: floa
 
 
 def sweep_stale_sidecars(
-    persona_dir: Path, *, now: datetime, max_age_days: float = MAX_AGE_DAYS
+    persona_dir: Path, *, now: datetime, max_age_days: float | None = None
 ) -> list[Path]:
     """Delete stale-lock archives and corruption quarantines older than
     ``max_age_days`` (by mtime), and from ``damaged_files/`` the stamp folders and unreadable queue files older than
     ``max_age_days`` (by their name's date). Returns the paths removed. Never raises."""
     if not persona_dir.is_dir():
         return []
+    if max_age_days is None:
+        max_age_days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
     cutoff = now.timestamp() - timedelta(days=max_age_days).total_seconds()
     removed: list[Path] = []
     for pattern in _PATTERNS:

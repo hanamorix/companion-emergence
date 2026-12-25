@@ -22,13 +22,14 @@ import errno
 import os
 import re
 import shutil
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from brain import dev_constants
 from brain.files.path_identity import is_within_authorized
 from brain.paths import get_home
 from brain.utils.file_ops import make_private, replace_file
-from brain.utils.time import parse_filename_safe_timestamp
+from brain.utils.time import parse_filename_safe_timestamp, to_local
 
 
 class KeepAside(enum.Enum):
@@ -75,6 +76,32 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
         except ValueError:
             pass
     return KeepAside.NONE if is_within_authorized(path, get_home()) else KeepAside.NOT_REPAIRED
+
+
+def kept_until(stamp: str, max_age_days: float | None = None) -> datetime:
+    """The moment after which a set-aside entry dated ``stamp`` is deleted (``max_age_days``: the usual shelf life unless
+    given). ``ValueError`` when ``stamp`` is not a stamp, or one so late that there is no such moment."""
+    made = parse_filename_safe_timestamp(stamp)
+    if max_age_days is None:
+        max_age_days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
+    try:
+        return made + timedelta(days=max_age_days)
+    except OverflowError as exc:
+        raise ValueError(f"no date {max_age_days} days after {stamp!r}") from exc
+
+
+def until_words(kept: Path | str) -> str:
+    """`` until <day>``, the local day on which what is kept at ``kept`` is deleted, for a text that says where it is (#838
+    6.5); empty when ``kept`` is not in a stamp folder of ``damaged_files/``."""
+    parts = Path(kept).parts
+    folder = dev_constants.DAMAGED_FILES_DIRNAME
+    for index in range(len(parts) - 2, -1, -1):
+        if parts[index] == folder:
+            try:
+                return f" until {to_local(kept_until(parts[index + 1])).date().isoformat()}"
+            except ValueError:
+                return ""
+    return ""
 
 
 #: The queue files that are set aside straight into ``damaged_files/`` (#838 2.3).

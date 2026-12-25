@@ -2,18 +2,22 @@
  * The notices about damaged files (#838 spec 6.5, 8.5), read from the persona folder every STATUS_POLL_MS; no request goes
  * to the bridge, which is off during a repair and cannot start on some unreadable files.
  *
- * - The database repair notice, while there is a damage note.
+ * - One line about the damage note, by the repair's state, while there is one; none while the database salvage's question
+ *   stands, which says it all.
  * - One question for all the files whose backups may be put in their place, with one yes or no for the list. A press leaves
  *   an answer file for the brain and closes the question; a "no" stays closed until the brain asks again. After a yes the
  *   bridge is started if there is none.
  * - The soul list, which has no backup to put back, with its own yes or no (#838 B73).
  * - The settings file's own question, with its own yes or no.
- * - Each offer (a salvage of voice.md, the memories to add back, a new link key), with its own yes or no.
+ * - Each offer (a salvage of voice.md or of a damaged database, the memories to add back, a new link key), with its own yes
+ *   or no. The database salvage's question stays after a "no".
  * - What a yes could not do, what a repair changed in the user's settings, and the chat model a start applied, each until
  *   the user closes it.
  *
- * Accepted edges (P4): when the repair process is killed with the window open, the damage note stays and so does its notice,
- * until the next start, command or opening of the window starts the repair again (spec 8.5, 8.7). A yes pressed while a
+ * Accepted edges (P4): when the repair process is killed with the window open, or could not be started, the damage note stays
+ * and so does its last line, until the next start, command or opening of the window starts the repair again (spec 8.5, 8.7);
+ * a salvage answered to a killed one reads as waiting to be taken until then. There is no line about damage when the note could
+ * not be written, or is gone already while the start of the app fails. A yes pressed while a
  * start is still running that then fails leaves its answer for the next start (Retry); the question stays closed until then.
  * When an answer cannot be written (a full disk, no permission) the pressed box stays and says so, with the reason, until a
  * press on it works or the box goes; a start after a yes that fails is only logged, and the answer waits for the next start.
@@ -127,12 +131,13 @@ export function DamageNotice({ persona, onYes }: Props) {
 
   const { damage, ask, offers, info, settings } = notices;
   if (!damage && ask.length === 0 && offers.length === 0 && info.length === 0 && !settings) return null;
+  const line = damage && damageNoticeMessage(damage, offers.some((offer) => offer.question === "salvage"));
   // The soul list has no backup: a yes to put backups back must not be a yes to start it anew (#838 B73).
   const restorable = ask.filter((file) => file !== SOUL_LIST_FILE);
   return (
     // Keyed by persona, so that another kindled gets new boxes.
     <div key={persona} style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "40vh", overflowY: "auto" }}>
-      {damage && <NoticeBox testId="damage-notice">{damageNoticeMessage(damage)}</NoticeBox>}
+      {line && <NoticeBox testId="damage-notice">{line}</NoticeBox>}
       {restorable.length > 0 && (
         <AnswerBox
           testId="damage-question"
