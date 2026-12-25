@@ -2835,6 +2835,10 @@ def _damaged(table: str, column: str, info: tuple[str, bool, int], value: object
         return value not in _MEMORY_STATES
     if value is None:
         return required or bool(key)
+    # SQLite keeps a fraction in a column declared INTEGER, and the app puts them there: ``recall_count`` is declared so in a
+    # memories.db first made before v0.0.42. Accepted edge (P4): a damaged fraction in any such column is not seen either.
+    if kind in ("INTEGER", "INT") and isinstance(value, float) and math.isfinite(value):
+        kind = "REAL"
     if kind in _KINDS and not isinstance(value, _KINDS[kind]):
         return True
     if isinstance(value, _NotUtf8) or (key and value == ""):

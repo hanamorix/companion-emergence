@@ -1349,6 +1349,30 @@ def test_a_faded_memory_keeps_its_full_text_beside_a_copy_from_before_the_fade(t
     assert (_row(out, "b")["state"], _row(out, "b")["content_snapshot"]) == ("fading", full)
 
 
+@pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
+@pytest.mark.parametrize("reading", READINGS)
+def test_a_count_in_an_older_integer_column_is_no_damage(tmp_path, monkeypatch, reading, copy):
+    """A file first made before v0.0.42 declares ``recall_count INTEGER``, and the app puts fractions there."""
+    _use(monkeypatch, reading)
+    path = _three(tmp_path)
+    _run(
+        path,
+        "PRAGMA writable_schema = ON",
+        "UPDATE sqlite_master SET sql = replace(sql, 'recall_count REAL', 'recall_count INTEGER') WHERE name = 'memories'",
+    )
+    _run(path, "UPDATE memories SET recall_count = CASE id WHEN 'a' THEN 8.1 WHEN 'b' THEN 0.1 ELSE 3.5 END")
+    if copy:
+        shutil.copy(path, sqlite_open.database_copy_path(path))
+    _run(path, "UPDATE memories SET recall_count = 9e999 WHERE id = 'c'")  # not finite: still damage
+    _bad_index(path, "idx_memories_domain")
+
+    out, tally = _salvaged(path, tmp_path)
+
+    counts = _query(out, "SELECT recall_count FROM memories ORDER BY id")
+    assert counts == [(8.1,), (0.1,), (3.5 if copy else 0,)]
+    assert (len(tally.replaced), len(tally.left_out)) == (1, 0)
+
+
 def test_a_vector_whose_model_is_lost_is_made_anew(tmp_path):
     path = _three(tmp_path)
     _spoil(path, "memories", "UPDATE memories SET embedding_model_id = ? WHERE id = 'b'", (b"x",))
