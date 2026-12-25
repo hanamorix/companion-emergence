@@ -91,6 +91,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from brain import dev_constants
 from brain.bridge import daemon, shutdown, state_file, stop_everything
@@ -103,7 +104,7 @@ from brain.health.unreadable import database_is_held
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
-from brain.utils.atomic_write import fsync_dir
+from brain.utils.atomic_write import copy_synced, fsync_dir
 from brain.utils.damaged_files import (
     KeepAside,
     folder_date,
@@ -130,8 +131,10 @@ from brain.utils.sqlite_open import (
     OpenProfile,
     ReplayImpossibleError,
     RowTally,
+    Unconfirmed,
     _change_log_path,
     check_database_file,
+    choose_unconfirmed,
     copy_database,
     database_copy_path,
     database_file_state,
@@ -147,6 +150,7 @@ from brain.utils.sqlite_open import (
     move_database_aside,
     open_copy_source,
     open_store_connection,
+    put_unconfirmed,
     readable_counter,
     remove_database_files,
     replay_change_log,
@@ -838,7 +842,8 @@ def _salvage(
     sleep: Callable[[float], None],
     aside: _KeptAside,
 ) -> tuple[list[str], list[str]] | None:
-    """Rebuild what can be read of ``groups`` in temp files, ask the user, and on a yes swap them in. Returns the databases
+    """Rebuild what can be read of ``groups`` in temp files, ask the user, and on a yes swap them in; rows that no index
+    confirms as memories or links are asked about in a second question (#838 B87Q). Returns the databases
     nothing can be read of and what is said of their readings (SQLite's program did not finish); None when the note went away
     while the user was asked. Nothing of a database changes before the yes. A repair killed here starts over: the temp folder
     is made anew.
@@ -852,6 +857,7 @@ def _salvage(
         unreadable: list[str] = []
         unfinished: list[str] = []  # of every reading, for the question
         of_the_unreadable: list[str] = []
+        second: tuple[str, bool, dict[str, Path], _WithOffered] | None = None  # of the pair (#838 B87Q)
         for group in groups:
             databases = [persona_dir / name for name in group]
             pair = group == list(PAIR_DATABASES)
@@ -867,10 +873,11 @@ def _salvage(
             said: list[str] = []
             lost: list[str] = []
             stopped: list[str] = []
+            offered: dict[str, tuple[Path, list[Unconfirmed]]] = {}
             for name, db in zip(group, databases, strict=True):
                 workdir = work / name  # a folder per database: two can share a file name
                 beside = aside.read_beside(db)
-                temp, words = _read_member(persona_dir, name, workdir, stopped, beside)
+                temp, words = _read_member(persona_dir, name, workdir, stopped, beside, offered)
                 if temp is not None:
                     found[name] = temp
                 elif name == PAIR_DATABASES[1] and (
@@ -883,6 +890,17 @@ def _salvage(
                     lost.append(name)
                 said += words
             unfinished += stopped
+            more = None
+            if offered and not lost:  # only the pair's databases have rows that are offered
+                more = _with_unconfirmed(persona_dir, found, offered)
+                memories = PAIR_DATABASES[0]
+                # a damaged file that counted only for its offered rows gives nothing when all of those are left out
+                if (
+                    memories in offered
+                    and offered[memories][0] == found[memories]
+                    and not row_counts(more.found[memories])["memories"]
+                ):
+                    lost.append(memories)
             if lost:
                 unreadable += lost
                 of_the_unreadable += stopped
@@ -894,13 +912,25 @@ def _salvage(
             if pair and PAIR_DATABASES[1] in found:
                 keep_existing_links(*(found[name] for name in group))
                 check_database_file(found[PAIR_DATABASES[1]], caller="salvage")
+            if more is not None and more.memories + more.links:
+                said.append(  # wording: owner, end of build
+                    f"After a yes you are asked about {more.memories + more.links} more rows that look like memories or links."
+                )
+                second = (*_second_question(found, more), found, more)
             ready.append((group, found, said))
         if not ready:
             return unreadable, of_the_unreadable
         asked = [name for _, found, _ in ready for name in found]
         words = _findings(persona_dir, ready, unreadable, unfinished, in_the_way)
-        if not _ask_to_salvage(persona_dir, asked, words, sleep):
+        if _ask_to_salvage(persona_dir, asked, words, sleep) is None:
             return None
+        if second is not None:
+            words, no_goes_on, found, more = second
+            answer = _ask_to_salvage(persona_dir, list(PAIR_DATABASES), words, sleep, no_goes_on=no_goes_on)
+            if answer is None:
+                return None
+            if answer == "yes":
+                found.update(more.found)
         # The kept files are dated from the swap, not from the start of a repair that may have waited for days: the 14 days
         # they are kept (spec 5.3) go by the folder's name.
         stamp = _filename_safe_timestamp(datetime.now(UTC))
@@ -919,6 +949,67 @@ def _salvage(
             logger.warning("salvage: could not remove %s (%s)", work, exc)
 
 
+class _WithOffered(NamedTuple):
+    """What a yes to the second question puts in place (#838 B87Q)."""
+
+    found: dict[str, Path]  # the databases with the offered rows in
+    memories: int  # that the offer adds
+    links: int
+    confirmed_links: int  # that need no offer and stay with the offered memories in
+
+
+def _with_unconfirmed(
+    persona_dir: Path, found: dict[str, Path], offered: dict[str, tuple[Path, list[Unconfirmed]]]
+) -> _WithOffered:
+    """Make beside the pair ``found``, whose links are not yet held to its memories, what a yes to the offered rows gives.
+    ``offered``: by database, the file that SQLite's program's reading made and its rows that can be offered. Forgotten and
+    merged memories are left out, and links go in only between memories that are there."""
+    memories, hebbian = PAIR_DATABASES
+    made = {name: temp.with_name("offered") for name, temp in found.items()}
+    for name, temp in found.items():
+        copy_synced(temp, made[name])
+    added = -row_counts(made[memories])["memories"]
+    if memories in offered:
+        source, rows = offered[memories]
+        chosen = choose_unconfirmed(rows, made[memories], "memories")
+        kept = recovery.not_deleted(persona_dir, [copies[0].row for copies in chosen], made[memories])
+        chosen = [copies for copies in chosen if copies[0].row["id"] in kept]
+        put_unconfirmed(source, chosen, made[memories], "memories", made_from=source == found[memories])
+    added += row_counts(made[memories])["memories"]
+    confirmed = links = 0
+    if hebbian in found:
+        keep_existing_links(made[memories], made[hebbian])
+        confirmed = row_counts(made[hebbian]).get("hebbian_edges", 0)
+        if hebbian in offered:
+            source, rows = offered[hebbian]
+            chosen = choose_unconfirmed(rows, made[hebbian], "hebbian_edges")
+            put_unconfirmed(source, chosen, made[hebbian], "hebbian_edges", made_from=source == found[hebbian])
+            keep_existing_links(made[memories], made[hebbian])
+        links = row_counts(made[hebbian]).get("hebbian_edges", 0) - confirmed
+    for temp in made.values():
+        check_database_file(temp, caller="salvage")
+    return _WithOffered(made, added, links, confirmed)
+
+
+def _second_question(found: dict[str, Path], more: _WithOffered) -> tuple[str, bool]:
+    """The words of the second question, and whether its no goes on: not when no memory would go in without the offered rows.
+    ``found`` is what a no puts in place."""
+    memories, hebbian = PAIR_DATABASES
+    goes_on = bool(row_counts(found[memories])["memories"])
+    cut = more.confirmed_links - (row_counts(found[hebbian]).get("hebbian_edges", 0) if hebbian in found else 0)
+    no = (  # wording: owner, end of build
+        f"No leaves them out, with {cut} links that belong to them, and the repair goes on."
+        if goes_on
+        else "No changes nothing: the app stays stopped and this question stays here."
+    )
+    words = (  # wording: owner, end of build
+        f"{more.memories} rows in the damaged file look like memories, {more.links} like links. The app cannot confirm "
+        "them. Some may be ones that were forgotten or deleted on purpose, or old copies, and the app cannot tell them apart. "
+        f"Put them back? Yes puts them back. {no}"
+    )
+    return words, goes_on
+
+
 def _check_room(persona_dir: Path, databases: list[Path]) -> None:
     """``OSError`` unless there is room to read every file of ``databases`` and their copies: each keeps its result, and one
     reading at a time has its working files besides (``dev_constants.SALVAGE_FILES_AT_ONCE``)."""
@@ -931,15 +1022,24 @@ def _check_room(persona_dir: Path, databases: list[Path]) -> None:
         for db in databases
         for source in (db, database_copy_path(db))
     ]
-    if shutil.disk_usage(persona_dir).free < sum(sizes) + (dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
+    if [db.name for db in databases] == list(PAIR_DATABASES):
+        sizes += sizes[::2]  # what a yes to the second question puts in place is made beside the first result (B87Q)
+    if shutil.disk_usage(persona_dir).free < sum(sizes) +(dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
         raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
 
 
 def _read_member(
-    persona_dir: Path, name: str, workdir: Path, stopped: list[str], beside: Path | None
+    persona_dir: Path,
+    name: str,
+    workdir: Path,
+    stopped: list[str],
+    beside: Path | None,
+    offered: dict[str, tuple[Path, list[Unconfirmed]]],
 ) -> tuple[Path | None, list[str]]:
     """What can be read of one database, as a temp file (None when nothing can), and the question's sentences about it.
-    ``stopped`` gets one sentence for each reading in which SQLite's program did not finish (build answer B58). Its
+    ``stopped`` gets one sentence for each reading in which SQLite's program did not finish (build answer B58), ``offered``
+    the database's reading and its rows that can be offered, when there are any (B87Q); a memories database of which only
+    those could be read gives way to its copy. Its
     hourly copy, verified or not, is read too wherever there is one: it is offered when nothing can be read of the database
     itself (spec 8.11; build answers B14, B53), and else named, because a yes keeps it aside and the next hourly copying would
     have written over it. The two are not compared: more rows do not mean the better file.
@@ -951,9 +1051,12 @@ def _read_member(
     needs = "memories" if name == PAIR_DATABASES[0] else None
     temp, in_part, words = None, [], []
     tally, of_copy_tally = RowTally.new(), RowTally.new()  # of the reading that is offered, and of the copy's
+    rows: list[Unconfirmed] = []
     if database_file_state(db) is DatabaseFile.PRESENT:
         make_dirs(workdir / "live")
-        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally, beside)
+        temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally, beside, rows)
+    if rows:
+        offered[name] = (temp, rows)
     if stat_path(copy) is not None:
         make_dirs(workdir / "copy")
         copy_in_part: list[str] = []
@@ -961,6 +1064,8 @@ def _read_member(
             copy, workdir / "copy", f"the hourly copy of {name}", needs, copy_in_part, stopped, of_copy_tally
         )
         made = _copy_time(persona_dir, name, of_copy)
+        if rows and needs and of_copy is not None and not row_counts(temp).get(needs):
+            temp = None  # nothing of it is confirmed: the copy is the base, and the rows are asked about beside it
         if temp is None and of_copy is not None:
             temp, in_part, tally = of_copy, copy_in_part, of_copy_tally
             words.append(  # wording: owner, end of build
@@ -990,10 +1095,13 @@ def _salvage_one(
     stopped: list[str],
     tally: RowTally,
     beside: Path | None = None,
+    offer: list[Unconfirmed] | None = None,
 ) -> Path | None:
     """`salvage_database`, with the sentence about a program that did not finish reading ``what``."""
     why: list[str] = []
-    temp = salvage_database(source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally, beside=beside)
+    temp = salvage_database(
+        source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally, beside=beside, offer=offer
+    )
     stopped.extend(  # wording: owner, end of build
         f"SQLite's recovery program did not finish reading {what} ({reason}), so the damaged file may hold more than was read."
         for reason in why
@@ -1062,9 +1170,12 @@ def _salvage_answers(persona_dir: Path) -> list[tuple[Path, str]]:
     ]
 
 
-def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Callable[[float], None]) -> bool:
-    """Ask the question and wait for a yes; False when the note went away. A "no" is taken and the question stays: there is
-    no other state, and nothing tries again by a timer (spec 8.11 step 5)."""
+def _ask_to_salvage(
+    persona_dir: Path, names: list[str], words: str, sleep: Callable[[float], None], *, no_goes_on: bool = False
+) -> str | None:
+    """Ask the question and wait for the answer, "yes" or, with ``no_goes_on`` (the second question, #838 B87Q), "no"; None
+    when the note went away. Any other "no" is taken and the question stays: there is no other state, and nothing tries again
+    by a timer (spec 8.11 step 5)."""
     new = damage_note.noted_field(persona_dir, "words") != words
     damage_note.ask_salvage(persona_dir, words)
     if new:  # an answer that waits from before was given to other words; one given to these words is carried out
@@ -1074,17 +1185,18 @@ def _ask_to_salvage(persona_dir: Path, names: list[str], words: str, sleep: Call
             _report(persona_dir, name, "salvage_offered", words)
     while _note_there(persona_dir, if_unseen=True):
         answers = _salvage_answers(persona_dir)
-        if answers and answers[-1][1] == "yes":  # the last press counts
-            for name in names:
+        answer = answers[-1][1] if answers else None  # the last press counts
+        if answer == "yes" or (answer == "no" and no_goes_on):
+            for name in names if answer == "yes" else ():
                 detail = "the user agreed to the salvage"  # wording: owner, end of build
                 _report(persona_dir, name, "salvage_agreed", detail)
             damage_note.set_state(persona_dir, "restoring")  # the answer is taken (spec 8.5)
-            return True
+            return answer
         for path, _ in answers:
             logger.warning("the user did not agree to the salvage of %s; it can still be agreed to", persona_dir.name)
             delete_file(path)
         sleep(shutdown.POLL_S)
-    return False
+    return None
 
 
 def _swap_salvaged(

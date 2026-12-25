@@ -2251,3 +2251,119 @@ def test_the_list_of_free_pages_takes_in_the_wal_and_is_checked(tmp_path):
     assert len(sqlite_open._free_pages(kept)) == count > 0
     sqlite_open.write_bytes_at(kept, 39, bytes([count + 1]))  # the header's count of free pages
     assert sqlite_open._free_pages(kept) is None
+
+
+# ---- memories and links that nothing confirms (#881 step 73, build answer B87Q) ----------------------------------------------
+
+
+@_HAS_PROGRAM
+@pytest.mark.parametrize(
+    ("confirmed", "copy", "answer"),
+    [(True, False, "no"), (True, False, "yes"), (False, False, "yes"), (False, True, "no"), (False, True, "yes")],
+    ids=["some-no", "some-yes", "none-yes", "copy-no", "copy-yes"],
+)
+def test_unconfirmed_rows_are_asked_about_in_a_second_question(
+    persona, starts, _no_real_stop, monkeypatch, confirmed, copy, answer
+):
+    _use(monkeypatch, "program")
+    path = _many(persona)
+    every = {("a", "b"), ("a", "m80"), ("a", "m50")}  # the links
+    with closing(HebbianMatrix(persona / "hebbian.db")) as matrix:
+        for one, other in every:
+            matrix.strengthen(one, other, delta=0.5)
+    forgotten = {"memory_id": "m50", "forgotten_at_iso": "2026-03-01T00:00:00+00:00"}
+    (persona / "forgotten_memories.jsonl").write_text(json.dumps(forgotten) + "\n", encoding="utf-8")
+    _new_process()
+    _run(path, "UPDATE memories SET content = '' WHERE id = 'm90'")
+    ids = "SELECT id FROM memories"
+    before = {i for (i,) in _query(path, ids)}
+    if copy:  # that the restore cannot use: there is no record of the pair
+        _copies(persona)
+        (persona / dev_constants.DB_PAIR_RECORD_FILENAME).unlink()
+        _run(path, "UPDATE memories SET id = 'new', content = 'after the copy' WHERE id = 'm200'")
+    if confirmed:  # a deleted block: its rows stand on free pages, where no index lists them
+        _delete_a_block(path)
+        kept = {i for (i,) in _query(path, ids)}
+    else:  # the key index is damaged too
+        _zero(path, "sqlite_autoindex_memories_1")
+    _zero(path, "memories")
+    _write_note(persona)
+    seen: list[str] = []
+    steps = [
+        lambda: _press(persona, "yes", 1),
+        lambda: (seen.append(_note(persona)["words"]), _press(persona, "close", 2)),
+    ]
+    goes_on = confirmed or copy  # else no memory would go in without them
+    if not goes_on:
+        steps.append(lambda: _press(persona, "no", 3))  # which changes nothing: the next press still counts
+    steps.append(lambda: _press(persona, answer, 4))
+
+    db_repair.run_repair(persona, sleep=_user(*steps))
+
+    links_in = {tuple(sorted(row)) for row in _query(persona / "hebbian.db", "SELECT memory_a, memory_b FROM hebbian_edges")}
+    got = {i for (i,) in _query(persona / "memories.db", ids)}
+    assert "look like memories" in seen[0] and ("No changes nothing" in seen[0]) is (not goes_on)
+    assert _note(persona) is None and ("m50" in got) is copy, "the copy's own rows are not looked through"
+    assert len(_query(persona / "memories.db", "SELECT 1 FROM memories_fts")) == len(got)
+    if answer == "no":
+        assert got == (kept if confirmed else before)
+        assert links_in == ({("a", "b")} if confirmed else every)
+        assert not confirmed or "with 1 links" in seen[0]
+    else:
+        assert {"a", "m80", "m90"} <= got <= before | {"new"} and ("new" in got) is copy
+        assert links_in == (every if copy else every - {("a", "m50")})
+
+
+@pytest.mark.parametrize(
+    ("spoil", "offered"),
+    [(None, {1: False, 2: False}), ("free-list", {1: False, 2: False}), ("tables", {})],
+    ids=["sound", "free-list-damaged", "list-of-tables-fails"],
+)
+def test_only_rows_that_look_like_memories_are_offered(tmp_path, spoil, offered):
+    path = _three(tmp_path)
+    row = _row(path, "a")
+    del row["rowid"]
+    full = list(row.values())
+    older = full[: len(full) - len(sqlite_open._app_layouts("memories.db")[1]["memories"]) + 13]
+    values = [full, older, [None, *full[1:]], [*full[:6], "abc", *full[7:]], full[:12], [*full, "extra"]]
+    wide = len(full) + 1
+    recovered, out = tmp_path / "recovered", tmp_path / "out"
+    shutil.copyfile(path, out)
+    with closing(sqlite3.connect(recovered)) as conn, conn:
+        conn.execute(f"CREATE TABLE lost_and_found(rootpgno, pgno, nfield, id, {', '.join(f'c{n}' for n in range(wide))})")
+        for number, found in enumerate(values, 1):
+            marks = ", ".join("?" * (4 + wide))
+            padded = [*found, *[None] * (wide - len(found))]
+            conn.execute(f"INSERT INTO lost_and_found VALUES ({marks})", (0, 2, len(found), 50 + number, *padded))
+    expected = sqlite_open._expected_layout(path)
+    if spoil == "tables":
+        expected = ({**expected[0], "gone": {}}, expected[1])
+    if spoil == "free-list":
+        sqlite_open.write_bytes_at(path, 39, b"\x09")
+    offer: list = []
+
+    with closing(sqlite3.connect(recovered)) as src, closing(sqlite3.connect(out)) as dst:
+        with closing(sqlite3.connect(path)) as first:
+            hourly, tally = sqlite_open.CopyRows(tmp_path / "no-copy"), sqlite_open.RowTally.new()
+            sqlite_open._place_listed(src, dst, first, ["memories"], expected, hourly=hourly, tally=tally, offer=offer)
+
+    assert {found.number: found.freed for found in offer} == offered
+
+
+def test_of_differing_rows_the_one_off_a_free_page_is_offered(tmp_path):
+    path = _three(tmp_path)
+
+    def found(number: int, ident: str, text: str, freed: bool = False) -> sqlite_open.Unconfirmed:
+        row = {"id": ident, "content": text, "rowid": number}
+        return sqlite_open.Unconfirmed("lost_and_found", number, "memories", row, freed)
+
+    offer = [
+        *[found(1, "copies", "same"), found(2, "copies", "same")],
+        *[found(3, "old", "before", freed=True), found(4, "old", "now")],
+        *[found(5, "undecided", "one"), found(6, "undecided", "two")],
+        found(7, "a", "held already"),
+    ]
+
+    chosen = sqlite_open.choose_unconfirmed(offer, path, "memories")
+
+    assert [[one.number for one in copies] for copies in chosen] == [[1, 2], [4]]

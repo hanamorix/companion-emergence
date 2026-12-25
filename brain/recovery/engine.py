@@ -23,7 +23,7 @@ from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore, _coerce_utc
 from brain.recovery.report import RecoveryReport
-from brain.recovery.source_reader import read_source_edges, read_source_memories
+from brain.recovery.source_reader import _memory_of, read_source_edges, read_source_memories
 from brain.utils.damaged_files import UNTIL_DAY_PATTERN, kept_until, until_day, until_words
 from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
@@ -157,6 +157,23 @@ def _finished_rows(path: Path, query: str) -> list[sqlite3.Row]:
         conn.row_factory = sqlite3.Row
         conn.text_factory = decoded_text
         return conn.execute(query).fetchall()
+
+
+def not_deleted(persona_dir: Path, rows: list[dict], base: Path) -> set[str]:
+    """The ids of the memory ``rows`` that neither of the add-back's two checks leaves out of the database ``base``: forgotten or
+    merged by the app's lists (`_leave_out_deleted`), or held under another id (`_leave_out_twins`). For the rows the salvage
+    asks about (#838 B87Q)."""
+    plan = RestorePlan()
+    for row in rows:
+        # that reader takes no memory with an empty text, which a row may have: its own text is put back for the checks
+        memory = _memory_of({**row, "content": row["content"] or "-"})
+        if memory is not None:
+            memory.content = row["content"]
+            plan.missing[memory.id] = memory
+            plan.accessed[memory.id] = row.get("last_accessed_at")
+    _leave_out_deleted(persona_dir, plan)
+    _leave_out_twins(plan, _finished_rows(base, "SELECT created_at, content FROM memories"))
+    return set(plan.missing)
 
 
 def _leave_out_twins(plan: RestorePlan, rows: list[sqlite3.Row], tally: RowTally | None = None) -> None:
