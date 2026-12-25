@@ -793,7 +793,9 @@ def sync_file(*, startup_copy: bool = False) -> None:
                 _copy_at_startup(path, res, registry)
             if res.outcome not in ("damaged", "io"):
                 fresh = res.outcome != "ok"
-                if fresh and not registry:
+                # A link whose target is gone is left as it is and the defaults are used (B75). The folds of old settings
+                # (``tunables_migration``, ``model_migration``) do write over it: they carry settings the user made.
+                if fresh and (not registry or question_notice.link_gone(path, None)):
                     return
                 doc = _fresh_document() if fresh else toml_io.TomlDocument.from_bytes(res.raw, path)
                 expected = {} if fresh else dict(doc.values())

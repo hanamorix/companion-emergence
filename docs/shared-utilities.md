@@ -72,6 +72,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `make_private` | brain/utils/file_ops.py | Best-effort owner-only mode (0o600) for a file that holds a secret; never raises; no effect on who may read it on Windows. |
 | `delete_tree` | brain/utils/file_ops.py:121 | Delete a folder and its content with the retry; a missing folder is not an error; a file or a symbolic link is refused, never followed. |
 | `is_link` | brain/utils/file_ops.py | Whether a path is itself a symbolic link (`stat_path` follows links). |
+| `is_dangling_link` | brain/utils/file_ops.py | Whether a path is a symbolic link whose target is gone; nothing is written there just because a read found nothing (#838 B75). |
 | `make_dirs` | brain/utils/file_ops.py | Make a folder and its missing parents if it is not there; a file in the way raises. |
 | `is_writable` | brain/utils/file_ops.py | Whether this process may write a path (True when it is not there); for a caller that must know before SQLite opens a file read-only. |
 | `list_dir` | brain/utils/file_ops.py:131 | The sorted names of the entries in a folder; a missing folder is `[]` and is not created. |
@@ -92,6 +93,9 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `queue_file_of` | brain/utils/damaged_files.py | The one reading of a set-aside queue file's name (`<name>.<stamp>[-n]`): `(queue file name, date)` or None; the take-ins and the clean-up use it. |
 | `link_aside` | brain/utils/damaged_files.py | The one linker into `damaged_files/<stamp>/`: keeps a file's bytes by a hard link (a copy with times and mode where links are unsupported) WITHOUT moving it, so the live path is never absent; a taken name gets `-<n>`; `FileNotFoundError` for a vanished file. |
 | `relative_to_persona` | brain/utils/damaged_files.py | A file's path relative to the persona folder (both resolved): the kept-aside path is built from it and report rows name a file by it (build answer B5 Q4). |
+| `stamp_folders` | brain/utils/damaged_files.py | The dated folders of `damaged_files/` with their dates; queue files are not among them. |
+| `kept_until` | brain/utils/damaged_files.py | The day a set-aside entry is deleted; with `folder=` the later of the name's date and the stamp folder's own (`folder_date`), which a database repair moves forward (build answer B66). |
+| `database_is_held` | brain/health/unreadable.py | Whether a fault met on a database says that another program holds it, also where Windows gives a held file as "cannot open". |
 
 ### `brain/health/blob_repair.py`
 

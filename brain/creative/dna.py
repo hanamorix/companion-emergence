@@ -19,6 +19,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from brain.health import question_notice
 from brain.health.adaptive import compute_treatment
 from brain.health.entries import Items, Parts, Value
 from brain.health.json_io import Recovery, read_json, read_json_result, write_json
@@ -110,7 +111,8 @@ def load_creative_dna(persona_dir: Path) -> dict[str, Any]:
         # Seed the persona dir with the default. Never bypass the heal
         # for live usage — but on first-creation it's a clean copy.
         default = _default_factory()
-        save_creative_dna(persona_dir, default)
+        if not question_notice.link_gone(path, persona_dir):  # B75: in memory only at a link whose target is gone
+            save_creative_dna(persona_dir, default)
         return default
 
     _res = read_json_result(

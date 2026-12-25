@@ -70,7 +70,7 @@ from brain.emotion import vocab_heal_marker
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
-from brain.health.backup_zip import read_member
+from brain.health.backup_zip import held_or_full, read_member
 from brain.health.blob_repair import name_sha
 from brain.health.integrity_retry import DATABASE_FAULTS, TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
 from brain.health.json_io import (
@@ -90,6 +90,7 @@ from brain.utils.damaged_files import link_aside, move_aside, queue_file_of, rel
 from brain.utils.file_lock import file_lock, locked_within
 from brain.utils.file_ops import (
     delete_file,
+    is_dangling_link,
     is_link,
     list_dir,
     open_read,
@@ -372,7 +373,8 @@ OFFERS = {
 
 
 def _look_at_offers(persona_dir: Path) -> None:
-    """Drop each offer whose problem is gone and bring the others' words up to date.
+    """Drop each offer whose problem is gone and bring the others' words up to date; the same for the notice about a link whose
+    target is gone.
 
     Accepted edge (#838 B73, P4): an entry of a question that this code does not know (only an unreleased build of #838 wrote
     one) is left as it is. It asks nothing, and it keeps its file from being offered or listed until the notice is removed."""
@@ -382,6 +384,12 @@ def _look_at_offers(persona_dir: Path) -> None:
         logger.warning("the question notice of %s cannot be read (%s)", persona_dir, exc)
         return
     for name, entry in files.items():
+        if entry.get("question") == question_notice.LINKED:  # the notice about a link whose target is gone (B75)
+            path = (get_home() if name == tunables.FILE_NAME else persona_dir) / name
+            try:
+                question_notice.tell_while_linked(persona_dir, name, is_dangling_link(path))
+            except Exception:  # one notice must not stop the look; it stays for the next
+                logger.exception("%s could not be looked at", path)
         if entry.get("question") not in OFFERS:
             continue
         try:
@@ -521,6 +529,9 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             if name in data["files"]:
                 data["files"][name]["state"] = question_notice.NO
         data["info"] = [entry for entry in data["info"] if entry.get("file") not in closed]
+        for name in closed:  # the notice about a gone link stays closed until the next start, as after a "no"
+            if data["files"].get(name, {}).get("question") == question_notice.LINKED:
+                data["files"][name]["state"] = question_notice.NO
 
     question_notice.update(persona_dir, settle)
     for name in sorted(refused):
@@ -813,6 +824,23 @@ def read_fault(path: Path) -> OSError | None:
     except OSError as exc:
         return exc
     return None
+
+
+def database_is_held(path: Path, exc: BaseException) -> bool:
+    """Whether ``exc``, met on the database ``path``, says that another program holds it. Windows gives a held file to SQLite
+    as "cannot open" or a disk error, so for those the file is read plainly and asked about."""
+    if isinstance(exc, OSError):
+        return held_or_full(path, exc)
+    cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
+    if cause is None:
+        return False
+    if is_lock_error(cause):
+        return True
+    code = getattr(cause, "sqlite_errorcode", None)
+    if not isinstance(code, int) or code & 0xFF not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR):
+        return False
+    fault = read_fault(path)
+    return fault is not None and held_or_full(path, fault)
 
 
 def _report(persona_dir: Path, path: Path, exc: BaseException) -> None:
