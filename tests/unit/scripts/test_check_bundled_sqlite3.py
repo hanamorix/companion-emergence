@@ -40,3 +40,16 @@ def test_a_missing_program_and_one_that_fails_both_stop_the_check(monkeypatch, t
     monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
     with pytest.raises(SystemExit, match="no sqlite3 program beside"):
         check.main()
+
+
+def test_a_program_with_linenoise_in_it_needs_the_notice_beside_it(tmp_path):
+    program = tmp_path / "sqlite3"
+    program.write_bytes(b"\x00nothing else in here\x00")
+    check.check_notice(program)
+
+    program.write_bytes(b"\x00LINENOISE_COLS\x00")
+    with pytest.raises(SystemExit, match="linenoise"):
+        check.check_notice(program)
+
+    (tmp_path / "sqlite3-NOTICE.txt").write_bytes((_SCRIPT.parents[1] / "app" / "sqlite3-NOTICE.txt").read_bytes())
+    check.check_notice(program)

@@ -7,6 +7,7 @@ Run it with the built runtime's own Python, because the program is looked up bes
 
 A small made-up database is damaged in four ways. Each time `.recover` writes SQL, the same program loads that SQL into a new
 file, Python runs an integrity check on the file, and its rows are compared with the original's. Exits 1 on the first failure.
+It also fails when the program contains linenoise and linenoise's copyright notice is not beside it.
 Everything happens in a temporary folder.
 """
 
@@ -30,6 +31,7 @@ def make_database(path: Path) -> None:
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(f"PRAGMA page_size = {PAGE}")
         conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL)")
+        conn.execute("CREATE VIRTUAL TABLE notes_search USING fts5 (body)")  # memories.db has one: the program must know FTS5
         conn.execute("CREATE INDEX notes_by_name ON notes (name)")
         conn.executemany("INSERT INTO notes VALUES (?, ?, ?)", ((i, f"name {i * 7919 % ROWS:05d}", f"böse {i} " * 12) for i in range(1, ROWS + 1)))
 
@@ -56,6 +58,13 @@ def _run(program: Path, *args: str, stdin: bytes = b"") -> bytes:
     if done.returncode != 0:
         raise SystemExit(f"FAIL: {program.name} {' '.join(args)} exited {done.returncode}: {done.stderr.decode(errors='replace')[-500:]}")
     return done.stdout
+
+
+def check_notice(program: Path) -> None:
+    """linenoise's licence wants its copyright notice shipped with a program that contains it (sqlite.org's macOS one does)."""
+    notice = program.with_name("sqlite3-NOTICE.txt")
+    if b"linenoise" in program.read_bytes().lower() and not (notice.is_file() and "Salvatore Sanfilippo" in notice.read_text(encoding="utf-8")):
+        raise SystemExit(f"FAIL: {program.name} contains linenoise, but its copyright notice is not in {notice}")
 
 
 def check(program: Path) -> None:
@@ -85,6 +94,7 @@ def main() -> None:
     if program is None:
         raise SystemExit(f"FAIL: no sqlite3 program beside {sys.executable}")
     print("  program:", program)
+    check_notice(program)
     check(program)
 
 
