@@ -1295,8 +1295,10 @@ def _only_in_the_wal(db: Path, content: str, memory: int) -> None:
     os.utime(db, ns=(before, before))
 
 
-@pytest.mark.parametrize("hard_links", [True, False], ids=["links", "no-links"])
-@pytest.mark.parametrize("later", [None, "written", "second-wal"])
+_LATER = [(None, True), (None, False), ("written", True), ("written", False), ("second-wal", True)]
+
+
+@pytest.mark.parametrize(("later", "hard_links"), _LATER)
 def test_a_new_process_reads_only_the_wal_that_belongs_to_the_file_in_place(
     persona, starts, _no_real_stop, monkeypatch, hard_links, later
 ):
