@@ -1240,7 +1240,7 @@ def _dispatch(
         hebbian.set_edge_weight(cand.id, decision.target_id, ASSOC_WEIGHT)
     if hebbian is not None:
         try:
-            links.link(hebbian, cand.id, links.most_alike(store, hebbian, cand.id))
+            links.link(store, hebbian, cand.id,links.most_alike(store, hebbian, cand.id))
         except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted drain
             logger.warning("consolidation._dispatch: no links by meaning for promoted id=%s", cand.id, exc_info=True)
     # Last, after the row, its embedding and its edges: a promoted row without feelings is tagged (the row holds what `cand` holds).

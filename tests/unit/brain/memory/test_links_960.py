@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,6 +110,7 @@ def test_a_new_memory_is_linked_to_the_three_most_like_it(persona: _Persona) -> 
     near = [persona.holds(c) for c in ("a b c d", "a b c q", "a b c r")]
     [saved] = persona.saves("a b c d e")
     assert persona.links(saved) == dict.fromkeys(near, 0.5) and persona.links(far) == {}
+    assert {persona.store.get(m, bump=False).recall_count for m in [far, *near, saved]} == {0}, "looking is not recalling"
 
 
 def test_a_correction_keeps_its_strong_link(persona: _Persona) -> None:
@@ -117,10 +119,11 @@ def test_a_correction_keeps_its_strong_link(persona: _Persona) -> None:
     assert persona.links(saved) == {old: 5.0, other: 0.5}
 
 
-def test_no_link_to_a_memory_that_is_fading_or_a_loss_or_has_ten(persona: _Persona) -> None:
+def test_no_link_to_a_memory_that_is_fading_or_a_loss_or_from_a_peer_or_has_ten(persona: _Persona) -> None:
     fading, full, free = (persona.holds(c) for c in ("a b c d", "a b c e", "a b q r"))
     persona.store.fade(fading, summary="a b c d")
     persona.holds("a b c f", memory_type="grief_event")
+    persona.holds("a b c g", memory_type="kindled_peer")
     for i in range(10):
         persona.hebbian.strengthen(full, f"other{i}", 0.5)
     [saved] = persona.saves("a b c d e")
@@ -179,3 +182,30 @@ def test_a_dream_that_cannot_look_for_memories_is_still_dreamed(persona: _Person
     monkeypatch.setattr(links, "most_alike", broken)
     result = persona.dreamer().run_cycle(seed_id=seed)
     assert result.memory is not None and result.neighbours == []
+
+
+def test_a_dream_that_cannot_be_linked_is_logged_like_any_other(persona: _Persona, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without its line in the dream log the same dream would come back at every heartbeat."""
+    seed, alike = persona.holds("a b c d"), persona.holds("a b c e")
+
+    def locked(*_args: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(HebbianMatrix, "ensure_edge", locked)
+    result = persona.dreamer().run_cycle(seed_id=seed)
+    assert result.memory is not None and result.strengthened_edges == 0
+    assert alike in (persona.dir / "dreams.log.jsonl").read_text(encoding="utf-8")
+
+
+def test_a_memory_that_goes_while_she_dreams_is_not_linked(persona: _Persona, monkeypatch: pytest.MonkeyPatch) -> None:
+    seed, deleted, faded, kept = (persona.holds(c) for c in ("a b c d", "a b c e", "a b c f", "a b c g"))
+
+    def dreams(*_args: Any, **_kw: Any) -> str:
+        assert persona.links(seed) == {}, "a call that fails must leave no links"
+        persona.store.hard_delete(deleted)
+        persona.store.fade(faded, summary="a b")
+        return "DREAM: a b c"
+
+    monkeypatch.setattr(FakeProvider, "generate", dreams)
+    result = persona.dreamer().run_cycle(seed_id=seed)
+    assert persona.links(seed) == {kept: 0.5} and result.strengthened_edges == 1

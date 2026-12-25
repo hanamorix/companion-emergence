@@ -138,9 +138,13 @@ class DreamEngine:
             dream_text = raw_text if raw_text.startswith("DREAM:") else f"DREAM: {raw_text}"
 
             dream_memory = self._write_dream_memory(seed, neighbours, dream_text, eng=eng)
-            edges = self._strengthen_edges(seed, neighbours, self.strengthen_delta) + links.link(self.hebbian, seed.id, alike)
+            edges = self._strengthen_edges(seed, neighbours, self.strengthen_delta)
             self._log(seed, neighbours, dream_memory)
             self._emit_initiate_candidate(seed, neighbours, dream_memory)
+            try:  # after the log: a dream that isn't logged comes back at every heartbeat
+                edges += links.link(self.store, self.hebbian, seed.id, alike)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("dream could not link seed %s: %s", seed.id, exc)
 
             # The dream was dreamed, so the memories in its prompt were in front of her: one recall each (#587).
             # A dry run, a denied slot or a failed call returns or raises before here and ticks nothing. After

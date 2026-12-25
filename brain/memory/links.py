@@ -16,9 +16,13 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 
 
+# A dream about a loss must not weave in other memories, and what a peer said must not turn up in a dream as her own.
+_LEFT_ALONE = frozenset({"grief_event", "kindled_peer"})
+
+
 def _linkable(memory: Memory | None) -> bool:
-    """Active and not fading. A loss is left alone: a dream about it must not weave in other memories."""
-    return memory is not None and memory.active and memory.state == "active" and memory.memory_type != "grief_event"
+    """Active, not fading, and not of a type that is left alone."""
+    return memory is not None and memory.active and memory.state == "active" and memory.memory_type not in _LEFT_ALONE
 
 
 def most_alike(store: MemoryStore, hebbian: HebbianMatrix, memory_id: str) -> list[Memory]:
@@ -43,6 +47,11 @@ def most_alike(store: MemoryStore, hebbian: HebbianMatrix, memory_id: str) -> li
     return found
 
 
-def link(hebbian: HebbianMatrix, memory_id: str, others: Iterable[Memory]) -> int:
-    """Link `memory_id` to each of `others`; a link that exists keeps its weight. Returns how many are new."""
-    return sum(hebbian.ensure_edge(memory_id, other.id, ALIKE_LINK_WEIGHT) for other in others)
+def link(store: MemoryStore, hebbian: HebbianMatrix, memory_id: str, others: Iterable[Memory]) -> int:
+    """Link `memory_id` to each of `others` still there; a link that exists keeps its weight. Returns how many are new.
+
+    Read again here: a dream chose them before its model call, and a memory can fade or go while that runs."""
+    if not _linkable(store.get(memory_id, bump=False)):
+        return 0
+    present = [other.id for other in others if _linkable(store.get(other.id, bump=False))]
+    return sum(hebbian.ensure_edge(memory_id, other_id, ALIKE_LINK_WEIGHT) for other_id in present)
