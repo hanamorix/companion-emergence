@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import prompt_strings
-from brain.chat.voice import read_own_voice
+from brain.chat.voice import read_own_voice, read_sound_voice
 from brain.health.report import report_io_fault
 from brain.initiate.adaptive import detect_drift
 from brain.initiate.audit import (
@@ -179,11 +179,11 @@ def _process_one_candidate(
                     "voice-edit review: SoulStore read failed for %s",
                     candidate.candidate_id,
                 )
-            current_voice = read_own_voice(persona_dir)
+            current_voice = read_sound_voice(persona_dir)  # None: damaged, and the app is told so below
             decision_result = compose_decision_voice_edit(
                 provider,
                 proposal=proposal,
-                current_voice_template=current_voice,
+                current_voice_template=current_voice or "",
                 recent_voice_evolutions=recent_evolutions,
                 current_local_time=now,
                 companion_name=companion_name,
@@ -284,7 +284,7 @@ def _process_one_candidate(
         # A missing or malformed text is never guessed at: "" and None are what `why_not_applicable` refuses.
         old_text = without_blank_edges(old_text) if isinstance(old_text, str) else ""
         new_text = without_blank_edges(new_text) if isinstance(new_text, str) else None
-        old_text, new_text = whole_lines(old_text, new_text, diff_payload, current_voice)
+        old_text, new_text = whole_lines(old_text, new_text, diff_payload, current_voice or "")
 
     row = AuditRow(
         audit_id=audit_id,

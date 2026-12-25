@@ -22,6 +22,9 @@ restore) and ``new_key`` (the link key). The looks drop an offer whose problem i
 ``hand_written`` asks nothing either: it stands for the information notice about a damaged file that is left as it is and
 remembers its Close (:func:`tell_while_damaged`).
 
+A fourth question, ``salvage``, is not listed here: its words are in the damage note, the window writes its answer as a request
+like any other, and the repair process reads it (``brain.bridge.db_repair``).
+
 Accepted edge (#838 6.5, P4): a Close names the file, so it drops every entry of that file, also one that arrived between
 the press and the carry-out.
 
@@ -53,7 +56,7 @@ from typing import Any
 
 from brain import dev_constants
 from brain.paths import get_home
-from brain.utils.damaged_files import relative_to_persona
+from brain.utils.damaged_files import relative_to_persona, until_words
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, list_dir
 from brain.utils.time import iso_utc
@@ -73,25 +76,39 @@ REPLACE = "replace"
 VOICE = "voice"
 ADD_BACK = "add_back"
 NEW_KEY = "new_key"
+#: The salvage of a damaged database (8.11) is asked in the damage note, not here, and the repair process reads its answers.
+SALVAGE = "salvage"
 #: A damaged file written by hand that is left as it is (a linked ``voicecraft.md``): nothing is asked. Its entry under
 #: ``files`` only remembers a Close, as a "no" is remembered; what the window shows is an ``info`` entry
 #: (:func:`tell_while_damaged`).
 HAND_WRITTEN = "hand_written"
 #: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
 _ROW_KINDS = {REPLACE: "io_fault", VOICE: "json_parse_error", ADD_BACK: "io_fault", NEW_KEY: "key_invalid"}
-QUESTIONS = tuple(_ROW_KINDS)
+QUESTIONS = (*_ROW_KINDS, SALVAGE)
 
-_muted: ContextVar[bool] = ContextVar("question_notice_muted", default=False)
+#: None outside a muted block; else what :func:`note` hands each path to instead of writing it.
+_muted: ContextVar[Callable[[Path], object] | None] = ContextVar("question_notice_muted", default=None)
+
+
+def _unheard(path: Path) -> None:
+    """A muted block that nobody listens to."""
 
 
 @contextlib.contextmanager
-def muted() -> Iterator[None]:
-    """No :func:`note` writes inside this block: a dry run writes nothing (#838 S99)."""
-    token = _muted.set(True)
+def muted(met: Callable[[Path], object] | None = None) -> Iterator[None]:
+    """No :func:`note` writes inside this block. A dry run passes ``met`` (#838 S99): it gets every path :func:`note` is called
+    with, so the run can name each file it could not read, and no alarm-log row is written either (:func:`dry_running`). A
+    block without ``met`` inside one with it keeps the outer ``met``."""
+    token = _muted.set(met or _muted.get() or _unheard)
     try:
         yield
     finally:
         _muted.reset(token)
+
+
+def dry_running() -> bool:
+    """Inside a dry run's block: nothing is written, the alarm log included."""
+    return _muted.get() not in (None, _unheard)
 
 
 def notice_path(folder: Path) -> Path:
@@ -147,14 +164,35 @@ def record(persona_dir: Path, question: str, name: str, verb: str, detail: str) 
     )
 
 
-def offer(persona_dir: Path, question: str, name: str, why: str, **extra: str | None) -> None:
+def offer(
+    persona_dir: Path,
+    question: str,
+    name: str,
+    why: str,
+    *,
+    stands: Callable[[str], bool] | None = None,
+    **extra: str | None,
+) -> None:
     """Ask ``why`` about ``name``: a new entry at ``ask``, with its row. A file already listed is left as it is, and a dry run
-    writes nothing. ``OSError`` or ``ValueError`` when the notice cannot be read or written."""
-    if _muted.get():
+    writes nothing. ``OSError`` or ``ValueError`` when the notice cannot be read or written.
+
+    ``stands``: one offer per finding. The entries of this question with the same ``found_at`` (not None) are of this finding;
+    when ``stands`` says so of one of them nothing changes, else the new offer takes their place, under their own name too."""
+    if _muted.get() is not None:
         return
     made: list[str] = []
 
     def change(data: dict[str, Any]) -> None:
+        if stands is not None and extra.get("found_at") is not None:
+            same = [
+                other
+                for other, entry in data["files"].items()
+                if entry.get("question") == question and entry.get("found_at") == extra["found_at"]
+            ]
+            if any(stands(other) for other in same):
+                return
+            for other in same:
+                del data["files"][other]
         if name not in data["files"]:
             data["files"][name] = {"question": question, "state": ASK, "why": why, **extra}
             made.append(name)
@@ -190,7 +228,7 @@ def tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
     (#838 3.10, 6.5): shown until the user closes it, then not again before the next start (the entry's "no" becomes "ask"
     there). ``why`` None: the file is sound or gone, and both entries go. What a repair told of the file stays. The same words
     are not written again; a dry run writes nothing."""
-    if _muted.get() or (why is None and name not in read(persona_dir)["files"]):
+    if _muted.get() is not None or (why is None and name not in read(persona_dir)["files"]):
         return  # nothing to take back: no lock, nothing written
 
     def change(data: dict[str, Any]) -> None:
@@ -213,7 +251,7 @@ def tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
 
 def _settings_in_use(persona_dir: Path, path: Path) -> dict[str, Any]:
     """The user's settings of one of ``USER_SETTINGS_FILES`` as its own loader reads them. The read is a dry one: this runs
-    inside the file's heal, so it must not heal or lock."""
+    inside the file's heal, so it must not heal."""
     from brain.health.json_io import DryRunReads
 
     dry_reads = DryRunReads(persona_dir)
@@ -251,7 +289,7 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None,
                 return
         why = f"it was damaged and repaired: {said or 'what the damaged part held is not known'}"  # wording: owner, end of build
         if kept is not None:
-            why += f"; the damaged file is kept at {kept}"  # wording: owner, end of build
+            why += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
         add_info(persona_dir, path.name, why, repaired=True)
     except Exception:  # noqa: BLE001 - telling must not undo a repair
         logger.warning("could not tell the user about the repair of %s", path, exc_info=True)
@@ -282,9 +320,13 @@ def note(path: Path | str, persona_dir: Path | None = None) -> None:
     """Remember that ``path`` could not be read: ``found_once``, unless it is listed already. Never raises.
 
     Accepted edge (#838 2.3, P4): when the notice cannot be written (a full disk), the fault is only logged, and the next read
-    that meets it tries again."""
+    that meets it tries again. Inside :func:`muted` nothing is written: the path goes to the block's ``met``."""
     path = Path(path)
-    if _muted.get() or _ours(path.name) or os.path.isdir(path):  # a folder is no saved file
+    met = _muted.get()
+    if met is not None:
+        met(path)
+        return
+    if _ours(path.name) or os.path.isdir(path):  # a folder is no saved file
         return
     try:
         found = _located(path, persona_dir)

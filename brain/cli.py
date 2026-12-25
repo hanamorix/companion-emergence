@@ -30,7 +30,7 @@ from brain.engines.dream import DreamEngine
 from brain.engines.heartbeat import HeartbeatConfig, HeartbeatEngine
 from brain.engines.reflex import ReflexEngine
 from brain.engines.research import ResearchEngine
-from brain.health import damage_note, question_notice
+from brain.health import damage_note
 from brain.health.alarm import compute_pending_alarms
 from brain.health.anomaly import BrainIntegrityError
 from brain.health.json_io import (
@@ -41,11 +41,13 @@ from brain.health.json_io import (
     Recovery,
     dry_kwargs,
     iter_jsonl,
+    quiet_reads,
     read_jsonl,
 )
 from brain.health.report import report_row
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
+from brain.memory.judge_lora import champion_dir
 from brain.memory.store import Memory, MemoryStore
 from brain.migrator.cli import build_parser as _build_migrate_parser
 from brain.paths import (
@@ -116,10 +118,6 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
             print(f"{label}: has lost saved changes (damaged); not repaired.", file=sys.stderr)
         elif found.state == "damaged_database":
             print(f"{label}: is damaged; not repaired. The app may be running on it.", file=sys.stderr)
-        elif found.state == "unreadable" and found.copy == "merged":
-            print(f"{label}: could not be read, so the backups were read together; not repaired.", file=sys.stderr)
-        elif found.state == "unreadable" and found.copy is not None:
-            print(f"{label}: could not be read, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
         elif found.state == "unreadable":
             print(f"{label}: could not be read; not repaired.", file=sys.stderr)
         elif found.copy is None:
@@ -132,7 +130,10 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
         return
     try:
         # wording: owner, end of build
-        answer = _prompt_yes_no("Repair the damaged files now?")
+        stops = {Path(name).name for name in damage_note.STOPPING_DATABASES}
+        stop = any(found.state in DATABASE_STATES and found.path.name in stops for found in damaged)
+        warning = " A yes can stop the app while a database is repaired." if stop else ""
+        answer = _prompt_yes_no(f"Repair the damaged files now?{warning}")
     except (OSError, ValueError, RuntimeError):  # no terminal to read from (stdin captured, closed or gone): the same as end of input, no
         answer = False
     if not answer:
@@ -149,8 +150,9 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
 
 def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
     """Make a handler a ``--dry-run`` command that reports and offers (#838 S99): with ``args.dry_run`` it gets a collector
-    (``args.dry_reads``) that every read it makes is given, and when it returns (any return, including a refusal) the command
-    names what its reads found damaged and offers to repair it. An exception or an exit passes through without the offer."""
+    (``args.dry_reads``) that every read it makes is given, and when it ends the command names what its reads found damaged or
+    could not read and offers to repair the damaged. It ends with a return (a refusal included) or with a stop: an error or an
+    exit, which goes on after the report."""
 
     @functools.wraps(handler)
     def wrapper(args: argparse.Namespace) -> int:
@@ -158,21 +160,29 @@ def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[ar
             return handler(args)
         persona_dir = get_persona_dir(args.persona)
         args.dry_reads = DryRunReads(persona_dir)
+
+        def report_and_offer() -> None:
+            ask = not getattr(args, "json_out", False) and stop_watch._interactive()  # noqa: SLF001 - the shared terminal check
+            offer_dry_run_repairs(args.dry_reads, persona_dir, ask=ask)
+
         try:
-            with question_notice.muted():  # a dry run writes nothing, so it notes no unreadable file either
-                code = handler(args)
-        except BrainIntegrityError as exc:
-            # A damaged database (#838 spec 3.6) or one that lost changes (8.6) refuses its open; the dry run still reports it and
-            # offers the repair.
-            if not any(found.state in DATABASE_STATES for found in args.dry_reads.damaged):
-                raise
-            print(str(exc), file=sys.stderr)
-            code = 1
-        except damage_note.NoteUnseenError as exc:  # it cannot be told whether there is a note (8.5): said, nothing offered for it
-            print(str(exc), file=sys.stderr)
-            code = 1
-        ask = not getattr(args, "json_out", False) and stop_watch._interactive()  # noqa: SLF001 - the shared terminal check
-        offer_dry_run_repairs(args.dry_reads, persona_dir, ask=ask)
+            with quiet_reads(args.dry_reads):  # a dry run writes nothing: an unreadable file goes to its report instead
+                try:
+                    code = handler(args)
+                except BrainIntegrityError as exc:
+                    # A damaged database (#838 spec 3.6) or one that lost changes (8.6) refuses its open; the dry run still reports
+                    # it and offers the repair.
+                    if not any(found.state in DATABASE_STATES for found in args.dry_reads.damaged):
+                        raise
+                    print(str(exc), file=sys.stderr)
+                    code = 1
+                except damage_note.NoteUnseenError as exc:  # it cannot be told whether there is a note (8.5): said, nothing offered for it
+                    print(str(exc), file=sys.stderr)
+                    code = 1
+        except (Exception, SystemExit):
+            report_and_offer()
+            raise
+        report_and_offer()
         return code
 
     return wrapper
@@ -1657,7 +1667,11 @@ def _health_show_handler(args: argparse.Namespace) -> int:
         qpath = t.get("quarantine_path")
         print(f"    {ts_str}  {f}  {action}  (cause: {cause})")
         if qpath:
-            print(f"             forensic: {qpath}")
+            # wording: owner, end of build
+            found = Path(qpath)  # a judge folder that could not be moved is set aside beside itself, and goes the same way
+            kept = dev_constants.DAMAGED_FILES_DIRNAME in found.parts or found.name.startswith(f"{champion_dir(persona_dir).name}.")
+            said = f" (kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days)" if kept else ""
+            print(f"             forensic: {qpath}{said}")
 
     return 0
 
@@ -2393,8 +2407,9 @@ def _drain_pass2_at_exit(persona_dir: Path) -> None:
             on_progress=_print_progress,
             time_budget_s=dev_constants.PASS2_NOBRIDGE_DRAIN_BUDGET_S,
         )
-    except ThrottleDeferred as exc:
-        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain.
+    except (ThrottleDeferred, OSError) as exc:  # json-io: ok -- #838 2.3, B72: the queue fault is reported; the exit goes on
+        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain. So does a queue
+        # that cannot be saved: an item that cannot be taken out must not run again here.
         print(f"pass-2: stopped early ({exc}); the rest stays queued")
 
 

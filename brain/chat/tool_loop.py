@@ -160,7 +160,9 @@ def _run_attunement_pass2(
     user_message: str,
     reply_text: str,
     buffer_slice: list[BufferTurn],
+    write_read: bool = True,
 ) -> None:
+    """``write_read`` False (queued work that may be older than work already run) leaves ``current_read.json`` alone."""
     try:
         user_name = ""
         user_pronouns = None
@@ -195,7 +197,8 @@ def _run_attunement_pass2(
                 shown_patterns=shown_patterns,
             )
             _attunement_consume_call(persona_dir, now=datetime.now(UTC))
-        write_current_read(persona_dir, output.current_read)
+        if write_read:
+            write_current_read(persona_dir, output.current_read)
         merge_into_learned(
             persona_dir,
             output.pattern_candidates,

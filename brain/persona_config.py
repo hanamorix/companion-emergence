@@ -215,8 +215,8 @@ class PersonaConfig:
 
         Returns (instance, anomaly_or_None). Missing file → defaults, no anomaly.
         Damaged file (a wrong setting included) → repaired setting by setting (kept under damaged_files/ of ``persona_dir``).
-        With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is repaired: the read walks the file and its backups and
-        records a damaged file in the collector; the anomaly is None.
+        With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is written or repaired: a damaged file is read from its
+        backups and recorded in the collector; the anomaly is None.
         """
         res = read_persona_config(path, dry_reads=dry_reads, persona_dir=persona_dir)
         return cls._parse_data(res.data), res.anomaly

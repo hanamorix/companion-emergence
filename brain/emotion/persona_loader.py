@@ -84,7 +84,7 @@ def adopt_copy(
 ) -> None:
     """Make this process's copy follow `path` (a no-op when it already does, unless `stale` forces a reload at the next check).
 
-    A ``--dry-run`` command's ``dry_reads`` is always adopted (the copy reloads at the next check, through the read-only walk with
+    A ``--dry-run`` command's ``dry_reads`` is always adopted (the copy reloads at the next check, through a dry read with
     that command's collector): a followed copy that kept an earlier command's collector would report into a collector nobody reads."""
     if stale or dry_reads is not None or vocabulary.followed_path() != Path(path):
         vocabulary.set_file_copy(path, partial(reload_copy, path, persona_dir=persona_dir, **dry_kwargs(dry_reads)))
@@ -142,8 +142,8 @@ def reload_copy(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir
     a repair that fails is logged and the file and the copy stay as they were. After a RESET the owner's reload does not rebuild names
     from memories (the start-up load does); the heartbeat's explicit load heals names that memories reference.
 
-    ``dry_reads`` (a ``--dry-run`` command's collector): the read is the read-only walk, which never raises for bad content, so a
-    damaged file is recorded in the collector and no repair is made; the copy matches the walk's data.
+    ``dry_reads`` (a ``--dry-run`` command's collector): the read writes nothing and never raises for bad content, so a damaged
+    file is recorded in the collector and no repair is made; the copy matches the data read from its backups.
 
     Owner only, after a successful read: an absent file with a `memories.db` beside it takes the start-up's missing-file path with a
     short-lived store (opened here, closed when done, none kept); a file holding a core name or twins gets the start-up clean-up

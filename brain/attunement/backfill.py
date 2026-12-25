@@ -19,7 +19,7 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.attunement.store import BufferTurn
-from brain.health.json_io import Recovery, iter_jsonl, read_json, write_json
+from brain.health.json_io import Recovery, iter_jsonl, json_bytes, read_json, write_json
 
 _log = logging.getLogger(__name__)
 _STATE_FILE = "backfill_state.json"
@@ -123,6 +123,30 @@ def select_sample(windows: list[Window], *, rate: float = 0.2) -> list[Window]:
 
 def _state_path(persona_dir: Path) -> Path:
     return persona_dir / "attunement" / _STATE_FILE
+
+
+def done_state_if_learned(persona_dir: Path) -> bytes | None:
+    """The bytes of a state that says the backfill is done, when patterns have been learned, else None. Raises ``OSError``
+    while the learned patterns cannot be read.
+
+    Written by the look at unreadable files in the place of a state that is lost (#838 B73): a pass over the history it already
+    covered would count the same evidence again. No windows are recorded, so no feed line comes of it."""
+    from brain.attunement.schemas import BackfillState
+    from brain.attunement.store import read_learned_patterns
+
+    if not read_learned_patterns(persona_dir):
+        return None
+    state =BackfillState(
+        started_at=_now_iso_str(_datetime.now(UTC)),
+        total_windows=0,
+        sampled_windows=0,
+        processed_windows=0,
+        patterns_emitted=0,
+        status="complete",
+        last_cursor="",
+        schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+    )
+    return json_bytes(asdict(state), sort_keys=True)
 
 
 def _now_iso_str(now: _datetime) -> str:

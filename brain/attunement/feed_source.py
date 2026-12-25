@@ -37,7 +37,8 @@ def build_attunement_entries(persona_dir: Path) -> list:
     state = read_json(
         persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict, persona_dir=persona_dir
     )  # missing or unreadable: skipped (the module warns)
-    if state.get("status") == "complete":
+    # no windows: the state written in the place of a lost one (#838 B73), and no new news
+    if state.get("status") == "complete" and state.get("processed_windows"):
         entries.append(
             FeedEntry(
                 type="attunement_backfill",

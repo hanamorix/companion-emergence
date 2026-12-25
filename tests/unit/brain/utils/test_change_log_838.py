@@ -115,12 +115,14 @@ def test_the_open_sets_the_log_to_be_written_through(tmp_path, monkeypatch):
 
     def traced(*args, **kwargs):
         conn = connect(*args, **kwargs)
+        conn.execute("PRAGMA synchronous = NORMAL")  # the database's own, as on an SQLite built lower
         conn.set_trace_callback(statements.append)
         return conn
 
     monkeypatch.setattr(sqlite_open.sqlite3, "connect", traced)
     with closing(_open(tmp_path / "data.db")) as conn:
         assert conn.execute("PRAGMA chg_log.synchronous").fetchone()[0] == 2
+        assert conn.execute("PRAGMA main.synchronous").fetchone()[0] == 2
     assert "PRAGMA chg_log.synchronous = FULL" in statements
 
 

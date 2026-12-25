@@ -130,6 +130,26 @@ def test_a_decay_interrupted_before_its_commit_keeps_nothing(tmp_path, step) -> 
         assert _log_rows(tmp_path)[-1][:2] == (counter + 1, "update")
 
 
+def test_a_decay_interrupted_in_a_callers_transaction_leaves_nothing_when_the_caller_commits(tmp_path) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, counter, real = _weights(matrix), _counter(matrix), matrix._conn
+
+        def interrupt(sql: str) -> None:
+            if sql.startswith("INSERT INTO chg_log"):
+                raise KeyboardInterrupt
+
+        real.execute("BEGIN")
+        real.execute("UPDATE hebbian_edges SET weight = 5.0 WHERE memory_a = 'a00'")  # the caller's own change
+        matrix._conn = _ConnProxy(real, on_execute=interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            matrix.decay_all(RATE)
+        matrix._conn = real
+        real.commit()
+        assert (_weights(matrix), _counter(matrix)) == (before | {"a00": 5.0}, counter + 1)
+        matrix.strengthen("a00", "b", delta=1.0)  # the trigger is there
+        assert _log_rows(tmp_path)[-1][:2] == (counter + 2, "update")
+
+
 def _in_a_child(code: str, *args: str) -> int:
     env = os.environ | {"PYTHONPATH": str(Path(brain.__file__).parents[1])}
     return subprocess.run([sys.executable, "-c", code, *args], env=env, check=False).returncode

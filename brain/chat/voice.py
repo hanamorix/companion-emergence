@@ -27,7 +27,7 @@ from brain.health import question_notice
 from brain.health.anomaly import BrainAnomaly
 from brain.health.json_io import read_text_result
 from brain.utils.atomic_write import save_with_backup_text
-from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, until_words
 from brain.utils.file_lock import locked_within
 from brain.utils.file_ops import is_link, read_bytes_stat, stat_path
 from brain.utils.time import _filename_safe_timestamp, iso_utc
@@ -89,7 +89,8 @@ def _tell_the_user(persona_dir: Path, name: str, anomaly: BrainAnomaly) -> None:
             when = "" if found is None else f" of {iso_utc(datetime.fromtimestamp(found.mtime_ns / 1e9, UTC))}"
             why = f"it was damaged and put back from its backup{when}"  # wording: owner, end of build
             if anomaly.quarantine_path is not None:
-                why += f"; the damaged file is kept at {persona_dir / anomaly.quarantine_path}"  # wording: owner, end of build
+                kept = persona_dir / anomaly.quarantine_path
+                why += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
             question_notice.add_info(persona_dir, name, why, repaired=True)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next read asks again
         logger.warning("could not tell the user about %s (%s)", path, exc)
@@ -110,13 +111,14 @@ def _offer_words(persona_dir: Path, name: str) -> str | None:
     # the old file is kept.
     if not removed and (text is not None or not _default(persona_dir, name)):
         return None
+    kept_for = f"The damaged file is kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."  # wording: owner, end of build
     if text is None:
         instead = "the starter voice" if name == _NAME else "an empty file"
         # wording: owner, end of build
-        return f"{name} is damaged and nothing readable is left in it. Replace it with {instead}? The damaged file is kept."
+        return f"{name} is damaged and nothing readable is left in it. Replace it with {instead}? {kept_for}"
     return (  # wording: owner, end of build
         f"{name} is damaged. A salvage removes {removed} bytes in {gaps} places and marks each {_GAP}. Salvage it? "
-        "The damaged file is kept."
+        f"{kept_for}"
     )
 
 
@@ -148,7 +150,7 @@ def accept_offer(persona_dir: Path, name: str) -> str:
             save_with_backup_text(path, text, keep_backups=False, newline="")  # the line ends stay as they were
     instead = "the starter voice" if name == _NAME else "an empty file"
     done = f"{instead} was written to" if text is None else f"the salvaged {path.stem} is in"  # wording: owner, end of build
-    return f"{done} {path}; the damaged file is kept at {kept}"  # wording: owner, end of build
+    return f"{done} {path}; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
 
 
 def read_own_voice(persona_dir: Path) -> str:
@@ -157,9 +159,15 @@ def read_own_voice(persona_dir: Path) -> str:
     "" when there is no file (nothing is written), and when the file is damaged with no valid copy: the starter template
     ``load_voice`` returns then is not the persona's voice, so it must not be stored or sent as if it were.
     """
+    return read_sound_voice(persona_dir) or ""
+
+
+def read_sound_voice(persona_dir: Path) -> str | None:
+    """:func:`read_own_voice` for a caller that tells the user why: None when the file is damaged with no valid copy. A file
+    that cannot be read raises."""
     if not (persona_dir / "voice.md").exists():
         return ""
     text, anomaly = load_voice(persona_dir)
     if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
-        return ""
+        return None
     return text

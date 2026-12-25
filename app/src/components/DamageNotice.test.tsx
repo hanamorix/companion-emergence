@@ -97,6 +97,30 @@ describe("DamageNotice: the question", () => {
     );
   });
 
+  it("a yes to put backups back does not name the soul list, which is asked about by itself", async () => {
+    mockInvoke.mockImplementation(async (cmd) =>
+      cmd === "write_question_answer" ? undefined : { damage: null, ask: ["soul_candidates.jsonl", "voice.md"], info: [] },
+    );
+    render(<DamageNotice persona="bob" />);
+    const box = await screen.findByTestId("damage-question");
+    expect(screen.getByTestId("soul-list-question")).toHaveTextContent("forgotten");
+    fireEvent.click(within(box).getByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(presses()).toEqual([{ persona: "bob", answer: "yes", files: ["voice.md"] }]));
+  });
+
+  it.each([
+    ["stands alone", [{ question: "salvage", file: "database_damage.json", why: "Use what can be read?" }], 0],
+    ["is answered", [], 1],
+  ])("while the salvage question %s, the note's line is shown only for a waiting answer", async (_what, offers, lines) => {
+    const damage = { databases: ["works.db"], state: "salvage_question" };
+    mockInvoke.mockImplementation(async () => ({ damage, ask: [], info: [], offers }));
+    render(<DamageNotice persona="bob" />);
+    await waitFor(() =>
+      expect(screen.queryAllByTestId("damage-notice").length + screen.queryAllByTestId("offer-question").length).toBe(1),
+    );
+    expect(screen.queryAllByTestId("damage-notice")).toHaveLength(lines);
+  });
+
   it("a yes runs the screen's Retry where it has one", async () => {
     const onYes = vi.fn();
     render(<DamageNotice persona="bob" onYes={onYes} />);

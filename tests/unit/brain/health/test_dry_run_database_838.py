@@ -13,6 +13,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -174,6 +175,26 @@ def test_a_dry_run_names_a_damaged_database_and_changes_nothing(
     said = capsys.readouterr()
     assert f"{db}: is damaged; not repaired. The app may be running on it." in said.err
     assert ("Repair the damaged files now?" in said.out) == bool(answer), "no terminal, no question"
+    assert ("A yes can stop the app while a database is repaired." in said.out) == bool(answer)
+
+
+@pytest.mark.parametrize(
+    ("name", "state", "warned"),
+    [
+        ("memories.db", "damaged_database", True),
+        ("kindled_link/kindled_link.db", "lost_changes", True),
+        ("memory_activation_baseline.db", "damaged_database", False),
+        ("reflex_arcs.json", "damaged", False),
+    ],
+)
+def test_the_question_says_a_yes_stops_the_app_only_for_a_database_that_does(persona, monkeypatch, name, state, warned):
+    found = SimpleNamespace(path=persona / name, state=state, repair=object(), copy=None)
+    asked: list[str] = []
+    monkeypatch.setattr(cli, "_prompt_yes_no", lambda question: asked.append(question) or False)
+
+    cli.offer_dry_run_repairs(SimpleNamespace(notes=[], damaged=[found]), persona, ask=True)
+
+    assert [("can stop the app" in question) for question in asked] == [warned]
 
 
 @pytest.mark.parametrize(

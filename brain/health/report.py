@@ -85,7 +85,10 @@ def report_anomaly(persona_dir: Path, anomaly: BrainAnomaly, *, failure_of: Path
     ``failure_of`` is the path of the file that could not be repaired or read: the row is then throttled per kind and file
     (``"<kind>:<path>"``, spec 6.1) and a second report inside the interval writes nothing. A repair passes none. An anomaly that
     cannot become a row (a naive timestamp) and a log that cannot be written are logged, not raised: a row never undoes a repair.
+    A dry run writes no row (#838 3.6).
     """
+    if question_notice.dry_running():
+        return False
     try:
         row = {"timestamp": iso_utc(anomaly.timestamp), "anomalies": [anomaly.to_dict()]}
     except (ValueError, TypeError):

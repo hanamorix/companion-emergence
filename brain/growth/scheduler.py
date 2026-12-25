@@ -101,7 +101,7 @@ def run_growth_tick(
     when calling `run_growth_tick` standalone (e.g., from tests).
 
     `dry_reads` is a `--dry-run` command's collector (#838 S99): the reads this tick makes of `bridge.json` and her vocabulary file
-    are then read-only walks that record a damaged file for the command's report.
+    then write nothing and record a damaged or unreadable file for the command's report.
     """
     log_path = persona_dir / "emotion_growth.log.jsonl"
 
@@ -212,7 +212,7 @@ def _read_current_vocabulary_names(
     the default under the file's lock, the registry then matching the file), and the anomaly is returned so the caller (run_growth_tick) feeds it into its `anomalies_collector` and it surfaces in the heartbeat audit log.
     Logs WARNING locally too. A missing file gives no anomaly (fresh persona; expected). Another process does not read it for
     health here (it makes no anomaly of its own); a damaged file its lookup reads is repaired by the reload, except in a dry run
-    (``dry_reads``), which reads it by the walk and records it.
+    (``dry_reads``), which reads it from its backups and records it.
     """
     vocab_path = vocabulary_file.vocabulary_path(persona_dir)
     anomaly = None

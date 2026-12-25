@@ -171,7 +171,7 @@ class InterestSet:
         cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[InterestSet, BrainAnomaly | None]:
         """Load with self-healing from .bak rotation if corrupt. With ``dry_reads`` (a ``--dry-run`` command's collector) nothing
-        is healed: the walk's copy is read and a damaged file is recorded in the collector.
+        is written or healed: a damaged file is read from its backups and recorded in the collector.
 
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.

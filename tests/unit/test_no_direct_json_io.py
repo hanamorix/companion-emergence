@@ -1106,6 +1106,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/build_identity.py",  # #838 2.1: the installed package's stamp is not a saved file and is never repaired
         # #838 step 24 (6.4): store-open sites; the shared open reports a refused open
         "brain/bridge/feed.py",
+        "brain/chat/pass2_queue.py",  # #838 2.3, B72: a queue fault is reported and goes no further; it must not reach the reply
         "brain/bridge/persona_state.py",
         "brain/bridge/server.py",
         "brain/bridge/supervisor.py",

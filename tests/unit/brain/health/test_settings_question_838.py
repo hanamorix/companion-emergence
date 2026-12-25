@@ -156,7 +156,7 @@ def test_a_yes_repairs_the_file_keeps_the_damaged_one_and_tells(home, persona, l
     assert [p.read_bytes() for p in persona.glob(f"damaged_files/*/{_FILE}")] == [damaged]
     [told] = _info(persona)
     assert ("the whole start-up copy" if cannot_be_read else "a.n is now 7 (from the start-up copy)") in told
-    assert "damaged_files" in told
+    assert "damaged_files" in told and f"{_FILE} until 2" in told
     assert _state(home) is None and imports and not list(persona.glob("question_request*"))
 
 
@@ -243,6 +243,7 @@ def test_a_repaired_gate_threshold_is_told_with_the_value_in_use(persona):
     assert load_gate_thresholds(persona).meta_max_queue_depth == 6
     [told] = _info(persona)
     assert told.startswith("gate_thresholds.json: ") and "meta_max_queue_depth is now 6" in told and "damaged_files" in told
+    assert "gate_thresholds.json until 2" in told
 
 
 @pytest.mark.parametrize("notice", [_NOTICE, "questions.json"])

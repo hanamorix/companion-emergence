@@ -211,6 +211,11 @@ def _copy_one(persona_dir: Path, db: Path) -> None:
         remove_database_files(temp)
 
 
+def record_entry(database: Path, copied_at: str) -> dict:
+    """One file's entry in the pair record (spec 8.3): when it was taken, its size and its change counter."""
+    return {"copied_at": copied_at, "size": stat_path(database).size, "counter": stored_counter(database)}
+
+
 def _data_version(conn: sqlite3.Connection) -> int:
     return conn.execute("PRAGMA data_version").fetchone()[0]
 
@@ -246,10 +251,7 @@ def _copy_pair(persona_dir: Path, pair: list[Path]) -> bool:
         for at, temp in zip(pair, temps, strict=True):
             _accept_copy(temp, at)
         record_path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
-        record = {
-            db.name: {"copied_at": when, "size": stat_path(temp).size, "counter": stored_counter(temp)}
-            for db, temp, when in zip(pair, temps, copied_at, strict=True)
-        }
+        record = {db.name: record_entry(temp, when) for db, temp, when in zip(pair, temps, copied_at, strict=True)}
         at = pair[0]
         write_json(record_path, {})  # no pair while the two publishes are under way: an empty record reads as none (8.3)
         for at, temp in zip(pair, temps, strict=True):
