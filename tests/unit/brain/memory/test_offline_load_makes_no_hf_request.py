@@ -9,7 +9,7 @@ telemetry or agent detection at all, online or offline, so `brain/__init__.py` s
 
 The library reads that setting from the environment when it is first imported, so every test here is a fresh interpreter
 (`python -P -c`). Its environment has none of the opt-outs the library knows (`HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`,
-`HF_HUB_DISABLE_TELEMETRY`, `DISABLE_TELEMETRY`, `DO_NOT_TRACK`) and no `HF_ENDPOINT`, so a developer's or CI's exported
+`HF_HUB_DISABLE_TELEMETRY`, `DISABLE_TELEMETRY`, `DO_NOT_TRACK`, `DISABLE_SAFETENSORS_CONVERSION`) and no `HF_ENDPOINT`, so a developer's or CI's exported
 variable cannot hide a request, and `HF_HOME` is an empty tmp dir: the registry file is absent, which is the first header
 build of a day. Each script checks that precondition itself. `PYTHONPATH` puts this checkout first, because `-P` plus an
 editable install would otherwise resolve `brain` to another checkout (a worktree's tests would test main's code).
@@ -44,6 +44,7 @@ _LIBRARY_ENV = (
     "DISABLE_TELEMETRY",
     "DO_NOT_TRACK",
     "HF_ENDPOINT",
+    "DISABLE_SAFETENSORS_CONVERSION",
 )
 _TIMEOUT_S = 240
 
@@ -184,6 +185,55 @@ def test_real_offline_load_makes_no_request_on_first_load_of_a_day(site: str, hf
 
     assert result["requests"] == [], f"an offline load made requests: {[r['url'] for r in result['requests']]}"
     assert result["score_is_float"]
+
+
+# ---------------------------------------------------------------------------
+# #573: a cached model with only `.bin` weights. transformers answers such a load by starting a background thread that asks
+# Hugging Face to convert the weights, `local_files_only` or not. The thread outlives the load, so the scripts wait for it.
+# ---------------------------------------------------------------------------
+
+_WAIT_FOR_THREADS = """
+    import threading
+    started = [t.name for t in threading.enumerate() if "conversion" in t.name]
+    for thread in threading.enumerate():
+        if thread is not threading.current_thread() and "conversion" in thread.name:
+            thread.join(60)
+    print(json.dumps({"requests": requests, "threads": started, "score_is_float": isinstance(score, float)}))
+"""
+
+
+@pytest.fixture
+def bin_only_cache(hf_cache: Path) -> Path:
+    """The same cache with the weights stored as `pytorch_model.bin` and no safetensors file."""
+    import torch
+    from safetensors.torch import load_file
+
+    snapshot = hf_cache / "models--org--tiny" / "snapshots" / "rev1"
+    weights = snapshot / "model.safetensors"
+    torch.save(load_file(weights), snapshot / "pytorch_model.bin")
+    weights.unlink()
+    assert not list(snapshot.glob("*.safetensors*"))
+    return hf_cache
+
+
+@pytest.mark.xdist_group("torch-training")
+@pytest.mark.parametrize("site", [_JUDGE_SITE, _FULL_SCORER_SITE], ids=["judge-init", "load-full-scorer"])
+def test_an_offline_load_of_bin_weights_asks_for_no_conversion(site: str, bin_only_cache: Path, tmp_path: Path) -> None:
+    result = _run(site + _WAIT_FOR_THREADS, tmp_path, {"TEST_HF_CACHE": str(bin_only_cache)})
+
+    assert result["requests"] == [], f"an offline load made requests: {[r['url'] for r in result['requests']]}"
+    assert result["threads"] == []
+    assert result["score_is_float"]
+
+
+def test_the_users_own_conversion_setting_is_kept_and_a_blank_one_is_filled(tmp_path: Path) -> None:
+    script = """
+        import brain
+        check_brain_is_this_checkout()
+        print(json.dumps({"env": os.environ["DISABLE_SAFETENSORS_CONVERSION"]}))
+    """
+    seen = [_run(script, tmp_path, {"DISABLE_SAFETENSORS_CONVERSION": own})["env"] for own in ("0", "  ")]
+    assert seen == ["0", "1"]
 
 
 # ---------------------------------------------------------------------------
