@@ -61,7 +61,7 @@ def test_post_migration_memory_not_grace_exempt_and_fades(tmp_path):
 
 
 @pytest.mark.parametrize(("backup", "state"), [(True, "active"), (False, "fading")], ids=["backup", "no-backup"])
-def test_maintenance_takes_an_unreadable_import_record_from_its_backup(tmp_path, backup, state):
+def test_maintenance_takes_an_unreadable_import_record_from_its_backup(tmp_path, caplog, backup, state):
     persona = _persona(tmp_path)
     (persona / "felt_time_state.json").write_text('{"lived_age_hours": 10.0}')
     (persona / "source-manifest.json").mkdir()  # a read of a directory is an I/O fault on every OS
@@ -76,4 +76,5 @@ def test_maintenance_takes_an_unreadable_import_record_from_its_backup(tmp_path,
 
     store = MemoryStore(persona / "memories.db")
     assert store.get("V").state == state
+    assert "forgetting pass raised" not in caplog.text  # the job swallows it, and "active" would then pass
     store.close()
