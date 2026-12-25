@@ -98,6 +98,7 @@ Membership keeps the hebbian-or-embedding test and reads hebbian only through `H
   - `last_pass_ts_iso` lets moments from the last pass window before shipping through (against D2). It also cannot be held back without triggering the recovery replay (D4).
   - Felt time's stored anchors hold only the newest moment of each type, so moments between passes would be lost.
   - A separate set-once cutover field would duplicate the cursor's first value.
+- **`had_loss`** on a closed arc and its `arc_closed` event [D25]. The alternative was to name only arcs that have an `arc_close` grief memory; that memory can itself be forgotten later, and the block would then change its answer.
 - **Nothing else new.** Seeds, titles and weights reuse the existing rows, labels and close function.
 
 ## Wiring
@@ -125,7 +126,7 @@ Membership keeps the hebbian-or-embedding test and reads hebbian only through `H
 | I2 | reads and feeds the loops; §Wiring | holds | Wiring |
 | I3 | organ DoD; tier | holds | Wiring (tier); Acceptance D17 |
 | I4 | store API only | holds | Seeds re-read rows; membership via `HebbianView`; feelings via the engine |
-| I5 | additive state, defaults | holds | `anchor_cursor_iso` defaults to `None`, is saved and read by name, and is rebuilt from the log [D19]. If an older brain rewrites the file, it drops the field, so the cutover reruns; D9 reuses existing fields |
+| I5 | additive state, defaults | holds | `anchor_cursor_iso` defaults to `None`, is saved and read by name, and is rebuilt from the log [D19]. If an older brain rewrites the file, it drops the field, so the cutover reruns; D9 reuses existing fields. `had_loss` defaults to no; after such a rewrite the grief block no longer names those arcs, and their grief memories stay |
 | I6 | long cadences persisted | holds | runs on the existing persisted maintenance cadence (6 h) |
 | I7, I8–I12, I15 | autonomy, body, gates, salience, bridge, provider, overlay | n.a. | no LLM call or new behaviour |
 | I13 | stable prefix; volatile tail | holds | arcs and grief blocks stay where they are |
