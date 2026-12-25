@@ -143,14 +143,39 @@ def test_a_voice_offer_whose_problem_is_gone_leaves_and_its_yes_changes_nothing(
     assert not path.exists() or path.read_bytes() == (b"" if change == "emptied" else b"mine")
 
 
-def test_a_linked_voice_is_not_asked_about(persona, tmp_path, requires_symlinks):
-    outside = tmp_path / "outside.md"
+@pytest.mark.parametrize(
+    "name, link", [("voice.md", "absolute"), ("voicecraft.md", "relative"), ("voice.md", "chain"), ("voice.md", "gone")]
+)
+def test_a_yes_about_a_damaged_linked_voice_replaces_the_link_and_nothing_behind_it(
+    persona, tmp_path, requires_symlinks, name, link
+):
+    outside, path = tmp_path / "outside.md", persona / name
     outside.write_bytes(b"x\x00")
-    (persona / "voice.md").symlink_to(outside)
+    os.utime(outside, (1_700_000_000, 1_700_000_000))
+    target = Path(os.path.relpath(outside, persona)) if link == "relative" else outside
+    if link == "chain":
+        target = tmp_path / "middle.md"
+        target.symlink_to(outside)
+    path.symlink_to(target)
 
-    load_voice(persona)
+    _walk_reads(persona, name)
+    assert "puts a plain file in the link's place" in _files(persona)[name]["why"]
+    _press(persona, "voice", "no", name)
+    assert path.is_symlink() and not _kept_voice(persona, name)
+    unreadable.run_unreadable_pass(persona, at_start=True)
+    if link == "gone":
+        outside.unlink()
+    _press(persona, "voice", "yes", name, 2)
 
-    assert _files(persona) == {}
+    if link == "gone":
+        assert path.is_symlink() and not outside.exists() and not _kept_voice(persona, name) and _files(persona) == {}
+        return
+    assert not path.is_symlink() and path.read_bytes() == b"x!~~~!"
+    assert (outside.read_bytes(), outside.stat().st_mtime, outside.stat().st_nlink) == (b"x\x00", 1_700_000_000, 1)
+    (kept,) = (persona / "damaged_files").glob(f"*/{name}")
+    assert not kept.is_symlink() and kept.read_bytes() == b"x\x00" and (link != "chain" or target.is_symlink())
+    (why,) = _info(persona)
+    assert f"{path} was a link to {os.path.realpath(outside)}" in why and str(kept) in why
 
 
 @pytest.mark.parametrize("name", ["voice.md", "voicecraft.md"])

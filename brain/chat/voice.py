@@ -17,6 +17,7 @@ evolve without a model rebuild.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -97,10 +98,10 @@ def _tell_the_user(persona_dir: Path, name: str, anomaly: BrainAnomaly) -> None:
 
 
 def _offer_words(persona_dir: Path, name: str) -> str | None:
-    """What the window asks about ``name``; None when the file is missing or not damaged, and for a linked one, which is
-    never changed (#838 B33). ``OSError`` when it cannot be read."""
+    """What the window asks about ``name``; None when the file is missing or not damaged. A linked one is asked about too, and
+    the words say that a yes replaces the link (#838 B73). ``OSError`` when it cannot be read."""
     path = persona_dir / name
-    if is_link(path) or keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
+    if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
         return None
     try:
         text, removed, gaps = salvage(read_bytes_stat(path)[0])
@@ -112,6 +113,9 @@ def _offer_words(persona_dir: Path, name: str) -> str | None:
     if not removed and (text is not None or not _default(persona_dir, name)):
         return None
     kept_for = f"The damaged file is kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."  # wording: owner, end of build
+    if is_link(path):
+        link = "It is a link: a yes puts a plain file in the link's place, and the file it points to is not changed."
+        kept_for = f"{link} {kept_for}"  # wording: owner, end of build
     if text is None:
         instead = "the starter voice" if name == _NAME else "an empty file"
         # wording: owner, end of build
@@ -132,17 +136,22 @@ def look_offer(persona_dir: Path, name: str, _entry: dict[str, Any]) -> str | No
 def accept_offer(persona_dir: Path, name: str) -> str:
     """A yes: keep the damaged file aside and write the salvaged text, or the file's default when nothing was left. Under the
     locks of the file's heal; the live path is never absent, so no read writes a default in between. A file that is no longer
-    damaged is left alone.
+    damaged is left alone. A link is replaced by a plain file: the write replaces the path itself and never writes through it,
+    so the file behind the link is not touched (#838 B73).
 
     Accepted edge (#838 6.5, P4): stopped between the write and the information entry, the run that starts over finds a good
-    file and says nothing: the two paths are then told nowhere (the kept copy is under ``damaged_files/``)."""
+    file and says nothing: the two paths are then told nowhere (the kept copy is under ``damaged_files/``), and where a link
+    pointed neither."""
     path = persona_dir / name
     bound = dev_constants.SETTINGS_FILE_LOCK_WAIT_S
     with locked_within(path, bound), locked_within(path.with_name(name + ".heal"), bound):
         if _offer_words(persona_dir, name) is None:
             return ""
-        text, _removed, _gaps = salvage(read_bytes_stat(path)[0])
-        kept = link_aside(path, persona_dir, _filename_safe_timestamp(datetime.now(UTC)))
+        raw = read_bytes_stat(path)[0]
+        text, _removed, _gaps = salvage(raw)
+        target = os.path.realpath(path) if is_link(path) else None  # before the write: the link is gone after it
+        stamp = _filename_safe_timestamp(datetime.now(UTC))
+        kept = link_aside(path, persona_dir, stamp, data=None if target is None else raw)
         # keep_backups=False: the chain holds only damaged copies, or nothing, and the damaged file is kept above
         if text is None:
             save_with_backup_text(path, _default(persona_dir, name), keep_backups=False)
@@ -150,7 +159,11 @@ def accept_offer(persona_dir: Path, name: str) -> str:
             save_with_backup_text(path, text, keep_backups=False, newline="")  # the line ends stay as they were
     instead = "the starter voice" if name == _NAME else "an empty file"
     done = f"{instead} was written to" if text is None else f"the salvaged {path.stem} is in"  # wording: owner, end of build
-    return f"{done} {path}; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
+    words = f"{done} {path}; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
+    if target is not None:
+        replaced = f"{path} was a link to {target} and is now a plain file; the file it pointed to is not changed."
+        words = f"{words}. {replaced}"  # wording: owner, end of build
+    return words
 
 
 def read_own_voice(persona_dir: Path) -> str:

@@ -10,7 +10,6 @@ from functools import partial
 from pathlib import Path
 
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
-from brain.health import question_notice
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS, is_damage
 from brain.health.json_io import (
@@ -20,7 +19,7 @@ from brain.health.json_io import (
     anomaly_kind_for,
     system_error,
 )
-from brain.utils.file_ops import is_link, stat_path
+from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     check_database_file,
     check_failed,
@@ -50,46 +49,16 @@ _D_MODE = "d_mode.json"
 def read_hand_written(persona_dir: Path, name: str) -> BrainAnomaly | None:
     """Check ``voicecraft.md`` or ``d_mode.json``, as ``name`` says, through that file's own read; the anomaly, if any. A damaged
     ``voicecraft.md`` with no valid backup is asked about like ``voice.md``; an empty one is no damage. ``d_mode.json`` is put back
-    or reset, and told (#838 3.10, B69). ``OSError`` when it cannot be read.
+    or reset, and told (#838 3.10, B69). ``OSError`` when it cannot be read."""
+    if stat_path(persona_dir / name) is None:  # optional; the text read would create a missing voicecraft.md
+        return None
+    if name == _VOICECRAFT:
+        from brain.chat.voice import load_voice
 
-    One file is left as it is and only told: a ``voicecraft.md`` that is a link, behind which nothing is changed (#838 B33)."""
-    path = persona_dir / name
-    linked = name == _VOICECRAFT and is_link(path)
-    if not linked:
-        # An entry that only told of the damage goes before the read: it would keep the question out, and an unreadable file
-        # from being listed. It does nothing to any other entry. Accepted edge (#838 B38): should a repair's notice then fail
-        # to be written, the old box is gone too; the log row and the kept copy tell of it.
-        _tell_while_damaged(persona_dir, name, None)
-    anomaly = None
-    if stat_path(path) is not None:  # optional; the text read would create a missing voicecraft.md
-        try:
-            if name == _VOICECRAFT:
-                from brain.chat.voice import load_voice
+        return load_voice(persona_dir, name)[1]
+    from brain.initiate.adaptive import read_d_mode
 
-                anomaly = load_voice(persona_dir, name)[1]
-            else:
-                from brain.initiate.adaptive import read_d_mode
-
-                anomaly = read_d_mode(persona_dir).anomaly
-        except JsonFileError as exc:  # json-io: ok -- #838 spec 2.3: an I/O fault is noted, and raised on
-            if linked and exc.kind == "io":  # it cannot be read: another problem, which takes the notice's entry
-                _tell_while_damaged(persona_dir, name, None)
-                question_notice.note(path, persona_dir)
-            raise
-    if linked:
-        why = None
-        if anomaly is not None and anomaly.action == "alarmed_unrecoverable":
-            why = f"{path} is damaged ({anomaly.detail}). It is left as it is for you to put right."  # wording: owner, end of build
-        _tell_while_damaged(persona_dir, name, why)
-    return anomaly
-
-
-def _tell_while_damaged(persona_dir: Path, name: str, why: str | None) -> None:
-    """Bring the window's notice about ``name`` up to date. Never raises for a notice it cannot read or write."""
-    try:
-        question_notice.tell_while_damaged(persona_dir, name, why)
-    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next walk tells again
-        logger.warning("could not tell the user about %s (%s)", persona_dir / name, exc)
+    return read_d_mode(persona_dir).anomaly
 
 
 def _not_recovered(path: Path, exc: Exception, detail: object) -> BrainAnomaly:
