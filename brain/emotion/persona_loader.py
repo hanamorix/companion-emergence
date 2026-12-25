@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from brain.emotion import vocab_heal_marker, vocabulary, vocabulary_file
+from brain.health import question_notice
 from brain.health.json_io import JsonFileError, dry_kwargs
 from brain.memory.store import MemoryStore
 from brain.utils import file_ops
@@ -103,6 +104,11 @@ def _rebuild_missing_file(path: Path, store: MemoryStore, *, persona_dir: Path |
 
     recon_data = reconstruct_vocabulary_from_memories(store)
     extensions = [e for e in recon_data["emotions"] if e["category"] == "persona_extension"]
+    # At a link whose target is gone the rebuilt names live in memory only (B75). Accepted edge (P4): every such load first
+    # drops her own names and then puts them back, and a write of one of them in that moment would replace the link.
+    if question_notice.link_gone(path, persona_dir):
+        vocab_heal_marker.clear(path)  # a later save may write fewer names than these: the next load of that file heals it
+        return vocabulary_file.reload_entries(recon_data)
     if not extensions:
         return 0
     registered, written = _rebuild_from_memories(path, recon_data, persona_dir=persona_dir)

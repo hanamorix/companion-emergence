@@ -268,6 +268,12 @@ def is_link(path: str | Path) -> bool:
     return os.path.islink(path)
 
 
+def is_dangling_link(path: str | Path) -> bool:
+    """True when ``path`` is a symbolic link whose target is gone (#838 B75): the one test of that. ``OSError`` as
+    :func:`stat_path` raises it."""
+    return is_link(path) and stat_path(path) is None
+
+
 def stat_path(path: str | Path) -> PathStat | None:
     """One ``os.stat`` of ``path`` (symbolic links followed). A missing path is ``None``; any other ``OSError`` raises.
 

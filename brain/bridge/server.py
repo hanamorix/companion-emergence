@@ -97,6 +97,7 @@ from brain.chat.voice import read_sound_voice
 from brain.emotion import engine as emotion_engine
 from brain.emotion import vocabulary, vocabulary_access, vocabulary_file
 from brain.emotion.engine_state_names import run_state_names_pass
+from brain.health import question_notice
 from brain.health.alarm import compute_pending_alarms
 from brain.health.json_io import Recovery, iter_jsonl
 from brain.health.parse_failures import count_recent as count_recent_parse_failures
@@ -105,6 +106,7 @@ from brain.ingest.buffer import _SESSION_ID_RE as _BUFFER_SESSION_ID_RE
 from brain.memory import cost_series
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.paths import get_home
 from brain.persona_config import PersonaConfig
 from brain.tools.dispatch import dispatch
 from brain.update.overlay import loaded_overlay
@@ -1430,6 +1432,8 @@ def build_app(
             # the pass still runs; the old-file fold below then treats the registry as incomplete.
             _registry_complete = not _import_setting_modules()
             sync_file(startup_copy=True)
+            # A settings file that is a link whose target is gone was left as it is: this kindled's window says so (B75).
+            question_notice.link_gone(get_home() / tunables.FILE_NAME, persona_dir)
         except Exception as _exc:  # noqa: BLE001
             _registry_complete = False
             logger.warning("tunables boot pass skipped: %s", _exc)
@@ -1464,8 +1468,10 @@ def build_app(
             cfg_path = persona_dir / "persona_config.json"
             _cfg = PersonaConfig.load(cfg_path, persona_dir=persona_dir)
             _cfg.touch_last_opened()
-            _cfg.save(cfg_path, persona_dir=persona_dir)
-            logger.debug("last_opened_at touched persona=%s", persona_dir.name)
+            # not over a link whose target is gone: the load gave the defaults and nothing is written there (B75)
+            if not question_notice.link_gone(cfg_path, persona_dir):
+                _cfg.save(cfg_path, persona_dir=persona_dir)
+                logger.debug("last_opened_at touched persona=%s", persona_dir.name)
         except Exception as _exc:  # noqa: BLE001
             logger.warning("could not touch last_opened_at: %s", _exc)
 
