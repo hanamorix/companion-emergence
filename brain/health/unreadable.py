@@ -70,7 +70,7 @@ from brain.emotion import vocab_heal_marker
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health import damage_note, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
-from brain.health.backup_zip import read_member
+from brain.health.backup_zip import held_or_full, read_member
 from brain.health.blob_repair import name_sha
 from brain.health.integrity_retry import DATABASE_FAULTS, TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
 from brain.health.json_io import (
@@ -813,6 +813,24 @@ def read_fault(path: Path) -> OSError | None:
     except OSError as exc:
         return exc
     return None
+
+
+def database_held(path: Path, exc: BaseException) -> bool:
+    """Whether ``exc``, met on the database ``path``, says that another program holds it: what the repair and the hourly copy
+    give ``sqlite_open.lost_changes``. Windows gives a held file to SQLite as "cannot open" or a disk error, so for those the
+    file is read plainly and asked about."""
+    if isinstance(exc, OSError):
+        return held_or_full(path, exc)
+    cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
+    if cause is None:
+        return False
+    if is_lock_error(cause):
+        return True
+    code = getattr(cause, "sqlite_errorcode", None)
+    if not isinstance(code, int) or code & 0xFF not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR):
+        return False
+    fault = read_fault(path)
+    return fault is not None and held_or_full(path, fault)
 
 
 def _report(persona_dir: Path, path: Path, exc: BaseException) -> None:

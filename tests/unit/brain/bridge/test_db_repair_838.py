@@ -26,7 +26,7 @@ from brain import dev_constants, process_identity
 from brain.bridge import daemon, db_repair, kill, shutdown_progress, state_file, stop_everything
 from brain.bridge.stop_everything import _kill_command as real_kill_command
 from brain.emotion import engine_files
-from brain.health import damage_note, db_copy, question_notice
+from brain.health import damage_note, db_copy, question_notice, unreadable
 from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
@@ -176,6 +176,77 @@ def test_a_damaged_pair_is_restored_from_its_copies_and_started(persona, starts,
     assert set(restored) == set(PAIR) and all(record[name]["copied_at"] in restored[name] for name in PAIR)
     assert all("recorded after it were made again" in text and "not in it" not in text for text in restored.values())
     _assert_restored(persona)
+
+
+def _put_in_place(db: Path, content: bytes) -> None:
+    """As a person does with the app closed: the file, without the side files of the one it replaces."""
+    for suffix in ("-wal", "-shm"):
+        db.with_name(db.name + suffix).unlink(missing_ok=True)
+    db.write_bytes(content)
+
+
+@pytest.mark.parametrize("new_file", [False, True], ids=["older", "new-and-empty"])
+@pytest.mark.parametrize("gone", [RECORD, dev_constants.CHANGE_LOG_DIRNAME], ids=["log-there", "record-there"])
+def test_the_copy_job_keeps_the_copy_from_a_replaced_database(persona, starts, _no_real_stop, gone, new_file):
+    """#838 B81: the job runs before any open."""
+    _remember(persona, "old")
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    assert db_copy.copy_databases(persona)
+    copies = {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR}
+    if new_file:
+        MemoryStore(persona.parent / "memories.db").close()
+        older = (persona.parent / "memories.db").read_bytes()
+    _put_in_place(persona / "memories.db", older)
+    (persona / gone).unlink() if gone == RECORD else shutil.rmtree(persona / gone)
+    _new_process()
+
+    db_copy.copy_databases(persona)
+
+    assert {name: (persona / f"{name}.bak1").read_bytes() for name in PAIR} == copies
+    assert _note(persona)["databases"] == PAIR
+    if gone != RECORD:  # without the record the repair has no verified copy and asks, as after an open
+        sqlite_open._run_recorded.clear()
+        shutil.rmtree(persona / dev_constants.COMMAND_RUNS_DIRNAME, ignore_errors=True)
+        db_repair.run_repair(persona, sleep=_no_sleep)
+        _assert_restored(persona)
+
+
+def test_a_lone_pair_member_behind_its_log_keeps_its_copy(persona, _no_real_stop):
+    MemoryStore(persona / "memories.db").close()
+    older = (persona / "memories.db").read_bytes()
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new(content="newer", memory_type="event", domain="d"))
+    db_copy.copy_databases(persona)
+    copy = (persona / "memories.db.bak1").read_bytes()
+    _put_in_place(persona / "memories.db", older)
+
+    db_copy.copy_databases(persona)
+
+    assert (persona / "memories.db.bak1").read_bytes() == copy
+
+
+def test_a_writer_that_starts_during_the_comparison_is_no_finding(persona, _no_real_stop, monkeypatch):
+    _copied_persona(persona)
+    real, writers = sqlite_open.stat_path, []
+
+    def write_then_stat(path):
+        if Path(path).name == "memories_changes.db" and not writers:
+            writers.append(None)  # the writer's own open comes here too
+            writers[0] = MemoryStore(persona / "memories.db")
+            writers[0].create(Memory.create_new(content="live", memory_type="event", domain="d"))
+        return real(path)
+
+    monkeypatch.setattr(sqlite_open, "stat_path", write_then_stat)
+    with closing(sqlite3.connect(persona / "memories.db")) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # closed cleanly: no -wal when the comparison looks
+
+    db_copy.copy_databases(persona)
+    writers[0].close()
+
+    assert _note(persona) is None
+    with closing(sqlite3.connect(persona / "memories.db.bak1")) as conn:
+        assert ("live",) in conn.execute("SELECT content FROM memories").fetchall()
 
 
 @pytest.mark.parametrize("name", ["known_names.db", "crystallizations.db", "kindled_link/kindled_link.db", "data/works.db"])
@@ -852,7 +923,7 @@ def _held_on_windows(persona: Path, monkeypatch) -> Callable[[], None]:
     refused.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
     real = db_repair.check_database_file
     monkeypatch.setattr(db_repair, "check_database_file", _fail_nth(real, 1, refused))
-    monkeypatch.setattr(db_repair, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
+    monkeypatch.setattr(unreadable, "read_fault", lambda path: OSError(errno.EBUSY, "in use"))
     return lambda: None
 
 

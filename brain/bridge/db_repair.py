@@ -93,11 +93,10 @@ from brain import dev_constants
 from brain.bridge import daemon, shutdown, state_file, stop_everything
 from brain.health import damage_note, integrity_retry, question_notice
 from brain.health.anomaly import AnomalyAction, BrainAnomaly, BrainIntegrityError
-from brain.health.backup_zip import held_or_full
 from brain.health.db_copy import record_entry
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.health.report import report_anomaly, report_io_fault
-from brain.health.unreadable import read_fault
+from brain.health.unreadable import database_held
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.recovery import engine as recovery
@@ -132,7 +131,6 @@ from brain.utils.sqlite_open import (
     database_file_state,
     database_holds_no_table,
     end_put_back_refusal,
-    is_lock_error,
     is_not_the_files_fault,
     keep_existing_links,
     look_before_connect,
@@ -472,14 +470,14 @@ def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
                 damaged = True
                 continue
         except (OSError, BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
-            if _is_held(db, exc):
+            if database_held(db, exc):
                 raise
             damaged = True
             continue
         try:
-            finding = lost_changes(db, _is_held)  # an ``OSError`` (the pair record) is a failed attempt
+            finding = lost_changes(db, database_held)  # an ``OSError`` (the pair record) is a failed attempt
         except integrity_retry.DATABASE_FAULTS as exc:
-            if _is_held(db, exc):
+            if database_held(db, exc):
                 raise
             damaged = True
             continue
@@ -492,23 +490,6 @@ def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
         if older not in lost and (older is None or older in compared):
             damage_note.set_older(persona_dir, lost[0] if lost else None)
     return damaged or bool(lost)
-
-
-def _is_held(path: Path, exc: BaseException) -> bool:
-    """Whether ``exc``, met on the database ``path``, says that another program holds it. Windows gives a held file to SQLite
-    as "cannot open" or a disk error, so for those the file is read plainly and asked about."""
-    if isinstance(exc, OSError):
-        return held_or_full(path, exc)
-    cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
-    if cause is None:
-        return False
-    if is_lock_error(cause):
-        return True
-    code = getattr(cause, "sqlite_errorcode", None)
-    if not isinstance(code, int) or code & 0xFF not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR):
-        return False
-    fault = read_fault(path)
-    return fault is not None and held_or_full(path, fault)
 
 
 def _nothing_found(persona_dir: Path, no_entries: dict[str, str]) -> None:
@@ -1095,7 +1076,7 @@ def _passes_the_look(db: Path) -> bool:
     copy. One that cannot be looked at does not pass. The comparison counts links only from a ``hebbian.db`` that passes: a link
     that weakened away is not in it any more, while an older or damaged file can still show it (B65)."""
     try:
-        return not _fails_check(db, leave=True) and lost_changes(db, _is_held) is None
+        return not _fails_check(db, leave=True) and lost_changes(db, database_held) is None
     except Exception as exc:  # noqa: BLE001 - a comparison that fails never stops the repair
         logger.warning("repair: %s could not be looked at (%s)", db.name, exc)
         return False
