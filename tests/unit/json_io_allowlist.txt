@@ -37,6 +37,7 @@ brain/kindled_link/session_engine.py::not-file-io::1   # not-file: sqlite-or-wir
 brain/kindled_link/tick.py::not-file-io::3   # not-file: sqlite-or-wire
 brain/maker/maker.py::not-file-io::1   # not-file: model-reply
 brain/maker/persist.py::not-file-io::1   # not-file: sqlite-or-wire
+brain/mcp_server/__init__.py::not-file-io::2   # not-file: sqlite-or-wire
 brain/mcp_server/audit.py::not-file-io::2   # not-file: prompt-or-log
 brain/mcp_server/tools.py::not-file-io::2   # not-file: prompt-or-log
 brain/memory/relevance_judge.py::not-file-io::1   # not-file: model-reply
