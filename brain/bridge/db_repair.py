@@ -1451,8 +1451,10 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
 
     A lost record refuses nothing here: the replay of the change logs brings both copies to one moment (#838 B93). Accepted
     edge (P4, the owner): with the record lost, one copy swapped by hand for an older one and exactly one cleared change
-    between it and its partner, the replay goes over that break and the change is lost without a word. In the same family: a
-    change log made new and still empty beside a live file whose counter cannot be read shows no break at all."""
+    between it and its partner, the replay goes over that break and the change is lost without a word.
+
+    Known gap, not decided: a change log made new and still empty, beside a live file whose counter cannot be read, shows no
+    break at all, so with the record lost the copies go back with nothing replayed and no question."""
     copies = [database_copy_path(db) for db in databases]
     found = [stat_path(copy) for copy in copies]
     if any(one is None for one in found):
@@ -1482,7 +1484,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
                 raise _NoVerifiedCopyError("the record of the pair does not match the copies")
             check_database_file(temp, caller="repair", mends=db)
             if not copy_holds_its_table(temp, db.name):
-                raise _NoVerifiedCopyError(f"the copy of {db.name} holds no table")
+                raise _NoVerifiedCopyError(f"the copy of {db.name} does not hold its table")
         except UnicodeDecodeError as exc:  # from reading the counter: SQLite's error text quotes a damaged file's bytes
             raise _NoVerifiedCopyError(f"the copy of {db.name} is damaged") from exc
         except BrainIntegrityError as exc:
