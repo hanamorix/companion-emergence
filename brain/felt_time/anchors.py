@@ -144,8 +144,9 @@ def extract_all_with_meta(persona_dir: Path) -> tuple[list[Anchor], ExtractMeta]
 
 def _rows(log_path: Path) -> Iterator[tuple[str, dict]]:
     """(source_ref, row) for every valid row of a log, its year archives first: the rotation moves a year's rows whether
-    they were read or not (#954). An unreadable log raises; an archive that cannot be read gives the rows before the
-    damage and a warning, because it never heals and would stop felt time for good."""
+    they were read or not (#954). An unreadable log raises; a truncated or unreadable archive gives the rows before the
+    damage and a warning, because it never heals and would stop felt time for good. A line the parser cannot load raises
+    in either, but the rotation leaves such a line out of an archive."""
     for archive in year_archives(log_path):
         for idx, row in enumerate(iter_jsonl(archive), start=1):
             yield f"{archive.name}:{idx}", row
