@@ -166,8 +166,11 @@ def test_a_reflex_rests_after_a_real_fire_and_not_after_an_impossible_one(tmp_pa
 
     try:
         assert not rests(NOW + MONTH)
+        assert not rests(NOW - timedelta(hours=20))
         assert rests(NOW + timedelta(hours=5))
         assert rests(NOW + MONTH, NOW - timedelta(hours=5))
+        _write_single_arc(tmp_path / "arcs.json", trigger={"love": 5}, cooldown_hours=1e9)  # "never again"
+        assert rests(NOW - timedelta(hours=20))
     finally:
         store.close()
 

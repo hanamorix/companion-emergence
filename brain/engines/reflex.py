@@ -11,7 +11,7 @@ import logging
 import string
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -23,7 +23,7 @@ from brain.health.json_io import Recovery, read_json, read_json_result, write_js
 from brain.memory.store import Memory, MemoryStore
 from brain.utils.emotion import format_emotion_summary
 from brain.utils.memory import days_since_human
-from brain.utils.time import iso_utc, parse_iso_utc
+from brain.utils.time import iso_utc, parse_iso_utc, within_cooldown
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
@@ -305,11 +305,11 @@ class ReflexLog:
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count)
 
-    def last_fire_for_arc(self, arc_name: str, *, before: datetime | None = None) -> datetime | None:
-        """Return the most recent fired_at for the given arc, or None. With ``before``, only earlier fires count."""
+    def last_fire_for_arc(self, arc_name: str) -> datetime | None:
+        """Return the most recent fired_at for the given arc, or None."""
         most_recent: datetime | None = None
         for fire in self.fires:
-            if fire.arc_name != arc_name or (before is not None and fire.fired_at >= before):
+            if fire.arc_name != arc_name:
                 continue
             if most_recent is None or fire.fired_at > most_recent:
                 most_recent = fire.fired_at
@@ -449,13 +449,10 @@ class ReflexEngine:
             if days_since_human < arc.days_since_human_min:
                 skipped.append(ArcSkipped(arc_name=arc.name, reason="days_since_human_too_low"))
                 continue
-            # A fire a whole cooldown ahead was written while the clock ran ahead: it holds nothing back and hides no real one (#1002).
-            last = log.last_fire_for_arc(arc.name, before=now + timedelta(hours=arc.cooldown_hours))
-            if last is not None:
-                hours_since = (now - last).total_seconds() / 3600.0
-                if hours_since < arc.cooldown_hours:
-                    skipped.append(ArcSkipped(arc_name=arc.name, reason="cooldown_active"))
-                    continue
+            # Every fire, not only the latest: one written while the clock ran ahead must not hide a real one (#1002).
+            if any(f.arc_name == arc.name and within_cooldown(f.fired_at, now, arc.cooldown_hours) for f in log.fires):
+                skipped.append(ArcSkipped(arc_name=arc.name, reason="cooldown_active"))
+                continue
             eligible.append(arc)
 
         return eligible, skipped
