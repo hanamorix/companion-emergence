@@ -15,7 +15,6 @@ from brain.memory.embedding_matrix import build_embedding_matrix
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 
-
 # A dream about a loss must not weave in other memories, and what a peer said must not turn up in a dream as her own.
 _LEFT_ALONE = frozenset({"grief_event", "kindled_peer"})
 
