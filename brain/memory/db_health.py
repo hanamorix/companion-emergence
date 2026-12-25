@@ -1,4 +1,4 @@
-"""Once-per-process memories.db FTS5 health check (INC-3, spec §6c, S60-S62, S74).
+"""The memories.db FTS5 health check (INC-3, spec §6c, S60-S62, S74).
 
 Before this fix, `MemoryStore.__init__` ran the FTS5 integrity-check +
 conditional rebuild backstop on EVERY open (`_boot_fts_backstop`, retired) —
@@ -11,14 +11,13 @@ same `except sqlite3.DatabaseError` as real corruption and treated as
 the window in which a per-turn store construction could stall behind a
 concurrent writer (O16).
 
-This module runs the check explicitly, at most once per process per resolved
-database path, classifies the result, makes the FTS index anew only on real
-damage, logs what it finds wrong and writes a row for an index made anew
-(#838 spec 6.1, B76). The shared open calls it at a process's first open of
-`memories.db`, before the integrity check, in every process (#838 spec 8.7;
-whether it stays in every process is settled by the pre-ship measurement
-A-56). The one other time it runs is after a failed save of a new memory
-(`MemoryStore._mend_search_index`, on the store's own connection).
+This module runs the check explicitly, classifies the result, makes the FTS
+index anew only on real damage, logs what it finds wrong and writes a row for an
+index made anew (#838 spec 6.1, B76). The bridge calls it at its start, at most
+once per process per resolved database path (#838 B90). The shared open calls it
+only when a first open's integrity check of `memories.db` does not pass. The
+bridge's hourly copy job makes it before it copies `memories.db`. It also runs after a failed save of
+a new memory (`MemoryStore._mend_search_index`, on the store's own connection).
 
 The damage looked for: a statement of the index or of its triggers that is not
 the app's, FTS5's own check at rank 1, a count of indexed texts that differs,
@@ -230,6 +229,11 @@ def run_fts_health_check_once(db_path: str | Path) -> None:
         _checked_paths.add(resolved)
 
     # the path as given, so that this open and the store's report under one key through a linked folder
+    run_fts_health_check(db_path)
+
+
+def run_fts_health_check(db_path: str | Path) -> None:
+    """The check itself, on a connection of its own: each call makes it (#838 B90)."""
     conn = MemoryStore.connect_for_fts_health(db_path)
     try:
         check_and_mend_search_index(conn, db_path)

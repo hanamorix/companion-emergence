@@ -321,12 +321,12 @@ def _source_memory_snippet(store: MemoryStore, candidate: dict) -> str | None:
     return content[:400]
 
 
-def _related_memory_snippets(
+def _related_memories(
     store: MemoryStore,
     candidate_text: str,
     limit: int = 3,
-) -> list[str]:
-    """Pull related memories via text search.
+) -> list[tuple[str, str]]:
+    """Pull related memories via text search: each one's id and an excerpt.
 
     Best-effort — if search fails, returns empty list. The decision still
     happens, it just has less context.
@@ -341,12 +341,8 @@ def _related_memory_snippets(
         logger.warning("related memory lookup failed: %s", exc)
         return []
 
-    snippets: list[str] = []
-    for m in memories:
-        text = m.content
-        if text:
-            snippets.append(text[:180].replace("\n", " "))
-    return snippets
+    # Each with its id: the audit row stores the ids, and arcs open from them (#676).
+    return [(m.id, m.content[:180].replace("\n", " ")) for m in memories if m.content]
 
 
 def _current_emotional_summary(persona_dir: Path) -> str:
@@ -640,7 +636,9 @@ def _review_pending_candidates_locked(
                 )
                 continue
 
-            related = _related_memory_snippets(store, record.get("text", ""))
+            related_memories = _related_memories(store, record.get("text", ""))
+            related = [excerpt for _, excerpt in related_memories]
+            related_ids = [memory_id for memory_id, _ in related_memories]
             source_moment = _source_memory_snippet(store, record)
             messages = _build_messages(
                 record,
@@ -685,7 +683,7 @@ def _review_pending_candidates_locked(
                 report.model_failures += 1
                 report.decisions.append(decision)
                 if not append_audit_entry(
-                    persona_dir, decision, record, related, emotional_summary, None, dry_run
+                    persona_dir, decision, record, related, emotional_summary, None, dry_run, related_ids
                 ):
                     report.audit_failures += 1
                 report.deferred += 1
@@ -721,6 +719,7 @@ def _review_pending_candidates_locked(
                 emotional_summary,
                 planned_crystallization_id,
                 dry_run,
+                related_ids,
             )
             if not audit_ok:
                 report.audit_failures += 1

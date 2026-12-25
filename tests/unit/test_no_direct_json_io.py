@@ -1143,6 +1143,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/memory/judge_lora.py",  # #838 step 11b (2.3): a judge pointer that cannot be read, reported by the read
         "brain/kindled_link/identity.py",  # #838 step 18 (9.3): a fingerprint record that cannot be read, reported by the read
         "brain/initiate/audit.py",  # #838 step 28 (4.1): a failed keep-aside has reported itself; the state change is not written
+        "brain/narrative_memory/__init__.py",  # #838 6.4: the arcs pass goes on without a store that refused to open
         "brain/initiate/emit.py",  # #838 step 26b (2.3): a set-aside queue file that fails to read or delete stays, reported
         "brain/memory/pending.py",  # #838 step 26b (2.3): the same for the pending queue's set-aside files
         "brain/initiate/reflection.py",  # #841: d_reason's string escape (owner decision 2026-11-28)

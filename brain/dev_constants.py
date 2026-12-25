@@ -549,6 +549,8 @@ HORIZON_IMPORTANCE_GAIN = 52.0
 # and keeps at most this many members (the lowest-salience members are evicted past it).
 ARC_STALE_LIVED_HOURS: float = 72.0
 MAX_ARC_MEMBERS: int = 50
+# The longest title an arc opened from a moment gets (`arc_title`, #676): a longer label is cut at a word and ends in an ellipsis.
+ARC_TITLE_MAX_CHARS: int = 60
 
 # Hebbian-OR-embedding membership test of `brain.narrative_memory.membership` (spec §4). One membership rule: a
 # memory joins an arc when its Hebbian weight to a member reaches the first threshold OR its cosine similarity to the
