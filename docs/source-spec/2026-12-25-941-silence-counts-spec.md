@@ -20,9 +20,16 @@ For every message she sent on her own that the user saw and neither answered on 
 - **The Reply button and the close button win.** They are recorded as before, also after one of these states: a late reply still resets the count. An answer that arrives while the check runs stands.
 - **Voice edits don't count.** They wait for a yes or no however long it takes (#925).
 - **A week back.** Messages sent more than seven days ago are left alone, so the first check after an update doesn't count months of old silence at once.
-- **If a conversation can't be read,** nothing is recorded and the review goes on; the next check tries again.
+- **If a conversation, open or archived, or her memory can't be opened,** nothing is recorded and the review goes on; the next check tries again.
 
-No new file, field, setting or text. An older brain knows both states already.
+No new file, field or setting. An older brain knows both states already.
+
+## What she reads
+
+Both texts were approved by the owner on 2026-12-25.
+
+- **Her chat prompt,** for up to a day after an unclear answer: `acknowledged_unclear ({user_name} wrote in the chat within an hour of seeing it; it may or may not have been an answer)`. The old line, "(no clear topical thread since you saw it)", was never shown because nothing set the state. It was wrong twice: the user saw it, not her, and nobody checked the topic.
+- **Her editorial track record** (adaptive mode only, off by default) has a new line: `{n_unanswered} reached unanswered  ← {user_name} saw it and said nothing about it`. Without it these messages would take places among the last 20 and not be shown.
 
 ## Wiring
 
@@ -32,10 +39,12 @@ No new file, field, setting or text. An older brain knows both states already.
   - the ignore streak, and through it the gaps between her messages (`gates.py`);
   - her memory of the message, which recall can bring up;
   - the "Recent outbound" and "Pending uncertainty" lines in her chat prompt, for messages of the last 24 hours;
-  - her record of how earlier messages went, which the editorial step reads (working since #979).
+  - her record of how earlier messages went, which the editorial step reads in adaptive mode. Nothing fills that record until #980 is merged.
 
 ## Known limits
 
 - A card on a visible window that nobody is looking at counts as seen.
 - Whether a chat line was about her message isn't judged. Within the hour it is unclear whatever it says; later it is silence whatever it says.
+- An archive folder that can't be listed looks empty, so a chat line in it is missed.
+- In the track record, a message counted as unclear stays unclear after a late reply (#999).
 - A reply in the few milliseconds between writing the state and writing the memory leaves the older memory text. The log and the count are right.

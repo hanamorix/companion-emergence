@@ -644,6 +644,7 @@ Last 20 closed decisions:
     • {n_replied} reached replied_explicit  ← {user_name} engaged
     • {n_acknowledged} reached acknowledged_unclear
     • {n_dismissed} reached dismissed       ← {user_name} ↩'d
+    • {n_unanswered} reached unanswered  ← {user_name} saw it and said nothing about it
     • {n_pending} still pending
 
   FILTERED:

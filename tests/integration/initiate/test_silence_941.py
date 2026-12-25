@@ -3,24 +3,31 @@ supervisor's real initiate-review tick, with the conversation files and the real
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from brain.bridge import supervisor
 from brain.bridge.provider import FakeProvider
 from brain.bridge.server import build_app
 from brain.bridge.supervisor import _run_initiate_review_tick
+from brain.health import json_io
 from brain.health.json_io import append_jsonl
 from brain.ingest.buffer import append_archive, ingest_turn
 from brain.initiate import silence
+from brain.initiate.adaptive import CalibrationRow, append_calibration_row, build_calibration_block
 from brain.initiate.ambient import build_outbound_recall_block
 from brain.initiate.audit import iter_initiate_audit_full
 from brain.initiate.memory import write_initiate_memory
 from brain.initiate.user_pattern import compute_user_presence
 from brain.memory.store import MemoryStore
+from brain.pronouns import resolve, to_dict
 
 
 class _Bus:
@@ -32,13 +39,14 @@ def _ago(hours: float) -> str:
     return (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
 
 
-def _sent(persona: Path, audit_id: str, *, sent: float, seen: float | None, kind: str = "message", then: str = "") -> None:
+def _sent(persona: Path, audit_id: str, *, sent: float, seen: float | None, kind: str = "message", then: str = "",
+          then_at: float | None = None) -> None:
     """A message she sent ``sent`` hours ago, on the screen ``seen`` hours ago, with the memory of it."""
     steps = [{"to": "delivered", "at": _ago(sent)}]
     if seen is not None:
         steps.append({"to": "read", "at": _ago(seen)})
     if then:
-        steps.append({"to": then, "at": _ago(seen or sent)})
+        steps.append({"to": then, "at": _ago(then_at or seen or sent)})
     append_jsonl(persona / "initiate_audit.jsonl", {
         "audit_id": audit_id, "candidate_id": audit_id, "ts": _ago(sent), "kind": kind, "subject": "the lake",
         "tone_rendered": "I keep thinking of the lake.", "decision": "send_quiet", "decision_reasoning": "r", "gate_check": {},
@@ -95,6 +103,8 @@ def test_an_answer_in_the_chat_within_the_hour_is_unclear_and_she_hears_so_the_s
         pytest.param(50, 49, None, id="away ever since"),
         pytest.param(50, None, 40, id="never on the screen"),
         pytest.param(50, 49, 49.5, id="the only chat was before it was seen"),
+        pytest.param(24.5, 23.9, 20, id="the day is nearly over"),
+        pytest.param(50, 49, 24.9, id="the first chat came just after the day"),
         pytest.param(24 * 9, 24 * 9 - 1, 24 * 9 - 5, id="older than a week"),
     ],
 )
@@ -122,6 +132,24 @@ def test_her_own_lines_a_voice_edit_and_an_answered_message_do_not_count(tmp_pat
     ]
 
 
+@pytest.mark.parametrize(("chat", "state"), [(24.05, "acknowledged_unclear"), (23.95, "unanswered"), (1.1, "unanswered")])
+def test_the_hour_and_the_day_start_when_it_was_first_seen(tmp_path: Path, chat: float, state: str) -> None:
+    _sent(tmp_path, "ia_1", sent=30, seen=25, then="read", then_at=12)  # seen again after a restart of the app
+    _chat(tmp_path, chat)
+    _tick(tmp_path)
+    assert _state(tmp_path) == state
+
+
+def test_she_remembers_it_with_the_users_name(tmp_path: Path) -> None:
+    config = {"user_name": "Robin", "user_pronouns": to_dict(resolve("he/him"))}
+    (tmp_path / "persona_config.json").write_text(json.dumps(config), encoding="utf-8")
+    _sent(tmp_path, "ia_1", sent=26, seen=25)
+    _chat(tmp_path, 20)
+    _tick(tmp_path)
+    assert "I reached out to Robin" in _remembers(tmp_path)
+    assert "He hasn't said anything about it" in _remembers(tmp_path)
+
+
 def test_a_chat_that_has_been_closed_and_archived_is_found(tmp_path: Path) -> None:
     _sent(tmp_path, "ia_1", sent=26, seen=25)
     append_archive(tmp_path, "s0", [{"session_id": "s0", "speaker": "user", "text": "hello", "ts": _ago(20)}])
@@ -129,11 +157,19 @@ def test_a_chat_that_has_been_closed_and_archived_is_found(tmp_path: Path) -> No
     assert _state(tmp_path) == "unanswered"
 
 
-def test_three_in_a_row_make_her_wait_longer_and_a_late_reply_resets_it(tmp_path: Path) -> None:
+def test_three_in_a_row_make_her_wait_longer_and_a_late_reply_resets_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     for i, hours in enumerate((80, 54, 28)):
         _sent(tmp_path, f"ia_{i}", sent=hours, seen=hours - 1)
         _chat(tmp_path, hours - 5)
+    given: list[int] = []
+    real = supervisor.run_initiate_review_tick
+    monkeypatch.setattr(
+        supervisor, "run_initiate_review_tick", lambda *a, **k: (given.append(k["user_presence"].ignore_streak), real(*a, **k))
+    )
     _tick(tmp_path)
+    assert given == [3], "the same review already counts them"
     assert compute_user_presence(tmp_path).ignore_streak == 3
     with TestClient(build_app(persona_dir=tmp_path, client_origin="tests")) as client:
         done = client.post("/initiate/state", json={"audit_id": "ia_2", "new_state": "replied_explicit"})
@@ -174,3 +210,69 @@ def test_a_conversation_that_cannot_be_read_does_not_stop_the_review(tmp_path: P
     _run_initiate_review_tick(tmp_path, FakeProvider(), Bus())
     assert published == ["initiate_review_tick"]
     assert _state(tmp_path) == "read", "not guessed at while a conversation is out of reach"
+
+
+def test_an_archive_that_cannot_be_read_is_not_taken_for_silence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sent(tmp_path, "ia_1", sent=26, seen=25)
+    _chat(tmp_path, 10)
+    append_archive(tmp_path, "s0", [{"session_id": "s0", "speaker": "user", "text": "hello", "ts": _ago(24.8)}])
+    (archive,) = (tmp_path / "archived_conversations").glob("s0*.jsonl")
+
+    def refused(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == archive:
+            raise PermissionError(13, "in use", str(path))
+        return open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(json_io, "open", refused, raising=False)
+        _tick(tmp_path)
+    _tick(tmp_path)
+    assert _state(tmp_path) == "acknowledged_unclear"
+
+
+def test_a_memory_store_that_cannot_be_opened_leaves_it_for_the_next_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sent(tmp_path, "ia_1", sent=26, seen=25)
+    _chat(tmp_path, 20)
+
+    def locked(*_a: Any, **_k: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(silence, "MemoryStore", locked)
+        _tick(tmp_path)
+    assert _state(tmp_path) == "read"
+    _tick(tmp_path)
+    assert _state(tmp_path) == "unanswered"
+    assert "said anything about it" in _remembers(tmp_path)
+
+
+@pytest.mark.parametrize(("config", "who"), [({"user_name": "Robin"}, "Robin"), (None, "the user")])
+def test_her_prompt_says_what_happened_after_an_unclear_answer(tmp_path: Path, config: dict | None, who: str) -> None:
+    if config:
+        (tmp_path / "persona_config.json").write_text(json.dumps(config), encoding="utf-8")
+    _sent(tmp_path, "ia_1", sent=3, seen=2)
+    _chat(tmp_path, 1.5)
+    _tick(tmp_path)
+    block = build_outbound_recall_block(tmp_path)
+    assert block is not None
+    assert block.endswith(
+        f"acknowledged_unclear ({who} wrote in the chat within an hour of seeing it; it may or may not have been an answer)"
+    )
+
+
+def test_her_track_record_counts_the_messages_passed_over(tmp_path: Path) -> None:
+    for n in range(3):
+        append_calibration_row(
+            tmp_path,
+            CalibrationRow(
+                ts_decision=_ago(30), ts_closed=_ago(1), candidate_id=f"c{n}", source="dream", decision="promote",
+                confidence="high", model_tier="haiku", promoted_to_state="unanswered", filtered_recurred=None,
+                reason_short="",
+            ),
+        )
+    block = build_calibration_block(tmp_path, user_name="Robin")
+    assert "\n    • 3 reached unanswered  ← Robin saw it and said nothing about it\n" in block

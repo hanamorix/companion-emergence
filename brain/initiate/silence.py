@@ -49,12 +49,13 @@ def record_silences(persona_dir: Path) -> None:
 
 def _user_chats_since(persona_dir: Path, since: datetime) -> list[datetime]:
     """When the user wrote in the chat from ``since`` on. The open conversations are read first: one that is closed meanwhile
-    is then found in the archive. An open one that can't be read raises, and the next tick tries again."""
+    is then found in the archive. A file that can't be read raises, and the next tick tries again: its lines could be the
+    answer."""
     found = []
     for path in (persona_dir / "active_conversations").glob("*.jsonl"):
         found += [turn.get("ts") for turn in iter_jsonl(path, recover=Recovery.RAISE) if turn.get("speaker") == "user"]
     for path in archived_files_written_since(persona_dir, since):
-        found += [turn.get("ts") for turn in iter_jsonl(path) if turn.get("speaker") == "user"]
+        found += [turn.get("ts") for turn in iter_jsonl(path, recover=Recovery.RAISE) if turn.get("speaker") == "user"]
     return [at for ts in found if (at := lenient_utc(ts)) is not None and at >= since]
 
 
@@ -65,11 +66,12 @@ def _passed_over_so_far(row: AuditRow) -> bool:
 
 
 def _record(persona_dir: Path, row: AuditRow, state: StateName, at: str) -> None:
-    # Checked again under the log's lock: an answer that came in the meantime stands.
-    if not update_audit_state(persona_dir, audit_id=row.audit_id, new_state=state, at=at, only_if=_passed_over_so_far):
-        return
     config = PersonaConfig.load(persona_dir / "persona_config.json")
+    # Opened first: when it can't be, the message stays as it is for the next tick.
     with closing(MemoryStore(persona_dir / "memories.db", integrity_check=False)) as store:
+        # Checked again under the log's lock: an answer that came in the meantime stands.
+        if not update_audit_state(persona_dir, audit_id=row.audit_id, new_state=state, at=at, only_if=_passed_over_so_far):
+            return
         update_initiate_memory_for_state(
             store,
             audit_id=row.audit_id,
