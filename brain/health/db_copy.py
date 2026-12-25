@@ -57,7 +57,7 @@ from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import write_json
 from brain.health.report import report_anomaly, report_io_fault
-from brain.health.unreadable import database_held
+from brain.health.unreadable import database_is_held
 from brain.memory.embedding_backfill import LEGACY_EMBEDDINGS_DB_FILENAME
 from brain.utils.damaged_files import is_skipped_dir_name, relative_to_persona
 from brain.utils.file_ops import replace_file, stat_path
@@ -190,7 +190,7 @@ def _may_not_copy(persona_dir: Path, present: list[Path]) -> bool:
     cannot be read under its own name, as at the open)."""
     for db in present:
         try:
-            finding = lost_changes(db, database_held, beside_writers=True)
+            finding = lost_changes(db, database_is_held, beside_writers=True)
         except _FAILURES as exc:
             _report(persona_dir, persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME if isinstance(exc, OSError) else db, exc)
             return True

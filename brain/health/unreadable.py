@@ -816,10 +816,9 @@ def read_fault(path: Path) -> OSError | None:
     return None
 
 
-def database_held(path: Path, exc: BaseException) -> bool:
-    """Whether ``exc``, met on the database ``path``, says that another program holds it: what the repair and the hourly copy
-    give ``sqlite_open.lost_changes``. Windows gives a held file to SQLite as "cannot open" or a disk error, so for those the
-    file is read and asked about."""
+def database_is_held(path: Path, exc: BaseException) -> bool:
+    """Whether ``exc``, met on the database ``path``, says that another program holds it. Windows gives a held file to SQLite
+    as "cannot open" or a disk error, so for those the file is read plainly and asked about."""
     if isinstance(exc, OSError):
         return held_or_full(path, exc)
     cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
