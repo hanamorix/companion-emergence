@@ -29,6 +29,7 @@ from pathlib import Path
 
 from brain.bridge.persisted_cadence import advance, is_due, load_cadence, save_cadence
 from brain.health.json_io import Recovery, iter_jsonl, read_jsonl, read_jsonl_tail
+from brain.health.log_rotation import year_archives
 from brain.initiate import presence_state
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import lenient_utc
@@ -204,6 +205,11 @@ def _compute_ignore_streak_bounded(
     rows = _read_ignore_streak_window(persona_dir, window_n)
     if not _has_resolution(rows):
         rows = _read_ignore_streak_window(persona_dir, window_n_max)
+        # The yearly rotation archives the dismissed and answered ones, so the streak goes on in there (#975).
+        for archive in reversed(year_archives(audit_path)):
+            if _has_resolution(rows) or len(rows) >= window_n_max:
+                break
+            rows = [*read_jsonl(archive), *rows]
         if not _has_resolution(rows):
             log.debug(
                 "ignore-streak: no resolution found within window_n_max=%d rows; "

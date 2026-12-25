@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, write_jsonl
+from brain.health.log_rotation import year_archives
 from brain.initiate import presence_state
 from brain.initiate.d_call_schema import DCallRow
 from brain.initiate.schemas import AuditRow, StateName
@@ -151,26 +152,34 @@ def read_recent_audit(
     window_hours: float,
     now: datetime | None = None,
 ) -> Iterator[AuditRow]:
-    """Yield audit rows from the active file whose ts is within `window_hours`.
+    """Yield audit rows whose ts is within `window_hours` of `now` (defaults to datetime.now(UTC)), oldest first.
 
-    Streaming — does not load the full file. Archives are NOT scanned by
-    this reader (use iter_initiate_audit_full for that). The window is
-    relative to `now` (defaults to datetime.now(UTC)).
+    Reads the active file and the yearly archives the window reaches into (#975), and holds only the rows inside it.
+    An unreadable active file raises; an unreadable archive gives a warning, because it never heals.
     """
     path = persona_dir / "initiate_audit.jsonl"
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(hours=window_hours)
-    for rec in iter_jsonl(path, recover=Recovery.RAISE):
-        try:
-            row = AuditRow.from_dict(rec)
-        except KeyError:
-            continue
-        try:
-            row_ts = datetime.fromisoformat(row.ts)
-        except ValueError:
-            continue
-        if row_ts >= cutoff:
-            yield row
+    # A row is archived under the year as its ts is written; a day covers one written with another UTC offset.
+    first_year = (cutoff - timedelta(days=1)).year
+    archives = [a for a in year_archives(path) if int(a.name.split(".")[1]) >= first_year]
+    rows: list[tuple[datetime, AuditRow]] = []
+    for log in (*archives, path):
+        for rec in iter_jsonl(log, recover=Recovery.RAISE if log == path else Recovery.DEFAULT):
+            try:
+                row = AuditRow.from_dict(rec)
+            except KeyError:
+                continue
+            try:
+                row_ts = datetime.fromisoformat(row.ts)
+            except ValueError:
+                continue
+            if row_ts >= cutoff:
+                rows.append((row_ts, row))
+    # The active file can hold rows older than an archived one: those still waiting for an answer (#935).
+    rows.sort(key=lambda r: r[0])
+    for _ts, row in rows:
+        yield row
 
 
 def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:

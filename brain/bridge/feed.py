@@ -22,6 +22,7 @@ from typing import Literal
 
 from brain import prompt_strings
 from brain.health.json_io import iter_jsonl, read_jsonl
+from brain.health.log_rotation import year_archives
 from brain.maker.privacy import is_auto_surfaceable
 
 logger = logging.getLogger(__name__)
@@ -284,9 +285,13 @@ def build_soul_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
     are the marked moments where a candidate became permanent soul.
     Defer / reject / parse_error rows are operational noise.
     """
-    rows = read_jsonl(persona_dir / "soul_audit.jsonl")
-
-    crystallized = [r for r in rows if r.get("crystallization_id")]
+    path = persona_dir / "soul_audit.jsonl"
+    crystallized: list[dict] = []
+    # The live log, then the year archives, newest first, until there are enough (#975).
+    for log in (path, *reversed(year_archives(path))):
+        if len(crystallized) >= limit:
+            break
+        crystallized += [r for r in read_jsonl(log) if r.get("crystallization_id")]
     crystallized.sort(key=lambda r: r.get("ts") or "", reverse=True)
     crystallized = crystallized[:limit]
 
