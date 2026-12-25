@@ -115,9 +115,7 @@ def _rows(persona: Path) -> list[dict]:
         ("felt_time_state.json", "felt_time_state.json.bak2", OLD, "restored_from_bak2"),
         ("forgotten_memories.jsonl", "backups/forgotten_memories.jsonl", OLD, "restored_from_copy"),
         ("forgetting_state.json", "forgetting_state.json.bak1", OLD, "restored_from_bak1"),
-        # no valid backup: restored class is left, a rebuildable file is moved aside
-        ("source-manifest.json", None, None, None),
-        ("research_log.json", None, None, None),
+        # no valid backup: moved aside (the restored and class C files: the table below)
         ("arcs_state.json", None, b"", "reset_to_default"),
         ("active_conversations/poison/s1.span.jsonl", None, b"", "reset_to_default"),
         ("active_conversations/s1.cursor", None, b"", "reset_to_default"),
@@ -158,6 +156,100 @@ def test_the_pass_applies_each_files_class(persona, locked, name, copy, expected
     assert [k.read_bytes() for k in _kept(persona)] == [NEW]  # the unreadable bytes are kept
     assert [(r["kind"], r["action"]) for r in _rows(persona)] == [("io_fault", action)]
     assert question_notice.noted(persona) == []
+
+
+#: The files restored without asking and the class C files (2.4), one name of each kind, and what a look does with one that
+#: has no backup (B73).
+NOT_OFFERED = {
+    "felt_time_state.json": "moved",
+    "forgotten_memories.jsonl": "moved",
+    "soul_audit.jsonl": "moved",
+    "soul_audit.2025.jsonl.gz": "moved",
+    "initiate_audit.jsonl": "moved",
+    "initiate_audit.2025.jsonl.gz": "moved",
+    "initiate_d_calls.jsonl": "moved",
+    "d_calibration.jsonl": "moved",
+    "source-manifest.json": "moved",
+    "dreams.log.jsonl": "moved",
+    "emotion_growth.log.jsonl": "moved",
+    "heartbeats.log.jsonl": "moved",
+    "behavioral_log.jsonl": "moved",
+    "learned_patterns.jsonl": "moved",
+    "attunement/learned_patterns.jsonl": "moved",
+    "attunement/backfill_state.json": "moved",
+    "attunement/current_read.json": "moved",
+    "forgetting_state.json": "moved",
+    "research_log.json": "moved",
+    "research_recovery_state.json": "moved",
+    "soul_candidates.jsonl": "asked",  # missing, it reads as "no candidates"
+    "pass2_queue.json": "left",  # its queue's own code moves it where the drain looks
+}
+
+
+def test_the_table_of_files_that_are_not_offered_is_whole():
+    patterns = [
+        pattern
+        for file_class, group in unreadable.PERSONA_FILES
+        if file_class in (FileClass.RESTORE, FileClass.CLASS_C)
+        for pattern in group
+    ]
+    assert [p for p in patterns if not any(fnmatchcase(name, p) for name in NOT_OFFERED)] == []
+
+
+@pytest.mark.parametrize("name, outcome", NOT_OFFERED.items(), ids=list(NOT_OFFERED))
+def test_a_file_not_offered_with_no_backup(persona, locked, name, outcome):
+    path = _write(persona / name, NEW)
+    locked.lock(path)
+    question_notice.note(path)
+
+    run_unreadable_pass(persona)
+
+    locked.unlock()
+    if outcome == "moved":
+        # the alarm log itself is there again at once: the row about it starts the new one
+        assert path.exists() is (name == "heartbeats.log.jsonl")
+        assert [k.read_bytes() for k in _kept(persona)] == [NEW]
+        assert question_notice.noted(persona) == []
+        assert question_notice.read(persona)["info"] == []  # nothing in the window
+        assert [r["action"] for r in _rows(persona)] == ["reset_to_default"]
+    else:
+        assert path.read_bytes() == NEW and _kept(persona) == []
+        state = question_notice.read(persona)["files"][name]["state"]
+        assert (state == "ask") is (outcome == "asked")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pattern.replace("*", "x")
+        for file_class, group in unreadable.PERSONA_FILES
+        if file_class is FileClass.OFFER
+        for pattern in group
+        if not pattern.endswith(".db")  # probed through SQLite: its own tests
+    ],
+)
+def test_an_offered_file_with_no_backup_is_never_moved(persona, locked, name):
+    path = _write(persona / name, NEW)
+    locked.lock(path)
+    question_notice.note(path)
+
+    run_unreadable_pass(persona)
+
+    locked.unlock()
+    assert path.read_bytes() == NEW and _kept(persona) == []
+    assert question_notice.read(persona)["files"][name]["state"] != "ask"
+
+
+@pytest.mark.parametrize(
+    "live",
+    ["pending_candidates.jsonl", "pending_candidates.settled.jsonl", "initiate_candidates.jsonl", "pass2_queue.json"],
+)
+def test_a_lock_or_temp_beside_a_set_aside_queue_file_is_not_one(persona, live):
+    dated = f"{live}.2026-01-02T03-04-05Z"
+    for name in (dated, f"{dated}-1", f"{dated}.lock", f"{dated}.heal.lock", f"{dated}.t1-ab.new"):
+        _write(persona / "damaged_files" / name, b"{}")
+
+    assert [p.name for p in unreadable.queue_leftovers(persona / live)] == [dated, f"{dated}-1"]
 
 
 @pytest.mark.parametrize(

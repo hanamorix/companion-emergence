@@ -15,6 +15,7 @@ import pytest
 from brain import cli, dev_constants
 from brain.bridge import daemon, runner, state_file, stop_everything
 from brain.bridge import supervisor as supervisor_module
+from brain.forgetting import SoulExemptionsUnavailableError, _load_soul_linked_ids
 from brain.health import damage_note, db_copy, question_notice, unreadable
 from brain.health.backup_zip import add_to_zip
 from brain.health.damage_note import noted_databases, write_note_once
@@ -353,6 +354,69 @@ def test_a_single_linked_file_is_only_reported(persona, locked, tmp_path, name):
 
     assert (persona / name).is_symlink() and locked.holds(target) and _state(persona, name) == "found_once"
     assert (persona / "heartbeats.log.jsonl").exists()
+
+
+SOUL = "soul_candidates.jsonl"
+CANDIDATE = b'{"memory_id": "m1", "status": "pending"}\n'
+
+
+def _held_back(persona: Path) -> bool:
+    """Whether forgetting is paused because it cannot tell which memories the soul list protects."""
+    try:
+        _load_soul_linked_ids(persona)
+    except SoulExemptionsUnavailableError:
+        return True
+    return False
+
+
+def test_the_soul_list_with_no_backup_is_moved_only_on_a_yes(persona, locked):
+    """B73: asked at each start; a no and a press not yet carried out change nothing; the memory it names is not let go."""
+    path = _unreadable(persona, locked, SOUL, CANDIDATE)
+
+    run_unreadable_pass(persona, at_start=True)
+    assert _state(persona, SOUL) == "ask"
+    run_unreadable_pass(persona)
+    _answer(persona, "no", SOUL)
+    run_unreadable_pass(persona)
+    assert _state(persona, SOUL) == "no" and locked.holds(path) and _kept(persona) == [] and _held_back(persona)
+
+    run_unreadable_pass(persona, at_start=True)
+    assert _state(persona, SOUL) == "ask"
+    _answer(persona, "yes", SOUL, stamp=2)  # the app stops here: the next start carries it out
+    assert path.exists() and _held_back(persona)
+    run_unreadable_pass(persona, at_start=True)
+
+    assert not path.exists() and [k.name for k in _kept(persona)] == [SOUL]
+    assert _state(persona, SOUL) is None and _requests(persona) == [] and not _held_back(persona)
+    assert "reset_to_default" in [row["action"] for row in _rows(persona)]
+
+
+@pytest.mark.parametrize("case", ["a backup", "a backup that cannot be read", "linked", "linked after the question"])
+def test_the_soul_list_is_not_asked_about_or_moved(persona, locked, tmp_path, case):
+    path = _write(persona / SOUL, CANDIDATE)
+    if case.startswith("a backup"):
+        _write(persona / f"{SOUL}.bak1", CANDIDATE)
+        if case == "a backup that cannot be read":
+            locked.lock(persona / f"{SOUL}.bak1")
+    target = _write(tmp_path.parent / f"{tmp_path.name}-soul", CANDIDATE)
+    if case == "linked":
+        path.unlink()
+        path.symlink_to(target)
+    locked.lock(path)
+    question_notice.note(path)
+
+    run_unreadable_pass(persona, at_start=True)
+
+    if case == "linked after the question":
+        assert _state(persona, SOUL) == "ask"
+        _answer(persona, "yes", SOUL)
+        path.unlink()
+        path.symlink_to(target)
+        locked.lock(target)
+        answer_requests(persona)
+        assert path.is_symlink() and locked.holds(target) and _kept(persona) == []
+    else:
+        assert _state(persona, SOUL) == "found_once" and path.exists() and _kept(persona) == []
 
 
 def test_a_single_linked_queue_file_is_not_moved_aside(persona, locked, tmp_path):

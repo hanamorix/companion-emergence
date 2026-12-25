@@ -9,6 +9,7 @@ add the sampling, state-resume, trigger, and orchestration logic.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -121,8 +122,34 @@ def select_sample(windows: list[Window], *, rate: float = 0.2) -> list[Window]:
 # run_backfill orchestrator (Task 16)
 # ---------------------------------------------------------------------------
 
-def _state_path(persona_dir: Path) -> Path:
+def state_path(persona_dir: Path) -> Path:
     return persona_dir / "attunement" / _STATE_FILE
+
+
+def done_state_if_learned(persona_dir: Path) -> bytes | None:
+    """The bytes of a state that says the backfill is done, when patterns have been learned (or cannot be read), else None.
+
+    Written by the look at unreadable files in the place of a state that is lost (#838 B73): a pass over the history it already
+    covered would count the same evidence again. No windows are recorded, so no feed line comes of it."""
+    from brain.attunement.schemas import BackfillState
+    from brain.attunement.store import read_learned_patterns
+
+    try:
+        if not read_learned_patterns(persona_dir):
+            return None
+    except OSError:  # json-io: ok -- #838 B73: it cannot be told; the read noted the file, and nothing is counted twice
+        pass
+    state = BackfillState(
+        started_at=_now_iso_str(_datetime.now(UTC)),
+        total_windows=0,
+        sampled_windows=0,
+        processed_windows=0,
+        patterns_emitted=0,
+        status="complete",
+        last_cursor="",
+        schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+    )
+    return json.dumps(asdict(state), indent=2, sort_keys=True).encode("utf-8")  # json-io: ok -- bytes for the look's writer
 
 
 def _now_iso_str(now: _datetime) -> str:
@@ -135,7 +162,7 @@ def _load_state(persona_dir: Path):  # -> BackfillState | None
 
     # CONTENT: an unreadable file still raises (as it always did); a missing or corrupt one is "no state".
     raw = read_json(
-        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
     )
     if not raw:
         return None
@@ -147,7 +174,7 @@ def _load_state(persona_dir: Path):  # -> BackfillState | None
 
 
 def _save_state(persona_dir: Path, state) -> None:  # state: BackfillState
-    write_json(_state_path(persona_dir), asdict(state), indent=2, sort_keys=True, fsync=False)
+    write_json(state_path(persona_dir), asdict(state), indent=2, sort_keys=True, fsync=False)
 
 
 def _read_buffer_turns(persona_dir: Path) -> list[BufferTurn]:

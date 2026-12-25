@@ -97,6 +97,22 @@ describe("DamageNotice: the question", () => {
     );
   });
 
+  it.each([
+    ["Yes", "yes"],
+    ["No", "no"],
+  ])("the soul list is asked about by itself: %s names that file alone", async (button, answer) => {
+    mockInvoke.mockImplementation(async (cmd) =>
+      cmd === "write_question_answer" ? undefined : { damage: null, ask: ["soul_candidates.jsonl", "voice.md"], info: [] },
+    );
+    render(<DamageNotice persona="bob" />);
+    const box = await screen.findByTestId("soul-list-question");
+    expect(box).toHaveTextContent("no backup");
+    expect(box).toHaveTextContent("forgotten");
+    expect(screen.getByTestId("damage-question")).not.toHaveTextContent("soul_candidates.jsonl");
+    fireEvent.click(within(box).getByRole("button", { name: button }));
+    await waitFor(() => expect(presses()).toEqual([{ persona: "bob", answer, files: ["soul_candidates.jsonl"] }]));
+  });
+
   it("a yes runs the screen's Retry where it has one", async () => {
     const onYes = vi.fn();
     render(<DamageNotice persona="bob" onYes={onYes} />);

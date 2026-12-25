@@ -7,9 +7,11 @@ reads it once more. Only if it still cannot be read does the file's class decide
 * ``OFFER``: losing it is losing data. Nothing is put over it without a yes (6.5, build answer B29): a persona's file with a
   valid backup becomes a question in the notice, and only an answer file saying yes replaces it (:func:`answer_requests`). The
   other classes act at a maintenance pass only, never at a start.
-* ``RESTORE`` and ``CLASS_C``: the newest valid backup is put over it without asking; with none it is reported and left.
-* ``REBUILD``: the newest valid backup, else it is moved aside, so that the next read finds it missing and takes its default or
-  rebuilds it.
+* ``RESTORE``, ``CLASS_C`` and ``REBUILD``: the newest valid backup is put over it without asking; with none it is moved aside,
+  so that the next read finds it missing and takes its default or rebuilds it. Two files differ (B73):
+  ``soul_candidates.jsonl`` with no valid backup is asked about like an ``OFFER`` file and only a yes moves it aside (missing, it
+  reads as "no candidates", and memories it protects could be forgotten), and in the place of the attunement backfill's state a
+  state that says "done" is written, so that the same history is not counted twice.
 * ``RESET`` (files of no persona, in the app's home): removed, no copy kept, app log only.
 * ``LEAVE``: the engine's own files (its owner repairs them), the live process records, the tuned judge's pointer and the
   files of its stored checkpoints, and a rolled conversation's pointer to the one that follows it.
@@ -118,6 +120,9 @@ class FileClass(enum.Enum):
     LEAVE = "leave"
 
 
+#: The one ``RESTORE`` file that is moved aside only on a yes (B73).
+ASKED_WITHOUT_BACKUP = "soul_candidates.jsonl"
+
 #: The first pattern that matches wins. A database in ``REBUILDABLE_DATABASES`` (``damage_note``, the one list) is rebuilt, not
 #: offered (2.3, S79), so it is on no list here: a damaged one is put back by the maintenance pass
 #: (``db_repair.put_back_rebuildable``), and one that only cannot be read is reported and left. Every other database is ``OFFER``.
@@ -153,6 +158,9 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             # which conversation follows a rolled one: it has no backup and nothing can rebuild it; moved aside, a client
             # still holding the old id would no longer be sent on
             "active_conversations/*.rolled_to",
+            # the pass 2 queue has its own way (2.3): the write or drain step that meets the fault moves it aside at once and the
+            # drain runs its entries from there; moved by this pass it would lie where the drain does not look (B73)
+            dev_constants.PASS2_QUEUE_FILENAME,
         ),
     ),
     (
@@ -207,7 +215,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "forgotten_memories.jsonl",
             "soul_audit.jsonl",
             "soul_audit.*.jsonl.gz",
-            "soul_candidates.jsonl",
+            ASKED_WITHOUT_BACKUP,
             "initiate_audit.jsonl",
             "initiate_audit.*.jsonl.gz",
             "initiate_d_calls.jsonl",
@@ -226,7 +234,6 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "attunement/learned_patterns.jsonl",
             "attunement/backfill_state.json",
             "attunement/current_read.json",
-            dev_constants.PASS2_QUEUE_FILENAME,
             "forgetting_state.json",
             "research_log.json",
             "research_recovery_state.json",
@@ -548,14 +555,16 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
 
     databases: list[str] = []
     for name in sorted(
-        n for n, question in wanted.items() if question == question_notice.REPLACE and classify(n) is FileClass.OFFER
+        n
+        for n, question in wanted.items()
+        if question == question_notice.REPLACE and (classify(n) is FileClass.OFFER or n == ASKED_WITHOUT_BACKUP)
     ):
         path = persona_dir / name
         if name.endswith(".db"):
             databases.append(name)
             continue
         try:
-            why = _restore(persona_dir, path, FileClass.OFFER, wait=True)
+            why = _restore(persona_dir, path, classify(name), wait=True)
         except Exception as exc:  # one file must not hold the other answers, or be asked about for ever
             logger.exception("the replacement of %s failed", path)
             why = f"it could not be replaced: {system_error(exc, path)}"  # wording: owner, end of build
@@ -679,14 +688,15 @@ def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
         question_notice.record(persona_dir, question_notice.REPLACE, name, "offered", "the user is asked to replace it")  # wording: owner, end of build
 
 
-def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool:
+def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool | None:
+    """Whether a valid backup is there; None when that cannot be told (a backup that cannot be read)."""
     if path.name.endswith(".db"):
         return _database_copies_ok(persona_dir, damage_note.databases_to_note(relative))
     try:
         return _newest_valid_backup(persona_dir, path) is not None
     except OSError as exc:
         _report(persona_dir, path, exc)
-        return False
+        return None
 
 
 def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
@@ -766,8 +776,10 @@ def _handle(persona_dir: Path, path: Path, at_start: bool) -> bool:
         if path.exists() and read_fault(path) is None:
             question_notice.forget(path, persona_dir)
             return False
-    if file_class is FileClass.OFFER and not home:
-        askable = not linked and not path.is_symlink() and _has_backup(persona_dir, path, relative)
+    if not home and (file_class is FileClass.OFFER or relative == ASKED_WITHOUT_BACKUP):
+        # offered: asked when there is a valid backup to put over it; the soul list: asked when there is none
+        wanted = file_class is FileClass.OFFER
+        askable = not linked and not is_link(path) and _has_backup(persona_dir, path, relative) is wanted
         _set_question(persona_dir, relative, askable)
     if file_class in (None, FileClass.LEAVE, FileClass.OFFER) or path.is_symlink() or linked:
         _report(persona_dir, path, fault)
@@ -899,16 +911,16 @@ def _valid(path: Path, data: bytes) -> bool:
 
 
 def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool = False) -> str | None:
-    """RESTORE, CLASS_C, REBUILD, and OFFER on a yes. Under the locks the file's writers take (``<name>.lock`` for an appender,
-    then ``<name>.heal.lock`` for a whole-file save). Without ``wait`` a busy file is left for the next pass; with it the locks
-    are waited for a bounded time (a stuck holder must not hang a start) and ``LockTimeoutError`` is raised. The file is read
+    """RESTORE, CLASS_C, REBUILD, and on a yes OFFER and the soul list. Under the locks the file's writers take (``<name>.lock``
+    for an appender, then ``<name>.heal.lock`` for a whole-file save). Without ``wait`` a busy file is left for the next pass; with
+    it (a yes) the locks are waited for a bounded time (a stuck holder must not hang a start) and ``LockTimeoutError`` is raised. The file is read
     once more inside the locks, and its stat key is checked again just before anything changes. The reason when nothing could be
     put over it."""
     heal = path.with_name(path.name + ".heal")
     if wait:
         bound = dev_constants.SETTINGS_FILE_LOCK_WAIT_S  # the bound a bridge start already waits for a settings lock
         with locked_within(path, bound), locked_within(heal, bound):
-            done = _replace(persona_dir, path, file_class)
+            done = _replace(persona_dir, path, file_class, yes=True)
     else:
         with file_lock(path, blocking=False) as appends:
             if not appends:
@@ -945,7 +957,9 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool
 _CHANGED = "changed"
 
 
-def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[AnomalyAction | None, Path, OSError] | str | None:
+def _replace(
+    persona_dir: Path, path: Path, file_class: FileClass, *, yes: bool = False
+) -> tuple[AnomalyAction | None, Path, OSError] | str | None:
     """The change itself, locks held. None: the file reads again, so nothing is done. ``_CHANGED``: it changed meanwhile, so
     nothing is done. A None action: nothing could be put over it, the live file is as it was."""
     before = stat_path(path)
@@ -953,10 +967,15 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
     if before is None or fault is None:
         question_notice.forget(path, persona_dir)
         return None
+    asked = path.name == ASKED_WITHOUT_BACKUP
+    if asked and is_link(path):  # it may have become a link after a yes was given: nothing is changed through a link
+        return None, path, fault
     kept, replaced = None, False
     try:
         backup = _newest_valid_backup(persona_dir, path)
-        if backup is None and file_class is not FileClass.REBUILD:
+        if backup is None and path == _backfill_state_path(persona_dir):
+            backup = _backfill_done(persona_dir, before.mode)
+        if backup is None and (file_class is FileClass.OFFER or (asked and not yes)):
             return None, path, fault
         stamp = _filename_safe_timestamp(datetime.now(UTC))
         if _changed(path, before.key):
@@ -984,6 +1003,26 @@ def _replace(persona_dir: Path, path: Path, file_class: FileClass) -> tuple[Anom
     return action, kept, fault
 
 
+# ``brain.attunement`` is imported at the call: its backfill imports json_io, which imports this module.
+def _backfill_state_path(persona_dir: Path) -> Path:
+    from brain.attunement import backfill
+
+    return backfill.state_path(persona_dir)
+
+
+def _backfill_done(persona_dir: Path, mode: int) -> tuple[bytes, AnomalyAction, int] | None:
+    """What takes the place of an unreadable backfill state with no valid backup (B73): a state that says "done", so that a new
+    pass does not count what was learned a second time. None when nothing was learned yet: then the file is moved aside like any
+    other and the backfill starts anew.
+
+    Accepted edges (#838 B73, P4): an unfinished pass is not gone on with, and a supplementary pass for newer categories does not
+    run; with the learned patterns unreadable at the same time it cannot be told, so the state is written as "done"."""
+    from brain.attunement import backfill
+
+    data = backfill.done_state_if_learned(persona_dir)
+    return None if data is None else (data, "reset_to_default", mode)
+
+
 def _changed(path: Path, key: tuple[int, int, int]) -> bool:
     found = stat_path(path)
     return found is None or found.key != key
@@ -1002,6 +1041,8 @@ def _reset(path: Path) -> None:
 def queue_leftovers(live: Path) -> list[Path]:
     """The files moved into ``damaged_files/`` from the queue file ``live``, oldest date first. Only ``damaged_files/`` itself
     is listed. When it cannot be, one alarm row names it and the error is raised: read as empty, it could hide half of a pair.
+    A repair's lock (``.lock``) and a save's temp file (``.new``) beside a set-aside file are not listed.
+    Accepted edge (#838 2.3, P4): such a lock stays in ``damaged_files/`` when its file is deleted; lock files are never deleted.
 
     Accepted edge (#838 2.3, P4): while ``damaged_files/`` cannot be listed, every gate run and outreach review stops and tries
     again next time (the two small jobs that run with the review stand still with it). No memory is lost; no message is
@@ -1010,7 +1051,11 @@ def queue_leftovers(live: Path) -> list[Path]:
     folder = live.parent / dev_constants.DAMAGED_FILES_DIRNAME
     with reporting_io_fault(live.parent, folder):
         names = list_dir(folder)
-    found = [(queued[1], folder / name) for name in names if (queued := queue_file_of(name)) and queued[0] == live.name]
+    found = [
+        (queued[1], folder / name)
+        for name in names
+        if (queued := queue_file_of(name)) and queued[0] == live.name and not queued[1].endswith((".lock", ".new"))
+    ]
     return [path for _date, path in sorted(found)]
 
 

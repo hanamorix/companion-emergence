@@ -70,7 +70,14 @@ export async function answerQuestion(
   await invoke("write_question_answer", { persona, answer, files, question });
 }
 
-/** PLACEHOLDER WORDING (#838, I10): the two questions, the database sentences, an information entry, an answer that was not
+/** The one file of the ask list that has no backup to put back: a yes starts it anew, so it is asked about by itself. */
+export const SOUL_LIST_FILE = "soul_candidates.jsonl";
+
+export function soulListQuestionMessage(): string {
+  return `[placeholder] ${SOUL_LIST_FILE} cannot be read and has no backup. Start the list anew? Memories it protected can then be forgotten.`;
+}
+
+/** PLACEHOLDER WORDING (#838, I10): the questions, the database sentences, an information entry, an answer that was not
  *  saved, and the buttons Yes, No and Close. */
 export function questionMessage(files: string[]): string {
   return `[placeholder] ${files.length} file(s) cannot be read. Put the newest backup of each in its place?`;
