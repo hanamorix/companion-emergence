@@ -11,7 +11,8 @@ A read that could not get a file's bytes calls :func:`note`, which adds it as ``
 (``brain.health.unreadable``) make it ``ask``, the only state the window asks about. A "no" makes it ``no`` until the next
 start. The tuned judge's one entry (``brain.memory.judge_lora``) is never asked about: the looks make it ``lasting`` instead
 (a damaged checkpoint at once), and the next judge step rebuilds (#838 B45, B51). ``info`` entries tell the user what a yes could not do or did, which settings of
-theirs a repair changed, that a database older than the app's records was replaced (``brain.bridge.db_repair``; its entry also
+theirs a repair changed, that a saved file is a link whose target is gone (B75: it goes by itself; its ``files`` entry,
+``linked``, only remembers a Close), that a database older than the app's records was replaced (``brain.bridge.db_repair``; its entry also
 carries the damage note's ``found_at``), and which chat model a start applied (``brain.model_migration``); they stay until
 closed.
 ``looked_at`` is left by a start command for the bridge it starts, so that the two make one look.
@@ -56,7 +57,8 @@ from brain import dev_constants
 from brain.paths import get_home
 from brain.utils.damaged_files import relative_to_persona, until_words
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, list_dir
+from brain.utils.file_ops import delete_file, is_dangling_link, list_dir
+from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -74,6 +76,9 @@ REPLACE = "replace"
 VOICE = "voice"
 ADD_BACK = "add_back"
 NEW_KEY = "new_key"
+#: Not a question: an entry under ``files`` that only remembers the Close of the notice about a link whose target is gone
+#: (:func:`tell_while_linked`, B75).
+LINKED = "linked"
 #: The salvage of a damaged database (8.11) is asked in the damage note, not here, and the repair process reads its answers.
 SALVAGE = "salvage"
 #: The alarm-log kind of each question's rows; the actions are ``<question>_offered`` and ``<question>_answered``.
@@ -240,6 +245,60 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None,
         add_info(persona_dir, path.name, why, repaired=True)
     except Exception:  # noqa: BLE001 - telling must not undo a repair
         logger.warning("could not tell the user about the repair of %s", path, exc_info=True)
+
+
+def link_gone(path: Path, persona_dir: Path | str | None) -> bool:
+    """Whether ``path`` is a link whose target is gone, so that the caller writes nothing there (#838 B75): the app's log says
+    so, and for the files below the window of ``persona_dir`` does too, until the target is back or the link is gone.
+
+    Accepted edges (#838 B75, P4): the app's own state files (heartbeat state, emotion state, one-time markers, counters,
+    cursors) are not held back, so a save of one can still put a plain file in such a link's place (issue 972); a later save
+    of the user's own change, or of new text, does so for every file, and the notice then goes."""
+    if not is_dangling_link(path):
+        return False
+    # here, not at the top: that package loads modules that import this one
+    from brain.emotion.vocabulary import VOCABULARY_FILENAME
+
+    words = "%s is a link to a place that is not there; nothing is written"
+    warn_throttled(logger, f"link_gone:{path}", words, path, exc_info=False)
+    told = ("voice.md", "tunables.toml", "persona_config.json", "creative_dna.json", VOCABULARY_FILENAME, "identity_ed25519.key")
+    if persona_dir is not None and path.name in told:
+        try:
+            found = _located(path, Path(persona_dir))
+            if found is not None:
+                tell_while_linked(Path(persona_dir), found[1], True)
+        except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the next read that meets the link tells again
+            logger.warning("could not tell the user about %s (%s)", path, exc)
+    return True
+
+
+def tell_while_linked(persona_dir: Path, name: str, stands: bool) -> None:
+    """Keep the information notice about ``name``, a link whose target is gone, while ``stands``: shown until the user closes
+    it, then not again before the next start (the entry's "no" becomes "ask" there). Else both entries go. It takes the place
+    of any other entry of ``name``: there is nothing to ask about a file that is not there. A dry run writes nothing."""
+    if _muted.get() or (not stands and name not in read(persona_dir)["files"]):
+        return
+    why = (  # wording: owner, end of build
+        "it is a link to a place that is not there, so the app is not using it and nothing was written. Bring the target back "
+        "or remove the link."
+    )
+    if name.endswith(".key"):
+        why += " Linking is off until then."  # wording: owner, end of build
+
+    def change(data: dict[str, Any]) -> None:
+        entry = data["files"].get(name)
+        others = [other for other in data["info"] if other.get("file") != name or other.get("repaired")]
+        if not stands:
+            if entry is not None and entry.get("question") == LINKED:
+                del data["files"][name]
+                data["info"] = others
+            return
+        if entry is None or entry.get("question") != LINKED:
+            entry = data["files"][name] = {"question": LINKED, "state": ASK}
+        if entry["state"] == ASK and not any(e.get("file") == name and e.get("why") == why for e in data["info"]):
+            data["info"] = [*others, {"question": REPLACE, "file": name, "why": why, "at": iso_utc(datetime.now(UTC))}]
+
+    update(persona_dir, change)
 
 
 def _located(path: Path, persona_dir: Path | None) -> tuple[Path, str] | None:

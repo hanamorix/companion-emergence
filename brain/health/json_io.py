@@ -609,7 +609,8 @@ def read_text_result(
     ``restored`` / ``reset``). With ``reset=False`` (``voice.md``) and no valid copy the file is left as it is, nothing is written
     over it, the result is ``default()`` in memory with outcome ``defaulted`` and an ``alarmed_unrecoverable`` anomaly (the offer to
     salvage it is ``load_voice``'s, 6.5). A missing file is written with ``default()`` (no chain, no lock, as the plain-text default
-    write has always been; a missing file with backups is NOT restored) and returned with outcome ``missing``.
+    write has always been; a missing file with backups is NOT restored) and returned with outcome ``missing``. At a link whose
+    target is gone nothing is written (B75).
 
     ``entries`` declares the blocks of a file that is repaired block by block (``brain.health.entries.Blocks``, #838 3.10): the good
     blocks are kept, a damaged one comes from the backups, and it is left out when none has it.
@@ -639,7 +640,8 @@ def read_text_result(
             path, translated_default, Recovery.HEAL, kind, (), waited=False,
             persona_dir=None if persona_dir is None else _as_path(persona_dir), dry=dry,
         )
-    if res.outcome == "missing" and dry is None:
+    # Not over a link whose target is gone (B75), whichever text file it is: the default stays in memory.
+    if res.outcome == "missing" and dry is None and not question_notice.link_gone(path, persona_dir):
         # Unlocked and unchained on purpose (#511): a concurrent writer of real content between the read and this write can lose to
         # the default, as it could before; the shared atomic writer leaves the path absent or whole, never short.
         kind.install(path, res.data)
@@ -1455,12 +1457,17 @@ def _restore_missing(
 ) -> JsonRead | None:
     """RESTORE only: the file is absent; install a valid backup or fallback if there is one (for a file with declared entries,
     the merge of its backups when the newest readable one is damaged), else None. A dry run takes no lock and installs
-    nothing: it gets what would be put back.
+    nothing: it gets what would be put back. So does any read at a link whose target is gone (B75): nothing is written over the
+    link, and the private key counts as one that is there and cannot be read (``JsonFileError`` kind ``io``).
 
     Nothing is damaged here, so nothing is kept aside; the restore is still a repair, so 5.1's root order runs once, after the
     no-backup exit and before the heal lock and any install (B5Q1): a file under neither the persona folder nor the data home is
     refused (``JsonFileError`` kind ``io``, the file left missing, the backup untouched, as for a damaged file). ``persona_dir``,
     when it holds the file, makes the restore a row of that persona's alarm log, and is passed on to the re-read."""
+    linked = question_notice.link_gone(path, persona_dir)
+    if linked and kind.private_key:
+        raise _io_fault(path, OSError("a link to a place that is not there"), _row_root(path, persona_dir))
+    write = dry is None and not linked  # the heal lock makes a sidecar, so it is taken only to write
     candidates = [*(() if kind.private_key else _backups(path)), *fallbacks]
     if not any(c.exists() for c in candidates):
         return None  # nothing to restore from; do not create a sidecar (or directories) for a first run
@@ -1468,8 +1475,8 @@ def _restore_missing(
     if decision is KeepAside.NOT_REPAIRED:
         _refuse_not_repaired(path, "missing, with a copy to restore from,")
     root = persona_dir if decision is KeepAside.PERSONA else None
-    with _heal_guard(path) if dry is None else nullcontext():
-        result, retry = _restore_missing_locked(path, kind, fallbacks, root, write=dry is None)
+    with _heal_guard(path) if write else nullcontext():
+        result, retry = _restore_missing_locked(path, kind, fallbacks, root, write=write)
     if retry:  # outside the lock: the normal read path may need it
         return _read(path, default, recover, kind, fallbacks, waited=True, persona_dir=persona_dir, dry=dry)
     return result
@@ -1479,9 +1486,9 @@ def _restore_missing_locked(
     path, kind: _Kind, fallbacks, keep_root: Path | None = None, *, write: bool = True
 ) -> tuple[JsonRead | None, bool]:
     """With the heal sidecar held: (restored result or None, whether to read again). Never takes the lock. ``keep_root`` is the
-    persona folder whose alarm log gets the row of the restore (None: no row). ``write`` False (a dry run, no lock held):
-    nothing is written, the result is what a restore would give."""
-    if os.path.lexists(path):
+    persona folder whose alarm log gets the row of the restore (None: no row). ``write`` False (a dry run or a link whose target
+    is gone, no lock held): nothing is written, the result is what a restore would give."""
+    if write and os.path.lexists(path):  # without a write a link is no file put back: looking again would not end
         return None, True  # someone put it back while we waited for the lock
     chosen_bak, chosen_fallback, _walked = _pick(path, kind, fallbacks)
     # A file with declared entries whose newest readable backup is itself damaged is merged from the backups, as for a live file
@@ -1490,7 +1497,8 @@ def _restore_missing_locked(
     if merged is None and chosen_bak is None and chosen_fallback is None:
         return None, False
     try:
-        _expect_absent(path)
+        if write:
+            _expect_absent(path)
         if merged is None:
             data, action, detail = _install(path, chosen_bak, chosen_fallback, kind, "live file missing", write=write)
         else:
