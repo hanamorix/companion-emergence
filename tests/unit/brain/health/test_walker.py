@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from brain import cli
 from brain.health import json_io, question_notice
 from brain.health.unreadable import run_unreadable_pass
 from brain.health.walker import walk_persona
@@ -143,64 +142,6 @@ def test_walk_corrupt_voicecraft_quarantines_and_heals(tmp_path: Path) -> None:
     assert "Good prior content" in (persona / "voicecraft.md").read_text(encoding="utf-8")
 
 
-def test_the_notice_about_a_linked_voicecraft_stays_closed_until_a_start_and_goes_when_the_file_is_sound(
-    tmp_path, capsys, requires_symlinks
-) -> None:
-    """#838 3.10, B69: the one file left as it is. No question, nothing kept aside, nothing changed behind the link."""
-    persona = tmp_path / "personas" / "bob"
-    persona.mkdir(parents=True)
-    craft, outside = persona / "voicecraft.md", tmp_path / "outside.md"
-    outside.write_bytes(b"caf\xe9")
-    craft.symlink_to(outside)
-    notice = persona / "questions.json"
-
-    def shown() -> list[str]:
-        return [e["why"] for e in question_notice.read(persona)["info"] if e["file"] == "voicecraft.md"]
-
-    anomalies = walk_persona(persona)
-    assert [a.action for a in anomalies if a.file == "voicecraft.md"] == ["alarmed_unrecoverable"]
-    (first,) = shown()
-    assert str(craft) in first and "codec can't decode" in first  # the path and what is wrong in it
-    assert question_notice.read(persona)["files"]["voicecraft.md"]["question"] == question_notice.HAND_WRITTEN
-    assert outside.read_bytes() == b"caf\xe9" and craft.is_symlink() and not (persona / "damaged_files").exists()
-    before = notice.read_bytes()
-    walk_persona(persona)
-    run_unreadable_pass(persona)
-    assert notice.read_bytes() == before  # the same words are not written again
-
-    (persona / "question_request_1.json").write_text(
-        json.dumps({"question": "replace", "answer": "close", "files": ["voicecraft.md"]})
-    )
-    run_unreadable_pass(persona)
-    walk_persona(persona)
-    assert shown() == []
-
-    run_unreadable_pass(persona, at_start=True)
-    assert shown() == [first]
-
-    assert cli.main(["health", "check", "--persona", "bob"]) == 2
-    assert "voicecraft.md" in capsys.readouterr().out
-
-    craft.write_text("sound again", encoding="utf-8")
-    run_unreadable_pass(persona)
-    assert shown() == [] and "voicecraft.md" not in question_notice.read(persona)["files"]
-
-
-def test_a_linked_voicecraft_put_back_from_its_backup_keeps_that_news_and_loses_the_box(tmp_path, requires_symlinks) -> None:
-    persona = _bob(tmp_path)
-    craft, outside = persona / "voicecraft.md", tmp_path / "outside.md"
-    outside.write_bytes(b"caf\xe9")
-    craft.symlink_to(outside)
-    walk_persona(persona)
-    (persona / "voicecraft.md.bak1").write_bytes(b"mine")
-
-    walk_persona(persona)
-
-    assert "put back from its backup" in _told(persona)["voicecraft.md"]
-    assert len(question_notice.read(persona)["info"]) == 1 and question_notice.read(persona)["files"] == {}
-    assert outside.read_bytes() == b"caf\xe9"
-
-
 @pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
 def test_a_noticed_voicecraft_that_can_no_longer_be_read_becomes_a_read_fault(
     tmp_path, monkeypatch, request, linked
@@ -301,51 +242,6 @@ def test_both_hand_written_files_damaged_at_once_get_the_question_and_the_notice
 
     assert {name: e["question"] for name, e in question_notice.read(persona)["files"].items()} == {"voicecraft.md": "voice"}
     assert list(_told(persona)) == ["d_mode.json"]
-
-
-@pytest.mark.large_grid(reason="B69: an old entry, open or closed, for each file and each reader that can meet it first", ids=10)
-@pytest.mark.parametrize("state", ["ask", "no"])
-@pytest.mark.parametrize(
-    "name, damaged, first",
-    [
-        ("voicecraft.md", b"caf\xe9", "start"),
-        ("voicecraft.md", b"caf\xe9", "walk"),
-        ("d_mode.json", b"[1]", "start"),
-        ("d_mode.json", b"[1]", "walk"),
-        ("d_mode.json", b"[1]", "reflection"),
-    ],
-    ids=["voicecraft-start", "voicecraft-walk", "d_mode-start", "d_mode-walk", "d_mode-reflection"],
-)
-def test_an_entry_of_the_version_before_keeps_no_question_out_and_takes_no_notice_with_it(
-    tmp_path, name, damaged, first, state
-) -> None:
-    persona = _bob(tmp_path)
-    (persona / name).write_bytes(damaged)
-    old = "it is left as it is"
-    (persona / "questions.json").write_text(
-        json.dumps(
-            {
-                "files": {name: {"question": "hand_written", "state": state}},
-                "info": [{"question": "replace", "file": name, "why": old, "at": "2026-12-01T00:00:00+00:00"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    if first == "start":
-        run_unreadable_pass(persona, at_start=True)
-    elif first == "walk":
-        walk_persona(persona)
-    else:
-        load_d_mode(persona)
-    walk_persona(persona)
-
-    notice = question_notice.read(persona)
-    assert old not in [e["why"] for e in notice["info"]]
-    if name == "voicecraft.md":
-        assert notice["files"][name]["question"] == "voice" and notice["files"][name]["state"] == "ask"
-    else:
-        assert notice["files"] == {} and list(_told(persona)) == [name] and "repaired" in _told(persona)[name]
 
 
 @pytest.mark.parametrize(

@@ -371,28 +371,17 @@ OFFERS = {
 }
 
 
-def _look_at_hand_written(persona_dir: Path, name: str) -> None:
-    """Bring the information notice about the hand-written file ``name`` up to date: it goes by itself once that file is sound."""
-    from brain.health import walker  # the walker loads every file's loader
-
-    try:
-        walker.read_hand_written(persona_dir, name)
-    except Exception:  # one notice must not stop the look; it stays for the next
-        logger.exception("%s could not be looked at", name)
-
-
 def _look_at_offers(persona_dir: Path) -> None:
-    """Drop each offer whose problem is gone and bring the others' words up to date, the notice about a hand-written file
-    included."""
+    """Drop each offer whose problem is gone and bring the others' words up to date.
+
+    Accepted edge (#838 B73, P4): an entry of a question that this code does not know (only an unreleased build of #838 wrote
+    one) is left as it is. It asks nothing, and it keeps its file from being offered or listed until the notice is removed."""
     try:
         files = question_notice.read(persona_dir)["files"]
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: an unreadable notice is read again at the next look
         logger.warning("the question notice of %s cannot be read (%s)", persona_dir, exc)
         return
     for name, entry in files.items():
-        if entry.get("question") == question_notice.HAND_WRITTEN:
-            _look_at_hand_written(persona_dir, name)
-            continue
         if entry.get("question") not in OFFERS:
             continue
         try:
@@ -532,9 +521,6 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             if name in data["files"]:
                 data["files"][name]["state"] = question_notice.NO
         data["info"] = [entry for entry in data["info"] if entry.get("file") not in closed]
-        for name in closed:  # its notice stays away until the next start, as a "no" does
-            if data["files"].get(name, {}).get("question") == question_notice.HAND_WRITTEN:
-                data["files"][name]["state"] = question_notice.NO
 
     question_notice.update(persona_dir, settle)
     for name in sorted(refused):

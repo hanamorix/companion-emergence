@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from brain import attunement, forgetting, maker
+from brain import attunement, dev_constants, forgetting, maker
 from brain.attunement import backfill
 from brain.engines import research_recovery
 from brain.ingest import buffer, extraction_backfill, ingest_utils
@@ -41,6 +41,8 @@ class Held(Locked):
 
 @pytest.fixture
 def locked(monkeypatch):
+    # One try per read, as on Linux and macOS: Windows retries a held read, so a file held for one open would read.
+    monkeypatch.setattr(dev_constants, "FILE_READ_ATTEMPTS", 1)
     return Held(monkeypatch)
 
 
