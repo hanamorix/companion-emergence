@@ -1527,7 +1527,10 @@ class MemoryStore:
         This is done for a new memory only. A change of an old memory's words, a fade, an unfade or a delete that fails over a
         damaged index fails until the index is mended (the memory stays as it was), and a search of an index damaged after
         this process's first open can come back empty or with an error until a failed save mends it; where saves still succeed
-        (an emptied index table), until another first open."""
+        (an emptied index table), until another first open.
+
+        When another process has mended the index since this connection read the list of tables, the check finds it sound and
+        this save still fails as it did; the next one is written."""
         if str(self._db_path) == ":memory:":
             return False
         # imported here: db_health imports this module

@@ -200,13 +200,13 @@ def test_c37b_classify_leaves_no_open_transaction_on_lock_timeout(tmp_path, monk
 
 
 # ---------------------------------------------------------------------------
-# C37(c) — a forced count mismatch rebuilds, logs `count_mismatch`, and the
-# NEXT process start (a fresh `_reset_for_tests`, matching a new process)
-# finds it healthy and logs nothing further.
+# C37(c) — a memory missing from the index rebuilds and logs, and the NEXT
+# process start (a fresh `_reset_for_tests`, matching a new process) finds it
+# healthy and logs nothing further.
 # ---------------------------------------------------------------------------
 
 
-def test_c37c_count_mismatch_rebuilds_and_logs_then_next_start_is_healthy(tmp_home):
+def test_c37c_a_missing_row_rebuilds_and_logs_then_next_start_is_healthy(tmp_home):
     persona = tmp_home.name
     db = _seeded_db(tmp_home, n=5)
 
@@ -634,6 +634,29 @@ def test_a_mend_that_cannot_be_made_leaves_the_save_as_it_failed(tmp_home, monke
         assert store._conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'").fetchone()[0] == 3
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(("damage", "tries"), [(None, 1), (_STRUCTURE, 2)], ids=["nothing-found", "fails-again"])
+def test_a_save_that_still_fails_is_tried_once_more_only_after_a_mend(tmp_home, monkeypatch, damage, tries):
+    db = _seeded_db(tmp_home)
+    store = MemoryStore(db)
+    errors: list[sqlite3.OperationalError] = []
+
+    def fail(self, memory):
+        errors.append(sqlite3.OperationalError("SQL logic error"))
+        errors[-1].sqlite_errorcode = sqlite3.SQLITE_ERROR
+        raise errors[-1]
+
+    monkeypatch.setattr(MemoryStore, "_insert_memory_row", fail)
+    try:
+        if damage:
+            _spoil(db, damage)
+        with pytest.raises(sqlite3.OperationalError) as raised:
+            store.create(_mem("pear"))
+    finally:
+        store.close()
+    assert raised.value is errors[-1] and len(errors) == tries
+    assert len(_rows(db.parent)) == tries - 1  # a mend is told, nothing found is not
 
 
 def test_a_held_database_is_no_fault_of_the_index(tmp_home, monkeypatch):

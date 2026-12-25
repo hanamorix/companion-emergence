@@ -75,8 +75,13 @@ def _links_of_a_kept_aside_database(persona: Path) -> None:
 
 def test_the_search_index_check_takes_error_text_that_is_not_utf8_for_a_damaged_index(tmp_path, monkeypatch):
     # No file damage passes the check's own connect and fails only its statement, so the statement raises here.
-    def fails(conn):
-        b"\xff".decode()
+    real, calls = MemoryStore.fts_integrity_check, []
+
+    def fails(conn):  # the first time: the check; the mend's own look at the new index is the real one
+        calls.append(conn)
+        if len(calls) == 1:
+            b"\xff".decode()
+        real(conn)
 
     persona = tmp_path / "bob"
     persona.mkdir()
