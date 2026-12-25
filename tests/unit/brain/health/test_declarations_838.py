@@ -342,7 +342,13 @@ _FILES: dict[str, tuple[dict, tuple, object, object]] = {
     ),
     # its "last pass" is null: a repair writes it so (the arcs' log is then replayed)
     "arcs_state.json": (
-        {"open": {"a1": _arc_of("a1"), "a2": _arc_of("a2")}, "recently_closed": [], "last_pass_ts_iso": None, "later": _LATER},
+        {
+            "open": {"a1": _arc_of("a1"), "a2": _arc_of("a2")},
+            "recently_closed": [],
+            "last_pass_ts_iso": None,
+            "anchor_cursor_iso": None,
+            "later": _LATER,
+        },
         ("open", "a2"),
         5,
         ...,

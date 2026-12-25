@@ -167,6 +167,18 @@ def test_a_repaired_snapshot_is_replayed_at_every_load_until_a_pass_saves(tmp_pa
     assert json.loads((tmp_path / "arcs_state.json").read_bytes())["last_pass_ts_iso"] is None
 
 
+def test_a_state_without_the_moment_cursor_is_healthy_and_a_damaged_cursor_comes_from_the_backup(tmp_path: Path):
+    path = tmp_path / "arcs_state.json"
+    old = text({"open": {}, "recently_closed": [], "last_pass_ts_iso": _T})  # as a version before #676 wrote it
+    path.write_bytes(old)
+    assert load_or_recover(tmp_path).anchor_cursor_iso is None and path.read_bytes() == old
+
+    healthy = {"open": {}, "recently_closed": [], "last_pass_ts_iso": _T, "anchor_cursor_iso": _T}
+    (tmp_path / "arcs_state.json.bak1").write_bytes(text(healthy))
+    path.write_bytes(text({**healthy, "anchor_cursor_iso": 7}))
+    assert load_or_recover(tmp_path).anchor_cursor_iso == _T
+
+
 # --- the writes a read would undo ----------------------------------------------------------------
 
 
