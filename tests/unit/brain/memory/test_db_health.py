@@ -17,11 +17,15 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from brain import dev_constants
+from brain.bridge.server import build_app
+from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory import store as memory_store
 from brain.memory.store import Memory, MemoryStore
@@ -595,6 +599,41 @@ def test_a_sound_index_is_not_reported(tmp_home, damage):
     _run_check(db)
 
     assert _health_log_lines(tmp_home, tmp_home.name) == [] and _rows(db.parent) == []
+
+
+@pytest.mark.parametrize(("dropped", "checks"), [(False, 0), (True, 1)], ids=["sound", "dropped-table"])
+def test_a_tool_servers_first_open_checks_only_a_database_that_fails(tmp_home, monkeypatch, dropped, checks):
+    db = _seeded_db(tmp_home)
+    if dropped:
+        _spoil(db, "DROP TABLE memories_fts_idx")
+    calls: list = []
+    real = db_health._classify_and_run
+    monkeypatch.setattr(db_health, "_classify_and_run", lambda conn: calls.append(1) or real(conn))
+
+    with closing(MemoryStore(db)) as store:
+        assert _found(store, "apple") == 5 and len(calls) == checks
+
+
+def test_a_held_database_at_the_check_leaves_the_failed_integrity_check_standing(tmp_home, monkeypatch):
+    db = _seeded_db(tmp_home)
+    _spoil(db, "DROP TABLE memories_fts_idx")
+
+    def held(path):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db_health, "run_fts_health_check", held)
+
+    with pytest.raises(BrainIntegrityError):
+        MemoryStore(db)
+
+
+def test_the_bridges_start_checks_the_search_index(tmp_home, monkeypatch):
+    MemoryStore(_seeded_db(tmp_home)).close()  # as a service start, which opens it before the app is built
+    ran: list = []
+    monkeypatch.setattr(db_health, "run_fts_health_check_once", lambda path: ran.append(Path(path).name))
+
+    with TestClient(build_app(persona_dir=tmp_home, background_threads=False)):
+        assert ran == ["memories.db"]
 
 
 @pytest.mark.parametrize(("damage", "write"), [(_STRUCTURE, "create"), (_TRIGGER, "grief")])

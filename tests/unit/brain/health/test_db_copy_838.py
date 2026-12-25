@@ -26,6 +26,7 @@ from brain.bridge.provider import FakeProvider
 from brain.health import db_copy, question_notice
 from brain.health.alarm import compute_pending_alarms
 from brain.health.anomaly import BrainIntegrityError
+from brain.memory.store import Memory, MemoryStore
 from brain.utils import log_throttle, sqlite_open
 from brain.works.location import works_db_path
 from brain.works.store import WorksStore
@@ -126,6 +127,13 @@ def test_the_set_is_every_db_by_name_outside_the_skipped_folders(persona):
     assert sorted(p.relative_to(persona).as_posix() for p in db_copy.database_files(persona)) == sorted(wanted)
 
 
+@pytest.fixture
+def no_index_check(monkeypatch):
+    """For a ``memories.db`` that is not the app's: the job's check of its search index would open it and start its log."""
+    monkeypatch.setattr(db_copy, "check_search_index", lambda db, once: None)
+
+
+@pytest.mark.usefixtures("no_index_check")
 def test_every_database_gets_a_checked_copy_and_the_pair_is_recorded(persona, writers):
     for name in EVERY_DATABASE:
         _make(persona / name, f"first {name}")
@@ -623,6 +631,7 @@ def test_nothing_is_cleared_unless_the_whole_pair_is_published(persona, monkeypa
         assert _logged(persona, "hebbian") == [1, 2, 3, 4, 5]
 
 
+@pytest.mark.usefixtures("no_index_check")
 @pytest.mark.parametrize("fault", ["held by a writer", "read only", "not a database", "error text not utf-8"])
 def test_a_log_that_cannot_be_cleared_is_reported_once_and_the_copy_stands(persona, monkeypatch, writers, fault):
     _recorded_pair(persona)
@@ -684,6 +693,23 @@ def test_a_recording_and_an_unrecorded_process_keep_their_break_through_a_copy_a
     assert "not writable" in row["detail"]
 
 
+def test_every_run_mends_the_memories_index_before_it_copies_it(persona):
+    path = persona / "memories.db"
+    with closing(MemoryStore(path)) as store:
+        store.create(Memory.create_new(content="apple", memory_type="event", domain="d"))
+
+    for _ in range(2):
+        with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            conn.execute("DROP TABLE memories_fts_idx")
+
+        db_copy.copy_databases(persona)
+
+        with closing(sqlite3.connect(_bak(persona, "memories.db"))) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'apple'").fetchone() == (1,)
+        _bak(persona, "memories.db").unlink()
+
+
+@pytest.mark.usefixtures("no_index_check")
 @pytest.mark.parametrize("prepared", [None, b""], ids=["no log file", "a log never prepared"])
 def test_a_database_with_no_log_rows_has_nothing_to_clear(persona, prepared):
     for name in ("memories.db", "hebbian.db"):

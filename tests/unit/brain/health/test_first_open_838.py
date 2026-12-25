@@ -200,8 +200,7 @@ def test_the_search_index_check_runs_at_the_first_open_and_its_fault_does_not_fa
         raise RuntimeError("a bug in the check")
 
     monkeypatch.setattr(db_health, "run_fts_health_check_once", boom)
-    for _ in range(3):
-        MemoryStore(persona / "memories.db", integrity_check=False).close()
+    sqlite_open.check_search_index(persona / "memories.db")  # as the bridge's start makes it (B90)
 
     assert ran == ["memories.db"] and _note(persona) is None
 

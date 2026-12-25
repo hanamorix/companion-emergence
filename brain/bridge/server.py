@@ -112,6 +112,7 @@ from brain.tools.dispatch import dispatch
 from brain.update.overlay import loaded_overlay
 from brain.utils.atomic_write import save_with_backup_text
 from brain.utils.log_throttle import counts_since_start, warn_throttled
+from brain.utils.sqlite_open import check_search_index
 
 logger = logging.getLogger(__name__)
 
@@ -1489,6 +1490,12 @@ def build_app(
         # This process owns her vocabulary from here on (#801 section 5): lookups run on the registry, and the add route and
         # every change run the shared writer here. Cleared when the bridge stops.
         vocabulary.set_bridge_owner(True)
+        # The search index of her memories is checked at the bridge's start, and by no other process's sound open (#838 B90).
+        # What is left: a fault the integrity check calls sound (an index behind or emptied, a changed trigger or index
+        # statement, a bad averages record) lasts until the next hourly copy run or bridge start, or until a save fails;
+        # chat that never goes idle puts the copy run off. Until then a search can miss memories or fail, a new memory can be
+        # indexed wrongly, while the memory itself is saved, and edits, fades and deletes are not mended at their failure.
+        check_search_index(persona_dir / "memories.db")
         _vocab_store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
         try:
             _vocabulary_loaded = ensure_persona_vocabulary_loaded(persona_dir, store=_vocab_store)

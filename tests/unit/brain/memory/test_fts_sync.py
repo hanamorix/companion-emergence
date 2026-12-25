@@ -7,9 +7,9 @@ Each oracle is written to FAIL against the named known-bad state:
     multi-term query).
 
 RAM-spike-fix INC-3 (spec §6c): the self-heal in C2 used to run implicitly on
-EVERY `MemoryStore()` open (`_boot_fts_backstop`, retired); it now runs at a
-process's first open of memories.db (#838 spec 8.7) — so this test forgets
-what the process has checked and opens again. See `test_db_health.py` for the health-check
+EVERY `MemoryStore()` open (`_boot_fts_backstop`, retired); it now runs at the
+bridge's start (#838 spec 8.7) — so this test forgets what the process has
+checked and makes the check as a new bridge does. See `test_db_health.py` for the health-check
 module's own criteria (C34/C37).
 """
 
@@ -77,9 +77,10 @@ def test_c2_fts_self_heals_on_health_check_no_memory_lost(tmp_path: Path) -> Non
     mem_count = store.count(active_only=False)
     store.close()
 
-    # A new process's first open runs the health check, which detects the count mismatch and rebuilds.
+    # A new bridge's start runs the health check, which detects the count mismatch and rebuilds.
     db_health._reset_for_tests()
     sqlite_open._checked.clear()
+    sqlite_open.check_search_index(db)
 
     store2 = MemoryStore(db)
     try:
