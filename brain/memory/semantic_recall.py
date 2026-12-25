@@ -1265,6 +1265,7 @@ def search_paragraphs(
     *,
     keyword_words: Collection[str] | None = None,
     exclude: Collection[str] = frozenset(),
+    only_ids: Collection[str] | None = None,
     log_calibration: bool,
 ) -> ParagraphSearch | None:
     """One message's per-paragraph semantic search, up to the gated
@@ -1275,7 +1276,8 @@ def search_paragraphs(
     Steps: (1) split (`split_paragraphs`); (2) the lean pool: the stacked
     unit matrix (`EmbeddingMatrix.stacked`, P-23) restricted to the rows that
     are active and in state 'active' (`MemoryStore.active_state_memory_types`,
-    P-27), minus `exclude`; its time plus the token-count probe is the
+    P-27), minus `exclude` and, when `only_ids` is given (#343, the tool's
+    emotion filter; passive recall never gives it), only those; its time plus the token-count probe is the
     message's `T_m` sample (P-26; the embedding provider's construction, its
     model load (S109) and its first embed (S117) are one-time and are not);
     (3) the queries: one paragraph; with token counts unknown the whole
@@ -1332,7 +1334,8 @@ def search_paragraphs(
         return None
     types = store.active_state_memory_types()
     excluded = frozenset(exclude)
-    rows = [i for i, mid in enumerate(ids) if mid in types and mid not in excluded]
+    searched_ids = types.keys() if only_ids is None else types.keys() & frozenset(only_ids)
+    rows = [i for i, mid in enumerate(ids) if mid in searched_ids and mid not in excluded]
     if not rows:
         return None
     row_index = np.asarray(rows, dtype=np.intp)

@@ -86,7 +86,7 @@ The numbers stay as they are [D12]:
 - a close writes an `arc_close` grief breadcrumb when `ARC_CLOSE_SCALE` (7.0) × the strongest member emotion is at least `THRESHOLD` (3.0), and only when the arc had something to lose [D25];
 - a forgotten member of an open arc fires today's `recall_touch` grief, as today.
 
-An arc had something to lose when it had grown beyond its first moment (it holds a member it did not open with), or when one of its members was forgotten (it is in the graveyard and no longer in the store) [D25]. A moment that simply passes leaves no grief, however strongly it was felt.
+An arc had something to lose when it had grown beyond its first moment (it holds a member it did not open with), or when one of its members was forgotten (it is in the graveyard and no longer in the store) [D25]. A moment that simply passes leaves no grief, however strongly it was felt. The close records the answer on the arc and in its `arc_closed` event as `had_loss`, and the grief block names only closed arcs that had something to lose; an arc or event without the field counts as no [DERIVED from D25].
 
 Note (not a decision): today's `all_members_lost` close (`not arc.members`) is left as it is. No path empties an arc's members, because lost members stay listed, so it does not fire.
 
@@ -103,6 +103,7 @@ Grief keeps `brain.grief.breadcrumb.write_breadcrumb` and adds no emotion repres
   - `last_pass_ts_iso` lets moments from the last pass window before shipping through (against D2). It also cannot be held back without triggering the recovery replay (D4).
   - Felt time's stored anchors hold only the newest moment of each type, so moments between passes would be lost.
   - A separate set-once cutover field would duplicate the cursor's first value.
+- **`had_loss`** on a closed arc and its `arc_closed` event [D25]. The alternative was to name only arcs that have an `arc_close` grief memory; that memory can itself be forgotten later, and the block would then change its answer.
 - **Nothing else new.** Seeds, titles and weights reuse the existing rows, labels and close function.
 
 ## Wiring
@@ -115,7 +116,7 @@ Grief keeps `brain.grief.breadcrumb.write_breadcrumb` and adds no emotion repres
   - the forgetting graveyard (lost members).
 - **Feeds:**
   - `narrative_weight`, which feeds the lived-age rate and forgetting's fade gate (D9);
-  - the arcs ambient block (`brain/narrative_memory/prompt.py`, volatile tail);
+  - the arcs ambient block (`brain/narrative_memory/prompt.py`, volatile tail), whose `current:` line has a comma after the title instead of an em-dash [D30];
   - the felt-time arc lines (`arc_anchors` from `arcs.log.jsonl`); a newer arc row also restarts felt time's current stretch (#676 D12, D18);
   - the MCP tools `get_narrative_threads` and `get_arc_detail`;
   - grief breadcrumbs (memories) and the grief block;
@@ -130,7 +131,7 @@ Grief keeps `brain.grief.breadcrumb.write_breadcrumb` and adds no emotion repres
 | I2 | reads and feeds the loops; §Wiring | holds | Wiring |
 | I3 | organ DoD; tier | holds | Wiring (tier); Acceptance D17 |
 | I4 | store API only | holds | Seeds re-read rows; membership via `HebbianView`; feelings via the engine |
-| I5 | additive state, defaults | holds | `anchor_cursor_iso` defaults to `None`, is saved and read by name, and is rebuilt from the log [D19]. If an older brain rewrites the file, it drops the field, so the cutover reruns; D9 reuses existing fields |
+| I5 | additive state, defaults | holds | `anchor_cursor_iso` defaults to `None`, is saved and read by name, and is rebuilt from the log [D19]. If an older brain rewrites the file, it drops the field, so the cutover reruns; D9 reuses existing fields. `had_loss` defaults to no; after such a rewrite the grief block no longer names those arcs, and their grief memories stay |
 | I6 | long cadences persisted | holds | runs on the existing persisted maintenance cadence (6 h) |
 | I7, I8–I12, I15 | autonomy, body, gates, salience, bridge, provider, overlay | n.a. | no LLM call or new behaviour |
 | I13 | stable prefix; volatile tail | holds | arcs and grief blocks stay where they are |
@@ -157,7 +158,7 @@ Every test runs in a temp `KINDLED_HOME` with the real writers. The live persona
 - **D10, D11:** a 300-character label becomes a title of at most 60 characters ending in `…` at a word boundary; a 70-character single word becomes 59 characters plus `…`; two moments with the same text make one arc, the second extending the first; a label with a line break is one line; an empty-label dream opens no arc.
 - **D12:** a quiet arc closes as `stale_72h` at 72 lived hours, not before; a close whose strongest member feels 5/10 writes an `arc_close` breadcrumb, and one at 4/10 does not, both for arcs that had grown.
 - **D23 and D25:** with the graveyard unreadable nothing closes either, because whether an arc lost a memory is written there; it closes, with grief, on the next pass that can read it.
-- **D25:** an arc felt at 9/10 that closes with only the memories it opened with writes no grief; one that grew, or lost a member to forgetting, does.
+- **D25:** an arc felt at 9/10 that closes with only the memories it opened with writes no grief and is not named in the grief block; one that grew, or lost a member to forgetting, does.
 - **D27:** for every write of a pass, a pass that dies before or after it is followed by one that ends with the same arcs, through the real supervisor pass and moment reader; a moment dated later than the pass is not taken yet.
 - **D17 (through path):** `DreamEngine` with `FakeProvider` writes a dream, then the felt-time tick runs, then `_run_narrative_memory_pass`. The arc opens with its seeds, the open arc gives a non-zero `narrative_weight`, a growth moment naming its seed extends it, and after 72 lived hours with no joins it closes and writes grief for a strong member.
 - **D8, measured pre-ship (guarded-change):** a read-only replay of the reference persona's log ids and timestamps reports the figures below. It also reads each seed memory's emotion values from `memories.db`, through `MemoryStore` (I4), and converts wall hours to lived hours with her current lived-age-to-wall ratio. It uses seeds only, labelled as a lower bound, and reports counts and durations only:

@@ -36,7 +36,7 @@ def render_current_arc_block(persona_dir: Path) -> str:
     others = sorted_arcs[1:]
 
     lines = ["arcs"]
-    lines.append(f'  current: "{current.title}" — {_describe_arc(current)}')
+    lines.append(f'  current: "{current.title}", {_describe_arc(current)}')
 
     if others:
         shown = others[:_ALSO_OPEN_CAP]

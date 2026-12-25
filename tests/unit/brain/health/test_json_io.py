@@ -20,6 +20,7 @@ import pytest
 from brain import dev_constants
 from brain.utils import file_ops
 from brain.utils.atomic_write import save_with_backup_text
+from tests.peak_memory import peak_bytes
 from tests.thread_support import finish_threads, release_at_teardown
 
 POSIX = os.name == "posix"
@@ -1914,28 +1915,16 @@ def test_cj2_gz_files_are_read_by_suffix(tmp_path: Path) -> None:
     assert jio.read_jsonl(p) == [{"a": 1}, {"b": 2}]
 
 
-def _peak_bytes(fn) -> int:
-    import tracemalloc
-
-    tracemalloc.start()
-    try:
-        fn()
-        return tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-
-
 def test_cj2_iteration_is_streaming(tmp_path: Path) -> None:
     p = tmp_path / "big.jsonl"
     line = b'{"k": "' + b"x" * 90 + b'"}\n'
     p.write_bytes(line * 55000)  # about 5 MB
 
-    def first():
-        it = jio.iter_jsonl(p)
-        assert next(it) == {"k": "x" * 90}
-        it.close()
-
-    assert _peak_bytes(first) < 1_000_000
+    peak, first = peak_bytes(
+        p, setup="from pathlib import Path; from brain.health.json_io import iter_jsonl", call="next(iter_jsonl(Path(path)))"
+    )
+    assert first == {"k": "x" * 90}
+    assert peak < 1_000_000
 
 
 def test_cj3_strict_iteration_raises_on_the_first_bad_line_after_yielding_the_good_ones(

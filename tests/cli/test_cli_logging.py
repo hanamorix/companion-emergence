@@ -6,6 +6,8 @@ pytest's own handlers, so a test in this process never sees what a terminal show
 
 from __future__ import annotations
 
+import io
+import logging
 import os
 import sqlite3
 import subprocess
@@ -15,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from brain import cli_logging
 from brain.memory.store import Memory, MemoryStore
 from brain.paths import RUNTIME_LOG_MAX_BYTES
 
@@ -68,6 +71,48 @@ def test_repeated_main_calls_do_not_stack_and_a_multi_line_message_is_one_line(t
     assert done.returncode == 0, done.stderr
     assert done.stderr == "WARNING: first second é\n"
     assert (tmp_path / "logs" / "cli.log").read_text(encoding="utf-8").count("second é") == 1
+
+
+def test_a_terminal_is_told_once_where_the_details_are(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a terminal: the app shows what `nell` prints on stderr as its own error text."""
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    shown = {}
+    for terminal in (True, False):
+        stream = io.StringIO()
+        monkeypatch.setattr(stream, "isatty", lambda terminal=terminal: terminal, raising=False)
+        monkeypatch.setattr(sys, "stderr", stream)
+        handler = cli_logging._CliHandler()
+        for text in ("first", "second"):
+            handler.emit(logging.LogRecord("x", logging.WARNING, __file__, 1, text, None, None))
+        shown[terminal] = stream.getvalue().splitlines()
+
+    assert shown[False] == ["WARNING: first", "WARNING: second"]
+    assert shown[True] == ["WARNING: first", f"(details in {tmp_path / 'logs' / 'cli.log'})", "WARNING: second"]
+
+
+@pytest.mark.no_base_failure(reason="the line that names cli.log is new; it must not name a file that was not written")
+def test_a_terminal_is_not_sent_to_a_file_that_was_not_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "logs").write_text("a file where the folder should be", encoding="utf-8")
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    stream = io.StringIO()
+    monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys, "stderr", stream)
+
+    cli_logging._CliHandler().emit(logging.LogRecord("x", logging.WARNING, __file__, 1, "first", None, None))
+
+    assert "could not write the details" in stream.getvalue() and "(details in" not in stream.getvalue()
+
+
+@pytest.mark.no_base_failure(reason="the terminal check for the line that names cli.log is new; it must not raise")
+def test_a_closed_stderr_does_not_end_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    stream = io.StringIO()
+    stream.close()
+    monkeypatch.setattr(sys, "stderr", stream)
+
+    cli_logging._CliHandler().emit(logging.LogRecord("x", logging.WARNING, __file__, 1, "first", None, None))
+
+    assert "first" in (tmp_path / "logs" / "cli.log").read_text(encoding="utf-8")
 
 
 def test_an_unwritable_log_folder_does_not_break_the_command(tmp_path: Path) -> None:

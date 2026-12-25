@@ -55,7 +55,7 @@ def persona_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             seed_memory_ids=(f"m{i}",), title=title, opened_at_iso=at, lived_age_at_open=1.0, last_extended_at_iso=at,
             closed_at_iso=at if state == "closed" else None, lived_age_at_close=50.0 if state == "closed" else None,
             members=tuple(ArcMember(f"m{i}-{n}", at, 1.0, 0.0) for n in range(50)),
-            max_member_emotion_normalised=0.9, dominant_non_grief_emotion=("love", 9.0),
+            max_member_emotion_normalised=0.9, dominant_non_grief_emotion=("love", 9.0), had_loss=state == "closed",
         )
 
     closed = arc(9, "the long stair that went down past the cellar and kept going", "closed")
