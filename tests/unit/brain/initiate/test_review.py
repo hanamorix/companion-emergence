@@ -12,7 +12,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from brain.bridge.cli_throttle import ShutdownDeferred
+from brain.bridge import cli_throttle
+from brain.bridge.cli_throttle import ShutdownDeferred, ThrottleDeferred
 from brain.bridge.provider_auth import ProviderAuthDeferred
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.review import run_initiate_review_tick
@@ -243,6 +244,28 @@ def test_a_refused_call_keeps_every_reach_out_for_the_next_run(
     assert read_candidates(tmp_path) == []
     rows = (tmp_path / "initiate_audit.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(row)["candidate_id"] for row in rows] == waiting
+
+
+@pytest.mark.parametrize(("stopping", "failure"), [
+    (False, "ClaudeCliProvider: Not logged in · Please run /login"),
+    (True, "ClaudeCliProvider failed (exit 143): "),
+])
+def test_the_call_that_runs_into_it_keeps_its_reach_out_too(tmp_path: Path, monkeypatch, stopping: bool, failure: str) -> None:
+    """#1014: the call that finds the login expired, or that the stopping bridge cuts off, fails instead of being refused."""
+    monkeypatch.setattr("brain.initiate.review.reflection_run", _promote_all_reflection_run)
+    emit_initiate_candidate(
+        tmp_path, kind="message", source="dream", source_id="dream_abc", emotional_snapshot=_snap(), semantic_context=_ctx()
+    )
+
+    def _fails(_prompt: str) -> str:
+        if stopping:
+            cli_throttle.request_shutdown()
+        raise RuntimeError(failure)
+
+    with contextlib.suppress(ThrottleDeferred):
+        run_initiate_review_tick(tmp_path, provider=MagicMock(complete=_fails), voice_template="x", cap_per_tick=3)
+    assert len(read_candidates(tmp_path)) == 1
+    assert not (tmp_path / "initiate_audit.jsonl").exists()
 
 
 @pytest.mark.parametrize(("first_answer", "recalls"), [

@@ -136,6 +136,7 @@ def _process_one_candidate(
       current voice template + recent evolutions. Voice edits bypass the
       cost-cap gate (the daily reflection tick is the rate limiter).
     """
+    from brain.bridge import cli_throttle, provider_auth
     from brain.bridge.cli_throttle import ThrottleDeferred
 
     audit_id = make_audit_id(now)
@@ -249,6 +250,11 @@ def _process_one_candidate(
         # goes on to the central pass, which runs the job again instead of recording it as done (#1014).
         raise
     except Exception as exc:
+        # The call that finds out fails instead of being refused; it is "not now" all the same.
+        if cli_throttle.shutdown_requested():
+            raise cli_throttle.ShutdownDeferred("bridge is stopping") from exc
+        if provider_auth.is_auth_failure(str(exc)):
+            raise provider_auth.ProviderAuthDeferred("provider auth expired — deferred") from exc
         logger.exception("initiate composition failed for candidate %s", candidate.candidate_id)
         row = AuditRow(
             audit_id=audit_id,
