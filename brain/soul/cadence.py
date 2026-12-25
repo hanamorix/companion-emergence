@@ -65,6 +65,7 @@ def load_cadence_state(persona_dir: Path) -> ReviewCadenceState:
     Self-healing: a bad state file must never wedge the review (fail-safe
     toward running, not toward silence).
     """
+    # Accepted (#838 B72, P4): a read that fails schedules anew; not saving would stop the review for as long as the fault lasts.
     data = read_json(_state_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
     cf = data.get("consecutive_failures", 0)
     if not isinstance(cf, int) or cf < 0:

@@ -391,6 +391,7 @@ def load_reflection_cadence(persona_dir) -> dict:
     """Load the persisted reflection cadence state: {"last_run": iso|None, "peers": {peer_id: iso}}. A file written before
     each peer had its own time (#927) has no "peers"."""
     p = Path(persona_dir) / "kindled_link" / _CADENCE_FILE
+    # Accepted (#838 B72, P4): a read that fails starts the last-run stamps anew; not saving would stop them with the fault.
     return read_json(p, default=lambda: {"last_run": None}, expect=dict, persona_dir=persona_dir)  # fail-soft: never-run
 
 

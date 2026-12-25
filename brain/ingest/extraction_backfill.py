@@ -58,6 +58,7 @@ from brain.health.entries import Items, Parts, Value
 from brain.health.json_io import (
     DryRunReads,
     JsonFileError,
+    Recovery,
     read_json,
     read_jsonl,
     read_text_result,
@@ -415,11 +416,12 @@ _ENTRIES = Parts(
 
 def load_state(persona_dir: Path) -> dict | None:
     """The plan, or None (also for a plan whose id, mode or cutoff was lost to damage). Lock-free: the file is replaced
-    atomically, so a reader sees a whole old or new version."""
+    atomically, so a reader sees a whole old or new version. A file that cannot be read raises ``JsonFileError``: no plan is
+    then made over it, or reported as saved (#838 B72)."""
     path = state_path(persona_dir)
     if not path.is_file():
         return None
-    data = read_json(path, default=_empty_document, entries=_ENTRIES, persona_dir=persona_dir)
+    data = read_json(path, default=_empty_document, recover=Recovery.CONTENT, entries=_ENTRIES, persona_dir=persona_dir)
     whole = data.get("schema_version") == _SCHEMA_VERSION and all(data.get(k) for k in ("plan_id", "mode", "cutoff_ts"))
     return data if whole else None
 
@@ -471,7 +473,10 @@ def _open_targets(state: dict) -> list[dict]:
 
 def has_work(persona_dir: Path) -> bool:
     """The job's "has work" probe: an armed plan with an open target. No lock, no model call."""
-    state = load_state(persona_dir)
+    try:
+        state = load_state(persona_dir)
+    except JsonFileError:  # json-io: ok -- #838 B72: the read reported it; the job waits
+        return False
     return state is not None and state.get("status") == "armed" and bool(_open_targets(state))
 
 

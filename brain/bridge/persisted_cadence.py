@@ -69,6 +69,7 @@ def load_or_init_cadence(
 
     Returns ``(state, created)``.
     """
+    # Accepted (#838 B72, P4): a read that fails schedules anew; not saving would stop the job for as long as the fault lasts.
     data = read_json(_state_path(persona_dir, filename), default=dict, expect=dict, persona_dir=persona_dir)
     next_at = _parse_ts(data.get("next_at"))
     if next_at is not None:

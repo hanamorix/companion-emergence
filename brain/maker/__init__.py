@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from brain.health.json_io import JsonFileError
 from brain.maker import config as _cfg
 from brain.maker.budget import consume_budget
 from brain.maker.charge import accumulate, load_charge, save_charge
@@ -35,7 +36,15 @@ def run_maker_tick(
 ) -> None:
     now = now or datetime.now(tz=UTC)
 
-    prior = load_charge(persona_dir)
+    # Feed wire-back: aged eventual_share makings become visible in the feed.
+    # Cheap (no LLM), fail-soft, runs every pass regardless of the charge.
+    from brain.maker.wiring import flip_ready_shares
+    flip_ready_shares(persona_dir, now=now, delay_hours=_cfg.SHARE_DELAY_HOURS)
+
+    try:
+        prior = load_charge(persona_dir)
+    except JsonFileError:  # json-io: ok -- #838 B72: the read reported it; the charge waits and nothing is saved
+        return
     soul_now = soul_pending_count(persona_dir)
     soul_delta = max(0, soul_now - prior.prior_soul_count)
     last_tick = prior.last_tick_ts or now.isoformat()
@@ -53,11 +62,6 @@ def run_maker_tick(
     )
     state.prior_soul_count = soul_now
     save_charge(persona_dir, state)
-
-    # Feed wire-back: aged eventual_share makings become visible in the feed.
-    # Cheap (no LLM), fail-soft, runs every pass regardless of discharge.
-    from brain.maker.wiring import flip_ready_shares
-    flip_ready_shares(persona_dir, now=now, delay_hours=_cfg.SHARE_DELAY_HOURS)
 
     if state.charge < threshold:
         return

@@ -55,6 +55,7 @@ from brain import dev_constants
 from brain.bridge.cli_throttle import ShutdownDeferred
 from brain.bridge.provider_auth import ProviderAuthDeferred
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
+from brain.health.json_io import JsonFileError
 from brain.self_model.gap import Gap
 from brain.self_model.state import (
     STATE_FILENAME as SELF_MODEL_STATE_FILENAME,
@@ -498,6 +499,8 @@ def _change_current_gap(persona_dir: Path, change: Callable[[Gap], None]) -> dic
     except LockTimeoutError as exc:
         logger.warning("reconcile_self_read: %s; nothing was changed", exc)
         return {"error": _busy_text(exc)}
+    except JsonFileError as exc:  # json-io: ok -- #838 B72: the state cannot be read; nothing was changed
+        return _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
     return None
 
 

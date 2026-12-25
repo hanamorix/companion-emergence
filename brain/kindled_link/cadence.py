@@ -19,6 +19,7 @@ _DEFAULT_INTERVAL_MINUTES = 5.0
 def load_tick_cadence(persona_dir) -> dict:
     """Load the persisted tick cadence state. Returns ``{"last_run": iso|None}``."""
     p = Path(persona_dir) / "kindled_link" / _CADENCE_FILE
+    # Accepted (#838 B72, P4): a read that fails starts the last-run stamp anew; not saving would stop it with the fault.
     return read_json(p, default=lambda: {"last_run": None}, expect=dict, persona_dir=persona_dir)  # fail-soft: never-run
 
 

@@ -200,6 +200,7 @@ def load_draft_review_cursor(persona_dir: Path) -> str:
 
     Returns empty string if the cursor file does not exist or is unreadable.
     """
+    # Accepted (#838 B72, P4): a read that fails starts the cursor anew; not saving would stop it with the fault.
     data = read_json(persona_dir / _DRAFT_CURSOR_FILE, default=dict, expect=dict, persona_dir=persona_dir)
     return str(data.get("last_seen", ""))
 
