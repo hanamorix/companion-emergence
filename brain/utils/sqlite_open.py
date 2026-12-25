@@ -2269,9 +2269,9 @@ def salvage_database(
     then hold more than was read.
 
     A source that passes its check is copied as it is, the memories' search index made anew (`_copy_if_sound`). Otherwise
-    SQLite's own program reads it (``.recover``), and Python's
-    reading does when the program is not there, fails, or gives no table or a file that fails the check. Each reading gets a
-    fresh copy. A held file, a full disk or a disk error raises: it says nothing about the data.
+    SQLite's own program reads it (``.recover``), and Python's reading does when the program is not there, fails, or gives no
+    table or a file that fails the check. Each reading gets a fresh copy. A held file, a full disk or a disk error raises: it
+    says nothing about the data.
 
     A damaged value of a row is replaced from the hourly copy beside ``source``, or filled in, or the row is left out
     (`mend_row`); ``tally`` gets the rows of the reading that is returned.
@@ -2282,7 +2282,7 @@ def salvage_database(
 
     Accepted edges (P4; build answer B58): a program that is there and does not finish (its time limit, a kill) with Python's
     reading giving nothing counts as nothing readable, and it is not run a second time; a loss that no read of the damaged
-    file's tables runs into is not told."""
+    file's tables runs into is not told, those that `_lacks` looks for aside."""
     out = workdir / _SALVAGE_OUT
     tally = RowTally.new() if tally is None else tally
     hourly = CopyRows(database_copy_path(source))
@@ -2356,7 +2356,6 @@ def _size_by_the_file(copy: Path) -> None:
     """Set the header's count of pages (bytes 28 to 31) of a working copy to 0 before Python reads rows from it, so that SQLite
     goes by the file's size: one changed bit there hides every row behind the count (#838 B76). Only ever a working copy; the
     reading by the copy and SQLite's program keep the header."""
-    make_writable(copy)  # the copy keeps the mode of a file that may not be written
     write_bytes_at(copy, 28, bytes(4))
 
 
@@ -2404,7 +2403,8 @@ def _fresh_copy(source: Path, workdir: Path) -> Path:
     for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
         part = source.with_name(source.name + suffix)
         if stat_path(part) is not None:
-            copy_synced(part, copy.with_name(copy.name + suffix))
+            copy_synced(part, target := copy.with_name(copy.name + suffix))
+            make_writable(target)  # it keeps the mode of a file that may not be written; Windows then refuses its delete
     return copy
 
 
@@ -2644,7 +2644,7 @@ _JSON_COLUMNS: dict[tuple[str, str], type] = {
     ("pending_rotation_notices", "envelope_json"): dict,
 }
 _MEMORY_STATES = ("active", "fading")
-_KINDS = {"TEXT": str,"INTEGER": int, "INT": int, "REAL": (int, float), "BLOB": bytes}
+_KINDS = {"TEXT": str, "INTEGER": int, "INT": int, "REAL": (int, float), "BLOB": bytes}
 # A memory's row that the store reads; one column at a time is put into it to find the one the store's reading fails on.
 _GOOD_MEMORY = {
     "id": "x",
@@ -2782,8 +2782,8 @@ def mend_row(
     A value comes from the row with the same key in the hourly copy (``copy_row``), never the one with the same row number.
     A memory's ``state`` alone asks no copy: 'fading' when the row holds a ``content_snapshot``, else 'active' (#838 S273: a
     faded memory keeps its full text there, and made active it would fade again and lose it).
-    Without one, text that is no UTF-8 stays, with its replacement characters, when it passes the other tests (#838 S233).
-    Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
+    Without a value from the copy, text that is no UTF-8 stays, with its replacement characters, when it passes the other
+    tests (#838 S233). Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
     usable id, text or time, and a row of any other table, is left out. ``refused``: columns a CHECK of the new table refused.
 
     Accepted edge (P4): of a vector and the name of its model, one taken from the copy can be older than the other.
@@ -2809,15 +2809,16 @@ def mend_row(
         if state and column == "state":
             continue
         value = row[column]
-        # A text that is no UTF-8 is not given up for a copy that holds nothing there (an older one, before a fade).
+        stays = column not in refused and isinstance(value, _NotUtf8) and not _damaged(table, column, info[column], str(value))
+        # A text that can stay is not given up for a copy that holds nothing there (an older one, before a fade).
         if (
             other is not None
             and column in other
-            and not (other[column] is None and isinstance(value, _NotUtf8))
+            and not (stays and other[column] is None)
             and not _damaged(table, column, info[column], other[column])
         ):
             mended[column] = other[column]
-        elif column in refused or not isinstance(value, _NotUtf8) or _damaged(table, column, info[column], str(value)):
+        elif not stays:
             lacking.append(column)
     if lacking:
         if table != "memories" or {"content", "created_at"} & set(lacking):

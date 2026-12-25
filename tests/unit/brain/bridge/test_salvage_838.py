@@ -157,7 +157,7 @@ def test_the_rows_that_come_back_are_the_original_s(tmp_path, monkeypatch, damag
 
     assert source.read_bytes() == damaged, "only copies are opened"
     if out is None:
-        assert reading == "python" and damage in (_header17, _half), "the figures of appendix N, 8.11"
+        assert reading == "python" and damage is _header17, "the figures of appendix N, 8.11"
         return
     rows = _query(out, "SELECT * FROM m ORDER BY id")
     assert set(rows) <= set(original), "no row is altered or made up"
