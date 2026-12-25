@@ -622,7 +622,7 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
                 _file_uri(db_path, "rw"), uri=True, timeout=timeout, isolation_level=None, factory=PrivateTextConnection
             )
         ) as conn:
-            with _write_transaction(conn):
+            with write_transaction(conn):
                 if _index_holds_more(conn):
                     return False
                 logger.warning("rebuilding the indexes of %s: %s", db_path, found.detail)
@@ -959,7 +959,7 @@ def _quoted(name: str) -> str:
 
 
 @contextmanager
-def _write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
     """A write transaction over the database and its log, taken up front so that two processes creating the same thing take turns.
     Inside a transaction that is already open nothing is begun or ended here."""
     if conn.in_transaction:
@@ -1220,7 +1220,7 @@ def unrecorded_transaction(conn: sqlite3.Connection, db_path: str | Path) -> Ite
         logged = _attached_log(conn) is not None
         _detach_log(conn)
     try:
-        with _write_transaction(conn):
+        with write_transaction(conn):
             yield
     finally:
         if recording:
@@ -1341,7 +1341,7 @@ def _prepare_log(conn: sqlite3.Connection, log: str, layouts: str, tables: list[
 
     columns, ids = present()
     if not columns or not set(wanted) <= columns or not set(wanted_layouts.values()) <= ids.keys():
-        with _write_transaction(conn):
+        with write_transaction(conn):
             conn.execute(
                 f"CREATE TABLE IF NOT EXISTS {_LOG_SCHEMA}.{_quoted(log)} "
                 "(seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, layout INTEGER, at TEXT)"
@@ -1471,7 +1471,7 @@ def _counter_ready(conn: sqlite3.Connection) -> bool:
 
 
 def _create_counter(conn: sqlite3.Connection) -> None:
-    with _write_transaction(conn):
+    with write_transaction(conn):
         conn.execute(
             f"CREATE TABLE IF NOT EXISTS main.{_COUNTER_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)"
         )
@@ -1720,7 +1720,7 @@ def _clear_in_slices(conn: sqlite3.Connection, log: str, up_to: int) -> None:
     conn.execute("PRAGMA wal_autocheckpoint = 0")
     rows, shortest = 1, float("inf")
     while True:
-        with _write_transaction(conn):
+        with write_transaction(conn):
             started = time.monotonic()
             deleted = conn.execute(delete, (up_to, rows)).rowcount
         held = time.monotonic() - started
@@ -1935,6 +1935,87 @@ def rebuild_search_index(conn: sqlite3.Connection, table: str) -> None:
     The caller ends the transaction."""
     name = _quoted(table)
     conn.execute(f"INSERT INTO main.{name}({name}) VALUES('rebuild')")
+
+
+# A search index and what goes with it: `names` is the index and then the tables that read it, `table` the table whose triggers
+# keep it (none for an index the app writes itself). The index's own tables are named `<index>_...`.
+
+
+def _index_entries(conn: sqlite3.Connection, names: tuple[str, ...], table: str | None) -> dict[tuple[str, str], bytes]:
+    """What the database's own list holds of the search index: (type, name) to the bytes of the statement, names lower-cased."""
+    rows = conn.execute("SELECT type, lower(name), lower(tbl_name), CAST(sql AS BLOB) FROM main.sqlite_master").fetchall()
+    return {
+        (kind, name): sql
+        for kind, name, on, sql in rows
+        if (kind == "table" and (name in names or name.startswith(f"{names[0]}_"))) or (kind == "trigger" and on == table)
+    }
+
+
+def search_index_is_the_app_s(
+    conn: sqlite3.Connection, script: str, names: tuple[str, ...], table: str | None = None
+) -> bool:
+    """False when the database lists a statement of the search index (a table's, or a trigger on `table`) that is not the one
+    `script` makes, or some of the index's own tables and not all of them; the integrity check does not load a search index's
+    module, so such damage passes it. What `script` makes is read from a new database, since SQLite's versions may differ. A
+    trigger or a reading table that is only absent, and an index that is not there at all, are not damage."""
+    with closing(sqlite3.connect(":memory:", factory=PrivateTextConnection)) as new:
+        new.executescript(script)
+        made = _index_entries(new, names, table)
+    listed = _index_entries(conn, names, table)
+    own = {key for key in made if key[0] == "table" and key[1] not in names[1:]}
+    there = own & listed.keys()
+    return all(made.get(key) == sql for key, sql in listed.items()) and there in (set(), own)
+
+
+def search_index_lost_its_words(conn: sqlite3.Connection, index: str) -> bool:
+    """True when texts are indexed and the index's table of where its words are is empty, which every check of FTS5 passes and
+    every search then comes back empty. Texts without a single word read so too."""
+    lost = f"SELECT EXISTS (SELECT 1 FROM {_quoted(index + '_docsize')}) AND NOT EXISTS (SELECT 1 FROM {_quoted(index + '_idx')})"  # noqa: S608
+    return bool(conn.execute(lost).fetchone()[0])
+
+
+def drop_search_index(conn: sqlite3.Connection, names: tuple[str, ...], table: str | None = None) -> None:
+    """Drop the triggers on `table`, the tables that read the search index, the index and any table of its own that damage left
+    behind. A statement or table of it that damage made unloadable raises."""
+    triggers = conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = ?", (table,))
+    for (name,) in triggers.fetchall():
+        conn.execute(f"DROP TRIGGER main.{_quoted(name)}")
+    for name in reversed(names):
+        conn.execute(f"DROP TABLE IF EXISTS main.{_quoted(name)}")
+    left = conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
+    for (name,) in left:
+        if name.lower().startswith(f"{names[0]}_"):
+            conn.execute(f"DROP TABLE main.{_quoted(name)}")
+
+
+def may_come_from_a_damaged_index(exc: BaseException) -> bool:
+    """True for the errors a write raises over a damaged search index: SQLite's bare constraint error, its plain SQL error, a
+    corruption error, or its error text quoting damaged bytes (``UnicodeDecodeError``)."""
+    if isinstance(exc, UnicodeDecodeError):
+        return True
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and (code in (sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_ERROR) or code & 0xFF == sqlite3.SQLITE_CORRUPT)
+
+
+def save_past_a_damaged_index[T](conn: sqlite3.Connection, save: Callable[[], T], mend: Callable[[], bool]) -> T:
+    """``save()``, which writes something new in a transaction of its own. When it fails as over a damaged search index, any open
+    transaction is rolled back (one a failed update or delete left open too), ``mend()`` checks and mends the index on ``conn``,
+    and when it mended something the save is made once more. In every other case the save's first error is raised."""
+    try:
+        return save()
+    except integrity_retry.DATABASE_FAULTS as exc:
+        if not may_come_from_a_damaged_index(exc):
+            raise
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+            mended = mend()
+        except Exception:  # noqa: BLE001 - whatever stops the mend, the save fails as it did
+            logger.warning("the search index could not be checked after a failed save", exc_info=True)
+            mended = False
+        if not mended:
+            raise
+    return save()
 
 
 def set_change_log_aside(db_path: str | Path, persona_dir: str | Path, stamp: str) -> None:
@@ -2474,19 +2555,6 @@ def _drop_triggers(path: Path) -> None:
     with closing(sqlite3.connect(path, factory=PrivateTextConnection)) as conn, conn:
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
             conn.execute(f"DROP TRIGGER {_quoted(name)}")
-
-
-def _search_index_is_the_app_s(conn: sqlite3.Connection) -> bool:
-    """False when a statement of the memories' search index is not the one the app makes it with, or the index's own tables
-    are listed without it; the integrity check does not load a search index's module, so such damage passes it. The salvage
-    does not ask (it makes the index anew); kept for the first-open check of the index, which is to widen it (#838 B76)."""
-    from brain.memory.store import SEARCH_TABLES
-
-    made = {statement.replace("IF NOT EXISTS ", "") for statement in SEARCH_TABLES}
-    listed = dict(conn.execute("SELECT lower(name), sql FROM sqlite_master WHERE lower(name) LIKE 'memories%'").fetchall())
-    if "memories_fts" not in listed and any(name.startswith("memories_fts_") for name in listed):
-        return False
-    return all(listed[name] in made for name in ("memories_fts", "memories_vocab") if name in listed)
 
 
 def _copy_if_sound(copy: Path, out: Path) -> bool:
