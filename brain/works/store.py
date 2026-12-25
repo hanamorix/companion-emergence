@@ -39,6 +39,8 @@ from brain.health.report import report_anomaly
 from brain.utils.sqlite_open import (
     check_as_at_a_first_open,
     drop_search_index,
+    hand_over_a_search_index,
+    is_not_the_files_fault,
     mend_search_index,
     open_store_connection,
     save_past_a_damaged_index,
@@ -53,7 +55,7 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA_VERSION = 2
 
-_SEARCH_TABLE = """CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
+SEARCH_TABLE = """CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
     id UNINDEXED,
     title,
     summary,
@@ -61,6 +63,8 @@ _SEARCH_TABLE = """CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
     tokenize='porter unicode61'
 );"""
 SEARCH_NAMES = ("works_fts",)
+# The write a save makes into the search index, for the trial that is rolled back (#838 B89).
+FTS_TRIAL_WRITE = "INSERT INTO works_fts (id, title, summary, content) VALUES ('trial', 'trial', 'trial', 'trial')"
 
 _SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS works (
@@ -82,7 +86,7 @@ CREATE TABLE IF NOT EXISTS works (
 CREATE INDEX IF NOT EXISTS idx_works_created_at ON works(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_works_type       ON works(type);
 
-{_SEARCH_TABLE}
+{SEARCH_TABLE}
 
 PRAGMA user_version = {_SCHEMA_VERSION};
 """
@@ -131,13 +135,13 @@ def _works_setup(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
 
 
-def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool:
-    """The check of the search index of ``works.db`` on ``conn``, which holds no open transaction, and its mend, both only after
-    the file's integrity check has passed (#838 B76). True when no damage it found is left unmended; False when the check could
-    not be made or the index could not be mended."""
+def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool | None:
+    """The check of the search index of ``works.db`` on ``conn``, which holds no open transaction, and its mend, after the
+    file's integrity check has passed (#838 B76) or ended in SQLite's plain error (B89). True when no damage it found is left
+    unmended; False when the index could not be read or mended; None when a fault from outside stopped it."""
     db_path = Path(db_path)
     try:
-        if not search_index_is_the_app_s(conn, _SCHEMA_SQL, SEARCH_NAMES):
+        if not fts_is_the_app_s(conn):
             found = "changed_statement"
         elif search_index_lost_its_words(conn, "works_fts"):
             found = "no_index_words"
@@ -145,12 +149,22 @@ def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -
             return True
     except DATABASE_FAULTS as exc:
         logger.warning("works_fts check of %s: could_not_check (%s)", db_path, exc)
-        return False
+        return None if is_not_the_files_fault(exc) else False
     report = partial(_report_remade, db_path, found)
-    return mend_search_index(logger, conn, db_path, "works_fts", found, None, _remake_search_index, report)
+    return mend_search_index(logger, conn, db_path, "works_fts", found, None, remake_search_index, report)
 
 
-def _remake_search_index(conn: sqlite3.Connection) -> None:
+def fts_is_the_app_s(conn: sqlite3.Connection) -> bool:
+    """False when a statement of the search index is not the one the app makes."""
+    return search_index_is_the_app_s(conn, _SCHEMA_SQL, SEARCH_NAMES)
+
+
+def fts_drop(conn: sqlite3.Connection) -> None:
+    """Drop the search index; a statement or table of it that damage made unloadable raises."""
+    drop_search_index(conn, SEARCH_NAMES)
+
+
+def remake_search_index(conn: sqlite3.Connection) -> None:
     """Make the search index of ``works.db`` anew around its own texts, the only copy of some of them: committed only when the
     new index passes and holds as many texts as were read. A text that cannot be read or written back raises, and what was
     there stays."""
@@ -158,12 +172,12 @@ def _remake_search_index(conn: sqlite3.Connection) -> None:
         # A plain read, which raises over a row it cannot read, inside the transaction, so that no work saved in between is
         # lost. Each row keeps its `rowid`; the column `id` of that table reads NULL when its statement lost its PRIMARY KEY.
         texts = conn.execute("SELECT rowid, c0, c1, c2, c3 FROM works_fts_content").fetchall()
-        drop_search_index(conn, SEARCH_NAMES)
-        conn.execute(_SEARCH_TABLE)
+        fts_drop(conn)
+        conn.execute(SEARCH_TABLE)
         conn.executemany("INSERT INTO works_fts (rowid, id, title, summary, content) VALUES (?, ?, ?, ?, ?)", texts)
         conn.execute("INSERT INTO works_fts(works_fts) VALUES('integrity-check')")
         written = conn.execute("SELECT COUNT(*) FROM works_fts_content").fetchone()[0]
-        if written != len(texts) or not search_index_is_the_app_s(conn, _SCHEMA_SQL, SEARCH_NAMES):
+        if written != len(texts) or not fts_is_the_app_s(conn):
             raise sqlite3.DatabaseError("the new search index does not pass its check")
 
 
@@ -331,18 +345,22 @@ class WorksStore:
         """What the first open of ``works.db`` does, in the same order, when the save of a new work failed as it does over a
         damaged index (#838 B76, B86): the integrity check included, so damage to the file goes to the repair and stops the app
         here as at an open; then the search index, checked and mended on ``conn``. True when no damage found is left unmended.
+        An index that is left unmended is asked about once more, and a file that cannot be saved into goes to the repair (B89).
 
         Accepted (P4):
         - only the save of a new work mends: a delete, a search and the merge of the old file (`brain/works/location.py`) do
           not, and a mend that met a held database is not made again in this process until a save fails;
-        - over many a changed statement of the index the integrity check itself fails with a plain SQL error, which is no
-          damage to it, so nothing is compared or mended and every save fails;
-        - an index whose module name is damaged, or whose name (or an own table's) changed letter case in its statement, cannot
-          be dropped: the mend fails and is reported;
+        - an index whose name (or an own table's) changed letter case in its statement cannot be dropped: the mend fails and is
+          reported, and nothing fails from it (B89, issue 973);
         - a repair that finishes between this save's connect and the check here would leave the second save in the file kept
           aside (a repair first ends every process it knows of, so this takes one it does not, such as a command whose run
           record could not be written)."""
-        return check_as_at_a_first_open(self._path, "WorksStore") and check_and_mend_search_index(conn, self._path)
+        if not check_as_at_a_first_open(self._path, "WorksStore"):
+            return False
+        if check_and_mend_search_index(conn, self._path):
+            return True
+        hand_over_a_search_index(self._path, "WorksStore")
+        return False
 
     def delete(self, work_id: str) -> None:
         """Delete a work index row and its FTS row.

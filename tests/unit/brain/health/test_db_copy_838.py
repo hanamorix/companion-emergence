@@ -536,15 +536,13 @@ def _job(persona: Path, interval: float, should_stop=None):
 @pytest.mark.parametrize("cut", [False, True], ids=["nothing-cut", "a-later-copy-cut"])
 def test_after_a_discarded_pair_the_job_waits_one_interval_unless_a_later_copy_was_cut(persona, monkeypatch, cut):
     clock = [1000.0]
-    kept = [False, True]
+    kept = [False, True, True]
     calls: list[float] = []
 
     def copy(_persona_dir, should_stop, _stop_clearing):
         calls.append(clock[0])
-        pair_kept = kept.pop(0)
-        if not pair_kept:
-            should_stop()  # a later copy of the same run, cut when this answers yes
-        return pair_kept
+        should_stop()  # a later copy of the same run, cut when this answers yes
+        return kept.pop(0)
 
     monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(supervisor.db_copy, "copy_databases", copy)
@@ -554,9 +552,8 @@ def test_after_a_discarded_pair_the_job_waits_one_interval_unless_a_later_copy_w
     clock[0] += 49.0
     assert job.run() is (JobOutcome.COMPLETED if cut else JobOutcome.SKIPPED)
     clock[0] += 1.0
-    if not cut:
-        assert job.run() is JobOutcome.COMPLETED
-    assert calls == [1000.0, 1049.0 if cut else 1050.0]
+    assert job.run() is JobOutcome.COMPLETED
+    assert calls == [1000.0, *([1049.0] if cut else []), 1050.0]
 
 
 @pytest.mark.parametrize("stop_at", [2, 4], ids=["in-the-pair's-second-file", "in-a-lone-database"])

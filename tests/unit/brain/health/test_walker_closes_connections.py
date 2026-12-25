@@ -62,7 +62,9 @@ def test_every_connection_the_walk_opens_is_closed_when_it_returns(tmp_path, mon
         path = str(database)
         if path.startswith("file:"):  # the walk's own check is a mode=ro URI
             path = url2pathname(urlsplit(path).path)
-        opened.append((Path(path).relative_to(persona).as_posix(), conn))
+        # "" and ":memory:" are the search index's own throwaway databases (#838 B89): they must be closed too
+        name = path if path in ("", ":memory:") else Path(path).relative_to(persona).as_posix()
+        opened.append((name, conn))
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", recording)

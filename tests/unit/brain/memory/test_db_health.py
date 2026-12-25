@@ -618,10 +618,10 @@ def test_a_held_database_at_the_check_leaves_the_failed_integrity_check_standing
     db = _seeded_db(tmp_home)
     _spoil(db, "DROP TABLE memories_fts_idx")
 
-    def held(path):
+    def held(conn, path):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(db_health, "run_fts_health_check", held)
+    monkeypatch.setattr(db_health, "check_and_mend_search_index", held)
 
     with pytest.raises(BrainIntegrityError):
         MemoryStore(db)

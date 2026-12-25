@@ -36,6 +36,7 @@ from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
 from brain.utils.sqlite_open import (
     OpenProfile,
     drop_search_index,
+    hand_over_a_search_index,
     open_store_connection,
     rebuild_search_index,
     save_past_a_damaged_index,
@@ -1311,6 +1312,12 @@ class MemoryStore:
             profile=replace(memories_profile(), wal_fallback=False, journal_mode=None),
         )
 
+    # The write a save makes, into `memories` so that the triggers run, for the trial that is rolled back (#838 B89).
+    FTS_TRIAL_WRITE = (
+        "INSERT INTO memories (id, content, memory_type, domain, emotions_json, tags_json, created_at) "
+        "VALUES ('trial', 'trial', 'trial', 'trial', '{}', '[]', '2000-01-01T00:00:00+00:00')"
+    )
+
     @staticmethod
     def fts_integrity_check(conn: sqlite3.Connection) -> None:
         """Run the FTS5 integrity-check command; raises `sqlite3.DatabaseError` on damage. Rank 1 compares the index with the
@@ -1523,7 +1530,8 @@ class MemoryStore:
     def _mend_search_index(self) -> bool:
         """Check the search index on this store's own connection and mend it, when the save of a new memory failed as it does
         over a damaged index (#838 B76, B86); True when the check ran to its end and left no damage unmended, also when
-        another process had mended it just before. Nothing else is checked here, so a failed save never stops the app.
+        another process had mended it just before. An index that is left unmended is asked about once more, and a file that
+        cannot be saved into goes to the repair (B89).
 
         This is done for a new memory only. A change of an old memory's words, a fade, an unfade or a delete that fails over a
         damaged index fails until the index is mended (the memory stays as it was), and a search of an index damaged since
@@ -1534,7 +1542,10 @@ class MemoryStore:
         # imported here: db_health imports this module
         from brain.memory.db_health import check_and_mend_search_index
 
-        return check_and_mend_search_index(self._conn, self._db_path)
+        if check_and_mend_search_index(self._conn, self._db_path):
+            return True
+        hand_over_a_search_index(Path(self._db_path), "MemoryStore")
+        return False
 
     def _insert_memory_row(self, memory: Memory) -> int | None:
         """The one INSERT of a memory row, uncommitted: `create` and `create_grief_touch_unless_recent` both run it, so the column list is written once.
