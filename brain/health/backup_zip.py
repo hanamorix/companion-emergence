@@ -84,12 +84,24 @@ def read_member(zip_path: Path, name: str, check: Callable[[bytes], bool] | None
 
 
 def _as_written(info: zipfile.ZipInfo) -> zipfile.ZipInfo:
-    """``info``; ``BadZipFile`` for an entry or header that is not as the app writes one: bzip2, which packs even nothing into
-    some bytes. ``zipfile`` reads one with no packed bytes as an empty member with a right check number (a run of zeros makes
-    one), and a damaged method can end in an error of a decompressor the app does not use."""
-    if info.compress_type != zipfile.ZIP_BZIP2 or not info.compress_size:
+    """``info``; ``BadZipFile`` for an entry or header that is damaged. The app writes bzip2; a zip that somebody packed again
+    by hand is read too (stored, deflate or lzma). Damaged are: no packed bytes (``zipfile`` reads that as an empty member with
+    a right check number, and a run of zeros makes one); any other method (a damaged method byte can end in an error of a
+    decompressor); and, but for bzip2, which packs even nothing into some bytes, an entry that says it holds nothing."""
+    method = info.compress_type
+    if (
+        not info.compress_size
+        or method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA)
+        or (method != zipfile.ZIP_BZIP2 and not info.file_size)
+    ):
         raise zipfile.BadZipFile(f"damaged entry for {info.orig_filename}")
     return info
+
+
+def own_name(name: str, data: bytes) -> str:
+    """The name of its own under which a text is kept when ``name`` is in doubt (#838 7.9, B80): ``name`` and the text's check
+    number. No conversation file is named so, so no restore offer and no daily-copy check takes it for a live file."""
+    return f"{name}.{zlib.crc32(data):08x}"
 
 
 def _test_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
@@ -320,7 +332,15 @@ class Rebuilt(NamedTuple):
     list_partial: bool = False  # not read whole: there can be members that nothing names
     came_back: int = 0  # members taken over by their list entry or their header
     header_only: tuple[str, ...] = ()  # of those, the names that no entry of the list gives
-    renamed: tuple[tuple[str, str, str], ...] = ()  # (list's name, header's name, the one taken) where the two differ
+    renamed: tuple[tuple[str, str, str], ...] = ()  # (list's name, header's name, the one kept under) where the two differ
+    claimed_twice: tuple[tuple[str, tuple[str, ...]], ...] = ()  # (name, the names its texts are kept under)
+
+
+class _ClaimedTwiceError(Exception):
+    """Two texts claim one name, which was known only after the first was written: the new file is started once over."""
+
+    def __init__(self, names: frozenset[str]) -> None:
+        self.names = names
 
 
 def rebuild_zip(
@@ -332,15 +352,24 @@ def rebuild_zip(
     name_of: Callable[[bytes, str | None, str | None], str | None],
     any_fault_is_damage: bool,
     should_stop: Callable[[], bool] | None = None,
+    doubted: frozenset[str] = frozenset(),
 ) -> Rebuilt | None:
     """Make ``zip_path``, which is damaged, new from its members that still read and from ``sources`` (#838 spec 7.8). None, with
     nothing changed, when no damage is found in it.
 
     A member of the old zip is taken over with its check number. One that does not read in the usual way, or that a damaged list
-    no longer names, is looked for by ``_look_again`` and taken when its check number and its size are right, under the name
-    ``name_of(data, the name of the list's entry for that place when the entry has that check number and size, the header's
-    name)`` gives, or not at all when that is None. A name that
-    another member already holds does not count for a second one. A held file or no room raises; so does another fault with an
+    no longer names, is looked for by ``_look_again`` and taken when its check number and its size are right. Its names are the
+    one of the list's entry for that place, when the entry has that check number and size, and the header's; ``name_of`` says
+    which of them count.
+
+    A member that the content alone names (an upload: ``name_of(data, None, None)`` is not None) takes the name ``name_of``
+    gives for the two. Any other (a conversation part) is not taken when neither name counts, and its name can be in doubt
+    (B80). A member whose two names count and differ is kept under ``own_name`` of the list's and claims neither, so another
+    member can still take one of them. A name that two members with different content claim goes to neither: each is kept
+    under its ``own_name``. That clash shows only after the first is written, so the call starts once over with ``doubted``,
+    the names found claimed twice.
+
+    A held file or no room raises; so does another fault with an
     error number (one that may pass), unless ``any_fault_is_damage`` (the file could not be read at the last weekly run either),
     where it only loses what it keeps from being read. ``new_bytes(old names)`` is about what ``sources`` will add, for the look
     at the free space. ``before_swap`` sets the old zip aside and says so, and returns where it is kept: until then the old zip
@@ -350,9 +379,17 @@ def rebuild_zip(
     old zip stays (accepted, P4: that run's work is lost).
 
     What stays lost (P4; for good only when the original is gone too): a member whose data is damaged, and one whose header is
-    damaged behind a damaged list. Behind a damaged list, a header name damaged into another name of the app's (a segment's
-    number) also keeps the whole member of that name out, when it comes first: nothing says which of the two is right. Two
-    damages in one entry can leave the row naming its garbled name as lost although the member came back."""
+    damaged behind a damaged list. Two damages in one entry, or damages beside two claims of one name, can leave the row naming
+    as lost a member that came back.
+
+    Accepted (P4, B80): a text kept under a name of its own is not offered back by the app. Where its live file is gone or cannot
+    be read it stays in the zip and is got out by hand, also where one of the two names was right, which includes a single
+    damaged header byte with the list whole.
+
+    Accepted (P4, B80): a name that only the list or only the header gives can be another part's, and the row can then say that
+    no member is lost. By reading the code it takes two or more damages of one zip. That part's name then counts as backed up,
+    so its own text is not added again from its file and is missing from the new zip; a restore offer can also write the other
+    text into the part's file, if the file later cannot be read, on a yes."""
     should_stop = should_stop or (lambda: False)
 
     def unless_damage(exc: OSError) -> None:
@@ -386,7 +423,16 @@ def rebuild_zip(
     came_back = 0
     header_only: list[str] = []
     renamed: list[tuple[str, str, str]] = []
+    claims: dict[str, set[str]] = {}  # per conversation name claimed, the own names of the texts that claim it
     stopped = Rebuilt({}, {}, list_damaged, published=False)
+    rebuilt = None
+
+    def claim(name: str, data: bytes) -> str:
+        """The name under which the text that claims ``name`` is kept."""
+        own = own_name(name, data)
+        claims.setdefault(name, set()).add(own)
+        return own if name in doubted else name
+
     try:
         infos = [] if old is None else old.infolist()
         found = stat_path(zip_path)
@@ -413,8 +459,9 @@ def rebuild_zip(
                     unless_damage(exc)
                     missing.append(info)
                     continue
-                if info.filename not in written:  # a damaged list can name one member twice
-                    put(info.filename, data)
+                name = info.filename if name_of(data, None, None) is not None else claim(info.filename, data)
+                if name not in written:  # a damaged list can name one member twice
+                    put(name, data)
                 taken.add(info.header_offset)
             list_partial = list_damaged
             # A list that opens while no member reads through it is damaged too (one wrong byte in the end record).
@@ -436,22 +483,33 @@ def rebuild_zip(
                         same = (entry.CRC == zlib.crc32(data)) + (entry.file_size == len(data))
                         if same == 2 or (same and name_of(data, None, header_name) is None):
                             listed_name = entry.filename
-                    name = name_of(data, None if listed_name in written else listed_name, header_name)
-                    if name is None or name in written:  # of two for one name, the first: the list's come first
+                    differ = None  # the list's and the header's name, when both count and are not the same
+                    if name_of(data, None, None) is not None:
+                        name = stored = name_of(data, None if listed_name in written else listed_name, header_name)
+                    else:
+                        counted = [
+                            one for one in dict.fromkeys((listed_name, header_name)) if one and name_of(data, one, None) == one
+                        ]
+                        if not counted:
+                            continue
+                        name = counted[0]
+                        if len(counted) == 2:
+                            differ, stored = counted, own_name(name, data)
+                        else:
+                            stored = claim(name, data)
+                    if stored in written:  # the same text again, or an upload's second copy: the list's come first
                         continue
-                    put(name, data)
+                    put(stored, data)
                     found_again.add((zlib.crc32(data), len(data)))
                     taken.add(place)
                     came_back += 1
-                    if name not in listed_names:
+                    if differ:
+                        renamed.append((*differ, stored))
+                    elif not stored.endswith(own_name("", data)) and name not in listed_names:
                         header_only.append(name)
-                    if (
-                        None not in (listed_name, header_name)
-                        and listed_name != header_name
-                        and name_of(data, listed_name, None) == listed_name
-                        and name_of(data, None, header_name) == header_name
-                    ):
-                        renamed.append((listed_name, header_name, name))
+            clashed = frozenset(name for name, texts in claims.items() if len(texts) > 1)
+            if not clashed <= doubted:
+                raise _ClaimedTwiceError(doubted | clashed)
             lost = {
                 info.filename: info.file_size
                 for info in missing  # by what was found again, not by place
@@ -480,6 +538,7 @@ def rebuild_zip(
             came_back=came_back,
             header_only=tuple(header_only),
             renamed=tuple(renamed),
+            claimed_twice=tuple((name, tuple(sorted(claims[name]))) for name in sorted(clashed)),
         )
         kept = before_swap(rebuilt)
         try:
@@ -490,6 +549,8 @@ def rebuild_zip(
             else:
                 delete_file(kept)  # a second name of the zip, which stays
             raise
+    except _ClaimedTwiceError as clash:
+        doubted = clash.names
     finally:
         if old is not None:
             old.close()
@@ -497,6 +558,17 @@ def rebuild_zip(
         if stat_path(zip_path) is not None:
             with suppress(OSError):
                 delete_file(staged)
+    if rebuilt is None:  # a name was found claimed twice; no source has been read yet
+        return rebuild_zip(
+            zip_path,
+            sources,
+            new_bytes=new_bytes,
+            before_swap=before_swap,
+            name_of=name_of,
+            any_fault_is_damage=any_fault_is_damage,
+            should_stop=should_stop,
+            doubted=doubted,
+        )
     fsync_dir(zip_path.parent)
     return rebuilt
 

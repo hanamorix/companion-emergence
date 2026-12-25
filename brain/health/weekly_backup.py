@@ -23,6 +23,7 @@ from brain.health.backup_zip import (
     add_to_zip,
     held_or_full,
     member_names,
+    own_name,
     rebuild_zip,
     take_over_staged,
 )
@@ -112,10 +113,14 @@ def _mark_unread(persona_dir: Path, zip_path: Path) -> None:
     question_notice.update(persona_dir, change)
 
 
-def _conversation_name(_data: bytes, listed: str | None, header: str | None) -> str | None:
-    """The name of a conversation member found again: the list's, else the header's, when it is one this zip is given."""
+def _conversation_name(data: bytes, listed: str | None, header: str | None) -> str | None:
+    """The first of the list's and the header's name that this zip is given to a conversation member found again, a name of its
+    own of this text (``own_name``) included; None when neither is."""
+    own = own_name("", data)
     for name in (listed, header):
         folder, _, file = (name or "").partition("/")
+        while file.endswith(own):
+            file = file.removesuffix(own)
         if folder in (ACTIVE_FOLDER, ARCHIVE_FOLDER) and conversation_file_session(file) is not None:
             return name
     return None
@@ -220,9 +225,10 @@ def _set_aside(persona_dir: Path, zip_path: Path, rebuilt: Rebuilt) -> Path:
     by_header = [name for name in rebuilt.header_only if _upload_sha(name) is None]
     if by_header:
         detail += f"; under a name that only the header gives: {', '.join(by_header)}"
-    for listed, header, taken in rebuilt.renamed:
-        if _upload_sha(taken) is None:
-            detail += f"; the list names it {listed} and the header {header}, kept as {taken}"
+    for name, kept_under in rebuilt.claimed_twice:
+        detail += f"; [placeholder] two claimed the name {name}, both kept under names of their own: {', '.join(kept_under)}"
+    for listed, header, stored in rebuilt.renamed:
+        detail += f"; [placeholder] the list names it {listed} and the header {header}, kept under neither, as {stored}"
     if rebuilt.list_partial:
         detail += "; the list could not be read whole, so others can be missing that cannot be named"
     logger.warning("weekly backup: %s: %s", zip_path, detail)
