@@ -138,7 +138,14 @@ from brain.utils.damaged_files import (
     relative_to_persona,
 )
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import delete_file, is_writable, make_dirs, stat_path
+from brain.utils.file_ops import (
+    delete_file,
+    is_writable,
+    make_dirs,
+    make_writable,
+    stat_path,
+    write_bytes_at,
+)
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_program import bundled_sqlite3
 from brain.utils.time import _filename_safe_timestamp
@@ -2086,6 +2093,13 @@ def move_database_aside(
 #   the change recording takes it for a table like any other) and are counted for the user with the rest;
 # - SQLite's program reads freed pages too, so rows that were deleted can come back, into their table or ``lost_and_found``:
 #   the line the user is asked with says so.
+#
+# Accepted edges of a damaged list of tables (#838 B71, P4; the owner: "I'd leave as built"; issue #973). The list is not
+# mended (the memories' search index aside, which is made anew): entries can be left out or lost, mostly said. Without a
+# sentence a table can get the rows of another (the ignore list those of the known names, the sources of crystallizations
+# those of crystallizations), two tables can get each other's rows, a column's default can change (``private`` read as
+# ``privatd``), and after a damaged CHECK names can be reported as added that are not. A trigger listed under a capital
+# letter stays in a copied file: none is made twice and nothing is doubled.
 
 _SALVAGE_COPY = "damaged"
 _SALVAGE_RECOVERED = "recovered"
@@ -2250,12 +2264,14 @@ def salvage_database(
     can be read of it (no table at all, or every reading fails). ``needs`` names a table without which it is not the database
     at all, and which a damaged file has to give a row of (``memories`` of ``memories.db``, or a yes would start the kindled
     empty; a file that passes its check and holds none had none, build answer B53). ``in_part`` gets the source's name when a
-    damaged file that was read could not be read to the end. ``stopped`` gets why SQLite's program did not finish, when it was
-    there and did not (spec 8.11): the file may then hold more than was read.
+    damaged file that was read could not be read to the end, or has lost a table or the text of a work without a failed read
+    (`_lacks`). ``stopped`` gets why SQLite's program did not finish, when it was there and did not (spec 8.11): the file may
+    then hold more than was read.
 
-    A source that passes its check is copied as it is. Otherwise SQLite's own program reads it (``.recover``), and Python's
-    reading does when the program is not there, fails, or gives no table or a file that fails the check. Each reading gets a
-    fresh copy. A held file, a full disk or a disk error raises: it says nothing about the data.
+    A source that passes its check is copied as it is, the memories' search index made anew (`_copy_if_sound`). Otherwise
+    SQLite's own program reads it (``.recover``), and Python's reading does when the program is not there, fails, or gives no
+    table or a file that fails the check. Each reading gets a fresh copy. A held file, a full disk or a disk error raises: it
+    says nothing about the data.
 
     A damaged value of a row is replaced from the hourly copy beside ``source``, or filled in, or the row is left out
     (`mend_row`); ``tally`` gets the rows of the reading that is returned.
@@ -2266,7 +2282,7 @@ def salvage_database(
 
     Accepted edges (P4; build answer B58): a program that is there and does not finish (its time limit, a kill) with Python's
     reading giving nothing counts as nothing readable, and it is not run a second time; a loss that no read of the damaged
-    file's tables runs into is not told."""
+    file's tables runs into is not told, those that `_lacks` looks for aside."""
     out = workdir / _SALVAGE_OUT
     tally = RowTally.new() if tally is None else tally
     hourly = CopyRows(database_copy_path(source))
@@ -2283,8 +2299,9 @@ def salvage_database(
             sound = reading is _copy_if_sound
             if reading(copy, out) and _is_salvage(out, needs, expected, sound=sound):
                 _drop_triggers(out)
-                if in_part is not None and not sound and not _reads_to_the_end(_fresh_copy(source, workdir)):
-                    in_part.append(source.name)
+                if in_part is not None and not sound:
+                    if not _reads_to_the_end(_fresh_copy(source, workdir)) or _lacks(out, expected):
+                        in_part.append(source.name)
                 return out
             if shutil.disk_usage(workdir).free < stat_path(source).size:  # the program and SQLite do not say "disk full" apart
                 raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(workdir))
@@ -2313,8 +2330,38 @@ def database_holds_no_table(source: Path, workdir: Path) -> bool:
         remove_database_files(copy)
 
 
+# The tables a store makes when it first writes one, and not at every open.
+_MADE_ON_FIRST_USE = frozenset({"crystallization_sources", "voice_evolution"})
+
+
+def _lacks(out: Path, expected: tuple[_Layout, _Layout] | None) -> bool:
+    """True when the new database ``out`` shows a loss that no read of the damaged file runs into (#838 S274): a table that the
+    app makes in that file at every open is not there, or a work has no text in the search index.
+
+    Accepted edge (P4): a file of an older version that never had the table, or a work that never had a text there, says so
+    too; the sentence only says "may"."""
+    if expected is None:
+        return False
+    known = expected[1]
+    with closing(sqlite3.connect(out, factory=PrivateTextConnection)) as conn:
+        if known.keys() - _MADE_ON_FIRST_USE - _layout(conn).keys():
+            return True
+        if "works_fts" not in known:
+            return False
+        untold = "SELECT id FROM works EXCEPT SELECT id FROM works_fts WHERE content != ''"
+        return conn.execute(f"SELECT 1 FROM ({untold})").fetchone() is not None  # noqa: S608
+
+
+def _size_by_the_file(copy: Path) -> None:
+    """Set the header's count of pages (bytes 28 to 31) of a working copy to 0 before Python reads rows from it, so that SQLite
+    goes by the file's size: one changed bit there hides every row behind the count (#838 B76). Only ever a working copy; the
+    reading by the copy and SQLite's program keep the header."""
+    write_bytes_at(copy, 28, bytes(4))
+
+
 def _reads_to_the_end(copy: Path) -> bool:
     """True when every row of every table of ``copy`` can be read; the search indexes, which are built anew, are left out."""
+    _size_by_the_file(copy)
     faults: list[Exception] = []
 
     def index_fault(exc: Exception) -> None:  # an index that does not list is by itself no row lost
@@ -2356,7 +2403,8 @@ def _fresh_copy(source: Path, workdir: Path) -> Path:
     for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
         part = source.with_name(source.name + suffix)
         if stat_path(part) is not None:
-            copy_synced(part, copy.with_name(copy.name + suffix))
+            copy_synced(part, target := copy.with_name(copy.name + suffix))
+            make_writable(target)  # it keeps the mode of a file that may not be written; Windows then refuses its delete
     return copy
 
 
@@ -2410,8 +2458,8 @@ def _drop_triggers(path: Path) -> None:
 
 def _search_index_is_the_app_s(conn: sqlite3.Connection) -> bool:
     """False when a statement of the memories' search index is not the one the app makes it with, or the index's own tables
-    are listed without it. The integrity check does not load a search index's module, so such damage passes it; the readers
-    then make the index anew."""
+    are listed without it; the integrity check does not load a search index's module, so such damage passes it. The salvage
+    does not ask (it makes the index anew); kept for the first-open check of the index, which is to widen it (#838 B76)."""
     from brain.memory.store import SEARCH_TABLES
 
     made = {statement.replace("IF NOT EXISTS ", "") for statement in SEARCH_TABLES}
@@ -2422,7 +2470,11 @@ def _search_index_is_the_app_s(conn: sqlite3.Connection) -> bool:
 
 
 def _copy_if_sound(copy: Path, out: Path) -> bool:
+    """Copy a source that passes its check into ``out``; False, so that it is read, when it cannot be copied. The memories'
+    search index is made anew: damage to its statements or records passes the check, and every later memory would then fail
+    to be written (#838 S272)."""
     from brain.health.anomaly import BrainIntegrityError
+    from brain.memory.store import MemoryStore
 
     try:
         check_database_file(copy, caller="salvage")
@@ -2431,9 +2483,11 @@ def _copy_if_sound(copy: Path, out: Path) -> bool:
         if header[18:] > b"\x02":  # the header's write version: SQLite reads such a file and writes nothing to it
             return False
         with closing(open_copy_source(copy)) as conn:
-            if not _search_index_is_the_app_s(conn):
-                return False
             copy_database(conn, out)
+        with closing(sqlite3.connect(out, factory=PrivateTextConnection)) as conn, conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'").fetchone():
+                MemoryStore.fts_drop(conn)
+                MemoryStore.fts_make_and_rebuild(conn)
     except (BrainIntegrityError, *_CONTENT_FAULTS) as exc:
         if not _about_the_data(exc):
             raise
@@ -2530,7 +2584,8 @@ def _read_with_python(
 ) -> bool:
     """Read ``source`` table by table into the new file ``out``, past what cannot be read (`readable_rows`). Text that is not
     UTF-8 gets replacement characters: as it was, every read of its row would raise. ``damaged`` is the file SQLite's program
-    made ``source`` from: its rows go in first (`_read_into`)."""
+    made ``source`` from: its rows go in first (`_read_into`). Both are working copies."""
+    _size_by_the_file(damaged or source)  # with ``damaged``, ``source`` is the program's own new file
     try:
         with (
             closing(sqlite3.connect(source, factory=PrivateTextConnection)) as src,
@@ -2588,6 +2643,7 @@ _JSON_COLUMNS: dict[tuple[str, str], type] = {
     },
     ("pending_rotation_notices", "envelope_json"): dict,
 }
+_MEMORY_STATES = ("active", "fading")
 _KINDS = {"TEXT": str, "INTEGER": int, "INT": int, "REAL": (int, float), "BLOB": bytes}
 # A memory's row that the store reads; one column at a time is put into it to find the one the store's reading fails on.
 _GOOD_MEMORY = {
@@ -2685,6 +2741,10 @@ def _damaged(table: str, column: str, info: tuple[str, bool, int], value: object
     from brain.memory.store import _metadata_or_none, _row_to_memory
 
     kind, required, key = info
+    # The one column of fixed words that goes by the list (#838 S273): a memory with another word there would leave recall and
+    # never fade. The two places that fail on a word they do not know (a peer's consent, a relationship's stage) are #971.
+    if (table, column) == ("memories", "state"):
+        return value not in _MEMORY_STATES
     if value is None:
         return required or bool(key)
     if kind in _KINDS and not isinstance(value, _KINDS[kind]):
@@ -2720,8 +2780,10 @@ def mend_row(
     row (None when it has to be left out), the damaged columns, and its key (its row number where the table has none).
 
     A value comes from the row with the same key in the hourly copy (``copy_row``), never the one with the same row number.
-    Without one, text that is no UTF-8 stays, with its replacement characters, when it passes the other tests (#838 S233).
-    Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
+    A memory's ``state`` alone asks no copy: 'fading' when the row holds a ``content_snapshot``, else 'active' (#838 S273: a
+    faded memory keeps its full text there, and made active it would fade again and lose it).
+    Without a value from the copy, text that is no UTF-8 stays, with its replacement characters, when it passes the other
+    tests (#838 S233). Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
     usable id, text or time, and a row of any other table, is left out. ``refused``: columns a CHECK of the new table refused.
 
     Accepted edge (P4): of a vector and the name of its model, one taken from the copy can be older than the other.
@@ -2742,11 +2804,21 @@ def mend_row(
         return None, damaged, key
     other = copy_row(table, {column: row[column] for column in keys}) if keys else None
     mended, lacking = dict(row), []
+    state = table == "memories" and "state" in damaged
     for column in damaged:
+        if state and column == "state":
+            continue
         value = row[column]
-        if other is not None and column in other and not _damaged(table, column, info[column], other[column]):
+        stays = column not in refused and isinstance(value, _NotUtf8) and not _damaged(table, column, info[column], str(value))
+        # A text that can stay is not given up for a copy that holds nothing there (an older one, before a fade).
+        if (
+            other is not None
+            and column in other
+            and not (stays and other[column] is None)
+            and not _damaged(table, column, info[column], other[column])
+        ):
             mended[column] = other[column]
-        elif column in refused or not isinstance(value, _NotUtf8) or _damaged(table, column, info[column], str(value)):
+        elif not stays:
             lacking.append(column)
     if lacking:
         if table != "memories" or {"content", "created_at"} & set(lacking):
@@ -2758,6 +2830,8 @@ def mend_row(
         # A vector without the name of its model is never read and never made again: both go, and it is made anew.
         if "embedding_model_id" in lacking and "embedding" in mended:
             mended["embedding"] = None
+    if state:  # last: a ``content_snapshot`` that was itself mended counts
+        mended["state"] = "active" if mended.get("content_snapshot") is None else "fading"
     return mended, damaged, key
 
 
@@ -2776,7 +2850,6 @@ def _filled(row: dict) -> dict | None:
     except (TypeError, ValueError, OverflowError):  # a feeling that is no number: not what is being filled in
         columns = _memory_columns(_memory_of({**row, "content": "-", "emotions_json": None}))
     return columns | {
-        "state": memory.state,
         "content_snapshot": memory.content_snapshot,
         "recall_count": memory.recall_count,
         "protected": 0,
