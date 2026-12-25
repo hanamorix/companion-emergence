@@ -37,14 +37,14 @@ def test_arc_close_writes_grief_breadcrumb_when_emotion_heavy(tmp_path: Path) ->
     store.create(m)
     store.close()
 
-    # Build an open arc with that single member, last extended at lived-age
+    # Build an open arc that memory joined after it opened, so the arc had grown (#676 D25), last extended at lived-age
     # 100, which is now 900 lived-hours stale (well past 72h close threshold).
     arc = Arc(
         id="arc-test",
         state="open",
         seed_anchor_type="dream",
         seed_anchor_ref="dream-1",
-        seed_memory_ids=("mem-heavy",),
+        seed_memory_ids=("mem-first",),
         title="cold rain thread",
         opened_at_iso="2026-05-10T00:00:00+00:00",
         lived_age_at_open=100.0,

@@ -28,13 +28,14 @@ One new field in `arcs_state.json` (`brain/narrative_memory/state.py`), `anchor_
 
 - **Sweep time.** This is the time read immediately before the pass reads the moment logs [D4].
 - **Cutover.** It runs first. A pass that finds the cursor `None` (the first pass of this build) sets it to its sweep time, whether or not it knows her lived age, and takes no moments. So moments from before this ships never become arcs [D2].
-- **After that,** a moment is taken only when its parsed time is after the cursor. At the end of a pass that knew her lived age, the cursor moves to that pass's sweep time [D2, D4].
+- **After that,** a moment is taken only when its parsed time is after the cursor and not later than the pass's sweep time: one dated later, by a clock that ran ahead, waits until the clock reaches it [D27]. At the end of a pass that knew her lived age, the cursor moves to that pass's sweep time [D2, D4].
 - **Unknown lived age.** When it is unknown (`felt_time_state.lived_age_hours` is `None` or not finite) and a cursor exists, the pass takes no moments and leaves the cursor where it was. Those moments are taken on the next pass that knows it [D4].
 - **Reading twice.** A row written between the sweep time and the read is read twice. The second read seeds the same memories, so it adds nothing to that arc, except re-adding a seed that the 50-member cap evicted [D4].
 - **Missed row.** A row stamped before the sweep time but appended after the read (a growth event builds its timestamp just before appending) is missed. This window of milliseconds is accepted [D4].
 - **Recovery.** `last_pass_ts_iso` keeps its role in the state-recovery check against `arcs.log.jsonl` and is not the anchor cursor [D4]. A rebuild from `arcs.log.jsonl` (`_replay_from_log`) sets `anchor_cursor_iso` to the newest parsed event time (`ts_iso`) in that log [D19]. That log is written only on open, member and close events, so its newest time can be days behind the last pass. A rebuild can therefore re-read days of moments. That adds nothing to the arcs they reached, except re-adding seeds the 50-member cap evicted. When the log is empty, the cursor is `None` and the cutover reruns, so moments since the real cutover never become arcs [D19].
-- **A pass that failed halfway.** The pass appends its log events as it goes and saves the state only at the end. Loading the state also rebuilds it from `arcs.log.jsonl` when the log is ahead of it: the log has an open arc (an `arc_opened` event with no `arc_closed` for the same arc) that the state lacks, or shows closed an arc the state still holds open. A state arc the log does not know is kept, as today when the log is missing. So a pass that failed after appending events is rebuilt from its own events on the next load, and the same moment never opens a second arc. The rebuilt open arcs weigh 0 until the next pass recomputes them; the `arc_closed` event records the closed arc's weight and dominant feeling, so closed arcs keep theirs [D22, D9].
+- **A pass that failed halfway.** The pass appends everything it opened, added and evicted to the log in one write, before anything grieves or closes; each close is then appended before its grief is written, and the state is saved at the end. A pass that dies before the one write leaves no trace and is simply run again [D27]. Loading the state also rebuilds it from `arcs.log.jsonl` when the log is ahead of it: the log has an open arc (an `arc_opened` event with no `arc_closed` for the same arc) that the state lacks, or shows closed an arc the state still holds open. A state arc the log does not know is kept, as today when the log is missing. So a pass that failed after appending events is rebuilt from its own events on the next load, and the same moment never opens a second arc. The rebuilt open arcs weigh 0 until the next pass recomputes them; the `arc_closed` event records the closed arc's weight and dominant feeling, so closed arcs keep theirs [D22, D9].
 - **A rebuilt cursor after a failed pass.** If the failed pass had appended events stamped at pass time, the newest event time is later than that pass's sweep time, so a moment written in the seconds between the log read and those events is never taken. Accepted [D19, D22].
+- **What a rebuild restores (as built).** An arc gets its seeds back from its `arc_opened` event; a damaged seed list restores only the ids that are text. An event time later than the clock (it ran ahead and was corrected) counts neither towards the cursor nor as a reason to rebuild.
 
 Each moment taken is stamped with her lived age at that pass, as candidate members are stamped today [D3]. Its seed members join at that age, and the arc's `lived_age_at_open` is that age. No file or writer is added [D3].
 
@@ -44,7 +45,9 @@ Each moment taken is stamped with her lived age at that pass, as candidate membe
 |---|---|
 | dream (`dreams.log.jsonl`) | `seed_id`, every id in `neighbour_ids`, `dream_id` |
 | growth (`emotion_growth.log.jsonl`) | every id in `evidence_memory_ids` |
-| soul (`soul_audit.jsonl`) | every id in `related_memories` |
+| soul (`soul_audit.jsonl`) | every id in `related_memory_ids` [D24] |
+
+`related_memory_ids` is a new field of a soul decision's row, written by `append_audit_entry`: the memory the candidate came from, then the related memories the review was shown [D24]. The older `related_memories` holds excerpts of their text, never ids, so rows written before the new field open no arc [D24].
 
 Ids are kept in that order, without repeats, and non-string values are dropped (a builder-level detail of D6; today's `_extract_seed_memory_ids` coerces with `str()` instead). A moment that names no id opens no arc and extends none [D6]. `_extract_seed_memory_ids`' old key list (`seed_memory_ids`, `linked_memory_ids`, `memory_ids`, `memory_id`) is replaced by this table (builder-level detail of D6).
 
@@ -80,8 +83,10 @@ Unchanged. `brain/forgetting/policy.py` lowers the fade gate for all her memorie
 The numbers stay as they are [D12]:
 - an open arc not touched this pass closes as `stale_72h` when lived age now minus its newest member's join age is at least `ARC_STALE_LIVED_HOURS` (72.0);
 - `MAX_ARC_MEMBERS` (50) evicts the lowest-salience members first, as today;
-- a close writes an `arc_close` grief breadcrumb when `ARC_CLOSE_SCALE` (7.0) × the strongest member emotion is at least `THRESHOLD` (3.0);
+- a close writes an `arc_close` grief breadcrumb when `ARC_CLOSE_SCALE` (7.0) × the strongest member emotion is at least `THRESHOLD` (3.0), and only when the arc had something to lose [D25];
 - a forgotten member of an open arc fires today's `recall_touch` grief, as today.
+
+An arc had something to lose when it had grown beyond its first moment (it holds a member it did not open with), or when one of its members was forgotten (it is in the graveyard and no longer in the store) [D25]. A moment that simply passes leaves no grief, however strongly it was felt. The close records the answer on the arc and in its `arc_closed` event as `had_loss`, and the grief block names only closed arcs that had something to lose; an arc or event without the field counts as no [DERIVED from D25].
 
 Note (not a decision): today's `all_members_lost` close (`not arc.members`) is left as it is. No path empties an arc's members, because lost members stay listed, so it does not fire.
 
@@ -93,6 +98,7 @@ Membership keeps the hebbian-or-embedding test and reads hebbian only through `H
   - `last_pass_ts_iso` lets moments from the last pass window before shipping through (against D2). It also cannot be held back without triggering the recovery replay (D4).
   - Felt time's stored anchors hold only the newest moment of each type, so moments between passes would be lost.
   - A separate set-once cutover field would duplicate the cursor's first value.
+- **`had_loss`** on a closed arc and its `arc_closed` event [D25]. The alternative was to name only arcs that have an `arc_close` grief memory; that memory can itself be forgotten later, and the block would then change its answer.
 - **Nothing else new.** Seeds, titles and weights reuse the existing rows, labels and close function.
 
 ## Wiring
@@ -105,7 +111,7 @@ Membership keeps the hebbian-or-embedding test and reads hebbian only through `H
   - the forgetting graveyard (lost members).
 - **Feeds:**
   - `narrative_weight`, which feeds the lived-age rate and forgetting's fade gate (D9);
-  - the arcs ambient block (`brain/narrative_memory/prompt.py`, volatile tail);
+  - the arcs ambient block (`brain/narrative_memory/prompt.py`, volatile tail), whose `current:` line has a comma after the title instead of an em-dash [D30];
   - the felt-time arc lines (`arc_anchors` from `arcs.log.jsonl`); a newer arc row also restarts felt time's current stretch (#676 D12, D18);
   - the MCP tools `get_narrative_threads` and `get_arc_detail`;
   - grief breadcrumbs (memories) and the grief block;
@@ -120,7 +126,7 @@ Membership keeps the hebbian-or-embedding test and reads hebbian only through `H
 | I2 | reads and feeds the loops; §Wiring | holds | Wiring |
 | I3 | organ DoD; tier | holds | Wiring (tier); Acceptance D17 |
 | I4 | store API only | holds | Seeds re-read rows; membership via `HebbianView`; feelings via the engine |
-| I5 | additive state, defaults | holds | `anchor_cursor_iso` defaults to `None`, is saved and read by name, and is rebuilt from the log [D19]. If an older brain rewrites the file, it drops the field, so the cutover reruns; D9 reuses existing fields |
+| I5 | additive state, defaults | holds | `anchor_cursor_iso` defaults to `None`, is saved and read by name, and is rebuilt from the log [D19]. If an older brain rewrites the file, it drops the field, so the cutover reruns; D9 reuses existing fields. `had_loss` defaults to no; after such a rewrite the grief block no longer names those arcs, and their grief memories stay |
 | I6 | long cadences persisted | holds | runs on the existing persisted maintenance cadence (6 h) |
 | I7, I8–I12, I15 | autonomy, body, gates, salience, bridge, provider, overlay | n.a. | no LLM call or new behaviour |
 | I13 | stable prefix; volatile tail | holds | arcs and grief blocks stay where they are |
@@ -141,12 +147,15 @@ Every test runs in a temp `KINDLED_HOME` with the real writers. The live persona
 - **D20:** with a corrupt line before a dream row, the dream still seeds its own memories.
 - **D3:** an arc opened at a pass has `lived_age_at_open` equal to felt time's lived age at that pass.
 - **D4:** with lived age `None`, a pass opens nothing and leaves `anchor_cursor_iso` unchanged; the next pass with a lived age opens the arc. Holding the cursor triggers no recovery replay.
-- **D6:** a dream opens an arc with `seed_id`, the neighbours and `dream_id` as members; a soul row with empty `related_memories` opens none; a growth row seeds its evidence.
+- **D6:** a dream opens an arc with `seed_id`, the neighbours and `dream_id` as members; a soul row with no `related_memory_ids` opens none, whatever its `related_memories` say; a soul review writes the ids of its source memory and related memories [D24]; a growth row seeds its evidence.
 - **D7:** a second moment sharing a seed extends the open arc instead of opening another; a moment with no shared seed but the same title as an open arc extends it too; a seedless moment with that title changes nothing.
 - **D9:** after a pass, an open arc whose member feels 8/10 has `max_member_emotion_normalised` 0.8, and the supervisor's `narrative_weight` is above 0 once the arc has been open long enough.
 - **D10, D11:** a 300-character label becomes a title of at most 60 characters ending in `…` at a word boundary; a 70-character single word becomes 59 characters plus `…`; two moments with the same text make one arc, the second extending the first; a label with a line break is one line; an empty-label dream opens no arc.
-- **D12:** a quiet arc closes as `stale_72h` at 72 lived hours, not before; a close whose strongest member feels 5/10 writes an `arc_close` breadcrumb, and one at 4/10 does not.
-- **D17 (through path):** `DreamEngine` with `FakeProvider` writes a dream, then the felt-time tick runs, then `_run_narrative_memory_pass`. The arc opens with its seeds, the open arc gives a non-zero `narrative_weight`, and after 72 lived hours with no joins it closes and writes grief for a strong member.
+- **D12:** a quiet arc closes as `stale_72h` at 72 lived hours, not before; a close whose strongest member feels 5/10 writes an `arc_close` breadcrumb, and one at 4/10 does not, both for arcs that had grown.
+- **D23 and D25:** with the graveyard unreadable nothing closes either, because whether an arc lost a memory is written there; it closes, with grief, on the next pass that can read it.
+- **D25:** an arc felt at 9/10 that closes with only the memories it opened with writes no grief and is not named in the grief block; one that grew, or lost a member to forgetting, does.
+- **D27:** for every write of a pass, a pass that dies before or after it is followed by one that ends with the same arcs, through the real supervisor pass and moment reader; a moment dated later than the pass is not taken yet.
+- **D17 (through path):** `DreamEngine` with `FakeProvider` writes a dream, then the felt-time tick runs, then `_run_narrative_memory_pass`. The arc opens with its seeds, the open arc gives a non-zero `narrative_weight`, a growth moment naming its seed extends it, and after 72 lived hours with no joins it closes and writes grief for a strong member.
 - **D8, measured pre-ship (guarded-change):** a read-only replay of the reference persona's log ids and timestamps reports the figures below. It also reads each seed memory's emotion values from `memories.db`, through `MemoryStore` (I4), and converts wall hours to lived hours with her current lived-age-to-wall ratio. It uses seeds only, labelled as a lower bound, and reports counts and durations only:
   - how many arcs would be open at once;
   - how long arcs stay open;
@@ -168,6 +177,7 @@ Every test runs in a temp `KINDLED_HOME` with the real writers. The live persona
 
 - **#676's D9 acceptance** ("opens no arc … writes no grief") is superseded by this spec's D17 once this ships.
 
+- **Volume in a soul backlog.** Soul moments open arcs from their new ids, so a backlog of soul decisions worked off in a short time can hold many arcs open at once. Time's heaviness reads the strongest open arc, not their sum, so it stays bounded; each pass does more work.
 - **Volume limits.** You decide whether to cap open arcs or change the numbers after seeing the D8 replay, before it ships [D7, D8, D12].
-- **Known states.** A dream felt time never labelled opens no arc (D21). A felt-time cold start reads as lived age 0.0, which counts as known, so a pass in that state stamps 0.0; after #385 that needs every felt-time backup to be unreadable. An unreadable moment log makes every pass raise, so no arc closes until the file is readable; the log line repeats each pass.
+- **Known states.** A pass that dies between logging a close and writing its grief loses that grief (#953). A write cut short by a full disk or a power cut, or a clock that ran ahead and was corrected, can make a pass skip moments (#955). Related memories cannot join an arc while forgetting's 30-day grace is longer than an arc lives, so today an arc grows only by later moments (#952). A dream felt time never labelled opens no arc (D21). A felt-time cold start reads as lived age 0.0, which counts as known, so a pass in that state stamps 0.0; after #385 that needs every felt-time backup to be unreadable. An unreadable moment log makes every pass raise, so no arc closes until the file is readable; the log line repeats each pass. A growth or soul row with an empty label is not a moment at all (#676's counting rules), so only a dream with an empty label can extend an arc by its seeds. While the clock runs ahead, a saved cursor lies in the future, and moments up to that time are skipped once it is corrected.
 - **Members-only fade protection.** Holding an open arc's own members against fading, rather than all memories, is not built [D5].
