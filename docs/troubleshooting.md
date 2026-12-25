@@ -104,6 +104,8 @@ To put it back:
 4. Copy (do not rename) each `.bak2` to the database's own name. For example, copy `memories.db.bak2` to `memories.db`.
 5. Start the app.
 
+After putting back memories and links, the app's damage report notes for each of the two that the change log holds fewer changes than the database. That is expected after these steps.
+
 What was saved since the older copy is only in the files you moved out. If `db_pair_copy.json` and `change_log` stay in place, the app takes the older file for damage and puts the current copy back over it.
 
 ## Memories forgotten before the #362 fix

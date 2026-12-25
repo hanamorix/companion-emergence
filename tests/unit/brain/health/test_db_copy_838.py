@@ -190,8 +190,10 @@ def _copied_with_older_copies(persona: Path, hours: float, aged: list[str]) -> N
     for name in names:
         _commit(persona / name, "new")
     for name in aged:
-        then = time.time() - hours * 3600
-        os.utime(_older(persona, name), (then, then))
+        if hours is None:
+            _older(persona, name).unlink()
+        else:
+            os.utime(_older(persona, name), (time.time() - hours * 3600,) * 2)
 
 
 @pytest.mark.parametrize(
@@ -200,8 +202,9 @@ def _copied_with_older_copies(persona: Path, hours: float, aged: list[str]) -> N
         (23, ["memories.db", "hebbian.db", "known_names.db"], False),
         (25, ["hebbian.db", "known_names.db"], True),  # one member due takes both
         (-25, ["memories.db", "known_names.db"], True),
+        (None, ["memories.db", "hebbian.db", "known_names.db"], True),
     ],
-    ids=["young", "a-day-old", "a-day-ahead"],
+    ids=["young", "a-day-old", "a-day-ahead", "missing"],
 )
 def test_the_older_copy_is_taken_from_the_current_one_once_a_day(persona, hours, aged, taken):
     _copied_with_older_copies(persona, hours, aged)
@@ -228,8 +231,8 @@ def test_an_older_copy_that_cannot_be_taken_stays(persona, monkeypatch, why):
     else:
         monkeypatch.setattr(dev_constants, "DB_COPY_STEP_PAGES", 1)
 
-        def stop() -> bool:
-            return True
+        answers = iter([True])  # one message: a current copy started after it would go through
+        stop = lambda: next(answers, False)  # noqa: E731
 
     assert db_copy.copy_databases(persona, stop) is True
 
