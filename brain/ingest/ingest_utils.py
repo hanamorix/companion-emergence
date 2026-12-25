@@ -17,7 +17,7 @@ from pathlib import Path
 
 from brain import dev_constants, tunables
 from brain.health.entries import Members, Parts
-from brain.health.json_io import DryRunReads, read_json, write_json
+from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.ingest.extract import format_transcript, format_turn_line
 from brain.utils.file_lock import file_lock
 from brain.utils.log_throttle import warn_throttled
@@ -285,13 +285,15 @@ _CHUNKED_SINCE_ENTRIES = Parts({"sessions": Members(_check_marker)})
 
 
 def _chunked_since(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir: Path | None = None) -> dict:
-    """The file, ``{"sessions": {sid: iso}}``; no sessions when it is missing or cannot be read. A damaged file is repaired entry
-    by entry; ``dry_reads`` (a dry run's collector) makes the read write nothing and records a damaged file."""
+    """The file, ``{"sessions": {sid: iso}}``; no sessions when it is missing. A damaged file is repaired entry by entry;
+    ``dry_reads`` (a dry run's collector) makes the read write nothing and records a damaged file. One that cannot be read
+    raises ``OSError``: nothing is saved over it and no backfill is planned without its marks (#838 B72)."""
     if not path.is_file():
         return {"sessions": {}}
     return read_json(
         path,
         default=lambda: {"sessions": {}},
+        recover=Recovery.CONTENT,
         entries=_CHUNKED_SINCE_ENTRIES,
         dry_reads=dry_reads,
         persona_dir=persona_dir,
@@ -305,10 +307,10 @@ def mark_chunked_extraction(persona_dir: Path, session_id: str, first_row: datet
     The read-modify-write holds ``file_lock(<marker>)`` (passes of different sessions can run at once) and the write is atomic.
     Best-effort: a failed write is logged and the next pass tries again."""
     path = persona_dir / CHUNKED_SINCE_FILE
-    if lenient_utc(_chunked_since(path, persona_dir=persona_dir)["sessions"].get(session_id)) is not None:
-        return
     since = (first_row or datetime.now(UTC)).isoformat()
     try:
+        if lenient_utc(_chunked_since(path, persona_dir=persona_dir)["sessions"].get(session_id)) is not None:
+            return
         with file_lock(path):
             data = _chunked_since(path, persona_dir=persona_dir)
             if lenient_utc(data["sessions"].get(session_id)) is not None:
@@ -323,7 +325,7 @@ def mark_chunked_extraction(persona_dir: Path, session_id: str, first_row: datet
 
 
 def chunked_extraction_since(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> dict[str, datetime]:
-    """Each session's marker time (all are absent when the file is missing or cannot be read). Takes no lock; a damaged file is
-    repaired as it is read, except in a dry run (``dry_reads``, see ``_chunked_since``)."""
+    """Each session's marker time (all are absent when the file is missing). Takes no lock; a damaged file is repaired as it
+    is read, except in a dry run (``dry_reads``); one that cannot be read raises (see ``_chunked_since``)."""
     entries = _chunked_since(persona_dir / CHUNKED_SINCE_FILE, dry_reads, persona_dir=persona_dir)["sessions"]
     return {sid: ts for sid, raw in entries.items() if isinstance(sid, str) and (ts := lenient_utc(raw)) is not None}

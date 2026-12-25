@@ -87,6 +87,7 @@ def _valid_count(value: Any) -> bool:
 
 def read(persona_dir: Path) -> Record:
     """The record; missing, unreadable or invalid content reads as no failures (json_io logs the evidence)."""
+    # Accepted (#838 B72, P4): a read that fails starts the count anew; not saving would stop the back-off with the fault.
     raw = read_json(_path(persona_dir), default=dict, persona_dir=persona_dir)
     if not isinstance(raw, dict):
         return Record()

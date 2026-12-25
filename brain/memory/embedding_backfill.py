@@ -350,6 +350,7 @@ def _load_cursor(persona_dir, current_model_id: str) -> int | None:  # noqa: ANN
     backlog predicate).
     """
     path = cadence_state_path(persona_dir, _CURSOR_FILE)
+    # Accepted (#838 B72, P4): a read that fails starts the cursor anew; not saving would stop the scan's place with the fault.
     raw = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)  # missing/corrupt/unreadable: rescan from the top
     if raw.get("model_id") != current_model_id:
         # A model swap (or first run under this model) invalidates any prior

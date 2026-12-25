@@ -19,7 +19,7 @@ from brain.felt_time.state import load_or_recover as load_felt_time
 from brain.forgetting import graveyard, policy, salience, tombstone
 from brain.forgetting.policy import Transition
 from brain.health.entries import Members
-from brain.health.json_io import read_json, read_json_result, read_json_walk, write_json
+from brain.health.json_io import Recovery, read_json, read_json_result, read_json_walk, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore, _row_to_memory
 
@@ -40,8 +40,14 @@ _ENTRIES = Members(_check_counter)
 
 def _load_forgetting_state(persona_dir: Path) -> dict[str, int]:
     """Read consecutive_low_passes counters keyed by memory_id. A damaged file keeps its good counters and takes a damaged one
-    from a backup."""
-    data = read_json(persona_dir / FORGETTING_STATE_FILENAME, default=dict, entries=_ENTRIES, persona_dir=persona_dir)
+    from a backup. One that cannot be read raises ``OSError``: the pass waits and nothing is saved over it (#838 B72)."""
+    data = read_json(
+        persona_dir / FORGETTING_STATE_FILENAME,
+        default=dict,
+        recover=Recovery.CONTENT,
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
+    )
     return {k: int(v) for k, v in data.items()}
 
 

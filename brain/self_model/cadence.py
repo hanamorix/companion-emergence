@@ -78,6 +78,7 @@ def load(persona_dir: Path) -> SelfModelCadenceState:
 
     Fail-safe toward running, not toward silence.
     """
+    # Left as it is (#838 B72): a read that fails makes the reflection due now, or schedules it anew (``load_or_init``).
     data = read_json(_state_path(persona_dir), default=dict, expect=dict, persona_dir=persona_dir)
     cf = data.get("consecutive_failures", 0)
     if not isinstance(cf, int) or cf < 0:

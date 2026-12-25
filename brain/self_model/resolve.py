@@ -39,7 +39,7 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.health.entries import Parts, Value
-from brain.health.json_io import read_json, write_json
+from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.self_model.gap import Gap
 from brain.utils.file_lock import LockTimeoutError, locked_within
 from brain.utils.log_throttle import warn_throttled
@@ -73,10 +73,12 @@ _ENTRIES = Parts({name: Value(int, written=(int,), default=int) for name in _COU
 
 
 def load_audit(persona_dir: Path) -> dict:
-    """Return {gaps_surfaced, reconciles_called}, with any name the app does not know.  Missing file → zeros (fail-open)."""
+    """Return {gaps_surfaced, reconciles_called}, with any name the app does not know.  Missing file → zeros (fail-open).
+    One that cannot be read raises ``OSError`` (#838 B72)."""
     raw = read_json(
         _audit_path(persona_dir),
         default=lambda: dict.fromkeys(_COUNTER_NAMES, 0),
+        recover=Recovery.CONTENT,
         entries=_ENTRIES,
         persona_dir=persona_dir,
     )
@@ -112,6 +114,8 @@ def _increment(persona_dir: Path, key: str) -> None:
             _save_audit(persona_dir, audit)
     except LockTimeoutError as exc:
         warn_throttled(logger, f"self-model-audit:lock:{persona_dir}", "self_model audit: %s; %s not counted", exc, key)
+    except JsonFileError:  # json-io: ok -- #838 B72: the read reported it; nothing is saved over the counters
+        pass
 
 
 def increment_gaps_surfaced(persona_dir: Path) -> None:

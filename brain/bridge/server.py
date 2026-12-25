@@ -98,7 +98,7 @@ from brain.emotion import engine as emotion_engine
 from brain.emotion import vocabulary, vocabulary_access, vocabulary_file
 from brain.emotion.engine_state_names import run_state_names_pass
 from brain.health.alarm import compute_pending_alarms
-from brain.health.json_io import Recovery, iter_jsonl, read_json
+from brain.health.json_io import Recovery, iter_jsonl
 from brain.health.parse_failures import count_recent as count_recent_parse_failures
 from brain.health.walker import walk_persona
 from brain.ingest.buffer import _SESSION_ID_RE as _BUFFER_SESSION_ID_RE
@@ -1996,14 +1996,16 @@ def build_app(
         """Return current attunement state for the inspection panel (spec §10)."""
         from dataclasses import asdict
 
+        from brain.attunement.backfill import read_state_file
         from brain.attunement.store import read_current_read, read_learned_patterns
         current = read_current_read(persona_dir)
         patterns = read_learned_patterns(persona_dir)
         _maturity_order = {"known": 0, "forming": 1, "immature": 2, "falsified": 3}
         patterns_sorted = sorted(patterns, key=lambda p: _maturity_order.get(p.maturity, 99))
-        backfill = read_json(
-            persona_dir / "attunement" / "backfill_state.json", default=dict, expect=dict, persona_dir=persona_dir
-        ) or None  # missing, corrupt or unreadable: None
+        try:
+            backfill = read_state_file(persona_dir) or None  # missing or corrupt: None
+        except OSError:  # json-io: ok -- 2.3: the read reported it
+            backfill = None
         return {
             "current_read": asdict(current) if current else None,
             "learned_patterns": [asdict(p) for p in patterns_sorted],

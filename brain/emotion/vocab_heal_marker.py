@@ -32,6 +32,7 @@ def marker_path(vocab_path: Path) -> Path:
 
 def is_healed(vocab_path: Path, *, persona_dir: Path | None = None) -> bool:
     """Whether the final heal already ran for this vocabulary file. An unreadable or malformed marker counts as absent."""
+    # Accepted (#838 B72, P4): a read that fails runs the heal once more; not saving the mark would repeat it with the fault.
     data = read_json(marker_path(vocab_path), default=dict, expect=dict, persona_dir=persona_dir)
     return isinstance(data.get("healed_at"), str)
 

@@ -470,6 +470,7 @@ def _apply_interest_candidate(candidate: InterestCandidate, persona_dir: Path) -
     state_path = persona_dir / _INTEREST_SPAWN_STATE
     today = f"{now:%Y-%m-%d}"
     state = {"date": today, "count": 0}
+    # Accepted (#838 B72, P4): a read that fails starts the day's count anew; not saving would stop the limit with the fault.
     loaded = read_json(state_path, default=dict, expect=dict, persona_dir=persona_dir)  # missing/corrupt/unreadable: a fresh day
     if loaded.get("date") == today:
         state = loaded
