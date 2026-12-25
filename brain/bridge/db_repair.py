@@ -1023,8 +1023,10 @@ def _check_room(persona_dir: Path, databases: list[Path]) -> None:
         for source in (db, database_copy_path(db))
     ]
     if [db.name for db in databases] == list(PAIR_DATABASES):
-        sizes += sizes[::2]  # what a yes to the second question puts in place is made beside the first result (B87Q)
-    if shutil.disk_usage(persona_dir).free < sum(sizes) +(dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
+        # what a yes to the second question puts in place is made beside the first result, from the file or from its copy (B87Q)
+        sizes += [max(live, copy) for live, copy in zip(sizes[::2], sizes[1::2], strict=True)]
+    free = shutil.disk_usage(persona_dir).free
+    if free < sum(sizes) + (dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
         raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
 
 

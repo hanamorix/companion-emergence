@@ -2267,7 +2267,8 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
 ):
     _use(monkeypatch, "program")
     path = _many(persona)
-    every = {("a", "b"), ("a", "m80"), ("a", "m50")}  # the links
+    chain = {tuple(sorted((f"m{n}", f"m{n + 1}"))) for n in range(150, 299)}  # enough links for more than one page
+    every = chain | {("a", "b"), ("a", "m80"), ("a", "m50")}  # the links
     with closing(HebbianMatrix(persona / "hebbian.db")) as matrix:
         for one, other in every:
             matrix.strengthen(one, other, delta=0.5)
@@ -2287,6 +2288,9 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
     else:  # the key index is damaged too
         _zero(path, "sqlite_autoindex_memories_1")
     _zero(path, "memories")
+    if not (confirmed or copy):  # every link is offered too
+        _zero(persona / "hebbian.db", "sqlite_autoindex_hebbian_edges_1")
+        _zero(persona / "hebbian.db", "hebbian_edges")
     _write_note(persona)
     seen: list[str] = []
     steps = [
@@ -2307,11 +2311,47 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
     assert len(_query(persona / "memories.db", "SELECT 1 FROM memories_fts")) == len(got)
     if answer == "no":
         assert got == (kept if confirmed else before)
-        assert links_in == ({("a", "b")} if confirmed else every)
+        assert links_in == (chain | {("a", "b")} if confirmed else every)
         assert not confirmed or "with 1 links" in seen[0]
     else:
         assert {"a", "m80", "m90"} <= got <= before | {"new"} and ("new" in got) is copy
         assert links_in == (every if copy else every - {("a", "m50")})
+
+
+@_HAS_PROGRAM
+def test_with_every_offered_memory_left_out_the_file_gives_nothing(persona, starts, _no_real_stop, monkeypatch):
+    _use(monkeypatch, "program")
+    path = _three(persona)
+    lines = [{"memory_id": name, "forgotten_at_iso": "2026-03-01T00:00:00+00:00"} for name in "abc"]
+    (persona / "forgotten_memories.jsonl").write_text("".join(f"{json.dumps(x)}\n" for x in lines), encoding="utf-8")
+    HebbianMatrix(persona / "hebbian.db").close()
+    _new_process()
+    _zero(path, "sqlite_autoindex_memories_1")
+    _zero(path, "memories")
+    _write_note(persona)
+
+    db_repair.run_repair(persona, sleep=_user())  # nothing is asked: a wait would be a kill
+
+    assert _note(persona)["state"] == "cannot_be_read_or_fixed"
+
+
+def test_two_offered_rows_under_one_number_both_go_in(tmp_path):
+    path = _three(tmp_path)
+    lost = tmp_path / "recovered"
+    _run(lost, "CREATE TABLE lost_and_found(rootpgno, pgno, nfield, id, c0, c1, c2, c3, c4, c5, c6, c7, c8)")
+    chosen = []
+    with closing(sqlite3.connect(lost)) as conn, conn:
+        for own_number, name in enumerate(("x", "y"), 1):
+            when = "2026-01-01T00:00:00+00:00"
+            row = [name, "text", "event", "d", "{}", "[]", 1.0, 1.0, when]
+            conn.execute(f"INSERT INTO lost_and_found VALUES (0, 2, 9, 1, {', '.join('?' * 9)})", row)
+            columns = [c for c in _row(path, "a") if c != "rowid"][:9]
+            values = dict(zip(columns, row, strict=True)) | {"rowid": 1}
+            chosen.append([sqlite_open.Unconfirmed("lost_and_found", own_number, "memories", values, False)])
+
+    sqlite_open.put_unconfirmed(lost, chosen, path, "memories", made_from=False)
+
+    assert {i for (i,) in _query(path, "SELECT id FROM memories")} == {"a", "b", "c", "x", "y"}
 
 
 @pytest.mark.parametrize(

@@ -3614,8 +3614,11 @@ def put_unconfirmed(source: Path, chosen: list[list[Unconfirmed]], into: Path, t
             ]
             _take_from_lost(dst, lost, taken)
         if table == "memories":
-            MemoryStore.fts_drop(dst)
-            MemoryStore.fts_make_and_rebuild(dst)
+            try:
+                MemoryStore.fts_drop(dst)
+                MemoryStore.fts_make_and_rebuild(dst)
+            except _CONTENT_FAULTS as exc:  # as in `_read_into`: the store makes the index anew
+                _raise_disk_faults(exc)
 
 
 def _create(dst: sqlite3.Connection, sql: str) -> None:
