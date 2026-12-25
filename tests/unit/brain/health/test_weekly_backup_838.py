@@ -4,10 +4,12 @@ upload from ``backups/uploads.zip``. Synthetic files in a synthetic persona fold
 
 from __future__ import annotations
 
+import bz2
 import errno
 import hashlib
 import io
 import json
+import lzma
 import os
 import random
 import re
@@ -514,6 +516,58 @@ def _stop_from(call: int | None, on_stop=lambda: None):
         return call is not None and len(asked) >= call
 
     return stop
+
+
+def test_the_entry_of_a_folder_is_no_member(persona: Path) -> None:
+    members = _app_members("conversations")
+    target = _zip_of(persona, "conversations", members)
+    # Written as files and then renamed: not every Python packs a name that ends in "/".
+    methods = {"fold-s_": zipfile.ZIP_STORED, "fold-d_": zipfile.ZIP_DEFLATED, "fold-b_": zipfile.ZIP_BZIP2}
+    with zipfile.ZipFile(target, "a") as zf:
+        for name, method in methods.items():
+            zf.writestr(name, b"", compress_type=method)
+    for name in methods:
+        for in_header in (True, False):
+            _rename(target, name, name.replace("_", "/"), in_header=in_header)
+    folders = {"fold-s/", "fold-d/", "fold-b/"}
+    added = _one_more(persona, "conversations")
+
+    run_weekly_backups(persona)
+
+    assert _readable(target).keys() == members.keys() | added.keys() | folders  # sound: nothing is made new
+
+    _flip(target, _data_offset(_places_of(target)[0]))
+    entry = _places(target)[1][1]  # and the second reads as an empty member by its entry: it comes back
+    _poke(target, entry + _ENTRY_FIELDS["crc"], bytes(4))
+    _poke(target, entry + _ENTRY_FIELDS["size"], bytes(4))
+    _ended_conversation(persona, "sess_two")
+    run_weekly_backups(persona)
+
+    assert not folders & _readable(target).keys() and _readable(target)[SECOND] == members[SECOND]
+    (row,) = [a["detail"] for a in _rows(persona) if a["action"] == "kept_aside"]
+    assert f"lost from the backup: {FIRST};" in row, row
+    assert "entries that look like folders, not taken over: fold-s/, fold-d/, fold-b/" in row, row
+
+
+def test_too_little_memory_damages_an_lzma_member_and_no_bzip2_one(persona: Path, monkeypatch) -> None:
+    def no_memory(*args, **kwargs):
+        raise MemoryError
+
+    members = _app_members("conversations")
+    target = _zip(persona, "conversations.zip")
+    target.parent.mkdir(parents=True)
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_LZMA) as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    added = _one_more(persona, "conversations")
+    monkeypatch.setattr(lzma, "LZMADecompressor", no_memory)
+
+    run_weekly_backups(persona)
+
+    assert _members(persona, "conversations.zip") == added
+    monkeypatch.setattr(bz2, "BZ2Decompressor", no_memory)
+    with pytest.raises(MemoryError):
+        backup_zip.read_member(target, SEGMENT_NAME)
 
 
 def _flip(path: Path, offset: int) -> None:

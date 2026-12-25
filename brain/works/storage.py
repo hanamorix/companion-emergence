@@ -173,6 +173,7 @@ def _write_anew(persona_dir: Path, work_id: str, path: Path, kind: str | None) -
     stamp = _filename_safe_timestamp(now)
     if saved is not None:
         work, content = saved
+        # What stays then is issue 988.
         try:  # the read's own check: a saved text that would read as damaged again is not written, or every read would
             page = check_text(_page_text(work, content).encode("utf-8"), _no_page, _parse_markdown)
         except (BadContentError, ValueError) as exc:
