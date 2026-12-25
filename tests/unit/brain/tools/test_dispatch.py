@@ -239,6 +239,29 @@ def test_boot_says_how_long_the_session_has_lasted(tmp_path: Path) -> None:
     assert dispatch("boot", {}, **ctx)["body_state"]["session_hours"] >= 2.9
 
 
+def test_a_pause_ends_the_session_for_her_only_after_half_an_hour(tmp_path: Path) -> None:
+    """#959: a turn is saved after its reply, so a tool call after a pause sees only the turns before it."""
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from brain.body.session_hours import compute_active_session_hours
+
+    ctx = _make_ctx(tmp_path)
+    buffer = tmp_path / "active_conversations" / "s.jsonl"
+    buffer.parent.mkdir()
+    for pause, hours in [(1, 1.0), (6, 1.08), (29, 1.47), (31, 0.0)]:
+        now = datetime.now(UTC)
+        turns = [now - timedelta(minutes=pause + m) for m in (59, 40, 20, 0)]
+        buffer.write_text(
+            "".join(json.dumps({"ts": t.isoformat(), "speaker": "user", "text": "x"}) + "\n" for t in turns),
+            encoding="utf-8",
+        )
+        for body in (dispatch("get_body_state", {}, **ctx), dispatch("boot", {}, **ctx)["body_state"]):
+            assert body["session_hours"] == pytest.approx(hours, abs=0.02), pause
+        # the app's body panel and the attunement backfill ask whether a chat is going on right now: 5 minutes, as before
+        assert (compute_active_session_hours(tmp_path, now=now) > 0) == (pause < 5)
+
+
 def test_get_body_state_caller_session_hours_wins_over_dispatcher_injection(
     tmp_path: Path,
 ) -> None:
