@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 from brain.health.json_io import Recovery, read_jsonl, write_jsonl
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import find_json_object_block
+from brain.utils.time import within_cooldown
 
 if TYPE_CHECKING:
     from brain.bridge.provider import LLMProvider
@@ -437,17 +438,7 @@ def _within_defer_cooldown(candidate: dict, cooldown_hours: float) -> bool:
     """
     if cooldown_hours <= 0:
         return False
-    raw = candidate.get("last_deferred_at")
-    if not raw:
-        return False
-    try:
-        last = datetime.fromisoformat(str(raw))
-    except (TypeError, ValueError):
-        return False
-    if last.tzinfo is None:
-        last = last.replace(tzinfo=UTC)
-    elapsed = datetime.now(UTC) - last
-    return elapsed.total_seconds() < cooldown_hours * 3600.0
+    return within_cooldown(candidate.get("last_deferred_at"), datetime.now(UTC), cooldown_hours)
 
 
 def count_eligible_pending(

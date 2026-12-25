@@ -85,7 +85,7 @@ def test_can_start_session_does_not_raise_on_a_damaged_cooldown_stamp(stamp):
     store = SimpleNamespace(
         get_peer=lambda p: {"consent_state": "paired"},
         get_active_session=lambda p: None,
-        latest_cooldown_until=lambda p: stamp,
+        latest_cooldown_until=lambda p, before: stamp,
     )
 
     assert _engine(store).can_start_session("p", NOW) in (True, False)
@@ -94,7 +94,7 @@ def test_can_start_session_does_not_raise_on_a_damaged_cooldown_stamp(stamp):
 def test_can_start_session_reads_a_naive_cooldown_as_utc_and_ignores_an_unusable_one():
     def store(stamp):
         return SimpleNamespace(
-            get_peer=lambda p: {"consent_state": "paired"}, get_active_session=lambda p: None, latest_cooldown_until=lambda p: stamp
+            get_peer=lambda p: {"consent_state": "paired"}, get_active_session=lambda p: None, latest_cooldown_until=lambda p, before: stamp
         )
 
     assert _engine(store("2026-06-15T13:00:00")).can_start_session("p", NOW) is False  # still cooling (naive = UTC)

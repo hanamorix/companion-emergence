@@ -105,6 +105,17 @@ def hours_since(value: object, now: object) -> float | None:
     return max(0.0, (current - then).total_seconds() / 3600.0)
 
 
+def within_cooldown(last: object, now: object, hours: float) -> bool:
+    """Whether something last done at the stored stamp ``last`` is still resting at ``now``, for a rest of ``hours``.
+
+    A stamp a little ahead of ``now`` is a clock that was set back, and still counts. One a whole rest or more ahead was
+    written while the clock ran ahead, so it holds nothing back (#1002), and neither does an unusable one (#485).
+    """
+    then = lenient_utc(last)
+    current = lenient_utc(now)
+    return then is not None and current is not None and abs((current - then).total_seconds()) < hours * 3600.0
+
+
 def to_local(dt: datetime) -> datetime:
     """Convert a datetime to local wall-clock time, for anything shown to the
     companion as an absolute "when did/does this happen" reading (issue #217).

@@ -11,7 +11,7 @@ import logging
 import string
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -305,11 +305,11 @@ class ReflexLog:
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count)
 
-    def last_fire_for_arc(self, arc_name: str) -> datetime | None:
-        """Return the most recent fired_at for the given arc, or None."""
+    def last_fire_for_arc(self, arc_name: str, *, before: datetime | None = None) -> datetime | None:
+        """Return the most recent fired_at for the given arc, or None. With ``before``, only earlier fires count."""
         most_recent: datetime | None = None
         for fire in self.fires:
-            if fire.arc_name != arc_name:
+            if fire.arc_name != arc_name or (before is not None and fire.fired_at >= before):
                 continue
             if most_recent is None or fire.fired_at > most_recent:
                 most_recent = fire.fired_at
@@ -449,7 +449,8 @@ class ReflexEngine:
             if days_since_human < arc.days_since_human_min:
                 skipped.append(ArcSkipped(arc_name=arc.name, reason="days_since_human_too_low"))
                 continue
-            last = log.last_fire_for_arc(arc.name)
+            # A fire a whole cooldown ahead was written while the clock ran ahead: it holds nothing back and hides no real one (#1002).
+            last = log.last_fire_for_arc(arc.name, before=now + timedelta(hours=arc.cooldown_hours))
             if last is not None:
                 hours_since = (now - last).total_seconds() / 3600.0
                 if hours_since < arc.cooldown_hours:
