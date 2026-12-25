@@ -2161,7 +2161,9 @@ def test_rows_that_the_key_index_lists_go_back(tmp_path, monkeypatch, before, ol
 
     assert _query(out, rows) == original
     if before is not _delete_a_block:  # there the rows of free pages stay where the program put them
-        assert _query(out, lost) == earlier
+        # 3.55.0 also leaves a page of the search index (two values) there; a table left empty is not named
+        for (name,) in set(_query(out, lost)) - set(earlier):
+            assert _query(out, f"SELECT DISTINCT nfield FROM {name}") == [(2,)]
 
 
 @_HAS_PROGRAM
@@ -2176,7 +2178,7 @@ def test_a_listed_row_is_mended_or_stays_where_it_is(tmp_path, monkeypatch):
 
     assert _query(out, "SELECT id, importance FROM memories WHERE id IN ('a', 'c') ORDER BY id") == [("a", 0.0), ("c", 7.0)]
     assert (len(tally.replaced), len(tally.left_out)) == (1, 1)
-    assert _query(out, "SELECT c0 FROM lost_and_found") == [("",)], "a row that was not taken is not thrown away"
+    assert _query(out, "SELECT c0 FROM lost_and_found WHERE nfield > 2") == [("",)], "a row not taken is not thrown away"
 
 
 class _Faulting:
