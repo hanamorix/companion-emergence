@@ -66,6 +66,18 @@ def test_a_first_open_of_a_file_that_cannot_be_checked_stops(persona, name):
     assert _note(persona) is not None
 
 
+def test_a_dropped_table_of_the_works_index_is_mended(persona):
+    path = _seeded(persona, "works.db")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DROP TABLE works_fts_idx")  # SQLite's plain error, or a row that names the index in newer ones
+
+    _open(path)
+
+    assert _note(persona) is None
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT id FROM works_fts WHERE works_fts MATCH 'apple'").fetchall() == [("w1",)]
+
+
 def test_a_mend_stopped_by_a_full_disk_stops_nothing(persona, monkeypatch):
     path = _seeded(persona, "memories.db")
     _spoil(path, _PLAIN["memories.db"])  # the plain error beside an index that differs: beyond the mend, but for the disk

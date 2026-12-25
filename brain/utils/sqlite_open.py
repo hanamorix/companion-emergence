@@ -542,7 +542,8 @@ _first_open_lock = threading.RLock()
 # Anything else (a page, a raised error) is left alone: REINDEX over a damaged tree can lose rows that could still be read.
 # `_mend_indexes` says when such rows are mended.
 _ORDINARY_INDEX_ROW = re.compile(r"(row \d+ missing from index|wrong # of entries in index|non-unique entry in index) ")
-_INDEX_ONLY_ROW = re.compile(rf"{_ORDINARY_INDEX_ROW.pattern}|(malformed inverted index for FTS5 table|fts5:) ")
+_MALFORMED_SEARCH_ROW = re.compile(r"malformed inverted index for FTS5 table ")
+_INDEX_ONLY_ROW = re.compile(rf"{_ORDINARY_INDEX_ROW.pattern}|{_MALFORMED_SEARCH_ROW.pattern}|fts5: ")
 
 
 def _is_covered(db_path: Path) -> bool:
@@ -698,7 +699,7 @@ def _check_and_mend(
     connect: Callable[[], sqlite3.Connection], db_path: str | Path, caller: str, *, timeout: float, mends: Path | None
 ) -> sqlite3.Connection:
     """A new connection that has passed the integrity check. The one order (spec 8.7): check; mend what `_mend_indexes` mends,
-    else, where a live file's check ends in SQLite's plain error, its search index (`_mend_a_search_index`); check again; what
+    else a live file's search index where `_mend_a_search_index` takes the case; check again; what
     is left raises ``BrainIntegrityError``. ``mends``: the live database this check is for (``db_path`` itself, or the one a temp file or a
     change log belongs to), None to mend nothing. The row of a mend is the live file's only.
 
@@ -743,13 +744,16 @@ def _is_plain_error(found: BrainIntegrityError) -> bool:
 
 def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: float) -> bool | None:
     """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
-    error (#838 B89), whoever asked. Only the plain error: a mend of a file that is damaged otherwise can write over pages that
-    could still be read, before the repair keeps the file. On a plain connection, so that no open of the store runs a check inside this one. True
-    when it was tried to its end, False when a fault from outside (a held database, a full disk) stopped it, None when this is
-    no case for it."""
+    error (#838 B89), or, where `_mend_indexes` could not rebuild it, comes back as rows that all say that a search index is
+    malformed (how newer SQLite words a dropped table of the index, #838 B76; its "fts5:" rows, damaged blocks, stay damage
+    as older SQLite's error over them does), whoever asked. No other case: a mend of a file that is damaged
+    otherwise can write over pages that could still be read, before the repair keeps the file. On a plain connection, so that
+    no open of the store runs a check inside this one. True when it was tried to its end, False when a fault from outside (a
+    held database, a full disk) stopped it, None when this is no case for it."""
     from brain.works.location import WORKS_DB_FILENAME
 
-    if db_path.name not in ("memories.db", WORKS_DB_FILENAME) or not _is_plain_error(found):
+    malformed = found.__cause__ is None and all(_MALFORMED_SEARCH_ROW.match(row) for row in found.detail.split("; "))
+    if db_path.name not in ("memories.db", WORKS_DB_FILENAME) or not (malformed or _is_plain_error(found)):
         return None
     with suppress(sqlite3.Error), closing(sqlite3.connect(db_path, timeout=timeout, factory=PrivateTextConnection)) as conn:
         return check_search_index(db_path, conn) is not None
