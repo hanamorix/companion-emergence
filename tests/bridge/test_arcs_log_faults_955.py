@@ -128,6 +128,7 @@ def test_a_moment_after_a_pass_whose_clock_ran_ahead_is_taken(ready: Path, monke
     assert _arcs(ready) == [("after", ["b"]), ("before", ["a"])]
 
 
+@pytest.mark.no_base_failure(reason="holds on main too; guards against finding the place in the log again, as the first version of #991 did")
 def test_a_moment_that_added_nothing_is_not_taken_again(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     """It leaves no line in the log. Taken again after its arc closed, it would open a second one."""
     _memory(ready)
