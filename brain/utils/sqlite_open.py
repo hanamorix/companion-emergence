@@ -744,15 +744,20 @@ def _is_plain_error(found: BrainIntegrityError) -> bool:
 
 def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: float) -> bool | None:
     """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
-    error (#838 B89), or, where `_mend_indexes` could not rebuild it, comes back as rows that all say that a search index is
-    malformed (how newer SQLite words a dropped table of the index, #838 B76; its "fts5:" rows, damaged blocks, stay damage
-    as older SQLite's error over them does), whoever asked. No other case: a mend of a file that is damaged
+    error (#838 B89), or, for ``works.db`` where `_mend_indexes` could not rebuild it, comes back as rows that all say that a
+    search index is malformed (how newer SQLite words a dropped table of the index, #838 B76; its "fts5:" rows, damaged
+    blocks, stay damage as older SQLite's error over them does), whoever asked. Not ``memories.db``: newer SQLite's check of it
+    can leave out the free list, so such rows do not show that nothing else is wrong. No other case: a mend of a file that is damaged
     otherwise can write over pages that could still be read, before the repair keeps the file. On a plain connection, so that
     no open of the store runs a check inside this one. True when it was tried to its end, False when a fault from outside (a
     held database, a full disk) stopped it, None when this is no case for it."""
     from brain.works.location import WORKS_DB_FILENAME
 
-    malformed = found.__cause__ is None and all(_MALFORMED_SEARCH_ROW.match(row) for row in found.detail.split("; "))
+    malformed = (
+        db_path.name == WORKS_DB_FILENAME
+        and found.__cause__ is None
+        and all(_MALFORMED_SEARCH_ROW.match(row) for row in found.detail.split("; "))
+    )
     if db_path.name not in ("memories.db", WORKS_DB_FILENAME) or not (malformed or _is_plain_error(found)):
         return None
     with suppress(sqlite3.Error), closing(sqlite3.connect(db_path, timeout=timeout, factory=PrivateTextConnection)) as conn:
