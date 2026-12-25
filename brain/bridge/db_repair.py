@@ -648,7 +648,7 @@ def _report_no_entries(persona_dir: Path, no_entries: dict[str, str]) -> None:
 
 
 def _tell_of_no_entries(persona_dir: Path, names: list[str]) -> dict[str, str]:
-    """For the databases of ``names``, which passed the look: which are gone or hold no entries, as name to the row's words
+    """For the databases of ``names``, which are not repaired: which are gone or hold no entries, as name to the row's words
     (build answer B61). The window is told of each that is gone, and of a ``memories.db`` without a memory, faded ones counted.
     A ``-wal`` left beside a file that is gone is kept aside first, by the look every open makes; a look that fails fails the
     attempt.
@@ -1054,7 +1054,9 @@ def _noted(persona_dir: Path) -> list[str]:
     - another database that is gone, with nothing that shows it, is named nowhere and goes with no word;
     - a repair stopped between the look and the note's removal writes the look's rows again, the notice not;
     - on a full disk the note cannot be made anew, so the app stays off until there is room;
-    - a note that read but named nothing loses the time it had, so the kept folders' days move by this repair's time only."""
+    - a note that read but named nothing loses the time it had, so the kept folders' days move by this repair's time only;
+    - the pair is not compared with its change log here: an emptied ``memories.db`` whose log is there is told of, and the
+      next open finds it behind the log and restores it, the notice then out of date."""
     try:
         named = damage_note.read_note(persona_dir).get("databases", [])
         names = [name for name in named if name in damage_note.STOPPING_DATABASES]
