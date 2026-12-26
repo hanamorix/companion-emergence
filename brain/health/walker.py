@@ -24,6 +24,7 @@ from brain.utils.sqlite_open import (
     check_database_file,
     check_failed,
     check_search_index_takes_a_write,
+    first_open_is_due,
     is_lock_error,
     look_before_connect,
 )
@@ -207,7 +208,8 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                     # open's, it first mends an index that is only wrong (8.7).
                     if look_before_connect(db_path, "health walker"):
                         try:
-                            check_database_file(db_path, caller="health walker", read_only=True, mends=db_path)
+                            full = first_open_is_due(db_path)
+                            check_database_file(db_path, caller="health walker", read_only=True, mends=db_path, full=full)
                         except BrainIntegrityError as exc:
                             check_failed(db_path, exc, finder="health walker")
                             raise

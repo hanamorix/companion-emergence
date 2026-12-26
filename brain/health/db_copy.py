@@ -98,6 +98,7 @@ from brain.utils.sqlite_open import (
     database_copy_path,
     database_file_state,
     database_older_copy_path,
+    hand_over_a_refused_copy,
     hand_over_lost_changes,
     lost_changes,
     newest_copy_counter,
@@ -367,6 +368,7 @@ def _copy_one(persona_dir: Path, db: Path, stopping: Callable[[], bool]) -> None
         pass  # no failure: the old copy stays
     except _FAILURES as exc:
         _report(persona_dir, db, exc)
+        hand_over_a_refused_copy(db, exc)
     finally:
         remove_database_files(temp)
 
@@ -424,6 +426,7 @@ def _copy_pair(
         pass  # raised before anything was published: the old pair and record stay
     except _FAILURES as exc:
         _report(persona_dir, at, exc)
+        hand_over_a_refused_copy(at, exc)
     else:  # only when the whole pair is published: up to each copy's own counter, never the live one
         for db in pair:
             clear_change_log(db, record[db.name]["counter"], stop_clearing)

@@ -618,7 +618,7 @@ def test_the_health_walker_finds_a_damaged_works_database(persona):
 
 
 def _raising(code: int, message: str):
-    def check(conn, db_path, *, caller=""):
+    def check(conn, db_path, **_):
         cause = sqlite3.OperationalError(message)
         cause.sqlite_errorcode = code
         raise BrainIntegrityError(str(db_path), message) from cause
@@ -627,7 +627,7 @@ def _raising(code: int, message: str):
 
 
 def _rows_of(*rows: str):
-    return lambda conn, db_path, *, caller="": [(row,) for row in rows]
+    return lambda conn, db_path, **_: [(row,) for row in rows]
 
 
 @pytest.mark.parametrize(

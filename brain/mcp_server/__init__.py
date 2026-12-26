@@ -24,6 +24,7 @@ from mcp.server.stdio import stdio_server
 from brain.mcp_server.tools import register_tools
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.utils.sqlite_open import mark_tool_server
 
 __all__ = ["run_server", "register_tools"]
 
@@ -37,6 +38,7 @@ def run_server(persona_dir: Path, *, tool_prefix: str = "") -> None:
     """
     if not persona_dir.is_dir():
         raise FileNotFoundError(f"persona_dir does not exist: {persona_dir}")
+    mark_tool_server()  # every reply waits for this process's first opens (#838 B100)
     asyncio.run(_run(persona_dir, tool_prefix))
 
 

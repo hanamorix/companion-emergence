@@ -107,10 +107,12 @@ def is_damage(exc: BaseException) -> bool:
 
 
 INTEGRITY_CHECK = "PRAGMA main.integrity_check"  # main: an attached change log is not this database
+# The pragma stops at 100 rows, which rows of one index alone can fill: whoever decides "nothing wrong but indexes" asks for all.
+EVERY_ROW = f"{INTEGRITY_CHECK}({2**31 - 1})"
 
 
 def run_integrity_check_with_retry(
-    conn: sqlite3.Connection, db_path: str | Path, *, caller: str = ""
+    conn: sqlite3.Connection, db_path: str | Path, *, caller: str = "", beside_full: bool = False
 ) -> list:
     """Run `PRAGMA integrity_check` on `conn`, retrying a bounded number of
     times if (and only if) the failure is a known-transient condition.
@@ -121,8 +123,8 @@ def run_integrity_check_with_retry(
     retained transaction state across attempts.
 
     On a non-allowlisted message (real or unrecognized corruption) — raises
-    `BrainIntegrityError` immediately, closing `conn` first, byte-for-byte
-    the same shape (`BrainIntegrityError(str(db_path), str(exc)) from exc`)
+    `BrainIntegrityError` immediately, closing `conn` first (unless
+    `beside_full`), byte-for-byte the same shape (`BrainIntegrityError(str(db_path), str(exc)) from exc`)
     every store raised before this helper existed. On an allowlisted message
     that never clears within the retry budget — same immediate-raise shape,
     just after the budget is exhausted rather than on the first attempt.
@@ -134,6 +136,9 @@ def run_integrity_check_with_retry(
     Logs a warning if a retry was needed and then succeeded, so a production
     occurrence is observable without building a persistent log mechanism.
 
+    `beside_full` (#838 B100): the caller runs the full check beside this one, so every row is asked for and `conn` is left
+    open for it; the caller closes it.
+
     `caller` (e.g. `"MemoryStore"`, `"HebbianMatrix"`) is cosmetic only —
     included in the retry-success log line for readability, no behavior
     effect.
@@ -141,14 +146,15 @@ def run_integrity_check_with_retry(
     attempts = dev_constants.SQLITE_INTEGRITY_CHECK_RETRY_ATTEMPTS
     for attempt in range(1, attempts + 1):
         try:
-            result = conn.execute(INTEGRITY_CHECK).fetchall()
+            result = conn.execute(EVERY_ROW if beside_full else INTEGRITY_CHECK).fetchall()
         except sqlite3.DatabaseError as exc:
             msg = str(exc).lower()
             is_transient = any(
                 substr in msg for substr in TRANSIENT_INTEGRITY_ERROR_SUBSTRINGS
             )
             if not is_transient or attempt == attempts:
-                conn.close()
+                if not beside_full:
+                    conn.close()
                 from brain.health.anomaly import BrainIntegrityError
 
                 raise BrainIntegrityError(str(db_path), str(exc)) from exc
@@ -157,7 +163,8 @@ def run_integrity_check_with_retry(
         except UnicodeDecodeError as exc:
             # SQLite's own error text quotes bytes of a damaged file, which need not be UTF-8: damage (spec 8.5). `from None`, so
             # that `is_damage` reads this detail and not a cause that carries no SQLite code.
-            conn.close()
+            if not beside_full:
+                conn.close()
             from brain.health.anomaly import BrainIntegrityError
 
             raise BrainIntegrityError(str(db_path), f"SQLite's error text is not valid UTF-8: {exc}") from None

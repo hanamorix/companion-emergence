@@ -599,6 +599,7 @@ def _no_real_stop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[Any, .
     monkeypatch.setattr(stop_everything, "_spawned", set())
     monkeypatch.setattr(stop_everything, "_stop_is_off", lambda persona_dir: False, raising=False)
     monkeypatch.setattr(sqlite_open, "_repair_process", False)
+    monkeypatch.setattr(sqlite_open, "_tool_server", False)
     monkeypatch.setattr(sqlite_open, "_put_back_pending", set())
     monkeypatch.setattr(sqlite_open, "_run_recorded", set())
     monkeypatch.setattr(sqlite_open, "_checked", set(), raising=False)

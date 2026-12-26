@@ -166,7 +166,7 @@ def test_an_error_text_that_is_not_utf8_is_damage(persona, _no_real_stop, damage
 
 
 def test_a_held_database_opens_unchecked_and_the_next_open_checks(persona, _no_real_stop):
-    path = persona / "works.db"
+    path = persona / "hebbian.db"  # one with no search index: it needs no full check (#838 B100)
     _bad_page(path)
     quick = OpenProfile(0.0, journal_mode=None, wal_fallback=False)
     with closing(sqlite3.connect(path, isolation_level=None)) as other:

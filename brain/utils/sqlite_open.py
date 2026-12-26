@@ -11,7 +11,9 @@ The order is semantic. The pragmas come after the integrity check so that a
 corrupt file raises `BrainIntegrityError`, not a pragma error, and the integrity
 rows are read before any `row_factory` exists, so they are plain tuples.
 
-Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes. The search
+Each process's first open of a database of the persona's set runs the integrity check whatever the caller passes, and beside
+it the check with the virtual tables out of the list (`full_check_rows`, #838 B100; so do the repair's looks, restored, salvaged
+and new copies, dry runs, a mend, and the check again after a failed save). The search
 index of ``memories.db`` is checked at an open only when that check names only indexes, and by the bridge at its start (#838
 B90). Wherever a check is run (those opens, the health walker, the repair), findings that name only indexes are
 mended when no index holds an entry its table lacks, and checked again; what is left is damage (#838 spec 8.5, 8.7). In the
@@ -281,19 +283,153 @@ def close_on_error(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
-def check_integrity(conn: sqlite3.Connection, db_path: str | Path, *, caller: str) -> None:
+def check_integrity(conn: sqlite3.Connection, db_path: str | Path, *, caller: str, full: bool = False) -> None:
     """Run `PRAGMA integrity_check` (with the transient-error retry) and raise
-    `BrainIntegrityError` if the result is not `[("ok",)]`.
+    `BrainIntegrityError` if the result is not ok.
+
+    ``full`` (#838 B100): `full_check_rows` runs beside it, whatever it said, and the rows of both count together: the file is
+    sound, or has nothing wrong but indexes, only when both say so. A full check that cannot be made is no damage and not
+    "sound"; damage the plain check reported stands beside it. A plain check that raised SQLite's error beside full rows that
+    show damage raises those rows, so that no search index is mended over it; else its own error stands, marked
+    ``full_check_made`` when the full check ran.
 
     Does not close `conn`; the caller's close guard does. Exported so that a
     scheduler can run the same check without copying this block.
     """
-    result = integrity_retry.run_integrity_check_with_retry(conn, db_path, caller=caller)
-    if result != [("ok",)]:
-        detail = "; ".join(str(row[0]) for row in result)
-        from brain.health.anomaly import BrainIntegrityError
+    from brain.health.anomaly import BrainIntegrityError
 
-        raise BrainIntegrityError(str(db_path), detail)
+    try:
+        result = integrity_retry.run_integrity_check_with_retry(conn, db_path, caller=caller, beside_full=full)
+    except BrainIntegrityError as first:
+        if full and not is_lock_error(first.__cause__) and not integrity_retry.is_damage(first):
+            try:
+                beside = _full_check(conn, db_path)
+            except BrainIntegrityError as second:
+                if integrity_retry.is_damage(second):
+                    raise second from None
+            else:
+                if _shows_damage(db_path, beside):
+                    raise BrainIntegrityError(str(db_path), "; ".join(beside)) from None
+                first.full_check_made = True
+        raise
+    rows = [str(row[0]) for row in result]
+    if full:
+        try:
+            rows += _full_check(conn, db_path)
+        except BrainIntegrityError as exc:
+            if integrity_retry.is_damage(exc) or not _shows_damage(db_path, rows):
+                exc.plain_passed = True  # the open would have got past the check: it fails as at a later step
+                raise
+    wrong = [row for row in dict.fromkeys(rows) if row != "ok"]
+    if wrong or "ok" not in rows:
+        raise BrainIntegrityError(str(db_path), "; ".join(wrong))
+
+
+def _shows_damage(db_path: str | Path, rows: list[str]) -> bool:
+    """True when a check's rows say damage that no mend of an index is for."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    wrong = [row for row in rows if row != "ok"]
+    found = BrainIntegrityError(str(db_path), "; ".join(wrong))
+    return not all(_INDEX_ONLY_ROW.match(row) for row in wrong) and integrity_retry.is_damage(found)
+
+
+def _full_check(conn: sqlite3.Connection, db_path: str | Path) -> list[str]:
+    """`full_check_rows`, its errors as `run_integrity_check_with_retry` raises the plain check's."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    try:
+        return full_check_rows(conn)
+    except UnicodeDecodeError as exc:  # SQLite's own error text quotes bytes of a damaged file: damage
+        raise BrainIntegrityError(str(db_path), f"SQLite's error text is not valid UTF-8: {exc}") from None
+    except sqlite3.Error as exc:
+        raise BrainIntegrityError(str(db_path), str(exc)) from exc
+
+
+def full_check_rows(conn: sqlite3.Connection, pragma: str = integrity_retry.EVERY_ROW) -> list[str]:
+    """What the integrity check finds wrong with the virtual tables out of the list of tables ([] for nothing, and for a file
+    that has none, which needs no second check) (#838 B100).
+
+    With a virtual table first in SQLite's order of tables, its own check leaves out the list of free pages and the pages in
+    no table (issue 1021): a list that names a page in use then answers "ok", and the next write goes over that page. The
+    entries are taken out inside a transaction, or a savepoint in the caller's, that is always rolled back; the search indexes
+    themselves are not looked at. A connection that may not write checks a private copy, and its file stays unwritten.
+
+    What stays (issue 1021): this is a check made at moments. A list damaged after one is written onto until the next."""
+    listed = "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND rootpage = 0"
+    if conn.execute(listed).fetchone() is None:
+        return []
+    try:
+        return _check_without_virtual_tables(conn, pragma)
+    except sqlite3.OperationalError as exc:  # read-only: the edit of the list is refused
+        if not _is_read_only_refusal(exc):
+            raise
+    with closing(sqlite3.connect("", factory=PrivateTextConnection)) as copy:  # SQLite's own temporary database
+        with _read_snapshot(conn):  # a held file fails after the wait; the backup alone would try for ever
+            conn.backup(copy)
+        try:
+            return _check_without_virtual_tables(copy, pragma)
+        except sqlite3.OperationalError as exc:
+            if not _is_read_only_refusal(exc):
+                raise
+        # A header's "write version" from a newer SQLite, or a damaged byte of it, forbids every write, to a copy too: it is
+        # set back in the copy, which is then held in memory.
+        data = bytearray(copy.serialize())
+        data[18:20] = b"\x01\x01"
+        copy.deserialize(bytes(data))
+        return _check_without_virtual_tables(copy, pragma)
+
+
+def _is_read_only_refusal(exc: sqlite3.OperationalError) -> bool:
+    return getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_READONLY
+
+
+def _check_without_virtual_tables(conn: sqlite3.Connection, pragma: str) -> list[str]:
+    own = not conn.in_transaction
+    defensive = conn.getconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE)  # it refuses the edit; some builds have it on
+    spill = conn.execute("PRAGMA cache_spill").fetchone()[0]
+
+    def undo() -> None:
+        if not conn.in_transaction:
+            return  # a full disk or a disk fault has rolled the whole transaction back
+        if own:
+            conn.execute("ROLLBACK")  # never a RELEASE, which commits and rewrites the file's first page
+        else:
+            conn.execute("ROLLBACK TO full_check")  # first: a RELEASE alone would keep the edit
+            conn.execute("RELEASE full_check")
+
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+    try:
+        conn.execute("PRAGMA cache_spill=OFF")  # no page reaches the file, and readers go on
+        conn.execute("BEGIN IMMEDIATE" if own else "SAVEPOINT full_check")
+        try:
+            conn.execute("PRAGMA writable_schema=ON")
+            conn.execute("DELETE FROM main.sqlite_schema WHERE type = 'table' AND rootpage = 0")
+            conn.execute("PRAGMA writable_schema=RESET")  # only this makes SQLite read the list again
+            rows = [str(row[0]) for row in conn.execute(pragma).fetchall()]
+        except BaseException:
+            with suppress(*integrity_retry.DATABASE_FAULTS):  # the first error stays
+                undo()
+            raise
+        else:
+            undo()
+        finally:
+            conn.execute("PRAGMA writable_schema=RESET")
+    finally:
+        conn.execute(f"PRAGMA cache_spill={int(spill)}")
+        conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, defensive)
+    return [row for row in rows if row != "ok"]
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+    """One read snapshot for the body: without it a commit by another process starts a backup over."""
+    conn.execute("BEGIN")
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # the read that takes it
+        yield
+    finally:
+        conn.rollback()
 
 
 class DatabaseFile(enum.Enum):
@@ -424,6 +560,32 @@ def mark_repair_process() -> None:
     """Let this process open databases while the damage note exists. For the repair process only."""
     global _repair_process
     _repair_process = True
+
+
+# Set by the tool server alone: every reply waits for it, so its first opens keep the plain check (#838 B100).
+_tool_server = False
+
+
+def mark_tool_server() -> None:
+    global _tool_server
+    _tool_server = True
+
+
+def _never_set_up(connect: Callable[[], sqlite3.Connection], db_path: str | Path) -> bool:
+    """The one first open of the tool server that runs the full check: a ``memories.db`` with no change counter, which no store
+    of ours has set up (the shipped app's file). A look that fails cannot tell, so the full check runs."""
+    if Path(db_path).name != PAIR_DATABASES[0]:
+        return False
+    try:
+        with closing(connect()) as conn:
+            return not _has_counter(conn)
+    except integrity_retry.DATABASE_FAULTS:
+        return True
+
+
+def first_open_is_due(db_path: str | Path) -> bool:
+    """Whether this process has not checked ``db_path`` yet (the health walker's full check of ``works.db``)."""
+    return str(Path(db_path).absolute()) not in _checked
 
 
 def refuse_until_put_back(db_path: str | Path) -> None:
@@ -709,8 +871,19 @@ def _report_reindexed(db_path: Path) -> None:
     )
 
 
+def _unmade(found: BrainIntegrityError, full: bool) -> bool:
+    """True when a full check that was due was not made and nothing says damage (#838 B100)."""
+    return full and not integrity_retry.is_damage(found) and not getattr(found, "full_check_made", False)
+
+
 def _check_and_mend(
-    connect: Callable[[], sqlite3.Connection], db_path: str | Path, caller: str, *, timeout: float, mends: Path | None
+    connect: Callable[[], sqlite3.Connection],
+    db_path: str | Path,
+    caller: str,
+    *,
+    timeout: float,
+    mends: Path | None,
+    full: bool,
 ) -> sqlite3.Connection:
     """A new connection that has passed the integrity check. The one order (spec 8.7): check; mend what `_mend_indexes` mends,
     else a live file's search index where `_mend_a_search_index` takes the case; check again; what
@@ -718,7 +891,8 @@ def _check_and_mend(
     change log belongs to), None to mend nothing. The row of a mend is the live file's only.
 
     A check that still ends in SQLite's plain error beside a search index that is not the app's is damage (#838 B89): the file
-    cannot be checked, so it gets no new hourly copy."""
+    cannot be checked, so it gets no new hourly copy. ``full``: see `check_integrity`; where that check was not made, nothing
+    is mended (#838 B100: no write before the file has passed)."""
     from brain.health.anomaly import BrainIntegrityError
 
     conn = connect()
@@ -727,10 +901,11 @@ def _check_and_mend(
     try:
         try:
             with close_on_error(conn):
-                check_integrity(conn, db_path, caller=caller)
+                check_integrity(conn, db_path, caller=caller, full=full)
             return conn
         except BrainIntegrityError as exc:
-            if mends is None:
+            outside = _unmade(exc, full)
+            if mends is None or outside:
                 raise
             reindexed = _mend_indexes(Path(db_path), exc, timeout, mends)
             if not reindexed:
@@ -740,9 +915,9 @@ def _check_and_mend(
                     raise
         conn = connect()
         with close_on_error(conn):
-            check_integrity(conn, db_path, caller=caller)
+            check_integrity(conn, db_path, caller=caller, full=full)
     except BrainIntegrityError as exc:
-        if not outside and _is_plain_error(exc) and _differing_search_index(connect) is not None:
+        if not outside and not _unmade(exc, full) and _is_plain_error(exc) and _differing_search_index(connect) is not None:
             raise _index_beyond_mend(db_path) from None
         raise
     if reindexed and live:
@@ -760,8 +935,8 @@ def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: flo
     """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
     error (#838 B89), or, for ``works.db`` where `_mend_indexes` could not rebuild it, comes back as rows that all say that a
     search index is malformed (how newer SQLite words a dropped table of the index, #838 B76; its "fts5:" rows, damaged
-    blocks, stay damage as older SQLite's error over them does), whoever asked. Not ``memories.db``: SQLite's check of it can
-    leave out the list of free pages (issue 1021), so such rows do not show that nothing else is wrong. No other case: a file
+    blocks, stay damage as older SQLite's error over them does), whoever asked. Not ``memories.db``: SQLite's plain check of
+    it can leave out the list of free pages (issue 1021), so such rows do not show that nothing else is wrong. No other case: a file
     that is damaged otherwise goes to the repair as it is (`mend_transaction` keeps no mend of it). On a plain connection, so that
     no open of the store runs a check inside this one. True when it was tried to its end, False when a fault from outside (a
     held database, a full disk) stopped it, None when this is no case for it."""
@@ -872,8 +1047,14 @@ def _connect_checked(
     *,
     timeout: float,
     mends: Path | None,
+    full: bool | None = None,
 ) -> tuple[sqlite3.Connection, bool]:
     """A new connection that has passed the integrity check when one is due, and whether the database was checked.
+
+    ``full`` (#838 B100), None for an open: a first open runs `full_check_rows` beside the check, but in the tool server only
+    for a file no store of ours has set up (`_never_set_up`). Where that check was due for ``memories.db`` or ``works.db`` and
+    could not be made, the open fails as for a held file, also when it did not ask: no table is changed before the file has
+    passed, and the next open tries again.
 
     ``asked``: the store passed ``integrity_check=True``. ``first``: this process's first open of the database, which checks
     whatever the store passed; damage that `_check_and_mend` leaves goes to ``check_failed``. A check that could not be made
@@ -891,7 +1072,9 @@ def _connect_checked(
 
     if not (asked or first):
         return connect(), False
-    check = partial(_check_and_mend, connect, db_path, caller, timeout=timeout, mends=mends)
+    if full is None:
+        full = first and (not _tool_server or _never_set_up(connect, db_path))
+    check = partial(_check_and_mend, connect, db_path, caller, timeout=timeout, mends=mends, full=full)
     try:
         try:
             return check(), True
@@ -907,8 +1090,12 @@ def _connect_checked(
         told = damaged or asked or (Path(db_path).name == WORKS_DB_FILENAME and _is_plain_error(exc))
         if str(db_path) != ":memory:" and told:
             check_failed(db_path, exc, finder=caller)
-        if damaged or asked:
+        unmade = _unmade(exc, full) and Path(db_path).name in ("memories.db", WORKS_DB_FILENAME)
+        if damaged or (asked and not (unmade and getattr(exc, "plain_passed", False))):
             raise
+        if unmade:  # the database's own error, as for a file held at the store's setup
+            cause = exc.__cause__
+            raise (cause if isinstance(cause, sqlite3.Error) else sqlite3.OperationalError(exc.detail)) from None
         return connect(), False
 
 
@@ -921,7 +1108,7 @@ def check_as_at_a_first_open(db_path: Path, caller: str) -> bool:
         return False
     wait_s = strict_wal_profile().busy_timeout_s
     connect = partial(sqlite3.connect, db_path, timeout=wait_s, factory=PrivateTextConnection)
-    conn, checked = _connect_checked(connect, db_path, caller, False, True, timeout=wait_s, mends=db_path)
+    conn, checked = _connect_checked(connect, db_path, caller, False, True, timeout=wait_s, mends=db_path, full=True)
     conn.close()
     return checked
 
@@ -1190,7 +1377,7 @@ def mend_transaction(conn: sqlite3.Connection) -> Iterator[None]:
     """The write transaction of every mend of an index (#838 B99): committed only when the file, checked whole inside it, is
     sound or has nothing wrong but indexes. In a file whose list of free pages names pages in use, a mend writes over them; the
     check sees that before the commit. Else a ``sqlite3.DatabaseError`` with the check's rows, and nothing is written. SQLite's
-    check can leave out the list of free pages (issue 1021), so a file it passes is not known to be whole.
+    check can leave out the list of free pages (issue 1021), so `full_check_rows` runs beside it (#838 B100).
 
     ``cache_spill`` is off, so that no page reaches the file before the check: a rollback journal does not hold what a free page
     held."""
@@ -1201,9 +1388,9 @@ def mend_transaction(conn: sqlite3.Connection) -> Iterator[None]:
             yield
             conn.execute("SAVEPOINT mend")  # without the pair a newer SQLite's check does not see the new search index
             conn.execute("RELEASE mend")
-            # every row: the pragma's default stops at 100, which rows of one index alone can fill
-            rows = [str(row[0]) for row in conn.execute(f"{integrity_retry.INTEGRITY_CHECK}({2**31 - 1})").fetchall()]
-            if rows != ["ok"] and not all(_INDEX_ONLY_ROW.match(row) for row in rows):
+            rows = [str(row[0]) for row in conn.execute(integrity_retry.EVERY_ROW).fetchall()] + full_check_rows(conn)
+            rows = [row for row in rows if row != "ok"]
+            if not all(_INDEX_ONLY_ROW.match(row) for row in rows):
                 raise sqlite3.DatabaseError(f"the mend was not kept: {'; '.join(rows)}")
     finally:
         conn.execute(f"PRAGMA cache_spill={int(spill)}")
@@ -2342,20 +2529,39 @@ def open_copy_source(db_path: str | Path, uri_options: str = "") -> sqlite3.Conn
 
 
 def check_database_file(
-    path: str | Path, *, caller: str, read_only: bool = False, uri_options: str = "", mends: Path | None = None
+    path: str | Path,
+    *,
+    caller: str,
+    read_only: bool = False,
+    uri_options: str = "",
+    mends: Path | None = None,
+    full: bool = True,
 ) -> None:
     """Run the integrity check on a database file, on a connection of its own that is closed: a file nothing else has open (a
     finished copy), or with ``read_only`` a live one that the check itself must not write (``uri_options``: see
-    `open_copy_source`). ``mends``: see `_check_and_mend`. A file that passes is also asked whether its search index takes a
-    write (`check_search_index_takes_a_write`)."""
+    `open_copy_source`). ``mends``: see `_check_and_mend`; ``full``: see `check_integrity`. A file that passes is also asked
+    whether its search index takes a write (`check_search_index_takes_a_write`)."""
 
     def connect() -> sqlite3.Connection:
         if read_only:
             return open_copy_source(path, uri_options)
         return sqlite3.connect(str(path), factory=PrivateTextConnection)
 
-    _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends).close()
+    _check_and_mend(connect, path, caller, timeout=default_profile().busy_timeout_s, mends=mends, full=full).close()
     check_search_index_takes_a_write(path, connect)
+
+
+def hand_over_a_refused_copy(db_path: Path, found: BaseException) -> None:
+    """#838 B100: the check of a new hourly copy of ``db_path`` ran and named something besides indexes, so the live file goes
+    to the repair's check (`hand_over_a_search_index`). A live file that passes, or cannot be checked, is left as it is."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    if not (isinstance(found, BrainIntegrityError) and integrity_retry.is_damage(found)) or _names_only_indexes(found):
+        return
+    try:
+        hand_over_a_search_index(db_path, "hourly copy")
+    except (BrainIntegrityError, OSError, *integrity_retry.DATABASE_FAULTS) as exc:
+        logger.warning("%s was checked after its copy was refused (%s)", db_path, exc)
 
 
 class CopyStoppedError(Exception):
@@ -2405,13 +2611,11 @@ def _backup_in_steps(
             if status == sqlite3.SQLITE_OK and remaining and should_stop():  # a failed step stays the failure it is
                 raise CopyStoppedError
 
-        source.execute("BEGIN")  # one read snapshot: without it a commit by another process starts the copy over
-        try:
-            source.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # the read that takes it
-            source.backup(target, pages=dev_constants.DB_COPY_STEP_PAGES, progress=after_step)
-        finally:
-            target.close()  # before the flushing handle: closing that one drops this process's locks on the file
-            source.rollback()
+        with _read_snapshot(source):
+            try:
+                source.backup(target, pages=dev_constants.DB_COPY_STEP_PAGES, progress=after_step)
+            finally:
+                target.close()  # before the flushing handle: closing that one drops this process's locks on the file
 
 
 def move_database_aside(
@@ -2880,7 +3084,13 @@ def _about_the_data(exc: BaseException) -> bool:
 
 
 def _is_salvage(
-    out: Path, needs: str | None, expected: tuple[_Layout, _Layout] | None, *, sound: bool, uri_options: str = ""
+    out: Path,
+    needs: str | None,
+    expected: tuple[_Layout, _Layout] | None,
+    *,
+    sound: bool,
+    uri_options: str = "",
+    full: bool = True,
 ) -> bool:
     """True when ``out`` passes the integrity check, its list of tables holds together and is what ``expected`` asks
     (`_expected_layout`), and it holds a table, the one ``needs`` names among them, with a row in it unless ``out`` is the copy
@@ -2888,7 +3098,7 @@ def _is_salvage(
     from brain.health.anomaly import BrainIntegrityError
 
     try:
-        check_database_file(out, caller="salvage", read_only=bool(uri_options), uri_options=uri_options)
+        check_database_file(out, caller="salvage", read_only=bool(uri_options), uri_options=uri_options, full=full)
         connect = partial(open_copy_source, out, uri_options) if uri_options else partial(
             sqlite3.connect, out, factory=PrivateTextConnection
         )
@@ -2909,13 +3119,14 @@ def _is_salvage(
         return False
 
 
-def copy_holds_its_table(path: Path, name: str, uri_options: str = "") -> bool:
+def copy_holds_its_table(path: Path, name: str, uri_options: str = "", *, full: bool = True) -> bool:
     """Whether ``path``, a copy of the database ``name``, passes its check and holds its table (``memories.db`` and
     ``hebbian.db`` their own, another one some table), by the salvage's own test: a file of zero bytes passes SQLite's check
     and is no copy (#838 B93). The salvage's reading of ``hebbian.db`` asks for no table of its own: it takes what can be
-    read. ``uri_options`` (as `open_copy_source`'s): when given, ``path`` is opened read-only."""
+    read. ``uri_options`` (as `open_copy_source`'s): when given, ``path`` is opened read-only. ``full``: see
+    `check_integrity`; False only for the look at a copy that was already accepted."""
     needs = dict(zip(PAIR_DATABASES, ("memories", _LINKS_TABLE), strict=True)).get(name)
-    return _is_salvage(path, needs, None, sound=True, uri_options=uri_options)
+    return _is_salvage(path, needs, None, sound=True, uri_options=uri_options, full=full)
 
 
 def _drop_triggers(path: Path) -> None:

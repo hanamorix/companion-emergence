@@ -728,7 +728,8 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
             found = stat_path(copy)
             if found is None:
                 return False
-            if not copy_holds_its_table(copy, name, "&immutable=1"):
+            # the plain check: the copy passed the full one when it was taken, and this look must need no room (#838 B100)
+            if not copy_holds_its_table(copy, name, "&immutable=1", full=False):
                 logger.warning("a copy of %s cannot be used (%s is damaged or does not hold its table)", names, name)
                 return False
             if len(names) > 1:
