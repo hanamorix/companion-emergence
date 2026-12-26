@@ -64,7 +64,7 @@ def _pass(persona: Path, moments: list[_Moment] | Callable = (), *, lived: float
     kwargs: dict[str, Any] = {
         "event_bus": _Bus(), "anchor_sweep": sweep, "candidate_pool": lambda _dir, *, opened_at_iso: [],
         "salience_score": lambda memory, *, ctx: 0.5, "is_exempt": lambda memory: False, "hebbian": _Nothing(),
-        "embeddings": _Nothing(), "felt_time_state": _FeltTime(lived),
+        "felt_time_state": _FeltTime(lived),
     }
     return run_pass(persona, **{**kwargs, **over})
 
