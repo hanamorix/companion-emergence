@@ -28,7 +28,7 @@ No new file, field or setting. An older brain knows both states already.
 
 All three texts were approved by the owner, on 2026-12-25 and 2026-12-26.
 
-- **Her chat prompt,** for up to a day after an unclear answer: `- {time}: "{subject}", acknowledged_unclear ({user_name} wrote in the chat within an hour of seeing it; it may or may not have been an answer)`. The old line, "(no clear topical thread since you saw it)", was never shown because nothing set the state. It was wrong twice: the user saw it, not her, and nobody checked the topic.
+- **Her chat prompt,** after an unclear answer, for a message she sent in the last 24 hours: `- {time}: "{subject}", acknowledged_unclear ({user_name} wrote in the chat within an hour of seeing it; it may or may not have been an answer)`. The old line, "(no clear topical thread since you saw it)", was never shown because nothing set the state. It was wrong twice: the user saw it, not her, and nobody checked the topic.
 - **Her memory of that message:** "{Subj_s} seen it. {Subj} wrote in the chat within an hour. I can't tell if {subj} {was_were} responding to my message or moving on." The old text said that what came next "felt like new territory", which nobody checked.
 - **Her editorial track record** (adaptive mode only, off by default) has a new line: `{n_unanswered} reached unanswered  ← {user_name} saw it and said nothing about it`. Without it these messages would take places among the last 20 and not be shown.
 
