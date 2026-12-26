@@ -59,7 +59,7 @@ type UpdateStatus =
   | { kind: "available"; update: Update }
   | { kind: "downloading" }
   | { kind: "ready" }
-  | { kind: "error"; detail: string };
+  | { kind: "error"; what: "check for updates" | "install the update"; detail: string };
 
 /**
  * Connection — bridge mode, provider, model, last-heartbeat, status
@@ -185,17 +185,26 @@ export function ConnectionPanel({
         setUpd({ kind: "up-to-date" });
       }
     } catch (e) {
-      setUpd({ kind: "error", detail: errString(e) || "unknown error" });
+      setUpd({ kind: "error", what: "check for updates", detail: errString(e) || "unknown error" });
     }
   }
 
   async function onDownloadUpdate(update: Update) {
     setUpd({ kind: "downloading" });
     try {
-      await update.downloadAndInstall(() => {});
+      if (platform === "windows") {
+        // #967: the brain runs from the folder the installer replaces, and Windows locks running files: setup.exe
+        // would stop at an error box. A successful install closes the app, so only a failed one comes back here.
+        await update.download(() => {});
+        const outcome = await stopBridgeThen(persona, () => update.install(), { start: true });
+        if (!outcome.stopped) throw new Error(`The brain could not be stopped for the update. ${outcome.error ?? ""}`.trim());
+        if (outcome.error) throw new Error(outcome.error);
+      } else {
+        await update.downloadAndInstall(() => {});
+      }
       setUpd({ kind: "ready" });
     } catch (e) {
-      setUpd({ kind: "error", detail: errString(e) || "download failed" });
+      setUpd({ kind: "error", what: "install the update", detail: errString(e) || "download failed" });
     }
   }
 
@@ -601,7 +610,7 @@ function UpdateSection({
             wordBreak: "break-word",
           }}
         >
-          Could not check for updates: {upd.detail}
+          Could not {upd.what}: {upd.detail}
         </div>
         <button
           onClick={onCheck}
