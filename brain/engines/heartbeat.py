@@ -516,7 +516,8 @@ class HeartbeatEngine:
         tick_anomalies: list[BrainAnomaly],
     ) -> HeartbeatResult:
         """One tick's work, after the first-ever-tick and lock-skip returns."""
-        elapsed_seconds = (now - state.last_tick_at).total_seconds()
+        # Never negative: after a clock that ran ahead (#994) the last tick lies in the future, and she reads this span.
+        elapsed_seconds = max(0.0, (now - state.last_tick_at).total_seconds())
 
         # Hebbian decay + GC. The time is saved first: a tick that ends early must not leave the same span to be taken off
         # again (#960). At worst a span is not taken off. If the time cannot be saved, the fading waits for the next tick.
@@ -576,7 +577,7 @@ class HeartbeatEngine:
         dream_id: str | None = None
         dream_gated_reason: str | None = None
         hours_since_dream = (now - state.last_dream_at).total_seconds() / 3600.0
-        if hours_since_dream >= config.dream_every_hours:
+        if abs(hours_since_dream) >= config.dream_every_hours:  # that far ahead: dreamt by a wrong clock (#994)
             if not dry_run:
                 dream_id = self._try_fire_dream()
                 if dream_id is not None:
@@ -919,7 +920,7 @@ class HeartbeatEngine:
             return (0, False, None)
 
         hours_since = (now - state.last_growth_at).total_seconds() / 3600.0
-        if hours_since < config.growth_every_hours:
+        if abs(hours_since) < config.growth_every_hours:  # further ahead: checked last by a wrong clock (#994)
             return (0, False, None)
 
         persona_dir = self.interests_path.parent

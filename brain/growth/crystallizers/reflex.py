@@ -116,7 +116,8 @@ def _build_corpus(
             removed_at = datetime.fromisoformat(ts_raw)
         except ValueError:
             continue
-        days_remaining = max(0, 15 - int((now - removed_at).total_seconds() / 86400))
+        days_since = max(0, int((now - removed_at).total_seconds() / 86400))  # can be from a clock that ran ahead (#994)
+        days_remaining = max(0, 15 - days_since)
         removed_entries.append(
             {
                 "name": name,

@@ -750,6 +750,33 @@ def test_the_heartbeat_memory_prompt_names_no_decay_pass(
     assert captured["system"].startswith("You are Nell. You just finished a background heartbeat cycle")
 
 
+def test_the_tick_after_a_clock_that_ran_ahead_counts_no_negative_time(
+    live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#994: that tick dreams, so it also writes a heartbeat memory; the last tick was "a year from now" then."""
+    prompts: list[str] = []
+
+    class CapturingProvider(FakeProvider):
+        def generate(self, prompt, *, system=None):
+            prompts.append(prompt)
+            return super().generate(prompt, system=system)
+
+    monkeypatch.setattr("brain.engines.heartbeat.build_tier_provider", lambda persona_dir, tier: CapturingProvider())
+    _seed_conversation(live_engine.store, "seed", importance=9.0)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    state.last_tick_at = state.last_dream_at = state.last_tick_at + timedelta(days=365)
+    state.save(live_engine.state_path)
+
+    result = live_engine.run_tick(trigger="close")
+
+    assert result.dream_id is not None and result.heartbeat_memory_id is not None
+    assert [p for p in prompts if p.startswith("elapsed=")] == ["elapsed=0.0h, edges_pruned=0, dream_fired=yes"]
+    assert result.elapsed_seconds == 0.0
+    row = json.loads(live_engine.heartbeat_log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["elapsed_seconds"] == 0.0
+
+
 def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_loads_and_drops_it_on_save(
     tmp_path: Path,
 ) -> None:
