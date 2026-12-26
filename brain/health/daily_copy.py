@@ -66,6 +66,7 @@ from brain.health.json_io import (
     jsonl_lines_bytes,
     keep_lines_aside,
     split_jsonl,
+    system_error,
     write_jsonl_bytes,
 )
 from brain.health.jsonl_nul_repair import append_locks, compaction_marker, decide_lines
@@ -191,7 +192,16 @@ def _held(persona_dir: Path, path: Path, exc: BaseException, note: str | None) -
     """Report that ``path`` is at fault and return the answer that names it."""
     relative = _relative(persona_dir, path).as_posix()
     report_io_fault(persona_dir, path, exc, file=None if note is None else relative, note=note)
-    return NotNow(relative)
+    return NotNow(relative, _reason(exc, path))
+
+
+def _reason(exc: BaseException, path: Path) -> str:
+    """What is wrong with ``path``, for the answer to a conversation that cannot be folded."""
+    if isinstance(exc, JsonFileError) and exc.kind != "io":
+        return "its contents are damaged"
+    if isinstance(exc, OSError):
+        return str(system_error(exc, path))
+    return "an unexpected error"
 
 
 def _settle_file(

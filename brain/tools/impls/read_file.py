@@ -70,9 +70,19 @@ _DEDUP_NOTE = (
     "read a different part with offset/max_lines, or ask again shortly to re-read it."
 )
 _DEDUP_NOTE_IMAGE = "this image was already returned less than 90 seconds ago, so it is not sent again."
-# #838 9.2: a stored file whose bytes no longer hash to its name. Placeholder wording in plain words; the owner's text goes last (I10).
-_DAMAGED_BLOB_MOVED = "The stored file's contents no longer match its name, so it is damaged. It was set aside and is not shown."
-_DAMAGED_BLOB_KEPT = "The stored file's contents no longer match its name, so it is damaged. It could not be set aside and is not shown."
+# #838 9.2: a stored file whose bytes no longer hash to its name.
+_DAMAGED_BLOB_MOVED = (
+    "The stored {kind} at {path} is damaged: its contents have changed since it was saved, so they no longer match its name. It "
+    "was moved aside and is not shown."
+)
+_DAMAGED_BLOB_PUT_BACK = (
+    "The stored {kind} at {path} was damaged: its contents had changed since it was saved, so they no longer matched its name. "
+    "The damaged one is not shown. A good copy is there again. Reading it again shows that copy."
+)
+_DAMAGED_BLOB_KEPT = (
+    "The stored {kind} at {path} is damaged: its contents have changed since it was saved, so they no longer match its name. It "
+    "could not be moved aside ({reason}). It is not shown."
+)
 # The characters str.splitlines() breaks on, so streamed lines match it exactly.
 _LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85  "
 
@@ -284,11 +294,16 @@ def _refuse_damaged_blob(persona_dir: Path, p: Path, *, raw: str, size: int, che
     that was never returned. A moved blob is gone and answers "not a readable file"; one put back from the uploads backup is
     forgotten by the cache, so it can be read.
     """
-    moved = move_damaged_blob_aside(persona_dir, p, checked)
-    if moved and p.exists():
+    why: list[str] = []
+    moved = move_damaged_blob_aside(persona_dir, p, checked, why)
+    put_back = moved and p.exists()
+    if put_back:
         _read_cache.forget(os.path.normcase(os.path.realpath(str(p))))
     _audit(persona_dir, tool="read_file", path=raw, resolved=str(p), bytes_=size, ok=False, error="stored file does not match its name")
-    return {"error": _DAMAGED_BLOB_MOVED if moved else _DAMAGED_BLOB_KEPT}
+    kind = "picture" if p.parent.name == "images" else "file"
+    if not moved:
+        return {"error": _DAMAGED_BLOB_KEPT.format(kind=kind, path=p, reason=why[0])}
+    return {"error": (_DAMAGED_BLOB_PUT_BACK if put_back else _DAMAGED_BLOB_MOVED).format(kind=kind, path=p)}
 
 
 def _read_pdf(

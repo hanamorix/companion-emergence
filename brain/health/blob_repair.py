@@ -58,6 +58,7 @@ from typing import BinaryIO, NamedTuple
 from brain import dev_constants
 from brain.health.anomaly import AnomalyAction, BrainAnomaly
 from brain.health.backup_zip import read_member
+from brain.health.json_io import system_error
 from brain.health.report import report_anomaly, report_io_fault
 from brain.utils.atomic_write import save_blob_once
 from brain.utils.damaged_files import (
@@ -191,7 +192,7 @@ class CheckedReader:
             raise BlobDamagedError(self._verdict)
 
 
-def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -> bool:
+def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck, why: list[str] | None = None) -> bool:
     """Keep the damaged blob ``path`` (judged ``checked``) aside for the persona folder ``persona_dir``, then put it back from the
     uploads zip when that holds it; True when its live path no longer holds the damaged bytes (moved, put back, already gone, or
     replaced by a copy that now checks out).
@@ -203,8 +204,12 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
     waited for it finds the live path gone. An ``OSError`` (a path past the Windows limit, 5.6; a lock that cannot be opened) writes a
     throttled ``io_fault`` row, leaves the live file as it was and returns False; another reader having moved it first is True with
     no row. Never raises.
+
+    ``why``, when given, gets the reason of a False, in the words a text can show.
     """
     if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
+        if why is not None:
+            why.append("it is not inside your own folder")
         warn_throttled(
             logger,
             f"blob:not-kept:{path}",
@@ -226,6 +231,8 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
                 if checked.state is BlobState.UNREADABLE:
                     assert checked.error is not None
                     report_io_fault(persona_dir, path, checked.error)
+                    if why is not None:
+                        why.append(str(system_error(checked.error, path)))
                     return False
             stamp = _filename_safe_timestamp(datetime.now(UTC))
             kept = move_aside(path, persona_dir, stamp)
@@ -234,6 +241,8 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
         return True
     except OSError as exc:
         report_io_fault(persona_dir, path, exc)
+        if why is not None:
+            why.append(str(system_error(exc, path)))
         return False
     kept_as = kept.relative_to(persona_dir).as_posix()
     _report_mismatch(persona_dir, path, "blob_moved_aside", kept_as, "the stored file is damaged: its contents do not match its name")

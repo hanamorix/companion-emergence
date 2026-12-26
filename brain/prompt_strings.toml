@@ -902,10 +902,10 @@ system = "You are noticing how some of your feelings have been running lately co
 
 [tools.compact_history]
 # The compact_history tool's reason when the conversation cannot be rewritten now
-# (#838 build answer B19). busy_reply: another step holds it. file_reply: a file is
-# at fault, filled with str.format(file=...).
-busy_reply = '''The conversation is busy right now, so nothing was folded. Try again later.''' # wording: owner, end of build
-file_reply = '''Nothing was folded: the file {file} is at fault. This conversation is not being shortened until that file is fixed.''' # wording: owner, end of build
+# (#838 build answer B19). busy_reply: another step holds it. file_reply: there is a
+# problem with a file, filled with str.format(file=..., reason=...).
+busy_reply = '''Nothing was folded: the saved file of this conversation could not be worked on just now. Try again later.'''
+file_reply = '''Nothing was folded: there is a problem with {file}. The problem: {reason}. This conversation cannot be folded until that is fixed.'''
 
 [tools.add_name]
 # The add_name tool's reply for a name on the rejects list (S137, wording file

@@ -70,7 +70,7 @@ def compact_history(
     )
     reason = result.reason
     if result.not_now is not None:
-        reason = _BUSY_REPLY if result.not_now.file is None else _FILE_REPLY.format(file=result.not_now.file)
+        reason = _BUSY_REPLY if result.not_now.file is None else _FILE_REPLY.format(file=result.not_now.file, reason=result.not_now.reason)
     return {
         "compacted": result.compacted,
         "compacted_n": result.compacted_n,

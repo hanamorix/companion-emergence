@@ -348,9 +348,10 @@ def delete_backoff(persona_dir: Path, session_id: str) -> None:
 
 class NotNow(NamedTuple):
     """Why a conversation must not be rewritten, rolled over or deleted now: the persona-relative path of the file or folder at
-    fault, or None for a busy lock."""
+    fault, or None for a busy lock. ``reason`` is what is wrong with ``file``, as a text says it."""
 
     file: str | None
+    reason: str = "an unexpected error"
 
 
 def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held: bool = False, lock_held: bool = False) -> int | NotNow:
