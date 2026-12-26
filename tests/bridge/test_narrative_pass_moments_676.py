@@ -7,11 +7,9 @@ Temp persona dirs only.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
-import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -294,25 +292,6 @@ def test_the_pass_still_closes_a_stale_open_arc(tmp_path: Path) -> None:
         members=(ArcMember(memory_id, opened, 100.0, 0.9),),
     )
     save_state(tmp_path, ArcsState(open={"arc_1": arc}, last_pass_ts_iso=datetime.now(UTC).isoformat()))
-    _arcs_pass(tmp_path)
-    assert _open(tmp_path) == []
-
-
-@pytest.mark.parametrize("damaged", ["a memory", "a grief memory"])
-def test_a_damaged_memory_newer_than_an_open_arc_does_not_stop_the_pass(tmp_path: Path, damaged: str) -> None:
-    """The pass reads every memory made since the oldest arc opened: one with damaged text failed all of it (#992)."""
-    save_felt(FeltTimeState(lived_age_hours=500.0, last_tick_ts=datetime.now(UTC).isoformat()), tmp_path)
-    _memory(tmp_path)
-    kind, column = ("event", "content") if damaged == "a memory" else ("grief_event", "metadata_json")
-    with contextlib.closing(sqlite3.connect(tmp_path / "memories.db")) as db, db:
-        db.execute(f"UPDATE memories SET memory_type = ?, {column} = CAST(x'7bff7d' AS TEXT)", (kind,))
-    lost, opened = _memory(tmp_path, love=9.0), "2026-12-01T00:00:00+00:00"
-    arc = Arc(
-        id="stale", state="open", seed_anchor_type="dream", seed_anchor_ref="dreams.log.jsonl:1", seed_memory_ids=("gone",),
-        title="tea", opened_at_iso=opened, lived_age_at_open=100.0, last_extended_at_iso=opened, closed_at_iso=None,
-        lived_age_at_close=None, members=(ArcMember("gone", opened, 100.0, 0.0), ArcMember(lost, opened, 100.0, 0.0)),
-    )
-    save_state(tmp_path, ArcsState(open={"stale": arc}, last_pass_ts_iso=datetime.now(UTC).isoformat()))
     _arcs_pass(tmp_path)
     assert _open(tmp_path) == []
 

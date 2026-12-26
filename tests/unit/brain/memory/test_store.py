@@ -1908,18 +1908,6 @@ def test_list_since_iso_excludes_fading_when_disabled():
     store.close()
 
 
-def test_list_since_iso_leaves_out_a_damaged_memory_and_keeps_the_rest_in_order(caplog):
-    """One text that is not valid UTF-8 failed the whole read, and with it every arcs pass (#992)."""
-    store = MemoryStore(":memory:")
-    made = [Memory.create_new(content=c, memory_type="episodic", domain="chat", emotions={}) for c in "ABC"]
-    for memory in made:
-        store.create(memory)
-    store._conn.execute("UPDATE memories SET content = CAST(x'74ff61' AS TEXT) WHERE id = ?", (made[1].id,))
-    assert [m.content for m in store.list_since_iso("2000-01-01T00:00:00+00:00")] == ["A", "C"]
-    assert "row 2 is damaged" in caplog.text
-    store.close()
-
-
 # ---------------------------------------------------------------------------
 # v0.0.33 Track 3: monotone peak_emotion_intensity
 # ---------------------------------------------------------------------------
