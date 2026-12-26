@@ -219,8 +219,9 @@ def _read_closed_arcs(persona_dir: Path) -> list[dict]:
 
     Returns a list of dicts shaped for the ranker: id, title, closed_at_iso,
     max_member_emotion_normalised; [] if there is no narrative-memory state yet.
-    One that cannot be read raises: the block is then left out, because "still."
-    would say that no arc was lost (#428).
+    One that cannot be opened raises: the block is then left out, because "still."
+    would say that no arc was lost (#428). Damaged content is recovered from the
+    arcs log, or counts as none.
     """
     from brain.narrative_memory.state import load_or_recover
 

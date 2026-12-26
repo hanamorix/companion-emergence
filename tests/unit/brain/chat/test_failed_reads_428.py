@@ -66,6 +66,7 @@ def test_words_that_could_not_be_looked_up_are_not_called_unknown(
     assert "not recognised" not in block
     assert "we talked" in block  # what the search did find is still there
     assert [m for m in caplog.messages if "could not look up" in m]
+    assert "no such table" not in caplog.text  # the error's own message can quote private text
 
 
 @pytest.mark.no_base_failure(reason="an empty store holds no memory of any word, and she still reads so")
