@@ -6,7 +6,7 @@ check_send_allowed to adjust gate thresholds in real time.
 #225 redesign: the four signals used to each re-read active_conversations/*.
 jsonl and/or initiate_audit.jsonl from scratch on EVERY call. As of this
 redesign, only ignore_streak still reads initiate_audit.jsonl on every call
-— and only a small bounded tail window of it, never the whole file (see
+— a small tail window of it, and more only when that holds no answer (see
 ``_compute_ignore_streak_bounded``). likely_active is derived from a small
 persisted sidecar (``brain.initiate.presence_state``) that's rebuilt from a
 full scan at most once/24h; silence_days is read from the conversation
@@ -23,12 +23,20 @@ check the new incremental paths against.
 from __future__ import annotations
 
 import logging
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 
 from brain.bridge.persisted_cadence import advance, is_due, load_cadence, save_cadence
-from brain.health.json_io import Recovery, iter_jsonl, read_jsonl, read_jsonl_tail
+from brain.health.json_io import (
+    Recovery,
+    iter_jsonl,
+    iter_jsonl_reversed,
+    read_jsonl,
+    read_jsonl_tail,
+)
 from brain.health.log_rotation import year_archives
 from brain.initiate import presence_state
 from brain.utils.log_throttle import warn_throttled
@@ -185,13 +193,14 @@ def _compute_ignore_streak_bounded(
 ) -> int:
     """Bounded-window production path for ignore_streak (#225 round 6/7).
 
-    Reads only a tie-safe tail window of initiate_audit.jsonl (never the
-    whole file) and feeds it into `_ignore_streak_from_rows` — the SAME walk
+    Reads a tie-safe tail window of initiate_audit.jsonl and feeds it into
+    `_ignore_streak_from_rows` — the SAME walk
     `_compute_ignore_streak`'s full scan uses — so exact parity holds by
-    construction, not re-derivation. Widens once to window_n_max if the
-    primary window contains no resolution (round 6's "don't silently
-    undercount" rule); if even that finds none, returns the (disclosed,
-    logged) saturation count rather than falling back to an unbounded read.
+    construction, not re-derivation. If the primary window contains no
+    resolution, widens once to the newest window_n_max messages that were
+    sent, however far back in the live log they are (round 6's "don't
+    silently undercount" rule); if even that finds none, returns the (disclosed, logged)
+    saturation count.
 
     No persisted state, no event hook, no lock, no bootstrap, no cadence
     gating — this signal has zero concurrency surface, immune by
@@ -204,10 +213,13 @@ def _compute_ignore_streak_bounded(
 
     rows = _read_ignore_streak_window(persona_dir, window_n)
     if not _has_resolution(rows):
-        rows = _read_ignore_streak_window(persona_dir, window_n_max)
+        # Only messages that were sent count toward the limit: held-back impulses can fill any number of rows (#1026).
+        with closing(iter_jsonl_reversed(audit_path, recover=Recovery.RAISE)) as newest_first:
+            sent = (r for r in newest_first if r.get("decision") in _SEND_DECISIONS)
+            rows = list(islice(sent, window_n_max))[::-1]
         if not _has_resolution(rows):
             log.debug(
-                "ignore-streak: no resolution found within window_n_max=%d rows; "
+                "ignore-streak: no resolution found within window_n_max=%d sent messages; "
                 "returning saturated count",
                 window_n_max,
             )
@@ -219,7 +231,7 @@ def _compute_ignore_streak_bounded(
             break
         # A rotation cut short leaves a row in both, and then maybe two versions of it in the archive; the newest counts.
         have = {r.get("audit_id") for r in rows}
-        archived = {r.get("audit_id"): r for r in read_jsonl(archive)}
+        archived = {r.get("audit_id"): r for r in read_jsonl(archive) if r.get("decision") in _SEND_DECISIONS}
         rows = [*(r for audit_id, r in archived.items() if audit_id not in have), *rows]
     return _ignore_streak_from_rows(rows)
 
@@ -600,7 +612,7 @@ def compute_user_presence(persona_dir: Path, *, _now: datetime | None = None) ->
     ``days_since_human`` uses (the later of the active files' newest user
     turn, each holding about the newest forty raw turns, and the newest
     archived session's); no user turn means 0.0 days. ignore_streak always uses its own
-    bounded (never full-file) tail read (`_compute_ignore_streak_bounded`),
+    bounded tail read (`_compute_ignore_streak_bounded`),
     independent of the daily cadence and of PresenceState entirely.
     """
     now = _now or datetime.now(UTC)

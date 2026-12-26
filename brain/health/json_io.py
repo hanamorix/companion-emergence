@@ -1191,7 +1191,7 @@ def _tail_lines(path: Path, n: int) -> list[bytes]:
         return list(islice(_lines_backwards(f), n))[::-1]
 
 
-def iter_jsonl_reversed(path: Path | str) -> Generator[dict, None, None]:
+def iter_jsonl_reversed(path: Path | str, *, recover: Recovery = Recovery.DEFAULT) -> Generator[dict, None, None]:
     """Yield the dict records of a ``.jsonl`` file from its last line back to its first, reading only as far back as the caller goes.
 
     For a reader that wants the newest row of some kind and stops there (``buffer.last_user_turn_ts``): the file is read in
@@ -1200,16 +1200,17 @@ def iter_jsonl_reversed(path: Path | str) -> Generator[dict, None, None]:
     not an object) is SKIPPED and the read goes on backwards, with one throttled warning per file (logger of this module) that names
     the file and the line's position counted in non-blank lines from the end. Skipping is for read-only callers: the readers that
     stop at an unloadable line (:func:`iter_jsonl`, :func:`read_jsonl_tail`) do it so a caller that rewrites or deletes what it
-    read does not lose data (#646). A missing file yields nothing; an I/O error warns (throttled) and yields nothing, as
-    :func:`iter_jsonl` does. A ``.gz`` path raises ``ValueError`` (a compressed file cannot be read backwards), at the call.
+    read does not lose data (#646). A missing file yields nothing; an I/O error warns (throttled) and ends the read (DEFAULT) or
+    raises ``JsonFileError(kind="io")`` (RAISE), as :func:`iter_jsonl` does. A ``.gz`` path raises ``ValueError`` (a compressed file cannot be read backwards), at the call.
     """
     path = _as_path(path)
     if path.suffix == ".gz":
         raise ValueError(f"iter_jsonl_reversed cannot read a compressed file backwards: {path}")
-    return _reversed_rows(path)
+    _check_jsonl_recover(recover)
+    return _reversed_rows(path, recover)
 
 
-def _reversed_rows(path: Path) -> Generator[dict, None, None]:
+def _reversed_rows(path: Path, recover: Recovery) -> Generator[dict, None, None]:
     try:
         with open(path, "rb") as fh:
             for position, raw in enumerate(_lines_backwards(fh), start=1):
@@ -1227,7 +1228,7 @@ def _reversed_rows(path: Path) -> Generator[dict, None, None]:
     except FileNotFoundError:
         return
     except _JSONL_IO_ERRORS as exc:
-        yield from _io_stop(path, exc, Recovery.DEFAULT)
+        yield from _io_stop(path, exc, recover)
 
 
 def _payload(records, nonfinite: Nonfinite = "raise") -> bytes:

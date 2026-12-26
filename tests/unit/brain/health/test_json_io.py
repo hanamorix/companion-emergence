@@ -2892,6 +2892,23 @@ def test_hr3_reversed_an_io_error_warns_and_yields_nothing(tmp_path: Path, monke
     assert [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
+def test_iter_jsonl_reversed_raises_an_io_error_when_asked(tmp_path: Path, monkeypatch) -> None:
+    """For a caller to whom half a log is worse than none (#1026)."""
+    p = tmp_path / "log.jsonl"
+    p.write_bytes(b'{"n": 1}\n{"n": 2}\n')
+    real = jio._lines_backwards
+
+    def breaks_off(f):
+        yield next(real(f))
+        raise OSError("bad sector")
+
+    monkeypatch.setattr(jio, "_lines_backwards", breaks_off)
+    rows = jio.iter_jsonl_reversed(p, recover=jio.Recovery.RAISE)
+    assert next(rows) == {"n": 2}
+    with pytest.raises(jio.JsonFileError):
+        next(rows)
+
+
 def test_hr3_reversed_refuses_a_gz_path(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         jio.iter_jsonl_reversed(tmp_path / "log.jsonl.gz")
