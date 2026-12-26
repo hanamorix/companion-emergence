@@ -241,7 +241,15 @@ def test_a_track_record_that_cannot_be_kept_stops_no_message(
     assert "track record" in caplog.text
 
 
-@pytest.mark.parametrize(("breaks", "calls"), [("before", []), ("during the gate's answer", ["gate"])])
+@pytest.mark.parametrize(
+    ("breaks", "calls"),
+    [
+        pytest.param(
+            "before", [], marks=pytest.mark.no_base_failure(reason="main stopped here too; the first version of #979 did not")
+        ),
+        ("during the gate's answer", ["gate"]),
+    ],
+)
 def test_a_message_log_that_cannot_be_read_costs_her_no_impulse(
     tmp_path: Path, tick: Tick, monkeypatch: pytest.MonkeyPatch, breaks: str, calls: list[str]
 ) -> None:
