@@ -1678,7 +1678,10 @@ class ClaudeCliProvider(LLMProvider):
                         # Over-budget catastrophe backstop: the CLI hit --max-budget-usd.
                         # Flush any partial text already streamed + append the cut-off note.
                         if _is_over_budget_frame(obj):
-                            partial = "".join(delta_chunks).strip() or result_text.strip()
+                            said = "".join(delta_chunks).strip()
+                            if said:  # the final text is not used once text was streamed, so the note is a piece too (#1040)
+                                yield TextDelta(text=f"\n\n{_BUDGET_EXCEEDED_MSG}")
+                            partial = said or result_text.strip()
                             cutoff = (
                                 f"{partial}\n\n{_BUDGET_EXCEEDED_MSG}"
                                 if partial
@@ -1698,7 +1701,7 @@ class ClaudeCliProvider(LLMProvider):
                                 # the EOF branch does, instead of a blank reply.
                                 content = (
                                     result_text
-                                    or "".join(delta_chunks)
+                                    or "".join(delta_chunks).strip()  # a line break alone is no reply (#1040)
                                     or (assistant_snapshot or "")
                                 )
                                 yield StreamDone(content=content, metadata=metadata)
@@ -1733,7 +1736,8 @@ class ClaudeCliProvider(LLMProvider):
                             detail=f"exit {rc}: {stderr_text[:200]}",
                         )
                     else:
-                        content = "".join(delta_chunks) or (assistant_snapshot or "")
+                        # Pieces without visible text strip to "", so the assistant frame's text is used (#1040).
+                        content = "".join(delta_chunks).strip() or (assistant_snapshot or "")
                         yield StreamDone(content=content, metadata={})
 
             except GeneratorExit:
