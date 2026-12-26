@@ -712,10 +712,13 @@ class HeartbeatEngine:
     def _apply_hebbian_decay_and_gc(
         self, config: HeartbeatConfig, elapsed_seconds: float, *, dry_run: bool
     ) -> int:
-        """Apply proportional Hebbian decay + GC. Returns edges pruned."""
+        """Apply proportional Hebbian decay + GC. Returns edges pruned.
+
+        One gap counts for seven days at most (#1025, the owner's choice). In full, a hundred days with the app closed, or one
+        tick under a clock that was wrong, would take every link."""
         if dry_run:
             return 0
-        elapsed_hours = elapsed_seconds / 3600.0
+        elapsed_hours = min(elapsed_seconds / 3600.0, 7 * 24.0)
         rate = config.decay_rate_per_tick * (elapsed_hours / 24.0)
         if rate > 0.0:
             self.hebbian.decay_all(rate=rate)
