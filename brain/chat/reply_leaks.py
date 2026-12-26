@@ -112,5 +112,14 @@ def record(persona_dir: Path, reply: str, *, user_text: str) -> None:
                 keep_raw=False,
                 what="reply carries prompt scaffolding",
             )
-    except Exception:  # noqa: BLE001 -- see the docstring
+    except Exception as exc:  # noqa: BLE001 -- see the docstring
         warn_throttled(logger, "reply_leaks", "could not check a reply for leaked scaffolding", exc_message=False)
+        # Counted too (#956): without a row, a check that is broken looks in ``/health`` like one that finds nothing.
+        record_parse_failure(
+            persona_dir,
+            site="reply_leak:check_failed",
+            raw=reply,
+            error=type(exc).__name__,
+            keep_raw=False,
+            what="reply could not be checked for prompt scaffolding",
+        )

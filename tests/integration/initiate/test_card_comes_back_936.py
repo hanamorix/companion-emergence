@@ -11,7 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from brain.bridge.server import build_app
-from brain.health.json_io import append_jsonl
+from brain.health.json_io import append_jsonl, read_jsonl
+from brain.initiate.audit import waiting_messages
+from tests.integration.initiate.test_late_answers_935 import _rotate
 
 
 def _row(audit_id: str, hours_ago: float, **over: Any) -> dict[str, Any]:
@@ -94,3 +96,14 @@ def test_a_row_whose_text_is_not_text_is_left_out(persona: Path, damage: dict[st
     append_jsonl(persona / "initiate_audit.jsonl", {**_row("ia_2", 2), **damage})
     with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
         assert [w["audit_id"] for w in _waiting(client)] == ["ia_1"]
+
+
+def test_the_yearly_rotation_takes_no_card_away(persona: Path) -> None:
+    """The rotation of 1 January archives last year's rows (#975), except those still waiting for an answer (#935)."""
+    evening = {"ts": "2026-12-31T23:00:00+00:00"}
+    answered = {"current_state": "dismissed", "state_transitions": [{"to": "dismissed", "at": evening["ts"]}]}
+    append_jsonl(persona / "initiate_audit.jsonl", _row("ia_closed", 2, **evening, delivery=answered))
+    append_jsonl(persona / "initiate_audit.jsonl", _row("ia_waits", 2, **evening))
+    _rotate(persona)
+    assert [r["audit_id"] for r in read_jsonl(persona / "initiate_audit.2026.jsonl.gz")] == ["ia_closed"]
+    assert [m["audit_id"] for m in waiting_messages(persona, now=datetime(2027, 1, 1, 1, tzinfo=UTC))] == ["ia_waits"]
