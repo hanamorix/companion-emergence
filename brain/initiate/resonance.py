@@ -28,6 +28,7 @@ from brain.initiate.new_sources import (
 from brain.initiate.schemas import SemanticContext
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.utils.sqlite_open import PrivateTextConnection
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,7 @@ class MemoryActivationBaseline:
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
+        self._conn = sqlite3.connect(str(self._db_path), factory=PrivateTextConnection)
         self._conn.row_factory = sqlite3.Row
         # WAL + busy_timeout — mirror MemoryStore/HebbianMatrix. This DB is
         # opened + written every heartbeat tick (~15 min) and can contend with

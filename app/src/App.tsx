@@ -584,7 +584,8 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
         </div>
         <PresenceIdentity persona={persona} state={state} isSpeaking={isSpeaking} />
       </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="chat-column">
+        <div className="chat-column__above">
         {pendingWrites.length > 0 && (
           <div
             className="pending-write-list"
@@ -636,11 +637,14 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
             {embeddingDownloadNoticeMessage(state.embedding_download_notice)}
           </NoticeBox>
         )}
+        </div>
         <ChatPanel
           persona={persona}
           onSpeakingChange={setIsSpeaking}
           recovering={state?.recovering ?? false}
           feltTimeRecovered={state?.felt_time_recovered ?? false}
+          uploadMaxBytes={state?.upload_max_bytes}
+          waitingVoiceEdits={state?.voice_edits_waiting}
           mode={stateError ? "bridge_down" : (state?.mode ?? "live")}
         />
       </div>

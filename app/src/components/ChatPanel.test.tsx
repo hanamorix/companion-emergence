@@ -5,7 +5,7 @@
 // hardcoded "Nell" doesn't sneak back in.
 
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -54,6 +54,7 @@ vi.mock("../expressions", () => ({
 
 import { ChatPanel } from "./ChatPanel";
 import { acceptVoiceEdit, rejectVoiceEdit, fetchActiveSession, fetchChatHistory, newSession, closeSession, snapshotSession, uploadImage } from "../bridge";
+import type { VoiceEditWaiting } from "../bridge";
 import { streamChat } from "../streamChat";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -930,6 +931,9 @@ describe("ChatPanel — VoiceEditPanel inline rendering (Task 9)", () => {
         kind: "voice_edit_proposal",
         body: "Proposing a voice change",
         diff: "- old line\n+ new line",
+        old_text: "old line",
+        new_text: "new line",
+        cannot_apply: null,
         urgency: "quiet",
         state: "delivered",
         timestamp: new Date().toISOString(),
@@ -984,6 +988,9 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
         kind: "voice_edit_proposal",
         body: "Proposing a voice change",
         diff: "- old line\n+ new line",
+        old_text: "old line",
+        new_text: "new line",
+        cannot_apply: null,
         urgency: "quiet",
         state: "delivered",
         timestamp: new Date().toISOString(),
@@ -1043,6 +1050,109 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
     consoleSpy.mockRestore();
   });
 
+  // #907: the events the brain sends for the issue's three diffs, and one from a brain older than the new fields.
+  it.each([
+    ["several lines", { diff: "- one\n- two\n+ ONE\n+ TWO", old_text: "one\ntwo", new_text: "ONE\nTWO", cannot_apply: null },
+      "- one- two+ ONE+ TWO", null],
+    ["indented text", { diff: "", old_text: "  - one", new_text: "    - ONE  ", cannot_apply: null },
+      "-   - one+     - ONE  ", null],
+    ["a standard diff", { diff: "-one\n+ONE", old_text: "one", new_text: "ONE", cannot_apply: null }, "- one+ ONE", null],
+    ["only an added line", { diff: "+ only added", old_text: "", new_text: "only added", cannot_apply: "It names no passage." },
+      "+ only added", "It names no passage."],
+    ["no new text", { diff: "- one\n+ ONE", old_text: "one", new_text: null, cannot_apply: "It gives no new text." },
+      "- one", "It gives no new text."],
+    ["no old and new text", { diff: "-one\n+ONE" }, "-one\n+ONE", "The brain didn't say exactly what it would change."],
+  ])("shows the whole edit for %s, and Accept only when it can be applied", async (_name, fields, shown, reason) => {
+    const stream = makeStream();
+    const { container } = render(<ChatPanel persona="nell" eventStream={stream} />);
+    await act(async () => {
+      stream.emit({ type: "initiate_delivered", audit_id: "ve_907", kind: "voice_edit_proposal", body: "why", ...fields });
+    });
+    expect(container.querySelector(".voice-edit-panel__diff")?.textContent).toBe(shown);
+    expect(container.querySelector(".voice-edit-panel__blocked")?.textContent ?? null).toBe(
+      reason && `This edit can't be applied. ${reason}`,
+    );
+    expect(screen.queryAllByRole("button", { name: /accept/i })).toHaveLength(reason ? 0 : 2);
+  });
+
+  it("a refused accept with edits keeps the user's text readable and moves focus to the reason (#907)", async () => {
+    mockedAcceptVoiceEdit.mockResolvedValue({ ok: false, cannotApply: "The text is gone." });
+    const stream = makeStream();
+    await renderWithProposal("ve_refused_edits", stream);
+    const dialog = within(screen.getByRole("dialog", { name: /voice edit proposal/i }));
+    fireEvent.click(dialog.getByRole("button", { name: /accept with edits/i }));
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "my own words" } });
+    await act(async () => {
+      fireEvent.click(dialog.getByRole("button", { name: /confirm/i }));
+    });
+    expect(dialog.getByRole("textbox")).toHaveValue("my own words");
+    expect(dialog.getByRole("textbox")).toHaveAttribute("readonly");
+    expect(dialog.getAllByRole("button").map((b) => b.textContent)).toEqual(["Reject"]);
+    expect(dialog.getByText("This edit can't be applied. The text is gone.")).toHaveFocus();
+  });
+
+  it("no button of the proposal works while its request is on the way, and all do again after a failure (#907)", async () => {
+    let fail: (e: Error) => void = () => undefined;
+    mockedAcceptVoiceEdit.mockReturnValue(new Promise((_, reject) => { fail = reject; }));
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const stream = makeStream();
+    await renderWithProposal("ve_slow", stream);
+    const buttons = within(screen.getByRole("dialog", { name: /voice edit proposal/i })).getAllByRole("button");
+    fireEvent.click(buttons[0]);
+    for (const b of buttons) expect(b).toBeDisabled();
+    fireEvent.click(buttons[0]);
+    expect(mockedAcceptVoiceEdit).toHaveBeenCalledTimes(1);
+    await act(async () => fail(new Error("network")));
+    for (const b of buttons) expect(b).toBeEnabled();
+  });
+
+  it("Confirm and Cancel wait too while an edited text is on the way (#907)", async () => {
+    mockedAcceptVoiceEdit.mockReturnValue(new Promise(() => undefined));
+    const stream = makeStream();
+    await renderWithProposal("ve_slow_edit", stream);
+    const dialog = within(screen.getByRole("dialog", { name: /voice edit proposal/i }));
+    fireEvent.click(dialog.getByRole("button", { name: /accept with edits/i }));
+    fireEvent.click(dialog.getByRole("button", { name: /confirm/i }));
+    expect(dialog.getAllByRole("button").map((b) => b.textContent)).toEqual(["Confirm", "Cancel"]);
+    for (const b of dialog.getAllByRole("button")) expect(b).toBeDisabled();
+  });
+
+  it("a request that fails says so and keeps the buttons and the user's text (#907)", async () => {
+    mockedAcceptVoiceEdit.mockRejectedValue(new Error("/initiate/voice-edit/accept 500"));
+    mockedRejectVoiceEdit.mockRejectedValue(new Error("/initiate/voice-edit/reject 500"));
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const failed = "Something went wrong, and the brain didn't confirm it. You can try again.";
+    const stream = makeStream();
+    await renderWithProposal("ve_500", stream);
+    const dialog = within(screen.getByRole("dialog", { name: /voice edit proposal/i }));
+    const press = (name: RegExp) => act(async () => { fireEvent.click(dialog.getByRole("button", { name })); });
+
+    await press(/^reject$/i);
+    expect(dialog.getByText(failed)).toBeInTheDocument();
+    await press(/accept with edits/i);
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "my own words" } });
+    await press(/confirm/i);
+    expect(dialog.getByText(failed)).toBeInTheDocument();
+    expect(dialog.getByRole("textbox")).toHaveValue("my own words");
+    expect(dialog.getByRole("button", { name: /confirm/i })).toBeEnabled();
+
+    mockedAcceptVoiceEdit.mockResolvedValue({ ok: false, cannotApply: "The text is gone." });
+    await press(/confirm/i);
+    expect(dialog.queryByText(failed)).toBeNull();
+  });
+
+  it("an accept the brain refuses says why and stops offering Accept (#907)", async () => {
+    mockedAcceptVoiceEdit.mockResolvedValue({ ok: false, cannotApply: "The text is gone." });
+    const stream = makeStream();
+    await renderWithProposal("ve_refused", stream);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^accept$/i }));
+    });
+    expect(screen.getByText("This edit can't be applied. The text is gone.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /accept/i })).toBeNull();
+    expect(screen.getByRole("button", { name: /^reject$/i })).toBeInTheDocument();
+  });
+
   it("reject happy path removes the panel and calls rejectVoiceEdit with correct args", async () => {
     mockedRejectVoiceEdit.mockResolvedValue({ ok: true });
     const stream = makeStream();
@@ -1057,6 +1167,81 @@ describe("ChatPanel — voice-edit accept/reject error handling", () => {
       expect(screen.queryByRole("dialog", { name: /voice edit proposal/i })).toBeNull();
     });
     expect(mockedRejectVoiceEdit).toHaveBeenCalledWith("nell", "ve_reject_ok");
+  });
+});
+
+// ── #925: the edits /persona/state says are waiting for an answer ──────────
+describe("ChatPanel — voice edits waiting for an answer (#925)", () => {
+  const waiting = (audit_id: string, over: Partial<VoiceEditWaiting> = {}): VoiceEditWaiting => ({
+    audit_id, body: `why ${audit_id}`, diff: "", old_text: "old line", new_text: "new line", cannot_apply: null, ...over,
+  });
+  const dialogs = () => screen.queryAllByRole("dialog", { name: /voice edit proposal/i });
+  const press = (dialog: HTMLElement, name: RegExp) =>
+    act(async () => { fireEvent.click(within(dialog).getByRole("button", { name })); });
+  let emit: (e: Record<string, unknown> & { type: string }) => void = () => undefined;
+  const stream = { subscribe: (h: typeof emit) => { emit = h; return () => undefined; } };
+  const panel = (edits: VoiceEditWaiting[] | undefined) => (
+    <ChatPanel persona="nell" eventStream={stream} waitingVoiceEdits={edits} />
+  );
+
+  beforeEach(() => {
+    vi.mocked(acceptVoiceEdit).mockReset().mockResolvedValue({ ok: true });
+    vi.mocked(rejectVoiceEdit).mockReset().mockResolvedValue({ ok: true });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows every one, in the brain's order, and tells the brain nothing by showing them", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.mocked(invoke).mockClear();
+    const { container, rerender } = render(panel(undefined));
+    expect(dialogs()).toHaveLength(0);
+    rerender(panel([waiting("a"), waiting("b", { old_text: "gone", cannot_apply: "The text is gone." })]));
+    expect(dialogs()).toHaveLength(2);
+    expect([...container.querySelectorAll(".voice-edit-panel__rationale")].map((p) => p.textContent)).toEqual(["why a", "why b"]);
+    expect(dialogs()[0].querySelector(".voice-edit-panel__diff")?.textContent).toBe("- old line+ new line");
+    expect(within(dialogs()[1]).getAllByRole("button").map((b) => b.textContent)).toEqual(["Reject"]);
+    expect(dialogs()[1]).toHaveTextContent("This edit can't be applied. The text is gone.");
+
+    await press(dialogs()[0], /^accept$/i);
+    expect(acceptVoiceEdit).toHaveBeenCalledWith("nell", "a", null);
+    expect(dialogs()).toHaveLength(1);
+    expect(dialogs()[0]).toHaveTextContent("why b");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "show_initiate_notification")).toEqual([]);
+  });
+
+  it.each(["event first", "state first"])("shows one that comes both ways once, and keeps what the user typed (%s)", async (order) => {
+    const event = { type: "initiate_delivered", kind: "voice_edit_proposal", ...waiting("a") };
+    const { rerender } = render(panel(order === "state first" ? [waiting("a")] : []));
+    await act(async () => emit(event));
+    expect(dialogs()).toHaveLength(1);
+    await press(dialogs()[0], /accept with edits/i);
+    fireEvent.change(within(dialogs()[0]).getByRole("textbox"), { target: { value: "my own words" } });
+    rerender(panel([waiting("a")]));
+    rerender(panel([waiting("a"), waiting("b")]));
+    expect(dialogs()).toHaveLength(2);
+    expect(within(dialogs()[0]).getByRole("textbox")).toHaveValue("my own words");
+  });
+
+  it.each([/^accept$/i, /^reject$/i])("a state read before the answer doesn't bring it back (%s)", async (button) => {
+    const { rerender } = render(panel([waiting("a")]));
+    await press(dialogs()[0], button);
+    expect(dialogs()).toHaveLength(0);
+    rerender(panel([waiting("a")]));
+    expect(dialogs()).toHaveLength(0);
+  });
+
+  it("a refusal stays when the next state still lists the edit", async () => {
+    vi.mocked(acceptVoiceEdit).mockResolvedValue({ ok: false, cannotApply: "You already rejected it." });
+    const { rerender } = render(panel([waiting("a")]));
+    await press(dialogs()[0], /^accept$/i);
+    rerender(panel([waiting("a")]));
+    expect(dialogs()).toHaveLength(1);
+    expect(dialogs()[0]).toHaveTextContent("This edit can't be applied. You already rejected it.");
   });
 });
 
@@ -1493,8 +1678,8 @@ describe("ChatPanel — file-send trio (#268 / #269 / #270)", () => {
   });
 
   it("AC4b — a drop stages every passing file in order and shows the first failure only", async () => {
-    const { container } = render(<ChatPanel persona="nell" />);
-    const big = new File([new Uint8Array(21 * 1024 * 1024)], "big.txt", { type: "text/plain" });
+    const { container } = render(<ChatPanel persona="nell" uploadMaxBytes={1024} />);
+    const big = new File([new Uint8Array(1025)], "big.txt", { type: "text/plain" });
     const panel = container.querySelector(".chat-panel") as HTMLElement;
     await act(async () => {
       fireEvent.drop(panel, {
@@ -1513,6 +1698,60 @@ describe("ChatPanel — file-send trio (#268 / #269 / #270)", () => {
     expect(screen.getByText("ok.txt")).toBeInTheDocument();
     expect(screen.getByText("Unsupported file type: application/zip.")).toBeInTheDocument();
     expect(screen.queryByText(/File too large/)).toBeNull();
+  });
+
+  // ── The upload cap comes from the bridge (#560) ──────────────────────────
+  const sized = (bytes: number, name = "a.txt", type = "text/plain") =>
+    new File([new Uint8Array(bytes)], name, { type });
+
+  // The three ways a file gets in. All must judge by the cap of now, not the one of the first render.
+  const entries: Record<string, (container: HTMLElement, file: File) => Promise<void>> = {
+    picker: (container, file) => stage(container, [file]),
+    drop: async (container, file) => {
+      await act(async () => {
+        fireEvent.drop(container.querySelector(".chat-panel") as HTMLElement, {
+          dataTransfer: { files: [file], items: [], types: ["Files"] },
+        });
+      });
+    },
+    paste: async (container, file) => {
+      await act(async () => {
+        fireEvent.paste(container.querySelector("textarea") as HTMLElement, {
+          clipboardData: { items: [{ kind: "file", getAsFile: () => file }] },
+        });
+      });
+    },
+  };
+
+  it.each(Object.keys(entries))("#560 — %s follows the bridge's cap, and a cap changed while the panel is open", async (how) => {
+    const enter = entries[how];
+    const { container, rerender } = render(<ChatPanel persona="nell" />);
+    rerender(<ChatPanel persona="nell" uploadMaxBytes={1024} />);
+    // Images and other files alike.
+    await enter(container, sized(1025, "p.png", "image/png"));
+    expect(screen.getByText("File too large (1.1 KB; max 1 KB).")).toBeInTheDocument();
+    expect(mockedUpload).not.toHaveBeenCalled();
+
+    rerender(<ChatPanel persona="nell" uploadMaxBytes={2048} />);
+    await enter(container, sized(1025));
+    expect(mockedUpload).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/File too large/)).toBeNull();
+
+    // Lowered again: what is already staged was accepted by the bridge and stays; the next file is refused.
+    rerender(<ChatPanel persona="nell" uploadMaxBytes={512} />);
+    await enter(container, sized(600, "b.txt"));
+    expect(screen.getByText("File too large (600 B; max 512 B).")).toBeInTheDocument();
+    expect(screen.getByText("a.txt")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /remove file/i })).toHaveLength(1);
+    expect(mockedUpload).toHaveBeenCalledTimes(1);
+  });
+
+  it("#560 — with no cap from the bridge the file is sent, and the bridge's refusal is what the user sees", async () => {
+    mockedUpload.mockRejectedValue(new Error("/upload 413: file too large; max 1024 bytes"));
+    const { container } = render(<ChatPanel persona="nell" />);
+    await stage(container, [sized(21 * 1024 * 1024, "big.txt")]);
+    expect(mockedUpload).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/failed: .*max 1024 bytes/)).toBeInTheDocument();
   });
 
   it("AC5 — send is disabled while any row uploads; a failed row is never shipped", async () => {

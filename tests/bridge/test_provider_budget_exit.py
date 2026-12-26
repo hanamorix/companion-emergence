@@ -282,10 +282,11 @@ def test_run_tool_loop_keeps_the_invocations_of_an_over_budget_turn(tmp_path):
             response, invocations = run_tool_loop(
                 [ChatMessage(role="system", content="SYS"), ChatMessage(role="user", content="hi")],
                 provider=ClaudeCliProvider(probe_model="haiku", timeout_seconds=60),
-                tools=build_tools_list(),
+                tools=build_tools_list("Nell"),
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
     finally:
         store.close()

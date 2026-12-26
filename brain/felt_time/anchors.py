@@ -13,13 +13,15 @@ source_ref as an audit-trail string, not a seek offset, so this is fine.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from brain.felt_time.state import Anchor
+from brain.health.json_io import iter_jsonl
 from brain.health.jsonl_reader import iter_jsonl_skipping_corrupt
+from brain.health.log_rotation import year_archives
 
 
 def _parse_ts(text: object) -> datetime | None:
@@ -35,11 +37,11 @@ def _parse_ts(text: object) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-    except ValueError:
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(UTC)
+    except (ValueError, OverflowError):  # overflow: a time whose UTC form falls outside the calendar
         return None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    return dt.astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -109,39 +111,71 @@ def extract_all_with_meta(persona_dir: Path) -> tuple[list[Anchor], ExtractMeta]
     dream_ids: dict[str, str] = {}
     skipped = 0
     for type_, src in _SOURCES.items():
-        path = persona_dir / src.filename
-        # enumerate wraps the canonical reader to produce a valid-entry-index
-        # for source_ref (1-based, contiguous over non-corrupt dicts).
-        for entry_idx, entry in enumerate(iter_jsonl_skipping_corrupt(path), start=1):
-            if src.events is not None and entry.get("event") not in src.events:
-                continue
-            if src.counts is not None and not src.counts(entry):
-                continue
-            ts = entry.get(src.ts_key)
-            label = entry.get(src.label_key) if src.label_key is not None else ""
-            # A row whose time does not parse, or parses with no timezone, cannot be ordered
-            # and is skipped like a corrupt line (#676 D10). The stored Anchor.ts keeps the
-            # row's own text; only ordering uses the parsed time.
-            parsed = _parse_ts(ts)
+        for parsed, anchor, entry in _counting_rows(persona_dir, type_):
             if parsed is None:
                 skipped += 1
                 continue
-            if src.label_key is not None and not label:
+            if anchor is None:
                 continue
-            source_ref = f"{src.filename}:{entry_idx}"
             if src.id_key is not None and isinstance(entry.get(src.id_key), str):
-                dream_ids[source_ref] = entry[src.id_key]
-            keyed.append((parsed, len(keyed), Anchor(
-                    type=type_,
-                    ts=ts,
-                    label=str(label),
-                    source_ref=source_ref,
-                    event_type=entry.get("event", "") if src.events is not None else "",
-                )))
+                dream_ids[anchor.source_ref] = entry[src.id_key]
+            keyed.append((parsed, len(keyed), anchor))
     # Parsed time first; on equal times the row read later (later in its file) sorts last,
     # so "newest" picks it (#676 D22).
     keyed.sort(key=lambda k: (k[0], k[1]))
     return [a for _, _, a in keyed], ExtractMeta(dream_ids=dream_ids, skipped_rows=skipped)
+
+
+def _rows(log_path: Path) -> Iterator[tuple[str, dict]]:
+    """(source_ref, row) for every valid row of a log, its year archives first: the rotation moves a year's rows whether
+    they were read or not (#954). An unreadable log raises; a truncated or unreadable archive gives the rows before the
+    damage and a warning, because it never heals and would stop felt time for good. A line the parser cannot load raises
+    in either, but the rotation leaves such a line out of an archive."""
+    for archive in year_archives(log_path):
+        for idx, row in enumerate(iter_jsonl(archive), start=1):
+            yield f"{archive.name}:{idx}", row
+    for idx, row in enumerate(iter_jsonl_skipping_corrupt(log_path), start=1):
+        yield f"{log_path.name}:{idx}", row
+
+
+def _counting_rows(persona_dir: Path, type_: str) -> Iterator[tuple[datetime | None, Anchor | None, dict]]:
+    """One source's rows that count, in file order: (parsed time, anchor, row). The time is None for a row whose time
+    cannot be ordered; the anchor is None too then, and for a row whose label is empty. An unreadable log raises."""
+    src = _SOURCES[type_]
+    for source_ref, entry in _rows(persona_dir / src.filename):
+        if src.events is not None and entry.get("event") not in src.events:
+            continue
+        if src.counts is not None and not src.counts(entry):
+            continue
+        ts = entry.get(src.ts_key)
+        label = entry.get(src.label_key) if src.label_key is not None else ""
+        # A row whose time does not parse, or parses with no timezone, cannot be ordered
+        # and is skipped like a corrupt line (#676 D10). The stored Anchor.ts keeps the
+        # row's own text; only ordering uses the parsed time.
+        parsed = _parse_ts(ts)
+        if parsed is None or (src.label_key is not None and not label):
+            yield parsed, None, entry
+            continue
+        yield parsed, Anchor(
+            type=type_,
+            ts=ts,
+            label=str(label),
+            source_ref=source_ref,
+            event_type=entry.get("event", "") if src.events is not None else "",
+        ), entry
+
+
+def extract_moments_with_rows(persona_dir: Path) -> list[tuple[Anchor, dict]]:
+    """Every dream, growth and soul anchor with its log row, in extract_all's order: what the arcs pass seeds arcs from
+    (#676 D18, D20). An arc is not a moment (D13), so arcs.log.jsonl is not read."""
+    keyed = [
+        (parsed, anchor, entry)
+        for type_ in ("dream", "growth", "soul")
+        for parsed, anchor, entry in _counting_rows(persona_dir, type_)
+        if parsed is not None and anchor is not None
+    ]
+    keyed.sort(key=lambda k: k[0])  # stable: equal times keep read order, as in extract_all_with_meta
+    return [(anchor, entry) for _, anchor, entry in keyed]
 
 
 def scan_since(persona_dir: Path, since_ts: str | None) -> list[Anchor]:

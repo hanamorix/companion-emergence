@@ -60,6 +60,7 @@ from brain.initiate.reflection import (
 from brain.initiate.resonance import run_resonance_tick
 from brain.initiate.schemas import AuditRow, InitiateCandidate, make_audit_id
 from brain.initiate.user_pattern import UserPresence
+from brain.initiate.voice_edit import whole_lines, why_not_applicable, without_blank_edges
 from brain.memory.store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,20 @@ def _build_send_history(persona_dir: Path, now: datetime) -> list[dict]:
     ]
 
 
+def _count_recalls(persona_dir: Path, memory_ids: list[str]) -> None:
+    """One recall for each memory the model was shown, after its answer, as in a dream (#587, #1014). Fail-soft: a store
+    error here can't cost the message."""
+    try:
+        store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
+        try:
+            for memory_id in memory_ids:
+                store.get(memory_id)
+        finally:
+            store.close()
+    except Exception:
+        logger.exception("counting the recalls of a reach-out failed; the message goes on")
+
+
 def _process_one_candidate(
     persona_dir: Path,
     candidate: InitiateCandidate,
@@ -121,6 +136,9 @@ def _process_one_candidate(
       current voice template + recent evolutions. Voice edits bypass the
       cost-cap gate (the daily reflection tick is the rate limiter).
     """
+    from brain.bridge import cli_throttle, provider_auth
+    from brain.bridge.cli_throttle import ThrottleDeferred
+
     audit_id = make_audit_id(now)
     try:
         if candidate.kind == "voice_edit_proposal":
@@ -178,6 +196,7 @@ def _process_one_candidate(
             # Best-effort: any failure falls back to the IDs so the pipeline
             # still produces *some* output rather than crashing the tick.
             excerpts: list[str]
+            shown: list[str] = []
             try:
                 mem_store = MemoryStore(
                     persona_dir / "memories.db",
@@ -186,9 +205,10 @@ def _process_one_candidate(
                 try:
                     excerpts = []
                     for mem_id in candidate.semantic_context.linked_memory_ids[:5]:
-                        mem = mem_store.get(mem_id)
+                        mem = mem_store.get(mem_id, bump=False)  # counted as a recall below, once the model has answered
                         if mem is not None:
                             excerpts.append(mem.content[:240])
+                            shown.append(mem_id)
                 finally:
                     mem_store.close()
             except Exception:
@@ -198,6 +218,7 @@ def _process_one_candidate(
                     candidate.candidate_id,
                 )
                 excerpts = list(candidate.semantic_context.linked_memory_ids[:5])
+                shown = []  # the prompt holds only ids
 
             subject = compose_subject(
                 provider,
@@ -205,6 +226,7 @@ def _process_one_candidate(
                 semantic_memory_excerpts=excerpts,
                 companion_name=companion_name,
             )
+            _count_recalls(persona_dir, shown)
             tone_rendered = compose_tone(
                 provider,
                 subject=subject,
@@ -223,7 +245,18 @@ def _process_one_candidate(
                 companion_name=companion_name,
                 persona_dir=persona_dir,
             )
+    except ThrottleDeferred:
+        # "Not now" (the bridge is stopping, the login expired) is no failure: the candidate stays queued, and the refusal
+        # goes on to the central pass, which runs the job again instead of recording it as done (#1014).
+        raise
     except Exception as exc:
+        # The call that finds out fails instead of being refused; it is "not now" all the same. Only a login the provider
+        # has marked expired counts, not the error text: the central pass waits for the next login check on that mark
+        # alone, and without it would run the job again every minute.
+        if cli_throttle.shutdown_requested():
+            raise cli_throttle.ShutdownDeferred("bridge is stopping") from exc
+        if provider_auth.login_expired():
+            raise provider_auth.ProviderAuthDeferred("provider auth expired — deferred") from exc
         logger.exception("initiate composition failed for candidate %s", candidate.candidate_id)
         row = AuditRow(
             audit_id=audit_id,
@@ -258,8 +291,16 @@ def _process_one_candidate(
             final_reasoning = f"blocked_by_gate: {reason}"
 
     diff_payload: str | None = None
-    if candidate.kind == "voice_edit_proposal" and candidate.proposal:
-        diff_payload = candidate.proposal.get("diff", "") or None
+    old_text: str | None = None
+    new_text: str | None = None
+    if candidate.kind == "voice_edit_proposal":
+        diff = proposal.get("diff")
+        diff_payload = diff if isinstance(diff, str) and diff else None
+        old_text, new_text = proposal.get("old_text"), proposal.get("new_text")
+        # A missing or malformed text is never guessed at: "" and None are what `why_not_applicable` refuses.
+        old_text = without_blank_edges(old_text) if isinstance(old_text, str) else ""
+        new_text = without_blank_edges(new_text) if isinstance(new_text, str) else None
+        old_text, new_text = whole_lines(old_text, new_text, diff_payload, current_voice)
 
     row = AuditRow(
         audit_id=audit_id,
@@ -273,6 +314,8 @@ def _process_one_candidate(
         gate_check=gate_check,
         delivery=None,
         diff=diff_payload,
+        old_text=old_text,
+        new_text=new_text,
     )
     append_audit_row(persona_dir, row)
 
@@ -302,6 +345,11 @@ def _process_one_candidate(
                 timestamp=now.isoformat(),
                 kind=candidate.kind,
                 diff=diff_payload,
+                old_text=old_text,
+                new_text=new_text,
+                cannot_apply=(
+                    why_not_applicable(row, current_voice) if candidate.kind == "voice_edit_proposal" else None
+                ),
             )
         except Exception:
             logger.exception(
@@ -565,6 +613,8 @@ def run_initiate_review_tick(
                     companion_name=companion_name,
                     user_presence=user_presence,
                 )
+            except ThrottleDeferred:
+                raise  # the candidates after it would meet the same refusal (#1014)
             except Exception:
                 logger.exception(
                     "initiate review tick: unrecoverable error on candidate %s",

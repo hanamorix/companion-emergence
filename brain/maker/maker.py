@@ -13,6 +13,7 @@ from pathlib import Path
 
 from brain import prompt_strings
 from brain.health.parse_failures import record_parse_failure
+from brain.utils.llm_output import whole_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +52,11 @@ def parse_making(raw: str) -> Making:
         disp = "private"  # safest default
     reason = data.get("private_reason")
     return Making(
-        type=str(data["type"]).strip(),
-        title=str(data["title"]).strip(),
-        content=str(data["content"]),
+        type=whole_text(str(data["type"])).strip(),
+        title=whole_text(str(data["title"])).strip(),
+        content=whole_text(str(data["content"])),
         disposition=disp,
-        private_reason=str(reason).strip() if reason else None,
+        private_reason=whole_text(str(reason)).strip() if reason else None,
     )
 
 

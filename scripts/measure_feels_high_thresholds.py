@@ -25,7 +25,8 @@ the counts are biased for roughly the first 30 days; the "after day 30" counts r
 Two runs: every day active, and a fixed set of days off (rows created on an off day are dropped and no tick runs that day).
 The days off are drawn with a fixed seed.
 
-It prints, per run: a host line; tables of firing counts per reader row (each floor); the shift part alone and the range
+It prints a host line and the local time zone (days close on local time, so the counts depend on it; compare runs only
+under the same zone). It prints, per run: tables of firing counts per reader row (each floor); the shift part alone and the range
 part alone per floor; the near-zero firings (rows that fire at floor 0 and stop firing once feelings with a short average
 under 0.1 are not high); for each floor-0 firing its survival floor (the highest floor at which it would still fire) in
 buckets; how many present feelings ever reach each floor; and the floor sweep summary R(F) with the plateau rule (see "R and
@@ -37,7 +38,8 @@ R and the proposal. R(F) is the number of firings removed by floor F, summed ove
 reflex and temperature rows only (temperature: arousal, desire, belonging, love, climax, touch_hunger; reflex arcs
 loneliness_journal, defiance_burst, creative_pitch, self_check): the rows' floor-0 firings minus their firings at F. The
 proposal is the smallest candidate floor (floor 0 is the baseline, not a candidate) whose next candidate removes nothing
-more (R(next) = R(F)); with no such plateau it is the largest candidate. The proposal is a proposal: the owner decides.
+more (R(next) = R(F)); with no such plateau it is the largest candidate; with a single floor (`--floors 0`) there is no
+candidate and no proposal. The proposal is a proposal: the owner decides.
 
 On a failure it prints one line, `measure_feels_high_thresholds: FAILED at <step>: <detail>`, to stderr and exits 1.
 """
@@ -222,6 +224,23 @@ def _host_line() -> str:
     # platform.platform() and platform.processor() both start a `uname -p` process, so neither is used.
     system = f"{platform.system() or 'unknown'} {platform.release()}".strip()
     return f"host: {system}; cpu {_cpu_model()}; arch {arch}; avx2={avx2}; cores {os.cpu_count() or 'unknown'}; ram {ram}"
+
+
+def _zone_line(year: int) -> str:
+    """The local time zone, by the names and UTC offsets it has in January and July of ``year``.
+
+    Days close on local time, so the counts depend on it. Asked of each date (not ``time.tzname`` with a fixed offset), so
+    daylight saving shows on every system, Windows included (where the names are the long ones).
+    """
+    seen: list[str] = []
+    for month in (1, 7):
+        local = datetime(year, month, 15, 12).astimezone()
+        minutes = int(local.utcoffset().total_seconds()) // 60
+        sign = "-" if minutes < 0 else "+"
+        entry = f"{local.tzname()}, UTC{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+        if entry not in seen:
+            seen.append(entry)
+    return f"time zone: {'; '.join(seen)} (days close on local time, so the counts depend on it)"
 
 
 def place_off_days(n_days: int) -> list[tuple[int, int]]:
@@ -611,7 +630,9 @@ def report(results: list[RunResult], floors: tuple[float, ...], row_names: list[
         total = base_total - removed[f]
         out.append(f"| {f:g} | {total} | {removed[f]} |")
     out.append("")
-    if plateau:
+    if not candidates:
+        out.append("No conclusion can be drawn from a single floor: give at least one floor above 0 to get a proposal.")
+    elif plateau:
         out.append(f"Proposal by the plateau rule: {proposal:g} (the next candidate removes nothing more).")
     else:
         out.append(f"No plateau through {proposal:g}: firings keep thinning as the floor rises; the plateau rule's fallback is {proposal:g}.")
@@ -666,6 +687,7 @@ def run(db: str, floors: tuple[float, ...]) -> tuple[list[str], int]:
         row_names = list(reader_conditions(arcs))
         lines = ["# Feels-high threshold measurement (the engine's predicate at several floors)", ""]
         lines.append(_host_line())
+        lines.append(_zone_line(last.year))
         lines.append(f"commit: {commit}")
         lines.append(f"database: sha256 {digest}; {len(rows)} active rows, {with_emotions} with emotions; {first} to {last} ({len(dates)} days)")
         lines.append(f"registered emotion names from the first vocabulary load: {registered}; vocabulary size after load {len(vocabulary.list_all())}")

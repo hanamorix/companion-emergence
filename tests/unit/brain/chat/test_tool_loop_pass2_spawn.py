@@ -108,10 +108,11 @@ def test_pass2_fires_after_record_monologue(tmp_path: Path, monkeypatch):
         run_tool_loop(
             messages=[ChatMessage(role="user", content="how is Loopy?")],
             provider=provider,
-            tools=build_tools_list(),
+            tools=build_tools_list("Nell"),
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
         # Pass 2 work is saved in the persisted pass2_queue (no worker thread, #27);
         # drain it here (store still open) so the extraction's provider call lands.
@@ -164,6 +165,7 @@ def test_pass2_skipped_when_record_monologue_not_called(tmp_path: Path):
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
     finally:
         store.close()
@@ -217,10 +219,11 @@ def test_pass2_skipped_when_monologue_rejected(tmp_path: Path):
         run_tool_loop(
             messages=[ChatMessage(role="user", content="hi")],
             provider=provider,
-            tools=build_tools_list(),
+            tools=build_tools_list("Nell"),
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
     finally:
         store.close()

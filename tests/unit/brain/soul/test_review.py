@@ -181,6 +181,37 @@ def test_review_accept_creates_crystallization(tmp_path: Path) -> None:
     soul_store.close()
 
 
+def test_the_audit_row_names_the_memories_behind_the_decision_by_id(tmp_path: Path) -> None:
+    """Arcs open from these ids (#676); `related_memories` holds text for people to read."""
+    from brain.memory.store import Memory
+
+    store, soul_store = _make_memory_store(), _make_soul_store()
+    source, near, empty = (
+        Memory.create_new(content=text, memory_type="experience", domain="us", emotions={})
+        for text in ("the lamp was still on", "the lamp was still on again", "nothing alike")
+    )
+    for memory in (source, near, empty):
+        store.create(memory)
+    _write_candidates(tmp_path, [{**_make_candidate("the lamp was still on"), "memory_id": source.id}, _make_candidate("zebra")])
+    review_pending_candidates(tmp_path, store=store, soul_store=soul_store, provider=_AcceptProvider())
+
+    rows = [json.loads(line) for line in (tmp_path / "soul_audit.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["related_memory_ids"] == [source.id, near.id], "the memory it came from first, each once"
+    assert set(rows[0]["related_memories"]) == {source.content, near.content}
+    assert rows[1]["related_memory_ids"] == [] == rows[1]["related_memories"]
+
+    class _Down(_AcceptProvider):
+        def generate(self, prompt: str, *, system: str | None = None) -> str:
+            raise RuntimeError("no model today")
+
+    _write_candidates(tmp_path, [{**_make_candidate("the lamp was still on"), "memory_id": source.id}])
+    review_pending_candidates(tmp_path, store=store, soul_store=soul_store, provider=_Down())
+    failed = json.loads((tmp_path / "soul_audit.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert "no model today" in failed["parse_error"] and failed["related_memory_ids"] == [source.id, near.id]
+    store.close()
+    soul_store.close()
+
+
 def test_review_accept_defers_when_audit_write_fails(tmp_path: Path) -> None:
     """Accept/reject decisions fail closed when the audit trail cannot be written."""
     store = _make_memory_store()
@@ -773,7 +804,7 @@ def test_source_memory_snippet_fail_soft() -> None:
 def test_context_reads_do_not_tick_the_memories_they_read() -> None:
     """The two reads that feed the review prompt (the source memory and the related memories) are not accesses."""
     from brain.memory.store import Memory
-    from brain.soul.review import _related_memory_snippets, _source_memory_snippet
+    from brain.soul.review import _related_memories, _source_memory_snippet
 
     store = MemoryStore(":memory:")
     source = Memory.create_new(
@@ -794,7 +825,7 @@ def test_context_reads_do_not_tick_the_memories_they_read() -> None:
     store.create(related)
 
     assert _source_memory_snippet(store, {"memory_id": source.id}) is not None  # the reads ran
-    assert len(_related_memory_snippets(store, "the lamp")) == 2
+    assert len(_related_memories(store, "the lamp")) == 2
 
     for mid in (source.id, related.id):
         row = store.get(mid, bump=False)

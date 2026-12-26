@@ -32,7 +32,12 @@ import numpy as np
 from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
-from brain.utils.sqlite_open import OpenProfile, close_on_error, open_store_connection
+from brain.utils.sqlite_open import (
+    OpenProfile,
+    PrivateTextConnection,
+    close_on_error,
+    open_store_connection,
+)
 from brain.utils.time import lenient_utc
 
 if TYPE_CHECKING:
@@ -1072,6 +1077,9 @@ def _page_rows(remaining: float, per_row: float) -> int:
 
 _WIDE_SELECT = "SELECT m.*, "
 
+# An id list as one bound JSON array: any number of ids costs one SQL variable (SQLite caps how many a statement may bind).
+_IDS_FROM_JSON = "(SELECT value FROM json_each(?))"
+
 
 def _ordering_sql(sql: str) -> str:
     """The narrow ordering statement of a wide `search_fts_scored` statement: the
@@ -1270,7 +1278,7 @@ class MemoryStore:
         connect and as a pragma, and nothing else (no integrity check, no schema, no WAL
         change). The connection is closed if the pragma raises."""
         timeout_s = dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S
-        conn = sqlite3.connect(str(db_path), timeout=timeout_s)
+        conn = sqlite3.connect(str(db_path), timeout=timeout_s, factory=PrivateTextConnection)
         with close_on_error(conn):
             conn.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)}")
         return conn
@@ -3682,6 +3690,7 @@ class MemoryStore:
         *,
         bump: bool | float = True,
         memory_types: Collection[str] | None = None,
+        only_ids: Collection[str] | None = None,
     ) -> list[Memory]:
         """Case-insensitive substring search on content.
 
@@ -3704,6 +3713,9 @@ class MemoryStore:
 
         memory_types: when given, only rows of these memory types match; the filter is part of the SQL, so it applies
         before ``limit``. None (default) is every type; an empty collection matches nothing.
+
+        only_ids: when given, only rows with these ids match, applied before ``limit`` the same way (#343). None (default) is
+        every row; an empty collection matches nothing.
         """
         if query == "":
             raise ValueError("empty query passed to search_text; use list_active() instead")
@@ -3720,6 +3732,9 @@ class MemoryStore:
             types = sorted(memory_types)
             sql += f" AND memory_type IN ({','.join('?' * len(types))})"
             params.extend(types)
+        if only_ids is not None:
+            sql += f" AND id IN {_IDS_FROM_JSON}"
+            params.append(json.dumps(list(only_ids)))
         sql += " ORDER BY created_at DESC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -3749,6 +3764,7 @@ class MemoryStore:
         family_types: Collection[str] = (),
         keep: Callable[[str], bool] | None = None,
         keep_budget: KeepBudget | None = None,
+        only_ids: Collection[str] | None = None,
     ) -> list[tuple[Memory, float]]:
         """FTS5/BM25 text-match search, best-match first.
 
@@ -3786,6 +3802,10 @@ class MemoryStore:
         ``keep_budget`` (name-recall fix S145, S155, S160, S170): a time budget for
         that continuation only (the first page and today's no-budget path are
         unchanged); see ``_fts_rows_kept``.
+
+        ``only_ids`` (#343): only rows with these ids match. It is part of the SQL, so it applies before ``limit``: a
+        listed row is found however many better matches are not listed. None (default): every row; an empty
+        collection matches nothing.
         """
         match = _to_fts_match(query)
         if not match:
@@ -3800,6 +3820,9 @@ class MemoryStore:
             sql += " AND m.active = 1"
         if not include_fading:
             sql += " AND m.state != 'fading'"
+        if only_ids is not None:
+            sql += f" AND m.id IN {_IDS_FROM_JSON}"
+            params.append(json.dumps(list(only_ids)))
         if family_types:
             family = sorted(family_types)
             sql += f" ORDER BY (m.memory_type IN ({','.join('?' * len(family))})) ASC, _bm25 ASC"
@@ -3950,6 +3973,24 @@ class MemoryStore:
             "SELECT id, memory_type FROM memories WHERE active = 1 AND state = 'active'"
         ).fetchall()
         return {row[0]: row[1] for row in rows}
+
+    def active_emotion_names(self) -> dict[str, list[str]]:
+        """`{id: [stored emotion name, ...]}` for every `active = 1` memory (fading ones included) that has stored emotions.
+
+        The search tool's emotion filter reads it (#343). Two columns, no values, no bump. Names come back as they are stored,
+        like `stored_emotion_names`; a row whose `emotions_json` is not a JSON object is skipped, not an error.
+        """
+        found: dict[str, list[str]] = {}
+        for memory_id, stored in self._conn.execute(
+            "SELECT id, emotions_json FROM memories WHERE active = 1 AND emotions_json != '{}'"
+        ):
+            try:
+                emotions = json.loads(stored)
+            except ValueError:
+                continue
+            if isinstance(emotions, dict) and emotions:
+                found[memory_id] = list(emotions)
+        return found
 
     def get_active_by_ids(self, ids: Sequence[str]) -> dict[str, Memory]:
         """`{id: Memory}` for those of `ids` that are still `active = 1` and in
@@ -4147,6 +4188,14 @@ class MemoryStore:
         for row in cursor:
             meta = _safe_load_metadata(row["metadata_json"])
             if meta.get("grief_referent_id") == referent_id:
+                return True
+        return False
+
+    def arc_close_grief_exists(self, arc_id: str) -> bool:
+        """True if the close of this arc was already grieved, so a close that is tried again does not grieve twice (#953)."""
+        for row in self._conn.execute("SELECT metadata_json FROM memories WHERE memory_type = 'grief_event'"):
+            meta = _safe_load_metadata(row["metadata_json"])
+            if meta.get("grief_subtype") == "arc_close" and meta.get("grief_referent_id") == arc_id:
                 return True
         return False
 

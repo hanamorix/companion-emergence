@@ -135,6 +135,62 @@ def resolve_nell_path(explicit: str | None = None) -> Path:
     )
 
 
+def unstable_nell_path_reason(nell_path: str | Path) -> str | None:
+    """Return why a unit's ``ExecStart`` path is not stable enough (#411).
+
+    An AppImage runs from a mount (``.mount_*``) or, without FUSE, an extracted folder
+    (``appimage_extracted_*``); both disappear when the app closes. ``APPDIR`` covers a mount with any
+    other name. The path is resolved first, as the unit holds the resolved one.
+    """
+    resolved = Path(nell_path).expanduser().resolve()
+    temporary = any(part.startswith((".mount_", "appimage_extracted_")) for part in resolved.parts)
+    appdir = os.environ.get("APPDIR", "")
+    # The AppImage runtime sets both; APPDIR alone is some other tool's variable.
+    if not temporary and os.environ.get("APPIMAGE") and Path(appdir).is_absolute():
+        root = Path(appdir).resolve()
+        temporary = root != Path(root.anchor) and resolved.is_relative_to(root)
+    if not temporary:
+        return None
+    return f"{resolved} is in an AppImage's temporary folder, which disappears when the app closes"
+
+
+def _refusal(persona: str, reason: str) -> str:
+    """The install refusal. A unit installed earlier that points into a temporary folder is the one case
+    where the app cannot start the brain itself (#411): it starts an installed service only through systemd."""
+    paths = paths_for_persona(persona)
+    try:
+        text = paths.unit_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    broken = any(
+        unstable_nell_path_reason(line.split('"')[1]) is not None
+        for line in text.splitlines()
+        if line.startswith('ExecStart="')
+    )
+    message = (
+        f"{reason}, so the systemd service was not installed. "
+        "On Debian or Ubuntu, install the .deb package to run the brain as a background service; "
+        "elsewhere there is no tested background service from the AppImage yet"
+    )
+    if not paths.unit_path.exists():
+        return f"{message}; with the AppImage, the app starts the brain itself when you open it"
+    if not broken:
+        return f"{message}. The installed service was left as it was"
+    return (
+        f"{message}. The service installed earlier also points into a temporary folder, and while it is "
+        "installed the app may not be able to start the brain. Remove it with: "
+        f"systemctl --user disable --now {paths.unit_name}; "
+        f'rm "{paths.unit_path}"; systemctl --user daemon-reload'
+    )
+
+
+def refuse_unstable_nell_path(persona: str, nell_path: str | Path) -> None:
+    """Raise the install refusal (#411) for a ``nell`` whose path will not last. ``--dry-run`` calls this too."""
+    reason = unstable_nell_path_reason(nell_path)
+    if reason is not None:
+        raise SystemdConfigError(_refusal(persona, reason))
+
+
 def build_systemd_unit_text(
     *,
     persona: str,
@@ -293,6 +349,8 @@ def install_service(
     """
     from brain.service import lifecycle
 
+    # #411: refuse before anything is stopped, cleared or written, so an installed unit stays as it was.
+    refuse_unstable_nell_path(persona, nell_path)
     lifecycle.before_install(persona)
     unit_path = write_systemd_unit(
         persona=persona,
@@ -321,14 +379,25 @@ def start_service(*, persona: str) -> subprocess.CompletedProcess[str]:
     return run_systemctl(["start", service_unit_name(persona)])
 
 
-def uninstall_service(*, persona: str, keep_unit: bool = False) -> Path:
+def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     """Disable + stop the unit, remove its file unless requested."""
     paths = paths_for_persona(persona)
-    # ``disable --now`` covers stop + disable in one call. Ignore
-    # failure here so a half-broken state can still be cleaned up.
-    run_systemctl(["disable", "--now", paths.unit_name])
+    # ``disable --now`` covers stop + disable in one call. A failure does not
+    # stop the removal, so a half-broken state can still be cleaned up.
+    disabled = run_systemctl(["disable", "--now", paths.unit_name])
+    if disabled.returncode != 0 and paths.unit_path.exists():
+        # #924: e.g. no user bus (su, some SSH logins). The service may still be running.
+        if keep_config:  # then the service itself has not changed; `nell service uninstall` says if it stopped the brain
+            raise SystemdCommandError(_format_systemctl_error("disable --now", disabled))
+        logger.warning(
+            "systemctl could not stop or disable %s (%s); if it is still running, stop it with: "
+            "systemctl --user stop %s",
+            paths.unit_name,
+            disabled.stderr.strip(),
+            paths.unit_name,
+        )
 
-    if not keep_unit and paths.unit_path.exists():
+    if not keep_config and paths.unit_path.exists():
         paths.unit_path.unlink()
         # daemon-reload to make systemd notice the file is gone.
         run_systemctl(["daemon-reload"])
@@ -406,6 +475,14 @@ def doctor_checks(
     try:
         resolved_nell = resolve_nell_path(nell_path)
         checks.append(DoctorCheck("nell_path", True, str(resolved_nell)))
+        reason = unstable_nell_path_reason(resolved_nell)
+        detail = (
+            f"{reason}; on Debian or Ubuntu, install the .deb package; elsewhere there is no tested background "
+            "service from the AppImage yet"
+            if reason
+            else "systemd executable path is stable"
+        )
+        checks.append(DoctorCheck("nell_path_stable", reason is None, detail))
     except SystemdConfigError as exc:
         checks.append(DoctorCheck("nell_path", False, str(exc)))
 

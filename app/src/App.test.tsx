@@ -6,7 +6,7 @@
 //   4. no selection, ≥2 personas → picker shown
 
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 
 // ── Heavy Tauri / Tauri-window deps ──────────────────────────────────────────
@@ -99,7 +99,13 @@ vi.mock("./components/NellAvatar", () => ({
 }));
 
 vi.mock("./components/ChatPanel", () => ({
-  ChatPanel: () => <div data-testid="chat-panel" />,
+  ChatPanel: ({ uploadMaxBytes, waitingVoiceEdits }: { uploadMaxBytes?: number | null; waitingVoiceEdits?: unknown }) => (
+    <div
+      data-testid="chat-panel"
+      data-upload-max={String(uploadMaxBytes)}
+      data-voice-edits={JSON.stringify(waitingVoiceEdits)}
+    />
+  ),
 }));
 
 vi.mock("./components/LeftPanel", () => ({
@@ -360,6 +366,56 @@ describe("App tunables notice (#462)", () => {
 
     await waitFor(() => expect(fetchPersonaState).toHaveBeenCalled());
     expect(screen.queryByTestId("tunables-notice")).toBeNull();
+  });
+});
+
+describe("App upload cap (#560)", () => {
+  const stateWith = (extra: Partial<PersonaState> = {}): PersonaState => ({
+    persona: "nell",
+    emotions: {},
+    body: null,
+    interior: { dream: null, research: null, heartbeat: null, reflex: null },
+    soul_highlight: null,
+    connection: { provider: "claude-cli", model: null, last_heartbeat_at: null },
+    mode: "live",
+    ...extra,
+  });
+
+  beforeEach(() => {
+    readAppConfig.mockReset().mockResolvedValue(baseConfig("nell"));
+    ensureBridgeRunning.mockReset().mockResolvedValue(undefined);
+    ensureBridgeCurrent.mockReset().mockResolvedValue("ok");
+    brainLoginStatus.mockReset().mockResolvedValue({ authorized: true });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("gives the chat panel the cap of the latest poll, and none for a bridge that sends none", async () => {
+    fetchPersonaState.mockReset().mockResolvedValue(stateWith({ upload_max_bytes: 1500 }));
+    render(<App />);
+    const panel = await screen.findByTestId("chat-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-upload-max", "1500"));
+
+    // The setting was changed (or the bridge restarted with a new one): the poll that already runs carries it.
+    fetchPersonaState.mockResolvedValue(stateWith({ upload_max_bytes: 900 }));
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    await waitFor(() => expect(panel).toHaveAttribute("data-upload-max", "900"));
+
+    fetchPersonaState.mockResolvedValue(stateWith());
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    await waitFor(() => expect(panel).toHaveAttribute("data-upload-max", "undefined"));
+  });
+
+  it("gives the chat panel the voice edits waiting for an answer (#925)", async () => {
+    const edit = { audit_id: "a", body: "why", diff: null, old_text: "old", new_text: "new", cannot_apply: null };
+    fetchPersonaState.mockReset().mockResolvedValue(stateWith({ voice_edits_waiting: [edit] }));
+    render(<App />);
+    const panel = await screen.findByTestId("chat-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-voice-edits", JSON.stringify([edit])));
   });
 });
 

@@ -77,15 +77,20 @@ def split_into_runs(stamps: list[datetime]) -> list[list[datetime]]:
     return runs
 
 
-def compute_active_session_hours(persona_dir: Path, *, now: datetime) -> float:
+def compute_active_session_hours(
+    persona_dir: Path, *, now: datetime, idle_minutes: float = _IDLE_THRESHOLD_MINUTES
+) -> float:
     """How long the *current continuous* chat session has been live, in hours.
 
     For each active conversation buffer in
     ``<persona_dir>/active_conversations/*.jsonl``:
 
-    - If the last turn was more than ``_IDLE_THRESHOLD_MINUTES`` (5 min) ago,
-      the session isn't currently live — the buffer contributes 0.0 (stale /
-      orphan guard).
+    - If the last turn was ``idle_minutes`` ago or more, the session isn't
+      currently live — the buffer contributes 0.0 (stale / orphan guard). The
+      default (5 min) answers "is a chat going on right now?". The body-state
+      tool passes ``_SESSION_GAP_MINUTES`` (#959): the last saved turn is older
+      than 5 minutes in a reply that takes longer, or when saving the person's
+      message failed, and the session is not over then.
     - Otherwise the session started at the head of the *latest contiguous run*
       of turns: walking back from the most recent turn, the run ends at the
       first gap >= ``_SESSION_GAP_MINUTES`` (30 min). A buffer that spans an
@@ -108,9 +113,9 @@ def compute_active_session_hours(persona_dir: Path, *, now: datetime) -> float:
             if not stamps:
                 continue
 
-            # Liveness gate: no activity in the last 5 min → not currently live.
+            # Liveness gate: no activity in the last `idle_minutes` → not currently live.
             last_ts = stamps[-1]
-            if (now - last_ts).total_seconds() / 60.0 >= _IDLE_THRESHOLD_MINUTES:
+            if (now - last_ts).total_seconds() / 60.0 >= idle_minutes:
                 continue
 
             # Session start = head of the latest contiguous run.

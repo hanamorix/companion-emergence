@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import json
 from datetime import UTC, datetime, timedelta
@@ -60,3 +61,12 @@ def test_the_independent_count_does_not_use_the_parser_under_test(tmp_path, monk
     _write(tmp_path, "emotion_growth.log.jsonl", [{"timestamp": "2026-09-01T08:00:00Z", "type": "emotion_added", "name": "x"}])
     monkeypatch.setattr(mod, "_parse_ts", lambda _t: None)
     assert mod.independent_counts(tmp_path)["growth"] == 1
+
+
+def test_the_independent_count_reads_the_year_archives_like_felt_time(tmp_path):
+    """#954: felt time reads a year the rotation has archived, so the cross-check does too."""
+    row = {"ts": "2026-12-31T23:58:00+00:00", "crystallization_id": "c", "dry_run": False, "candidate_text": "t"}
+    (tmp_path / "soul_audit.2026.jsonl.gz").write_bytes(gzip.compress((json.dumps(row) + "\n").encode()))
+    _write(tmp_path, "soul_audit.jsonl", [{**row, "ts": "2027-01-02T08:00:00+00:00"}])
+    out = _load().report(tmp_path, now=datetime(2027, 1, 3, tzinfo=UTC))
+    assert (out["rows_via_felt_time"]["soul"], out["rows_independent_count"]["soul"]) == (2, 2)

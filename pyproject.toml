@@ -92,6 +92,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["brain"]
 
+# hatch_build.py stamps every wheel with the commit it was built from (#594).
+[tool.hatch.build.targets.wheel.hooks.custom]
+
 [tool.hatch.build.targets.sdist]
 include = [
     "/brain",

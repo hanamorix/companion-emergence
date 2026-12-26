@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
+import re
+
+import pytest
+
 from brain.tools import NELL_TOOL_NAMES
 from brain.tools.schemas import LOVE_TYPES, SCHEMAS
 
@@ -144,13 +149,14 @@ def test_build_schemas_does_not_mutate_original_schemas() -> None:
 
 
 def test_build_schemas_with_nell_is_identical_to_schemas() -> None:
-    """build_schemas('Nell') must be a semantically equivalent copy of SCHEMAS."""
+    """build_schemas('Nell') must be SCHEMAS with only the placeholders filled."""
     from brain.tools.naming import fill_tool_prefix
-    from brain.tools.schemas import SCHEMAS, build_schemas
+    from brain.tools.schemas import COMPANION_NAME_SLOT, SCHEMAS, build_schemas
 
     built = build_schemas("Nell")
     for name in SCHEMAS:
-        assert built[name]["description"] == fill_tool_prefix(SCHEMAS[name]["description"], ""), (
+        raw = SCHEMAS[name]["description"].replace(COMPANION_NAME_SLOT, "Nell")
+        assert built[name]["description"] == fill_tool_prefix(raw, ""), (
             f"build_schemas('Nell') description differs for '{name}'"
         )
 
@@ -165,6 +171,44 @@ def test_build_tools_list_uses_companion_name() -> None:
         assert "Nell" not in desc, (
             f"Tool {tool['function']['name']!r} still contains 'Nell': {desc!r}"
         )
+
+
+def _strings(node: object) -> list[str]:
+    """Every string in a schema, at any depth."""
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, dict):
+        node = list(node.values())
+    return [s for item in node for s in _strings(item)] if isinstance(node, list) else []
+
+
+def test_raw_schemas_name_the_companion_only_by_the_placeholder() -> None:
+    """#135: the source strings carry COMPANION_NAME_SLOT, never a persona's name."""
+    from brain.tools.schemas import COMPANION_NAME_SLOT
+
+    raw = _strings(SCHEMAS)
+    assert any(COMPANION_NAME_SLOT in text for text in raw)
+    assert [text for text in raw if "Nell" in text] == []
+
+
+@pytest.mark.no_base_failure(reason="guard: the old code rendered no unfilled slot either; it catches a misspelled or skipped one")
+@pytest.mark.parametrize("tool_prefix", ["", "mcp__brain-tools__"])
+def test_no_rendered_schema_keeps_an_unfilled_placeholder(tool_prefix: str) -> None:
+    """#135: walked at every depth, so a slot in a nested description build_schemas skips is caught, and so is a
+    misspelled one."""
+    from brain.tools.schemas import build_schemas
+
+    rendered = _strings(build_schemas("Mara", tool_prefix=tool_prefix))
+    assert [text for text in rendered if re.search(r"\{\w+\}", text)] == []
+
+
+def test_tool_loop_composers_have_no_default_companion_name() -> None:
+    """#135: a caller that has no name must fail, not speak of another persona."""
+    from brain.chat.tool_loop import build_tools_list, run_tool_loop
+
+    for composer in (build_tools_list, run_tool_loop):
+        default = inspect.signature(composer).parameters["companion_name"].default
+        assert default is inspect.Parameter.empty, f"{composer.__name__} gained a default"
 
 
 # The owner-ratified wording for #371 (decisions.md rulings 1-2), pinned EXACTLY. This text is in the cached
