@@ -18,7 +18,7 @@ from brain.bridge.provider import FakeProvider
 from brain.engines.consolidation import Decision, run_consolidation
 from brain.engines.dream import DreamEngine
 from brain.engines.heartbeat import HeartbeatEngine
-from brain.memory import embeddings, links
+from brain.memory import embedding_matrix, embeddings, links
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
@@ -111,6 +111,24 @@ def test_a_new_memory_is_linked_to_the_three_most_like_it(persona: _Persona) -> 
     [saved] = persona.saves("a b c d e")
     assert persona.links(saved) == dict.fromkeys(near, 0.5) and persona.links(far) == {}
     assert {persona.store.get(m, bump=False).recall_count for m in [far, *near, saved]} == {0}, "looking is not recalling"
+
+
+def test_a_batch_builds_the_matrix_once_and_a_call_that_fails_does_not_cost_the_links(
+    persona: _Persona, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each save makes the kept matrix stale, and building it copies every vector she has."""
+    near = persona.holds("a b c d")
+    builds: list[int] = []
+    monkeypatch.setattr(embedding_matrix, "_stack_hook", lambda: builds.append(1))
+
+    def judge(candidate: Memory, _context: Any) -> Decision:
+        if candidate.content == "a b c h":
+            raise OSError("the call failed")  # ends the run, after three were saved
+        return Decision("new")
+
+    saved = persona.saves("a b c e", "a b c f", "a b c g", "a b c h", classifier=judge)
+    assert len(saved) == 3 and all(near in persona.links(new) for new in saved)
+    assert len(builds) == 1
 
 
 def test_a_correction_keeps_its_strong_link(persona: _Persona) -> None:

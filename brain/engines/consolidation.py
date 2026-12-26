@@ -448,6 +448,13 @@ def _run_locked(
             if _settle_failed_item(store, pending, persona_dir, claim, entry, cand, "pass2", exc, result, target):
                 break
     claim.close()
+    # Once for the whole batch, at the end: each save makes the kept vector matrix stale, and with many memories building it is
+    # the expensive part. A process killed before this point leaves the batch saved, without links by meaning.
+    for new_id in result.committed_ids if hebbian is not None else []:
+        try:
+            links.link(store, hebbian, new_id, links.most_alike(store, hebbian, new_id))
+        except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted tick
+            logger.warning("consolidation gate: no links by meaning for id=%s", new_id, exc_info=True)
     return result
 
 
@@ -1238,12 +1245,7 @@ def _dispatch(
         )
     if verdict in ("correction", "continuation") and decision.target_id and hebbian is not None:
         hebbian.set_edge_weight(cand.id, decision.target_id, ASSOC_WEIGHT)
-    if hebbian is not None:
-        try:
-            links.link(store, hebbian, cand.id,links.most_alike(store, hebbian, cand.id))
-        except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted drain
-            logger.warning("consolidation._dispatch: no links by meaning for promoted id=%s", cand.id, exc_info=True)
-    # Last, after the row, its embedding and its edges: a promoted row without feelings is tagged (the row holds what `cand` holds).
+    # Last, after the row, its embedding and its edge: a promoted row without feelings is tagged (the row holds what `cand` holds).
     _tag_feelingless_soft(store, emotion_tagger, cand.id, "promote", cand)
 
     if verdict == "correction":
