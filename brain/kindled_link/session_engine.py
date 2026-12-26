@@ -15,7 +15,7 @@ from brain.kindled_link import relationship
 from brain.kindled_link.gate import OutboundPayload
 from brain.kindled_link.peer_prompt import build_peer_prompt
 from brain.kindled_link.privacy_gate import PrivacyGate
-from brain.utils.time import lenient_utc
+from brain.utils.time import lenient_utc, within_cooldown
 
 log = logging.getLogger(__name__)
 
@@ -63,14 +63,8 @@ class SessionEngine:
         sess = self._store.get_session(peer_id, session_id)
         if sess is None:
             return False
-        last = sess.get("last_outbound_at")
-        if last is None:
-            return True
-        last_dt = lenient_utc(last)
-        if last_dt is None:  # an unusable stamp cannot hold a send back: due now (as kindled_link/cadence.py does, #485)
-            return True
-        elapsed = (lenient_utc(now) - last_dt).total_seconds()
-        return elapsed >= dev_constants.KINDLED_LINK_MIN_OUTBOUND_GAP_SECONDS
+        gap_hours = dev_constants.KINDLED_LINK_MIN_OUTBOUND_GAP_SECONDS / 3600.0
+        return not within_cooldown(sess.get("last_outbound_at"), now, gap_hours)
 
     def under_session_cap(self, peer_id: str, session_id: str) -> bool:
         sess = self._store.get_session(peer_id, session_id)
@@ -98,7 +92,9 @@ class SessionEngine:
         # cooldown: every ended session must be past its cooldown. Use the store's
         # MAX(cooldown_until) helper (not a raw conn reach-in) so a later-ended
         # session with an earlier cooldown can't hide a still-cooling one.
-        cooldown_dt = lenient_utc(self._store.latest_cooldown_until(peer_id))
+        # An end two cooldowns away was written while the clock ran ahead: it holds nobody back and hides no real one (#1002).
+        possible = lenient_utc(now) + 2 * timedelta(hours=dev_constants.KINDLED_LINK_SESSION_COOLDOWN_HOURS)
+        cooldown_dt = lenient_utc(self._store.latest_cooldown_until(peer_id, before=possible))
         if cooldown_dt is not None and lenient_utc(now) < cooldown_dt:  # an unusable stamp holds nobody back (#485)
             return False
         return True

@@ -501,15 +501,17 @@ class KindledLinkStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def latest_cooldown_until(self, peer_id: str) -> str | None:
+    def latest_cooldown_until(self, peer_id: str, *, before: datetime | None = None) -> str | None:
         """The latest cooldown expiry (ISO string) across ALL ended sessions for
         a peer, or None if none is set. Uses MAX so a session that ended later
         but with an earlier cooldown cannot hide a still-cooling earlier-ended
-        session (ISO-8601 UTC strings sort chronologically)."""
+        session (ISO-8601 UTC strings sort chronologically). With ``before`` (UTC),
+        only expiries earlier than that count."""
         row = self._conn.execute(
             "SELECT MAX(cooldown_until) AS cu FROM sessions "
-            "WHERE peer_id = ? AND state = 'ended' AND cooldown_until IS NOT NULL",
-            (peer_id,),
+            "WHERE peer_id = ? AND state = 'ended' AND cooldown_until IS NOT NULL "
+            "AND (? IS NULL OR cooldown_until < ?)",
+            (peer_id, *[before and before.isoformat()] * 2),
         ).fetchone()
         return row["cu"] if row and row["cu"] else None
 

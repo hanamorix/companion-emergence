@@ -279,7 +279,8 @@ def is_channel_in_cooldown(gap, channel: str, *, now: datetime | None = None) ->
         return False
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=UTC)
-    return now < expiry
+    # An end two cooldowns away was written while the clock ran ahead, and holds nothing back (#1002).
+    return now < expiry < now + 2 * timedelta(hours=_TICK_HOURS * _RECONCILE_COOLDOWN_TICKS)
 
 
 def _write_self_authored_delta(persona_dir: Path, channel: str, delta: float) -> HookOutcome:
