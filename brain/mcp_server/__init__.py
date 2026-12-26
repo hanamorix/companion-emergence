@@ -15,9 +15,15 @@ Spec: the 2026-04-27 MCP-config-path design, never committed and lost (#797).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sys
+from collections.abc import AsyncIterator
+from contextlib import suppress
+from io import TextIOWrapper
 from pathlib import Path
 
+import anyio
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
@@ -40,6 +46,16 @@ def run_server(persona_dir: Path, *, tool_prefix: str = "") -> None:
     asyncio.run(_run(persona_dir, tool_prefix))
 
 
+async def _readable_lines() -> AsyncIterator[str]:
+    """The messages on stdin, read as ``stdio_server`` reads them, with "?" for half an emoji in a text (#1016): the library
+    drops a message that holds one, and the call in it would never be answered."""
+    async for line in anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")):
+        if "\\ud" in line.lower():  # an escaped half, or a whole emoji escaped as its two halves
+            with suppress(ValueError, RecursionError):  # not JSON: the library answers for it
+                line = json.dumps(json.loads(line), ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
+        yield line
+
+
 async def _run(persona_dir: Path, tool_prefix: str = "") -> None:
     _load_vocabulary(persona_dir)
     server = Server("brain-tools")
@@ -49,7 +65,7 @@ async def _run(persona_dir: Path, tool_prefix: str = "") -> None:
         register_tools(
             server, persona_dir=persona_dir, store=store, hebbian=hebbian, tool_prefix=tool_prefix
         )
-        async with stdio_server() as (read_stream, write_stream):
+        async with stdio_server(stdin=_readable_lines()) as (read_stream, write_stream):
             await server.run(
                 read_stream,
                 write_stream,
