@@ -715,7 +715,7 @@ class HeartbeatEngine:
         """Apply proportional Hebbian decay + GC. Returns edges pruned.
 
         One gap counts for seven days at most (#1025, the owner's choice). In full, a hundred days with the app closed, or one
-        tick under a clock that was wrong, would take every link."""
+        tick under a clock that was wrong, would take every link of 1 or less."""
         if dry_run:
             return 0
         elapsed_hours = min(elapsed_seconds / 3600.0, 7 * 24.0)

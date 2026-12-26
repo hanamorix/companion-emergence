@@ -513,8 +513,8 @@ def test_second_tick_leaves_stored_emotions_as_written(live_engine: HeartbeatEng
     ],
 )
 def test_one_gap_fades_the_links_by_a_week_at_most(live_engine: HeartbeatEngine, days_away: int, left: float) -> None:
-    """#1025: links lose 0.01 a day and are 1 at most, so a hundred days with the app closed, or one tick under a clock
-    that was wrong, took every one of them. The owner chose the limit: one gap counts for seven days at most."""
+    """#1025: links lose 0.01 a day, so a hundred days with the app closed, or one tick under a clock that was wrong,
+    took every one of 1 or less. The owner chose the limit: one gap counts for seven days at most."""
     live_engine.hebbian.strengthen("a", "b", delta=0.89)
     HeartbeatConfig(dream_every_hours=99999, emit_memory="never").save(live_engine.config_path)
     live_engine.run_tick(trigger="open")  # init
