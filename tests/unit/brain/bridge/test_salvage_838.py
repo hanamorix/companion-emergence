@@ -2661,9 +2661,22 @@ def test_what_only_an_unused_copy_holds_is_offered_and_added_back(
     assert {names[b] if names[a] == "old" else names[a] for a, b in edges} == links
 
 
-@pytest.mark.parametrize("copies", ["nothing-new", "damaged", "unreadable"])
+@pytest.mark.parametrize("copies", ["nothing-new", "damaged", "unreadable", "damaged-and-the-swap-fails"])
 def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, starts, _no_real_stop, monkeypatch, copies):
     _older_pair_beside_a_copy(persona)
+    waits: list = []
+    if copies == "damaged-and-the-swap-fails":  # FOUND-LATER row 28: the row is written once, not at every attempt
+        copies = "damaged"
+        swap, failed = db_repair._swap, []
+
+        def fails_twice(*args, **kwargs):
+            if len(failed) < 2:
+                failed.append(True)
+                raise OSError(errno.EIO, "the disk")
+            swap(*args, **kwargs)
+
+        monkeypatch.setattr(db_repair, "_swap", fails_twice)
+        waits = [lambda: None] * 4
     if copies == "nothing-new":  # no copy of the memories, and the copy of the links holds none
         (persona / "memories.db.bak1").unlink()
         _run(persona / "hebbian.db.bak1", "DELETE FROM hebbian_edges")
@@ -2680,7 +2693,7 @@ def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, star
 
         monkeypatch.setattr(db_repair, "copy_holds_its_table", fails)
 
-    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1)))
+    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1), *waits))
 
     assert _note(persona) is None and starts == ["bob"] and not _offers(persona)
     assert len(_kept(persona, "memories.db")) == 1, "the swap's own folder alone"
