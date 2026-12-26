@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from brain.health.json_io import write_jsonl
@@ -35,6 +36,19 @@ def test_an_archived_conversation_with_what_is_left_of_it(tmp_path: Path) -> Non
     _active(tmp_path, "s", _row("assistant", "four", 4), _row("assistant", "five", 5))
     _active(tmp_path, "t", _row("user", "older too", 0, day=12))
     assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["one", "two", "three", "four", "five"]
+
+
+def test_an_archived_conversation_that_goes_on_under_a_wrong_clock(tmp_path: Path) -> None:
+    """Its last real message counts, although one from the future comes after it (#1025); with none, the one from the future."""
+    folder = tmp_path / "archived_conversations"
+    folder.mkdir()
+    ahead = {"speaker": "user", "text": "ahead", "ts": "2100-01-01T00:00:00+00:00"}
+    write_jsonl(folder / "s.jsonl", [ahead])
+    os.utime(folder / "s.jsonl", (4_102_444_800, 4_102_444_800))  # the same wrong clock dated the file: the first day of 2100
+    assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["ahead"]
+    write_jsonl(folder / "s.jsonl", [_row("user", "real", 1), ahead])
+    write_jsonl(folder / "other.jsonl", [_row("user", "older", 0)])
+    assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["real", "ahead"]
 
 
 def test_only_usable_messages(tmp_path: Path) -> None:

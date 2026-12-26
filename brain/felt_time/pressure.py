@@ -99,6 +99,7 @@ def apply_horizon_tick(
                 elif too_far_ahead(start, now):
                     # Begun while the clock ran ahead: it would stay open until that date (#1025). It begins again now;
                     # what was counted since then covers no known length of time, so it isn't kept as a finished period.
+                    # A clock that is behind now looks the same from here, and costs the counts of the running period.
                     bucket = HorizonBucket(prev_counters=bucket.prev_counters, period_start_ts=now_ts)
             except ValueError:
                 warnings.warn(

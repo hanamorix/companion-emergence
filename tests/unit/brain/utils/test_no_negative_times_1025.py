@@ -142,3 +142,17 @@ def test_a_message_from_the_future_is_not_the_users_last(tmp_path: Path, folder:
     assert last_user_turn_ts(tmp_path) == real
     assert days_since_human(NOW, persona_dir=tmp_path) == pytest.approx(4.0)
     assert compute_user_presence(tmp_path, _now=NOW).silence_days == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("folder", ["active_conversations", "archived_conversations"])
+def test_a_real_message_before_the_one_from_the_future_in_the_same_conversation_counts(tmp_path: Path, folder: str) -> None:
+    _user_turn(tmp_path, f"{folder}/s1.jsonl", NOW - timedelta(days=4))
+    _user_turn(tmp_path, f"{folder}/s1.jsonl", NOW + YEAR)
+    assert days_since_human(NOW, persona_dir=tmp_path) == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("folder", ["active_conversations", "archived_conversations"])
+def test_a_user_who_only_wrote_under_the_wrong_clock_did_write(tmp_path: Path, folder: str) -> None:
+    """Not 999 days, which means never: the companion would be told she was left alone, and start to act on it."""
+    _user_turn(tmp_path, f"{folder}/s1.jsonl", NOW + YEAR)
+    assert days_since_human(NOW, persona_dir=tmp_path) == 0.0
