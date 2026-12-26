@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from brain.body.energy import EnergyCarry, EnergyInputs, advance_energy
-from brain.felt_time.anchors import _parse_ts, extract_all_with_meta, scan_since
+from brain.felt_time.anchors import _parse_past_ts, _parse_ts, extract_all_with_meta, scan_since
 from brain.felt_time.lived_age import _MIGRATION_SEED_RATE, IntensityDrivers, advance
 from brain.felt_time.pressure import TickInput, apply_horizon_tick, apply_tick
 from brain.felt_time.state import (
@@ -84,7 +84,7 @@ def _strip_dream_prefix(text: str) -> str:
     return text[len(_DREAM_PREFIX) :] if text.startswith(_DREAM_PREFIX) else text
 
 
-def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
+def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None, now: datetime) -> str:
     """The label for the newest dream row, or "" (#676 D5, D6, D20, D26). Never raises.
 
     First daemon_state.json's last_dream summary, when that record is at or after the row:
@@ -100,7 +100,7 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
         ).data
         last = raw.get("last_dream") if isinstance(raw, dict) else None
         if isinstance(last, dict) and isinstance(last.get("summary"), str):
-            last_t = _parse_ts(last.get("timestamp"))
+            last_t = _parse_past_ts(last.get("timestamp"), now)  # a dream from the future is not this row's (#1025)
             if last_t is not None and row_t is not None and last_t >= row_t:
                 return _strip_dream_prefix(last["summary"])
     except Exception:  # noqa: BLE001 - a bad record falls through to the memory lookup
@@ -193,16 +193,18 @@ class FeltTime:
         # time; all_anchors is sorted, later rows last on a tie) replaces the stored anchor
         # when it is newer, or when none is stored or the stored ts no longer parses. No
         # marker: re-running changes nothing, so older history fills each type once and a
-        # row stamped before the last tick but read only now is still taken.
+        # row stamped before the last tick but read only now is still taken. A row or a stored
+        # anchor saved while the clock ran ahead doesn't count (#1025).
+        now = datetime.fromisoformat(ctx.now_iso)
         anchors = dict(self._state.anchors)
         newest: dict[str, Anchor] = {}
-        for a in all_anchors:
-            if a.type in _MOMENT_TYPES:
+        for a in reversed(all_anchors):
+            if a.type in _MOMENT_TYPES and a.type not in newest and _parse_past_ts(a.ts, now) is not None:
                 newest[a.type] = a
         taken: list[Anchor] = []
         for type_, row in newest.items():
             stored = anchors.get(type_)
-            stored_t = _parse_ts(stored.ts) if stored is not None else None
+            stored_t = _parse_past_ts(stored.ts, now) if stored is not None else None
             row_t = _parse_ts(row.ts)
             if row_t is not None and (stored_t is None or row_t > stored_t):
                 anchors[type_] = row
@@ -221,7 +223,7 @@ class FeltTime:
             and stored_dream.label == ""
             and (stored_dream.source_ref, stored_dream.ts) == (dream_row.source_ref, dream_row.ts)
         ):
-            label = _dream_label(self.persona_dir, dream_row, _meta.dream_ids.get(dream_row.source_ref))
+            label = _dream_label(self.persona_dir, dream_row, _meta.dream_ids.get(dream_row.source_ref), now)
             if label:
                 anchors["dream"] = replace(stored_dream, label=label)
 

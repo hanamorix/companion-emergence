@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.felt_time import FeltTime
-from brain.felt_time.anchors import _parse_ts
+from brain.felt_time.anchors import _parse_past_ts
 from brain.felt_time.state import ANCHOR_TYPES
 
 
@@ -23,9 +23,9 @@ def _serialise_state(state) -> dict[str, Any]:
     anchors = {}
     for k, a in state.anchors.items():
         # Parsed as UTC (#676 D10); a stored anchor whose ts no longer parses is omitted, as
-        # the prompt block skips it, rather than failing the whole tool. The next tick
-        # replaces it (D22).
-        anchor_dt = _parse_ts(a.ts)
+        # the prompt block skips it, rather than failing the whole tool; one from the future
+        # is omitted too (#1025). The next tick replaces it (D22).
+        anchor_dt = _parse_past_ts(a.ts, now)
         if anchor_dt is None:
             continue
         anchors[k] = {

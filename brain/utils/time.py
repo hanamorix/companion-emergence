@@ -116,6 +116,15 @@ def within_cooldown(last: object, now: object, hours: float) -> bool:
     return then is not None and current is not None and abs((current - then).total_seconds()) < hours * 3600.0
 
 
+def too_far_ahead(then: datetime, now: datetime) -> bool:
+    """Whether the aware time ``then`` was saved while the computer's clock ran ahead: more than 48 hours after ``now`` (#1025).
+
+    For a reader that looks for the newest of several times, where one from the future would win until its date has passed.
+    A time less far ahead may come from a clock that was set back a little, and still counts.
+    """
+    return then - now > timedelta(hours=48)
+
+
 def to_local(dt: datetime) -> datetime:
     """Convert a datetime to local wall-clock time, for anything shown to the
     companion as an absolute "when did/does this happen" reading (issue #217).

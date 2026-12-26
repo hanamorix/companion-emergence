@@ -30,7 +30,7 @@ def days_since_human(
     """
     from brain.ingest.buffer import last_user_turn_ts
 
-    last_turn = last_user_turn_ts(persona_dir)
+    last_turn = last_user_turn_ts(persona_dir, now=now)
     if last_turn is None:
         return 999.0
     return max(0.0, (now - last_turn).total_seconds() / 86400.0)  # a clock that ran ahead leaves a turn in the future (#1025)

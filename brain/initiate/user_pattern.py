@@ -627,7 +627,7 @@ def compute_user_presence(persona_dir: Path, *, _now: datetime | None = None) ->
         # Imported here, not at the top: brain.ingest pulls the ingest pipeline and the provider stack.
         from brain.ingest.buffer import last_user_turn_ts
 
-        last_user_turn = last_user_turn_ts(persona_dir)
+        last_user_turn = last_user_turn_ts(persona_dir, now=now)
         if last_user_turn is None:
             silence_days = 0.0
         else:
