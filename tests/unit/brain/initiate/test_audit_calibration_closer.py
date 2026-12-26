@@ -243,20 +243,17 @@ def test_a_reply_after_the_message_was_closed_counts_as_a_reply(tmp_path: Path, 
 
 
 def test_read_recent_calibration_rows_gives_one_row_per_message(tmp_path: Path, tick: Tick) -> None:
-    """The number of rows asked for counts messages, and the one answered last is the newest."""
-    first = _emit(tmp_path, "d1")
-    tick((1, "promote"))
-    _answer(tmp_path, "unanswered", _NOW + timedelta(hours=1))
-    second = _emit(tmp_path, "d2")
-    tick((1, "filter"), at=_NOW + timedelta(hours=2))
-    tick(at=_NOW + timedelta(hours=51))
-    (row,) = read_recent_audit(tmp_path, window_hours=72, now=_NOW + timedelta(hours=52))
-    update_audit_state(
-        tmp_path, audit_id=row.audit_id, new_state="replied_explicit", at=(_NOW + timedelta(hours=52)).isoformat()
-    )
-    tick(at=_NOW + timedelta(hours=53))
+    """The number of rows asked for counts messages, so one closed twice does not push out the one before it."""
+    held = _emit(tmp_path, "d1")
+    tick((1, "filter"))
+    sent = _emit(tmp_path, "d2", _NOW + timedelta(hours=49))
+    tick((1, "promote"), at=_NOW + timedelta(hours=49))
+    for hours, state in ((50, "unanswered"), (51, "replied_explicit")):
+        _answer(tmp_path, state, _NOW + timedelta(hours=hours))
+        tick(at=_NOW + timedelta(hours=hours))
     for limit in (2, 3):
-        assert [r.candidate_id for r in read_recent_calibration_rows(tmp_path, limit=limit)] == [first, second]
+        rows = [(r.candidate_id, r.promoted_to_state) for r in read_recent_calibration_rows(tmp_path, limit=limit)]
+        assert rows == [(sent, "replied_explicit"), (held, None)]
 
 
 @pytest.mark.parametrize("steps", [None, [None, "read", 5]], ids=["none", "no objects"])
