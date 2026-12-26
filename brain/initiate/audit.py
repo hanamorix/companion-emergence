@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -229,33 +230,12 @@ def read_recent_d_calls(
     for rec in iter_jsonl(path, recover=Recovery.RAISE):
         try:
             row = DCallRow.from_dict(rec)
-        except KeyError:
+            recent = datetime.fromisoformat(row.ts) >= cutoff
+        except (KeyError, TypeError, ValueError):  # a damaged row, or a time without a zone
             continue
-        try:
-            row_ts = datetime.fromisoformat(row.ts)
-        except ValueError:
-            continue
-        if row_ts >= cutoff:
+        if recent:
             yield row
 
-
-# Decision values that mark D-promoted rows.
-_D_PROMOTED_DECISIONS: frozenset[str] = frozenset(
-    {
-        "promoted_by_d",
-        "promoted_by_d_malformed_fallback",
-        "promoted_by_d_after_3_failures",
-    }
-)
-
-# Decision values that mark D-filtered rows (used by Pass 2 in T11).
-_D_FILTERED_DECISIONS: frozenset[str] = frozenset(
-    {
-        "filtered_pre_compose",
-        "filtered_pre_compose_low_confidence",
-        "filtered_d_budget",
-    }
-)
 
 # Delivery states that count as "terminal" for promoted candidates.
 _TERMINAL_STATES: frozenset[str] = frozenset(
@@ -273,141 +253,76 @@ def run_calibration_closer_tick(
     *,
     now: datetime | None = None,
 ) -> None:
-    """Walk recent audit rows, write d_calibration.jsonl rows for D
-    decisions that have reached terminal state.
+    """Write a d_calibration.jsonl row for each decision of the D gate whose outcome is known (#979).
 
-    Pass 1: promoted-by-D rows where delivery.current_state is in
-    _TERMINAL_STATES.
+    A promoted candidate closes when its message reaches one of _TERMINAL_STATES. A filtered one closes 48h after the
+    decision, noting whether the same impulse (source and source_id) came up again in that time.
 
-    Pass 2 (T11): filtered-by-D rows where 48h has elapsed since the
-    decision timestamp.
-
-    Idempotent: dedupes against existing calibration rows via candidate_id.
+    The decisions come from initiate_d_calls.jsonl. Idempotent: a candidate that has a row gets no second one.
     """
     from brain.initiate.adaptive import (
         CalibrationRow,
         append_calibration_row,
         read_recent_calibration_rows,
     )
-
-    now = now or datetime.now(UTC)
-
-    # Build dedupe set from existing calibration rows.
-    seen_ids = {r.candidate_id for r in read_recent_calibration_rows(persona_dir, limit=500)}
-
-    # Pass 1 — promoted-by-D rows that have reached terminal.
-    for audit_row in read_recent_audit(persona_dir, window_hours=24 * 90, now=now):
-        if audit_row.decision not in _D_PROMOTED_DECISIONS:
-            continue
-        if audit_row.candidate_id in seen_ids:
-            continue
-        delivery = audit_row.delivery or {}
-        current_state = delivery.get("current_state")
-        if current_state not in _TERMINAL_STATES:
-            continue
-        # Closure timestamp: the state_transitions entry for current_state.
-        ts_closed = now.isoformat()
-        for transition in delivery.get("state_transitions", []):
-            if transition.get("to") == current_state:
-                ts_closed = transition.get("at", ts_closed)
-
-        cal = CalibrationRow(
-            ts_decision=audit_row.ts,
-            ts_closed=ts_closed,
-            candidate_id=audit_row.candidate_id,
-            source=_extract_source_from_decision(audit_row),
-            decision="promote",
-            confidence=_extract_confidence(audit_row),
-            model_tier=_extract_model_tier(audit_row),
-            promoted_to_state=current_state,
-            filtered_recurred=None,
-            reason_short=audit_row.decision_reasoning[:80],
-        )
-        append_calibration_row(persona_dir, cal)
-        seen_ids.add(audit_row.candidate_id)
-
-    # Pass 2 — filtered-by-D rows that have aged past 48h.
-    forty_eight_hours = timedelta(hours=48)
-    # Window padded to 72h to catch some closer-was-down-yesterday cases.
-    for audit_row in read_recent_audit(persona_dir, window_hours=72, now=now):
-        if audit_row.decision not in _D_FILTERED_DECISIONS:
-            continue
-        if audit_row.candidate_id in seen_ids:
-            continue
-        try:
-            decision_ts = datetime.fromisoformat(audit_row.ts)
-        except ValueError:
-            continue
-        if (now - decision_ts) < forty_eight_hours:
-            continue  # not yet terminal
-
-        # Determine filtered_recurred: did the same (source, source_id)
-        # re-emit as a candidate within 48h of the original decision?
-        source_id_of_filter = audit_row.gate_check.get("source_id")
-        filtered_recurred = False
-        if source_id_of_filter:
-            filtered_recurred = _source_id_recurred_within(
-                persona_dir,
-                source_id=source_id_of_filter,
-                source=audit_row.gate_check.get("source", ""),
-                start_ts=decision_ts,
-                window=forty_eight_hours,
-            )
-
-        cal = CalibrationRow(
-            ts_decision=audit_row.ts,
-            ts_closed=(decision_ts + forty_eight_hours).isoformat(),
-            candidate_id=audit_row.candidate_id,
-            source=_extract_source_from_decision(audit_row),
-            decision="filter",
-            confidence=_extract_confidence(audit_row),
-            model_tier=_extract_model_tier(audit_row),
-            promoted_to_state=None,
-            filtered_recurred=filtered_recurred,
-            reason_short=audit_row.decision_reasoning[:80],
-        )
-        append_calibration_row(persona_dir, cal)
-        seen_ids.add(audit_row.candidate_id)
-
-
-def _source_id_recurred_within(
-    persona_dir: Path,
-    *,
-    source_id: str,
-    source: str,
-    start_ts: datetime,
-    window: timedelta,
-) -> bool:
-    """Check whether a candidate with (source, source_id) was emitted into
-    the queue within `window` after `start_ts`."""
     from brain.initiate.emit import read_candidates
 
-    end_ts = start_ts + window
+    now = now or datetime.now(UTC)
+    two_days = timedelta(hours=48)
+
+    # A candidate that stayed queued (chat began) is decided on again, so the last decision is the one that was followed.
+    decided: dict[str, tuple[datetime, DCallRow, dict]] = {}
+    came_up: dict[tuple, list[datetime]] = {}
+    for call in read_recent_d_calls(persona_dir, window_hours=24 * 90, now=now):
+        at = datetime.fromisoformat(call.ts)
+        for d in call.decisions:
+            if all(isinstance(d.get(key), str) for key in ("candidate_id", "source", "source_id")):
+                came_up.setdefault((d["source"], d["source_id"]), []).append(at)
+                if d.get("decision"):
+                    decided[d["candidate_id"]] = (at, call, d)
+    seen_ids = {r.candidate_id for r in read_recent_calibration_rows(persona_dir, limit=sys.maxsize)}
+    decided = {cid: v for cid, v in decided.items() if cid not in seen_ids}
+    if not decided:
+        return
+
     for c in read_candidates(persona_dir):
-        if c.source != source or c.source_id != source_id:
-            continue
         try:
-            c_ts = datetime.fromisoformat(c.ts)
+            came_up.setdefault((c.source, c.source_id), []).append(datetime.fromisoformat(c.ts))
         except ValueError:
             continue
-        if start_ts < c_ts <= end_ts:
-            return True
-    return False
+    deliveries = {
+        r.candidate_id: r.delivery or {} for r in read_recent_audit(persona_dir, window_hours=24 * 90, now=now)
+    }
 
-
-def _extract_source_from_decision(audit_row: AuditRow) -> str:
-    """Best-effort extract candidate source from gate_check; 'unknown' fallback.
-
-    v0.0.10 audit rows don't currently carry source directly.
-    """
-    return audit_row.gate_check.get("source", "unknown")
-
-
-def _extract_confidence(audit_row: AuditRow) -> str:
-    """Best-effort extract D's confidence from gate_check; 'high' fallback."""
-    return audit_row.gate_check.get("d_confidence", "high")
-
-
-def _extract_model_tier(audit_row: AuditRow) -> str:
-    """Best-effort extract D's model tier from gate_check; 'haiku' fallback."""
-    return audit_row.gate_check.get("d_model_tier", "haiku")
+    for candidate_id, (at, call, d) in decided.items():
+        promoted = d.get("decision") == "promote"
+        state = recurred = None
+        if promoted:
+            delivery = deliveries.get(candidate_id, {})
+            state = delivery.get("current_state")
+            if state not in _TERMINAL_STATES:
+                continue
+            ts_closed = now.isoformat()
+            for transition in delivery.get("state_transitions", []):
+                if transition.get("to") == state:
+                    ts_closed = transition.get("at", ts_closed)
+        else:
+            if now - at < two_days:
+                continue
+            ts_closed = (at + two_days).isoformat()
+            recurred = any(at < t <= at + two_days for t in came_up[(d.get("source"), d.get("source_id"))])
+        append_calibration_row(
+            persona_dir,
+            CalibrationRow(
+                ts_decision=call.ts,
+                ts_closed=ts_closed,
+                candidate_id=candidate_id,
+                source=d.get("source", "unknown"),
+                decision="promote" if promoted else "filter",
+                confidence=d.get("confidence", "high"),
+                model_tier=call.model_tier_used,
+                promoted_to_state=state,
+                filtered_recurred=recurred,
+                reason_short=str(d.get("reason", ""))[:80],
+            ),
+        )
