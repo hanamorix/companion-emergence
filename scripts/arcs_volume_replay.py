@@ -54,6 +54,7 @@ from brain.felt_time.lived_age import (  # noqa: E402
     NARRATIVE_WEIGHT_HORIZON_HOURS,
     narrative_weight,
 )
+from brain.health.log_rotation import year_archives  # noqa: E402
 from brain.memory.store import Memory, MemoryStore  # noqa: E402
 from brain.narrative_memory.moments import sweep_moments  # noqa: E402
 from brain.narrative_memory.state import (  # noqa: E402
@@ -88,6 +89,8 @@ def copy_persona(source: Path, copy: Path) -> None:
     for name in _COPIED:
         if (source / name).exists():
             shutil.copyfile(source / name, copy / name)
+        for archive in year_archives(source / name):  # felt time reads a log's earlier years from these (#954)
+            shutil.copyfile(archive, copy / archive.name)
     if (source / "state").is_dir():  # the emotion engine's state, on a persona that has been switched over
         shutil.copytree(source / "state", copy / "state")
     # Plain copies: SQLite would leave a -wal or -shm file beside a WAL database it opens, even read-only.
