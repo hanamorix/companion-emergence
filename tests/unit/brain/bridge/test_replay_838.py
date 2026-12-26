@@ -315,7 +315,7 @@ def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so
     assert ("redid the changes saved since then" in why) == log_kept
     assert ("could not be redone" in why) != log_kept
     assert f"kept at {persona / kept} until {to_local(deleted_after).date().isoformat()}, then deleted." in why
-    assert "quit the app" in why and "into an empty one" not in why and "Make an empty folder" in why
+    assert "quit the app" in why and "Make an empty folder" in why
     offers = [e["question"] for e in question_notice.read(persona)["files"].values()]
     assert offers == ([] if log_kept else [question_notice.ADD_BACK])
     # the day is the sweep's

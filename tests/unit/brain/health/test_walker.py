@@ -217,7 +217,7 @@ def test_a_damaged_d_mode_is_put_back_or_reset_and_told_by_either_reader(tmp_pat
     assert json.loads(d_mode.read_text(encoding="utf-8")) == {"mode": value}
     assert _kept(persona, "d_mode.json") == [damaged]
     (why,) = [e["why"] for e in question_notice.read(persona)["info"]]
-    assert f'mode is now "{value}"' in why and str(persona / "damaged_files") in why
+    assert f'now "{value}"' in why and str(persona / "damaged_files") in why
     assert question_notice.read(persona)["files"] == {}
 
 

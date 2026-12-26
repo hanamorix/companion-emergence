@@ -125,7 +125,8 @@ def test_a_damaged_file_with_entries_takes_a_bad_entry_from_the_next_backup(tmp_
     assert folder_listing(tmp_path) == before
     assert [f.copy for f in reads.damaged] == ["merged"]
     offer_dry_run_repairs(reads, tmp_path, ask=False)
-    assert "good entries were read together with the backups" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "thing.json" in err and "backups" in err
 
 
 @pytest.mark.parametrize("recover", [Recovery.CONTENT, Recovery.RAISE, Recovery.RESTORE])

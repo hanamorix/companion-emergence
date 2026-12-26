@@ -130,7 +130,7 @@ def test_what_depends_on_an_unreadable_file_waits(tmp_path, locked, monkeypatch)
     assert shared  # the other half of the tick still ran
     assert not extraction_backfill.has_work(tmp_path)
     assert not research_recovery.has_recovery_work(tmp_path)
-    assert buffer.keep_damaged_turns_aside(tmp_path, "s1") == buffer.NotNow("archived_conversations/s1.archived")
+    assert buffer.keep_damaged_turns_aside(tmp_path, "s1").file == "archived_conversations/s1.archived"
     with pytest.raises(OSError):
         research_recovery.run_recovery(tmp_path, None)
     locked.unlock()

@@ -509,7 +509,7 @@ def test_an_add_back_from_a_damaged_or_deleted_kept_file(persona, kept, added):
     else:  # a value that no copy has is counted: a damaged time as left out (#838 B62), bad bytes as replaced (S233)
         counted = {
             "a-time-that-does-not-read": "1 memories could be read but not added",
-            "a-value-that-is-no-text": "In 1 memories a damaged value was replaced",
+            "a-value-that-is-no-text": "In 1 memory a damaged value was replaced",
         }
         said = counted.get(kept, "could not be read")
         assert said in why and _files(persona) == {}

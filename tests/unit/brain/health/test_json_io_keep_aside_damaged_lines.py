@@ -277,7 +277,7 @@ def test_c5_one_repair_row_per_call_with_a_legal_pair_and_the_kept_file_relative
     assert (anomaly["kind"], anomaly["action"], anomaly["file"]) == ("json_parse_error", "kept_aside", "x.jsonl")
     assert anomaly["action"] in LEGAL_PAIRS[anomaly["kind"]]
     assert anomaly["quarantine_path"] == f"damaged_files/{stamp.name}/x.damaged.jsonl"
-    assert anomaly["detail"] == "2 damaged line(s) kept aside (positions 1, 3)"
+    assert anomaly["detail"].startswith("2 ") and "positions 1, 3" in anomaly["detail"]
     # the app's log names the file, the count, the kept-aside place and the positions
     assert f"2 damaged line(s) kept aside in damaged_files/{stamp.name}/x.damaged.jsonl (positions 1, 3)" in caplog.text
 

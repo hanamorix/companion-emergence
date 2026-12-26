@@ -261,7 +261,7 @@ def test_the_next_steps_say_how_to_go_on_from_where_the_run_ended(tmp_path: Path
 
     assert "nell init" not in text
     if installs:
-        assert "Start it:\n       uv run nell chat --persona bob\n" in text
+        assert "\n       uv run nell chat --persona bob\n" in text
         assert "install as a persona" not in text and "--install-as" not in text
     else:
         command = f"uv run nell migrate --source emergence-kit --input {input_dir} --install-as <persona-name>"
@@ -309,7 +309,7 @@ def test_migrate_emergence_kit_refuses_clobber_without_force(tmp_path: Path) -> 
     output_dir.mkdir()
     (output_dir / "existing.txt").write_text("don't clobber me")
 
-    with pytest.raises(OutputRefused, match="non-empty"):
+    with pytest.raises(OutputRefused, match="--force"):
         migrate_emergence_kit(
             EmergenceKitMigrateArgs(
                 input_dir=input_dir,

@@ -1132,7 +1132,7 @@ def test_a_file_read_in_part_is_offered_and_its_copy_named_and_kept(persona, sta
     words = _ask(persona)
 
     assert f"This can still be read: {len(kept)} memories" in words and "More may be missing from memories.db" in words
-    assert "hebbian.db could not be read" not in words and "comes from the hourly copy" not in words
+    assert "missing from hebbian.db" not in words and "comes from its hourly copy" not in words
     assert "305 memories can be read from it" in words and "4 links can be read from it" in words and "14 days" in words
     _agree(persona)
     assert _content_of_memories(persona) == kept and 250 < len(kept) < 305
@@ -1675,7 +1675,7 @@ def test_the_question_says_how_many_entries_were_mended(persona, starts, _no_rea
 
     words = _ask(persona)
 
-    said = "In memories.db, a damaged value was replaced in 1 entries."
+    said = "In memories.db, a damaged value was replaced in 1 entry."
     assert (said in words) is spoiled and ("damaged value" in words) is spoiled and "5 memories" in words
 
 
@@ -1722,7 +1722,8 @@ def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
     assert faded == [("fading", "full b", 2.0 if copy else 0.0)]
     counts = (2, 0) if copy else (1, 1)
     left = f" {counts[1]} memories could be read but not added." if counts[1] else ""
-    assert words.endswith(f"In {counts[0]} memories a damaged value was replaced.{left}")
+    noun = "memory" if counts[0] == 1 else "memories"
+    assert words.endswith(f"In {counts[0]} {noun} a damaged value was replaced.{left}")
 
 
 def test_the_copy_the_restore_used_is_kept_beside_the_damaged_database(persona):

@@ -141,7 +141,7 @@ def test_a_copy_of_a_file_that_takes_no_write_is_refused_and_the_older_copy_stay
         sqlite_open.check_database_file(path, caller="test", read_only=True)
     db_copy.copy_databases(persona)
 
-    assert "beyond a mend" in refused.value.detail
+    assert "search index" in refused.value.detail
     assert sqlite_open.database_copy_path(path).read_bytes() == older
 
 

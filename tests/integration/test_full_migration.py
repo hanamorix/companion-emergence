@@ -173,7 +173,7 @@ def test_full_migration_report_md_has_substantive_content(og_mini: Path, tmp_pat
 
     text = (out / "migration-report.md").read_text()
     assert text.startswith("Import incomplete")  # one memory has no content
-    assert "1 entries could not be used (missing_content)" in text
+    assert "could not be used: 1 (" in text
     assert "4 migrated" in text  # memories
     assert "3 migrated" in text  # edges
     assert "missing_content" in text  # the one skipped memory's reason

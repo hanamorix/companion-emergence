@@ -3408,7 +3408,8 @@ def mended_words(name: str, tally: RowTally) -> str | None:
     """What the salvage's question says of ``tally`` for the database ``name``; None when there is nothing to say."""
     said = []
     if tally.replaced:
-        said.append(f"In {name}, a damaged value was replaced in {len(tally.replaced)} entries.")
+        noun = "entry" if len(tally.replaced) == 1 else "entries"
+        said.append(f"In {name}, a damaged value was replaced in {len(tally.replaced)} {noun}.")
     if tally.left_out:
         said.append(f"{len(tally.left_out)} entries could be read but not kept.")
     return " ".join(said) or None

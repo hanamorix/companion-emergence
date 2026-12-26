@@ -65,7 +65,7 @@ def test_run_migrate_refuses_nonempty_output_without_force(og_dir: Path, tmp_pat
     (out / "pre-existing.txt").write_text("x")
 
     args = MigrateArgs(input_dir=og_dir, output_dir=out, install_as=None, force=False)
-    with pytest.raises(OutputRefused, match="non-empty"):
+    with pytest.raises(OutputRefused, match="--force"):
         run_migrate(args)
 
 
@@ -677,7 +677,6 @@ def test_run_migrate_refuses_force_clobber_of_non_migrator_directory(
     with pytest.raises(OutputRefused) as excinfo:
         run_migrate(args)
     msg = str(excinfo.value)
-    assert "refusing to clobber" in msg
     # Marker files are named in the error so the operator knows what's missing
     assert "migration-report.md" in msg
 

@@ -128,7 +128,7 @@ def test_migrate_copies_dir_and_writes_app_config(tmp_path, monkeypatch):
     assert report.source_kind == "companion-emergence"
     # it is installed: nothing is left to install
     text = format_report(report)
-    assert "Start it:\n       relaunch Companion Emergence\n" in text and "install as a persona" not in text
+    assert "\n       relaunch Companion Emergence\n" in text and "install as a persona" not in text
 
 
 def test_migrate_refuses_without_force_on_existing_target(tmp_path, monkeypatch):

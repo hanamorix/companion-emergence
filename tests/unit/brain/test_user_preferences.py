@@ -127,7 +127,7 @@ def test_a_dry_run_reads_an_unreadable_file_as_the_real_read_does(tmp_path: Path
 
     assert [(found.state, found.copy) for found in reads.damaged] == [("unreadable", None)]
     offer_dry_run_repairs(reads, tmp_path, ask=False)
-    assert "could not be read; not repaired." in capsys.readouterr().err
+    assert "user_preferences.json: could not be read" in capsys.readouterr().err
     real = HeartbeatConfig.load(config, persona_dir=tmp_path)
     assert dry.dream_every_hours == real.dream_every_hours == DEFAULT_DREAM_EVERY_HOURS
 

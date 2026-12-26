@@ -724,7 +724,8 @@ def add_back(persona_dir: Path, name: str) -> str:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
     mended = []
     if tally.replaced:
-        mended.append(f"In {len(tally.replaced)} memories a damaged value was replaced.")
+        noun = "memory" if len(tally.replaced) == 1 else "memories"
+        mended.append(f"In {len(tally.replaced)} {noun} a damaged value was replaced.")
     if tally.left_out:
         mended.append(f"{len(tally.left_out)} memories could be read but not added.")
     if not every or held_fault is not None:
