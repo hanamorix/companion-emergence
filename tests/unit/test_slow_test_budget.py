@@ -1,7 +1,8 @@
 """The slow-test budget (#540, J12): the rule, the planted tests that show it bites, and the ratchet on the number of marks.
 
-Planted test files run in an in-process inner pytest session with the budget switched on through the environment and
-shrunk to 0.05 s of CPU so the plants stay quick (`KINDLED_SLOW_BUDGET_S`); they burn CPU in a loop (a sleep would not count).
+Planted test files run in an inner pytest session (in-process, except where it would leave something behind) with the budget
+switched on through the environment and shrunk to 0.05 s of CPU so the plants stay quick (`KINDLED_SLOW_BUDGET_S`); they burn
+CPU in a loop (a sleep would not count).
 """
 
 from __future__ import annotations
@@ -74,9 +75,7 @@ def test_a_slow_mark_needs_a_reason_and_must_sit_on_the_test_function() -> None:
 
 
 _INNER_CONFTEST = (
-    "from tests.conftest import (  # noqa: F401\n"
-    "    pytest_collection_finish, pytest_collection_modifyitems, pytest_runtest_call, pytest_runtest_makereport,\n"
-    ")\n"
+    "from tests.conftest import pytest_collection_modifyitems, pytest_runtest_call, pytest_runtest_makereport  # noqa: F401\n"
 )
 _INNER_INI = "[pytest]\nmarkers =\n    slow(reason): slow\n    requires_network: net\n"
 _PLANTS = '''
@@ -192,11 +191,13 @@ def test_a_budgeted_test_does_not_pay_for_the_clean_up_of_the_whole_process(
 ) -> None:
     """#1003: one full collection scans every object of the process, and it lands on whichever test is running."""
     pytester.makeini(_INNER_INI)
-    pytester.makeconftest(_INNER_CONFTEST)
+    pytester.makeconftest("from tests.conftest import pytest_collection_finish  # noqa: F401\n")
     pytester.makepyfile(_CLEAN_UP_PLANT)
     with monkeypatch.context() as m:
         m.setenv("KINDLED_SLOW_BUDGET", "1")
-        result = pytester.runpytest("-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:tdd-guard")
+        m.setenv("PYTHONPATH", str(REPO))
+        # A process of its own: what the hook freezes would stay frozen in this one for the rest of the session.
+        result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:tdd-guard")
     result.assert_outcomes(passed=1)
 
 
