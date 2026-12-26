@@ -513,7 +513,8 @@ class HeartbeatEngine:
         tick_anomalies: list[BrainAnomaly],
     ) -> HeartbeatResult:
         """One tick's work, after the first-ever-tick and lock-skip returns."""
-        elapsed_seconds = (now - state.last_tick_at).total_seconds()
+        # Never negative: after a clock that ran ahead (#994) the last tick lies in the future, and she reads this span.
+        elapsed_seconds = max(0.0, (now - state.last_tick_at).total_seconds())
 
         # Hebbian decay + GC
         edges_pruned = self._apply_hebbian_decay_and_gc(config, elapsed_seconds, dry_run=dry_run)
