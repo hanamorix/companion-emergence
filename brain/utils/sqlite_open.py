@@ -289,7 +289,7 @@ def check_integrity(conn: sqlite3.Connection, db_path: str | Path, *, caller: st
 
     ``full`` (#838 B100): `full_check_rows` runs beside it, whatever it said, and the rows of both count together: the file is
     sound, or has nothing wrong but indexes, only when both say so. A full check that cannot be made is no damage and not
-    "sound"; damage the plain check reported stands beside it. A plain check that raised SQLite's error beside full rows that
+    "sound"; damage the plain check reported stands when the full one could not be made. A plain check that raised SQLite's error beside full rows that
     show damage raises those rows, so that no search index is mended over it; else its own error stands, marked
     ``full_check_made`` when the full check ran.
 
@@ -342,11 +342,11 @@ def _full_check(conn: sqlite3.Connection, db_path: str | Path) -> list[str]:
         return full_check_rows(conn)
     except UnicodeDecodeError as exc:  # SQLite's own error text quotes bytes of a damaged file: damage
         raise BrainIntegrityError(str(db_path), f"SQLite's error text is not valid UTF-8: {exc}") from None
-    except sqlite3.Error as exc:
-        raise BrainIntegrityError(str(db_path), str(exc)) from exc
+    except (sqlite3.Error, MemoryError) as exc:  # no memory for a private copy: a check that could not be made
+        raise BrainIntegrityError(str(db_path), str(exc) or "out of memory") from exc
 
 
-def full_check_rows(conn: sqlite3.Connection, pragma: str = integrity_retry.EVERY_ROW) -> list[str]:
+def full_check_rows(conn: sqlite3.Connection) -> list[str]:
     """What the integrity check finds wrong with the virtual tables out of the list of tables ([] for nothing, and for a file
     that has none, which needs no second check) (#838 B100).
 
@@ -360,15 +360,19 @@ def full_check_rows(conn: sqlite3.Connection, pragma: str = integrity_retry.EVER
     if conn.execute(listed).fetchone() is None:
         return []
     try:
-        return _check_without_virtual_tables(conn, pragma)
+        return _check_without_virtual_tables(conn)
     except sqlite3.OperationalError as exc:  # read-only: the edit of the list is refused
         if not _is_read_only_refusal(exc):
             raise
     with closing(sqlite3.connect("", factory=PrivateTextConnection)) as copy:  # SQLite's own temporary database
+        # Held in memory, so that the check takes no room on a disk (the hourly copy and the repair count none): the cache
+        # size is a limit, not an allocation, and with it no page of the copy or its journal is written out.
+        copy.execute(f"PRAGMA cache_size = {-(2**30)}")
+        copy.execute("PRAGMA journal_mode = MEMORY")
         with _read_snapshot(conn):  # a held file fails after the wait; the backup alone would try for ever
             conn.backup(copy)
         try:
-            return _check_without_virtual_tables(copy, pragma)
+            return _check_without_virtual_tables(copy)
         except sqlite3.OperationalError as exc:
             if not _is_read_only_refusal(exc):
                 raise
@@ -377,14 +381,14 @@ def full_check_rows(conn: sqlite3.Connection, pragma: str = integrity_retry.EVER
         data = bytearray(copy.serialize())
         data[18:20] = b"\x01\x01"
         copy.deserialize(bytes(data))
-        return _check_without_virtual_tables(copy, pragma)
+        return _check_without_virtual_tables(copy)
 
 
 def _is_read_only_refusal(exc: sqlite3.OperationalError) -> bool:
     return getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_READONLY
 
 
-def _check_without_virtual_tables(conn: sqlite3.Connection, pragma: str) -> list[str]:
+def _check_without_virtual_tables(conn: sqlite3.Connection, pragma: str = integrity_retry.EVERY_ROW) -> list[str]:
     own = not conn.in_transaction
     defensive = conn.getconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE)  # it refuses the edit; some builds have it on
     spill = conn.execute("PRAGMA cache_spill").fetchone()[0]
@@ -407,12 +411,11 @@ def _check_without_virtual_tables(conn: sqlite3.Connection, pragma: str) -> list
             conn.execute("DELETE FROM main.sqlite_schema WHERE type = 'table' AND rootpage = 0")
             conn.execute("PRAGMA writable_schema=RESET")  # only this makes SQLite read the list again
             rows = [str(row[0]) for row in conn.execute(pragma).fetchall()]
-        except BaseException:
+            undo()
+        except BaseException:  # an undo that failed too is made once more
             with suppress(*integrity_retry.DATABASE_FAULTS):  # the first error stays
                 undo()
             raise
-        else:
-            undo()
         finally:
             conn.execute("PRAGMA writable_schema=RESET")
     finally:
@@ -832,7 +835,7 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
             with mend_transaction(conn):
                 if _index_holds_more(conn):
                     return False
-                logger.warning("rebuilding the indexes of %s: %s", db_path, found.detail)
+                logger.warning("rebuilding the indexes of %s: %s", db_path, "; ".join(rows[:100]))  # every row is in `rows`
                 reindex(conn)
     except integrity_retry.DATABASE_FAULTS as exc:
         if not is_not_the_files_fault(exc):

@@ -385,6 +385,7 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
 def _copy_one(persona_dir: Path, db: Path, stopping: Callable[[], bool]) -> None:
     temp = _temp(database_copy_path(db))
     removed = False
+    refused: BaseException | None = None
     try:
         remove_database_files(temp)
         with closing(open_copy_source(db)) as source:
@@ -397,11 +398,13 @@ def _copy_one(persona_dir: Path, db: Path, stopping: Callable[[], bool]) -> None
         pass  # no failure: the old copy stays
     except _FAILURES as exc:
         _report(persona_dir, db, exc)
-        hand_over_a_refused_copy(db, exc)
+        refused = exc
     finally:
         remove_database_files(temp)
         if removed:
             _report_removed(persona_dir, [db])
+    if refused is not None:  # last: in the bridge it may not return, and the repair needs the temp's room
+        hand_over_a_refused_copy(db, refused)
 
 
 def record_entry(database: Path, copied_at: str, uri_options: str = "") -> dict:
@@ -421,6 +424,7 @@ def _copy_pair(
     temps = [_temp(database_copy_path(db)) for db in pair]
     at = pair[0]  # the database a failure is reported for
     removed = False
+    refused: BaseException | None = None
     try:
         for temp in temps:
             remove_database_files(temp)
@@ -463,7 +467,7 @@ def _copy_pair(
         pass  # raised before anything was published: the old pair and record stay
     except _FAILURES as exc:
         _report(persona_dir, at, exc)
-        hand_over_a_refused_copy(at, exc)
+        refused = exc
     else:  # only when the whole pair is published: up to each copy's own counter, never the live one
         for db in pair:
             clear_change_log(db, record[db.name]["counter"], stop_clearing)
@@ -472,4 +476,6 @@ def _copy_pair(
             remove_database_files(temp)
         if removed:
             _report_removed(persona_dir, pair)
+    if refused is not None:  # last, as in `_copy_one`
+        hand_over_a_refused_copy(at, refused)
     return True

@@ -157,7 +157,7 @@ def test_a_mend_is_kept_only_when_the_full_check_passes_too(tmp_path, damaged):
         except sqlite3.DatabaseError as exc:
             assert damaged and "not kept" in str(exc)
         with pytest.raises(sqlite3.OperationalError, match="no such table"):  # a fault inside the check
-            sqlite_open.full_check_rows(conn, "SELECT * FROM nowhere")
+            sqlite_open._check_without_virtual_tables(conn, "SELECT * FROM nowhere")
 
         assert not conn.in_transaction
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master UNION SELECT name FROM temp.sqlite_master")}
@@ -165,11 +165,15 @@ def test_a_mend_is_kept_only_when_the_full_check_passes_too(tmp_path, damaged):
         assert conn.execute("PRAGMA user_version").fetchone() == (0 if damaged else 7,)
 
 
-def test_a_new_copy_that_names_damage_hands_the_live_file_to_the_repair(tmp_path, monkeypatch, _no_real_stop):
+def test_a_new_copy_that_names_damage_hands_the_live_file_to_the_repair(tmp_path, monkeypatch):
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
     persona = tmp_path / "personas" / "bob"
     db = _shipped(persona)
+    with closing(sqlite3.connect(persona / "hebbian.db")) as conn:
+        conn.execute("CREATE TABLE t(a)")
+    handed = []  # the stop may not return: by then no temporary copy takes the repair's room
+    monkeypatch.setattr(sqlite_open, "check_failed", lambda path, exc, **_: handed.append((path, list(persona.glob("*.tmp")))))
 
-    db_copy._copy_one(persona, db, lambda: False)
+    db_copy._copy_pair(persona, [db, persona / "hebbian.db"], lambda: False, lambda: False)
 
-    assert [call[0] for call in _no_real_stop] == ["spawn"] and not sqlite_open.database_copy_path(db).exists()
+    assert handed == [(db, [])] and not sqlite_open.database_copy_path(db).exists()
