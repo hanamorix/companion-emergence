@@ -17,7 +17,7 @@ import json
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 import pytest
@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 
 from brain import dev_constants
 from brain.bridge.server import build_app
+from brain.health import db_copy
 from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory import store as memory_store
@@ -547,7 +548,7 @@ _TRIGGER = _statement("memories_fts_ai", "rowid, content) VALUES", "rowid, conte
 def _spoil(db: Path, statement: str) -> None:
     conn = sqlite3.connect(db)
     conn.execute("PRAGMA writable_schema = ON")
-    conn.execute(statement)
+    conn.executescript(statement)
     conn.commit()
     conn.execute("CREATE TABLE zz(x)")  # so that an open connection reads the list of tables again
     conn.execute("DROP TABLE zz")
@@ -627,21 +628,19 @@ def test_a_held_database_at_the_check_leaves_the_failed_integrity_check_standing
         MemoryStore(db)
 
 
-def test_a_damaged_file_is_not_written_to_before_the_repair_takes_it(tmp_home, monkeypatch):
+def _two_faults(tmp_home, monkeypatch, *damages):
+    """A memories.db of 400 memories whose free-page list names pages that hold memories, after ``damages``."""
     db = tmp_home / "memories.db"
     with closing(MemoryStore(db)) as store:
         for i in range(400):
             store.create(_mem(f"apple {i} " + "x" * 300))
     _new_process()
-    with closing(sqlite3.connect(db, isolation_level=None)) as conn:  # free pages, and a search index one entry short
+    for damage in damages:
+        _spoil(db, damage)
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
         conn.execute("CREATE TABLE junk(b)")
         conn.executemany("INSERT INTO junk VALUES(?)", [(b"j" * 3000,)] * 60)
         conn.execute("DROP TABLE junk")
-        conn.execute("DELETE FROM memories_fts_docsize WHERE id = 5")
-        # A row that every SQLite reports: 3.53.1 says nothing of the free list of memories.db (find of #838 step 85), so
-        # there this row is what keeps the file from being mended.
-        conn.execute("PRAGMA ignore_check_constraints = 1")
-        conn.execute("UPDATE change_counter SET id = 2")
         leaves = "SELECT pageno FROM dbstat WHERE name = 'memories' AND pagetype = 'leaf' ORDER BY pageno"
         pages = [row[0] for row in conn.execute(leaves)]
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -657,12 +656,59 @@ def test_a_damaged_file_is_not_written_to_before_the_repair_takes_it(tmp_home, m
         raise exc
 
     monkeypatch.setattr(sqlite_open, "check_failed", stop)
+    return db
+
+
+def _memories_left(db: Path) -> int:
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        return conn.execute("SELECT COUNT(*) FROM memories NOT INDEXED WHERE content LIKE 'apple %'").fetchone()[0]
+
+
+_SHORT_INDEX = "DELETE FROM memories_fts_docsize WHERE id = 5"
+
+
+def test_a_damaged_file_is_not_written_to_before_the_repair_takes_it(tmp_home, monkeypatch):
+    # The second damage is a row that every SQLite reports: 3.53.1 says nothing of the free list of memories.db (find of
+    # #838 step 85), so there it is what keeps the file from being mended.
+    bad_counter = "PRAGMA ignore_check_constraints = 1; UPDATE change_counter SET id = 2"
+    db = _two_faults(tmp_home, monkeypatch, _SHORT_INDEX, bad_counter)
 
     with pytest.raises(BrainIntegrityError):
         MemoryStore(db)
 
-    with closing(sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM memories NOT INDEXED WHERE content LIKE 'apple %'").fetchone()[0] == 400
+    assert _memories_left(db) == 400
+
+
+def _first_open(db: Path) -> None:
+    MemoryStore(db).close()
+
+
+def _hourly_job(db: Path) -> None:
+    sqlite_open._checked.add(str(db.absolute()))  # the bridge's first open is long past
+    db_copy._check_memories_index(db)
+
+
+def _failed_save(db: Path) -> None:
+    sqlite_open._checked.add(str(db.absolute()))
+    with closing(MemoryStore(db, integrity_check=False)) as store:
+        store.create(_mem("pear"))
+
+
+@pytest.mark.parametrize(
+    ("damage", "way"),
+    [
+        pytest.param("DROP TABLE memories_fts_idx", _first_open, id="plain-error-at-an-open"),
+        pytest.param(_SHORT_INDEX, _hourly_job, id="hourly-job"),
+        pytest.param(_STRUCTURE, _failed_save, id="failed-save"),
+    ],
+)
+def test_a_mend_of_the_search_index_writes_over_no_memory(tmp_home, monkeypatch, damage, way):
+    db = _two_faults(tmp_home, monkeypatch, damage)
+
+    with suppress(BrainIntegrityError, sqlite3.DatabaseError):
+        way(db)
+
+    assert _memories_left(db) == 400
 
 
 def test_the_bridges_start_checks_the_search_index(tmp_home, monkeypatch):
