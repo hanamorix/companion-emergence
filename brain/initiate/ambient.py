@@ -68,7 +68,7 @@ def build_outbound_recall_block(
             preview = r.subject[:60] if r.subject else "(no subject)"
             # tz-local-display: outbound-recall "Pending uncertainty" row ts
             lines.append(
-                f'- {local_display(r.ts)} — "{preview}" — acknowledged_unclear '
+                f'- {local_display(r.ts)}: "{preview}", acknowledged_unclear '
                 f"({user_name} wrote in the chat within an hour of seeing it; it may or may not have been an answer)"
             )
 

@@ -703,7 +703,7 @@ pending = '''I composed something to reach out to {user_name} about {subject}. I
 delivered = 'I reached out to {user_name} about {subject}. I said: {message_quoted}. {Subj} {hasnt} seen it yet.'
 read = 'I reached out to {user_name} about {subject}. I said: {message_quoted}. {Subj_s} seen it.'
 replied_explicit = 'I reached out to {user_name} about {subject}. I said: {message_quoted}. {Subj} answered.'
-acknowledged_unclear = '''I reached out to {user_name} about {subject}. I said: {message_quoted}. {Subj_s} seen it. What {subj} said next felt like new territory — I can't tell if {subj} {was_were} responding to my message or moving on.'''
+acknowledged_unclear = '''I reached out to {user_name} about {subject}. I said: {message_quoted}. {Subj_s} seen it. {Subj} wrote in the chat within an hour. I can't tell if {subj} {was_were} responding to my message or moving on.'''
 unanswered = 'I reached out to {user_name} about {subject}. I said: {message_quoted}. {Subj_s} seen it. {Subj} {hasnt} said anything about it.'
 dismissed = 'I reached out to {user_name} about {subject}. I said: {message_quoted}. {Subj} closed the banner without responding — dismissed.'
 

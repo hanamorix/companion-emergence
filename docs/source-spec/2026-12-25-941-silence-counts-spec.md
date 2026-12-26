@@ -12,7 +12,7 @@ For every message she sent on her own that the user saw and neither answered on 
 
 | First chat line | Recorded | When | Her memory of the message then says |
 |---|---|---|---|
-| within an hour | `acknowledged_unclear` | at the next check | she can't tell if it was a response |
+| within an hour | `acknowledged_unclear` | at the next check | that the user wrote within an hour, and that she can't tell if it was a response |
 | later, within 24 hours | `unanswered` | when the 24 hours are over | nothing was said about it |
 | none within 24 hours | nothing | | that it was seen, as before: the user was away |
 
@@ -26,9 +26,10 @@ No new file, field or setting. An older brain knows both states already.
 
 ## What she reads
 
-Both texts were approved by the owner on 2026-12-25.
+All three texts were approved by the owner, on 2026-12-25 and 2026-12-26.
 
-- **Her chat prompt,** for up to a day after an unclear answer: `acknowledged_unclear ({user_name} wrote in the chat within an hour of seeing it; it may or may not have been an answer)`. The old line, "(no clear topical thread since you saw it)", was never shown because nothing set the state. It was wrong twice: the user saw it, not her, and nobody checked the topic.
+- **Her chat prompt,** for up to a day after an unclear answer: `- {time}: "{subject}", acknowledged_unclear ({user_name} wrote in the chat within an hour of seeing it; it may or may not have been an answer)`. The old line, "(no clear topical thread since you saw it)", was never shown because nothing set the state. It was wrong twice: the user saw it, not her, and nobody checked the topic.
+- **Her memory of that message:** "{Subj_s} seen it. {Subj} wrote in the chat within an hour. I can't tell if {subj} {was_were} responding to my message or moving on." The old text said that what came next "felt like new territory", which nobody checked.
 - **Her editorial track record** (adaptive mode only, off by default) has a new line: `{n_unanswered} reached unanswered  ← {user_name} saw it and said nothing about it`. Without it these messages would take places among the last 20 and not be shown.
 
 ## Wiring

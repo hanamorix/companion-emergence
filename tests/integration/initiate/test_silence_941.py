@@ -23,11 +23,12 @@ from brain.ingest.buffer import append_archive, ingest_turn
 from brain.initiate import silence
 from brain.initiate.adaptive import CalibrationRow, append_calibration_row, build_calibration_block
 from brain.initiate.ambient import build_outbound_recall_block
-from brain.initiate.audit import iter_initiate_audit_full
+from brain.initiate.audit import iter_initiate_audit_full, read_recent_audit
 from brain.initiate.memory import write_initiate_memory
 from brain.initiate.user_pattern import compute_user_presence
 from brain.memory.store import MemoryStore
 from brain.pronouns import resolve, to_dict
+from brain.utils.time import local_display
 
 
 class _Bus:
@@ -278,8 +279,20 @@ def test_her_prompt_says_what_happened_after_an_unclear_answer(tmp_path: Path, c
     _tick(tmp_path)
     block = build_outbound_recall_block(tmp_path)
     assert block is not None
+    (row,) = [r for r in read_recent_audit(tmp_path, window_hours=24) if r.audit_id == "ia_1"]
     assert block.endswith(
-        f"acknowledged_unclear ({who} wrote in the chat within an hour of seeing it; it may or may not have been an answer)"
+        f'\nPending uncertainty:\n- {local_display(row.ts)}: "{row.subject}", acknowledged_unclear '
+        f"({who} wrote in the chat within an hour of seeing it; it may or may not have been an answer)"
+    )
+
+
+def test_her_memory_of_an_unclear_answer_says_only_what_was_checked(tmp_path: Path) -> None:
+    _sent(tmp_path, "ia_1", sent=3, seen=2)
+    _chat(tmp_path, 1.5)
+    _tick(tmp_path)
+    assert _remembers(tmp_path).endswith(
+        " seen it. She wrote in the chat within an hour. "
+        "I can't tell if she was responding to my message or moving on."
     )
 
 
