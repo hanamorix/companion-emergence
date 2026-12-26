@@ -161,6 +161,7 @@ def build_calibration_block(persona_dir: Path, *, user_name: str) -> str:
         n_replied=n_replied,
         n_acknowledged=n_acknowledged,
         n_dismissed=n_dismissed,
+        n_unanswered=sum(1 for r in rows if r.decision == "promote" and r.promoted_to_state == "unanswered"),
         n_pending=n_pending,
         n_stayed_silent=n_stayed_silent,
         n_recurred=n_recurred,

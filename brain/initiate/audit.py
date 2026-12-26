@@ -15,7 +15,7 @@ import logging
 import re
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -60,8 +60,11 @@ def update_audit_state(
     audit_id: str,
     new_state: StateName,
     at: str,
-) -> None:
-    """Mutate one audit row's delivery block to record a state transition.
+    only_if: Callable[[AuditRow], bool] | None = None,
+) -> bool:
+    """Mutate one audit row's delivery block to record a state transition. True when it was recorded.
+
+    With ``only_if``, the row as it is now, under the lock, must pass it (#941).
 
     Atomic via temp + rename. The audit log row mutates in place — the
     delivery.state_transitions array carries the full timeline, but the
@@ -80,7 +83,7 @@ def update_audit_state(
     """
     path = persona_dir / "initiate_audit.jsonl"
     if not path.exists():
-        return
+        return False
     with _AUDIT_LOCK:
         rows: list[AuditRow] = []
         found = False
@@ -96,6 +99,8 @@ def update_audit_state(
                     logger.warning("skipping corrupt audit row in %s: %s", path, exc)
                     continue
                 if row.audit_id == audit_id:
+                    if only_if is not None and not only_if(row):
+                        return False
                     old_state = (row.delivery or {}).get("current_state")
                     send_ts_str = row.ts
                     row.record_transition(new_state, at)
@@ -109,14 +114,15 @@ def update_audit_state(
                         lag_seconds = _reply_lag_seconds(send_ts_str, at)
                 rows.append(row)
             if not found:
-                return
+                return False
             if not write_jsonl(path, [r.to_dict() for r in rows], fsync=False, on_error="log", nonfinite="null"):
-                return
+                return False
         if lag_seconds is not None:
             try:
                 presence_state.fold_reply_lag(persona_dir, lag_seconds)
             except Exception:
                 logger.debug("update_audit_state: fold_reply_lag failed", exc_info=True)
+    return True
 
 
 def awaits_answer(row: dict) -> bool:
