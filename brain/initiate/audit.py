@@ -341,7 +341,8 @@ def run_calibration_closer_tick(
         if promoted:
             delivery = deliveries.get(candidate_id, {})
             # Not the current state alone: `read` can be recorded after an answer.
-            ends = [t for t in delivery.get("state_transitions", []) if t.get("to") in _TERMINAL_STATES]
+            steps = delivery.get("state_transitions") or []
+            ends = [t for t in steps if isinstance(t, dict) and t.get("to") in _TERMINAL_STATES]
             state = ends[-1]["to"] if ends else delivery.get("current_state")
             if state not in _TERMINAL_STATES or state == closed.get(candidate_id):
                 continue

@@ -224,8 +224,11 @@ def test_a_reply_after_the_message_was_closed_counts_as_a_reply(tmp_path: Path, 
     _emit(tmp_path, "d1")
     tick((1, "promote"))
     _answer(tmp_path, silence, _NOW + timedelta(hours=1))
-    tick(at=_NOW + timedelta(hours=2))
+    log = tmp_path / "d_calibration.jsonl"
+    for minutes in (0, 15, 30):  # the message is looked at each time, and written down once
+        tick(at=_NOW + timedelta(hours=2, minutes=minutes))
     assert [r.promoted_to_state for r in _closed(tmp_path)] == [silence]
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1
 
     replied = _NOW + timedelta(hours=3)
     _answer(tmp_path, "replied_explicit", replied)
@@ -233,7 +236,7 @@ def test_a_reply_after_the_message_was_closed_counts_as_a_reply(tmp_path: Path, 
     for hours in (4, 5):
         tick(at=_NOW + timedelta(hours=hours))
     assert [(r.promoted_to_state, r.ts_closed) for r in _closed(tmp_path)] == [("replied_explicit", replied.isoformat())]
-    assert len((tmp_path / "d_calibration.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 2
     block = build_calibration_block(tmp_path, user_name="Sam")
     assert "1 reached replied_explicit" in block
     assert f"0 reached {silence}" in block
@@ -252,7 +255,21 @@ def test_read_recent_calibration_rows_gives_one_row_per_message(tmp_path: Path, 
         tmp_path, audit_id=row.audit_id, new_state="replied_explicit", at=(_NOW + timedelta(hours=52)).isoformat()
     )
     tick(at=_NOW + timedelta(hours=53))
-    assert [r.candidate_id for r in read_recent_calibration_rows(tmp_path, limit=3)] == [first, second]
+    for limit in (2, 3):
+        assert [r.candidate_id for r in read_recent_calibration_rows(tmp_path, limit=limit)] == [first, second]
+
+
+@pytest.mark.parametrize("steps", [None, [None, "read", 5]], ids=["none", "no objects"])
+def test_a_message_with_damaged_steps_counts_as_it_stands_and_stops_nothing(tmp_path: Path, tick: Tick, steps: object) -> None:
+    _emit(tmp_path, "d1")
+    _emit(tmp_path, "d2")
+    tick((1, "promote"), (2, "filter"))
+    log = tmp_path / "initiate_audit.jsonl"
+    row = json.loads(log.read_text(encoding="utf-8"))
+    row["delivery"] = {"current_state": "unanswered", "state_transitions": steps}
+    log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(hours=49))
+    assert [(r.decision, r.promoted_to_state) for r in _closed(tmp_path)] == [("filter", None), ("promote", "unanswered")]
 
 
 def test_a_waiting_impulse_with_a_damaged_time_stops_nothing(tmp_path: Path, tick: Tick) -> None:
