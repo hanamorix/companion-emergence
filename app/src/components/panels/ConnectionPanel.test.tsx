@@ -80,6 +80,8 @@ function fakeUpdate(version = "0.0.12"): Update {
     body: "release notes",
     date: "2026-05-14T00:00:00Z",
     downloadAndInstall: vi.fn(),
+    download: vi.fn(),
+    install: vi.fn(),
   } as unknown as Update;
 }
 
@@ -358,6 +360,69 @@ describe("ConnectionPanel — UpdateSection (Phase 4)", () => {
     await waitFor(() => {
       expect(screen.getByText(/downloading update/i)).toBeInTheDocument();
     });
+  });
+});
+
+// ── The brain runs from the folder the Windows installer replaces (#967) ──
+
+describe("ConnectionPanel — app update and the running brain (#967)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  async function pressDownload(update: Update) {
+    vi.mocked(check).mockResolvedValue(update);
+    render(<ConnectionPanel state={baseState()} persona="test" />);
+    fireEvent.click(screen.getByRole("button", { name: /check for updates/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /download/i }));
+  }
+
+  it("on Windows downloads first, then stops the brain, then installs", async () => {
+    vi.mocked(getClientPlatform).mockReturnValue("windows");
+    const order: string[] = [];
+    const update = fakeUpdate();
+    vi.mocked(update.download).mockImplementation(async () => void order.push("download"));
+    vi.mocked(update.install).mockImplementation(async () => void order.push("install"));
+    const stop = vi.spyOn(restartModule, "stopBridgeThen").mockImplementation(async (_p, action) => {
+      order.push("stop");
+      await action();
+      return { stopped: true, error: null };
+    });
+    await pressDownload(update);
+    await waitFor(() => expect(order).toEqual(["download", "stop", "install"]));
+    // start: a failed install leaves the app open, and the brain has to come back.
+    expect(stop).toHaveBeenCalledWith("test", expect.any(Function), { start: true });
+    expect(update.downloadAndInstall).not.toHaveBeenCalled();
+  });
+
+  it("on Windows does not install over a brain that could not be stopped, and says so", async () => {
+    vi.mocked(getClientPlatform).mockReturnValue("windows");
+    const update = fakeUpdate();
+    vi.spyOn(restartModule, "stopBridgeThen").mockResolvedValue({ stopped: false, error: "it is busy" });
+    await pressDownload(update);
+    expect(await screen.findByText(/could not install the update: the brain could not be stopped for the update. it is busy/i)).toBeInTheDocument();
+    expect(update.install).not.toHaveBeenCalled();
+  });
+
+  it("on Windows shows why the install failed", async () => {
+    vi.mocked(getClientPlatform).mockReturnValue("windows");
+    vi.spyOn(restartModule, "stopBridgeThen").mockResolvedValue({ stopped: true, error: "bad file" });
+    await pressDownload(fakeUpdate());
+    expect(await screen.findByText(/could not install the update: bad file/i)).toBeInTheDocument();
+  });
+
+  it("on macOS replaces the app without stopping the brain", async () => {
+    vi.mocked(getClientPlatform).mockReturnValue("macos");
+    const stop = vi.spyOn(restartModule, "stopBridgeThen");
+    const update = fakeUpdate();
+    await pressDownload(update);
+    expect(await screen.findByText(/restart companion emergence to apply/i)).toBeInTheDocument();
+    expect(update.downloadAndInstall).toHaveBeenCalledOnce();
+    expect(stop).not.toHaveBeenCalled();
   });
 });
 
