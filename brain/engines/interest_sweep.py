@@ -6,6 +6,7 @@ cadence (supervisor) + throttle (background_slot).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from datetime import datetime
@@ -104,7 +105,7 @@ def run_sweep_tick(
                         result["retired"] += 1
                     else:
                         updated.append(i)
-                interests = InterestSet(interests=tuple(updated))
+                interests = dataclasses.replace(interests, interests=tuple(updated))
 
             if result["spawned"] or result["retired"]:
                 interests.save(interests_path)
