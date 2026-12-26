@@ -127,7 +127,10 @@ def test_damage_to_the_file_found_at_a_failed_save_goes_to_the_repair(tmp_path, 
     WorksStore(db)
     stopped: list[list[str]] = []
     monkeypatch.setattr(stop_everything, "stop_for_damage", lambda persona, noted, *a, **k: stopped.append(noted))
-    _spoil(db, _statement("works_fts_data", "block BLOB", "blocc BLOB"))  # the integrity check finds this one
+    _spoil(db, _statement("works_fts_data", "block BLOB", "blocc BLOB"))  # the save fails over this
+    # and damage that every SQLite's check names: 3.47.1's can pass the file above, whose index is then mended
+    _spoil(db, "CREATE TABLE lost(a); INSERT INTO lost VALUES (NULL)")
+    _spoil(db, "UPDATE sqlite_master SET sql = 'CREATE TABLE lost(a NOT NULL)' WHERE name = 'lost'")
 
     with pytest.raises(sqlite3.DatabaseError):
         _save(db, "w3", "pear")
