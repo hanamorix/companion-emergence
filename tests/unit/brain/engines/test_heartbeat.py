@@ -2367,6 +2367,38 @@ def test_daemon_state_dream_entry_written_when_dream_fires(tmp_path: Path) -> No
         engine.hebbian.close()
 
 
+def test_writing_down_a_stored_dream_is_not_a_recall(tmp_path: Path, monkeypatch) -> None:
+    """A dream already in the memory store is read from there for daemon_state.json. That read is the brain's own
+    bookkeeping: it must not count as her remembering the dream (#559)."""
+    from brain.engines.daemon_state import load_daemon_state
+
+    engine, persona_dir = _make_engine_with_persona_dir(tmp_path)
+    try:
+        dream = Memory.create_new(
+            content="DREAM: a tide that comes in twice", memory_type="dream", domain="us", emotions={"awe": 6.0}
+        )
+        engine.store.create(dream)
+        HeartbeatConfig(dream_every_hours=0.001, emit_memory="never").save(engine.config_path)
+        engine.run_tick(trigger="open")  # init
+        state = HeartbeatState.load(engine.state_path)
+        assert state is not None
+        state.last_dream_at -= timedelta(hours=1)
+        state.save(engine.state_path)
+        before = engine.store.get(dream.id, bump=False)
+        monkeypatch.setattr(engine, "_try_fire_dream", lambda: dream.id)
+
+        assert engine.run_tick(trigger="close").dream_id == dream.id
+
+        daemon_state, _ = load_daemon_state(persona_dir)
+        assert daemon_state.last_dream is not None
+        assert daemon_state.last_dream.summary.startswith("DREAM: a tide")
+        after = engine.store.get(dream.id, bump=False)
+        assert (after.recall_count, after.last_accessed_at) == (before.recall_count, before.last_accessed_at)
+    finally:
+        engine.store.close()
+        engine.hebbian.close()
+
+
 def test_daemon_state_reflex_entry_written_when_reflex_fires(tmp_path: Path, emotion_engine_stub) -> None:
     """When a reflex arc fires, daemon_state.json has last_reflex with trigger set."""
     _engine_reads_high_love(emotion_engine_stub)
