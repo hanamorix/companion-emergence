@@ -193,6 +193,24 @@ def test_handle_drop_skips_below_threshold(tmp_path: Path) -> None:
     assert rows == []
 
 
+def test_the_store_knows_which_arcs_were_grieved(tmp_path: Path) -> None:
+    """By arc and kind, and past a row whose metadata cannot be read (#953)."""
+    store = MemoryStore(tmp_path / "memories.db")
+    kinds = {"arc-1": ("arc_close", "arc"), "mem-1": ("drop", "memory")}
+    for referent, (subtype, kind) in kinds.items():
+        breadcrumb.write_breadcrumb(
+            store=store, intensity=5.0, subtype=subtype, referent_type=kind, referent_id=referent, content="gone",
+            residue_emotion=None,
+        )
+    damaged = breadcrumb.write_breadcrumb(
+        store=store, intensity=5.0, subtype="arc_close", referent_type="arc", referent_id="arc-2", content="gone",
+        residue_emotion=None,
+    )
+    store._conn.execute("UPDATE memories SET metadata_json = '{' WHERE id = ?", (damaged,))
+    store._conn.commit()
+    assert [store.arc_close_grief_exists(i) for i in ("arc-1", "mem-1", "arc-2", "arc-3")] == [True, False, False, False]
+
+
 def test_handle_arc_close_writes_breadcrumb_above_threshold(tmp_path: Path) -> None:
     from brain import grief
 

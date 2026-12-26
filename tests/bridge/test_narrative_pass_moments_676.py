@@ -223,8 +223,7 @@ def test_wherever_a_pass_dies_the_next_one_ends_with_the_same_arcs(tmp_path: Pat
         for n in range(1, writes + 1):
             _, arcs, grieved = run(tmp_path / f"{after}-{n}", n, after=after)
             assert arcs == whole, f"write {n}, {'after' if after else 'before'} it"
-            # a pass that dies between the close and its grief loses the grief (#953)
-            assert grieved == (0 if (n, after) == (2, True) else 1), (n, after)
+            assert grieved == 1, (n, after)  # the grief is written before the close (#953)
 
 
 def test_an_older_dream_is_not_looked_up(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:
