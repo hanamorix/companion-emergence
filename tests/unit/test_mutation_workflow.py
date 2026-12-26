@@ -7,7 +7,11 @@ code of brain/ instead of running it cannot pass on that copy; it carries ``read
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,16 +45,28 @@ def test_a_failed_clean_pass_is_retried_like_a_failed_stats_pass() -> None:
     assert "Failed to run clean test" in loop_exit
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the workflow's bash, which only runs on ubuntu")
 @pytest.mark.no_base_failure(reason=_REASON)
-def test_each_mutant_drops_the_temp_dirs_of_its_passing_tests() -> None:
-    """mutmut's forked children end with os._exit, so pytest's at-exit cleanup of its numbered temp dirs never runs.
+def test_the_mutation_run_drops_old_mutants_temp_dirs_and_never_reuses_a_test_folder(tmp_path: Path) -> None:
+    """mutmut's forked children end with os._exit, so pytest's at-exit cleanup of its numbered temp dirs never runs:
+    about 2 GB per 1000 mutants of brain/memory stayed on disk, and that runner died near 5000 (#882).
 
-    Under the default retention ("all") every mutant's tmp_path dirs stay on disk: about 2 GB per 1000 mutants of
-    brain/memory, whose runner died near 5000 (#882). "failed" deletes a passing test's dir at teardown."""
+    pytest's own `tmp_path_retention_policy=failed` is not the fix: the next test case then gets the deleted folder's
+    name, and tests of code that caches per path fail on it."""
     workflow = _workflow()
-    config = workflow[workflow.index("write_config() {") :]
-    config = config[: config.index("\n          }")]
-    assert "'    -o' '    tmp_path_retention_policy=failed'" in config
+    assert "-o' '    tmp_path_retention_policy" not in workflow
+    assert "while sleep 60; do drop_old_temp_dirs; done" in workflow
+    function = re.search(r"^ +drop_old_temp_dirs\(\) \{\n.*?^ +\}\n", workflow, re.M | re.S)
+    assert function is not None
+
+    root = tmp_path / "pytest-of-runner"
+    for name, minutes in {"pytest-1": 60, "pytest-2": 16, "pytest-3": 14, "pytest-4": 0, "other": 60}.items():
+        (root / name / "test_x0").mkdir(parents=True)
+        then = time.time() - minutes * 60
+        os.utime(root / name, (then, then))
+    env = {**os.environ, "TMPDIR": str(tmp_path)}
+    subprocess.run(["bash", "-ec", function.group(0) + "drop_old_temp_dirs"], env=env, check=True)
+    assert sorted(path.name for path in root.iterdir()) == ["other", "pytest-3", "pytest-4"]
 
 
 def _item(nodeid: str, marks: list[dict]) -> SimpleNamespace:

@@ -140,8 +140,14 @@ jobs:
           if ! [[ "$minutes" =~ ^[0-9]+$ ]]; then echo "::error::max_minutes must be a number"; exit 1; fi
           mkdir -p report
           marker_expr='not live and not requires_claude_cli and not integration and not requires_network and not reads_source'
-          # tmp_path_retention_policy=failed: each mutant runs in a forked child that ends with os._exit, so pytest's
-          # at-exit cleanup never runs and every tmp_path dir stays: about 2 GB per 1000 brain/memory mutants (#882).
+          # Each mutant runs in a forked child that ends with os._exit, so pytest's at-exit cleanup never runs and its
+          # numbered temp dir stays: about 2 GB per 1000 brain/memory mutants (#882). Drop the ones that are done: no new
+          # test folder for 15 minutes, longer than one test may take (pyproject's 600 s timeout). Not pytest's own
+          # tmp_path_retention_policy=failed: the next test case then gets the deleted folder's name, and tests of code
+          # that caches per path fail on it.
+          drop_old_temp_dirs() {
+            find "${TMPDIR:-/tmp}"/pytest-of-*/ -mindepth 1 -maxdepth 1 -type d -name 'pytest-[0-9]*' -mmin +15 -exec rm -rf {} + || true
+          }
           write_config() {
             printf '%s\n' \
               '[mutmut]' \
@@ -153,8 +159,7 @@ jobs:
               '    app' '    scripts' '    docs' '    examples' '    expressions' '    hooks' '    relay' '    wizard-validation' \
               '    CHANGELOG.md' '    README.md' '    INSTALL.md' \
               'pytest_add_cli_args =' \
-              '    -p' '    no:tdd-guard' '    -p' '    no:randomly' '    -o' '    tmp_path_retention_policy=failed' \
-              '    -m' "    ${marker_expr}" > setup.cfg
+              '    -p' '    no:tdd-guard' '    -p' '    no:randomly' '    -m' "    ${marker_expr}" > setup.cfg
             if [ -s report/excluded-tests.txt ]; then
               while read -r id; do printf '    --deselect\n    %s\n' "$id" >> setup.cfg; done < report/excluded-tests.txt
             fi
@@ -167,6 +172,8 @@ jobs:
           cat setup.cfg
           set +e
           : > report/excluded-tests.txt
+          (while sleep 60; do drop_old_temp_dirs; done) > /dev/null 2>&1 &
+          trap "kill $!" EXIT
           attempt=0
           while true; do
             timeout "${minutes}m" .venv/bin/python -m mutmut run 2>&1 | tee mutmut-run.log
