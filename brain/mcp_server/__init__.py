@@ -30,6 +30,7 @@ from mcp.server.stdio import stdio_server
 from brain.mcp_server.tools import register_tools
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.utils.llm_output import whole_text
 
 __all__ = ["run_server", "register_tools"]
 
@@ -52,7 +53,7 @@ async def _readable_lines() -> AsyncIterator[str]:
     async for line in anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")):
         if "\\ud" in line.lower():  # an escaped half, or a whole emoji escaped as its two halves
             with suppress(ValueError, RecursionError):  # not JSON: the library answers for it
-                line = json.dumps(json.loads(line), ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
+                line = whole_text(json.dumps(json.loads(line), ensure_ascii=False))
         yield line
 
 

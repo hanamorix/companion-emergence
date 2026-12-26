@@ -36,8 +36,10 @@ def extract_json_object(raw: str) -> str:
 
 def whole_text(text: str) -> str:
     """``text`` with "?" for half an emoji (a lone surrogate, which a model's JSON escape can leave): no text file, database
-    or answer to the app can hold one, so it would cost the whole message (#1001)."""
-    return text.encode("utf-8", "replace").decode("utf-8")
+    or answer to the app can hold one, so it would cost the whole message (#1001). Two halves that ended up side by side, when
+    two pieces were put together, are one emoji again (#1008)."""
+    joined = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+    return joined.encode("utf-8", "replace").decode("utf-8")
 
 
 def _whole_texts(value: Any) -> Any:

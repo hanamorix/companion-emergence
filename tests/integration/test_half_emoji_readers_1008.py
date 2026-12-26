@@ -81,9 +81,41 @@ def test_a_streamed_reply() -> None:
     delta = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": f"sea {HALF}"}}
     snapshot = {"type": "assistant", "message": {"content": [{"type": "text", "text": f"sea {HALF}"}]}}
     streamed = _stream(None, iter([json.dumps({"type": "stream_event", "event": delta}) + "\n"]), tools=None)
-    assert _shown(*(e.text for e in streamed if isinstance(e, TextDelta))) == ["sea ?"]
+    assert _shown("".join(e.text for e in streamed if isinstance(e, TextDelta))) == ["sea ?"]
     fallback = _stream(None, iter([json.dumps(snapshot) + "\n"]), tools=None)
     assert _shown(*(e.content for e in fallback if isinstance(e, StreamDone))) == ["sea ?"]
+
+
+def _pieces(*texts: str, end: dict | None = None) -> list:
+    """What the stream gives for a reply that arrives in these pieces, with ``end`` as its last frame (default: none)."""
+    deltas = [{"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}} for t in texts]
+    frames = [{"type": "stream_event", "event": d} for d in deltas] + ([end] if end else [])
+    return _stream(None, iter([json.dumps(f) + "\n" for f in frames]), tools=None)
+
+
+@pytest.mark.parametrize(
+    ("pieces", "shown"),
+    [
+        (["the sea \ud83c", "\udf0a at night"], ["the sea ", "\U0001f30a at night"]),
+        (["\ud83c", "\udf0a"], ["\U0001f30a"]),
+        (["the sea \ud83c", " at night"], ["the sea ", "? at night"]),
+        (["the sea \ud83c"], ["the sea ", "?"]),
+    ],
+    ids=["whole again", "nothing but the emoji", "its other half never comes", "the reply ends on it"],
+)
+def test_an_emoji_cut_between_two_pieces_of_a_streamed_reply(pieces: list[str], shown: list[str]) -> None:
+    """The transcript keeps the pieces put together, so a half waits for the piece that may hold the other one."""
+    for end in (None, {"type": "result", "subtype": "success", "is_error": False, "result": ""}):
+        events = _pieces(*pieces, end=end)
+        assert _shown(*(e.text for e in events if isinstance(e, TextDelta))) == _shown(*shown)
+        assert _shown(*(e.content for e in events if isinstance(e, StreamDone))) == _shown("".join(shown))
+
+
+def test_an_emoji_cut_between_two_blocks_of_a_reply() -> None:
+    blocks = [{"type": "text", "text": "the sea \ud83c"}, {"type": "text", "text": "\udf0a"}]
+    snapshot = json.dumps({"type": "assistant", "message": {"content": blocks}}) + "\n"
+    events = _stream(None, iter([snapshot]), tools=None)
+    assert _shown(*(e.content for e in events if isinstance(e, StreamDone))) == _shown("the sea \U0001f30a")
 
 
 def test_a_draft(tmp_path: Path) -> None:

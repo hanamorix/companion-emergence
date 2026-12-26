@@ -26,6 +26,7 @@ from brain.tools import NELL_TOOL_NAMES
 from brain.tools.dispatch import dispatch
 from brain.tools.naming import fill_tool_prefix, fill_tool_result
 from brain.tools.schemas import ADD_NAME_TOOL_NAME, build_schemas
+from brain.utils.llm_output import whole_text
 
 # Tools dispatched to the running bridge over its local HTTP API instead of
 # in-process (INC-4, S9/S10): the per-turn MCP tool process never builds the
@@ -173,7 +174,7 @@ def register_tools(
             result = fill_tool_result(result, tool_prefix)
             # "?" for half an emoji or a file name that is no valid text: the library can't write one out and would end the
             # whole server on it (#1016).
-            payload = json.dumps(result, default=str, ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
+            payload = whole_text(json.dumps(result, default=str, ensure_ascii=False))
             monologue_text: str | None = (
                 result.get("monologue_text") if isinstance(result, dict) else None
             )
