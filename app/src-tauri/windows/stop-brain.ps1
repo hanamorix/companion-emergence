@@ -14,22 +14,24 @@ param(
 
 $root = $Runtime.TrimEnd('\') + '\'
 
+# Always call it as @(Get-Running): a function returns a single process without its array, and in
+# PowerShell 5.1 that has no Count, so one running brain would look like none.
 function Get-Running {
-  @(Get-CimInstance Win32_Process | Where-Object {
+  Get-CimInstance Win32_Process | Where-Object {
       $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
-    })
+    }
 }
 
 function Wait-Gone([int]$Seconds) {
   $until = (Get-Date).AddSeconds($Seconds)
-  while ((Get-Running).Count -gt 0) {
+  while (@(Get-Running).Count -gt 0) {
     if ((Get-Date) -gt $until) { return $false }
     Start-Sleep -Milliseconds 500
   }
   return $true
 }
 
-$running = Get-Running
+$running = @(Get-Running)
 if (-not $Stop) { if ($running.Count -gt 0) { exit 10 } else { exit 0 } }
 
 # A brain started by the app has --persona-dir <home>\personas\<name>, one started by Task
@@ -53,6 +55,6 @@ foreach ($name in $brains.Keys) {
 }
 
 if ($brains.Count -gt 0 -and (Wait-Gone 10)) { exit 0 }
-Get-Running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+@(Get-Running) | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 if (Wait-Gone 10) { exit 0 }
 exit 1

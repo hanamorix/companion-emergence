@@ -47,7 +47,6 @@ def _powershell(runtime: Path, *args: str) -> int:
 
 
 @windows_only
-@pytest.mark.slow(reason="starts PowerShell several times")
 @pytest.mark.no_base_failure(reason="Windows only, and the check runs on Linux, where it is skipped; the script is new")
 def test_finds_and_stops_only_what_runs_from_the_runtime_folder(tmp_path):
     ping = Path("C:/Windows/System32/PING.EXE")
@@ -62,7 +61,7 @@ def test_finds_and_stops_only_what_runs_from_the_runtime_folder(tmp_path):
         for folder in (runtime, beside):
             procs.append(subprocess.Popen([str(folder / "held.exe"), "-t", "127.0.0.1"], stdout=subprocess.DEVNULL))
         time.sleep(1)
-        assert _powershell(runtime) == 10
+        assert _powershell(runtime) == 10  # a single process counts too
         assert _powershell(runtime, "-Stop") == 0
         assert procs[0].wait(timeout=10) is not None
         assert procs[1].poll() is None
