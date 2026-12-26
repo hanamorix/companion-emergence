@@ -240,6 +240,7 @@ _FILES: dict[str, tuple[dict, tuple, object, object]] = {
             "last_growth_at": _T,
             "tick_count": 41,
             "last_trigger": "open",
+            "last_decay_at": None,  # every repair writes it null, so no backup's older time is used (#960)
             "later": _LATER,
         },
         ("tick_count",),

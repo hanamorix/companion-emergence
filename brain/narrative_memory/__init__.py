@@ -4,7 +4,7 @@ Third member of the Memory & time cluster (Tier 1 #1). Public surface:
     run_pass(persona_dir, *, event_bus, ...) — ArcUpdatePass orchestrator
 
 Inherits substrate from felt-time (FeltTimeState anchors + lived_age) and
-forgetting (policy.is_exempt + salience.score). Its spec (the 2026-05-19
+forgetting (soul-linked ids + salience.score). Its spec (the 2026-05-19
 narrative-memory design) was never committed and is lost (#797).
 """
 
@@ -21,16 +21,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-import numpy as np
-
 from brain import dev_constants
 from brain.felt_time.anchors import _parse_ts
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.membership import (
-    EmbeddingsView,
-    HebbianView,
-    is_candidate,
-)
+from brain.narrative_memory.membership import HebbianView, is_candidate
 from brain.narrative_memory.policy import arc_title, arc_to_extend, should_close
 from brain.narrative_memory.state import (
     RECENTLY_CLOSED_CAP,
@@ -78,7 +72,6 @@ def run_pass(
     salience_score: Callable[..., float],
     is_exempt: Callable[[_MemoryLike], bool],
     hebbian: HebbianView,
-    embeddings: EmbeddingsView,
     felt_time_state: Any,
     store_available: bool = True,
 ) -> dict[str, int | float]:
@@ -88,7 +81,7 @@ def run_pass(
       1. Load state from disk
       2. Anchor sweep — open new arcs / extend existing arcs
       3. Candidate sweep — apply is_candidate against each open arc
-      4. Member-cap enforcement — evict lowest-salience past MAX_ARC_MEMBERS
+      4. Member-cap enforcement — past MAX_ARC_MEMBERS evict related memories first, a moment's own last
       5. Close sweep — staleness + all-members-lost
       6. Persist state.json + publish event_bus aggregate
 
@@ -107,7 +100,6 @@ def run_pass(
         # a missing one: every use below already handles None, and the strict state save would raise on it.
         _LOG.warning("narrative_memory: felt-time lived age is not finite (%r); treating it as unknown", lived_age_now)
         lived_age_now = None
-    centroid_cache: dict[str, np.ndarray | None] = {}
     # Arcs opened or extended in THIS pass — staleness check skips them
     # so a freshly-touched arc can't close in the same tick.
     touched_arc_ids: set[str] = set()
@@ -147,10 +139,7 @@ def run_pass(
             untitled += 1
         elif target_arc_id is None:
             arc_id = _make_arc_id(anchor.ref, anchor.ts_iso)
-            # Seed-member salience defaults to 0.0 because the seed memory
-            # hasn't been independently scored at anchor-fire time. Cap
-            # eviction can promote it on subsequent passes once its salience
-            # is computed naturally via the candidate-sweep path.
+            # A moment's own memories are never scored: 0.0 marks them, and the member cap evicts them last (#952).
             seed_members: list[ArcMember] = []
             for sid in anchor.seed_memory_ids:
                 seed_members.append(
@@ -246,12 +235,16 @@ def run_pass(
                 continue
             if is_exempt(memory):
                 continue
-            hit, via = is_candidate(
-                memory, arc, hebbian=hebbian, embeddings=embeddings, centroid_cache=centroid_cache
-            )
-            if not hit:
+            if not is_candidate(memory, arc, hebbian=hebbian):
                 continue
             sal = salience_score(memory, ctx=None)
+            over = len(arc.members) - dev_constants.MAX_ARC_MEMBERS
+            if over >= 0:
+                # No room: it must outrank a related member that stays, or the cap below evicts one of them and the next
+                # pass adds it again. Such an arc never closes (#952).
+                related = sorted(m.salience_at_join for m in arc.members if m.salience_at_join > 0.0)
+                if over >= len(related) or sal <= related[over]:
+                    continue
             new_member = ArcMember(
                 memory_id=memory.id,
                 joined_at_iso=_now_iso(),
@@ -271,7 +264,7 @@ def run_pass(
                     "ts_iso": new_member.joined_at_iso,
                     "lived_age_hours": new_member.lived_age_at_join,
                     "salience_at_join": sal,
-                    "via": via,
+                    "via": "hebbian",
                 },
             )
             counts["extended"] += 1
@@ -280,8 +273,8 @@ def run_pass(
     for arc_id, arc in list(state.open.items()):
         if len(arc.members) <= dev_constants.MAX_ARC_MEMBERS:
             continue
-        # Sort by salience ascending; drop lowest until at cap
-        sorted_members = sorted(arc.members, key=lambda m: m.salience_at_join)
+        # Related memories go first, the lowest salience before the rest; a moment's own memories (0.0) last, oldest first.
+        sorted_members = sorted(arc.members, key=lambda m: m.salience_at_join or math.inf)
         evictions = len(arc.members) - dev_constants.MAX_ARC_MEMBERS
         evicted = sorted_members[:evictions]
         kept = sorted(sorted_members[evictions:], key=lambda m: m.joined_at_iso)

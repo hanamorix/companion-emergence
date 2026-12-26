@@ -20,6 +20,7 @@ from pathlib import Path
 
 from brain.felt_time.state import Anchor
 from brain.health.json_io import Recovery, iter_jsonl
+from brain.health.log_rotation import archive_rows, year_archives
 
 
 def _parse_ts(text: object) -> datetime | None:
@@ -124,14 +125,23 @@ def extract_all_with_meta(persona_dir: Path) -> tuple[list[Anchor], ExtractMeta]
     return [a for _, _, a in keyed], ExtractMeta(dream_ids=dream_ids, skipped_rows=skipped)
 
 
+def _rows(persona_dir: Path, filename: str) -> Iterator[tuple[str, dict]]:
+    """(source_ref, row) for every valid row of a log, its year archives first: the rotation moves a year's rows whether
+    they were read or not (#954). An unreadable log raises. A damaged archive is repaired as it is read, and one that
+    cannot be read gives a warning (``archive_rows``), so it never stops felt time for good."""
+    log_path = persona_dir / filename
+    for archive in year_archives(persona_dir, log_path.stem):
+        for idx, row in enumerate(archive_rows(archive, persona_dir), start=1):
+            yield f"{archive.name}:{idx}", row
+    for idx, row in enumerate(iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir), start=1):
+        yield f"{filename}:{idx}", row
+
+
 def _counting_rows(persona_dir: Path, type_: str) -> Iterator[tuple[datetime | None, Anchor | None, dict]]:
     """One source's rows that count, in file order: (parsed time, anchor, row). The time is None for a row whose time
     cannot be ordered; the anchor is None too then, and for a row whose label is empty. An unreadable log raises."""
     src = _SOURCES[type_]
-    # enumerate wraps the canonical reader to produce a valid-entry-index
-    # for source_ref (1-based, contiguous over non-corrupt dicts).
-    path = persona_dir / src.filename
-    for entry_idx, entry in enumerate(iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir), start=1):
+    for source_ref, entry in _rows(persona_dir, src.filename):
         if src.events is not None and entry.get("event") not in src.events:
             continue
         if src.counts is not None and not src.counts(entry):
@@ -149,7 +159,7 @@ def _counting_rows(persona_dir: Path, type_: str) -> Iterator[tuple[datetime | N
             type=type_,
             ts=ts,
             label=str(label),
-            source_ref=f"{src.filename}:{entry_idx}",
+            source_ref=source_ref,
             event_type=entry.get("event", "") if src.events is not None else "",
         ), entry
 

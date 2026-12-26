@@ -29,6 +29,7 @@ from pathlib import Path
 
 from brain.bridge.persisted_cadence import advance, is_due, load_cadence, save_cadence
 from brain.health.json_io import Recovery, iter_jsonl, read_jsonl, read_jsonl_tail
+from brain.health.log_rotation import archive_rows, year_archives
 from brain.initiate import presence_state
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import lenient_utc
@@ -210,6 +211,16 @@ def _compute_ignore_streak_bounded(
                 "returning saturated count",
                 window_n_max,
             )
+    # The yearly rotation archives what was dismissed or answered, so the streak goes on in there (#975). Only a resolution
+    # from after an archive's year ends it: an older one can still be live, waiting for a clearer answer (#935).
+    for archive in reversed(year_archives(persona_dir, audit_path.stem)):
+        year = archive.name.split(".")[1]
+        if len(rows) >= window_n_max or _has_resolution([r for r in rows if str(r.get("ts"))[:4] > year]):
+            break
+        # A rotation cut short leaves a row in both, and then maybe two versions of it in the archive; the newest counts.
+        have = {r.get("audit_id") for r in rows}
+        archived = {r.get("audit_id"): r for r in archive_rows(archive, persona_dir)}
+        rows = [*(r for audit_id, r in archived.items() if audit_id not in have), *rows]
     return _ignore_streak_from_rows(rows)
 
 
