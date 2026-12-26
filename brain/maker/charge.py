@@ -7,16 +7,14 @@ recent activity) so it is recovery-robust — no scattered producer hooks.
 """
 from __future__ import annotations
 
-import logging
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from brain.health.json_io import read_json, write_json
+from brain.health.entries import Parts, Value
+from brain.health.json_io import Recovery, read_json, write_json
 from brain.utils.time import hours_since
-
-logger = logging.getLogger(__name__)
 
 _CHARGE_FILE = "maker_charge.json"
 
@@ -32,46 +30,73 @@ class MakerCharge:
     emotion_part: float = 0.0
     soul_part: float = 0.0
     dream_part: float = 0.0
+    extra: dict = field(default_factory=dict)  # saved names this app does not know, written back as read (#838 3.13)
 
 
 def _charge_path(persona_dir: Path) -> Path:
     return persona_dir / _CHARGE_FILE
 
 
+_PARTS = ("emotion_part", "soul_part", "dream_part")
+
+
+def _check_charge(value: dict) -> None:
+    """The charge, what built it and when it was last aged, which belong together: the charge is the sum of its parts."""
+    if not math.isfinite(float(value["charge"])):
+        raise ValueError("the charge is not finite")
+    for key in _PARTS:  # absent in a file an older brain wrote (#721)
+        part = float(value.get(key, 0.0))
+        if not (math.isfinite(part) and part >= 0.0):
+            raise ValueError(f"{key} is not a number of 0 or more")
+    _check_stamp(value["last_tick_ts"])
+
+
+def _check_stamp(value: object) -> None:
+    if value is not None and not isinstance(value, str):
+        raise TypeError("a time as text, or null")
+
+
+# Three entries (#838 3.13, 3.16). Accepted edge (P4): in a file that does not parse, a charge an older brain wrote without the
+# three parts reads as damaged and is taken from a backup, else starts again from 0.
+_ENTRIES = Parts(
+    {
+        "charge": Value(
+            _check_charge,
+            keys=("charge", *_PARTS, "last_tick_ts"),
+            default=lambda: {"charge": 0.0, "last_tick_ts": None},
+        ),
+        "last_fire_ts": Value(_check_stamp, written=(str, type(None)), default=lambda: None),
+        "prior_soul_count": Value(int, written=(int,), default=int),
+    }
+)
+_KNOWN = ("charge", *_PARTS, "last_tick_ts", "last_fire_ts", "prior_soul_count")
+
+
 def load_charge(persona_dir: Path) -> MakerCharge:
-    """Load persisted charge; cold default on missing/corrupt (fail-safe)."""
-    path = _charge_path(persona_dir)
-    raw = read_json(path, default=dict, expect=dict)
-    try:
-        charge = float(raw.get("charge", 0.0))
-        if not math.isfinite(charge):
-            # A legacy NaN/Infinity would make every later (strict) save raise. Clamp only the charge; the cooldown
-            # timestamps and the soul count are still readable and stay.
-            logger.warning("maker charge in %s is not finite (%r): starting the charge from 0.0", path, charge)
-            charge = 0.0
-        # What built the charge (#721): 0.0 when absent (a file an older brain wrote), unreadable or not finite.
-        parts: dict[str, float] = {}
-        for key in ("emotion_part", "soul_part", "dream_part"):
-            try:
-                value = float(raw.get(key, 0.0))
-            except (ValueError, TypeError):
-                value = 0.0
-            parts[key] = value if math.isfinite(value) and value > 0.0 else 0.0
-        return MakerCharge(
-            charge=charge,
-            last_tick_ts=raw.get("last_tick_ts"),
-            last_fire_ts=raw.get("last_fire_ts"),
-            prior_soul_count=int(raw.get("prior_soul_count", 0)),
-            emotion_part=parts["emotion_part"],
-            soul_part=parts["soul_part"],
-            dream_part=parts["dream_part"],
-        )
-    except (ValueError, TypeError):
-        return MakerCharge(charge=0.0, last_tick_ts=None, last_fire_ts=None, prior_soul_count=0)
+    """Load persisted charge; cold default when missing. A damaged file is repaired entry by entry. One that cannot be read
+    raises ``OSError``, so that nothing is saved over it (#838 B72)."""
+    raw = read_json(
+        _charge_path(persona_dir),
+        default=lambda: {"charge": 0.0, "last_tick_ts": None, "last_fire_ts": None, "prior_soul_count": 0},
+        recover=Recovery.CONTENT,
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
+    )
+    return MakerCharge(
+        charge=float(raw["charge"]),
+        last_tick_ts=raw["last_tick_ts"],
+        last_fire_ts=raw["last_fire_ts"],
+        prior_soul_count=int(raw["prior_soul_count"]),
+        emotion_part=float(raw.get("emotion_part", 0.0)),
+        soul_part=float(raw.get("soul_part", 0.0)),
+        dream_part=float(raw.get("dream_part", 0.0)),
+        extra={k: v for k, v in raw.items() if k not in _KNOWN},
+    )
 
 
 def save_charge(persona_dir: Path, state: MakerCharge) -> None:
-    write_json(_charge_path(persona_dir), asdict(state), indent=None, fsync=False)
+    data = asdict(state)
+    write_json(_charge_path(persona_dir), {**data.pop("extra"), **data}, indent=None, fsync=False)
 
 
 def _elapsed_hours(last_tick_ts: str | None, now: datetime) -> float:

@@ -130,7 +130,7 @@ def test_a_damaged_row_waits_for_nothing_and_never_stops_the_rotation(damage: di
 
 
 def test_a_sent_row_that_cannot_be_read_whole_goes_into_the_archive(tmp_path: Path) -> None:
-    """Recording an answer rewrites the live log with the rows it can read, so this one would be lost there."""
+    """No answer can be recorded on a row that cannot be read, so it does not wait for one."""
     from brain.initiate.audit import awaits_answer
 
     row = _row("ia_1", "send_notify", _states("delivered"))

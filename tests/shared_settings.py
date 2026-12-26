@@ -1118,13 +1118,14 @@ def check_g4(source: str | Parsed, relpath: str) -> list[Finding]:
 
 
 def check_g5(source: str | Parsed, relpath: str) -> list[Finding]:
-    """G5: key ownership, no ``model.`` key literal outside model_tier.py (``set_values`` ownership is R1d)."""
+    """G5: key ownership, no ``model.`` key literal outside model_tier.py (``set_values`` ownership is R1d). A literal ending in
+    ``.safetensors`` is a weights file's name (``model.safetensors``, the library's own), not a setting's key."""
     p = parse(source)
     out: list[Finding] = []
     if relpath.removeprefix("brain/") == "bridge/model_tier.py":
         return out
     for node in p.nodes:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("model.") and id(node) not in p.docstrings:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("model.") and not node.value.endswith(".safetensors") and id(node) not in p.docstrings:
             out.append(_finding("G5", relpath, node.lineno, f"model key literal {node.value!r}", f"model. key literal {node.value!r} outside model_tier.py"))
     return out
 

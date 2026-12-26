@@ -55,7 +55,7 @@ from brain import dev_constants
 from brain.bridge.cli_throttle import ShutdownDeferred
 from brain.bridge.provider_auth import ProviderAuthDeferred
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
-from brain.health.json_io import Recovery, read_json
+from brain.health.json_io import JsonFileError
 from brain.self_model.gap import Gap
 from brain.self_model.state import (
     STATE_FILENAME as SELF_MODEL_STATE_FILENAME,
@@ -502,6 +502,8 @@ def _change_current_gap(persona_dir: Path, change: Callable[[Gap], None]) -> dic
     except LockTimeoutError as exc:
         logger.warning("reconcile_self_read: %s; nothing was changed", exc)
         return {"error": _busy_text(exc)}
+    except JsonFileError as exc:  # #838 B72: the state cannot be read; nothing was changed
+        return _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
     return None
 
 
@@ -517,8 +519,6 @@ def _undo_acknowledgement(persona_dir: Path, before: Gap, acknowledged: Gap) -> 
     """
     try:
         with locked(persona_dir):
-            # Raises when the file cannot be read; load_or_recover gives an empty state then, as if the gap had changed.
-            read_json(persona_dir / SELF_MODEL_STATE_FILENAME, default=lambda: None, recover=Recovery.CONTENT)
             state, _recovered = load_or_recover(persona_dir)
             if state.current_gap == acknowledged:
                 save(persona_dir, SelfModelState(current_gap=before, gap_history=state.gap_history))

@@ -400,7 +400,14 @@ def _grieving(persona: Path, *arc_ids: str) -> None:
     _hold(persona, *(_arc(i, "m1", _memory(persona, love=9.0), title=i, age=100.0, seed_memory_ids=("m1",)) for i in arc_ids))
 
 
-@pytest.mark.parametrize("failure", [sqlite3.OperationalError("database is locked"), OSError(28, "No space left on device")])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sqlite3.OperationalError("database is locked"),
+        OSError(28, "No space left on device"),
+        sqlite3.DatabaseError("database disk image is malformed"),  # damage, which the app repairs (#838)
+    ],
+)
 def test_an_arc_whose_grief_cannot_be_saved_stays_open_until_it_can(
     persona: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
@@ -451,12 +458,14 @@ def test_grief_that_can_never_be_written_does_not_keep_its_arc_open(
     assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == []
 
 
-def test_an_arc_that_cannot_be_read_while_it_closes_stays_open_until_it_can(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_arc_that_cannot_be_read_while_it_closes_stays_open_until_it_can(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Closed with one of these reads missing, it would count as no loss or as weightless and never be grieved (#992)."""
     real = MemoryStore.get
     reads: list[str] = []
 
-    def closing(name: str, failing: int) -> tuple[int, list[str], int]:
+    def closing(name: str, failing: int, failure: Exception) -> tuple[int, list[str], int]:
         persona = tmp_path / name
         persona.mkdir()
         kept, gone = _memory(persona, love=9.0), _memory(persona, love=9.0)
@@ -466,7 +475,7 @@ def test_an_arc_that_cannot_be_read_while_it_closes_stays_open_until_it_can(tmp_
         def get(self: MemoryStore, memory_id: str, **kwargs: Any) -> Memory | None:
             reads.append(memory_id)
             if len(reads) == failing:
-                raise sqlite3.OperationalError("disk I/O error")
+                raise failure
             return real(self, memory_id, **kwargs)
 
         reads.clear()
@@ -476,9 +485,12 @@ def test_an_arc_that_cannot_be_read_while_it_closes_stays_open_until_it_can(tmp_
         _pass(persona, lived=200.0)
         return len(_events(persona, "arc_closed")), [a.id for a in _open(persona)], _grief(persona).count("arc_close")
 
-    assert closing("whole", 0) == (2, [], 2)
-    for failing in range(1, len(reads) + 1):
-        assert closing(f"read-{failing}", failing) == (2, [], 2), f"read {failing} failed"
+    failures = (sqlite3.OperationalError("disk I/O error"), sqlite3.DatabaseError("database disk image is malformed"))
+    for failure in failures:
+        kind = type(failure).__name__
+        assert closing(f"{kind}-whole", 0, failure) == (2, [], 2), kind
+        for failing in range(1, len(reads) + 1):
+            assert closing(f"{kind}-read-{failing}", failing, failure) == (2, [], 2), f"{kind}, read {failing} failed"
 
 
 def _damage(persona: Path, column: str, where: str, *values: str) -> None:

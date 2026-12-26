@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from brain.memory.store import MemoryStore
 
+from brain import dev_constants
 from brain.health.json_io import (
     JsonFileError,
     Recovery,
@@ -75,10 +76,10 @@ def _state_path(persona_dir: Path) -> Path:
     return persona_dir / _STATE_FILE
 
 
-def _load_state(persona_dir: Path) -> dict | None:
-    # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is "no state".
+def _load_state(persona_dir: Path) -> dict:
+    # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is {}, no state.
     return read_json(
-        _state_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
     )
 
 
@@ -116,10 +117,10 @@ def should_run_soul_candidate_repair(persona_dir: Path) -> bool:
     Targets: auto_pending candidates with session_id=="monologue".
     """
     existing = _load_state(persona_dir)
-    if existing is not None and existing.get("status") == "complete":
+    if existing.get("status") == "complete":
         return False
 
-    records = read_jsonl(persona_dir / _CANDIDATES_FILE)
+    records = read_jsonl(persona_dir / _CANDIDATES_FILE, persona_dir=persona_dir)
 
     return any(
         r.get("status") == _TARGET_STATUS and r.get("session_id") == _TARGET_SESSION_ID
@@ -142,7 +143,7 @@ def run_soul_candidate_repair(
         Open MemoryStore for memory content lookup.  Provider-free — no LLM calls.
     """
     existing = _load_state(persona_dir)
-    if existing is not None and existing.get("status") == "complete":
+    if existing.get("status") == "complete":
         return SoulCandidateRepairReport(
             repaired=existing.get("repaired", 0),
             expired=existing.get("expired", 0),
@@ -172,7 +173,7 @@ def _repair_locked(
     """Read-modify-rewrite with the file lock already held by the caller."""
     try:
         # RAISE: the records are rewritten below, so a failed read must stop here, not look like a short file.
-        records = read_jsonl(candidates_path, recover=Recovery.RAISE)
+        records = read_jsonl(candidates_path, recover=Recovery.RAISE, persona_dir=persona_dir)
     except JsonFileError as exc:
         # A read it could not do is NOT a completed repair: no state file is written, so the next start tries again (#460).
         logger.warning(
@@ -284,5 +285,12 @@ def _build_text(old_text: str, content: str) -> str:
 
 
 def _save_candidates(candidates_path: Path, records: list[dict]) -> None:
-    """Atomic write of soul_candidates.jsonl (the caller holds the file lock)."""
-    write_jsonl(candidates_path, records, fsync=False, nonfinite="null")
+    """Atomic write of soul_candidates.jsonl with the shared backup chain (#838 7.7); the caller holds the file lock."""
+    write_jsonl(
+        candidates_path,
+        records,
+        fsync=False,
+        nonfinite="null",
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=candidates_path.parent,
+    )

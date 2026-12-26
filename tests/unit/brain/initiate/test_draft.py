@@ -164,6 +164,18 @@ def test_read_drafts_since_multiline_body(tmp_path: Path) -> None:
     assert "Line two" in result[0].body
 
 
+def test_a_demoted_block_is_not_part_of_the_fragment_before_it(tmp_path: Path) -> None:
+    from brain.initiate.draft import add_draft_block, read_drafts_since  # noqa: PLC0415
+
+    append_draft_fragment(tmp_path, timestamp="2026-06-04T09:00:00", source="dream", body="Before.")
+    add_draft_block(tmp_path, "\n---\ndemoted_by: d_reflection\n---\n(candidate c2 filtered)\n\n")
+    append_draft_fragment(tmp_path, timestamp="2026-06-04T11:00:00", source="reflex", body="After.")
+
+    result = read_drafts_since(tmp_path, "2026-06-01T00:00:00")
+
+    assert [(f.source, f.body) for f in result] == [("dream", "Before."), ("reflex", "After.")]
+
+
 def test_read_drafts_since_tz_aware_cutoff(tmp_path: Path) -> None:
     """Tz-aware cutoff is coerced to naive for comparison without raising."""
     from brain.initiate.draft import read_drafts_since  # noqa: PLC0415

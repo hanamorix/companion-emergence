@@ -10,19 +10,37 @@ from pathlib import Path
 from typing import Literal
 
 from brain.health.json_io import write_json
+from brain.migrator.install_swap import INSTALL_AS_NEEDS_FORCE
+from brain.migrator.left_out import LeftOut
 from brain.migrator.og import FileManifest
 from brain.migrator.transform import SkippedMemory
 
 SourceKind = Literal["nellbrain", "emergence-kit", "companion-emergence"]
+
+_COMPLETE_HEADLINE = "Migration complete."
+_INCOMPLETE_HEADLINE = "Import incomplete: some things could not be brought over."
+_ADVICE_AFTER_INSTALL = (
+    "To bring them over, fix the files listed above and run the same command again with --force. Do this before you use this "
+    "kindled: the new import starts from the beginning, so what happens with this kindled in between will not be in the new "
+    "one. The kindled imported now is then replaced and kept as a backup, which the app never deletes."
+)
+_ADVICE_AFTER_OUTPUT = (
+    "To bring them over, fix the files listed above and run the same command again with --force. The output folder written "
+    "now is then replaced and kept as a backup, which the app never deletes."
+)
+
+
+def _count(value: int | None) -> str:
+    return "not counted" if value is None else f"{value:,}"
 
 
 @dataclass(frozen=True)
 class MigrationReport:
     """Aggregated outcome of a single migrator run."""
 
-    memories_migrated: int
+    memories_migrated: int | None  # None here and below: the database's rows could not be counted (`uncounted`)
     memories_skipped: list[SkippedMemory]
-    edges_migrated: int
+    edges_migrated: int | None
     edges_skipped: int
     elapsed_seconds: float
     source_manifest: list[FileManifest]
@@ -34,7 +52,7 @@ class MigrationReport:
     interests_skipped_reason: str | None = None
     vocabulary_emotions_migrated: int = 0
     vocabulary_skipped_reason: str | None = None
-    crystallizations_migrated: int = 0
+    crystallizations_migrated: int | None = 0
     crystallizations_skipped_reason: str | None = None
     creative_dna_migrated: bool = False
     creative_dna_skipped_reason: str | None = None
@@ -52,6 +70,20 @@ class MigrationReport:
     # NEW in v0.0.18 — kept at end for backwards-compat positional construction:
     bytes_copied: int = 0
     source_kind: SourceKind = "nellbrain"
+    left_out: list[LeftOut] = field(default_factory=list)  # any item makes the import incomplete
+    uncounted: list[LeftOut] = field(default_factory=list)  # copied as they are, their rows not countable
+    output_run: bool = False  # written to an `--output` folder, not installed
+
+    @property
+    def headline(self) -> str:
+        return _INCOMPLETE_HEADLINE if self.left_out else _COMPLETE_HEADLINE
+
+    @property
+    def advice(self) -> str | None:
+        """What to do about an incomplete import; None for a complete one."""
+        if not self.left_out:
+            return None
+        return _ADVICE_AFTER_OUTPUT if self.output_run else _ADVICE_AFTER_INSTALL
 
     def to_json(self) -> str:
         """Serialise the report to a JSON string suitable for machine parsing.
@@ -63,20 +95,22 @@ class MigrationReport:
         """
         payload = asdict(self)
         payload["kind"] = "MigrationReport"
+        payload["headline"] = self.headline
+        payload["advice"] = self.advice
         return json.dumps(payload, default=str)
 
 
 def format_report(report: MigrationReport) -> str:
     """Return the human-readable report text (printed + written to migration-report.md)."""
     lines: list[str] = []
-    lines.append("Migration complete.")
+    lines.append(report.headline)
     lines.append("")
     lines.append(
-        f"  Memories:       {report.memories_migrated:,} migrated, "
+        f"  Memories:       {_count(report.memories_migrated)} migrated, "
         f"{len(report.memories_skipped):,} skipped"
     )
     lines.append(
-        f"  Hebbian edges:  {report.edges_migrated:,} migrated, {report.edges_skipped:,} skipped"
+        f"  Hebbian edges:  {_count(report.edges_migrated)} migrated, {report.edges_skipped:,} skipped"
     )
     lines.append(
         f"  Reflex arcs:    {report.reflex_arcs_migrated:,} migrated"
@@ -103,7 +137,7 @@ def format_report(report: MigrationReport) -> str:
         )
     )
     lines.append(
-        f"  Crystallizations: {report.crystallizations_migrated:,} migrated"
+        f"  Crystallizations: {_count(report.crystallizations_migrated)} migrated"
         + (
             f" (skipped: {report.crystallizations_skipped_reason})"
             if report.crystallizations_skipped_reason
@@ -189,8 +223,23 @@ def format_report(report: MigrationReport) -> str:
         if report.next_steps_install_cmd:
             if step > 1:
                 lines.append("")
-            lines.append(f"  {step}. When satisfied, install as a persona:")
+            installs = "--install-as" in report.next_steps_install_cmd  # any other command starts an installed one
+            lines.append(f"  {step}. When satisfied, install as a persona:" if installs else f"  {step}. To start chatting:")
             lines.append(f"       {report.next_steps_install_cmd}")
+            if installs:
+                lines.append(f"       {INSTALL_AS_NEEDS_FORCE}")
+
+    if report.uncounted:
+        lines.append("")
+        lines.append("Databases that could not be counted (copied as they are):")
+        lines.extend(f"  - {item.file}: {item.reason}" for item in report.uncounted)
+
+    if report.left_out:
+        lines.append("")
+        lines.append("Left out:")
+        lines.extend(f"  - {item.file}: {item.reason}" for item in report.left_out)
+        lines.append("")
+        lines.append(report.advice)
 
     return "\n".join(lines) + "\n"
 
@@ -201,6 +250,7 @@ def write_source_manifest(
     *,
     migrated_at_utc: str | None = None,
     lived_age_hours_at_migration: float = 0.0,
+    persona_dir: Path | None = None,
 ) -> None:
     """Write source-manifest.json with every FileManifest entry + a generation timestamp."""
     payload = {
@@ -217,4 +267,4 @@ def write_source_manifest(
             for m in manifest
         ],
     }
-    write_json(path, payload, backups=3)
+    write_json(path, payload, backups=3, persona_dir=persona_dir)

@@ -16,7 +16,7 @@ import {
   rollbackBrain,
   type BrainOverlayStatus,
 } from "./appConfig";
-import { fetchHealth } from "./bridge";
+import { bridgeStatus, fetchHealth } from "./bridge";
 import { ensureBridgeCurrent } from "./bridgeVersionCheck";
 import {
   awaitStoppingBridge,
@@ -124,6 +124,16 @@ async function runningOverlay(persona: string): Promise<{ commit: string | null;
   }
 }
 
+/** True when a damaged database stopped the app and its repair has not finished, or it cannot be told whether there is a
+ *  damage note (#838): a start or restart that failed then says nothing about the brain, so no update is taken back. */
+export async function repairPending(persona: string): Promise<boolean> {
+  try {
+    return (await bridgeStatus(persona)).repair_pending === true;
+  } catch {
+    return false;
+  }
+}
+
 /** A restart the launch made, not the user: keep it off the Restart button. */
 async function restartQuietly(persona: string): Promise<boolean> {
   try {
@@ -194,6 +204,7 @@ export async function launchBrain(persona: string): Promise<LaunchResult> {
     }
   } catch (e) {
     const error = errString(e) || "the bridge didn't start";
+    if (await repairPending(persona)) return { kind: "error", error, canUseReleaseBrain: false };
     const status = (await quickP) ?? (await patientStatus());
     if (!status.active_commit) return { kind: "error", error, canUseReleaseBrain: false };
     if (status.confirmed) return { kind: "error", error, canUseReleaseBrain: true };
@@ -222,6 +233,8 @@ export async function launchBrain(persona: string): Promise<LaunchResult> {
       const restarted = await restartQuietly(persona);
       if (restarted && (await runningOverlay(persona)).commit === commit) {
         void confirmQuietly(commit);
+      } else if (!restarted && (await repairPending(persona))) {
+        return { kind: "error", error: "The brain didn't come back after a restart.", canUseReleaseBrain: false };
       } else if (status.confirmed) {
         if (!restarted) {
           return { kind: "error", error: "The brain didn't come back after a restart.", canUseReleaseBrain: true };

@@ -67,7 +67,7 @@ def make_and_wire(*, persona_dir: Path, store: Any, provider: Any,
         delta = wiring.making_emotion_delta(
             making,
             dominant_source=making_source(charge, store),
-            # A making goes to the pending queue: only the x10 fix's queue step (cut 2) rescales it (B1 PR 7).
+            # A making goes to the pending queue: the x10 fix multiplies it there, in its queue step or at the claim (cut 2).
             engine_scale=writes_engine_scale(persona_dir, store, cut=NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED),
         )
         wiring.write_making_memory(store, making, emotions=delta)

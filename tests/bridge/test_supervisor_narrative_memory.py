@@ -211,8 +211,8 @@ def test_narrative_pass_is_skipped_when_the_real_exemption_read_fails(
 def test_a_stop_after_forgetting_skips_the_narrative_pass_and_keeps_the_cadence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C3 (#456, D2): forgetting finishes its last item with the stop already requested. The narrative pass (model
-    calls) must not start, the maintenance job reports PAUSED, and its cadence file is unchanged."""
+    """C3 (#456, D2): forgetting finishes its last item with the stop already requested. The narrative pass (it
+    makes no model call) must not start, the maintenance job reports PAUSED, and its cadence file is unchanged."""
     from brain.bridge import central_cadence, cli_throttle
     from brain.paths import cadence_state_path
 

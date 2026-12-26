@@ -36,12 +36,15 @@ from brain.bridge.provider import LLMProvider
 from brain.chat.compaction import compact_conversation
 from brain.health.json_io import write_json
 from brain.ingest.buffer import (
+    NotNow,
     acquire_compaction_lock,
+    keep_damaged_turns_aside,
     list_active_sessions,
     read_cursor,
     read_session,
     release_compaction_lock,
     rewrite_session_atomic,
+    session_append_lock,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,7 +54,7 @@ _SECTIONS_MARKER_NAME = ".sections_migrated"
 
 # Reasons (from CompactionResult.reason) that mean "nothing left to fold now" — a
 # genuine drained end-state. Everything else that returns compacted=False is a
-# transient miss (locked / archive_failed) that must NOT be treated as done.
+# miss (locked / not_now / archive_failed) that must NOT be treated as done.
 _DRAINED_REASONS = frozenset({"nothing_aged", "cursor_none"})
 
 
@@ -112,6 +115,9 @@ def _drain_session(
     summary — never the whole backlog. Returns True iff drained (no transient miss
     / ceiling / error).
     """
+    # Before it is judged to have nothing to fold: lost turns come back first, and a conversation that waits is not drained.
+    if isinstance(keep_damaged_turns_aside(persona_dir, session_id), NotNow):
+        return False
     cursor = read_cursor(persona_dir, session_id)
     if cursor is None:
         # Nothing extracted yet → genuinely nothing foldable; a drained no-op.
@@ -154,7 +160,7 @@ def _drain_session(
             result.total_compacted += res.compacted_n
             continue
         if res.reason not in _DRAINED_REASONS:
-            # locked / archive_failed → transient: stop, withhold marker, retry.
+            # locked / not_now / archive_failed: stop, withhold marker, retry at the next start.
             return False
         # nothing_aged for this cohort (an empty step) → continue to the next.
     return True
@@ -271,10 +277,11 @@ class _SectionsOutcome(enum.Enum):
 
     MIGRATED  — the legacy row was rewritten into the sectioned form.
     NOOP      — nothing to do (no summary row / already sectioned / empty text).
-    CONTENDED — the per-session compaction lock was held by a concurrent writer;
-                the session was SKIPPED unguarded and MUST withhold the run-once
+    CONTENDED — not now: the per-session compaction lock was held by a concurrent
+                writer, or ``keep_damaged_turns_aside`` answered ``NotNow`` (busy, or a
+                file at fault). The session was SKIPPED and MUST withhold the run-once
                 marker so a later boot retries. Distinct from NOOP so the caller
-                never treats contention as a benign done-state.
+                never treats it as a benign done-state.
     """
 
     MIGRATED = "migrated"
@@ -297,9 +304,9 @@ def _migrate_one_session_sections(
 
     Idempotent: an already-sectioned row (or no summary / empty summary) returns
     NOOP. Immediately before the rewrite it RE-READS the buffer fresh and re-locates
-    the summary row in the fresh turns, swapping only that row — mirroring
-    _install_cascade_row (compaction.py:947-959) so a concurrent lock-free
-    ingest_turn append landing in the read→rewrite window survives.
+    the summary row in the fresh turns, swapping only that row, as
+    _install_cascade_row does, and holds the append lock from that read's
+    keep-aside to the replace, so no ingest_turn append is lost.
     """
     from brain.chat.compaction import _LEGACY_AGE_FLOOR, _render_sections
 
@@ -307,6 +314,8 @@ def _migrate_one_session_sections(
     if not acquire_compaction_lock(persona_dir, session_id):
         return _SectionsOutcome.CONTENDED
     try:
+        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, marker_held=True), NotNow):
+            return _SectionsOutcome.CONTENDED
         turns = read_session(persona_dir, session_id)
         summary_idx: int | None = None
         for i, t in enumerate(turns):
@@ -338,29 +347,35 @@ def _migrate_one_session_sections(
         new_row["text"] = _render_sections(new_sections)
 
         # Re-read fresh immediately before the rewrite (CC1 fix): the compaction
-        # lock excludes every other lock-holding writer, but the lock-free
-        # ingest_turn appender never takes it, so a live raw turn can have landed
-        # since the read above. Re-locate the summary row in the FRESH turns and
-        # swap only that row, keeping every fresh raw turn — so the append survives
-        # migration's whole-file rewrite. (ingest_turn is append-only and never
-        # touches the summary row, so the stale-computed new_row is still valid.)
-        fresh_turns = read_session(persona_dir, session_id)
-        fresh_idx: int | None = None
-        for i, t in enumerate(fresh_turns):
-            if t.get("speaker") == "summary":
-                fresh_idx = i
-                break
-        if fresh_idx is None:
-            return _SectionsOutcome.NOOP  # summary row vanished under us → nothing to patch
-        fresh_comp = fresh_turns[fresh_idx].get("compaction") or {}
-        fresh_sections = fresh_comp.get("sections")
-        if isinstance(fresh_sections, dict) and fresh_sections:
-            # Another pass sectioned it while we worked → idempotent no-op, do not
-            # overwrite.
-            return _SectionsOutcome.NOOP
-        new_turns = list(fresh_turns)
-        new_turns[fresh_idx] = new_row
-        rewrite_session_atomic(persona_dir, session_id, new_turns)
+        # lock excludes every other lock-holding writer, but ingest_turn never takes
+        # it, so a live raw turn can have landed since the read above. Re-locate the
+        # summary row in the FRESH turns and swap only that row, keeping every fresh
+        # raw turn. (ingest_turn is append-only and never touches the summary row, so
+        # the stale-computed new_row is still valid.) The append lock (#838 B31) is
+        # held from here to the replace, so no turn lands between the read and it:
+        # one saved meanwhile waits and goes into the rewritten file. The accepted
+        # cost of that wait is written at ``compaction._still_held``.
+        with session_append_lock(persona_dir, session_id):
+            kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True, lock_held=True)
+            if isinstance(kept, NotNow):
+                return _SectionsOutcome.CONTENDED
+            fresh_turns = read_session(persona_dir, session_id)
+            fresh_idx: int | None = None
+            for i, t in enumerate(fresh_turns):
+                if t.get("speaker") == "summary":
+                    fresh_idx = i
+                    break
+            if fresh_idx is None:
+                return _SectionsOutcome.NOOP  # summary row vanished under us → nothing to patch
+            fresh_comp = fresh_turns[fresh_idx].get("compaction") or {}
+            fresh_sections = fresh_comp.get("sections")
+            if isinstance(fresh_sections, dict) and fresh_sections:
+                # Another pass sectioned it while we worked → idempotent no-op, do not
+                # overwrite.
+                return _SectionsOutcome.NOOP
+            new_turns = list(fresh_turns)
+            new_turns[fresh_idx] = new_row
+            rewrite_session_atomic(persona_dir, session_id, new_turns)
         return _SectionsOutcome.MIGRATED
     finally:
         release_compaction_lock(persona_dir, session_id)
@@ -396,13 +411,12 @@ def run_sections_migration(
             if outcome is _SectionsOutcome.MIGRATED:
                 result.sessions_migrated += 1
             elif outcome is _SectionsOutcome.CONTENDED:
-                # Lock held by a concurrent writer → session skipped this boot.
-                # Withhold the run-once marker so the next start retries. This is
-                # EXPECTED contention, not a fault: log at INFO, never as an
-                # exception.
+                # Not now → session skipped this boot. Withhold the run-once marker
+                # so the next start retries. A file at fault has its own report:
+                # log at INFO here, never as an exception.
                 all_ok = False
                 logger.info(
-                    "sections migration: session=%s locked by a concurrent writer; "
+                    "sections migration: session=%s cannot be rewritten now; "
                     "skipped this boot, marker withheld (retries next start)", sid,
                 )
             # _SectionsOutcome.NOOP → nothing to count.

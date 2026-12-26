@@ -15,10 +15,12 @@ Everything lives under ``<persona_dir>/state/`` (``paths.state_dir``); no code o
   queue must not come back from one). It is read by position: ``read_queue(persona_dir, from_line=N)`` returns the lines after
   line N and the line count, and the position is kept in the state (``EngineState.queue_line``). The drain empties the file
   after it has folded the events (``empty_queue``); the engine never deletes it. A missing file is an empty queue; a bad line
-  is dropped on its own with an error log line (``read_queue``); a last line with no newline yet is not a line and is read
-  whole once it is complete.
+  is dropped on its own with an error log line (``read_queue``), returned in ``QueueRead.damaged`` and kept aside by the drain
+  before it folds (``keep_queue_damaged_aside``, into ``damaged_files/<stamp>/state/``); a last line with no newline yet is not
+  a line and is read whole once it is complete.
 * ``emotion_changes/YYYY-MM-DD.jsonl``: the change log, one file a day, a crash-recovery record of chat-derived changes.
-  Whole files are deleted once they are older than the retention boundary.
+  Whole files are deleted once they are older than the retention boundary. ``read_changes`` keeps a damaged line aside and
+  rewrites the file from its good lines.
 * ``emotion_vocabulary.json`` (the persona's own file, written only through ``brain.emotion.vocabulary_file``): not touched here;
   the half-lives of her entries come from ``brain.emotion.vocabulary_access.lookup`` (``VocabularyHalfLives``, behind
   ``EmotionEngine.half_life``).
@@ -36,11 +38,13 @@ waits at most ``dev_constants.EMOTION_LOCK_WAIT_S`` (``file_lock.locked_within``
 runs out. Every acquisition of it passes the wait; what a caller does on the timeout is that caller's. No other function in
 this module takes it; every caller holds it (a hook around its appends, a drain around its whole run, the rebuild around
 everything) and no code path may take it twice. Lock-free by design: ``read_state``, ``StateCache``, ``switch_over_state``,
-``read_queue``, ``read_changes`` and ``list_change_files`` (a reader never waits for a writer; the state file is replaced
+``read_queue`` and ``list_change_files`` (a reader never waits for a writer; the state file is replaced
 atomically, the queue is appended to and emptied atomically, the change log is appended to and
 deleted whole; a queue reader that is not the drain, which holds the lock, can meet a line being appended and does not count
-it until it is complete). Expecting the caller's lock: ``save_state``, ``append_event``, ``empty_queue``, ``append_change``
-and ``prune_changes``.
+it until it is complete). Expecting the caller's lock: ``save_state``, ``append_event``, ``empty_queue``, ``append_change``,
+``prune_changes``, ``keep_queue_damaged_aside`` (the drain keeps the damaged lines ``read_queue`` returned aside, spec 4.6) and
+``read_changes`` (it keeps a damaged line of a change log aside and rewrites the file from its good lines under the lock every
+writer of the log holds, spec 4.6; its callers are the catch-up and the rebuild, both under the lock).
 
 Times are UTC ISO strings written with ``iso_utc`` (``Z``) and read with ``lenient_utc``; day labels are local ``YYYY-MM-DD``
 from ``engine_utils.day_of``. All constants (file and folder names, the retention length, the value cap) are read as
@@ -78,13 +82,19 @@ from brain.emotion.engine_utils import (
     _hold,  # the one hold-to-0-10 rule, shared with the fold (same package, no second copy)
     day_of,
 )
+from brain.health import entries as entry_repair
+from brain.health.entries import Members, Parts, Value
 from brain.health.json_io import (
     Recovery,
     append_jsonl,
     iter_jsonl_raw,
+    keep_lines_aside,
+    read_copies,
     read_json,
     read_json_walk,
     read_jsonl_from,
+    report_owner_repair,
+    rewrite_jsonl_lines,
     write_json,
     write_jsonl,
 )
@@ -215,7 +225,10 @@ def progress_record(
 def read_progress(persona_dir: Path) -> dict[str, Any] | None:
     """The record as written, or None when missing or unreadable as a JSON object (like ``shutdown_progress.read_record``)."""
     try:
-        return read_json(progress_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+        record = read_json(
+            progress_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        )
+        return record or None
     except Exception:  # noqa: BLE001 - an unreadable display record is "no record"
         return None
 
@@ -375,10 +388,12 @@ def rebuild_notice_record(*, pid: int, pid_token: str | None, reason: str) -> di
 def read_rebuild_notice(persona_dir: Path) -> dict[str, Any] | None:
     """The notice as written, or None when missing, unreadable as a JSON object, or without a text ``reason``. Never raises."""
     try:
-        record = read_json(rebuild_notice_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+        record = read_json(
+            rebuild_notice_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        )
     except Exception:  # noqa: BLE001 - an unreadable display record is "no notice"
         return None
-    reason = record.get("reason") if isinstance(record, dict) else None
+    reason = record.get("reason")
     return record if isinstance(reason, str) and reason else None
 
 
@@ -508,16 +523,16 @@ def register_command_run(persona_dir: Path) -> None:
     atexit.register(_remove_own_command_run, persona_dir)
 
 
-def _read_command_run(path: Path) -> dict[str, Any] | None:
+def _read_command_run(path: Path, *, persona_dir: Path | None = None) -> dict[str, Any] | None:
     """The record as written; None when its content is not a JSON object (or the file is gone). An I/O fault raises."""
-    return read_json(path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+    return read_json(path, default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir) or None
 
 
 def _remove_own_command_run(persona_dir: Path) -> None:
     """The ``atexit`` step: delete this process's record, and only a record that names this process (pid and token)."""
     path = command_run_path(persona_dir, process_identity.own_pid())
     try:
-        record = _read_command_run(path)
+        record = _read_command_run(path, persona_dir=persona_dir)
         if isinstance(record, dict) and process_identity.is_own_identity(record.get("pid"), record.get("pid_token")):
             file_ops.delete_file(path)
     except Exception as exc:  # noqa: BLE001 - nothing may raise at interpreter exit
@@ -602,7 +617,7 @@ def live_command_runs(persona_dir: Path) -> list[dict[str, Any]]:
             continue
         path = folder / name
         try:
-            record = _read_command_run(path)
+            record = _read_command_run(path, persona_dir=persona_dir)
         except Exception as exc:  # noqa: BLE001 - an I/O fault: the record may name a live command, so the name pid decides
             warn_throttled(
                 logger,
@@ -897,6 +912,12 @@ def _rows_through_from(data: Mapping, label: str) -> int | None:
     return None
 
 
+def _unknown_names(data: Mapping, known: tuple[str, ...]) -> dict:
+    """The saved names this app does not know, to be written back (#838 3.13); a value the strict writer refuses (NaN) is not
+    carried, or no later save would go through."""
+    return {k: v for k, v in data.items() if k not in known and entry_repair.writable(v)}
+
+
 def state_from_json(data: dict, *, label: str = "state") -> EngineState:
     """The `EngineState` of a state that passed `validate_state`.
 
@@ -923,6 +944,7 @@ def state_from_json(data: dict, *, label: str = "state") -> EngineState:
             long=Average(_hold(float(emotion["long"]["avg"])), float(emotion["long"]["weight"])),
             last_entry_day=emotion["last_entry_day"],
             snapshot=_snapshot_from_json(name, emotion.get("snapshot"), label),
+            extra=_unknown_names(emotion, _EMOTION_KEYS),
         )
 
     def optional(key: str) -> datetime | None:
@@ -940,6 +962,7 @@ def state_from_json(data: dict, *, label: str = "state") -> EngineState:
         queue_line=_queue_line_from(data, label),
         switch_over_at=optional("switch_over_at"),
         rows_through=_rows_through_from(data, label),
+        extra=_unknown_names(data, (*_POSITION_KEYS, "repeats", "emotions")),
     )
 
 
@@ -962,6 +985,7 @@ def state_to_json(state: EngineState) -> dict:
     emotions: dict[str, dict] = {}
     for name, emotion in state.emotions.items():
         emotions[name] = {
+            **emotion.extra,
             "short": {"avg": emotion.short.avg, "weight": emotion.short.weight},
             "long": {"avg": emotion.long.avg, "weight": emotion.long.weight},
             "last_entry_day": emotion.last_entry_day,
@@ -977,6 +1001,7 @@ def state_to_json(state: EngineState) -> dict:
             ],
         }
     return {
+        **state.extra,
         "saved_at": _iso(state.saved_at, "saved_at"),
         "reset_at": _optional_iso(state.reset_at, "reset_at"),
         "last_update": _optional_iso(state.last_update, "last_update"),
@@ -993,14 +1018,103 @@ def state_to_json(state: EngineState) -> dict:
     }
 
 
-def save_state(persona_dir: Path, state: EngineState, *, verify: bool = False) -> bool:
+def save_state(
+    persona_dir: Path, state: EngineState, *, verify: bool = False, repaired: str | None = None, left_out: bool = False
+) -> bool:
     """Write the state file atomically with three backups, compact. The caller holds the lock and has set `state.saved_at`.
 
     Does not change `state`. Serialization is strict: a non-finite number fails before any file is touched. With `verify=True`
     the file is read back under the same lock as the write and `.bak1` is put back if it is not what was written; the result is
     False then (the rebuild treats that as a failed check). Without it the result is True once the write is done.
+
+    `repaired` says what `state` was put together from, for a caller that did not load it from the main file (a catch-up of a
+    backup, a recovery rebuild; #838 3.8). When the main file is then damaged, it is kept whole in `damaged_files/`, the
+    report row says `repaired` (`left_out`: something may be lost), and the new state takes its place without rotating it
+    into the backups. When nothing in any copy reads, no copy is kept and it moves into the backup slots (S78, S154).
+    Accepted edge (P4): a write that does not verify then has no backup put back; only a failing disk does that.
     """
-    return write_json(state_path(persona_dir), state_to_json(state), backups=_BACKUPS, indent=None, verify=verify)
+    path = state_path(persona_dir)
+    backups = _BACKUPS
+    if repaired is not None and read_json_walk(path, expect=dict, validate=validate_state).main == "damaged":
+        reads = _anything_reads(path)
+        report_owner_repair(path, persona_dir, repaired, left_out=left_out or not reads, keep_copy=reads)
+        if reads:
+            backups = 0
+    return write_json(
+        path,
+        state_to_json(state),
+        backups=backups,
+        indent=None,
+        verify=verify,
+        persona_dir=persona_dir,
+        keep_no_copy=lambda: not _anything_reads(path),
+    )
+
+
+# The file's entries (#838 3.13, 3.16): the shared position in time is one entry, each feeling is one. It is read by the walk and
+# put together by the recovery rebuild (`engine_rebuild`), never by json_io's heal: a feeling has to be brought to now first.
+_POSITION_KEYS = (
+    "saved_at", "reset_at", "last_update", "active_day", "persona_start_at", "switch_over_at", "queue_line", "rows_through",
+)
+_EMOTION_KEYS = ("short", "long", "last_entry_day", "snapshot")
+
+
+def _check_position(value: dict) -> None:
+    validate_state({**value, "emotions": {}})
+
+
+def _check_feeling(value: object) -> None:
+    validate_state({"saved_at": "2000-01-01T00:00:00Z", "emotions": {"feeling": value}})
+
+
+_ENTRIES = Parts(
+    {
+        "position": Value(_check_position, keys=_POSITION_KEYS),
+        "repeats": Members(lambda value: None),  # a bad record is dropped on its own by `state_from_json`
+        "emotions": Members(_check_feeling),
+    }
+)
+
+
+class StateCopy(NamedTuple):
+    """One copy of the state file whose time position reads: the position and the feelings that read, the names of those that
+    do not, and whether its list of feelings is whole (in a copy that did not parse, or whose ``emotions`` is missing or not an
+    object, a feeling it lacks may have been lost)."""
+
+    state: EngineState
+    bad: frozenset[str]
+    whole: bool
+    label: str  # "main", "bak1".."bak3"
+
+
+def state_copies(persona_dir: Path) -> list[StateCopy]:
+    """Every copy of the state whose time position reads, newest first (the main file, then the backups). Read-only."""
+    path = state_path(persona_dir)
+    out: list[StateCopy] = []
+    for label, raw in read_copies(path):
+        good, named, parsed, filled, unknown = entry_repair.read_copy(raw, _ENTRIES)
+        position = next((e.value for e in good if e.path == ("position",)), None)
+        if position is None:
+            continue
+        feelings: dict[str, object] = {}
+        bad = {name for part, name in named if part == ("emotions",)}
+        for entry in good:
+            if entry.path != ("emotions",):
+                continue
+            try:  # with the copy's own position: a feeling dated after its active day is not usable with it
+                validate_state({**position, "emotions": {entry.name: entry.value}})
+            except ValueError:
+                bad.add(entry.name)
+            else:
+                feelings[entry.name] = entry.value
+        repeats = {e.name: e.value for e in good if e.path == ("repeats",)}
+        state = state_from_json({**unknown, **position, "repeats": repeats, "emotions": feelings}, label=f"{path} (a copy)")
+        out.append(StateCopy(state, frozenset(bad), parsed and ("emotions",) not in filled, label))
+    return out
+
+
+def _anything_reads(path: Path) -> bool:
+    return any(entry_repair.read_copy(raw, _ENTRIES).good for _label, raw in read_copies(path))
 
 
 class LoadedState(NamedTuple):
@@ -1018,6 +1132,7 @@ class LoadedState(NamedTuple):
     source: str | None
     problem: str | None
     shifts: Mapping[str, int] | None = None
+    switched_at: datetime | None = None  # the switch-over time read out of a copy when no whole state can be read
 
     @property
     def caught_up(self) -> bool:
@@ -1026,7 +1141,8 @@ class LoadedState(NamedTuple):
 
 
 def read_state(persona_dir: Path) -> LoadedState:
-    """Read the state through the no-heal walk, every time, into fresh objects. Takes no lock and writes nothing."""
+    """Read the state through the no-heal walk, every time, into fresh objects. Takes no lock of the state and writes nothing but
+    the question notice of an unreadable file."""
     path = state_path(persona_dir)
     walk = read_json_walk(path, expect=dict, validate=validate_state)
     if walk.problem == "unreadable":
@@ -1038,7 +1154,10 @@ def read_state(persona_dir: Path) -> LoadedState:
             path,
         )
     if walk.problem is not None:
-        return LoadedState(None, None, None, walk.problem)
+        # An unreadable state can still say that the persona was switched over, so it goes to the recovery rebuild, which keeps
+        # what reads, and not to the first rebuild (#838 3.8).
+        held = [c.state.switch_over_at for c in state_copies(persona_dir)] if walk.problem == "unreadable" else []
+        return LoadedState(None, None, None, walk.problem, switched_at=next((at for at in held if at is not None), None))
     if walk.source != "main":
         count_throttled(
             logger,
@@ -1218,10 +1337,17 @@ class QueueRead(NamedTuple):
 
     `end_line` is the number of complete lines in the queue file (bad lines and blank lines count; a last line with no
     newline yet does not), which is the `from_line` of the next read once these events are folded.
+
+    `damaged` is the damaged lines the read met, as `(line number, text)` pairs in file order: the physical line number (the
+    unit the queue's position counts) and the line as `iter_jsonl_raw` yields a bad line (`text.encode("utf-8",
+    "surrogateescape")` is its bytes). It holds a line the file reader judged bad (malformed, not an object, invalid UTF-8, zero
+    bytes, an integer the parser cannot load), not a line that is valid JSON and fails the event check. The drain keeps these
+    lines aside (`keep_queue_damaged_aside`); the read writes nothing.
     """
 
     events: list[Event]
     end_line: int
+    damaged: tuple[tuple[int, str], ...] = ()
 
 
 def read_queue(persona_dir: Path, *, from_line: int) -> QueueRead:
@@ -1240,7 +1366,9 @@ def read_queue(persona_dir: Path, *, from_line: int) -> QueueRead:
     one. A last line with no newline yet is a torn write, or an append in flight: it is not returned, not counted and not
     logged, and is read whole once it is complete (if a crash left it torn, the next append starts a new line, and it is then
     a complete, bad line). The read itself writes nothing: the bad lines stay in the file (and are logged again by a read from
-    before them) until the drain empties it.
+    before them) until the drain empties it. It returns the bytes of every line the file reader judged bad in `QueueRead.damaged`
+    (not a line whose content fails the event check), and the drain keeps them aside before it folds (spec 4.6,
+    `keep_queue_damaged_aside`); the other callers of this function (the rebuild's count of the lines) keep nothing.
 
     A fault in the READING (permissions, a sharing violation, a directory in the file's place) is not a drop: it raises, the
     queue file is left alone, and the caller's failure handling keeps the queue for the next drain (`docs/source-spec/2026-10-28-emotion-rework-ThinkerOfThoughts-half-design.md` section 2.13).
@@ -1263,15 +1391,49 @@ def read_queue(persona_dir: Path, *, from_line: int) -> QueueRead:
     if from_line > result.end_line:
         result = read_jsonl_from(path, 0)
     events: list[Event] = []
+    damaged: list[tuple[int, str]] = []
     for record in result.records:
         if record.reason is not None or record.data is None:
             logger.error("emotion queue %s: line %d dropped (%s)", path, record.line, record.reason)
+            if record.text is not None:
+                damaged.append((record.line, record.text))
             continue
         try:
             events.append(event_from_json(record.data))
-        except InvalidEventError as exc:
+        except InvalidEventError as exc:  # valid JSON whose content fails the event check: dropped, and NOT kept aside (4.6)
             logger.error("emotion queue %s: line %d dropped (%s)", path, record.line, exc)
-    return QueueRead(events, result.end_line)
+    return QueueRead(events, result.end_line, tuple(damaged))
+
+
+def keep_queue_damaged_aside(persona_dir: Path, queue_read: QueueRead) -> None:
+    """Keep the damaged lines a `read_queue` met aside, before the drain folds, saves or empties anything (spec 4.6).
+
+    The drain's one step on a damaged queue line: the line's exact bytes go, through the shared keep-aside of 4.1
+    (`json_io.keep_lines_aside`), to `damaged_files/<stamp>/state/emotion_pending.damaged.jsonl` of the persona folder with one
+    report row, and then the drain goes on; the queue is never rewritten (it is read by line position, and the drain empties it).
+    Nothing is done for a read with no damaged line. The caller holds the engine lock (`state_lock`). A failure (the folder
+    cannot be made, the append fails) raises an `OSError` before anything else has been done, and the drain keeps the queue and its
+    position and retries at the next drain. The event of a damaged line is still not applied and no rebuild follows (the edge in
+    `read_queue`).
+
+    Accepted edges, each also in the commit message:
+    - [#838 s15 E1] a crash, or a failed save, between this append and the emptying of the queue leaves the damaged line in the
+      queue; the next drain that reads it keeps it aside again, into the file of its own stamp folder (the accepted duplicate of
+      4.1: one more folder, file and row, which the 14-day reaper removes).
+    - [#838 s15 E2] a catch-up reads the queue from line 0, so a queue whose emptying failed after an earlier drain kept its
+      damaged line aside gives that line to this drain again.
+    - [#838 s15 E3] the keep-aside is one report row per drain, not one per line.
+    - [#838 s15 E5] the append, the report row (which can wait on a rotation of the alarm log) and, in the catch-up of a direct
+      apply, the change-log repair of `read_changes`, all run under the engine lock, which bounds a waiting caller at
+      `dev_constants.EMOTION_LOCK_WAIT_S`.
+    - [#838 s15 E6] the damaged line's event is not applied and no rebuild follows (the engine's recorded edge, above).
+    - [#838 s15 E9] a damaged line the drain does not read (a stored position past it, S22; a skipped pass) is not kept aside
+      until a drain reads it.
+    - [#838 s15 E11] a keep-aside fault that persists stalls the whole drain (no fold, no day close, no prune) until it clears:
+      the retry rule of 4.6.
+    """
+    if queue_read.damaged:
+        keep_lines_aside(queue_path(persona_dir), persona_dir, queue_read.damaged)
 
 
 def append_event(persona_dir: Path, event: Event) -> bool:
@@ -1411,6 +1573,46 @@ def prune_changes(persona_dir: Path, anchor_day: str | None) -> list[str]:
     return deleted
 
 
+def _change_file_records(persona_dir: Path, path: Path) -> list[dict]:
+    """The usable records of one change-log file, after the repair of its damaged lines (spec 4.6; see `read_changes`).
+
+    One read of the whole file in RAISE mode, so that a read that faults part-way is never taken for the file and rewritten short.
+    A fault of that read falls back to the old reading (what could be read is used) and repairs nothing. A file with no damaged
+    line is not written and takes no row. A kept-aside line's `line` is its place among the non-blank lines read (the JSONL
+    pass's count; the queue's, which its position needs, is the physical line number).
+
+    Accepted edges, each also in the commit message:
+    - [#838 s15 E1] a crash or a failed write between the keep-aside and the rewrite leaves the damaged line in the file; the next
+      read keeps it aside again, into the file of its own stamp folder (the accepted duplicate of 4.1).
+    - [#838 s15 E3] one report row per file with damaged lines (`keep_lines_aside`'s), not one per line.
+    - [#838 s15 E4] the rewritten file is normalised: blank and whitespace-only lines, a UTF-8 BOM and CRLF line ends go (the JSONL
+      pass's edge, `jsonl_nul_repair`); no writer of the change log writes them.
+    - [#838 s15 E6] a damaged change-log line is lost to the replay that is reading it, as before (the log is a crash-recovery
+      record, E7.10), and its bytes are now kept.
+    - [#838 s15 E8] the lines of one day's file are held in memory while it is read and repaired.
+    - [#838 s15 E10] the rewrite is made from the one read, with no second read: the engine lock the caller holds is the lock of
+      every writer of the file, which 4.1's re-read under the file's own lock exists to stand in for.
+    """
+    try:
+        lines = list(iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir))
+    except OSError:  # json-io: ok -- 4.6 (the fallback reads what it can and repairs nothing)
+        return [record for _text, record in iter_jsonl_raw(path, persona_dir=persona_dir)]  # a line the parser cannot load is skipped; an I/O failure ends the file there
+    damaged = [(position, text) for position, (text, record) in enumerate(lines, start=1) if record is None]
+    if damaged:
+        try:
+            keep_lines_aside(path, persona_dir, damaged)
+            rewrite_jsonl_lines(path, [text for text, record in lines if record is not None])
+        except OSError as exc:  # json-io: ok -- 4.6 (a failed repair leaves the file as it was; the read goes on)
+            warn_throttled(
+                logger,
+                f"engine_files:repair_changes:{path}",
+                "emotion change log %s: its damaged lines could not be repaired (%s); the file is left as it is and is tried again at the next read",
+                path,
+                exc,
+            )
+    return [record for _text, record in lines if record is not None]
+
+
 def read_changes(persona_dir: Path, since: datetime) -> list[Event]:
     """The change events dated at or after `since`, for the replay of a rebuild or a catch-up.
 
@@ -1421,7 +1623,15 @@ def read_changes(persona_dir: Path, since: datetime) -> list[Event]:
     ``YYYY-MM-DD.jsonl``, an unlistable folder (logged), a torn or unparseable line (including one the JSON parser cannot
     load, such as an integer of more than 4300 digits, skipped with a warning naming the file and line) and a file that
     cannot be read in full (what was read is used) add nothing and are not errors. A line that fails the event check (including one whose `kind` is not a known text), or is not a change, is dropped
-    with an error log line. The reader repairs nothing.
+    with an error log line and stays in its file.
+
+    The reader repairs a damaged line (spec 4.6, `_change_file_records`): a line the file reader judges bad (a torn line,
+    malformed JSON, not an object, invalid UTF-8, zero bytes, an integer the parser cannot load) in a file of the window is kept
+    aside, its exact bytes, with the shared keep-aside of 4.1 (`json_io.keep_lines_aside`), and the file is then rewritten from
+    its good lines with `json_io.rewrite_jsonl_lines`, in that order. The caller holds the engine lock (`state_lock`): the one
+    lock every writer of the change log (`append_change`, `prune_changes`) holds, so nothing changes the file between the read
+    and the rewrite and the rewrite is made from the one read. A failure of the repair (an `OSError`) is logged, leaves the file as
+    it was and does not fail the read: the events of the good lines are still returned.
     """
     when = lenient_utc(since)  # a naive time means UTC, as everywhere in the repo
     if when is None:
@@ -1435,7 +1645,7 @@ def read_changes(persona_dir: Path, since: datetime) -> list[Event]:
         if day is None or day < start:
             continue
         path = folder / name
-        for _text, record in iter_jsonl_raw(path):  # a line the parser cannot load is skipped; an I/O failure ends the file there
+        for record in _change_file_records(persona_dir, path):
             try:
                 kind = record.get("kind") if isinstance(record, dict) else None
                 if isinstance(kind, str) and (kind in _MEMORY_KINDS or kind == "start"):  # before the check, so a held-modifier line is not logged for it
@@ -1461,9 +1671,9 @@ def switch_over_state(loaded: LoadedState) -> bool | None:
 
     There is no switch file: the first rebuild at start-up writes `switch_over_at` into the state file, in its one verified
     write, and every later save keeps it, so "switched" is the loaded state holding it (any copy the walk accepted, main or a
-    backup, so a persona recovered from a backup copy stays switched). True: the loaded state holds `switch_over_at`. False: it
-    holds none, or there is no state file at all. None: the state exists but no copy can be read (`loaded.problem` is
-    "unreadable"): that cannot say either way. Owner 2026-11-05: "If the system can't tell if its switched, assume its not."
+    backup, so a persona recovered from a backup copy stays switched). True: the loaded state holds `switch_over_at`, or no
+    whole copy reads and one copy's time position holds it. False: it holds none, or there is no state file at all. None: the
+    state exists and neither a whole copy nor a position with the time can be read: that cannot say either way. Owner 2026-11-05: "If the system can't tell if its switched, assume its not."
     The engine reads None as not switched and never remembers it. The start-up does not skip on it (Planning B31 SW4, owner
     S79): it decides from the database's x10 record (`nudge_scale_fix`) and runs the first-mode rebuild, whose state write
     replaces the unreadable state like any other (owner S88; its normal backup rotation, nothing moved aside); the drain and the
@@ -1484,4 +1694,6 @@ def switch_over_state(loaded: LoadedState) -> bool | None:
     """
     if loaded.state is not None:
         return loaded.state.switch_over_at is not None
+    if loaded.switched_at is not None:
+        return True
     return None if loaded.problem == "unreadable" else False

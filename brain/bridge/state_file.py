@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from brain.health.adaptive import compute_treatment
-from brain.health.json_io import Recovery, read_json_result, write_json
+from brain.health.json_io import DryRunReads, Recovery, read_json_result, write_json
 from brain.state_compat import from_known_fields
 
 logger = logging.getLogger(__name__)
@@ -102,7 +102,7 @@ def write(persona_dir: Path, state: BridgeState) -> None:
         logger.warning("compute_treatment failed; defaulting to backup_count=3")
         backup_count = 3
     # mode=0o600 applies to the file and to every rotated backup (the token must never be wider).
-    write_json(path, asdict(state), backups=backup_count, mode=0o600)
+    write_json(path, asdict(state), backups=backup_count, mode=0o600, persona_dir=persona_dir)
     _protect_state_dir(path)
 
 
@@ -140,17 +140,21 @@ def _protect_state_dir(path: Path) -> None:
         logger.warning("failed to chmod bridge state dir %s: %s", path.parent, exc)
 
 
-def read(persona_dir: Path) -> BridgeState | None:
+def read(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> BridgeState | None:
     """Read bridge.json. Returns None if file does not exist.
 
     If the file exists but is corrupt, the heal restores from .bak rotation
     and returns the recovered data. If all backups are corrupt, returns the
     default-factory output (treated as 'not running, clean shutdown').
+    With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is written or healed: a damaged file is read from its
+    backups and recorded in the collector (#838 S99).
     """
     path = _state_path(persona_dir)
     if not path.exists():
         return None
-    res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL)
+    res = read_json_result(
+        path, default=_default_factory, recover=Recovery.HEAL, dry_reads=dry_reads, persona_dir=persona_dir
+    )
     data, anomaly = res.data, res.anomaly
     if anomaly is not None:
         logger.warning(

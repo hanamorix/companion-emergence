@@ -1,4 +1,4 @@
-"""Once-per-process memories.db FTS5 health check (INC-3, spec §6c, S60-S62, S74).
+"""The memories.db FTS5 health check (INC-3, spec §6c, S60-S62, S74).
 
 Before this fix, `MemoryStore.__init__` ran the FTS5 integrity-check +
 conditional rebuild backstop on EVERY open (`_boot_fts_backstop`, retired) —
@@ -11,21 +11,26 @@ same `except sqlite3.DatabaseError` as real corruption and treated as
 the window in which a per-turn store construction could stall behind a
 concurrent writer (O16).
 
-This module runs the check explicitly, at most once per process per resolved
-database path, classifies the result, rebuilds the FTS index only on real
-corruption, and appends every non-`healthy` result to a persistent,
-append-only db-health log in the persona's log directory. The bridge lifespan
-(`brain/bridge/server.py`) is the ONLY caller, and calls it once, before the
-first `MemoryStore` open for that persona (S74): the per-turn MCP child, CLI
-commands, `nell chat --no-bridge` and `cmd_start`'s parent-side recovery never
-call this — a problem on one of those paths is caught at the next bridge
-start instead.
+This module runs the check explicitly, classifies the result, makes the FTS
+index anew only on real damage, logs what it finds wrong and writes a row for an
+index made anew (#838 spec 6.1, B76). The bridge calls it at its start, at most
+once per process per resolved database path (#838 B90). The shared open calls it
+only when a first open's integrity check of `memories.db` names only indexes, and a check of the live file that ends in
+SQLite's plain error makes it on a plain connection (B89). The
+bridge's hourly copy job makes it before it copies `memories.db`. It also runs after a failed save of
+a new memory (`MemoryStore._mend_search_index`, on the store's own connection).
+
+The damage looked for: a statement of the index or of its triggers that is not
+the app's, FTS5's own check at rank 1, a count of indexed texts that differs,
+and an index that has lost where its words are.
 
 This module decides what a result means (classify, once-per-process, log, end
 the transaction). The SQL that opens the connection and writes (the
-integrity-check, the schema-and-backfill, the rebuild) lives in `MemoryStore`
+checks and the mend) lives in `MemoryStore`
 (`connect_for_fts_health`, `fts_*`): the store is the only writer of
 memories.db, and `tests/unit/test_memories_db_single_writer.py` keeps it so.
+What any search index takes (the comparison of statements, the drop, the mend
+with its warnings) is in `sqlite_open`.
 """
 
 from __future__ import annotations
@@ -34,15 +39,16 @@ import logging
 import sqlite3
 import threading
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
-from brain.health.json_io import append_jsonl
+from brain.health.anomaly import BrainAnomaly
+from brain.health.integrity_retry import DATABASE_FAULTS
+from brain.health.report import report_anomaly
 from brain.memory.store import MemoryStore
-from brain.paths import get_log_dir
+from brain.utils.sqlite_open import mend_search_index, search_index_lost_its_words
 
 logger = logging.getLogger(__name__)
-
-_CHECK_NAME = "memories_fts"
 
 # Module-level, lock-guarded set of resolved db paths already checked in this
 # process (stage-3 round-2 red-team m2: keyed by `Path(db_path).resolve()` so
@@ -51,9 +57,9 @@ _CHECK_NAME = "memories_fts"
 _lock = threading.Lock()
 _checked_paths: set[Path] = set()
 
-# Outcomes that trigger a rebuild attempt (S60): real corruption or a stale
+# Outcomes that have the index made anew (S60, B76): real damage or a stale
 # index, never a lock timeout.
-_REBUILD_ON = {"damaged", "malformed", "count_mismatch"}
+_REBUILD_ON = {"damaged", "malformed", "count_mismatch", "changed_statement", "no_index_words", "fts_missing"}
 
 
 def _classify_error_message(msg: str) -> str:
@@ -82,7 +88,7 @@ def _classify_error_message(msg: str) -> str:
     return "could_not_check"
 
 
-def _classify_error(exc: sqlite3.DatabaseError) -> str:
+def _classify_error(exc: Exception) -> str:
     """Classify by SQLite's error code first, then by message text (#318).
 
     The wording drifts across SQLite versions — the same FTS5 shadow-table
@@ -92,27 +98,17 @@ def _classify_error(exc: sqlite3.DatabaseError) -> str:
     from `memories` can repair it), and any other SQLITE_CORRUPT is the
     malformed case. `sqlite_errorcode` is absent on an exception built by
     hand rather than raised by SQLite; the message is the fallback there.
+
+    A ``UnicodeDecodeError`` is SQLite's error text quoting damaged bytes: malformed.
     """
+    if isinstance(exc, UnicodeDecodeError):
+        return "malformed"
     code = getattr(exc, "sqlite_errorcode", None)
     if code == sqlite3.SQLITE_CORRUPT_VTAB:
         return "damaged"
     if code is not None and code & 0xFF == sqlite3.SQLITE_CORRUPT:
         return "malformed"
     return _classify_error_message(str(exc))
-
-
-def _log_health_event(persona: str, result: str, error: str | None) -> None:
-    """Append one JSON line to the persona's db-health log (S62). Append-only,
-    never rotated by this change; a failure to write is logged, not raised —
-    this check must never be the reason a bridge fails to start."""
-    line = {
-        "ts": datetime.now(UTC).isoformat(),
-        "check": _CHECK_NAME,
-        "result": result,
-        "error": error,
-    }
-    log_path = get_log_dir() / f"db-health-{persona}.jsonl"
-    append_jsonl(log_path, line, on_error="log", nonfinite="null")
 
 
 def _end_txn(conn: sqlite3.Connection) -> None:
@@ -124,39 +120,27 @@ def _end_txn(conn: sqlite3.Connection) -> None:
         return
     try:
         conn.commit()
-    except sqlite3.DatabaseError:
+    except DATABASE_FAULTS:
         try:
             conn.rollback()
-        except sqlite3.DatabaseError:
+        except DATABASE_FAULTS:
             pass
 
 
-def _create_and_backfill_fts(conn: sqlite3.Connection) -> tuple[str, str | None]:
-    """A legacy persona: `memories` already has rows but `memories_fts`
-    doesn't exist yet (this check now runs BEFORE the first `MemoryStore`
-    open, so it can observe this state — the retired `_boot_fts_backstop`
-    never could, since it ran after schema creation). Build the FTS schema
-    (the same idempotent statements `MemoryStore.__init__` runs, through
-    `MemoryStore.fts_create_schema_and_rebuild`, so the two can never drift) and backfill
-    every existing row via `rebuild`, so this persona's pre-existing
-    memories don't silently sit outside the FTS index for this process's
-    whole lifetime (code-red-team pass 1, M2)."""
-    try:
-        MemoryStore.fts_create_schema_and_rebuild(conn)
-    except sqlite3.DatabaseError as exc:
-        _end_txn(conn)
-        msg = str(exc)
-        return _classify_error(exc), msg
-    _end_txn(conn)
-    return "fts_missing_backfilled", None
-
-
 def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
-    """Run the FTS5 integrity-check in its own short transaction and
-    classify the outcome (S60). Ends the transaction on every branch."""
+    """Compare the index's statements, run the FTS5 integrity-check in its own
+    short transaction, and classify the outcome (S60). Ends the transaction on
+    every branch."""
+    # before the integrity-check, which raises a plain SQL error over a changed column name
+    try:
+        as_made = MemoryStore.fts_is_the_app_s(conn)
+    except DATABASE_FAULTS as exc:
+        return _classify_error(exc), str(exc)
+    if not as_made:
+        return "changed_statement", None
     try:
         MemoryStore.fts_integrity_check(conn)
-    except sqlite3.DatabaseError as exc:
+    except DATABASE_FAULTS as exc:
         msg = str(exc)
         low = msg.lower()
         if "no such table" in low:
@@ -170,11 +154,10 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
             # retired `_boot_fts_backstop`, which ran AFTER schema creation
             # and so never saw this state — it can observe `memories_fts`
             # missing while `memories` is already populated). Only the
-            # first case is a true no-op; the second must build the FTS
-            # schema and backfill it now, or the persona's pre-existing
-            # memories silently never enter the FTS index for this entire
-            # process lifetime (the once-per-process flag would prevent any
-            # later retry).
+            # first case is a true no-op; the second is mended like any
+            # damaged index, or the persona's pre-existing memories silently
+            # never enter the FTS index for this entire process lifetime
+            # (the once-per-process flag would prevent any later retry).
             mem_exists = (
                 conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='memories'"
@@ -184,7 +167,7 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
             if not mem_exists:
                 result, error = "no_schema", None
             else:
-                result, error = _create_and_backfill_fts(conn)
+                result, error = "fts_missing", None
         else:
             # A lock timeout, or any other non-corruption error, is
             # `could_not_check` — never corruption (S60; see
@@ -198,9 +181,9 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     # table's own row count (`_docsize`, not the external-content FTS table
     # itself — see the retired `_boot_fts_backstop` docstring for why).
     try:
-        mem_rows = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-        fts_rows = conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0]
-    except sqlite3.DatabaseError as exc:
+        mem_rows, fts_rows = MemoryStore.fts_row_counts(conn)
+        no_words = search_index_lost_its_words(conn, "memories_fts")
+    except DATABASE_FAULTS as exc:
         _end_txn(conn)
         msg = str(exc)
         return _classify_error(exc), msg
@@ -208,40 +191,67 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     _end_txn(conn)
     if mem_rows != fts_rows:
         return "count_mismatch", None
-    return "healthy", None
+    return ("no_index_words" if no_words else "healthy"), None
 
 
-def run_fts_health_check_once(db_path: str | Path) -> None:
+def run_fts_health_check_once(db_path: str | Path) -> bool | None:
     """Run the FTS5 health check against `db_path` at most once per process.
 
     A second (or 21st) call for the same resolved path in this process is a
-    no-op. Rebuilds the index only on `damaged`/`malformed`/`count_mismatch`;
-    a `could_not_check` (lock timeout) is retried at the next process start,
-    not later in this one (S60) — the once-per-process flag is set here
+    no-op. A `could_not_check` (lock timeout) is retried at the next process
+    start, not later in this one (S60) — the once-per-process flag is set here
     regardless of outcome.
     """
     resolved = Path(db_path).resolve()
     with _lock:
         if resolved in _checked_paths:
-            return
+            return None
         _checked_paths.add(resolved)
 
-    persona = resolved.parent.name
-    conn = MemoryStore.connect_for_fts_health(resolved)
+    # the path as given, so that this open and the store's report under one key through a linked folder
+    return run_fts_health_check(db_path)
+
+
+def run_fts_health_check(db_path: str | Path) -> bool | None:
+    """The check itself, on a connection of its own: each call makes it (#838 B90)."""
+    conn = MemoryStore.connect_for_fts_health(db_path)
     try:
-        result, error = _classify_and_run(conn)
-        if result in _REBUILD_ON:
-            try:
-                MemoryStore.fts_rebuild(conn)
-                _end_txn(conn)
-            except sqlite3.DatabaseError as exc:
-                _end_txn(conn)
-                logger.warning("memories_fts rebuild failed: %s", exc)
-                _log_health_event(persona, "rebuild_failed", str(exc))
-        if result not in ("healthy", "no_schema"):
-            _log_health_event(persona, result, error)
+        return check_and_mend_search_index(conn, db_path)
     finally:
         conn.close()
+
+
+def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -> bool | None:
+    """Check the search index on `conn`, which holds no open transaction, and make it anew when it is damaged. True when the
+    check ran to its end and left no damage it found unmended, so that a save which failed is worth making once more; False
+    when what it found could not be mended; None when it could not be made (a held database) or a fault from outside stopped
+    the mend."""
+    resolved = Path(db_path).resolve()
+    result, error = _classify_and_run(conn)
+    if result in ("healthy", "no_schema"):
+        return True
+    if result not in _REBUILD_ON:
+        logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
+        return None  # the check could not be made
+    # a missing index that is made writes no row: nothing was wrong that the user would have met
+    report = (lambda: None) if result == "fts_missing" else partial(_report_rebuilt, resolved, result)
+    return mend_search_index(logger, conn, resolved, "memories_fts", result, error, MemoryStore.fts_remake, report)
+
+
+def _report_rebuilt(db_path: Path, result: str) -> None:
+    """The row of a search index rebuilt from the memories (#838 spec 6.1)."""
+    report_anomaly(
+        db_path.parent,
+        BrainAnomaly(
+            timestamp=datetime.now(UTC),
+            file=db_path.name,
+            kind="schema_mismatch",
+            action="reconstructed_from_memories",
+            quarantine_path=None,
+            likely_cause="unknown",
+            detail=f"the search index was rebuilt from the memories ({result})",
+        ),
+    )
 
 
 def _reset_for_tests() -> None:

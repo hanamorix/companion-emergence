@@ -9,10 +9,10 @@ next call of any process without a restart.
 `lookup` is the read and `check` is the lookup outcome of section 3 for a raw name: its tidied form matches an entry (that
 entry's spelling is used), else the gate accepts it and it is added (the bridge adds it), else it is discarded.
 
-When the bridge cannot be reached, a process reads `emotion_vocabulary.json` read-only for that run
-(`persona_loader.load_persona_vocabulary(read_only=True)`): a name whose tidied form is in the file is used under the file's
-spelling; any other name is discarded (`check` reports it `missing`, and nothing is written); the process adds no name and runs no
-memory heal.
+When the bridge cannot be reached, a process reads `emotion_vocabulary.json` for that run, without a store (`load_read_only`):
+a name whose tidied form is in the file is used under the file's spelling; any other name is discarded (`check` reports it
+`missing`, and nothing is written); the process adds no name and runs no memory heal. A file that is damaged is repaired by
+`vocabulary_file.repair`, in any process, except in a `--dry-run` command, which reads it without repair and offers one (#838 S99).
 
 A bridge that is up but does not answer is waited for once per turn: after one call times out, later calls of that process go straight
 to the read-only file (a skipped lookup reads the file, a skipped add takes the same fallback as `check` above) until `start_turn`
@@ -36,6 +36,7 @@ from brain.bridge.client import post_to_bridge
 from brain.emotion import vocabulary, vocabulary_file
 from brain.emotion.vocabulary import Emotion
 from brain.emotion.vocabulary_file import NameResult
+from brain.health.json_io import DryRunReads, dry_kwargs
 from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
@@ -79,18 +80,23 @@ def lookup_local(names: Sequence[str] | Literal["all"]) -> dict[str, Found | Non
     return out
 
 
-def load_read_only(persona_dir: Path) -> None:
+def load_read_only(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> None:
     """Make this process's registry hold what her file holds for this run (read-only copy); a file that cannot be read adds nothing.
 
-    The load every command process makes (spec section 5): no memory heal, no rebuild, no quarantine. Never writes: a damaged file is
-    not repaired (json_io `Recovery.RAISE`), the copy stays as it was and the failure is logged once. The copy follows the file
-    (`vocabulary.follow_file`, #803 step 15): the same bytes are read once, not once per call (a run with no bridge asks once per
-    name), and a changed file is read again. An absent file leaves no name outside the framework's own; a stat that fails reloads
-    nothing this call.
+    The load every command process makes (spec section 5): no memory heal, no rebuild. A file that cannot be read for an I/O fault
+    leaves the copy as it was and the failure is logged once; a damaged one (bad content) is handed to ``vocabulary_file.repair``
+    by the reload, in any process (#838 S99, B6). The copy follows the file (`vocabulary.follow_file`, #803 step 15): the same bytes are
+    read once, not once per call (a run with no bridge asks once per name), and a changed file is read again. An absent file leaves no
+    name outside the framework's own; a stat that fails reloads nothing this call.
+
+    ``dry_reads`` is a ``--dry-run`` command's collector: a damaged file is then read from its backups and recorded
+    in the collector (a yes repairs it through ``vocabulary_file.repair``), and nothing is repaired or written.
     """
     from brain.emotion import persona_loader
 
-    persona_loader.adopt_copy(vocabulary_file.vocabulary_path(persona_dir))
+    persona_loader.adopt_copy(
+        vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir, **dry_kwargs(dry_reads)
+    )
     vocabulary.follow_file()
 
 
@@ -166,15 +172,18 @@ def start_turn(persona_dir: Path) -> None:
     _BRIDGE_TIMED_OUT[persona_dir] = False
 
 
-def _ask(persona_dir: Path, route: str, body: dict[str, Any]) -> Any:
+def _ask(persona_dir: Path, route: str, body: dict[str, Any], dry_reads: DryRunReads | None = None) -> Any:
     """One call to the bridge, unless it already timed out this turn (then the reply of a timed-out call, with no call made).
 
-    A body that is not JSON is reported as an error result like the other failures.
+    A body that is not JSON is reported as an error result like the other failures. ``dry_reads``: a ``--dry-run`` command's
+    collector, for the read of ``bridge.json`` the call makes.
     """
     if _BRIDGE_TIMED_OUT.get(persona_dir):
         return _SKIPPED
     try:
-        reply = post_to_bridge(persona_dir, route, body, timeout=dev_constants.VOCABULARY_BRIDGE_TIMEOUT_S)
+        reply = post_to_bridge(
+            persona_dir, route, body, timeout=dev_constants.VOCABULARY_BRIDGE_TIMEOUT_S, **dry_kwargs(dry_reads)
+        )
     except ValueError:
         return {"error": "bridge answer is not JSON"}
     if isinstance(reply, dict) and reply.get("error") == "bridge timeout":
@@ -207,23 +216,26 @@ def _note_failure(route: str, reply: Any) -> None:
     )
 
 
-def lookup(persona_dir: Path, names: Sequence[str] | Literal["all"]) -> dict[str, Found | None]:
+def lookup(
+    persona_dir: Path, names: Sequence[str] | Literal["all"], *, dry_reads: DryRunReads | None = None
+) -> dict[str, Found | None]:
     """The entry of each raw name (None = unknown), or every entry keyed by tidied name for "all". One call for the whole batch.
 
     The owner answers from its registry; any other process asks the bridge and, when the bridge cannot be reached or answers
     anything but a lookup, reads her file read-only for this run (after a timeout, for the rest of the turn without asking again).
+    ``dry_reads`` is a ``--dry-run`` command's collector, for the reads of ``bridge.json`` and of her file.
     """
     names = ALL if names == ALL else list(names)
     if vocabulary.is_bridge_owner():
         return lookup_local(names)
     if names != ALL and not names:
         return {}
-    reply = _ask(persona_dir, LOOKUP_ROUTE, {"names": names})
+    reply = _ask(persona_dir, LOOKUP_ROUTE, {"names": names}, dry_reads)
     try:
         return dict(_found_from_wire(item) for item in reply["entries"])
     except (KeyError, TypeError, ValueError, AttributeError):
         _note_failure(LOOKUP_ROUTE, reply)
-    load_read_only(persona_dir)
+    load_read_only(persona_dir, **dry_kwargs(dry_reads))
     return lookup_local(names)
 
 
@@ -260,7 +272,9 @@ def add_local(persona_dir: Path, items: Sequence[tuple[str, Mapping[str, Any] | 
         warn_throttled(logger, "vocabulary_access:invalid_fields", "vocabulary: an add carried an entry field that is not valid; that name is refused", exc_info=False)
     results = [NameResult(raw, None, "refused") for raw, _fields in kept]
     if valid_at:
-        written = vocabulary_file.add(vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at])
+        written = vocabulary_file.add(
+            vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at], persona_dir=persona_dir
+        )
         for i, result in zip(valid_at, written, strict=True):
             results[i] = result
     return results
@@ -383,13 +397,16 @@ def _names_with_fates(
     return out
 
 
-def names_known(persona_dir: Path | None, raw_names: Iterable[str]) -> dict[str, str | None]:
+def names_known(
+    persona_dir: Path | None, raw_names: Iterable[str], *, dry_reads: DryRunReads | None = None
+) -> dict[str, str | None]:
     """The spelling her vocabulary has for each raw name, or None when it holds no such entry: a lookup that never adds a name.
 
     For a reader of another file's feeling names (a reflex arc's trigger, a growth-log event) whose names say what the file
     refers to, not what is felt now: such a read must not mint a stub entry in her vocabulary for a name she does not have. One
     `lookup` for the batch (the owner answers from its registry, another process asks the bridge, else the read-only file); with
     no `persona_dir` only this process's registry answers. A framework name is answered from the registry.
+    ``dry_reads`` is a ``--dry-run`` command's collector, passed to the lookup.
     """
     unique = list(dict.fromkeys(n for n in raw_names if isinstance(n, str)))
     out: dict[str, str | None] = {}
@@ -401,7 +418,7 @@ def names_known(persona_dir: Path | None, raw_names: Iterable[str]) -> dict[str,
         else:
             ask.append(raw)
     if ask and persona_dir is not None:
-        found = lookup(persona_dir, ask)
+        found = lookup(persona_dir, ask, **dry_kwargs(dry_reads))
         for raw in ask:
             entry = found.get(raw)
             out[raw] = None if entry is None else entry.spelling

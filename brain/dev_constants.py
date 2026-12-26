@@ -27,10 +27,11 @@ module attribute.
 
 from __future__ import annotations
 
-# --- memories.db busy timeout (S48, S58) -----------------------------------
+# --- memories.db and hebbian.db busy timeout (S48, S58; #838 B77W) ----------
 # Applied at BOTH `sqlite3.connect(..., timeout=...)` and
 # `PRAGMA busy_timeout = ...`. MemoryStore gets it from `memories_profile()` in
-# store.py, which `brain.utils.sqlite_open.open_store_connection` applies at both
+# store.py and HebbianMatrix from the profile it opens with, which
+# `brain.utils.sqlite_open.open_store_connection` applies at both
 # places; `MemoryStore.connect_for_fts_health` (the once-per-process FTS check in
 # db_health.py) applies it the same way, and embedding_matrix.py's `_load_from_db`
 # connects directly and applies it itself.
@@ -38,18 +39,18 @@ from __future__ import annotations
 # 2-plan.md §4.3: clustering's `set_cluster_memberships` at 6.7 s on
 # F-bob20k on the dev host; slower user hardware is 3-30x slower and was
 # IO-saturated (O15/O23) -> ~20-27 s estimated; 30 s is the next round value
-# above that. Other memories.db writers (this repo only) stay on their own
-# 5 s default (hebbian.db, works.db, soul.db, kindled_link's stores), named by
-# SQLITE_STORE_BUSY_TIMEOUT_S below — this constant is memories.db-specific, not
-# a global sqlite default.
+# above that. hebbian.db is written by the same callers, so its store waits the
+# same: a strengthening dropped on a short wait is lost. The other stores keep
+# SQLITE_STORE_BUSY_TIMEOUT_S below; this is not a global sqlite default.
 MEMORIES_DB_BUSY_TIMEOUT_S: float = 30.0
 
 # --- busy timeout of the other SQLite stores (consolidation C9) -------------
-# The 5 s that hebbian.db, soul.db, kindled_link's store and works.db have
-# always run on (Python's own default `timeout`), applied at connect and as
-# `PRAGMA busy_timeout` by `brain.utils.sqlite_open.open_store_connection`.
-# Written out as 5000 in each store until the open sequence was consolidated.
-# `brain/initiate/resonance.py` still carries its own literal until it migrates.
+# The 5 s that soul.db, kindled_link's store, works.db (its store and its legacy
+# merge) and memory_activation_baseline.db have always run on (Python's own
+# default `timeout`), applied at connect and as `PRAGMA busy_timeout` by
+# `brain.utils.sqlite_open.open_store_connection`. The repair's replay, the
+# clearing of a change log and the copy job wait this long too, on memories.db
+# and hebbian.db as on the others.
 SQLITE_STORE_BUSY_TIMEOUT_S: float = 5.0
 
 # --- known-names file name (name-recall fix N1, S26) -------------------------
@@ -165,6 +166,89 @@ REBUILD_NOTICE_FILENAME: str = "rebuild_notice.json"
 # the PERSONA directory, written at the command's start and removed at its exit, so a start can find and end a command that
 # runs (`engine_files.register_command_run`, `live_command_runs`, `kill.kill_command`).
 COMMAND_RUNS_DIRNAME: str = "command_runs"
+# Folders of the PERSONA directory that hold copies that look live (a kept-aside database set, a plain `.jsonl` copy, a backup),
+# so the JSONL pass and the database walk skip them (#838 spec 5.1, 5.4; `brain.utils.damaged_files`). `damaged_files` holds one
+# subfolder per repair event and, straight in it, the queue files that could not be read (below); `recover-backup-<ts>` is what
+# `nell recover` makes before it restores (a prefix, kept lower case: `is_skipped_dir_name` compares a folded name with it);
+# `backups` holds the daily and weekly copies (#838 spec 7.8).
+DAMAGED_FILES_DIRNAME: str = "damaged_files"
+# How long what a repair kept aside stays, and the older set-aside files beside it (`brain.health.sidecar_sweep`); the texts
+# about them say it (#838 6.5). The window's copy of the number is `KEPT_DAYS` in app/src/lib/damageNote.ts.
+DAMAGED_FILES_MAX_AGE_DAYS: int = 14
+# The files of the three queues, at the persona root: the memories waiting for the gate (with the batch a gate run has claimed and
+# its marks), the reach-outs not yet reviewed and the work waiting to be done on a reply (pass 2). One that cannot be read is
+# moved straight into `damaged_files/`, under its own name with the date behind it (#838 2.3;
+# `brain.utils.damaged_files.queue_file_of` reads such a name).
+PENDING_QUEUE_FILENAME: str = "pending_candidates.jsonl"
+PENDING_PROCESSING_FILENAME: str = "pending_candidates.processing.jsonl"
+PENDING_SETTLED_FILENAME: str = "pending_candidates.settled.jsonl"
+OUTREACH_QUEUE_FILENAME: str = "initiate_candidates.jsonl"
+PASS2_QUEUE_FILENAME: str = "pass2_queue.json"
+# The folder of the change logs of `memories.db` and `hebbian.db`, one SQLite file each, and nothing else (#838 spec 8.4,
+# `brain.utils.sqlite_open`). `is_skipped_dir_name` compares a folded name with it, so it is kept lower case.
+CHANGE_LOG_DIRNAME: str = "change_log"
+# How long one slice of a change log's clearing aims to hold the log's write lock beyond what any commit costs on the disk, and the
+# pause after it (`sqlite_open.clear_change_log`). It is the longest sleep of SQLite's busy handler (its retry delays end at
+# 100 ms), so a writer that is waiting retries about once inside every pause.
+CHANGE_LOG_CLEAR_SLICE_S: float = 0.1
+# The persona-folder lock a damaged blob's move holds (`brain.health.blob_repair.move_damaged_blob_aside`): the file name `file_lock`
+# turns into the sidecar `<persona folder>/damaged_blob.move.lock`. One lock per persona folder, so two movers of one blob take turns
+# (#838 spec 9.2: one move, one row; on Windows two overlapping renames of one path can both succeed).
+DAMAGED_BLOB_MOVE_LOCK_NAME: str = "damaged_blob.move"
+RECOVER_BACKUP_PREFIX: str = "recover-backup-"
+BACKUPS_DIRNAME: str = "backups"
+# The two zips inside it (#838 7.8, 7.9) and the weekly job that fills them (`brain.health.weekly_backup`).
+CONVERSATIONS_BACKUP_ZIP: str = "conversations.zip"
+UPLOADS_BACKUP_ZIP: str = "uploads.zip"
+WEEKLY_BACKUP_CADENCE_FILE: str = "weekly_backup_cadence.json"
+# The hourly database copy job's cadence file. The compare at open writes it due at once when a change log is missing changes
+# (#838 spec 8.6, `brain.utils.sqlite_open`).
+DB_COPY_CADENCE_FILE: str = "db_copy_cadence.json"
+# How many pages the hourly copy takes in one step, between two of which the new file is flushed and a stop is asked (#838 B91;
+# 1 MiB of 4 KiB pages, the size tried there). Tracked on #645.
+DB_COPY_STEP_PAGES: int = 256
+# The age at which the older copy of a database, `<name>.bak2`, is taken again from the current one (#838 B92).
+DB_OLDER_COPY_AGE_HOURS: float = 24.0
+BACKUP_ZIP_INTERVAL_HOURS: float = 168.0
+# The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
+# A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).
+DATABASE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-journal", "-wal", "-shm")
+# The record of the last good copy of the `memories.db` and `hebbian.db` pair, in the persona folder: each file's copy time,
+# size and change counter (#838 spec 8.3, `brain.health.db_copy`). Empty or damaged reads as no pair.
+DB_PAIR_RECORD_FILENAME: str = "db_pair_copy.json"
+# The note of a damaged database, in the persona folder: while it exists no database of the folder opens (#838 spec 8.5,
+# `brain.health.damage_note`).
+DAMAGE_NOTE_FILENAME: str = "database_damage.json"
+# The window's questions about damaged files: the notice, in a persona folder and in the app's home, and the start of the name of
+# the one-per-press answer files beside it (#838 spec 6.5, `brain.health.question_notice`).
+QUESTION_NOTICE_FILENAME: str = "questions.json"
+QUESTION_REQUEST_PREFIX: str = "question_request"
+# How long the repair of a damaged database waits before it tries again after a failed attempt (#838 spec 8.7 (d),
+# `brain.bridge.db_repair`): after the first, second and third failure, then the last one for every failure after. Copies of the
+# app's crash restarter delays (`CRASH_RESTART_DELAYS_MS`, app/src/hooks/useBridgeWatchdog.ts). Tracked on #645.
+DATABASE_REPAIR_RETRY_1_S: float = 30.0
+DATABASE_REPAIR_RETRY_2_S: float = 60.0
+DATABASE_REPAIR_RETRY_3_S: float = 300.0
+DATABASE_REPAIR_RETRY_4_S: float = 600.0
+# The salvage of a damaged database with no verified copy (#838 spec 8.11, `brain.bridge.db_repair`, `brain.utils.sqlite_open`):
+# the folder in the persona folder that it works in, removed when it ends.
+SALVAGE_DIRNAME: str = "salvage.tmp"
+# Files of a database's size that the salvage holds at once: the copy, what SQLite's program recovered and the new database.
+SALVAGE_FILES_AT_ONCE: int = 3
+# The bounds of SQLite's program, so that a damaged file cannot make it run or write for ever; past either, Python's reading is
+# used. The time is far above what a large database takes. The new file may grow to this many times the damaged one (rows it
+# cannot place carry extra columns), and for a very small one to the floor, which the tables and indexes alone need.
+# Tracked on #645.
+SALVAGE_PROGRAM_TIMEOUT_S: float = 600.0
+SALVAGE_PROGRAM_CAP_MULTIPLE: int = 4
+SALVAGE_PROGRAM_CAP_FLOOR_BYTES: int = 32 * 1024 * 1024
+# The alarm log of a persona folder: every repair and every file that cannot be fixed is a row of it, and the alarm, the adaptive
+# backup depth and `nell health` read it back (#838 spec 6.1, 6.2). `brain.health.report` is the only code that appends to it.
+HEARTBEAT_LOG_NAME: str = "heartbeats.log.jsonl"
+# The length of a file's `.bak1`..`.bakN` chain: how many backups a saver with no recent damage keeps (`adaptive.compute_treatment`, the
+# vocabulary file's fallback) and how many `json_io._backups` reads back when it walks, picks and restores (#838 spec 3.11: one
+# function builds the names).
+BACKUP_COPIES: int = 3
 
 # --- the one-time x10 fix of small feelings (emotion rework, Engine 6, #584) ------------------------------------------
 # Three memory types hold feelings stored below 1, not on the 0-10 scale: reach-outs and notes (`initiate_outbound`, small
@@ -173,9 +257,10 @@ COMMAND_RUNS_DIRNAME: str = "command_runs"
 # the one-time fix (`brain/emotion/nudge_scale_fix.py`) multiplies the feelings, the score and the
 # peak of those rows by the factor, but only for a row whose stored peak and every stored feeling are below the threshold (a
 # row with any value of 1 or more is not multiplied; a negative value is held to 0.0 first). It also multiplies the `making`
-# candidates still waiting in the pending queue the same way. No row or candidate carries a marker: the fix's progress is one
-# number in `memories.db`'s `PRAGMA user_version` (rows done, then queue step started), so a start-up that fails part way
-# and is run again never multiplies twice. The list comes from a survey of every
+# candidates still waiting in the pending queue, where the limit is not the threshold but the maker's smallest value times the
+# factor (`brain.memory.pending`), and where the gate's claim tests them again. No row or candidate carries a marker: the
+# fix's progress is one number in `memories.db`'s `PRAGMA user_version` (rows done, then queue step started), so a start-up
+# that fails part way and is run again never multiplies twice. The list comes from a survey of every
 # writer of feelings in `brain/`; `tests/unit/brain/emotion/test_nudge_scale_types.py` drives each known writer against it.
 # They are separate named constants on purpose: the factor is the scale change itself, not the engine's value cap
 # (`EMOTION_VALUE_CAP`); "below 1" is the owner's rule for what counts as a small row; the two progress numbers are a stored

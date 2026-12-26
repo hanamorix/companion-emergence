@@ -52,7 +52,7 @@ from brain.bridge.chat import (
 )
 from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier
 from brain.bridge.usage_log import log_usage
-from brain.health.json_io import append_jsonl
+from brain.health.json_io import append_jsonl, dry_kwargs
 from brain.utils.time import format_local, parse_iso_utc
 
 logger = logging.getLogger(__name__)
@@ -98,7 +98,8 @@ _BUDGET_FALLBACK: float = tunables.register(
 )
 
 # What json.loads raises on a line it cannot take: JSONDecodeError and, on a hostile line, a plain ValueError
-# (a 5000-digit run) or RecursionError (nesting beyond the recursion limit). JSONDecodeError is a ValueError.
+# (a 5000-digit run) or RecursionError (nesting beyond the parser's limit: a fixed C-level limit on CPython 3.12 and 3.13, the calling
+# thread's C stack on 3.14; never `sys.getrecursionlimit()`). JSONDecodeError is a ValueError.
 _JSON_LINE_ERRORS: tuple[type[BaseException], ...] = (ValueError, RecursionError)
 
 
@@ -1129,7 +1130,11 @@ class ClaudeCliProvider(LLMProvider):
                 cmd.extend(["--system-prompt-file", sp_path])
 
             # #799: count the model start (it never raises or blocks), right before it happens.
-            count_model_start(model, persona_dir if persona_dir is not None else getattr(self, "_usage_persona_dir", None))
+            count_model_start(
+                model,
+                persona_dir if persona_dir is not None else getattr(self, "_usage_persona_dir", None),
+                **dry_kwargs(getattr(self, "_usage_dry_reads", None)),  # a --dry-run command's collector (#838 B11 Q4)
+            )
             try:
                 try:
                     result = subprocess.run(
@@ -2052,6 +2057,7 @@ class ClaudeCliSession:
             count_model_start(
                 _argv_model(self._live.cmd) or "",
                 persona_dir if persona_dir is not None else getattr(self._provider, "_usage_persona_dir", None),
+                **dry_kwargs(getattr(self._provider, "_usage_dry_reads", None)),
             )
             frame = self._ask(prompt)
             assert self._live is not None
@@ -3100,7 +3106,8 @@ class OllamaProvider(LLMProvider):
             Network-level failure (connection refused, DNS, etc.).
         ProviderError("ollama_parse", ...)
             A streamed line could not be JSON-decoded (including a line nested
-            past the recursion limit or a digit run past the integer limit).
+            past the parser's nesting limit (a fixed C-level limit on CPython 3.12 and 3.13, the thread's C stack on 3.14) or a digit
+            run past the integer limit).
         """
         payload: dict[str, Any] = {
             "model": self._model,
@@ -3167,7 +3174,8 @@ class OllamaProvider(LLMProvider):
         if system:
             messages.append(ChatMessage(role="system", content=system))
         messages.append(ChatMessage(role="user", content=prompt))
-        count_model_start(self._model, getattr(self, "_usage_persona_dir", None))  # #799: right before the model starts
+        dry = dry_kwargs(getattr(self, "_usage_dry_reads", None))  # a --dry-run command's collector (#838 B11 Q4)
+        count_model_start(self._model, getattr(self, "_usage_persona_dir", None), **dry)  # #799: right before the model starts
         response = self.chat(messages)
         return response.content
 

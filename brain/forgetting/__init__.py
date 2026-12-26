@@ -18,7 +18,8 @@ from brain.felt_time.lived_age import IntensityDrivers
 from brain.felt_time.state import load_or_recover as load_felt_time
 from brain.forgetting import graveyard, policy, salience, tombstone
 from brain.forgetting.policy import Transition
-from brain.health.json_io import read_json, write_json
+from brain.health.entries import Members
+from brain.health.json_io import Recovery, read_json, read_json_result, read_json_walk, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore, _row_to_memory
 
@@ -27,19 +28,32 @@ log = logging.getLogger(__name__)
 FORGETTING_STATE_FILENAME = "forgetting_state.json"
 
 
+def _check_counter(value: object) -> None:
+    if not isinstance(value, (int, float)):
+        raise TypeError("a counter is a number")
+    int(value)  # NaN and Infinity do not convert
+
+
+# One entry per memory id (#838 3.13, 3.16): a damaged counter costs only itself.
+_ENTRIES = Members(_check_counter)
+
+
 def _load_forgetting_state(persona_dir: Path) -> dict[str, int]:
-    """Read consecutive_low_passes counters keyed by memory_id.
-    Corrupt file → all-zero counters (defensive)."""
-    data = read_json(persona_dir / FORGETTING_STATE_FILENAME, default=dict, expect=dict)
-    try:
-        return {k: int(v) for k, v in data.items() if isinstance(v, (int, float))}
-    except (TypeError, ValueError):
-        return {}
+    """Read consecutive_low_passes counters keyed by memory_id. A damaged file keeps its good counters and takes a damaged one
+    from a backup. One that cannot be read raises ``OSError``: the pass waits and nothing is saved over it (#838 B72)."""
+    data = read_json(
+        persona_dir / FORGETTING_STATE_FILENAME,
+        default=dict,
+        recover=Recovery.CONTENT,
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
+    )
+    return {k: int(v) for k, v in data.items()}
 
 
 def _persist_forgetting_state(persona_dir: Path, counters: dict[str, int]) -> None:
     """Atomic save with .bak rotation via json_io.write_json."""
-    write_json(persona_dir / FORGETTING_STATE_FILENAME, counters, backups=3)
+    write_json(persona_dir / FORGETTING_STATE_FILENAME, counters, backups=3, persona_dir=persona_dir)
 
 
 class SoulExemptionsUnavailableError(RuntimeError):
@@ -97,8 +111,18 @@ def _load_soul_linked_ids(persona_dir: Path, *, caller: str = "forgetting") -> t
 
 def _load_migration_grace(persona_dir: Path) -> tuple[datetime | None, float]:
     """Return (migrated_at_utc, lived_age_hours_at_migration) from source-manifest.json.
-    (None, 0.0) when no manifest or fields absent — i.e. no grace (back-compat)."""
-    data = read_json(persona_dir / "source-manifest.json", default=dict, expect=dict)
+    (None, 0.0) when no manifest or fields absent — i.e. no grace (back-compat).
+
+    On an I/O fault (also in the repair of a damaged record) the newest valid backup serves this pass; nothing is written to the
+    record and the pass is never skipped. With no backup (the usual state after a first import) it runs without the grace and
+    imported memories are forgotten as any others, which can end in deletion; so also for a linked record that stays unreadable,
+    and for a fault that would have passed within the same maintenance run. A backup holds an earlier state of the record, so its
+    grace may be over. Accepted (#838 B79)."""
+    path = persona_dir / "source-manifest.json"
+    read = read_json_result(path, default=dict, expect=dict, persona_dir=persona_dir)
+    data = read.data
+    if read.kind == "io":
+        data = read_json_walk(path, expect=dict).data or {}
     raw = data.get("migrated_at_utc") or data.get("generated_at_utc")
     mig: datetime | None = None
     if isinstance(raw, str):
@@ -115,6 +139,46 @@ def _load_migration_grace(persona_dir: Path) -> tuple[datetime | None, float]:
 
 
 _FORGETTING_PROGRESS_JOB = "forgetting"
+
+# [#838 B9 Q1, issue 885] A clean finish does not clear forgetting's job_progress file, it replaces the cursor with this record in one
+# atomic write, so a kill leaves either the cursor or the record and never neither. The maintenance job skips forgetting while the
+# record is there and clears it when the job returns COMPLETED; without it a stop or kill after forgetting finished made the next run a
+# second full pass minutes later, and each pass counts toward deleting a fading memory. The record has no `last_id`, so the cursor read
+# in `run_pass` sees no cursor. These three functions are the only code that knows its shape.
+_COMPLETED_RECORD = {"completed": True}
+
+
+def completion_recorded(persona_dir: Path) -> bool:
+    """True when forgetting's progress file holds the completion record (exactly ``{"completed": true}``).
+
+    A cursor, a record that also holds a ``last_id``, a corrupt file and a missing file are all "not recorded": a file that cannot be
+    read cannot say whether forgetting finished, and the cursor file already fails toward redoing (``load_progress``).
+    """
+    record = job_progress.load_progress(persona_dir, _FORGETTING_PROGRESS_JOB)
+    return record.keys() == _COMPLETED_RECORD.keys() and record["completed"] is True
+
+
+def record_completion(persona_dir: Path) -> None:
+    """Write the completion record in place of the cursor: one atomic write (``job_progress.save_progress``, fail-soft, no fsync).
+
+    A failed write leaves the cursor at the last memory, which the next pass resumes after, finds nothing left to walk, and records
+    again: no memory is counted twice. No fsync: power loss is covered no better than the cursor was. A database restore leaves a record
+    from before it, honoured once: forgetting is delayed by up to one cycle and nothing is lost.
+    """
+    job_progress.save_progress(persona_dir, _FORGETTING_PROGRESS_JOB, dict(_COMPLETED_RECORD))
+
+
+def clear_completion_record(persona_dir: Path) -> None:
+    """Remove the completion record; a cursor is never removed. Called when the maintenance job returns COMPLETED.
+
+    Accepted edge: a record that can never be removed (an unlink that keeps failing) skips forgetting at every later run, with the
+    warning below as the only sign; nothing is lost, forgetting is delayed.
+    """
+    if completion_recorded(persona_dir):
+        job_progress.clear_progress(persona_dir, _FORGETTING_PROGRESS_JOB)
+        if completion_recorded(persona_dir):
+            # clear_progress ignores an OSError: a record that cannot be removed would skip forgetting at every later run.
+            log.warning("forgetting: could not remove the completion record; forgetting is skipped until it is gone")
 
 
 def run_pass(
@@ -140,8 +204,10 @@ def run_pass(
     the SQL ``ORDER BY``). ``counters`` (consecutive-low-passes) are now
     ALSO persisted after every memory, not only at pass end, so a pause or a
     crash mid-pass never loses or re-applies a counter update. On a clean
-    finish the cursor is cleared (a stale cursor would otherwise cause the
-    NEXT pass to wrongly skip the memories before it).
+    finish the cursor is replaced by the completion record (``record_completion``;
+    a stale cursor would otherwise cause the NEXT pass to wrongly skip the
+    memories before it); a pass started while the record is there reads it as no
+    cursor and walks every memory.
     """
     start = time.monotonic()
     counters = _load_forgetting_state(persona_dir)
@@ -186,6 +252,7 @@ def run_pass(
         summary["total"] = len(memories)
 
         resume_cursor = job_progress.load_progress(persona_dir, _FORGETTING_PROGRESS_JOB)
+        # The completion record carries no `last_id`: it reads as no cursor (#838 B9 Q1).
         last_id = resume_cursor.get("last_id") if isinstance(resume_cursor, dict) else None
         if isinstance(last_id, str):
             # Stage-6 red-team MAJOR, fixed: the cursor's anchor row may no
@@ -206,6 +273,8 @@ def run_pass(
 
         # One engine for the whole pass (None for an in-memory store: stored values).
         emotion_engine = store.emotion_engine()
+
+        graveyard_held: set[str] | None = None  # read on the first loss, not before
 
         for memory in memories:
             memory_id = memory.id
@@ -268,6 +337,10 @@ def run_pass(
                 neighbors_at_drop = hebbian.neighbors(memory_id)
                 # Graveyard write BEFORE hard_delete (spec §4 order), now also
                 # tombstoning the link structure so recovery can rebuild it.
+                # The ids the graveyard holds are read once per pass, on the first loss (#838 8.13, S73, P10): a memory that
+                # returned after a restore gets no second line, and the delete below happens either way.
+                if graveyard_held is None:
+                    graveyard_held = graveyard.held_ids(persona_dir)
                 graveyard.append(
                     persona_dir,
                     memory=memory,
@@ -276,6 +349,7 @@ def run_pass(
                     lived_age_hours=felt_state.lived_age_hours,
                     reason=f"salience<{dev_constants.LOST_THRESHOLD} for {next_low} consecutive passes",
                     hebbian_neighbors=neighbors_at_drop,
+                    held=graveyard_held,
                 )
                 store.hard_delete(memory_id)
                 # Remove orphaned edges BEFORE grief so a grief failure can
@@ -328,14 +402,13 @@ def run_pass(
         store.close()
         hebbian.close()
 
-    # A clean finish clears the cursor — a stale one would wrongly make the
-    # NEXT pass skip memories that precede it (this pass already re-evaluated
-    # the whole backlog by the time it gets here).
-    job_progress.clear_progress(persona_dir, _FORGETTING_PROGRESS_JOB)
+    # A clean finish replaces the cursor with the completion record (one write, and the last one): a stale cursor would wrongly make
+    # the NEXT pass skip memories that precede it, and a clear would leave nothing to say this cycle's pass is done (#838 B9 Q1).
     _persist_forgetting_state(persona_dir, counters)
+    record_completion(persona_dir)
     summary["duration_ms"] = int((time.monotonic() - start) * 1000)
     event_bus.publish({"type": "forgetting_pass", **summary})
     return summary
 
 
-__all__ = ["run_pass", "SoulExemptionsUnavailableError", "graveyard", "policy", "salience", "tombstone"]
+__all__ = ["run_pass", "completion_recorded", "record_completion", "clear_completion_record", "SoulExemptionsUnavailableError", "graveyard", "policy", "salience", "tombstone"]

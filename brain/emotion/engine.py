@@ -94,6 +94,7 @@ from brain.emotion.engine_utils import (
     source_modifier,
 )
 from brain.health.anomaly import BrainIntegrityError
+from brain.health.json_io import MAYBE_NEWER
 from brain.utils import file_ops
 from brain.utils.file_lock import LockTimeoutError
 from brain.utils.log_throttle import count_throttled, warn_throttled
@@ -606,7 +607,8 @@ class EmotionEngine:
         with no row leaves it; the rowid comes from the original event, because the queue form has none); (6) one `save_state`,
         with the queue position, when anything was read, folded or
         closed, when a catch-up ran, or (the drain) when the stored position is above 0 over a queue with no lines (a stale
-        position, saved as 0); (7) the drain then empties the queue file and saves position 0. A state that exists but cannot be
+        position, saved as 0); (7) the drain then empties the queue file and saves position 0. Before step (3) the drain keeps the
+        damaged queue lines the read returned aside (`engine_files.keep_queue_damaged_aside`, #838 4.6); a direct apply never does. A state that exists but cannot be
         read, or a backup whose catch-up failed, is never replaced here: a persona this instance has seen switched over is marked
         failed and left to the recovery job, and any other persona's pass is skipped with its queue kept (`_skip_unreadable_pass`;
         Planning B31 SW4), the first rebuild at the next start deciding from the database's x10 record. A direct apply passes `events` (its own, with
@@ -629,6 +631,7 @@ class EmotionEngine:
         skip_ids: frozenset[str] = frozenset()
         queue_read: engine_files.QueueRead | None = None
         caught_up = False
+        copy_saved_at = state.saved_at if state is not None else None  # as loaded, for the report of a catch-up
         rewound = False
         pre_day = state.active_day if state is not None else None  # the active day as it stood BEFORE this step's own closes
         if state is None:
@@ -693,6 +696,12 @@ class EmotionEngine:
         if drain:
             if queue_read is None:
                 queue_read = engine_files.read_queue(persona, from_line=state.queue_line)
+            # Spec 4.6: the drain, and only the drain, keeps a damaged queue line's bytes aside, under the lock it holds, before it
+            # folds, saves or empties anything. The catch-up above has finished (a fault here is not a failed catch-up, so no
+            # `_mark_failed` and no recovery rebuild that would empty the queue); a fault is an `OSError` that `note_active`
+            # logs and keeps the queue and its position for, and the next drain retries. Edges E1, E2, E5, E6, E9 and E11 are
+            # named in `keep_queue_damaged_aside`.
+            engine_files.keep_queue_damaged_aside(persona, queue_read)
             effective_from = 0 if (caught_up or state.queue_line > queue_read.end_line) else state.queue_line
             lines_read = queue_read.end_line > effective_from
             to_fold = list(queue_read.events)
@@ -729,7 +738,12 @@ class EmotionEngine:
             state.reset_at = now
         if drain:
             state.queue_line = queue_read.end_line  # type: ignore[union-attr]
-        engine_files.save_state(persona, state)
+        repaired = (
+            f"{loaded.source} saved {copy_saved_at.isoformat()} and the memories since; {MAYBE_NEWER}"  # type: ignore[union-attr]
+            if caught_up
+            else None
+        )
+        engine_files.save_state(persona, state, repaired=repaired)
         self._catch_up_failed = False
         if drain:
             if queue_read.end_line > 0:  # type: ignore[union-attr]
@@ -876,8 +890,8 @@ class EmotionEngine:
             return True
         if loaded is None:
             loaded = self._state_cache.get()
-        if engine_files.switch_over_state(loaded) is True and loaded.state is not None:
-            self._switch_over_at = loaded.state.switch_over_at
+        if engine_files.switch_over_state(loaded) is True:
+            self._switch_over_at = loaded.switched_at if loaded.state is None else loaded.state.switch_over_at
             return True
         return False
 
@@ -1036,7 +1050,7 @@ class EmotionEngine:
         1. The state is read (through `_switched`, cached when seen): it holds `switch_over_at`, the persona is switched. It
         gets the start check for a roll-forward (`_roll_forward`: one stat and, when `memories.db` exists, one open and one
         rowid-range read; no transaction and no lock unless rows newer than the last save are found, and then the recovery-mode
-        rebuild runs under the lock with the first rebuild's lock wait and progress record), and returns. A missing state file means not switched: go on. A state that exists but cannot be read cannot say whether the
+        rebuild runs under the lock with the first rebuild's lock wait and progress record), and returns. A missing state file means not switched: go on. A state that exists but cannot be read, with no time position in any copy that says it was switched (#838 3.8), cannot say whether the
         persona was switched; the decision comes from the database's own record of the x10 fix (Planning B31 SW4, owner S79):
         it goes on exactly like a missing one, nothing is written for it yet, nothing is cached.
         2. The x10 fix of small feelings (`nudge_scale_fix`), outside the lock: the rows of `memories.db`, then the `making`

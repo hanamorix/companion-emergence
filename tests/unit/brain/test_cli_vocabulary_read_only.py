@@ -29,7 +29,7 @@ def test_no_command_loads_her_vocabulary_with_a_store() -> None:
 
 def test_the_commands_load_through_the_read_only_helper() -> None:
     text = (REPO / "brain" / "cli.py").read_text(encoding="utf-8")
-    assert text.count("vocabulary_access.load_read_only(persona_dir)") == 7
+    assert text.count("vocabulary_access.load_read_only(persona_dir") == 7
 
 
 @pytest.fixture
@@ -50,7 +50,7 @@ def test_the_read_only_load_writes_no_file_even_when_a_memory_names_a_feeling_he
     assert vocabulary.get("stray_zz_word") is None
 
 
-def test_the_read_only_load_registers_what_her_file_holds_and_leaves_a_damaged_file_as_it_is(tmp_path: Path) -> None:
+def test_the_read_only_load_registers_what_her_file_holds_and_repairs_a_damaged_one(tmp_path: Path) -> None:
     good = tmp_path / "good"
     good.mkdir()
     (good / "emotion_vocabulary.json").write_text(
@@ -64,6 +64,7 @@ def test_the_read_only_load_registers_what_her_file_holds_and_leaves_a_damaged_f
     bad = tmp_path / "bad"
     bad.mkdir()
     (bad / "emotion_vocabulary.json").write_text("{not json", encoding="utf-8")
-    vocabulary_access.load_read_only(bad)  # warned, not raised
-    assert (bad / "emotion_vocabulary.json").read_text(encoding="utf-8") == "{not json"
-    assert sorted(p.name for p in bad.iterdir()) == ["emotion_vocabulary.json"]  # not quarantined, not reset, no backup
+    # Any process hands damage to the repair (#838 B6, B13Q2), and it names the folder, so the damaged bytes are kept.
+    vocabulary_access.load_read_only(bad)
+    assert json.loads((bad / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"] == []
+    assert [p.read_text(encoding="utf-8") for p in bad.glob("damaged_files/*/emotion_vocabulary.json")] == ["{not json"]

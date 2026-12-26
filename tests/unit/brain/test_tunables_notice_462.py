@@ -46,7 +46,9 @@ def test_the_marker_records_kind_line_column_reason_and_the_mtime(tunables, tmp_
     assert m["kind"] == "unreadable" and m["line"] == 2 and isinstance(m["column"], int) and m["reason"]
     assert m["mtime_ns"] == (tmp_path / _FILE).stat().st_mtime_ns
     assert "at" in m
-    assert tunables.current_notice() == {"kind": "unreadable", "line": 2, "column": m["column"], "reason": m["reason"]}
+    assert tunables.current_notice() == {
+        "kind": "unreadable", "line": 2, "column": m["column"], "reason": m["reason"], "settings": [], "from_copy": [],
+    }
 
 
 def test_a_log_warning_names_the_file_and_the_line_once(tunables, tmp_path, caplog):
@@ -174,18 +176,22 @@ def test_a_content_failure_notice_still_waits_for_the_file_to_parse_even_when_th
     assert tunables.current_notice() is None
 
 
-@pytest.mark.parametrize("make", ["corrupt", "directory", "list"])
+@pytest.mark.parametrize("make", ["directory"])
 def test_current_notice_on_a_bad_marker_returns_none_and_writes_nothing(tunables, tmp_path, make):
-    marker = tmp_path / _NOTICE
-    if make == "corrupt":
-        marker.write_bytes(b"{nope")
-    elif make == "directory":
-        marker.mkdir()
-    else:
-        marker.write_text("[1]")
+    (tmp_path / _NOTICE).mkdir()
     before = sorted(p.name for p in tmp_path.iterdir())
     assert tunables.current_notice() is None
     assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("damaged", [b"{nope", b"[1]"], ids=["corrupt", "list"])
+def test_current_notice_repairs_a_damaged_marker_and_returns_none(tunables, tmp_path, damaged):
+    """#838 S99: the read repairs it to the empty default and leaves its heal lock; nothing else appears."""
+    marker = tmp_path / _NOTICE
+    marker.write_bytes(damaged)
+    assert tunables.current_notice() is None
+    assert _marker(tmp_path) == {}
+    assert [p.name for p in tmp_path.iterdir() if not p.name.endswith(".heal.lock")] == [_NOTICE]
 
 
 def test_current_notice_with_a_missing_home_returns_none(tunables, tmp_path, monkeypatch):
@@ -211,7 +217,7 @@ def test_a_hand_edit_that_breaks_the_file_mid_run_raises_the_notice_and_the_file
 
     path.write_bytes(b'"a.b" = 180.0\nbroken line here\n')  # the user's hand edit, while the bridge runs
     _touch_later(path, 5)
-    assert tunables.get_tunable("a.b", 60.0) == 60.0  # fail-open: code defaults
+    assert tunables.get_tunable("a.b", 60.0) == 180.0  # the line that still reads stays in use (#838 10.1)
     notice = tunables.current_notice()
     assert notice is not None and notice["kind"] == "unreadable" and notice["line"] == 2
     assert path.read_bytes() == b'"a.b" = 180.0\nbroken line here\n'  # the runtime never heals or rewrites the file

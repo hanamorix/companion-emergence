@@ -258,13 +258,13 @@ class TestListImages:
         real_read = server_mod._read_jsonl_lines
         fired = False
 
-        def racing_read(path: Path):
+        def racing_read(path: Path, **kw):
             nonlocal fired
             if path == old and not fired:
                 fired = True
                 _write_buffer(persona_dir, "new-sid", [turn])
                 old.unlink()
-            yield from real_read(path)
+            yield from real_read(path, **kw)
 
         monkeypatch.setattr(server_mod, "_read_jsonl_lines", racing_read)
         with _make_client(persona_dir) as c:
@@ -283,6 +283,43 @@ class TestServeImage:
             r = c.get(f"/images/{sha}")
         assert r.status_code == 200
         assert r.headers["content-type"] == "image/png"
+
+    def test_a_damaged_image_is_404_set_aside_with_one_row_and_read_off_the_event_loop(self, tmp_path: Path, monkeypatch):
+        """#838 9.2: the image's bytes no longer hash to its name. The hash and the move run in a worker thread, not on the loop."""
+        import asyncio
+
+        from brain import images
+
+        _patch_fake_provider(monkeypatch)
+        persona_dir = tmp_path / "test-persona"
+        persona_dir.mkdir()
+        sha, ext = _write_real_image(persona_dir, "png")
+        blob = persona_dir / "images" / f"{sha}.{ext}"
+        good = blob.read_bytes()
+        damaged = good[:-1] + bytes([good[-1] ^ 0xFF])  # the last byte is random: flip it, a fixed value may equal it
+        blob.write_bytes(damaged)
+        on_a_loop: list[bool] = []
+        real = images.read_image_bytes
+
+        def spy(*args):
+            try:
+                asyncio.get_running_loop()
+                on_a_loop.append(True)  # this call is running on the event loop's own thread
+            except RuntimeError:
+                on_a_loop.append(False)
+            return real(*args)
+
+        monkeypatch.setattr(images, "read_image_bytes", spy)
+        with _make_client(persona_dir) as c:
+            r = c.get(f"/images/{sha}")
+            r2 = c.get(f"/images/{sha}")
+        assert r.status_code == 404 and r2.status_code == 404
+        assert on_a_loop == [False]  # the second request finds no image file at all, so it never reads one
+        assert not blob.exists()
+        kept = [p for p in (persona_dir / "damaged_files").rglob("*") if p.is_file()]
+        assert [p.read_bytes() for p in kept] == [damaged]
+        rows = [json.loads(line) for line in (persona_dir / "heartbeats.log.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert [a["action"] for row in rows for a in row["anomalies"] if a["kind"] == "blob_mismatch"] == ["blob_moved_aside"]
 
     def test_unknown_sha_returns_404(self, tmp_path: Path, monkeypatch):
         _patch_fake_provider(monkeypatch)

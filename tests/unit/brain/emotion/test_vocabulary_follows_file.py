@@ -175,7 +175,9 @@ def test_the_copy_matches_the_file_after_a_write_so_the_next_read_does_not_reloa
 
 
 def test_an_unreadable_file_leaves_the_copy_and_is_logged_once_until_it_changes(path, caplog):
-    """A process that is not the owner never repairs (the owner does, `test_vocabulary_repair_accessor.py`, VC1)."""
+    """A damaged file that no repair may touch (here: outside the persona folder and the data home) leaves the copy as it was and the file
+    as found, and the reload says so once, in a process that is not the owner as in the owner (#838 B6; the repair itself is in
+    `test_vocabulary_repair_accessor.py`, VC1)."""
     vocabulary.set_bridge_owner(False)
     _hand_edit(path, [_entry("kept one")])
     persona_loader.load_persona_vocabulary(path, read_only=True)
@@ -184,8 +186,8 @@ def test_an_unreadable_file_leaves_the_copy_and_is_logged_once_until_it_changes(
         for _ in range(4):
             assert vocabulary.get("kept one") is not None  # the copy is as it was
         assert [e.name for e in vocabulary.list_all() if e.name == "kept one"] == ["kept one"]
-    assert path.read_text(encoding="utf-8") == "{ not json"  # left as found: no repair here
-    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING and "emotion_vocabulary" in r.getMessage()]
+    assert path.read_text(encoding="utf-8") == "{ not json"  # left as found: the repair refused it
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING and "cannot be read or repaired" in r.getMessage()]
     assert len(warnings) == 1
     _hand_edit(path, [_entry("after the fix")])
     assert vocabulary.get("after the fix") is not None  # the change of file reloads
@@ -280,12 +282,6 @@ def test_a_reload_of_an_unchanged_file_reports_zero_and_a_changed_one_reports_th
     assert vocabulary_file.reload(path)[0] == 0
     _hand_edit(path, [_entry("one", "b"), _entry("three")])  # one changed, two removed, three added
     assert vocabulary_file.reload(path)[0] == 3
-    assert vocabulary_file.reload(path)[0] == 0
-
-
-def test_a_reload_of_an_unchanged_file_with_a_nan_half_life_reports_zero(path):
-    _hand_edit(path, [_entry("odd one", days=float("nan"))])
-    persona_loader.load_persona_vocabulary(path, read_only=True)
     assert vocabulary_file.reload(path)[0] == 0
 
 

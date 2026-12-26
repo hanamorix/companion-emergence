@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from brain import process_identity
+from brain.health.entries import Parts, Value
 from brain.health.json_io import read_json, write_json
 from brain.paths import get_home
 from brain.update.overlay_hook import BUNDLE_ID_FILE
@@ -35,8 +36,24 @@ def overlay_root() -> Path:
     return get_home() / "brain-overlay"
 
 
+def _check_entry(value: object) -> None:
+    if value is not None and not isinstance(value["dir"], str):  # type: ignore[index]
+        raise TypeError("an entry is null or an object with a text dir")
+
+
+# Two entries (#838 3.13, 3.16). The file belongs to no persona and has no backup: a repair keeps no copy and goes to the app's
+# log only. The start-up hook (overlay_hook) reads the raw file, where a damaged one reads as "no update".
+_ENTRIES = Parts(
+    {name: Value(_check_entry, written=(dict, type(None)), default=lambda: None) for name in ("active", "previous")}
+)
+
+
+def _read(root: Path) -> dict:
+    return read_json(root / STATE_FILE, default=lambda: {"active": None, "previous": None}, entries=_ENTRIES)
+
+
 def read_state(root: Path) -> dict:
-    data = read_json(root / STATE_FILE, default=dict, expect=dict)
+    data = _read(root)
     return {"active": data.get("active") or None, "previous": data.get("previous") or None}
 
 
@@ -86,7 +103,8 @@ def loaded_overlay() -> dict | None:
 
 
 def _write_state(root: Path, active: dict | None, previous: dict | None) -> None:
-    write_json(root / STATE_FILE, {"active": active, "previous": previous}, indent=2, fsync=False)
+    state = {**_read(root), "active": active, "previous": previous}  # names this app does not know are carried
+    write_json(root / STATE_FILE, state, indent=2, fsync=False)
 
 
 def mark_in_use(root: Path | None = None) -> None:

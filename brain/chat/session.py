@@ -229,30 +229,23 @@ def resolve_successor(persona_dir: Path, session_id: str) -> str | None:
     end. Returns the terminal successor sid (the one with no further pointer), or
     None when ``session_id`` has no pointer at all OR the chain is corrupt: cyclic,
     or a pointer naming a sid that fails validation (a hand-edited / torn file).
-    A visited-set guards a cycle — not a depth cap, so a long legitimate chain still
-    resolves (round-6 L-1). Never raises on a corrupt pointer: the ``ValueError``
-    from the successor's sid validation is caught and logged so a GET on the
-    original (already validated) sid can fall back instead of 500-ing
-    (hunts/bridge-order-pollution-flakes, C3b)."""
-    from brain.ingest.buffer import read_rolled_to
+    The walk is ``ingest.buffer.successor_chain``. Never raises on a corrupt pointer:
+    its ``ValueError`` (a cycle → abort to 404-then-reattach, or a bad sid) is caught
+    and logged so a GET on the original (already validated) sid can fall back instead
+    of 500-ing (hunts/bridge-order-pollution-flakes, C3b)."""
+    from brain.ingest.buffer import successor_chain
 
-    visited: set[str] = set()
-    cur = session_id
-    while True:
-        if cur in visited:
-            return None  # cyclic pointer → abort to 404-then-reattach
-        visited.add(cur)
-        try:
-            nxt = read_rolled_to(persona_dir, cur)
-        except ValueError as exc:
-            logger.warning(
-                "rolled_to chain from %s names an invalid successor %r: %s — treating as unresolvable",
-                session_id, cur, exc,
-            )
-            return None
-        if nxt is None:
-            return None if cur == session_id else cur
-        cur = nxt
+    end = None
+    try:
+        for successor in successor_chain(persona_dir, session_id):
+            end = successor
+    except ValueError as exc:
+        logger.warning(
+            "rolled_to chain from %s names an invalid successor: %s — treating as unresolvable",
+            session_id, exc,
+        )
+        return None
+    return end
 
 
 _resolve_successor = resolve_successor  # internal callers (persist-side redirect) keep the old name

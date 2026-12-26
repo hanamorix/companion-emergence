@@ -24,7 +24,7 @@ def _authorised_notes_folder(persona_dir: Path) -> Path | None:
     try:
         from brain.persona_config import PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         if cfg.notes_enabled and cfg.notes_folder:
             return Path(cfg.notes_folder)
     except Exception:

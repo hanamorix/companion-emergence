@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from brain import dev_constants
 from brain.bridge import daemon, respawn_guard, shutdown, start_backoff, state_file
 from brain.bridge import runner as _runner
 from brain.bridge.shutdown import POLL_S
@@ -134,8 +135,10 @@ def test_the_wait_holds_no_lock_and_writes_no_bridge_files(pd, clock, monkeypatc
     _fake_run(monkeypatch)
     assert daemon.cmd_run(_args("systemd")) == 0
     assert seen and set(seen) == {"free"}
-    # Only the record and the lock file (the probe's own) were ever there: no watcher file, no bridge.json.
-    assert {p.name for p in pd.iterdir()} <= {start_backoff.FILENAME, daemon.LOCKFILE}
+    # Only the record, the lock file (the probe's own) and the lock of the start's look, taken after the wait (#838 6.5), were
+    # ever there: no watcher file, no bridge.json.
+    look = f"{dev_constants.QUESTION_NOTICE_FILENAME}.lock"
+    assert {p.name for p in pd.iterdir()} <= {start_backoff.FILENAME, daemon.LOCKFILE, look}
 
 
 # ---- C67 (c): app / cli origins neither wait nor note -----------------------------------------------------------------

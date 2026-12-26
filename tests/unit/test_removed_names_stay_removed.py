@@ -59,7 +59,7 @@ _GUARD_REF = "7af1da3f #531 shared-settings guard (#553)"
 _FILE_OPS_REF = "#643 shared file accessors (draft PR #644): the four private retry loops became brain/utils/file_ops.py"
 _JSON_REF = "b826f01b refactor(brain): one shared JSON reader/writer for every JSON file read and write (#439)"
 
-# Every public writer and helper of brain/utils/atomic_write.py except save_with_backup_text (attempt_heal imports that).
+# Every public writer and helper of brain/utils/atomic_write.py except save_with_backup_text.
 _MOVED_WRITERS = (
     "_REPLACE_RETRIES",
     "_REPLACE_RETRY_SLEEP_S",
@@ -344,7 +344,7 @@ REMOVED: tuple[Removed, ...] = (
     ),
     Removed(
         names=("busy_timeout = 5000",),
-        why="the memories.db open sequence and the other stores' busy timeout come from brain/utils/sqlite_open.py and dev_constants, not a written-out 5000; brain/initiate/resonance.py still has its own literal and a store is added here in the commit that migrates it (#465 C9)",
+        why="the memories.db open sequence and the other stores' busy timeout come from brain/utils/sqlite_open.py and dev_constants, not a written-out 5000; a store is added here in the commit that migrates it (#465 C9)",
         ref="25004f83 refactor: open WorksStore through the shared SQLite helper (#465 C9)",
         scope=(
             "brain/memory/hebbian.py",
@@ -353,6 +353,7 @@ REMOVED: tuple[Removed, ...] = (
             "brain/memory/store.py",
             "brain/works/store.py",
             "brain/memory/embedding_matrix.py",
+            "brain/initiate/resonance.py",
         ),
     ),
     Removed(
@@ -412,15 +413,34 @@ REMOVED: tuple[Removed, ...] = (
     ),
     # --- json io, atomic writer ---------------------------------------------------------------------------------------------
     Removed(
-        names=("attempt_heal", "_heal_from_baks", "_load_and_validate", "__all__"),
-        why="the load-and-heal functions were replaced by the shared JSON reader (#439); attempt_heal_text and save_with_backup stay, with no __all__ shim",
-        ref=_JSON_REF,
+        names=("attempt_heal_text", "_heal_text_from_baks"),
+        why="the plain-text heal was replaced by json_io's shared text read, one heal for JSON and text (#838 step 8, spec 3.10)",
+        ref="#838 step 8: the heal takes the kind of file; the text read; attempt_heal_text deleted",
         kind="code",
-        scope=("brain/health/attempt_heal.py",),
+    ),
+    Removed(
+        names=("_rename_aside",),
+        why="known_names's own mover was replaced by the one database mover in sqlite_open.py, which moves the whole set into damaged_files/ (#838 step 19, spec 8.1); no second mover",
+        ref="#838 step 19: the generic database operations and the mover in sqlite_open.py",
+        kind="code",
+    ),
+    Removed(
+        names=("_WALK_SOURCES",),
+        why="the walk's copy names come from json_io._backups, the one function that builds the .bakN names (#838 step 8, spec 3.11)",
+        ref="#838 step 8: the .bakN function",
+        kind="code",
+        scope=("brain/health/json_io.py",),
+    ),
+    Removed(
+        names=("_DEFAULTS",),
+        why="the walker reads each JSON file through that file's own loader; its table of default contents is gone (#838 step 8, spec 3.11, L2-7)",
+        ref="#838 step 8: the walker through its loaders",
+        kind="code",
+        scope=("brain/health/walker.py",),
     ),
     Removed(
         names=("read_jsonl_skipping_corrupt", "iter_jsonl_streaming", "read_last_n_jsonl_lines"),
-        why="the jsonl readers were replaced by iter_jsonl_skipping_corrupt and the shared reader (#439)",
+        why="the jsonl readers were replaced by the shared reader (#439)",
         ref=_JSON_REF,
         kind="code",
         scope=("brain/health/jsonl_reader.py",),
@@ -442,19 +462,6 @@ REMOVED: tuple[Removed, ...] = (
         why="the blob modules write through save_blob_once: no replace, no uuid and no new temp name of their own (#465, G4a)",
         ref=_ATOMIC_REF,
         scope=("brain/images.py", "brain/file_store.py"),
-    ),
-    Removed(
-        names=_MOVED_WRITERS,
-        why="the writers live in brain/utils/atomic_write.py; attempt_heal holds none of them (#465, G20a)",
-        ref=_ATOMIC_REF,
-        kind="code",
-        scope=("brain/health/attempt_heal.py",),
-    ),
-    Removed(
-        names=(re.compile(r"import\s+\*"),),
-        why="attempt_heal re-exports nothing by star import: no shim for the moved writers (#465, G20a)",
-        ref=_ATOMIC_REF,
-        scope=("brain/health/attempt_heal.py",),
     ),
     Removed(
         names=(
@@ -795,7 +802,7 @@ REMOVED: tuple[Removed, ...] = (
     # --- the research gate's emotion setting (#653) ------------------------------------------------------------------------
     Removed(
         names=("research_emotion_threshold",),
-        why="the research gate asks the emotion engine's own reading of high (`feels_high`) and holds no level of its own, so the setting had no reader and left HeartbeatConfig; an old heartbeat_config.json that still holds the key loads and drops it on the next save",
+        why="the research gate asks the emotion engine's own reading of high (`feels_high`) and holds no level of its own, so the setting had no reader and left HeartbeatConfig; an old heartbeat_config.json that still holds the key loads and carries it, as any setting the app does not know (#838 3.13)",
         ref="#653 (PR #656)",
         kind="code",
     ),
@@ -1040,6 +1047,50 @@ REMOVED: tuple[Removed, ...] = (
         kind="code",
         scope=("brain/attunement/detector.py",),
     ),
+    # --- one containment-by-identity function, in path_identity (#838 step 3) ---------------------------------------------
+    Removed(
+        names=("_real",),
+        why="write_guard's private realpath helper: it moved to brain/files/path_identity.py as real_path, together with is_within_authorized, so utils/damaged_files.py can use them without importing write_guard (a cycle through protected_memory and json_io); write_guard imports both back",
+        ref="#838 step 3 (draft PR #881)",
+        kind="code",
+        scope=("brain/files/write_guard.py",),
+    ),
+    # --- one keep-aside step for damaged JSONL lines, in json_io (#838 step 13) -------------------------------------------
+    Removed(
+        names=("_read_keeping_damaged", "damaged_path"),
+        why="the pending queue's own keep-aside method and the root path it appended to: the step moved to json_io.read_keeping_damaged (with keep_lines_aside), which keeps a damaged line under damaged_files/<stamp>/ of the persona folder and writes the alarm-log row; the queue calls it and holds no copy",
+        ref="#838 step 13 (draft PR #881), spec 4.1",
+        kind="code",
+        scope=("brain/memory/pending.py",),
+    ),
+    # --- the JSONL pass replaces the one-time NUL repair (#838 step 14) ----------------------------------------------------
+    Removed(
+        names=(
+            "should_run_jsonl_nul_repair",
+            "_jsonl_nul_repair_should_run",
+            "_jsonl_nul_repair_run",
+            "BACKUP_SUFFIX",
+            "_has_nul",
+            "_backup_path",
+            "jsonl_nul_repair_state",
+        ),
+        why="the #618 NUL repair ran once at start-up and kept a .pre-618 copy and a run-once marker; the JSONL pass (health/jsonl_nul_repair.run_jsonl_nul_repair) runs at each maintenance run, keeps a damaged line aside under damaged_files/ and has neither the copy nor the marker (files an older version left on disk are not touched)",
+        ref="#838 step 14 (draft PR #881), spec 4.4, A-5",
+    ),
+    Removed(
+        names=("save_stream_atomic",),
+        why="the streaming atomic save had one production caller, the #618 repair's .pre-618 copy and rewrite; the pass rewrites with json_io.write_jsonl_bytes, so the helper had no caller left",
+        ref="#838 step 14 (draft PR #881), spec 4.4",
+        kind="code",
+    ),
+    # --- the yearly archives have one read and one walk (#838 step 16) ------------------------------------------------------
+    Removed(
+        names=("_ARCHIVE_PATTERN",),
+        why="the two audit modules each walked the persona folder for their yearly archives with their own pattern and read them with iter_jsonl; the one walk is log_rotation.year_archives and the one read (which repairs a damaged archive) is log_rotation.read_year_archive",
+        ref="#838 step 16 (draft PR #881), spec 9.1, A-28",
+        kind="code",
+        scope=("brain/soul/audit.py", "brain/initiate/audit.py"),
+    ),
 )
 
 
@@ -1130,7 +1181,9 @@ def find_reappeared(entries: tuple[Removed, ...], texts: dict[str, str], trees: 
             wanted = set(entry.names)
             for rel in files:
                 tree = trees.get(rel)
-                if tree is None:
+                # a file whose text holds none of the names needs no index. Accepted: a name written as joined string
+                # pieces is not seen then. The scan is for honest slips.
+                if tree is None or not any(name in texts[rel] for name in wanted):
                     continue
                 idx = index.get(rel)
                 if idx is None:

@@ -478,7 +478,7 @@ def test_a_bridge_that_appears_between_chats_check_and_the_start_is_not_stopped(
     rc = cli._chat_handler(SimpleNamespace(persona="nell", no_bridge=False, bridge_only=False))
     assert rc == 2
     assert start_calls.order == []  # no stop, no step, no spawn
-    assert "bridge already running on port 51999 (pid 4242)" in capsys.readouterr().err
+    assert "already running (port 51999, process 4242)" in capsys.readouterr().err
 
 
 # --- HS6 (a): cmd_start -------------------------------------------------------------------------------------------------------
@@ -537,7 +537,7 @@ def test_a_second_start_during_the_step_gets_exit_2(
     monkeypatch.setattr(daemon, "_rebuild_under_lock", step)
     assert daemon.cmd_start(_start_args()) == 0
     assert second == [2]
-    assert "bridge already starting (lockfile held)" in capsys.readouterr().err
+    assert "already starting, or a repair is running" in capsys.readouterr().err
 
 
 def test_a_failed_step_leaves_the_stop_intent_and_the_back_off_alone(
@@ -602,7 +602,7 @@ def test_a_running_bridge_with_no_rebuild_needed_is_refused_as_today(
     out: dict[str, Any] = {}
     assert daemon.cmd_start(_start_args(), out=out) == 2
     assert start_calls.order == []
-    assert "bridge already running on port 51999 (pid 4242)" in capsys.readouterr().err
+    assert "already running (port 51999, process 4242)" in capsys.readouterr().err
     assert out["readiness"].pid == 4242
 
 
@@ -618,7 +618,7 @@ def test_an_attach_start_over_a_running_bridge_is_refused_before_any_need_check(
     assert daemon.cmd_start(_start_args(attach=True), out=out) == 2
     assert checks == []
     assert start_calls.order == []  # no stop, no step, no spawn
-    assert "bridge already running on port 51999 (pid 4242)" in capsys.readouterr().err
+    assert "already running (port 51999, process 4242)" in capsys.readouterr().err
     assert out["readiness"].pid == 4242
 
 
@@ -637,7 +637,7 @@ def test_a_bridge_that_a_zero_stop_left_behind_is_refused_by_the_lock(
     finally:
         daemon.release_lock(persona, holder)
     assert start_calls.order == ["stop"]  # the stub stop ran and answered 0; nothing after it
-    assert "bridge already starting (lockfile held)" in capsys.readouterr().err
+    assert "already starting, or a repair is running" in capsys.readouterr().err
 
 
 # --- HS6 (b): cmd_run ---------------------------------------------------------------------------------------------------------
@@ -867,7 +867,9 @@ def test_a_command_on_an_unswitched_persona_runs_the_rebuild_child_once_and_goes
 
 @pytest.fixture
 def released(start_calls: _Calls, monkeypatch: pytest.MonkeyPatch) -> _Calls:
-    """`start_calls`, with every `release_lock` of the module written into the same order list as "release"."""
+    """`start_calls`, with every `release_lock` of the module written into the same order list as "release". The start's look
+    (#838 6.5) is stubbed: it holds the lock for itself alone, before the hold these tests count."""
+    monkeypatch.setattr(daemon, "_look_before_start", lambda persona_dir: False, raising=False)
     real = daemon.release_lock
 
     def counting(persona_dir: Path, fd: int) -> None:

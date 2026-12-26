@@ -74,24 +74,23 @@ from brain.bridge.model_tier import (
     TIER_BACKGROUND_HOUSEKEEPING,
     build_tier_provider,
 )
-from brain.bridge.provider import LLMProvider
+from brain.bridge.provider import ClaudeCliProvider, LLMProvider
 from brain.chat import pass2_queue
 from brain.chat.session import (
     has_prunable_empty_sessions,
     prune_empty_sessions,
     remove_session,
 )
+from brain.chat.voice import read_own_voice
 from brain.emotion import engine as emotion_engine
 from brain.engines import interest_sweep, research_recovery
 from brain.felt_time import FeltTime, TickContext
 from brain.felt_time.lived_age import IntensityDrivers
+from brain.forgetting import clear_completion_record as forgetting_clear_completion
+from brain.forgetting import completion_recorded as forgetting_completion_recorded
 from brain.forgetting import run_pass as forgetting_run_pass
-from brain.health.jsonl_nul_repair import (
-    run_jsonl_nul_repair as _jsonl_nul_repair_run,
-)
-from brain.health.jsonl_nul_repair import (
-    should_run_jsonl_nul_repair as _jsonl_nul_repair_should_run,
-)
+from brain.health import db_copy, weekly_backup
+from brain.health import jsonl_nul_repair as _jsonl_pass
 from brain.health.log_rotation import (
     rotate_age_archive_yearly,
     rotate_rolling_size,
@@ -102,6 +101,7 @@ from brain.health.soul_candidate_repair import (
 from brain.health.soul_candidate_repair import (
     should_run_soul_candidate_repair as _soul_candidate_repair_should_run,
 )
+from brain.health.unreadable import answer_requests, run_unreadable_pass
 from brain.health.vocab_repair import (
     run_vocab_repair as _vocab_repair_run,
 )
@@ -131,7 +131,7 @@ from brain.memory.embedding_backfill import (
     tick_interval_seconds as _backfill_tick_interval_seconds,
 )
 from brain.memory.hebbian import HebbianMatrix
-from brain.memory.judge_selftune import _run_judge_selftune_tick
+from brain.memory.judge_selftune import _run_judge_selftune_tick, repair_judge_pointer
 from brain.memory.store import MemoryStore
 from brain.narrative_memory import run_pass as narrative_memory_run_pass
 from brain.persona_config import PersonaConfig
@@ -269,6 +269,8 @@ def run_folded(
     clustering_interval_s: float | None = 6 * 3600.0,
     vocab_repair_interval_s: float | None = 6 * 3600.0,
     pending_reconcile_interval_s: float | None = 900.0,
+    db_copy_interval_s: float | None = 3600.0,
+    weekly_backup_interval_s: float | None | Literal["dev_constant"] = "dev_constant",
     is_session_busy: Callable[[str], bool] | None = None,
     bridge_started_at: datetime | None = None,
     activity: Callable[[str | None], None] | None = None,
@@ -290,6 +292,12 @@ def run_folded(
     bounded while ensuring candidates don't sit forever waiting for the
     user to discover ``nell soul review``. The user-surface principle
     says soul review is physiology, not a CLI knob.
+
+    ``db_copy_interval_s=None`` disables the hourly database copy (#838 spec 8.3,
+    ``brain.health.db_copy``). Default 3600s.
+
+    ``weekly_backup_interval_s=None`` disables the weekly backup zips (#838 spec 7.8, 7.9,
+    ``brain.health.weekly_backup``). Default ``dev_constants.BACKUP_ZIP_INTERVAL_HOURS``.
 
     ``finalize_interval_s=None`` disables the autonomous finalize
     cadence. Default 3600s (1 hour) with a 24h silence threshold — the
@@ -343,6 +351,8 @@ def run_folded(
     # The judge self-tune default is read here, not frozen at definition (#602); None stays "disabled".
     if judge_selftune_interval_s == "dev_constant":
         judge_selftune_interval_s = dev_constants.JUDGE_TUNE_INTERVAL_HOURS * 3600.0
+    if weekly_backup_interval_s == "dev_constant":
+        weekly_backup_interval_s = dev_constants.BACKUP_ZIP_INTERVAL_HOURS * 3600.0
     logger.info(
         "supervisor folded persona=%s tick=%.2fs heartbeat=%s soul_review=%s finalize=%s",
         persona_dir.name,
@@ -397,14 +407,6 @@ def run_folded(
         if pending_reconcile_interval_s is not None
         else None
     )
-
-    # One-shot startup (#618): remove the NUL runs an unclean stop left in JSONL
-    # files. Provider-free, and first so every later one-shot reads clean logs.
-    try:
-        if _jsonl_nul_repair_should_run(persona_dir):
-            _jsonl_nul_repair_run(persona_dir)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("jsonl NUL repair failed during startup: %s", exc)
 
     # One-shot startup: run the attunement backfill if this is a first-launch
     # (≥10 user turns + no completed backfill_state.json). Wrapped in
@@ -507,7 +509,7 @@ def run_folded(
                 _delete_legacy_embeddings_db(persona_dir, _store)
             finally:
                 _store.close()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.warning("legacy embeddings.db deletion check failed during startup: %s", exc)
 
     def _maybe_run_heartbeat(holds_slot: bool = False) -> None:
@@ -616,6 +618,8 @@ def run_folded(
         interest_sweep_interval_s=interest_sweep_interval_s,
         judge_selftune_interval_s=judge_selftune_interval_s,
         clustering_interval_s=clustering_interval_s,
+        db_copy_interval_s=db_copy_interval_s,
+        weekly_backup_interval_s=weekly_backup_interval_s,
         intensity_drivers=lambda: _last_intensity_drivers,
         tick_stats=tick_stats,
         tick_ctx=tick_ctx,
@@ -643,7 +647,7 @@ def run_folded(
             try:
                 try:
                     store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
-                except Exception:
+                except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                     logger.exception("supervisor per-tick store open raised")
                 tick_ctx["store"] = store
 
@@ -945,6 +949,12 @@ def run_folded(
             # drain, so the rollover can lag until the next supervisor pass or the next reply.
             _apply_queued_emotion_changes(persona_dir)
 
+            # The window's answers to the questions about damaged files (#838 6.5): carried out within one tick.
+            try:
+                answer_requests(persona_dir)
+            except Exception:
+                logger.exception("supervisor answer to a question raised")
+
             # Wait for the next tick or for stop_event, whichever comes first.
             stop_event.wait(timeout=tick_interval_s)
         except Exception as exc:
@@ -983,7 +993,9 @@ def _snapshot_has_work(persona_dir: Path) -> bool:
     readable turns — the sweep cleans it up) or holds turns past its
     extraction cursor (summary blocks excluded, as the snapshot itself
     excludes them). No age check: the job only runs on an idle pass, so
-    every session's last turn is at least the lull old (S72/S83)."""
+    every session's last turn is at least the lull old (S72/S83). A ghost the
+    clean-up may not delete (an emptied buffer with a daily copy) is not work."""
+    from brain.health.daily_copy import ghost_is_work
     from brain.ingest.buffer import (
         list_active_sessions,
         read_cursor,
@@ -994,7 +1006,9 @@ def _snapshot_has_work(persona_dir: Path) -> bool:
     for sid in list_active_sessions(persona_dir):
         try:
             if not read_session(persona_dir, sid):
-                return True
+                if ghost_is_work(persona_dir, sid):
+                    return True
+                continue
             after = read_session_after(persona_dir, sid, read_cursor(persona_dir, sid))
             if any(t.get("speaker") != "summary" for t in after):
                 return True
@@ -1025,6 +1039,8 @@ def _build_gated_jobs(
     bridge_started_at: datetime | None = None,
     between_items: Callable[[], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    db_copy_interval_s: float | None = None,
+    weekly_backup_interval_s: float | None = None,
 ) -> list[GatedJob]:
     """The job table of the central cadence function (INC-9, S16/S55/S70).
 
@@ -1381,13 +1397,19 @@ def _build_gated_jobs(
                     return JobOutcome.SKIPPED
                 forgetting_progress: dict[str, bool] = {}
                 try:
-                    forgetting_run_pass(
-                        persona_dir,
-                        event_bus=event_bus,
-                        intensity_drivers=intensity_drivers(),
-                        should_pause=_between_items,
-                        progress_out=forgetting_progress,
-                    )
+                    if forgetting_completion_recorded(persona_dir):
+                        # [#838 B9 Q1, issue 885] a pass already finished this cycle (a stop or a kill came after it): not
+                        # repeated, each pass counts toward deleting a fading memory. No event, no state touched; the record
+                        # is cleared when this job returns COMPLETED.
+                        logger.info("supervisor forgetting already completed this cycle; skipped")
+                    else:
+                        forgetting_run_pass(
+                            persona_dir,
+                            event_bus=event_bus,
+                            intensity_drivers=intensity_drivers(),
+                            should_pause=_between_items,
+                            progress_out=forgetting_progress,
+                        )
                 except Exception:
                     logger.exception("supervisor forgetting pass raised")
                 if forgetting_progress.get("paused"):
@@ -1400,7 +1422,8 @@ def _build_gated_jobs(
                     return JobOutcome.PAUSED
                 if should_stop is not None and should_stop():
                     # #456 (D2): forgetting finished its last item with a stop requested: the narrative pass
-                    # (model calls) does not start; PAUSED keeps the maintenance cadence as it is.
+                    # (it makes no model call) does not start; PAUSED keeps the maintenance cadence as it is. Forgetting's
+                    # completion record stays, so the next run does not repeat it (#838 B9 Q1, issue 885).
                     return JobOutcome.PAUSED
                 # Narrative-memory arc-update runs AFTER forgetting so a memory
                 # forgetting just dropped doesn't enter an arc born this tick.
@@ -1417,13 +1440,50 @@ def _build_gated_jobs(
                 logger.exception("supervisor pending-write sweep raised")
             # Resolve writes a crash stranded in 'committing' (#344). Own try/except inside.
             _run_pending_reconcile_tick(persona_dir)
-            # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176).
+            # A damaged rebuildable database is put back from its copy, or cleared for a rebuild (#838 8.5). This thread also
+            # runs the reach-out review, so never during a tick.
+            try:
+                from brain.bridge import db_repair
+
+                db_repair.put_back_rebuildable(persona_dir)
+            except Exception:
+                logger.exception("supervisor put-back of a rebuildable database raised")
+            # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176) and the aged stamp folders and unreadable queue files of damaged_files/ (#838).
             try:
                 from brain.health import sidecar_sweep as _sidecar_sweep
 
                 _sidecar_sweep.sweep_stale_sidecars(persona_dir, now=datetime.now(UTC))
             except Exception:
                 logger.exception("supervisor sidecar sweep raised")
+            # Files a read could not get the bytes of (#838 2.3): one more read, then each file's class decides.
+            try:
+                offers = run_unreadable_pass(persona_dir)
+                if offers:
+                    logger.warning("supervisor: %d data-loss file(s) cannot be read and were left as they are", len(offers))
+            except Exception:
+                logger.exception("supervisor unreadable-file pass raised")
+            # The JSONL pass (#838 4.4): moves the damaged lines readers skip out of the files, last so that a pause of it cannot skip
+            # the sweeps above, and inside a slot of its own because the pause hook runs the heartbeat hook with `holds_slot=True`.
+            # [#838 B9 Q2] a pause of the pass, or no free slot for it, makes the job PAUSED (its clock does not advance): the next
+            # quiet moment runs it again, skips forgetting (its completion record, B9 Q1), runs the steps above again (the
+            # narrative step makes no model call, the sweeps are age-based, the reconcile tick acts on stale commits only: each
+            # is safe to repeat) and the pass resumes from its saved position (job_progress). The jobs after this one wait while the
+            # pass keeps pausing; that is the behaviour from before the pass had a position (D2). The narrative step's grief handling
+            # of dropped memories is debounced by its own 2-hour rule, not by this cycle.
+            with cli_throttle.background_slot() as pass_slot:
+                if not pass_slot:
+                    return JobOutcome.PAUSED
+                try:
+                    pass_report = _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
+                except Exception:
+                    logger.exception("supervisor JSONL pass raised")
+                    pass_report = None
+            if pass_report is not None and pass_report.paused:
+                return JobOutcome.PAUSED
+            # The cycle is complete: forgetting's record goes before the job returns, the cadence is written after. A kill between the
+            # two repeats forgetting once (milliseconds wide; closing it needs the cadence write inside this job, which the central
+            # cadence owns after the return).
+            forgetting_clear_completion(persona_dir)
             return JobOutcome.COMPLETED
 
         jobs.append(
@@ -1562,17 +1622,29 @@ def _build_gated_jobs(
     if judge_selftune_interval_s is not None:
 
         def _selftune_run() -> JobOutcome:
+            from brain.memory import judge_lora
+
+            # #838 B37, B40: while the judge pointer cannot be read, or the checkpoint it names cannot be looked into, the step does
+            # nothing and is tried again at the next quiet moment, until the fault counts as lasting and the step rebuilds (B45). A
+            # damaged checkpoint is rebuilt by the step at once (B50). A judge that cannot be rebuilt ends the step as run (B51).
+            # Under a lasting fault this look reads the checkpoint's files through, so the slot is asked for first; it is the
+            # step's one look, handed on. Looked at before memories.db is opened, since a skipped step comes again about once
+            # a minute while the app is idle.
             with ExitStack() as stack, cli_throttle.background_slot() as slot:
                 if not slot:
                     return JobOutcome.SKIPPED
+                pointer = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
+                if pointer.state == "unreadable" and not judge_lora.fault_is_lasting(persona_dir):
+                    return JobOutcome.SKIPPED
                 selftune_store = MemoryStore(persona_dir / "memories.db")
                 stack.callback(selftune_store.close)
-                _run_judge_selftune_tick(
+                result = _run_judge_selftune_tick(
                     store=selftune_store,
                     now=datetime.now(UTC),
                     persona_dir=persona_dir,
+                    pointer=pointer,
                 )
-            return JobOutcome.COMPLETED
+            return JobOutcome.SKIPPED if result and result["pointer_unreadable"] else JobOutcome.COMPLETED
 
         jobs.append(
             GatedJob(
@@ -1623,6 +1695,62 @@ def _build_gated_jobs(
                 run=_initiate_review_run,
                 cadence_file="initiate_review_cadence.json",
                 interval_s=initiate_review_interval_s,
+            )
+        )
+
+    # The weekly backup zips (#838 spec 7.8, 7.9). No model call, so no background slot is taken.
+    if weekly_backup_interval_s is not None:
+
+        def _weekly_backup_run() -> JobOutcome:
+            weekly_backup.run_weekly_backups(persona_dir, should_stop)
+            # A run a stop was asked during is not done: its cadence stays, and the next quiet moment adds the rest.
+            return JobOutcome.PAUSED if should_stop is not None and should_stop() else JobOutcome.COMPLETED
+
+        jobs.append(
+            GatedJob(
+                "weekly_backup",
+                run=_weekly_backup_run,
+                cadence_file=dev_constants.WEEKLY_BACKUP_CADENCE_FILE,
+                interval_s=weekly_backup_interval_s,
+            )
+        )
+
+    # 15. database copy — hourly (#838 spec 8.3). No model call, so no background slot is taken (the central pass peeks it).
+    if db_copy_interval_s is not None:
+        copy_not_before = 0.0  # monotonic; in memory, so a restart tries at once
+
+        def _db_copy_run() -> JobOutcome:
+            nonlocal copy_not_before
+            if time.monotonic() < copy_not_before:
+                return JobOutcome.SKIPPED
+            stopped = False
+
+            def stop_or_chat() -> bool:
+                return (should_stop is not None and should_stop()) or not cli_throttle.is_chat_idle()
+
+            def stop_copying() -> bool:
+                """A stop, or a chat that is not idle (#838 B91). Once yes it stays yes, and it is asked only where a yes
+                leaves a copy cut short or not started."""
+                nonlocal stopped
+                stopped = stopped or stop_or_chat()
+                return stopped
+
+            pair_kept = db_copy.copy_databases(persona_dir, stop_copying, stop_or_chat)
+            if stopped:
+                return JobOutcome.PAUSED
+            if pair_kept:
+                return JobOutcome.COMPLETED
+            # A write during the pair's copy: the cadence does not advance, so without this wait every idle pass would copy again.
+            # A run whose pair was discarded and whose later copy a message or a stop cut is PAUSED above, with no wait (B97): a
+            # write alone cuts nothing, so a writer cannot make the job copy without end, and after a message the next run waits
+            # for the idle lull. Every run takes the pair first and the others in a fixed order, with no resume point, so a run
+            # with nothing cut reaches every database; one stays unrefreshed only while every run is cut before its publish.
+            copy_not_before = time.monotonic() + db_copy_interval_s
+            return JobOutcome.SKIPPED
+
+        jobs.append(
+            GatedJob(
+                "db_copy", run=_db_copy_run, cadence_file=dev_constants.DB_COPY_CADENCE_FILE, interval_s=db_copy_interval_s
             )
         )
 
@@ -1703,7 +1831,7 @@ def _run_notes_tick(persona_dir, *, store, provider):
     from brain.notes import run_notes_tick
     from brain.notes.runner import make_note_and_wire
 
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
     silence_hours = compute_user_presence(persona_dir).silence_days * 24
     run_notes_tick(
         persona_dir,
@@ -1749,7 +1877,7 @@ def _run_kindled_link_tick(persona_dir, *, provider, now=None):
     from brain.memory.store import MemoryStore
 
     now = now or datetime.now(UTC)
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
 
     if config.kindled_relay_url is None:
         return  # feature not wired — nothing to poll
@@ -1775,7 +1903,7 @@ def _run_kindled_link_tick(persona_dir, *, provider, now=None):
         try:
             mem_store = MemoryStore(persona_dir / "memories.db")
             _kl_stack.callback(mem_store.close)
-        except Exception:
+        except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.warning(
                 "supervisor kindled-link: MemoryStore open failed — "
                 "peer-memory/emotion wire-back skipped this round", exc_info=True
@@ -2047,7 +2175,7 @@ def _dormant_emotional_intensity(persona_dir: Path) -> float:
                 _positive_devs.append(_dev)
         if _positive_devs:
             return min(1.0, max(_positive_devs) / 3.0)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.debug("supervisor felt-time: dormant emotional intensity read failed; using 0.0", exc_info=True)
     return 0.0
 
@@ -2154,7 +2282,7 @@ def _run_heartbeat_tick(
     from brain.persona_config import PersonaConfig
     from brain.search.factory import get_searcher
 
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
     default_arcs_path = (
         Path(__file__).resolve().parent.parent / "engines" / "default_reflex_arcs.json"
     )
@@ -2174,7 +2302,7 @@ def _run_heartbeat_tick(
             from brain.emotion.persona_loader import load_persona_vocabulary
             from brain.emotion.vocabulary_file import vocabulary_path
 
-            load_persona_vocabulary(vocabulary_path(persona_dir), store=store)
+            load_persona_vocabulary(vocabulary_path(persona_dir), store=store, persona_dir=persona_dir)
         except Exception:
             logger.exception("supervisor heartbeat: vocabulary load skipped")
 
@@ -2187,7 +2315,7 @@ def _run_heartbeat_tick(
             state_path=persona_dir / "heartbeat_state.json",
             config_path=persona_dir / "heartbeat_config.json",
             dream_log_path=persona_dir / "dreams.log.jsonl",
-            heartbeat_log_path=persona_dir / "heartbeats.log.jsonl",
+            heartbeat_log_path=persona_dir / dev_constants.HEARTBEAT_LOG_NAME,
             reflex_arcs_path=persona_dir / "reflex_arcs.json",
             reflex_log_path=persona_dir / "reflex_log.json",
             reflex_default_arcs_path=default_arcs_path,
@@ -2288,7 +2416,7 @@ def _run_soul_review_tick(
             from brain.emotion.persona_loader import load_persona_vocabulary
             from brain.emotion.vocabulary_file import vocabulary_path
 
-            load_persona_vocabulary(vocabulary_path(persona_dir), store=store)
+            load_persona_vocabulary(vocabulary_path(persona_dir), store=store, persona_dir=persona_dir)
         except Exception:
             logger.exception("supervisor soul-review: vocabulary load skipped")
 
@@ -2770,7 +2898,7 @@ def _run_narrative_memory_pass(
         try:
             store = MemoryStore(persona_dir / "memories.db")
             stack.callback(store.close)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.warning("narrative-memory pass: memories.db cannot be opened", exc_info=True)
         hebbian = HebbianMatrix(persona_dir / "hebbian.db")
         stack.callback(hebbian.close)
@@ -2819,7 +2947,10 @@ def _run_compaction_tick(
     is_session_busy: Callable[[str], bool] | None = None,
     should_pause: Callable[[], bool] | None = None,
 ) -> bool:
-    """Run the age-gated cascade on each active conversation, then check the weekly
+    """Make the daily copy of each conversation file and append-only log, putting back what a
+    file lost (#838 7.7, 7.8, ``health.daily_copy``), before anything is compacted. Then run the
+    age-gated cascade on each active conversation (the cascade and the rollover take that step
+    again for their own conversation and leave one that waits), then check the weekly
     session-rollover (1c-B) — cascade-fold FIRST, then rollover, so a swap seeds from
     the just-updated tiers (M2). Per-session failures are logged and do not stop the
     sweep — autonomous-behaviour recipe: defer cleanly, don't fail loudly.
@@ -2857,8 +2988,10 @@ def _run_compaction_tick(
         cascade_conversation,
     )
     from brain.chat.rollover import maybe_weekly_rollover
+    from brain.health.daily_copy import run_daily_copies
     from brain.ingest.buffer import list_active_sessions
 
+    run_daily_copies(persona_dir)
     persona_name = persona_dir.name
     session_ids = list(list_active_sessions(persona_dir))
     with ExitStack() as stack:
@@ -2983,6 +3116,14 @@ def _run_calibration_tick(
     only when this tick actually has unlabeled rows to label (never at
     import time, never on the hot path).
 
+    **Expired login (#838 B56):** while the judge's entry is "lasting" and the Claude login has expired, a persona on that
+    provider could not finish the run (the rows the judge is unsure of need the login), so the judge's files (about 2.2 GB)
+    are not read, nothing is labelled, no floor is fit and the entry stays. The two log prunes run, and a damaged judge pointer
+    is written anew. A rebuild of the judge waits too, for a missing needed file or a pointer or folder that cannot be read
+    (the weekly step still does it). The run raises
+    ``ProviderAuthDeferred``, as an undecided row does: not done, tried again when the login is back or a re-probe is due.
+    Accepted: the expiry is known only once a call has met it, so after a start one such read can happen first.
+
     **Idle-gate:** unlike compaction (which skips only the BUSY session's own
     cascade/rollover, letting idle sessions' work proceed), this tick's work
     is corpus-global, not scoped to any one session — it reads/writes across
@@ -3027,13 +3168,31 @@ def _run_calibration_tick(
         # its pause return; never from a recall path. Its own guard: the prune is
         # fail-soft itself, the guard covers the path function.
         try:
-            removed = recall_diagnostics.prune(recall_diagnostics.diagnostics_path(persona_dir))
+            removed = recall_diagnostics.prune(recall_diagnostics.diagnostics_path(persona_dir), persona_dir=persona_dir)
             logger.info(
                 "calibration tick: pruned=%d recall diagnostics records outside retention window",
                 removed,
             )
         except Exception:  # noqa: BLE001 — a diagnostics prune must not break the tick
             logger.exception("calibration tick: recall diagnostics prune failed")
+
+        from brain.memory import judge_lora
+
+        # #838 B56 (docstring): the provider is built here only in this rare state
+        if (
+            judge_lora.fault_is_lasting(persona_dir)
+            and provider_auth.login_expired()
+            and isinstance(provider or build_tier_provider(persona_dir, TIER_BACKGROUND_CLASSIFIER), ClaudeCliProvider)
+        ):
+            # second=True: under "lasting" a look reads no checkpoint and leaves the entry
+            look = judge_lora.read_pointer(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir, second=True)
+            if look.state == "damaged":
+                repair_judge_pointer(store, persona_dir, look, second=True)
+            raise provider_auth.ProviderAuthDeferred("judge files left unread while the login is expired")
+
+        # #838 3.10: a damaged judge pointer is rebuilt where the database is at hand, before this step serves the judge
+        # Its look is the step's one look: the labelling below uses it (#838 B51); None: a judge that could not be rebuilt
+        pointer = repair_judge_pointer(store, persona_dir)
 
         try:
             from brain.memory.relevance_judge import label_calibration_sample
@@ -3053,10 +3212,8 @@ def _run_calibration_tick(
             # label_calibration_sample, and only when there are rows to label.
             # Absent / unresolvable → base judge (I9).
             full_model_dir: str | None = None
-            if judge is None:
-                from brain.memory import judge_lora
-
-                current = judge_lora.resolve_current_checkpoint(persona_dir)
+            if judge is None and pointer is not None:
+                current = judge_lora.resolve_current_checkpoint(persona_dir, read=pointer)
                 if current is not None:
                     full_model_dir = str(current)
             label_progress: dict[str, bool] = {}
@@ -3069,6 +3226,8 @@ def _run_calibration_tick(
                 progress_out=label_progress,
             )
             logger.info("calibration tick: labeled=%d calibration_log rows this pass", labeled)
+            if judge is None and pointer is not None and label_progress.get("load_failed"):
+                judge_lora.report_load_fault(persona_dir, pointer)  # #838 B49: the files decide whether it is the judge's fault
         except cli_throttle.ThrottleDeferred:
             raise  # #456/#473: "not now": the job is skipped (no cadence advance); unlabeled rows stay
         except Exception:  # noqa: BLE001 — judge/torch/Haiku failure must not crash the tick
@@ -3422,10 +3581,9 @@ def _run_initiate_review_tick(
     and ``initiate_review_cap_per_tick`` from PersonaConfig (default 3).
     Publishes an ``initiate_review_tick`` event on success.
     """
-    voice_path = persona_dir / "voice.md"
-    voice_template = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+    voice_template = read_own_voice(persona_dir)
     try:
-        config = PersonaConfig.load(persona_dir / "persona_config.json")
+        config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         cap_per_tick = getattr(config, "initiate_review_cap_per_tick", 3) or 3
     except Exception:
         cap_per_tick = 3
@@ -3532,7 +3690,7 @@ def _read_recent_crystallizations(persona_dir: Path, days: int) -> list[dict]:
             return out
         finally:
             store.close()
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         warn_throttled(
             logger, "supervisor:recent_crystallizations", "supervisor voice reflection: recent crystallizations read failed; using none",
             exc_message=False,  # the rows are private text
@@ -3567,7 +3725,7 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
             return out
         finally:
             store.close()
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         warn_throttled(
             logger, "supervisor:recent_dreams", "supervisor voice reflection: recent dreams read failed; using none",
             exc_message=False,  # the rows are private text
@@ -3576,7 +3734,7 @@ def _read_recent_dreams(persona_dir: Path, days: int) -> list[dict]:
 
 
 _ROLLING_LOG_POLICIES: tuple[tuple[str, int], ...] = (
-    ("heartbeats.log.jsonl", 3),
+    (dev_constants.HEARTBEAT_LOG_NAME, 3),
     ("dreams.log.jsonl", 5),
     ("emotion_growth.log.jsonl", 5),
     ("chat_usage.jsonl", 5),
@@ -3656,7 +3814,9 @@ def _run_log_rotation_tick(
         try:
             # An answer to what she sent can only be recorded in the active log (#935).
             keep = awaits_answer if log_name == "initiate_audit.jsonl" else None
-            archives = rotate_age_archive_yearly(audit_path, now=now, timestamp_field=ts_field, keep=keep)
+            archives = rotate_age_archive_yearly(
+                audit_path, now=now, timestamp_field=ts_field, persona_dir=persona_dir, keep=keep
+            )
         except Exception as exc:
             logger.exception("%s yearly rotation failed: %s", log_name, exc)
             event_bus.publish(

@@ -29,7 +29,7 @@ from pathlib import Path
 
 from brain.bridge.persisted_cadence import advance, is_due, load_cadence, save_cadence
 from brain.health.json_io import Recovery, iter_jsonl, read_jsonl, read_jsonl_tail
-from brain.health.log_rotation import year_archives
+from brain.health.log_rotation import archive_rows, year_archives
 from brain.initiate import presence_state
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import lenient_utc
@@ -124,7 +124,7 @@ def _compute_ignore_streak(persona_dir: Path) -> int:
     if not audit_path.exists():
         return 0
 
-    rows = read_jsonl(audit_path, recover=Recovery.RAISE)
+    rows = read_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir)
     return _ignore_streak_from_rows(rows)
 
 
@@ -142,7 +142,7 @@ def _read_ignore_streak_window(persona_dir: Path, n: int) -> list[dict]:
     included closes that gap by construction.
     """
     path = persona_dir / _COLD_START_STREAK_AUDIT_FILENAME
-    rows = read_jsonl_tail(path, n + _TIE_MARGIN, recover=Recovery.RAISE)
+    rows = read_jsonl_tail(path, n + _TIE_MARGIN, recover=Recovery.RAISE, persona_dir=persona_dir)
     if len(rows) <= n:
         return rows  # whole read fits inside the nominal window; no tie risk
     # rows are in original file order (oldest first); the naive cutoff would
@@ -213,13 +213,13 @@ def _compute_ignore_streak_bounded(
             )
     # The yearly rotation archives what was dismissed or answered, so the streak goes on in there (#975). Only a resolution
     # from after an archive's year ends it: an older one can still be live, waiting for a clearer answer (#935).
-    for archive in reversed(year_archives(audit_path)):
+    for archive in reversed(year_archives(persona_dir, audit_path.stem)):
         year = archive.name.split(".")[1]
         if len(rows) >= window_n_max or _has_resolution([r for r in rows if str(r.get("ts"))[:4] > year]):
             break
         # A rotation cut short leaves a row in both, and then maybe two versions of it in the archive; the newest counts.
         have = {r.get("audit_id") for r in rows}
-        archived = {r.get("audit_id"): r for r in read_jsonl(archive)}
+        archived = {r.get("audit_id"): r for r in archive_rows(archive, persona_dir)}
         rows = [*(r for audit_id, r in archived.items() if audit_id not in have), *rows]
     return _ignore_streak_from_rows(rows)
 
@@ -250,7 +250,7 @@ def _archived_user_turn_times(persona_dir: Path, cutoff: datetime, seen: set[tup
 
     times: list[datetime] = []
     for path in archived_files_written_since(persona_dir, cutoff):
-        for row in iter_jsonl(path):
+        for row in iter_jsonl(path, persona_dir=persona_dir):
             if row.get("speaker") != "user":  # the #621 rule, as in the active scan
                 continue
             ts = lenient_utc(row.get("ts"))
@@ -285,7 +285,7 @@ def _build_hour_histogram(
     from brain.ingest.buffer import turn_identity
 
     for jsonl_file in conversations_dir.glob("*.jsonl"):
-        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE):
+        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE, persona_dir=persona_dir):
             # Only the user's rows (#621): the kindled's are "assistant", plus
             # "image" annotation rows and the compaction "summary" row.
             if row.get("speaker") != "user":
@@ -344,7 +344,7 @@ def _read_valid_reply_lags(persona_dir: Path) -> list[float]:
         return []
 
     lags: list[float] = []
-    for row in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for row in iter_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         if row.get("decision") not in _SEND_DECISIONS:
             continue
         if row.get("kind") == "voice_edit_proposal":  # as in update_audit_state (#925)
@@ -424,7 +424,7 @@ def _daily_scan_conversations(
     from brain.ingest.buffer import turn_identity
 
     for jsonl_file in conversations_dir.glob("*.jsonl"):
-        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE):
+        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE, persona_dir=persona_dir):
             # Only the user's rows (#621): the kindled's are "assistant", plus
             # "image" annotation rows and the compaction "summary" row.
             if row.get("speaker") != "user":

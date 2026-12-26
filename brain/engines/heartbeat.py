@@ -9,6 +9,8 @@ the hosting application (or CI) calls this on app open/close.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,13 +30,15 @@ from brain.emotion import engine as emotion_engine
 from brain.engines.daemon_state import update_daemon_state
 from brain.health.alarm import compute_pending_alarms
 from brain.health.anomaly import BrainAnomaly
-from brain.health.json_io import Recovery, append_jsonl, read_json_result, write_json
+from brain.health.entries import Parts, Value
+from brain.health.json_io import DryRunReads, Recovery, dry_kwargs, read_json_result, write_json
+from brain.health.report import report_row
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.search.base import NoopWebSearcher, WebSearcher
 from brain.utils.file_lock import file_lock
-from brain.utils.time import iso_utc, lenient_utc, parse_iso_utc
+from brain.utils.time import iso_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +57,65 @@ EmitMemoryMode = Literal["always", "conditional", "never"]
 # Single source of truth — derived from the Literal so a new mode added
 # above only needs to land in one place.
 _VALID_EMIT_MODES: tuple[str, ...] = get_args(EmitMemoryMode)
+
+
+# One converter per setting and per state field (#838 3.13, 3.16): it is both what the loader uses and the check of that one entry.
+def _emit_mode(raw: object) -> str:
+    if raw is None or raw == "":
+        return "conditional"
+    if raw not in _VALID_EMIT_MODES:
+        raise ValueError(f"unknown emit_memory {raw!r}")
+    return str(raw)
+
+
+def _optional_time(raw: object) -> datetime | None:
+    return None if raw is None or raw == "" else parse_iso_utc(raw)  # type: ignore[arg-type]
+
+
+_CONFIG_SETTINGS: dict[str, Callable] = {
+    "dream_every_hours": float,
+    "decay_rate_per_tick": float,
+    "gc_threshold": float,
+    "emit_memory": _emit_mode,
+    "reflex_enabled": bool,
+    "reflex_max_fires_per_tick": int,
+    "research_enabled": bool,
+    "research_days_since_human_min": float,
+    "research_cooldown_hours_per_interest": float,
+    "interest_bump_per_match": float,
+    "growth_enabled": bool,
+    "growth_every_hours": float,
+}
+_WRITTEN: dict[Callable, tuple[type, ...]] = {float: (int, float), int: (int,), bool: (bool,), _emit_mode: (str,)}
+# heartbeat_config.json is hand-set, so no setting's absence is damage by itself.
+_CONFIG_ENTRIES = Parts(
+    {name: Value(convert, always=False, written=_WRITTEN[convert]) for name, convert in _CONFIG_SETTINGS.items()}
+)
+
+
+def _now_text() -> str:
+    return iso_utc(datetime.now(UTC))
+
+
+_STATE_ENTRIES = Parts(
+    {
+        **{
+            name: Value(parse_iso_utc, default=_now_text, written=(str,))
+            for name in ("last_tick_at", "last_dream_at", "last_research_at")
+        },
+        "last_growth_at": Value(_optional_time, always=False, written=(str,)),  # not written by the first version
+        "tick_count": Value(int, default=lambda: 0, written=(int,)),
+        "last_trigger": Value(str, default=lambda: "manual", written=(str,)),
+        # Not in files of older versions, nor in a fresh state: its absence is never damage.
+        "last_decay_at": Value(_optional_time, sometimes=True, written=(str, type(None))),
+    },
+    # Every repair of this file writes the faded-up-to time as null, which reads as "faded up to now": a time from a backup
+    # is older and would fade a span twice (#960). So a repair leaves out at most the span since the last fading.
+    # Accepted edges [#838 P4, issue 1023]: a backup installed whole (a healthy one when nothing of the live file reads, or when the file
+    # cannot be read) keeps its own times, and the span since it is faded again. So is one span when damage changes only
+    # this member's name in a file that still parses (3.14, limit 2) after a tick that ended early.
+    unset="last_decay_at",
+)
 
 
 @dataclass
@@ -86,25 +149,30 @@ class HeartbeatConfig:
     interest_bump_per_match: float = 0.1
     growth_enabled: bool = True
     growth_every_hours: float = 168.0  # weekly default
+    extra: tuple[tuple[str, object], ...] = ()  # settings this app does not know, written back as read (#838 3.13)
 
     @classmethod
-    def load(cls, path: Path) -> HeartbeatConfig:
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> HeartbeatConfig:
         """Load heartbeat_config.json, then merge user_preferences.json if present.
 
         `path` points at heartbeat_config.json. user_preferences.json is
         looked up next to it (`path.parent / "user_preferences.json"`).
+        ``dry_reads``: a ``--dry-run`` command's collector; both files are then read without repairing.
         """
-        cfg, _ = cls.load_with_anomaly(path)
+        cfg, _ = cls.load_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
         return cfg
 
     @classmethod
-    def load_with_anomaly(cls, path: Path) -> tuple[HeartbeatConfig, BrainAnomaly | None]:
+    def load_with_anomaly(
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
+    ) -> tuple[HeartbeatConfig, BrainAnomaly | None]:
         """Load heartbeat_config.json (with self-healing), then merge user_preferences.
 
         Returns (cfg, anomaly_or_None). The anomaly, if any, comes from the
         internal-load stage; user_preferences merge never raises anomalies.
+        With ``dry_reads`` nothing is healed (the anomaly is None) and a damaged file is recorded in the collector.
         """
-        cfg, anomaly = cls._load_internal_with_anomaly(path)
+        cfg, anomaly = cls._load_internal_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
 
         # Merge user_preferences.json — only override fields explicitly
         # present in the file, so a user_preferences.json that omits
@@ -113,62 +181,37 @@ class HeartbeatConfig:
         from brain.user_preferences import UserPreferences, read_raw_keys
 
         user_prefs_path = path.parent / "user_preferences.json"
-        explicit_keys = read_raw_keys(user_prefs_path)
+        explicit_keys = read_raw_keys(user_prefs_path, dry_reads=dry_reads, persona_dir=persona_dir)
         if "dream_every_hours" in explicit_keys:
-            prefs = UserPreferences.load(user_prefs_path)
+            prefs = UserPreferences.load(user_prefs_path, dry_reads=dry_reads, persona_dir=persona_dir)
             cfg = replace(cfg, dream_every_hours=prefs.dream_every_hours)
         return cfg, anomaly
 
     @classmethod
-    def _parse_internal_data(cls, data: object) -> HeartbeatConfig:
-        """Build instance from already-parsed JSON data (dict expected).
-
-        Applies per-field type-coercion; falls back to defaults on type errors.
-        """
-        if not isinstance(data, dict):
-            return cls()
-
-        emit = data.get("emit_memory", "conditional")
-        if emit not in _VALID_EMIT_MODES:
-            emit = "conditional"
-
-        try:
-            return cls(
-                dream_every_hours=float(data.get("dream_every_hours", 24.0)),
-                decay_rate_per_tick=float(data.get("decay_rate_per_tick", 0.01)),
-                gc_threshold=float(data.get("gc_threshold", 0.01)),
-                emit_memory=emit,  # type: ignore[arg-type]
-                reflex_enabled=bool(data.get("reflex_enabled", True)),
-                reflex_max_fires_per_tick=int(data.get("reflex_max_fires_per_tick", 1)),
-                research_enabled=bool(data.get("research_enabled", True)),
-                research_days_since_human_min=float(data.get("research_days_since_human_min", 1.5)),
-                research_cooldown_hours_per_interest=float(
-                    data.get("research_cooldown_hours_per_interest", 24.0)
-                ),
-                interest_bump_per_match=float(data.get("interest_bump_per_match", 0.1)),
-                growth_enabled=bool(data.get("growth_enabled", True)),
-                growth_every_hours=float(data.get("growth_every_hours", 168.0)),
-            )
-        except (TypeError, ValueError):
-            # Hand-edited config with wrong-type values (e.g. dream_every_hours={}
-            # or dream_every_hours=[1,2]) should degrade to defaults rather than
-            # crash the CLI with a traceback.
-            return cls()
+    def _parse_internal_data(cls, data: dict) -> HeartbeatConfig:
+        """Build instance from a document the read has checked (every setting passes its converter; an absent one is the
+        default)."""
+        params = {name: convert(data[name]) for name, convert in _CONFIG_SETTINGS.items() if name in data}
+        return cls(**params, extra=tuple((k, v) for k, v in data.items() if k not in _CONFIG_SETTINGS))
 
     @classmethod
-    def _load_internal_with_anomaly(cls, path: Path) -> tuple[HeartbeatConfig, BrainAnomaly | None]:
+    def _load_internal_with_anomaly(
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
+    ) -> tuple[HeartbeatConfig, BrainAnomaly | None]:
         """Load heartbeat_config.json with self-healing from .bak rotation.
 
         Returns (cfg, anomaly_or_None). The outer load() uses the anomaly-dropping
         wrapper _load_internal to preserve existing call sites unchanged.
         """
-        res = read_json_result(path, default=dict, recover=Recovery.HEAL)
+        res = read_json_result(
+            path, default=dict, recover=Recovery.HEAL, entries=_CONFIG_ENTRIES, dry_reads=dry_reads, persona_dir=persona_dir
+        )
         return cls._parse_internal_data(res.data), res.anomaly
 
     @classmethod
-    def _load_internal(cls, path: Path) -> HeartbeatConfig:
+    def _load_internal(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> HeartbeatConfig:
         """Load heartbeat_config.json only — the developer-calibration layer."""
-        cfg, anomaly = cls._load_internal_with_anomaly(path)
+        cfg, anomaly = cls._load_internal_with_anomaly(path, dry_reads=dry_reads, persona_dir=persona_dir)
         if anomaly is not None:
             logger.warning(
                 "HeartbeatConfig anomaly detected: %s action=%s file=%s",
@@ -178,7 +221,7 @@ class HeartbeatConfig:
             )
         return cfg
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (json_io.write_json).
 
         A crash mid-write leaves either the previous valid file or the new
@@ -187,6 +230,7 @@ class HeartbeatConfig:
         from brain.health.adaptive import compute_treatment
 
         payload = {
+            **dict(self.extra),
             "dream_every_hours": self.dream_every_hours,
             "decay_rate_per_tick": self.decay_rate_per_tick,
             "gc_threshold": self.gc_threshold,
@@ -201,7 +245,9 @@ class HeartbeatConfig:
             "growth_every_hours": self.growth_every_hours,
         }
         treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
+        write_json(
+            path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write, persona_dir=persona_dir
+        )
 
 
 @dataclass
@@ -214,49 +260,59 @@ class HeartbeatState:
     last_growth_at: datetime  # tz-aware UTC; defaults to now on first save
     tick_count: int
     last_trigger: str
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
     last_decay_at: datetime | None = None  # the links are faded up to here (#960); None: up to last_tick_at
 
     @classmethod
-    def _parse_state_data(cls, data: object) -> HeartbeatState | None:
-        """Build instance from already-parsed JSON data; return None on bad shape.
-
-        A `decay_cursor` key left in the file by a build that still ran the
-        old per-memory decay pass is ignored: that pass is gone and its cursor
-        is not read or written any more (the next save drops it)."""
-        if not isinstance(data, dict):
-            return None
-        try:
-            return cls(
-                last_tick_at=parse_iso_utc(data["last_tick_at"]),
-                last_dream_at=parse_iso_utc(data["last_dream_at"]),
-                last_research_at=parse_iso_utc(data["last_research_at"]),
-                # Back-compat: last_growth_at absent → fall back to last_tick_at.
-                last_growth_at=parse_iso_utc(data.get("last_growth_at") or data["last_tick_at"]),
-                tick_count=int(data["tick_count"]),
-                last_trigger=str(data["last_trigger"]),
-                last_decay_at=lenient_utc(data.get("last_decay_at")),
-            )
-        except (KeyError, TypeError, ValueError):
-            return None
+    def _parse_state_data(cls, data: dict) -> HeartbeatState:
+        """Build instance from a document the read has checked. A member this app does not know (a retired one of an older
+        build included) is carried into the next save."""
+        last_tick_at = parse_iso_utc(data["last_tick_at"])
+        return cls(
+            last_tick_at=last_tick_at,
+            last_dream_at=parse_iso_utc(data["last_dream_at"]),
+            last_research_at=parse_iso_utc(data["last_research_at"]),
+            # Back-compat: last_growth_at absent → fall back to last_tick_at.
+            last_growth_at=_optional_time(data.get("last_growth_at")) or last_tick_at,
+            tick_count=int(data["tick_count"]),
+            last_trigger=str(data["last_trigger"]),
+            extra=tuple((k, v) for k, v in data.items() if k not in _STATE_ENTRIES.parts),
+            # null: a repair took the value (``_STATE_ENTRIES``), so nothing before now is faded. No member: an older version.
+            last_decay_at=(_optional_time(data["last_decay_at"]) or datetime.now(UTC)) if "last_decay_at" in data else None,
+        )
 
     @classmethod
-    def load_with_anomaly(cls, path: Path) -> tuple[HeartbeatState | None, BrainAnomaly | None]:
+    def load_with_anomaly(
+        cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
+    ) -> tuple[HeartbeatState | None, BrainAnomaly | None]:
         """Load state with self-healing from .bak rotation if corrupt.
 
         Returns (state_or_None, anomaly_or_None).
           - Missing file → (None, None) — normal first-tick path.
-          - Corrupt file → quarantine + restore from .bak1/.bak2/.bak3 or reset.
-            If all baks are corrupt/missing, data=={} → parse returns None → engine
-            treats as first-ever tick and reinitialises (same safe recovery as before).
+          - Damaged file → repaired entry by entry, so one bad field does not restart every timer (the damaged copy is kept
+            under damaged_files/ of ``persona_dir``). If nothing in the file or a backup can be read it is reset and None is
+            returned: the engine treats it as the first-ever tick and reinitialises.
+          - With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is written or repaired: a damaged file is read from
+            its backups and recorded in the collector, and the anomaly is None.
         """
         if not path.exists():
             return None, None
 
-        res = read_json_result(path, default=dict, recover=Recovery.HEAL)
+        res = read_json_result(
+            path,
+            # a reset writes this: a file that passes its own check (`{}` would not)
+            default=lambda: cls.fresh("manual")._payload(),
+            recover=Recovery.HEAL,
+            entries=_STATE_ENTRIES,
+            dry_reads=dry_reads,
+            persona_dir=persona_dir,
+        )
+        if res.outcome in ("reset", "defaulted"):  # "defaulted": a dry run of a damaged file found no copy that reads
+            return None, res.anomaly
         return cls._parse_state_data(res.data), res.anomaly
 
     @classmethod
-    def load(cls, path: Path) -> HeartbeatState | None:
+    def load(cls, path: Path, *, persona_dir: Path | None = None) -> HeartbeatState | None:
         """Load state; return None if the file is missing or corrupt.
 
         Returning None triggers the first-ever-tick defer path in the engine,
@@ -264,7 +320,7 @@ class HeartbeatState:
         file (user-facing crashes from a malformed JSON are worse UX than
         silently reinitialising).
         """
-        state, anomaly = cls.load_with_anomaly(path)
+        state, anomaly = cls.load_with_anomaly(path, persona_dir=persona_dir)
         if anomaly is not None:
             logger.warning(
                 "HeartbeatState anomaly detected: %s action=%s file=%s",
@@ -287,21 +343,28 @@ class HeartbeatState:
             last_trigger=trigger,
         )
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
 
-        payload = {
+        treatment = compute_treatment(path.parent, path.name)
+        write_json(
+            path, self._payload(), backups=treatment.backup_count, verify=treatment.verify_after_write, persona_dir=persona_dir
+        )
+
+    def _payload(self) -> dict:
+        """The file's document for this state."""
+        return {
+            **dict(self.extra),
             "last_tick_at": iso_utc(self.last_tick_at),
             "last_dream_at": iso_utc(self.last_dream_at),
             "last_research_at": iso_utc(self.last_research_at),
             "last_growth_at": iso_utc(self.last_growth_at),
             "tick_count": self.tick_count,
             "last_trigger": self.last_trigger,
-            "last_decay_at": iso_utc(self.last_decay_at) if self.last_decay_at else None,
+            # left out when there is none: null would read as "faded up to now"
+            **({"last_decay_at": iso_utc(self.last_decay_at)} if self.last_decay_at else {}),
         }
-        treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
 
 
 @dataclass(frozen=True)
@@ -386,6 +449,7 @@ class HeartbeatEngine:
         trigger: str = "manual",
         dry_run: bool = False,
         forced_resonance: float | None = None,
+        dry_reads: DryRunReads | None = None,
     ) -> HeartbeatResult:
         """Run one heartbeat tick.
 
@@ -394,10 +458,16 @@ class HeartbeatEngine:
         'years of decay' on boot. Subsequent ticks apply Hebbian decay, maybe-dream
         (gated by config.dream_every_hours), stub research, optionally emit
         a HEARTBEAT: memory, and update state atomically.
+
+        A dry run reads every file of the persona without repairing it (#838 S99): ``dry_reads`` is the collector the
+        command made (a dry run called without one makes its own) and every loader below is given it.
         """
         now = datetime.now(UTC)
+        reads = DryRunReads.of(dry_run, dry_reads, self.state_path.parent)
 
-        config, config_anomaly = HeartbeatConfig.load_with_anomaly(self.config_path)
+        config, config_anomaly = HeartbeatConfig.load_with_anomaly(
+            self.config_path, persona_dir=self.state_path.parent, **dry_kwargs(reads)
+        )
 
         # Cross-process guard (C30): only one heartbeat pass — bridge
         # supervisor, `nell heartbeat` CLI, or the shutdown close tick —
@@ -416,7 +486,10 @@ class HeartbeatEngine:
         # DIFFERENT process's pass had already completed and released it,
         # overwrite that process's freshly-completed state with its own
         # stale one (a TOCTOU clobber) — reading under the lock closes it.
-        with file_lock(self.state_path, blocking=False) as acquired:
+        # A dry run takes no lock: the lock guards a read-modify-write of the state file that a dry run never makes, the state file
+        # is replaced atomically so a read never sees a torn copy, and taking the lock would create `heartbeat_state.json.lock`,
+        # a file written by a command that writes nothing (#838 S5Q1). Keyed on `dry_run`, never on the collector.
+        with (nullcontext(True) if dry_run else file_lock(self.state_path, blocking=False)) as acquired:
             if not acquired:
                 logger.info(
                     "heartbeat pass skipped: another process/thread holds "
@@ -440,7 +513,9 @@ class HeartbeatEngine:
             if config_anomaly is not None:
                 tick_anomalies.append(config_anomaly)
 
-            state, state_anomaly = HeartbeatState.load_with_anomaly(self.state_path)
+            state, state_anomaly = HeartbeatState.load_with_anomaly(
+                self.state_path, persona_dir=self.state_path.parent, **dry_kwargs(reads)
+            )
             if state_anomaly is not None:
                 tick_anomalies.append(state_anomaly)
 
@@ -468,11 +543,11 @@ class HeartbeatEngine:
                     persona_dir = self.interests_path.parent
                 else:
                     persona_dir = self.state_path.parent
-                pending_alarms_count = len(compute_pending_alarms(persona_dir))
+                pending_alarms_count = len(compute_pending_alarms(persona_dir, read_only=dry_run))
 
                 if not dry_run:
                     fresh = HeartbeatState.fresh(trigger=trigger)
-                    fresh.save(self.state_path)
+                    fresh.save(self.state_path, persona_dir=self.state_path.parent)
                     self._append_log(
                         {
                             "timestamp": iso_utc(now),
@@ -480,7 +555,7 @@ class HeartbeatEngine:
                             "initialized": True,
                             "note": "first-ever tick, work deferred",
                             "tick_count": 0,
-                            "anomalies": [a.to_dict() for a in tick_anomalies],
+                            "anomalies": [a.to_dict() for a in tick_anomalies if not a.row_written],  # one row each (B5Q3)
                             "pending_alarms_count": pending_alarms_count,
                         }
                     )
@@ -502,7 +577,7 @@ class HeartbeatEngine:
             # (deferred) returns above, both already returned by now.
             with background_jobs.running("heartbeat"):
                 return self._run_tick_body(
-                    now, trigger, dry_run, forced_resonance, config, state, tick_anomalies
+                    now, trigger, dry_run, forced_resonance, config, state, tick_anomalies, reads
                 )
 
     def _run_tick_body(
@@ -514,8 +589,9 @@ class HeartbeatEngine:
         config: HeartbeatConfig,
         state: HeartbeatState,
         tick_anomalies: list[BrainAnomaly],
+        reads: DryRunReads | None = None,
     ) -> HeartbeatResult:
-        """One tick's work, after the first-ever-tick and lock-skip returns."""
+        """One tick's work, after the first-ever-tick and lock-skip returns. ``reads`` is a dry run's collector."""
         # Never negative: after a clock that ran ahead (#994) the last tick lies in the future, and she reads this span.
         elapsed_seconds = max(0.0, (now - state.last_tick_at).total_seconds())
 
@@ -526,7 +602,7 @@ class HeartbeatEngine:
             faded_to = state.last_decay_at or state.last_tick_at
             state.last_decay_at = now
             try:
-                state.save(self.state_path)
+                state.save(self.state_path, persona_dir=self.state_path.parent)
             except OSError:
                 logger.exception("heartbeat: could not save the state; the links are not faded this tick")
                 state.last_decay_at = faded_to
@@ -566,7 +642,7 @@ class HeartbeatEngine:
 
         # Reflex evaluation (runs before dream gate so reflex outputs can seed dreams)
         reflex_fired, reflex_skipped_count, reflex_error = self._try_fire_reflex(
-            trigger, dry_run, config
+            trigger, dry_run, config, reads
         )
 
         # Write daemon_state for any reflex fires (fault-isolated).
@@ -594,7 +670,7 @@ class HeartbeatEngine:
         # Research evaluation (after dream gate so a research memory can't seed
         # a dream in the same tick — each engine gets its own cycle).
         research_fired, research_gated_reason = self._try_fire_research(
-            trigger, dry_run, config, reflex_fired
+            trigger, dry_run, config, reflex_fired, reads
         )
         research_deferred = research_fired is None and research_gated_reason is None
 
@@ -610,7 +686,7 @@ class HeartbeatEngine:
         # vocabulary names) surface in the audit log alongside the engine's
         # own load anomalies.
         growth_emotions_added, growth_ran, growth_error = self._try_run_growth(
-            state, now, config, dry_run, anomalies_collector=tick_anomalies
+            state, now, config, dry_run, anomalies_collector=tick_anomalies, reads=reads
         )
 
         # Optional HEARTBEAT: memory
@@ -625,7 +701,7 @@ class HeartbeatEngine:
                 logger.info("heartbeat memory deferred this tick: %s", exc)
 
         # Compute pending alarms (always, before writing audit log).
-        pending_alarms_count = len(compute_pending_alarms(persona_dir))
+        pending_alarms_count = len(compute_pending_alarms(persona_dir, read_only=dry_run))
 
         # Write the heartbeat's own daemon_state entry (always, last in tick,
         # so it captures the full tick summary). Fault-isolated.
@@ -642,7 +718,7 @@ class HeartbeatEngine:
             state.last_tick_at = now
             state.tick_count += 1
             state.last_trigger = trigger
-            state.save(self.state_path)
+            state.save(self.state_path, persona_dir=self.state_path.parent)
 
             self._append_log(
                 {
@@ -671,7 +747,7 @@ class HeartbeatEngine:
                         "error": growth_error,
                     },
                     "tick_count": state.tick_count,
-                    "anomalies": [a.to_dict() for a in tick_anomalies],
+                    "anomalies": [a.to_dict() for a in tick_anomalies if not a.row_written],  # one row each (B5Q3)
                     "pending_alarms_count": pending_alarms_count,
                 }
             )
@@ -778,7 +854,7 @@ class HeartbeatEngine:
         return dream_result.memory.id if dream_result.memory is not None else None
 
     def _try_fire_reflex(
-        self, trigger: str, dry_run: bool, config: HeartbeatConfig
+        self, trigger: str, dry_run: bool, config: HeartbeatConfig, reads: DryRunReads | None = None
     ) -> tuple[tuple[str, ...], int, str | None]:
         """Run one reflex tick. Returns (fired_arc_names, skipped_count, error_reason)."""
         if not config.reflex_enabled:
@@ -794,7 +870,7 @@ class HeartbeatEngine:
         persona_dir = self.reflex_arcs_path.parent
         engine = ReflexEngine(
             store=self.store,
-            provider=build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE),
+            provider=build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE, **dry_kwargs(reads)),
             persona_name=self.persona_name,
             persona_system_prompt=self.persona_system_prompt,
             arcs_path=self.reflex_arcs_path,
@@ -802,7 +878,7 @@ class HeartbeatEngine:
             default_arcs_path=self.reflex_default_arcs_path,
         )
         try:
-            result = engine.run_tick(trigger=trigger, dry_run=dry_run)
+            result = engine.run_tick(trigger=trigger, dry_run=dry_run, **dry_kwargs(reads))
         except ThrottleDeferred as exc:
             # #246: a deferred provider is not an engine crash — no reflex_error,
             # no WARNING; the success shape so the audit row reads "nothing fired".
@@ -851,7 +927,9 @@ class HeartbeatEngine:
 
         # Pass 2's spawn runs on its own thread: the read..save is one locked step (no model call inside it).
         with interests_lock(self.interests_path):
-            interests = InterestSet.load(self.interests_path, default_path=self.default_interests_path)
+            interests = InterestSet.load(
+                self.interests_path, default_path=self.default_interests_path, persona_dir=self.interests_path.parent
+            )
             if not interests.interests:
                 return 0
 
@@ -891,7 +969,7 @@ class HeartbeatEngine:
                             break
 
             if touched:
-                current.save(self.interests_path)
+                current.save(self.interests_path, persona_dir=self.interests_path.parent)
             return len(touched)
 
     def _try_run_growth(
@@ -901,6 +979,7 @@ class HeartbeatEngine:
         config: HeartbeatConfig,
         dry_run: bool,
         anomalies_collector: list[BrainAnomaly] | None = None,
+        reads: DryRunReads | None = None,
     ) -> tuple[int, bool, str | None]:
         """Run a growth tick if due. Returns (emotions_added, ran, error_reason).
 
@@ -936,6 +1015,7 @@ class HeartbeatEngine:
                 now,
                 dry_run=dry_run,
                 anomalies_collector=anomalies_collector,
+                **dry_kwargs(reads),
             )
         except ThrottleDeferred as exc:
             # #456: "not now": last_growth_at is not advanced, so growth stays due.
@@ -956,6 +1036,7 @@ class HeartbeatEngine:
         dry_run: bool,
         config: HeartbeatConfig,
         reflex_fired: tuple[str, ...],
+        reads: DryRunReads | None = None,
     ) -> tuple[str | None, str | None]:
         """Run one research tick. Returns (fired_topic, gated_reason).
 
@@ -978,7 +1059,7 @@ class HeartbeatEngine:
         try:
             engine = ResearchEngine(
                 store=self.store,
-                provider=build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE),
+                provider=build_tier_provider(persona_dir, TIER_BACKGROUND_GENERATIVE, **dry_kwargs(reads)),
                 searcher=self.searcher,
                 persona_name=self.persona_name,
                 persona_system_prompt=self.persona_system_prompt,
@@ -989,7 +1070,7 @@ class HeartbeatEngine:
                 cooldown_hours=config.research_cooldown_hours_per_interest,
                 research_days_since_human_min=config.research_days_since_human_min,
             )
-            result = engine.run_tick(trigger=trigger, dry_run=dry_run)
+            result = engine.run_tick(trigger=trigger, dry_run=dry_run, **dry_kwargs(reads))
         except ThrottleDeferred as exc:
             logger.info("research tick deferred: %s", exc)  # #246
             return (None, "auth_deferred")
@@ -1363,5 +1444,5 @@ class HeartbeatEngine:
                 logger.warning("emotion-spike draft fallback failed: %s", exc)
 
     def _append_log(self, entry: dict) -> None:
-        """Append one JSON line to heartbeats.log.jsonl."""
-        append_jsonl(self.heartbeat_log_path, entry, nonfinite="null")
+        """Append one JSON line to heartbeats.log.jsonl, through the report function (the one writer of the alarm log)."""
+        report_row(self.heartbeat_log_path, entry, nonfinite="null")

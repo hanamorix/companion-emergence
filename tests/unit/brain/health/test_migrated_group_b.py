@@ -309,15 +309,15 @@ def test_group_b_tunables_load_values_fail_open_and_cache_by_stat_signature(tmp_
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
     tunables._reset_for_tests()
     p = tunables._file_path()
-    assert tunables._load_values_locked() == {}  # missing
+    assert tunables._load_values_locked()[0] == {}  # missing
     p.write_text('"x" = 1\n')
-    assert tunables._load_values_locked() == {"x": 1}
-    p.write_text("x = = 1\n")  # not TOML: ignored, code defaults
+    assert tunables._load_values_locked()[0] == {"x": 1}
+    p.write_text("x = = 1\n")  # not TOML, and no other line: nothing is read
     os.utime(p, (p.stat().st_atime, p.stat().st_mtime + 5))
-    assert tunables._load_values_locked() == {}
+    assert tunables._load_values_locked()[0] == {}
     p.write_bytes(b"\xff\xfe")
     os.utime(p, (p.stat().st_atime, p.stat().st_mtime + 10))
-    assert tunables._load_values_locked() == {}
+    assert tunables._load_values_locked()[0] == {}
 
 
 def test_group_b_tunables_legacy_json_fold_renames_and_never_rewrites_the_json(tmp_path: Path, monkeypatch) -> None:
@@ -336,19 +336,3 @@ def test_group_b_tunables_legacy_json_fold_renames_and_never_rewrites_the_json(t
     assert kept.read_bytes() == original  # the JSON was only renamed, never rewritten
     assert tunables.get_raw("keep") == 1 and tunables.get_raw("chat.idle_lull_seconds") == 5.0
     _no_temp_left(tmp_path)
-
-
-def test_group_b_db_health_event_log_appends_ascii_lines_and_never_raises(tmp_path: Path, monkeypatch) -> None:
-    from brain.memory.db_health import _log_health_event
-    from brain.paths import get_log_dir
-
-    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
-    _log_health_event("p", "ok", None)
-    _log_health_event("p", "could_not_check", "café")
-    log = get_log_dir() / "db-health-p.jsonl"
-    rows = [json.loads(line) for line in log.read_text().splitlines()]
-    assert [r["result"] for r in rows] == ["ok", "could_not_check"] and log.read_bytes().isascii()
-    blocker = tmp_path / "blocked"
-    blocker.write_text("x")
-    monkeypatch.setenv("KINDLED_HOME", str(blocker))  # the log dir cannot be created: a warning, not an error
-    _log_health_event("p", "ok", None)

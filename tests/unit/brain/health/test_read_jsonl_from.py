@@ -7,13 +7,18 @@ write) is neither returned nor counted, so it is read whole the next time.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
 from brain.health import json_io as jio
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 from tests.peak_memory import peak_bytes
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 
 def _write(tmp_path: Path, content: bytes) -> Path:
@@ -129,14 +134,39 @@ def test_an_over_long_integer_is_a_bad_line_like_in_iter_jsonl_raw(tmp_path: Pat
     assert [rec for _text, rec in jio.iter_jsonl_raw(path, bad_lines=True)][1] is None
 
 
-@pytest.mark.skipif(sys.getrecursionlimit() > 100000, reason="needs a depth the parser rejects")
-def test_a_too_deeply_nested_line_is_a_bad_line_with_a_reason(tmp_path: Path) -> None:
-    deep = b"[" * 200000 + b"]" * 200000 + b"\n"
-    path = _write(tmp_path, b'{"a": 1}\n' + deep + b'{"a": 3}\n')
+# Nesting the parser cannot load: CPython 3.12 and 3.13 stop at a fixed C-level limit (not ``sys.getrecursionlimit()``), 3.14 measures the C
+# stack of the calling thread, so a line nested 200,000 deep raises ``RecursionError`` on a small stack and loads (as a list) on a large
+# one. The test line is a short valid line and the fixture makes the parser raise the ``RecursionError`` the real parser raises for exactly
+# that line; the real deep line has its own test below. [#838 s17 E8] On a large stack a line nested that deep loads and is then a
+# non-object line, a bad line for every reader alike.
+#   (the marker and the fixture are ``tests.deep_nesting``'s, shared with the other deep-nesting tests)
+
+
+def test_a_too_deeply_nested_line_is_a_bad_line_with_a_reason(tmp_path: Path, deep_is_unloadable: None) -> None:
+    path = _write(tmp_path, b'{"a": 1}\n' + DEEP_MARKER.encode() + b'\n{"a": 3}\n')
     read = jio.read_jsonl_from(path)
     assert [(r.line, r.data is None) for r in read.records] == [(1, False), (2, True), (3, False)]
     reason = read.records[1].reason
     assert reason is not None and reason.startswith("malformed JSON")
+    assert [rec for _text, rec in jio.iter_jsonl_raw(path, bad_lines=True)][1] is None
+
+
+@pytest.mark.no_base_failure(reason="pins how read_jsonl_from already treats a line nested past the parser's limit (#838 step 17 only changes the tests' example)")
+def test_a_really_deep_line_is_a_bad_line_whichever_way_this_interpreters_parser_answers(tmp_path: Path) -> None:
+    """The real 200,000-deep line: the parser is asked in this thread (its answer depends on the version and, on CPython 3.14, on the
+    thread's C stack), and the reader goes with it: a line it cannot load is a bad line with a reason that starts ``malformed JSON``; a
+    line that loads is a list, a bad line for being no object."""
+    deep = b"[" * 200000 + b"]" * 200000
+    try:
+        json.loads(deep)
+        loads = True
+    except RecursionError:
+        loads = False
+    path = _write(tmp_path, b'{"a": 1}\n' + deep + b'\n{"a": 3}\n')
+    read = jio.read_jsonl_from(path)
+    assert [(r.line, r.data is None) for r in read.records] == [(1, False), (2, True), (3, False)]
+    reason = read.records[1].reason
+    assert reason is not None and (reason.startswith("not a JSON object") if loads else reason.startswith("malformed JSON"))
     assert [rec for _text, rec in jio.iter_jsonl_raw(path, bad_lines=True)][1] is None
 
 

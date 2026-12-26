@@ -22,7 +22,11 @@ from brain import dev_constants
 from brain.emotion import engine_files, nudge_scale_fix
 from brain.emotion.engine_utils import EngineState
 from brain.memory.store import Memory, MemoryStore
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 from tests.unit.brain.emotion._engine_support import make_live, ruin_the_state
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 
@@ -171,7 +175,10 @@ def test_a_row_whose_stored_peak_is_small_while_a_feeling_is_not_is_skipped_with
     ("bad_json", "label"),
     [
         ("not json at all", "unparseable"),
+        # The real 200,000-deep line loads on CPython 3.14 with a large thread stack (a list: "not a mapping" below), so the arm of a
+        # parser that cannot load it is the marker with the shared fixture; both end in the same skipped, logged row.
         pytest.param("[" * 200000 + "]" * 200000, "nested past the parser's limit", id="deeply nested"),
+        pytest.param(DEEP_MARKER, "nested past the parser's limit, on every interpreter", id="too deeply nested to load"),
         (json.dumps(["tenderness", 0.2]), "not a mapping"),
         (json.dumps({"tenderness": "0.2"}), "a text value"),
         (json.dumps({"tenderness": True}), "a boolean value"),
@@ -196,8 +203,9 @@ def test_a_row_whose_stored_peak_is_small_while_a_feeling_is_not_is_skipped_with
         ),
     ],
 )
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
 def test_a_damaged_row_is_skipped_and_not_counted_and_does_not_stop_the_others(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad_json: str, label: str
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad_json: str, label: str, deep_is_unloadable
 ) -> None:
     persona = _persona(tmp_path, _memory("bad", "initiate_outbound", {"tenderness": 0.2}), _memory("good", "initiate_outbound", {"tenderness": 0.2}))
     _raw(persona, "UPDATE memories SET emotions_json = ? WHERE id = ?", bad_json, "bad")
@@ -325,6 +333,7 @@ def test_a_damaged_column_the_fix_does_not_touch_does_not_stop_start_up(tmp_path
 
 def test_a_failure_part_way_through_the_updates_rolls_the_earlier_rows_back(tmp_path: Path) -> None:
     persona = _persona(tmp_path, _memory("a", "making", {"pride": 0.2}), _memory("b", "making", {"pride": 0.3}))
+    MemoryStore(persona / "memories.db").close()  # the process's first open drops a trigger on `memories` that is not the app's
     _raw(persona, "CREATE TRIGGER fail_b BEFORE UPDATE ON memories WHEN OLD.id = 'b' BEGIN SELECT RAISE(ABORT, 'refused'); END")
     with pytest.raises(sqlite3.DatabaseError, match="refused"):
         nudge_scale_fix.scale_up_small_feelings(persona)
@@ -412,11 +421,12 @@ def test_a_row_with_no_metadata_is_multiplied_like_any_other_and_its_metadata_is
 
 @pytest.mark.parametrize(
     "stored",
-    ["not json {", "[1, 2]", '"text"', "7", "[" * 200000 + "]" * 200000],
-    ids=["unparseable", "a list", "a string", "a number", "nested past the parser's limit"],
+    ["not json {", "[1, 2]", '"text"', "7", "[" * 200000 + "]" * 200000, DEEP_MARKER],
+    ids=["unparseable", "a list", "a string", "a number", "nested past the parser's limit", "too deeply nested to load"],
 )
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
 def test_a_row_whose_metadata_cannot_be_read_as_a_mapping_is_not_multiplied_and_is_logged_and_the_count_accounts_for_it(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, stored: str
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, stored: str, deep_is_unloadable
 ) -> None:
     """Planning B29 C2 item 3 (P4): detected with `_metadata_or_none`; the returned count does not include it."""
     persona = _persona(tmp_path, _memory("odd", "making", {"pride": 0.2}), _memory("fine", "making", {"pride": 0.3}))

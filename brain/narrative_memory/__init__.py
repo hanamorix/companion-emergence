@@ -13,10 +13,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import sqlite3
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -33,7 +33,7 @@ from brain.narrative_memory.state import (
     load_or_recover,
     save_state,
 )
-from brain.utils.sqlite_open import DamagedTextError
+from brain.utils.sqlite_open import may_heal
 
 _LOG = logging.getLogger(__name__)
 
@@ -306,7 +306,7 @@ def run_pass(
 
         try:
             store_for_grief = MemoryStore(db_path)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # json-io: ok -- #838 6.4: the shared open reports a refused open
             _LOG.warning("narrative_memory: memories.db cannot be opened; no arc closes this pass", exc_info=True)
 
     # Read once: the file only grows, and every open arc is weighed below. None when it cannot be read.
@@ -375,7 +375,7 @@ def run_pass(
                 weighed = _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id, closing=True)
                 had_loss = _had_something_to_lose(arc, store_for_grief, grave_by_id)
             except Exception as exc:  # noqa: BLE001 - one damaged member must not keep every arc open
-                if isinstance(exc, sqlite3.OperationalError) and not isinstance(exc, DamagedTextError):
+                if may_heal(exc):
                     # Can heal: closed now, this arc would never be grieved, so it waits for the next pass (#992).
                     _LOG.warning("narrative_memory: arc_id=%s could not be read; it stays open for now", arc_id, exc_info=True)
                     continue
@@ -479,7 +479,7 @@ def _weighed(
             arc=arc, store=store, persona_dir=persona_dir, grave_by_id=grave_by_id
         )
     except Exception as exc:  # noqa: BLE001
-        if closing and isinstance(exc, sqlite3.OperationalError) and not isinstance(exc, DamagedTextError):
+        if closing and may_heal(exc):
             raise
         _LOG.exception("narrative_memory: cannot read what arc_id=%s feels; it keeps its weight", arc.id)
         return arc
@@ -560,27 +560,7 @@ def _compute_arc_close_emotion_inputs(
 
 def _replace(arc: Arc, **changes: Any) -> Arc:
     """Frozen-Arc replace helper."""
-    return Arc(
-        id=changes.get("id", arc.id),
-        state=changes.get("state", arc.state),
-        seed_anchor_type=changes.get("seed_anchor_type", arc.seed_anchor_type),
-        seed_anchor_ref=changes.get("seed_anchor_ref", arc.seed_anchor_ref),
-        seed_memory_ids=changes.get("seed_memory_ids", arc.seed_memory_ids),
-        title=changes.get("title", arc.title),
-        opened_at_iso=changes.get("opened_at_iso", arc.opened_at_iso),
-        lived_age_at_open=changes.get("lived_age_at_open", arc.lived_age_at_open),
-        last_extended_at_iso=changes.get("last_extended_at_iso", arc.last_extended_at_iso),
-        closed_at_iso=changes.get("closed_at_iso", arc.closed_at_iso),
-        lived_age_at_close=changes.get("lived_age_at_close", arc.lived_age_at_close),
-        members=changes.get("members", arc.members),
-        max_member_emotion_normalised=changes.get(
-            "max_member_emotion_normalised", arc.max_member_emotion_normalised
-        ),
-        dominant_non_grief_emotion=changes.get(
-            "dominant_non_grief_emotion", arc.dominant_non_grief_emotion
-        ),
-        had_loss=changes.get("had_loss", arc.had_loss),
-    )
+    return dataclass_replace(arc, **changes)
 
 
 __all__ = ["run_pass"]

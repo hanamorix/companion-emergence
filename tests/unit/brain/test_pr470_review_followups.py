@@ -6,10 +6,16 @@ must keep catching RecursionError). Synthetic names only; every persona is a tmp
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from brain.engines.consolidation import _JudgeSessions, _make_haiku_classifier
 from brain.memory.store import Memory
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 
 class _Reply:
@@ -43,35 +49,69 @@ def test_classifier_reads_a_verdict_with_braces_in_the_surrounding_prose(reply):
     assert decision.verdict == "new"
 
 
-def test_classifier_treats_a_reply_nested_past_the_recursion_limit_as_unusable():
+def test_classifier_treats_a_reply_nested_past_the_recursion_limit_as_unusable(deep_is_unloadable):
     # The scan must catch RecursionError as `json.loads` callers do (#406's tuple): escaping the classifier it would read as
     # a FAILED CALL (ServiceCallFailed -> requeue and end the pass) on every tick, not one quarantine with evidence.
     from brain.engines.consolidation import UnusableClassifierReply
 
-    reply = '{"verdict": "new", "x": ' + "[" * 200_000 + "]" * 200_000 + "}"
+    # The RecursionError arm is pinned with the shared marker and fixture (tests/deep_nesting.py): how deep is "nested past the limit"
+    # depends on the interpreter (CPython 3.14 measures the calling thread's C stack), so the real line has its own test below.
+    # The fixture also covers `find_json_object_block`, which parses with `JSONDecoder.raw_decode` before the caller's `json.loads`.
+    reply = '{"verdict": "new", "x": ' + DEEP_MARKER + "}"
     with pytest.raises(UnusableClassifierReply):
         _make_haiku_classifier(_JudgeSessions(_Reply(reply)))(_cand(), [])
 
 
-def test_find_json_object_block_prefers_the_given_key_and_catches_recursion():
+@pytest.mark.no_base_failure(reason="test-only addition: the real 200,000-deep reply, both arms; the product code is the same")
+def test_classifier_goes_with_the_parsers_answer_for_a_really_deep_reply():
+    """The real line: the parser is asked in this thread (CPython 3.14: the answer depends on the thread's C stack) and the classifier
+    goes with it: a reply it cannot load is unusable; one that loads is an ordinary verdict. [#838 s19 E7]"""
+    from brain.engines.consolidation import UnusableClassifierReply
+
+    reply = '{"verdict": "new", "x": ' + "[" * 200_000 + "]" * 200_000 + "}"
+    try:
+        json.loads(reply)
+        loads = True
+    except RecursionError:
+        loads = False
+    classify = _make_haiku_classifier(_JudgeSessions(_Reply(reply)))
+    if loads:
+        assert classify(_cand(), []).verdict == "new"
+    else:
+        with pytest.raises(UnusableClassifierReply):
+            classify(_cand(), [])
+
+
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
+@pytest.mark.parametrize(
+    "deep",
+    ['{"x": ' + "[" * 200_000 + "]" * 200_000 + "}", '{"x": ' + DEEP_MARKER + "}"],
+    ids=["really-deep", "too-deep-to-load"],
+)
+def test_find_json_object_block_prefers_the_given_key_and_catches_recursion(deep, deep_is_unloadable):
     from brain.utils.llm_output import find_json_object_block
 
     assert find_json_object_block('{"a": 1} {"verdict": "new"}', prefer_key="verdict") == '{"verdict": "new"}'
     assert find_json_object_block('{"a": 1} {"verdict": "new"}') == '{"a": 1}'
     assert find_json_object_block("no braces at all") is None
-    deep = '{"x": ' + "[" * 200_000 + "]" * 200_000 + "}"
     assert find_json_object_block(deep, prefer_key="verdict") == deep  # the balanced fallback; the caller's loads reports it
 
 
 # --- item 1b: soul review's parse_decision always returns a Decision ----------------------------------------------------
 
 
-def test_soul_parse_decision_returns_a_decision_for_a_reply_nested_past_the_recursion_limit():
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
+@pytest.mark.parametrize(
+    "deep",
+    ["[" * 200_000 + "]" * 200_000, DEEP_MARKER],
+    ids=["really-deep", "too-deep-to-load"],
+)
+def test_soul_parse_decision_returns_a_decision_for_a_reply_nested_past_the_recursion_limit(deep, deep_is_unloadable):
     # On 584ec8a1 the #478 scan catches only ValueError, so RecursionError escapes `parse_decision` (documented as "Always
     # returns a Decision") and ends the whole soul-review pass at its unguarded call.
     from brain.soul.review import parse_decision
 
-    raw = '{"decision": "accept", "x": ' + "[" * 200_000 + "]" * 200_000 + "}"
+    raw = '{"decision": "accept", "x": ' + deep + "}"
     decision = parse_decision(raw, "cand-1")
     assert decision.decision == "defer"
     assert decision.parse_error

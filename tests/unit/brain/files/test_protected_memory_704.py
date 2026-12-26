@@ -271,14 +271,14 @@ def test_c9_missing_paths_files_and_inode_zero_are_never_recorded_and_junctions_
 
 
 @pytest.mark.parametrize("bad", [b"{not json", b"[1, 2]"])
-def test_c12_bad_content_reads_as_empty_and_is_set_aside(env, bad):
+def test_c12_bad_content_reads_as_empty_and_is_repaired_with_no_copy_kept(env, bad):
     path = env["kh"] / "files" / "protected_identities.json"
     path.parent.mkdir(parents=True)
     path.write_bytes(bad)
     assert not _check(env["home"] / ".ssh" / "rc", env["persona"]).ok  # today's protection, by name
     assert _check(env["home"] / "Notes" / "x", env["persona"]).ok
-    corrupt = list(path.parent.glob("protected_identities.json.corrupt-*"))
-    assert len(corrupt) == 1 and corrupt[0].read_bytes() == bad
+    assert not list(path.parent.glob("protected_identities.json.corrupt-*"))  # a file of no persona keeps none (#838 S152)
+    assert not (env["kh"] / "damaged_files").exists()
     assert _keys(env["home"] / ".ssh") <= set(_identities_file(env))
 
 
@@ -316,14 +316,14 @@ def test_c12_an_io_fault_on_the_reread_leaves_the_file_and_logs(env, monkeypatch
     path = env["kh"] / "files" / "protected_identities.json"
     path.parent.mkdir(parents=True)
     path.write_text("{}", encoding="utf-8")
-    real = pm.read_json_result
+    real = pm.read_json
 
     def faulty(p, **kw):
-        if kw.get("recover") is Recovery.CONTENT:
+        if kw.get("recover") is Recovery.HEAL:  # the re-read under the lock
             raise JsonFileError(p, "io")
         return real(p, **kw)
 
-    monkeypatch.setattr(pm, "read_json_result", faulty)
+    monkeypatch.setattr(pm, "read_json", faulty)
     monkeypatch.setattr(log_throttle, "_last", {})
     with caplog.at_level(logging.WARNING, logger="brain.files.protected_memory"):
         assert _check(env["home"] / "Notes" / "x", env["persona"]).ok
@@ -411,8 +411,9 @@ def test_c15_a_write_between_the_lock_free_read_and_the_lock_is_not_lost(env, mo
         return real_lw(*args, **kw)
 
     if other == "self-check":  # a remember that writes its lock-free copy must lose B, or this test shows nothing
-        stale = pm.load()
-        monkeypatch.setattr(pm, "_read_for_update", lambda path: stale)
+        stale = {k: [list(i) for i in v] for k, v in pm.load().items()}
+        real_read = pm.read_json  # the re-read under the lock is the one that names a recovery policy
+        monkeypatch.setattr(pm, "read_json", lambda p, **kw: stale if "recover" in kw else real_read(p, **kw))
     monkeypatch.setattr(pm, "locked_within", inject_then_lock)
     pm.remember([a])
     data = _identities_file(env)

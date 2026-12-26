@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import prompt_strings
+from brain.chat.voice import read_own_voice
 from brain.health.parse_failures import record_parse_failure
 from brain.initiate.emit import emit_initiate_candidate
 from brain.initiate.schemas import SemanticContext
@@ -47,8 +48,7 @@ def run_voice_reflection_tick(
 
     Raises ThrottleDeferred when the background slot is refused (#849).
     """
-    voice_path = persona_dir / "voice.md"
-    voice_template = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+    voice_template = read_own_voice(persona_dir)
 
     # #202: each line carries a short excerpt so the >=3-evidence gate can be
     # met honestly — ids and timestamps alone gave the model nothing to cite.

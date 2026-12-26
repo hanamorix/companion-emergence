@@ -33,6 +33,7 @@ import {
   shutdownBridge,
 } from "../bridge";
 import { ensureBridgeRunning } from "../appConfig";
+import { readDamageNote } from "../lib/damageNote";
 import { alongside, waitForHealth, type EngineProgressCallback } from "../lib/engineProgress";
 import { errString } from "../lib/errString";
 import { HEALTH_POLL_INTERVAL_MS, HEALTH_WAIT_MS, REQUEST_TIMEOUT_MS, STATUS_POLL_MS } from "../lib/requestTimeout";
@@ -407,14 +408,23 @@ async function forced(persona: string, skipHardExitRequest: boolean, start = tru
       // Review S8: the watched bridge is already gone and another one runs; nothing was killed.
       return start ? startFresh(persona) : true;
     }
+    // #838: Rust's own start failed on a damaged database: the normal start waits for the repair.
+    if (start && (await readDamageNote(persona))) return startFresh(persona);
     setShared({ errorDetail: errString(e) || FAILED_USER_MESSAGE });
     return false;
   }
   if (!start) return true;
+  return startedHealthy(persona); // the call above returned only once the start did: nothing left to show
+}
+
+/** The /health wait after a start that succeeded. A damage note here means damage was found since (#838): the bridge is
+ *  off for the repair, so the normal start, which waits for it. */
+async function startedHealthy(persona: string): Promise<boolean> {
   transition("waiting_for_health");
   try {
-    await pollHealth(persona); // the call above returned only once the start did: nothing left to show
+    await pollHealth(persona);
   } catch {
+    if (await readDamageNote(persona)) return startFresh(persona);
     setShared({ errorDetail: FAILED_USER_MESSAGE });
     return false;
   }
@@ -430,12 +440,15 @@ async function awaitHealth(persona: string): Promise<boolean> {
     await pollHealth(persona, showEngineProgress);
     healthy = true;
   } catch {
-    setShared({ errorDetail: FAILED_USER_MESSAGE });
-    return false;
+    // #838: the service's start ends at once on a damaged database: then the normal start, which waits for the repair.
+    if (!(await readDamageNote(persona))) {
+      setShared({ errorDetail: FAILED_USER_MESSAGE });
+      return false;
+    }
   } finally {
     endEngineProgress(healthy);
   }
-  return true;
+  return healthy || startFresh(persona);
 }
 
 async function startFresh(persona: string): Promise<boolean> {
@@ -450,14 +463,7 @@ async function startFresh(persona: string): Promise<boolean> {
   } finally {
     endEngineProgress(started);
   }
-  transition("waiting_for_health");
-  try {
-    await pollHealth(persona);
-  } catch {
-    setShared({ errorDetail: FAILED_USER_MESSAGE });
-    return false;
-  }
-  return true;
+  return startedHealthy(persona);
 }
 
 /** A pre-PR bridge (j, l): the old request, today's short wait, then the kill (with its tree) and (``start``) the

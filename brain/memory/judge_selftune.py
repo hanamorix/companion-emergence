@@ -30,17 +30,29 @@ toward.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from brain import dev_constants, tunables
 from brain.bridge.model_tier import MODEL_RELEVANCE_JUDGE
+from brain.health import question_notice
+from brain.health.anomaly import BrainAnomaly
+from brain.health.report import report_anomaly, report_io_fault
+from brain.health.unreadable import read_fault
 from brain.memory.reranker import _available_ram_headroom_bytes
+from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, move_aside
+from brain.utils.file_ops import delete_file, is_link, replace_file
+from brain.utils.time import _filename_safe_timestamp
+
+if TYPE_CHECKING:
+    from brain.memory.judge_lora import PointerRead
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +395,211 @@ def _keep_after_accept(new_name: str) -> list[str]:
     return [new_name]
 
 
+def repair_judge_pointer(
+    store, persona_dir: Path, read: PointerRead | None = None, *, second: bool = False
+) -> PointerRead | None:
+    """Rebuild a damaged `current` pointer from what is there (#838 3.10): run by the weekly and the daily judge steps, before
+    they clean up. Never raises.
+
+    `read`: the step's look, when the caller has made it, used instead of looking again: under a lasting fault the look reads
+    the checkpoint's files through, once in a run (B51). Returns the look the step goes on with, or None when the judge was to
+    be rebuilt and could not be. `second`: passed to the looks made here (`read_pointer`), for the daily step that leaves a
+    "lasting" checkpoint unread (B56).
+
+    A damaged pointer (empty, unreadable bytes, or a name that is no stored checkpoint): with exactly one stored checkpoint that
+    has its knob row (every checkpoint that was in use has one; a rejected or half-written one has none) the pointer gets its
+    name again; with no stored checkpoint it is moved aside, as when no judge was ever trained; otherwise the judge is rebuilt
+    (`_rebuild_unreadable_judge`, B73), except that in a judge folder that is a link it is reported and left, the base judge
+    serves and nothing is deleted. A pointer outside the persona folder is left too. The damaged pointer is kept aside for 14
+    days where it is replaced or removed.
+    A pointer that cannot be read, or whose checkpoint cannot be looked into, is only reported (by the read), and nothing is
+    deleted for it, until the fault counts as lasting: then the judge is rebuilt (`_rebuild_unreadable_judge`). A damaged
+    checkpoint that the pointer names is rebuilt the same way at once (B50). Nothing swaps a
+    checkpoint in meanwhile: the two steps and the weekly swap all run one after the other in the supervisor's one loop.
+
+    Accepted (#838 P4): when it is left damaged, the next accepted swap deletes the older checkpoints, and with them what
+    earlier weeks had taught the judge. Also accepted: a pointer with damaged bytes gets the read's "no valid copy" row before
+    this repairs or rebuilds, and for one left as it is that row stands for this one's (the app's log has the detail)."""
+    from brain.memory import judge_lora
+    from brain.memory.relevance_judge import judge_knob_key
+
+    root = judge_lora.champion_dir(persona_dir)
+    read = read or judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
+    due = read.state == "bad_checkpoint" or (read.state == "unreadable" and judge_lora.fault_is_lasting(persona_dir))
+    if not due and read.state != "damaged":
+        return read
+    try:
+        if due:
+            if not _rebuild_unreadable_judge(store, persona_dir, read):
+                return None
+            return judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
+        pointer = judge_lora.pointer_file(root)
+        decision = keep_aside_decision(pointer, persona_dir)
+        if decision is KeepAside.NOT_REPAIRED:
+            logger.warning("judge self-tune: %s is damaged and outside the persona folder; left as it is", pointer)
+            return read
+        now = datetime.now(UTC)
+        stored = judge_lora.stored_checkpoints(root)
+        rows = set(store.list_judge_knob_keys()) if stored else set()
+        used = [name for name in stored if judge_knob_key(MODEL_RELEVANCE_JUDGE, name) in rows]
+        if stored and len(used) != 1 and decision is KeepAside.PERSONA and not is_link(root):
+            due = True  # B73: the way of the pointer that cannot be read, so a rebuild that fails is its failure too
+            if not _rebuild_unreadable_judge(store, persona_dir, read):
+                return None
+            return judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
+        kept = None
+        if not stored or len(used) == 1:
+            stamp = _filename_safe_timestamp(now)
+            if decision is KeepAside.PERSONA:
+                keep = link_aside if stored else move_aside
+                kept = keep(pointer, persona_dir, stamp).relative_to(persona_dir).as_posix()
+            elif not stored:
+                delete_file(pointer)
+            if stored:
+                judge_lora.swap_champion_pointer(root, root / used[0])
+            action = "kept_aside"
+            detail = f"the pointer was rebuilt: it names {used[0]}" if stored else "no stored checkpoint: the pointer was removed"
+        else:
+            action = "alarmed_unrecoverable"
+            detail = f"{len(used)} of {len(stored)} stored checkpoints were in use: left as it is, the base judge serves"
+        logger.warning("judge self-tune: %s was damaged; %s", pointer, detail)
+        report_anomaly(
+            persona_dir,
+            BrainAnomaly(
+                timestamp=now,
+                file=pointer.name,
+                kind="json_parse_error",
+                action=action,
+                quarantine_path=kept,
+                likely_cause="unknown",
+                detail=detail,
+            ),
+            # a pointer left as it is meets this at every step: one row per interval (the read of damaged bytes shares it)
+            failure_of=pointer if action == "alarmed_unrecoverable" else None,
+        )
+        return judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
+    except Exception as exc:  # noqa: BLE001 - best-effort; the cleanups skip a damaged pointer, the step goes on
+        logger.warning("judge self-tune: repairing the judge pointer faulted", exc_info=True)
+        if not due:
+            return read
+        _report_not_rebuilt(persona_dir, exc)  # B51: whatever stopped it, or the step would read the files every minute
+        return None
+
+
+def _report_not_rebuilt(persona_dir: Path, exc: BaseException) -> None:
+    """The row of a judge that was to be rebuilt and could not be (#838 B51), naming its folder and why. Its own `note` keeps
+    the read's row of the same fault from swallowing it."""
+    from brain.memory import judge_lora
+
+    with question_notice.muted():  # the judge keeps its one entry
+        report_io_fault(
+            persona_dir,
+            judge_lora.champion_dir(persona_dir),
+            exc,
+            note="the memory judge in models/relevance_judge could not be rebuilt",
+        )
+
+
+def _rebuild_unreadable_judge(store, persona_dir: Path, read: PointerRead) -> bool:
+    """A fault on the judge that lasts (#838 3.10, owner S203), a damaged checkpoint that the pointer names (B50), or a damaged
+    pointer that cannot be written anew from the rows (B73). Only the
+    pointer unreadable, and exactly one stored checkpoint with its knob row that reads and is not damaged: the pointer is written
+    anew with its name. Every other case: the judge's whole folder is set aside as it is, for 14 days, and the app goes on as
+    when no judge was ever trained. `read` is the step's one look. False when neither can be done (the folder is a link or lies
+    behind one, the move is refused, the new pointer cannot be written): that is reported, nothing is changed, the weekly step
+    counts as run and the daily one tries again at its next run, a day later (B51).
+
+    Nothing trained is deleted here: the pointer is written by one atomic replace and the folder moved by one rename.
+
+    Accepted edges (#838 B45, B51, P4): the knob row of a judge set aside is not kept (the weekly reap deletes it), so one put
+    back by hand serves without its calibration; the two looks can by chance lie close together; a fault that clears by itself
+    on a judge that cannot be rebuilt can cost the training up to a week (the other way reads 2.2 GB every minute); each try
+    reads the checkpoint through again, also a daily run that was deferred, and can leave an empty stamp folder in
+    ``damaged_files/`` (as any failed move does), which the 14-day clean-up takes; a kill between the rename and the row loses
+    the row. A damaged pointer can be written anew with the name of a damaged checkpoint (the pointer's repair looks at the
+    knob rows alone): a missing file is found at the next step, damaged contents when a load next fails, and then the judge is
+    rebuilt (B51 Q3)."""
+    from brain.memory import judge_lora
+    from brain.memory.relevance_judge import judge_knob_key
+
+    root = judge_lora.champion_dir(persona_dir)
+    pointer = judge_lora.pointer_file(root)
+    now = datetime.now(UTC)
+    stamp = _filename_safe_timestamp(now)
+    rows = set(store.list_judge_knob_keys())
+    try:
+        used = [n for n in judge_lora.stored_checkpoints(root) if judge_knob_key(MODEL_RELEVANCE_JUDGE, n) in rows]
+    except OSError:  # a folder that cannot be listed: set aside whole
+        used = []
+    # a damaged pointer has just been read: it is not read a second time
+    pointer_faulty = read.state != "damaged" and read_fault(pointer) is not None
+    if not pointer_faulty and read.state == "unreadable" and read.name is None:
+        # the look met the pointer or the listing, so no checkpoint has been read yet: a fault that has passed changes nothing
+        read = judge_lora.read_pointer(root, persona_dir=persona_dir)
+        if read.state not in ("unreadable", "bad_checkpoint"):
+            return True
+    # "<checkpoint>/<file>", or the pointer's name, when damage is what was found
+    damaged = f"{read.name}/{read.damaged_file}" if read.state == "bad_checkpoint" else None
+    if read.state == "damaged":
+        damaged = pointer.name
+    rewrite = pointer_faulty and len(used) == 1 and judge_lora.checkpoint_fault(root / used[0]) is None
+    if rewrite and (name := judge_lora.checkpoint_damage(root / used[0])) is not None:
+        rewrite, damaged = False, f"{used[0]}/{name}"
+    if rewrite:
+        kept = None
+        if keep_aside_decision(pointer, persona_dir) is KeepAside.PERSONA:
+            with contextlib.suppress(OSError):  # the old pointer holds a name only: a copy that fails stops nothing
+                kept = link_aside(pointer, persona_dir, stamp)
+        try:
+            judge_lora.swap_champion_pointer(root, root / used[0])
+        except OSError as exc:
+            if kept is not None:
+                delete_file(kept)  # nothing was put over the pointer: a kept name per failed step would only pile up
+            _report_not_rebuilt(persona_dir, exc)
+            return False
+        # that checkpoint has been read through and checked here: the entry goes, so that the next look does not read it again
+        with contextlib.suppress(OSError, ValueError):
+            question_notice.forget(pointer, persona_dir)
+        aside, detail = None, f"the memory judge's pointer could not be read and was written again: it names {used[0]}"
+    else:
+        # B33: nothing is moved that is a link, or lies behind one that leads out of the persona folder
+        if is_link(root) or keep_aside_decision(pointer, persona_dir) is not KeepAside.PERSONA:
+            why = f"{root} is a link, or lies behind a link that leads out of the persona folder"
+            _report_not_rebuilt(persona_dir, OSError(why))
+            return False
+        try:
+            moved = move_aside(root, persona_dir, stamp)
+        except OSError:
+            # a folder that cannot be opened may not move to another folder: renamed beside itself, under the date the
+            # 14-day clean-up goes by
+            moved = root.with_name(f"{root.name}.{stamp}")
+            try:
+                replace_file(root, moved)  # atomic-write: ok -- the judge's folder set aside, a rename and not a write
+            except OSError as exc:
+                _report_not_rebuilt(persona_dir, exc)
+                return False
+        aside = moved.relative_to(persona_dir).as_posix()
+        found_words = "could not be read" if damaged is None else f"was damaged ({damaged})"
+        detail = (
+            f"the memory judge {found_words} and was set aside; what earlier weeks taught it is not in the new one; "
+            f"its folder is kept at {aside} for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days"
+        )
+    logger.warning("judge self-tune: %s", detail)
+    report_anomaly(
+        persona_dir,
+        BrainAnomaly(
+            timestamp=now,
+            file=pointer.name if aside is None else root.name,
+            kind="io_fault" if damaged is None else "json_parse_error",  # the kind of a damaged file, here as for the pointer
+            action="kept_aside",
+            quarantine_path=aside,
+            likely_cause="unknown",
+            detail=detail,
+        ),
+    )
+    return True
+
+
 def _reap_orphan_knob_rows(store, persona_dir: Path) -> int:
     """Delete every tuned-checkpoint knob row (`<base id>@<name>`) except the
     one for the checkpoint the persona's `current` pointer names (F2c inc9,
@@ -392,25 +609,19 @@ def _reap_orphan_knob_rows(store, persona_dir: Path) -> int:
     every weekly tick, beside `judge_lora.reap_unreferenced`.
 
     Never deletes the plain base-id row (the base judge's own knob) or a row
-    of any other model id. SAFETY, mirroring `reap_unreferenced`: the pointer
-    is read raw; if it exists but cannot be read, or is empty, nothing is
-    reaped this tick. An absent pointer means no tuned checkpoint serves, so
+    of any other model id. SAFETY, mirroring `reap_unreferenced`: while the
+    pointer is damaged or cannot be read, or its checkpoint is damaged, nothing is reaped (the rows are what
+    rebuilds it). An absent pointer means no tuned checkpoint serves, so
     every `<base id>@...` row is an orphan. Returns the rows deleted."""
     from brain.memory import judge_lora
     from brain.memory.relevance_judge import judge_knob_key
 
-    pointer = judge_lora.pointer_file(judge_lora.champion_dir(persona_dir))
-    keep: str | None = None
-    try:
-        if pointer.exists():
-            name = pointer.read_text(encoding="utf-8").strip()
-            if not name:
-                logger.warning("judge self-tune: %s is empty; skipping the knob-row reap", pointer)
-                return 0
-            keep = judge_knob_key(MODEL_RELEVANCE_JUDGE, name)
-    except OSError:
-        logger.warning("judge self-tune: cannot read %s; skipping the knob-row reap", pointer, exc_info=True)
+    root = judge_lora.champion_dir(persona_dir)
+    read = judge_lora.read_pointer(root, persona_dir=persona_dir)
+    if read.state not in ("ok", "absent"):
+        logger.warning("judge self-tune: %s is %s; skipping the knob-row reap", judge_lora.pointer_file(root), read.state)
         return 0
+    keep = judge_knob_key(MODEL_RELEVANCE_JUDGE, read.name) if read.name else None
     prefix = f"{MODEL_RELEVANCE_JUDGE}@"
     deleted = 0
     for key in store.list_judge_knob_keys():
@@ -439,7 +650,7 @@ def _select_retrain(tune_grade: str, start: str, staged: Path) -> Callable[..., 
 
 
 def _run_weight_retrain(
-    store, now: datetime, persona_dir: Path, row_ids: list[int], tune_grade: str, info: dict
+    store, now: datetime, persona_dir: Path, row_ids: list[int], tune_grade: str, info: dict, pointer: PointerRead
 ) -> tuple[bool | None, bool]:
     """The LoRA/full-FT weight-retrain lifecycle (spec §4/§5, AC5/6/12/13) for
     a mid/beefy ACCEPT-or-REVERT tick. ONE model lineage per persona (F2c
@@ -449,8 +660,9 @@ def _run_weight_retrain(
     tier (`tune_grade`) only picks this week's method (`_select_retrain`).
     Returns `(accepted, checkpoint_persisted)` — `accepted` is `None` when the
     DEGENERATE FLOOR fell through to a plain knob-refit. `info` receives the
-    H4 observability fields (`current`, `start`). Raises on any fault (the
-    caller leaves `row_ids` unconsumed).
+    H4 observability fields (`current`, `start`). `pointer` is the tick's one
+    read of the `current` pointer. Raises on any fault (the caller leaves
+    `row_ids` unconsumed).
 
     DURABLE HAIKU-ORACLE NOTE (spec §6): the champion/challenger below scores
     both judges against the accumulated HAIKU tie-break labels as the oracle,
@@ -487,7 +699,7 @@ def _run_weight_retrain(
         "judge_selftune.eval_min_test_n", judge_eval.JUDGE_EVAL_MIN_TEST_N_DEFAULT
     )
 
-    current = judge_lora.resolve_current_checkpoint(persona_dir)
+    current = judge_lora.resolve_current_checkpoint(persona_dir, read=pointer)
     start = _training_start(current)
     info["current"] = current.name if current is not None else "base"
     info["start"] = current.name if current is not None else "base"
@@ -506,7 +718,7 @@ def _run_weight_retrain(
     root = judge_lora.champion_dir(persona_dir)
     # The pointer's raw name (even an unusable legacy one): after the swap its
     # knob row is deleted; `current` above is what it resolves to.
-    prior_name = judge_lora.read_pointer_name(root)
+    prior_name = pointer[1]
 
     # Champion = the model currently SERVING this persona (spec §1: serving is
     # tier-independent): its own checkpoint, else the base judge.
@@ -618,13 +830,23 @@ def _run_weight_retrain(
 # ---------------------------------------------------------------------------
 
 
-def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None = None) -> dict:
+def _run_judge_selftune_tick(
+    *, store, now: datetime, persona_dir: Path | None = None, pointer: PointerRead | None = None
+) -> dict:
     """One weekly judge self-tune tick (F2c inc2 cadence/gate + inc3 knob-refit
     + inc5b-2/inc6/inc7 weight-retrain lifecycle). Caller owns cadence +
     throttle — mirrors `interest_sweep.run_sweep_tick`'s contract exactly.
     Never raises.
 
-    First (before the gate, when `persona_dir` is given) it reaps stored
+    First (before the gate, when `persona_dir` is given) it takes the `current`
+    pointer's read (`pointer`, the caller's, or its own), rebuilding a damaged
+    one (`repair_judge_pointer`). One that cannot be read, or whose checkpoint
+    cannot be looked into, ends the tick there, with nothing done
+    (`pointer_unreadable`, #838 B37, B40), unless the fault counts as lasting
+    and the judge is rebuilt first (B45). A damaged checkpoint is rebuilt first
+    too (B50). A judge that was to be rebuilt and could not be ends the tick
+    with nothing done and `pointer_unreadable` False: the week counts as run
+    (B51). The skip and the current checkpoint come from one read. Then it reaps stored
     checkpoint dirs the pointer does not name (`judge_lora.reap_unreferenced`):
     the retry path for a previous checkpoint whose post-swap delete the OS
     refused, and the cleanup for a crash-orphaned staged dir (F2c inc7, ruling
@@ -661,8 +883,8 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
 
     Returns ``{"fired", "tune_grade", "method", "new_decisions", "current",
     "start", "accepted", "adapter_persisted", "error", "cleared",
-    "clear_error"}`` (caller-facing; the
-    `supervisor.run_folded` wiring ignores it). `method` = the update method
+    "clear_error", "pointer_unreadable"}`` (caller-facing; the
+    `supervisor.run_folded` wiring reads only the last). `method` = the update method
     that ran (`knob_refit` / `lora` / `full_ft`); `current` / `start` = the
     checkpoint name serving before the tick and the one this week trained
     from (`"base"` = the shared base judge); `adapter_persisted` (historical
@@ -680,12 +902,19 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
         "error": None,
         "cleared": 0,
         "clear_error": None,
+        "pointer_unreadable": False,
     }
     if persona_dir is not None:
-        try:
-            from brain.memory import judge_lora
+        from brain.memory import judge_lora
 
-            judge_lora.reap_unreferenced(judge_lora.champion_dir(persona_dir))
+        pointer = repair_judge_pointer(store, persona_dir, pointer)
+        if pointer is None:  # it could not be rebuilt
+            return result
+        if pointer.state in ("unreadable", "bad_checkpoint"):
+            result["pointer_unreadable"] = True
+            return result
+        try:
+            judge_lora.reap_unreferenced(judge_lora.champion_dir(persona_dir), persona_dir=persona_dir)
         except Exception:  # noqa: BLE001 — reaping is best-effort; never blocks the tick
             logger.warning("judge self-tune: leftover-checkpoint reap faulted", exc_info=True)
         try:
@@ -735,9 +964,7 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
 
             cur = None
             if persona_dir is not None:
-                from brain.memory import judge_lora
-
-                cur = judge_lora.resolve_current_checkpoint(persona_dir)
+                cur = judge_lora.resolve_current_checkpoint(persona_dir, read=pointer)
                 result["current"] = cur.name if cur is not None else "base"
                 # A knob week tunes (only the knob of) the serving model itself.
                 result["start"] = result["current"]
@@ -749,8 +976,11 @@ def _run_judge_selftune_tick(*, store, now: datetime, persona_dir: Path | None =
             info: dict = {}
             try:
                 accepted, persisted = _run_weight_retrain(
-                    store, now, persona_dir, row_ids, tune_grade, info
+                    store, now, persona_dir, row_ids, tune_grade, info, pointer
                 )
+            except Exception:
+                judge_lora.report_load_fault(persona_dir, pointer)  # #838 B45: a checkpoint that cannot be loaded
+                raise
             finally:
                 result["current"] = info.get("current")
                 result["start"] = info.get("start")

@@ -231,7 +231,7 @@ def test_c19a_two_cmd_starts_forced_into_handoff_window(tmp_path, monkeypatch, c
         assert results["role-a"] == 2
         winner_pid = launched["role-b"].pid
         assert (
-            f"bridge already running on port 51901 (pid {winner_pid})" in capsys.readouterr().err
+            f"already running (port 51901, process {winner_pid})" in capsys.readouterr().err
         ), "loser must report with the existing S57 'already running' wording"
 
         # Now release the winner so its cmd_start's spawned child (still

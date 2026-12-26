@@ -142,9 +142,13 @@ def acquire_lock(persona_dir: Path, *, blocking: bool = False, _relocks_left: in
         os.close(fd)
         return acquire_lock(persona_dir, blocking=blocking, _relocks_left=_relocks_left - 1)
 
-    os.ftruncate(fd, 0)
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.write(fd, str(os.getpid()).encode())
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:  # a full disk: a lock the caller never got is not left held
+        release_lock(persona_dir, fd)
+        raise
     return fd
 
 
@@ -706,15 +710,18 @@ def run_rebuild_step(persona_dir: Path) -> int | None:
         release_lock(persona_dir, fd)
 
 
-# S57: cmd_start's refusal paths keep their existing wording, byte-identical.
-_LOCK_HELD_MSG = "bridge already starting (lockfile held)"
+# S57: every refusal path of cmd_start says the same words.
+_LOCK_HELD_MSG = "the app's background service is already starting, or a repair is running"
 
 
 def _refuse_already_running(persona_dir: Path, out: dict | None) -> int:
     """cmd_start's state-file "already running" refusal (S57 wording). Returns 2."""
     cur = state_file.read(persona_dir)
-    print(f"bridge already running on port {cur.port} (pid {cur.pid})", file=sys.stderr)
-    if out is not None and cur is not None and cur.pid is not None and cur.port is not None:
+    if cur is None:  # the record vanished between the caller's check and this read: nothing to name
+        print(_LOCK_HELD_MSG, file=sys.stderr)
+        return 2
+    print(f"the app's background service is already running (port {cur.port}, process {cur.pid})", file=sys.stderr)
+    if out is not None and cur.pid is not None and cur.port is not None:
         out["readiness"] = BridgeReadiness(pid=cur.pid, port=cur.port, auth_token=cur.auth_token)
     return 2
 
@@ -735,6 +742,52 @@ class BridgeReadiness:
     pid: int
     port: int
     auth_token: str | None
+
+
+def _look_before_start(persona_dir: Path) -> bool | None:
+    """``start_look`` under the start lock, taken for the look alone; True when it was made. None when the lock is held (a repair,
+    a rebuild or another start): this start is refused then, before it reads anything."""
+    from brain.health.unreadable import start_look
+
+    fd = acquire_lock(persona_dir)
+    if fd is None:
+        return None
+    try:
+        return start_look(persona_dir)
+    finally:
+        release_lock(persona_dir, fd)
+
+
+def _noted(persona_dir: Path) -> bool:
+    """True when the damage note keeps a start off: there is one, or it cannot be told whether there is (spec 8.5). Either way
+    a failed start says nothing about the brain, and there is no service start to wait for."""
+    from brain.health import damage_note
+
+    try:
+        return damage_note.note_exists(persona_dir)
+    except OSError:
+        return True
+
+
+def _stopped_for_repair(persona_dir: Path) -> bool:
+    """True when the persona folder holds a damage note, or it cannot be told whether it does: a start then starts no bridge.
+    With a note it starts the repair if none runs and says what a refused open says (#838 spec 8.5, build answer B27); without
+    that certainty it starts no repair and says which file cannot be looked at. Nothing is recorded as a crash.
+
+    Accepted edge (P4): a repair process that is killed leaves the app off until the next start, command or opening of the
+    window, which starts the repair again."""
+    from brain.bridge import stop_everything
+    from brain.health import damage_note
+
+    try:
+        if not damage_note.note_exists(persona_dir):
+            return False
+    except OSError as exc:
+        print(damage_note.report_unseen(persona_dir, exc), file=sys.stderr)
+        return True
+    stop_everything.spawn_repair_if_needed(persona_dir)
+    print(damage_note.refusal_words(persona_dir), file=sys.stderr)
+    return True
 
 
 def cmd_start(args, *, out: dict | None = None) -> int:
@@ -758,15 +811,29 @@ def cmd_start(args, *, out: dict | None = None) -> int:
     if not persona_dir.exists():
         print(f"persona directory not found: {persona_dir}", file=sys.stderr)
         return 1
+    if _stopped_for_repair(persona_dir):
+        return 2  # as while another start is under way: the app waits (#838 spec 8.5)
 
     running = state_file.is_running(persona_dir)
     if running and getattr(args, "attach", False):
         return _refuse_already_running(persona_dir, out)
+    # The look at the question notice comes before this command reads any of the kindled's files (#838 6.5, B29).
+    looked = False if running else _look_before_start(persona_dir)
+    if looked is None:
+        print(_LOCK_HELD_MSG, file=sys.stderr)
+        return 2
+    if _stopped_for_repair(persona_dir):  # a yes the look carried out wrote a note (#838 6.5, 8.5)
+        return 2
     needed = _rebuild_needed(persona_dir, running)
     if needed and running:
         stop_rc = _stop_for_rebuild(persona_dir, args)
         if stop_rc != 0:
             return stop_rc
+        if _stopped_for_repair(persona_dir):  # the stopping bridge found damage: nothing is read under its note
+            return 2
+        looked = _look_before_start(persona_dir)
+        if _stopped_for_repair(persona_dir):
+            return 2
     elif running:
         return _refuse_already_running(persona_dir, out)
 
@@ -796,6 +863,8 @@ def cmd_start(args, *, out: dict | None = None) -> int:
             step_rc = _rebuild_under_lock(persona_dir)
             if step_rc is not None:
                 return step_rc
+            if _stopped_for_repair(persona_dir):  # the rebuild found damage
+                return 2
 
         client_origin = getattr(args, "client_origin", "cli")
         if client_origin == "launchd":
@@ -837,6 +906,10 @@ def cmd_start(args, *, out: dict | None = None) -> int:
         # by the comment above (the runner could not take it). The same gap already exists for a second `cmd_start`
         # (`_rotate_bridge_log`).
         release_lock(persona_dir, fd)
+    if looked:  # the bridge started here does not look again: the command and its bridge are one look
+        from brain.health.unreadable import mark_looked
+
+        mark_looked(persona_dir)
     # #456 (D20, S-h): a persona whose service is installed starts through its manager, so the manager owns the bridge
     # (and a later stop goes the service way); the readiness wait gets what is left of the same 50 s budget.
     if _service_installed(args.persona):
@@ -912,6 +985,8 @@ def _await_service_readiness(persona_dir: Path, budget_s: float, out: dict | Non
     budget = _ReadinessBudget(persona_dir, budget_s)
     while not budget.expired():
         time.sleep(0.1)
+        if _stopped_for_repair(persona_dir):
+            return 2
         s = state_file.read(persona_dir)
         if s is None or not s.port or state_file.bridge_liveness(s, persona_dir) != state_file.ALIVE:
             continue
@@ -967,6 +1042,8 @@ def _await_readiness(persona_dir: Path, pid: int, log_path: Path, out: dict | No
         # between, stays alive exactly as long as the runner it wraps).
         rc = proc.poll() if proc is not None else None
         if rc is not None:
+            if _stopped_for_repair(persona_dir):  # this start's own bridge found damage: not a failed start
+                return 2
             if rc == 2:
                 # runner.main's own refusal (S57): a live bridge is recorded,
                 # or another starter's child holds the lock. Same wording as
@@ -1026,6 +1103,8 @@ def cmd_run(args) -> int:
     if not persona_dir.exists():
         print(f"persona directory not found: {persona_dir}", file=sys.stderr)
         return 1
+    if _stopped_for_repair(persona_dir):
+        return 0  # so that no service starts it again: the repair starts the app (#838 spec 8.5)
 
     client_origin = getattr(args, "client_origin", "cli")
     guarded = client_origin in respawn_guard.SERVICE_ORIGINS
@@ -1070,6 +1149,8 @@ def cmd_run(args) -> int:
             return 1
 
     try:
+        if _stopped_for_repair(persona_dir):  # a note written while this run waited for the lock
+            return 0
         if guarded:
             # The persistent runtime log, now that the lock is held (so the unit refresh below logs to it too;
             # run_bridge_foreground sets it up again later and adds nothing).
@@ -1086,6 +1167,12 @@ def cmd_run(args) -> int:
             # supervisor stop` (exit 0: success to every service manager, so nothing restarts it).
             print("not starting: the running bridge was stopped on request", file=sys.stderr)
             logger.info("not starting: the bridge this run waited for was stopped on request")
+            return 0
+        from brain.health.unreadable import start_look
+
+        # Before the rebuild check reads the kindled's files (#838 6.5); skipped when the start command that started this has looked.
+        start_look(persona_dir, marked_within_s=_READINESS_BUDGET_S)
+        if _stopped_for_repair(persona_dir):  # a yes the look carried out wrote a note
             return 0
         if _rebuild_needed(persona_dir, False):
             # The rebuild step (S107, HS6 (b)), the one a service start makes because it does not pass through cmd_start. A failed
@@ -1106,6 +1193,8 @@ def cmd_run(args) -> int:
                 if guarded:
                     start_backoff.note_start(persona_dir)
                 return step_rc
+            if _stopped_for_repair(persona_dir):  # the rebuild found damage
+                return 0
         if client_origin == "systemd":
             try:
                 from brain.service.systemd import refresh_installed_unit
@@ -1345,6 +1434,9 @@ def status_dict(persona_dir: Path) -> dict:
         "stop_requested_at": s.stop_requested_at if s else None,
         "client_origin": s.client_origin if s else None,
         "recovery_needed": state_file.recovery_needed(persona_dir),
+        # #838: a damaged database stopped the app and its repair has not finished, or it cannot be told whether there is a
+        # damage note; the app's brain-update recovery takes nothing back for a start that ended for either.
+        "repair_pending": _noted(persona_dir),
         # #456 (plan I9, S7-g, C48): the stop intent with its state, what is still running in a stop of THIS bridge,
         # the service install state, the supervisor's state and the kill helper's stated bound.
         "stop_intent": _status_intent(persona_dir),
@@ -1473,7 +1565,10 @@ def cmd_restart(args) -> int:
         # lock, so its bridge is coming up. Wait for that bridge, as the app does (exit 2 is its "start under way").
         from brain.paths import get_persona_dir
 
-        return _await_service_readiness(get_persona_dir(args.persona), _READINESS_BUDGET_S, None)
+        persona_dir = get_persona_dir(args.persona)
+        if _noted(persona_dir):
+            return rc  # stopped for a repair, which starts the app when it is done: there is no service start to wait for
+        return _await_service_readiness(persona_dir, _READINESS_BUDGET_S, None)
     return rc
 
 

@@ -660,7 +660,7 @@ def test_a_log_row_with_a_non_string_ts_never_resets_lived_age(tmp_path):
 
 @pytest.mark.no_base_failure(reason=_HOLDS_ON_BASE)
 def test_nul_repair_of_the_arc_log_does_not_fold_an_arc_twice(tmp_path):
-    """#618's one-time repair restores a record a NUL run swallowed, which shifts the log
+    """The JSONL pass's NUL step (#618, #838) restores a record a NUL run swallowed, which shifts the log
     positions of the rows after it. An arc already folded must not be folded again at its
     new position (cold review of #385)."""
     from brain.health.jsonl_nul_repair import run_jsonl_nul_repair

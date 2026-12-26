@@ -18,12 +18,23 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from brain.utils.log_throttle import count_throttled
-from brain.utils.sqlite_open import open_store_connection
+from brain import dev_constants
+from brain.utils.log_throttle import count_throttled, warn_throttled
+from brain.utils.sqlite_open import (
+    database_counter,
+    decay_links,
+    default_profile,
+    open_store_connection,
+)
+
+if TYPE_CHECKING:
+    from brain.health.json_io import DryRunReads
 
 log = logging.getLogger(__name__)
 
@@ -62,17 +73,34 @@ class HebbianMatrix:
     CREATE INDEX IF NOT EXISTS idx_hebbian_b ON hebbian_edges(memory_b);
     """
 
-    def __init__(self, db_path: str | Path, *, integrity_check: bool = True) -> None:
+    @classmethod
+    def layout_setup(cls, db_path: str | Path) -> Callable[[sqlite3.Connection], None]:
+        """This store's own layout step, as the ``setup`` of an open that is not a store (the repair's replay, #838 spec 8.7)."""
+        return cls.__new__(cls)._finish_open
+
+    def __init__(self, db_path: str | Path, *, integrity_check: bool = True, dry_reads: DryRunReads | None = None) -> None:
         # Hot per-turn openers (the recall-path single open in
         # _build_recall_block) pass integrity_check=False to skip the full-DB
         # PRAGMA integrity_check and take a lightweight WAL open (the same
         # parameter MemoryStore has). The open sequence (integrity check, WAL,
         # busy_timeout) is shared: see brain.utils.sqlite_open.
+        # A write here waits as long as one to memories.db (the two are written by the same callers), and so does its
+        # change log, attached to this connection. Opening and reading do not wait for a writer, except a first open
+        # that has to write (the counter, the log's layout, the mend of an index). Accepted (#838 B77W): a tool that
+        # strengthens links in a reply (`add_memory`, `search_memories`) can wait up to 30 s. A search that is slow
+        # already and then waits for a long decay can pass its 45 s, and two long waits after one another, one for
+        # each database, can pass the 60 s after which the Claude program ends the turn. Nothing stored is lost.
         self._conn: sqlite3.Connection = open_store_connection(
             db_path,
             caller="HebbianMatrix",
             integrity_check=integrity_check,
+            profile=replace(
+                default_profile(),
+                busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S,
+                record_changes=True,  # every row change is logged (#838 spec 8.4)
+            ),
             setup=self._finish_open,
+            dry_reads=dry_reads,  # a `--dry-run` command's collector
         )
 
     def _finish_open(self, conn: sqlite3.Connection) -> None:
@@ -99,25 +127,60 @@ class HebbianMatrix:
         Only a transaction opened here is rolled back. If one was already open on
         this connection (nothing in this class leaves one open, so only a caller
         using ``_conn`` directly), nothing is rolled back here: a failed statement
-        is undone by SQLite, but if the COMMIT itself fails, this write and the
-        caller's earlier work both stay pending in the caller's transaction, for
-        the caller to commit or roll back. On success it is committed, as before.
+        is undone by SQLite, and a COMMIT that fails leaves this write and the
+        caller's earlier work to SQLite, which keeps them pending in the caller's
+        transaction or ends it (as when the change log refuses its part). On
+        success it is committed, as before.
         The rollback guard catches only ``Exception``: a KeyboardInterrupt during
         rollback is left to propagate rather than be swallowed.
+
+        A commit can fail when the change of the links already stands and only its
+        change-log row is missing: their file is written before the log (#838 spec
+        8.4, build answer B64). So after a commit that SQLite refused, with no
+        transaction open any more and the counter higher than when this write
+        began, the write is done, with a line in the log. Raised instead, each
+        heartbeat tick would end here, before the rest of its work, for as long
+        as the log cannot be written.
+
+        Accepted edges [B64]: another writer that gets in between the refusal and
+        the look at the counter can make one span of the decay, one strengthening
+        or one clean-up be missed, no more. A decay left without its row is left
+        out of a replay like any such change, when the replay runs at all: the
+        links then keep that span's weakening too much.
         """
         opened = not self._conn.in_transaction
         if opened:
             self._conn.execute("BEGIN IMMEDIATE")
+        committing = False
         try:
+            began_at = database_counter(self._conn)  # read under the write lock
             yield
+            committing = True
             self._conn.commit()
-        except BaseException:
+        except BaseException as exc:
             if opened:
                 try:
                     self._conn.rollback()
                 except Exception:  # noqa: BLE001 — never mask the original error
                     log.warning("hebbian: rollback after a failed write also failed", exc_info=True)
+            if committing and isinstance(exc, sqlite3.Error) and self._landed(began_at):
+                warn_throttled(
+                    log, "hebbian:commit-refused",
+                    "hebbian: the links' change is saved, but not its row in the change log (%s)",
+                    exc, exc_info=False,
+                )
+                return
             raise
+
+    def _landed(self, began_at: int) -> bool:
+        """True when a refused commit left the change standing: no transaction is
+        open (one would show its own unsaved number) and the counter has moved."""
+        if self._conn.in_transaction:
+            return False
+        try:
+            return database_counter(self._conn) > began_at
+        except sqlite3.Error:
+            return False
 
     def strengthen(self, a: str, b: str, delta: float = 0.1) -> None:
         """Add `delta` to the weight of edge (a, b), capped at MAX_WEIGHT.
@@ -186,14 +249,19 @@ class HebbianMatrix:
     def decay_all(self, rate: float) -> None:
         """Subtract `rate` from every weight, floored at 0.
 
-        `rate` must be non-negative. A negative rate would inflate every
-        weight in a single scheduled batch — silent corruption for
-        dream/heartbeat cycles. ValueError guards the sign.
+        `rate` must be a finite number of 0 or more. A negative rate would
+        inflate every weight in one scheduled run — silent corruption for
+        dream/heartbeat cycles. ValueError guards it.
+
+        One statement in one transaction, and one row in the change log for all
+        of it (``decay_links``; #838 spec 8.4, build answer B64).
+
+        The heartbeat saves the time it has faded up to before it calls this
+        (#960): a call that fails leaves its span out, and a tick that ends
+        after it does not take the span again.
         """
-        if rate < 0.0:
-            raise ValueError(f"decay rate must be non-negative, got {rate!r}")
         with self._write():
-            self._conn.execute("UPDATE hebbian_edges SET weight = MAX(weight - ?, 0.0)", (rate,))
+            decay_links(self._conn, rate)
 
     def garbage_collect(self, threshold: float = 0.01) -> int:
         """Remove edges with weight < threshold. Returns the count removed."""
@@ -214,6 +282,11 @@ class HebbianMatrix:
                 (memory_id, memory_id),
             )
         return cur.rowcount
+
+    def remove_edge(self, a: str, b: str) -> None:
+        """Delete edge (a, b), if it is there."""
+        with self._write():
+            self._conn.execute("DELETE FROM hebbian_edges WHERE memory_a = ? AND memory_b = ?", _canonical(a, b))
 
     def ensure_edge(self, a: str, b: str, weight: float) -> bool:
         """Create edge (a, b) at `weight` only if it does not already exist.

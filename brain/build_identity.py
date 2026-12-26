@@ -74,9 +74,14 @@ def _checked(version: str, fields: dict) -> BuildIdentity:
 def load(package_dir: Path) -> BuildIdentity:
     """The identity of the ``brain`` package in ``package_dir``: the stamp its build wrote, else git in a checkout."""
     from brain import __version__, dev_constants
-    from brain.health.json_io import read_json
+    from brain.health.json_io import JsonFileError, Recovery, read_json
 
-    stamp = read_json(package_dir / STAMP_FILE, default=dict, expect=dict)
+    # RAISE: the stamp is a file of the installed package, not one the app saved, so a damaged one is never repaired. It reads as
+    # unknown, like a missing one.
+    try:
+        stamp = read_json(package_dir / STAMP_FILE, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- #838 2.1
+    except JsonFileError:  # json-io: ok -- #838 2.1, the install's own stamp, not a saved file
+        stamp = {}
     return _checked(__version__, stamp or read_checkout(package_dir.parent, dev_constants.BUILD_IDENTITY_GIT_TIMEOUT_S))
 
 
@@ -100,5 +105,5 @@ def recent_starts(persona_dir: Path, n: int) -> list[tuple[str, BuildIdentity]]:
     """The last ``n`` recorded bridge starts, oldest first: (start time, build). `nell status` prints them."""
     from brain.health.json_io import read_jsonl_tail
 
-    rows = read_jsonl_tail(persona_dir / STARTS_FILE, n)
+    rows = read_jsonl_tail(persona_dir / STARTS_FILE, n, persona_dir=persona_dir)
     return [(str(row.get("at", "unknown")), _checked(str(row.get("version", "unknown")), row)) for row in rows]

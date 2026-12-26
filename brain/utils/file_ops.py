@@ -6,21 +6,25 @@ permission problem still fails loudly. Replace, delete, the whole-file byte read
 ``brain/dev_constants.py`` (``FILE_RETRY_ATTEMPTS``, ``FILE_RETRY_SLEEP_S``, ``FILE_READ_ATTEMPTS``) and is read at the time of
 the call.
 
-Also here, because no shared function existed for them: :func:`list_dir` (the sorted names in a folder) and :func:`stat_path`
-(one ``os.stat``, with the key a cache compares). Neither creates anything. JSON and JSONL are read and written through
+Also here, because no shared function existed for them: :func:`write_bytes_at` (a few bytes written over a file in place),
+:func:`read_bytes_at` (some bytes from the middle of a file), :func:`list_dir` (the sorted names in a folder), :func:`stat_path`
+(one ``os.stat``, with the key a cache compares) and :func:`safetensors_damage` (the safetensors reader's verdict on a file,
+with that library imported only when it is called). None of them creates anything. JSON and JSONL are read and written through
 ``brain.health.json_io``, which reads its bytes with :func:`read_bytes_stat` and opens a file it streams with :func:`open_read`.
 
-This module sits below ``brain.utils.atomic_write`` and ``brain.health``: it imports only the standard library and
+This module sits below ``brain.utils.atomic_write`` and ``brain.health``: at import it takes only the standard library and
 ``brain.dev_constants``, so every module may call it without an import cycle.
 """
 
 from __future__ import annotations
 
+import filecmp
 import os
 import shutil
 import stat
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -66,9 +70,14 @@ def stat_key(st: os.stat_result) -> tuple[int, int, int]:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def handle_key(fh) -> tuple[int, int, int]:
+    """:func:`stat_key` of the file an open handle holds (``os.fstat``), so a key taken from the bytes read compares with ``stat_path(path).key``."""
+    return stat_key(os.fstat(fh.fileno()))
+
+
 def _read_once(path: str | Path) -> tuple[bytes, tuple[int, int, int]]:
     with open(path, "rb") as fh:
-        key = stat_key(os.fstat(fh.fileno()))
+        key = handle_key(fh)
         return fh.read(), key
 
 
@@ -82,6 +91,47 @@ def read_bytes_stat(path: str | Path) -> tuple[bytes, tuple[int, int, int]]:
     return retry_transient(_read_once, path, attempts=dev_constants.FILE_READ_ATTEMPTS, windows_only=True)
 
 
+def set_mtime_ns(path: str | Path, mtime_ns: int) -> None:
+    """Set the file's modified (and access) time, so a copy carries the time of the bytes it holds. A transient refusal is
+    retried, as :func:`replace_file`'s is."""
+    retry_transient(os.utime, path, ns=(mtime_ns, mtime_ns))
+
+
+def make_dirs(folder: str | Path) -> None:
+    """Make ``folder`` and its missing parents, with the default mode; one already there is not an error."""
+    os.makedirs(folder, exist_ok=True)
+
+
+def make_new_dir(folder: str | Path) -> None:
+    """Make ``folder`` and its missing parents; anything already at ``folder`` raises ``FileExistsError``."""
+    os.makedirs(folder)
+
+
+def remove_empty_dir(folder: str | Path) -> None:
+    """``os.rmdir`` with the transient-failure retry: a folder that holds anything is refused, never emptied."""
+    retry_transient(os.rmdir, folder)
+
+
+def same_file(path: str | Path, other: str | Path) -> bool:
+    """True when both are there and are one file or folder, whatever the spelling of the paths (a case-blind disk, a link)."""
+    try:
+        return os.path.samefile(path, other)
+    except FileNotFoundError:
+        return False
+
+
+def same_bytes(path: str | Path, other: str | Path) -> bool:
+    """True when the two files hold the same bytes, read now: :mod:`filecmp`'s cache, keyed on sizes and times, can answer
+    for bytes that are not there any more on a disk with coarse times."""
+    filecmp.clear_cache()
+    return filecmp.cmp(path, other, shallow=False)
+
+
+def is_mount(path: str | Path) -> bool:
+    """True when ``path`` is a mount point, as far as ``os.path.ismount`` sees (not every bind mount)."""
+    return os.path.ismount(path)
+
+
 def open_read(path: str | Path):
     """Open a file for reading bytes, for a caller that streams it; the caller closes the handle.
 
@@ -92,9 +142,79 @@ def open_read(path: str | Path):
     return retry_transient(open, path, "rb", attempts=dev_constants.FILE_READ_ATTEMPTS, windows_only=True)
 
 
+def safetensors_damage(path: str | Path) -> str | None:
+    """What the safetensors library's own reader says is wrong with the file at ``path``, or None when it opens. It checks the
+    header and the size and loads nothing. Only the reader's own error is an answer: a library that cannot be imported, too
+    little memory and a file that cannot be opened raise."""
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(path), framework="np"):  # "np": torch is not needed to open a file
+            pass
+    except SafetensorError as exc:
+        return str(exc)
+    return None
+
+
+def write_bytes_at(path: str | Path, offset: int, data: bytes) -> None:
+    """Write ``data`` over the bytes at ``offset`` of a file that is there, for a caller that owns it: in place, with no temp
+    file and no fsync. A transient refusal of the open is retried."""
+    with retry_transient(open, path, "r+b") as fh:
+        fh.seek(offset)
+        fh.write(data)
+
+
+def read_bytes_at(path: str | Path, offset: int, size: int) -> bytes:
+    """The ``size`` bytes at ``offset`` of a file, fewer where it ends before. A transient refusal of the open is retried."""
+    with retry_transient(open, path, "rb") as fh:
+        fh.seek(offset)
+        return fh.read(size)
+
+
 def replace_file(src: str | Path, dst: str | Path) -> None:
     """``os.replace`` (a file, or a folder where the system allows it) with the transient-failure retry."""
     retry_transient(os.replace, src, dst)
+
+
+def make_private(path: str | Path) -> None:
+    """Best effort: ``path`` readable and writable by its owner only (0o600), for a file that holds a secret. It does nothing to
+    who may read the file on Windows, where the folder's access list decides, and it never raises."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def make_writable(path: str | Path) -> None:
+    """Give the owner the right to write the file or folder at ``path``, and take off macOS's locked and append-only flags. A
+    symbolic link is left alone, and so is what it points to. Raises what the system raises."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    locks = stat.UF_IMMUTABLE | stat.UF_APPEND
+    if getattr(st, "st_flags", 0) & locks:
+        os.chflags(path, st.st_flags & ~locks)
+    os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IWUSR)
+
+
+def make_writable_tree(folder: str | Path) -> None:
+    """:func:`make_writable` on ``folder`` and everything in it; links and junctions are not walked into. What the system
+    refuses is passed over: the delete or write that follows says it."""
+    if os.path.islink(folder) or os.path.isjunction(folder):
+        return
+    for root, dirs, files in os.walk(folder):  # top down, so a folder is opened up before its files
+        dirs[:] = [d for d in dirs if not os.path.isjunction(os.path.join(root, d))]
+        for path in (root, *(os.path.join(root, name) for name in files)):
+            with suppress(OSError):
+                make_writable(path)
+
+
+def copy_mode(like: str | Path, folder: str | Path) -> None:
+    """Give ``folder`` the permissions of the folder ``like``, its owner always keeping full use of it. Nothing when ``like`` is
+    not there. Accepted edge: the group, and Windows' access lists, are not carried over."""
+    st = stat_path(like)
+    if st is not None:
+        os.chmod(folder, st.mode | stat.S_IRWXU)
 
 
 def delete_file(path: str | Path) -> None:
@@ -136,6 +256,12 @@ def delete_tree(path: str | Path) -> None:
     retry_transient(_remove_tree, path)
 
 
+def is_writable(path: str | Path) -> bool:
+    """Whether this process may write ``path``; True for a path that is not there (there is nothing to be refused yet). SQLite
+    opens a file it may not write as read-only and says so only at the first write, so a caller that must know looks first."""
+    return stat_path(path) is None or os.access(path, os.W_OK)
+
+
 def list_dir(folder: str | Path) -> list[str]:
     """The names of the entries in ``folder``, sorted. A missing folder is ``[]`` and is not created; any other error raises."""
     try:
@@ -145,18 +271,31 @@ def list_dir(folder: str | Path) -> list[str]:
 
 
 class PathStat(NamedTuple):
-    """One ``os.stat`` of a path: the three fields of :func:`stat_key` and whether it is a regular file or a folder."""
+    """One ``os.stat`` of a path: the three fields of :func:`stat_key`, whether it is a regular file or a folder, and its permission
+    bits (``mode``, ``stat.S_IMODE``; 0 only on a value built by hand without it)."""
 
     inode: int
     mtime_ns: int
     size: int
     is_file: bool
     is_dir: bool
+    mode: int = 0
 
     @property
     def key(self) -> tuple[int, int, int]:
         """``(inode, mtime_ns, size)``: equal to what :func:`read_bytes_stat` returns for the same, unchanged file."""
         return self[:3]
+
+
+def is_link(path: str | Path) -> bool:
+    """True when ``path`` itself is a symbolic link; :func:`stat_path` follows links and cannot say."""
+    return os.path.islink(path)
+
+
+def is_dangling_link(path: str | Path) -> bool:
+    """True when ``path`` is a symbolic link whose target is gone (#838 B75): the one test of that. ``OSError`` as
+    :func:`stat_path` raises it."""
+    return is_link(path) and stat_path(path) is None
 
 
 def stat_path(path: str | Path) -> PathStat | None:
@@ -169,4 +308,4 @@ def stat_path(path: str | Path) -> PathStat | None:
         st = os.stat(path)
     except FileNotFoundError:
         return None
-    return PathStat(*stat_key(st), stat.S_ISREG(st.st_mode), stat.S_ISDIR(st.st_mode))
+    return PathStat(*stat_key(st), stat.S_ISREG(st.st_mode), stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode))

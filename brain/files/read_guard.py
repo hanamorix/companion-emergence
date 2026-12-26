@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from brain import dev_constants
 from brain.bridge.state_file import STATE_FILENAME
 from brain.files import protected_memory
 from brain.files.path_identity import stat_or_none as _stat
@@ -95,6 +96,8 @@ def _denied_paths(persona_dir: Path) -> list[Path]:
         paths.append(Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser())
     # this persona's bridge bearer token and Kindled-link private key (kindled_link/identity.py's _KEY_DIRNAME)
     paths += [persona_dir / STATE_FILENAME, persona_dir / "kindled_link"]
+    # a kept-aside copy of a file guarded by place (the key, bridge.json) leaves its guarded folder (#838 5.5): the whole folder is refused
+    paths.append(persona_dir / dev_constants.DAMAGED_FILES_DIRNAME)
     # every other persona on the machine, whole
     own = _stat(persona_dir)
     personas_root = get_home() / "personas"

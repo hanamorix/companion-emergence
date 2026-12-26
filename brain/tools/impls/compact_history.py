@@ -21,7 +21,12 @@ import logging
 from datetime import timedelta
 from pathlib import Path
 
+from brain import prompt_strings
+
 logger = logging.getLogger(__name__)
+
+_BUSY_REPLY = prompt_strings.register("tools.compact_history.busy_reply")
+_FILE_REPLY = prompt_strings.register("tools.compact_history.file_reply")
 
 
 def compact_history(
@@ -36,7 +41,9 @@ def compact_history(
         compacted    — bool, did anything change
         compacted_n  — raw turns moved to the archive
         gen          — gen of the summary block now at the head
-        reason       — "ok" or why it was a no-op (e.g. nothing_aged, cursor_none)
+        reason       — "ok" or why it was a no-op (e.g. nothing_aged, cursor_none);
+                       a sentence when the conversation cannot be rewritten now (busy,
+                       or the file at fault)
     """
     try:
         hours = float(age_hours)
@@ -61,9 +68,12 @@ def compact_history(
         fold_existing_summary=False,  # append: keep the existing summary verbatim
         provider=provider,
     )
+    reason = result.reason
+    if result.not_now is not None:
+        reason = _BUSY_REPLY if result.not_now.file is None else _FILE_REPLY.format(file=result.not_now.file, reason=result.not_now.reason)
     return {
         "compacted": result.compacted,
         "compacted_n": result.compacted_n,
         "gen": result.new_gen,
-        "reason": result.reason,
+        "reason": reason,
     }

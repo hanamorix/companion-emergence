@@ -3,6 +3,7 @@
 Driven through the two tools' real entry points with a temp HOME and KINDLED_HOME
 (no mocked state files). The deny list always wins; ordinary files still read.
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -119,10 +120,44 @@ def test_claude_config_dir_refused_wherever_it_lives(env, monkeypatch, where):
 
 
 @pytest.mark.parametrize("persona", ["canary", "other"])
-@pytest.mark.parametrize("rel", ["bridge.json", "kindled_link/identity_ed25519.key"])
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "bridge.json",
+        "kindled_link/identity_ed25519.key",
+        pytest.param(
+            "kindled_link/identity_ed25519.copy.key",
+            marks=pytest.mark.no_base_failure(reason="a guard: the folder is refused by place on the old code too"),
+        ),
+    ],
+)
 def test_persona_secrets_refused(env, persona, rel):
     f = _plant(env["kh"] / "personas" / persona / rel)
     assert _refused(read_file(path=str(f), persona_dir=env["persona"]))
+
+
+_KEPT = "damaged_files/2026-04-25T18-30-00.123456Z/"
+
+
+@pytest.mark.parametrize("rel", ["bridge.json", "kindled_link/identity_ed25519.key", "kindled_link/other.bin", "memories.db", "voice.md"])
+def test_a_kept_aside_copy_of_a_guarded_file_is_refused(env, rel):
+    """#838 5.5: a copy kept aside leaves its guarded folder, so the whole damaged_files folder is refused by place."""
+    f = _plant(env["persona"] / (_KEPT + rel))
+    assert _refused(read_file(path=str(f), persona_dir=env["persona"]))
+    assert _refused(list_directory(path=str(f.parent), persona_dir=env["persona"]))
+
+
+def test_a_damaged_files_folder_made_after_the_first_check_is_refused_from_then_on(env):
+    target = env["persona"] / (_KEPT + "bridge.json")
+    assert not _refused(read_file(path=str(target), persona_dir=env["persona"]))  # nothing there yet: not a refusal
+    _plant(target)
+    assert _refused(read_file(path=str(target), persona_dir=env["persona"]))
+
+
+@pytest.mark.no_base_failure(reason="a guard that the new damaged_files entry does not refuse the persona's own ordinary files: true on the old code too")
+def test_the_personas_own_ordinary_files_still_read(env):
+    f = _plant(env["persona"] / "notes.txt", b"hello")
+    assert read_file(path=str(f), persona_dir=env["persona"]).get("content") == "hello"
 
 
 @pytest.mark.parametrize("rel", ["memories.db", "voice.md", "files/" + "b" * 64])
@@ -182,7 +217,8 @@ def test_process_environment_refused(env, path):
     "home/proj/.envrc.example.md",
     "home/.ssh_notes.txt",
     "home/proj/id_ed25519.pub",
-    "kindled/personas/canary/files/" + "a" * 64,  # a file the user shared in chat
+    # a file the user shared in chat: stored under the hash of its bytes (#838 step 17: a stored file whose bytes do not hash to its name is damaged)
+    "kindled/personas/canary/files/" + hashlib.sha256(b"hello").hexdigest(),
 ])
 def test_ordinary_files_still_read(env, rel):
     f = _plant(env["tmp"] / rel, b"hello")

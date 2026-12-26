@@ -353,7 +353,7 @@ def seed_last_message_from_active_conversations(
             path = persona_dir / "active_conversations" / f"{session_id}.jsonl"
             # strict + RAISE: a corrupt, truncated or non-object trailing line (a crash/OOM mid-append) must
             # raise into the fail-closed handler below, never fall back to an OLDER good turn (S63).
-            tail = read_jsonl_tail(path, 1, strict=True, recover=Recovery.RAISE)
+            tail = read_jsonl_tail(path, 1, strict=True, recover=Recovery.RAISE, persona_dir=persona_dir)
             if not tail:
                 continue
             parsed = _parse_saved_ts(tail[0].get("ts"))

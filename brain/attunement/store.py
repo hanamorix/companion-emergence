@@ -45,9 +45,9 @@ def read_current_read(persona_dir: Path) -> CurrentRead | None:
     """Return the latest current-read snapshot, or None if missing/corrupt."""
     # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is "no snapshot".
     payload = read_json(
-        _current_read_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        _current_read_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
     )
-    if payload is None:
+    if not payload:
         return None
     try:
         return from_known_fields(CurrentRead, payload)
@@ -121,7 +121,7 @@ def read_learned_patterns(persona_dir: Path) -> list[LearnedPattern]:
     by_id: dict[str, LearnedPattern] = {}
     # RAISE: this result feeds read-modify-append-supersede (evidence, contradiction, addressed), so a failed
     # read must not look like "no patterns" and then supersede the real record.
-    for row in read_jsonl(path, recover=Recovery.RAISE):
+    for row in read_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             pattern = from_known_fields(LearnedPattern, row)
         except (TypeError, ValueError):

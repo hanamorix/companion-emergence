@@ -10,7 +10,9 @@ How "the memories db" is recognised (a path variable defeats any single test, so
 1. Opens. Every `sqlite3.connect`, `sqlite3.Connection(...)` and `open_store_connection` in brain/ must
    sit in a file listed in OPENERS (with the database it opens) or in a (file, function) listed in
    READER_EXCEPTIONS, where a method is keyed as `Class.method`. An unlisted opener fails whatever path it passes. Adding a new SQLite file
-   costs one line in OPENERS.
+   costs one line in OPENERS. A raw `sqlite3.connect` / `sqlite3.Connection` can write whatever it is pointed at, so a file's
+   place in OPENERS does not cover one: outside the shared open (brain/utils/sqlite_open.py) it needs a READER_EXCEPTIONS entry
+   or a (file, function) entry in RAW_OPENS, which names a database that is not memories.db or hebbian.db (#838 spec 8.4).
 2. Write statements. Any `execute` / `executemany` / `executescript` whose SQL text starts with
    INSERT, UPDATE, DELETE, REPLACE, CREATE, DROP or ALTER (a CTE counts when one of those verbs
    appears) and names a table of the memories schema fails, in every module but store.py. The table
@@ -61,6 +63,7 @@ REPO = Path(__file__).resolve().parents[2]
 STORE = "brain/memory/store.py"
 MARKER = "memdb-single-writer reader exception"
 MARKER_WINDOW = 3  # the marker comment sits on the call line or up to this many lines above it
+SHARED_OPEN = "brain/utils/sqlite_open.py"  # the one file whose raw connects need no entry
 
 # The scanner lives in this test file, not in product code, so the tests that feed it synthetic trees (or that
 # pin facts the base commit already had) pass against the base commit by design. The tests that fail there are
@@ -73,7 +76,7 @@ _NO_BASE_FAILURE_REASON = (
 # Files that may open a SQLite connection, and which database each one opens.
 OPENERS: dict[str, str] = {
     STORE: "memories.db. THE writer: MemoryStore, plus the FTS health connection used before any store exists.",
-    "brain/utils/sqlite_open.py": "the shared open helper (#507); it opens whatever path a store hands it.",
+    SHARED_OPEN: "the shared open helper (#507); it opens whatever path a store hands it.",
     "brain/memory/hebbian.py": "hebbian.db (HebbianMatrix, through open_store_connection).",
     "brain/soul/store.py": "crystallizations.db (SoulStore, through open_store_connection).",
     "brain/kindled_link/store.py": "the kindled-link db (KindledLinkStore, through open_store_connection).",
@@ -81,7 +84,7 @@ OPENERS: dict[str, str] = {
     "brain/works/location.py": "works.db: the one-time merge of an old data/works.db into it, and that old file's retirement (#606).",
     "brain/memory/known_names.py": "known_names.db, a separate small file (read-only URIs plus its own writer).",
     "brain/initiate/resonance.py": "memory_activation_baseline.db, the resonance tick's own file.",
-    "brain/health/walker.py": "works.db integrity check only; the other databases go through their stores.",
+    "brain/bridge/db_repair.py": "the rebuildable databases (the put-back's finding open, through open_store_connection).",
 }
 
 # (file, innermost function; a method is Class.method) -> why this read of a memories.db is allowed outside the store.
@@ -97,6 +100,9 @@ READER_EXCEPTIONS: dict[tuple[str, str], str] = {
     ),
 }
 
+# (file, function) -> the database a raw connect there opens. Neither memories.db nor hebbian.db.
+RAW_OPENS: dict[tuple[str, str], str] = {}
+
 _WRITE_VERBS = ("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")
 _WRITE_VERB_RE = re.compile(r"\b(?:" + "|".join(_WRITE_VERBS) + r")\b")
 _BARE_MAINTENANCE = ("VACUUM", "REINDEX")
@@ -106,7 +112,7 @@ _BARE_MAINTENANCE = ("VACUUM", "REINDEX")
 class Finding:
     path: str
     line: int
-    rule: str  # "open", "marker", "write", "executescript"
+    rule: str  # "open", "raw", "marker", "write", "executescript"
     detail: str
 
     def __str__(self) -> str:
@@ -118,6 +124,7 @@ class ScanResult:
     findings: list[Finding] = field(default_factory=list)
     used_openers: set[str] = field(default_factory=set)
     used_readers: set[tuple[str, str]] = field(default_factory=set)
+    used_raw_opens: set[tuple[str, str]] = field(default_factory=set)
 
 
 def memories_tables() -> frozenset[str]:
@@ -328,10 +335,23 @@ class _FileScan(ast.NodeVisitor):
     def _check_open(self, node: ast.AST, what: str) -> None:
         func = self.funcs[-1] if self.funcs else "<module>"
         line = node.lineno
+        key = (self.rel, func)
         if self.rel in self.openers:
             self.result.used_openers.add(self.rel)
+            if what.startswith("sqlite3") and self.rel != SHARED_OPEN:
+                if key in RAW_OPENS:
+                    self.result.used_raw_opens.add(key)
+                else:
+                    self.result.findings.append(
+                        Finding(
+                            self.rel,
+                            line,
+                            "raw",
+                            f"{what} can write to what it opens; open it through open_store_connection, or add a RAW_OPENS "
+                            "entry if it cannot be memories.db or hebbian.db.",
+                        )
+                    )
             return
-        key = (self.rel, func)
         if key in self.readers:
             self.result.used_readers.add(key)
             if not any(line - MARKER_WINDOW <= n <= line for n in self.marker_lines):
@@ -453,6 +473,9 @@ def registry_problems(result: ScanResult) -> list[str]:
         for key in READER_EXCEPTIONS
         if key not in result.used_readers
     ]
+    problems += [
+        f"RAW_OPENS {key} has no raw SQLite open in that function any more" for key in RAW_OPENS if key not in result.used_raw_opens
+    ]
     return problems
 
 
@@ -487,7 +510,7 @@ def test_real_tree_has_no_memories_db_writer_outside_the_store(real_scan):
 def test_registry_entries_all_match_a_real_call(tmp_path, real_scan):
     assert not registry_problems(real_scan)
     # the oracle can fail: on a tree with no brain/ files every entry is reported stale
-    assert len(registry_problems(scan_tree(tmp_path))) == len(OPENERS) + len(READER_EXCEPTIONS)
+    assert len(registry_problems(scan_tree(tmp_path))) == len(OPENERS) + len(READER_EXCEPTIONS) + len(RAW_OPENS)
 
 
 @pytest.mark.no_base_failure(reason=_NO_BASE_FAILURE_REASON)
@@ -651,6 +674,11 @@ PLANTED = {
         f"        # {MARKER}\n        return sqlite3.connect(path)\n",
         "open",
     ),
+    "raw_connect_inside_a_registered_opener": (
+        STORE,
+        "import sqlite3\ndef go(p):\n    return sqlite3.connect(p)\n",
+        "raw",
+    ),
     "connect_taken_as_a_reference": (
         "brain/rogue.py",
         "import sqlite3\ndef go(p):\n    c = sqlite3.connect\n    return c(p)\n",
@@ -706,7 +734,9 @@ INNOCENT = {
     ),
     "anything_inside_the_store_module": (
         STORE,
-        "import sqlite3\ndef go(p):\n    c = sqlite3.connect(p)\n    c.executescript('CREATE TABLE IF NOT EXISTS memories (id TEXT);')\n"
+        "from brain.utils.sqlite_open import open_store_connection\n"
+        "def go(p):\n    c = open_store_connection(p, caller='x', integrity_check=False)\n"
+        "    c.executescript('CREATE TABLE IF NOT EXISTS memories (id TEXT);')\n"
         "    c.execute(\"UPDATE memories SET state='x'\")\n",
     ),
     "select_only_in_a_named_reader_exception": (

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +24,10 @@ from brain.engines.heartbeat import (
 )
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+from tests.unit.brain.memory.test_hebbian import _log_rows, _log_without_room
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _find_repo_root() -> Path:
@@ -109,10 +117,11 @@ def test_heartbeat_config_load_tolerates_unknown_fields(tmp_path: Path) -> None:
     assert c.dream_every_hours == 12.0
 
 
-def test_heartbeat_config_old_research_emotion_threshold_key_loads_and_is_not_saved_again(
+def test_heartbeat_config_old_research_emotion_threshold_key_loads_and_is_carried(
     tmp_path: Path,
 ) -> None:
-    """The research emotion setting is gone (the engine's own "high" level is the gate's); an old file holding it still loads."""
+    """The research emotion setting is gone (the engine's own "high" level is the gate's); an old file holding it still loads,
+    and a save carries it as it does any setting the app does not know (#838 3.13)."""
     path = tmp_path / "cfg.json"
     path.write_text(
         json.dumps({"research_days_since_human_min": 4.0, "research_emotion_threshold": 7.0})
@@ -122,7 +131,7 @@ def test_heartbeat_config_old_research_emotion_threshold_key_loads_and_is_not_sa
     assert not hasattr(c, "research_emotion_threshold")
     c.save(path)
     saved = json.loads(path.read_text())
-    assert "research_emotion_threshold" not in saved
+    assert saved["research_emotion_threshold"] == 7.0
     assert saved["research_days_since_human_min"] == 4.0
 
 
@@ -316,9 +325,11 @@ def test_a_damaged_time_the_links_are_faded_up_to_costs_only_itself(tmp_path: Pa
     path = tmp_path / "state.json"
     HeartbeatState.fresh(trigger="open").save(path)
     path.write_text(json.dumps({**json.loads(path.read_text()), "tick_count": 77, "last_decay_at": damaged}))
-    loaded = HeartbeatState.load(path)
+    before = datetime.now(UTC)
+    loaded = HeartbeatState.load(path, persona_dir=tmp_path)
     assert loaded is not None
-    assert (loaded.tick_count, loaded.last_decay_at) == (77, None)
+    assert loaded.tick_count == 77
+    assert loaded.last_decay_at >= before  # repaired: nothing before now is faded
 
 
 def test_heartbeat_state_save_is_atomic(tmp_path: Path) -> None:
@@ -395,11 +406,11 @@ def test_heartbeat_config_load_wrong_type_value_returns_defaults(tmp_path: Path)
     assert c.dream_every_hours == 24.0
 
 
-def test_heartbeat_state_load_missing_keys_returns_none(tmp_path: Path) -> None:
-    """State file missing required keys returns None — same graceful recovery."""
+def test_heartbeat_state_load_missing_keys_keeps_what_reads(tmp_path: Path) -> None:
+    """A state file missing keys keeps the ones it has; the others get their default (#838 3.15)."""
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"tick_count": 5}))
-    assert HeartbeatState.load(path) is None
+    assert HeartbeatState.load(path, persona_dir=tmp_path).tick_count == 5
 
 
 def test_heartbeat_state_save_rejects_naive_datetime(tmp_path: Path) -> None:
@@ -572,6 +583,79 @@ def test_hebbian_gc_prunes_weak_edges(live_engine: HeartbeatEngine) -> None:
     assert live_engine.hebbian.weight("c", "d") > 0.0
 
 
+def _links_on_disk(engine: HeartbeatEngine) -> Path:
+    """Give ``engine`` a recorded link store with one link, and take its first tick."""
+    links = engine.state_path.parent / "hebbian.db"
+    engine.hebbian = HebbianMatrix(links)
+    engine.hebbian.strengthen("c", "d", delta=0.5)
+    engine.run_tick(trigger="open")
+    return links
+
+
+def _tick_48h_late(engine: HeartbeatEngine) -> datetime:
+    """Set the saved tick 48 hours back and return it."""
+    state = HeartbeatState.load(engine.state_path)
+    assert state is not None
+    state.last_tick_at = state.last_decay_at = state.last_tick_at - timedelta(hours=48)
+    state.save(engine.state_path)
+    return state.last_tick_at
+
+
+def test_a_tick_that_ends_in_the_decay_leaves_its_span_out(
+    live_engine: HeartbeatEngine,
+) -> None:
+    links = _links_on_disk(live_engine)
+    saved_at = _tick_48h_late(live_engine)
+    live_engine.hebbian._conn.execute("PRAGMA busy_timeout = 0")
+    with closing(sqlite3.connect(links, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            live_engine.run_tick(trigger="close")
+    assert HeartbeatState.load(live_engine.state_path).last_tick_at == saved_at
+    assert live_engine.hebbian.weight("c", "d") == 0.5
+
+    live_engine.run_tick(trigger="close")
+
+    # the time was saved before the decay (#960): the span is left out, never taken twice
+    assert live_engine.hebbian.weight("c", "d") == pytest.approx(0.5, abs=1e-4)
+    assert [op for _, op, _ in _log_rows(links.parent)] == ["insert", "decay"]
+    live_engine.hebbian.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no file-size limit on Windows")
+def test_ticks_with_a_log_that_cannot_grow_take_one_span_off_each(live_engine: HeartbeatEngine, caplog) -> None:
+    links = _links_on_disk(live_engine)
+    with caplog.at_level(logging.DEBUG, logger="brain.memory.hebbian"), _log_without_room(live_engine.hebbian):
+        for tick in range(1, 5):
+            late = _tick_48h_late(live_engine)
+            live_engine.run_tick(trigger="close")
+            assert HeartbeatState.load(live_engine.state_path).last_tick_at > late
+            assert live_engine.hebbian.weight("c", "d") == pytest.approx(0.5 - 0.02 * tick, abs=1e-4)
+    assert sum("change log" in r.getMessage() for r in caplog.records if r.name == "brain.memory.hebbian") == 4
+    assert [op for _, op, _ in _log_rows(links.parent)] == ["insert"]
+    live_engine.hebbian.close()
+
+
+@pytest.mark.parametrize("damage", ["a wrong value", "torn before the value"])
+def test_a_repaired_fade_time_takes_no_span_again(live_engine: HeartbeatEngine, damage: str) -> None:
+    _links_on_disk(live_engine)
+    _tick_48h_late(live_engine)  # this file is the backup of the next save: its times are old
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_decay_at = datetime.now(UTC)  # faded up to here, by a tick that ended early
+    state.save(live_engine.state_path)
+    text = live_engine.state_path.read_text()
+    if damage == "a wrong value":
+        live_engine.state_path.write_text(json.dumps({**json.loads(text), "last_decay_at": 5}))
+    else:
+        live_engine.state_path.write_text(text[: text.index('"last_decay_at"')])
+
+    assert not live_engine.run_tick(trigger="close").initialized
+
+    assert live_engine.hebbian.weight("c", "d") == pytest.approx(0.5, abs=1e-4)
+    live_engine.hebbian.close()
+
+
 @pytest.mark.parametrize("broken", ["heartbeat memory", "state file"])
 def test_a_tick_cut_short_does_not_fade_the_same_time_again(
     live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch, broken: str
@@ -616,11 +700,11 @@ def test_a_time_that_cannot_be_saved_leaves_the_fading_for_the_next_tick(
 
     real_save, saves = HeartbeatState.save, []
 
-    def fail_once(self: HeartbeatState, path: Path) -> None:
+    def fail_once(self: HeartbeatState, path: Path, **kwargs: object) -> None:
         saves.append(path)
         if len(saves) == 1:
             raise PermissionError("locked by a virus scanner")
-        real_save(self, path)
+        real_save(self, path, **kwargs)
 
     monkeypatch.setattr(HeartbeatState, "save", fail_once)
     live_engine.run_tick(trigger="close")
@@ -803,7 +887,7 @@ def test_the_tick_after_a_clock_that_ran_ahead_counts_no_negative_time(
     assert row["elapsed_seconds"] == 0.0
 
 
-def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_loads_and_drops_it_on_save(
+def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_loads_and_carries_it(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "state.json"
@@ -819,7 +903,7 @@ def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_lo
         assert loaded is not None
         assert loaded.tick_count == 0
         loaded.save(path)
-        assert "decay_cursor" not in json.loads(path.read_text())
+        assert json.loads(path.read_text())["decay_cursor"] == cursor
 
 
 def test_dry_run_dream_eligible_returns_would_fire_reason(
@@ -1991,8 +2075,8 @@ def test_heartbeat_config_load_corrupt_file_quarantines_and_resets(tmp_path: Pat
     assert cfg.emit_memory == "conditional"
     assert anomaly is not None
     assert anomaly.kind == "json_parse_error"
-    corrupt_files = list(tmp_path.glob("heartbeat_config.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("heartbeat_config.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
 
 
 def test_heartbeat_config_load_corrupt_file_restores_from_bak(tmp_path: Path) -> None:
@@ -2023,8 +2107,7 @@ def test_heartbeat_state_load_corrupt_file_quarantines_and_resets(tmp_path: Path
     assert state is None
     assert anomaly is not None
     assert anomaly.kind == "json_parse_error"
-    corrupt_files = list(tmp_path.glob("heartbeat_state.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    assert not list(tmp_path.glob("heartbeat_state.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()  # as above
 
     public = tmp_path / "public" / "heartbeat_state.json"
     public.parent.mkdir()
@@ -2111,12 +2194,11 @@ def test_heartbeat_corrupt_state_file_self_heals_and_records(tmp_path: Path) -> 
         anomaly_kinds = [a.kind for a in result.anomalies]
         assert "json_parse_error" in anomaly_kinds
 
-        # Audit log entry also has the anomaly
-        log_lines = engine.heartbeat_log_path.read_text().strip().splitlines()
-        entry = json.loads(log_lines[-1])
-        assert "anomalies" in entry
-        assert len(entry["anomalies"]) >= 1
-        assert entry["anomalies"][0]["kind"] == "json_parse_error"
+        # The alarm log has the repair once: the read's own row, and the tick's row leaves it out (B5Q3)
+        entries = [json.loads(line) for line in engine.heartbeat_log_path.read_text().strip().splitlines()]
+        rowed = [a["kind"] for entry in entries for a in entry["anomalies"]]
+        assert rowed == ["json_parse_error"]
+        assert entries[-1]["anomalies"] == []
     finally:
         store.close()
         hebbian.close()
@@ -2275,11 +2357,10 @@ def test_heartbeat_growth_anomaly_surfaces_in_audit_log(tmp_path: Path) -> None:
         assert len(vocab_anomalies) >= 1
         assert vocab_anomalies[0].action == "reset_to_default"
 
-        # Audit log also has it.
+        # The alarm log has it once: the read's own row, and the tick's row leaves it out (B5Q3).
         log_lines = (persona_dir / "heartbeats.log.jsonl").read_text().strip().splitlines()
-        last_entry = json.loads(log_lines[-1])
-        files_in_audit = {a["file"] for a in last_entry["anomalies"]}
-        assert "emotion_vocabulary.json" in files_in_audit
+        rowed = [a["file"] for line in log_lines for a in json.loads(line)["anomalies"]]
+        assert rowed == ["emotion_vocabulary.json"]
     finally:
         store.close()
         hebbian.close()
@@ -2967,3 +3048,92 @@ def test_the_reflex_daemon_state_entry_takes_its_peak_from_the_faded_values(tmp_
     finally:
         heartbeat.store.close()
         heartbeat.hebbian.close()
+
+
+@pytest.mark.parametrize("fault", ["denied", "folder"])
+def test_the_tick_goes_on_when_user_preferences_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deny, fault: str
+) -> None:
+    """#838 B60: the tick runs as if the file were not there; heartbeat_config.json and persona_config.json still stop."""
+    from brain.bridge.model_tier import TIER_BACKGROUND_CLASSIFIER
+    from brain.memory.pending import PendingQueue
+    from brain.persona_config import PersonaConfig
+
+    persona = tmp_path / "bob"
+    persona.mkdir()
+    prefs = persona / "user_preferences.json"
+    if fault == "folder":
+        prefs.mkdir()
+    else:
+        prefs.write_text('{"dream_every_hours": 1000}')
+        deny(prefs.name)
+    # No classifier provider: the real gate takes every queued memory in.
+    monkeypatch.setattr(
+        "brain.engines.heartbeat.build_tier_provider",
+        lambda persona_dir, tier: None if tier == TIER_BACKGROUND_CLASSIFIER else FakeProvider(),
+    )
+    config = persona / "heartbeat_config.json"
+    state_path = persona / "heartbeat_state.json"
+
+    def a_day_later(dream_every_hours: float) -> datetime:
+        HeartbeatConfig(dream_every_hours=dream_every_hours, reflex_enabled=False, research_enabled=False).save(config)
+        state = HeartbeatState.fresh("manual")
+        state.last_tick_at = state.last_dream_at = datetime.now(UTC) - timedelta(hours=30)
+        state.save(state_path)
+        return state.last_tick_at
+
+    queued = Memory.create_new(content="Bob planted a pear tree", memory_type="conversation", domain="us", emotions={})
+    PendingQueue(persona).enqueue(queued, source="test")
+    store = MemoryStore(persona / "memories.db")
+    hebbian = HebbianMatrix(":memory:")
+    try:
+        hebbian.strengthen("a", "b", 0.5)
+        engine = HeartbeatEngine(
+            store=store,
+            hebbian=hebbian,
+            provider=FakeProvider(),
+            state_path=state_path,
+            config_path=config,
+            dream_log_path=persona / "dreams.log.jsonl",
+            heartbeat_log_path=persona / "heartbeats.log.jsonl",
+            persona_name="Bob",
+            persona_system_prompt="You are Bob.",
+        )
+        before = a_day_later(24.0)
+
+        result = engine.run_tick(trigger="manual")
+
+        assert store.get(queued.id) is not None
+        assert hebbian.weight("a", "b") < 0.5
+        saved = HeartbeatState.load(state_path)
+        assert saved.tick_count == 1 and saved.last_tick_at > before
+        assert result.dream_gated_reason != "not_due"  # 24 hours, the config's value: the user's 1000 is not in use
+        assert prefs.is_dir() if fault == "folder" else prefs.read_bytes() == b'{"dream_every_hours": 1000}'
+
+        a_day_later(1000.0)
+        assert engine.run_tick(trigger="manual").dream_gated_reason == "not_due"  # the config's value again
+        rows = [
+            row
+            for line in (persona / "heartbeats.log.jsonl").read_text().splitlines()
+            for row in json.loads(line).get("anomalies", [])
+            if row["file"] == prefs.name
+        ]
+        assert [row["kind"] for row in rows] == ["io_fault"]  # one row for two faulted reads
+
+        deny.clear()
+        if fault == "folder":
+            prefs.rmdir()
+            prefs.write_text('{"dream_every_hours": 1000}')
+        a_day_later(24.0)
+        assert engine.run_tick(trigger="manual").dream_gated_reason == "not_due"  # the user's value counts again
+
+        deny(config.name)
+        with pytest.raises(OSError):
+            engine.run_tick(trigger="manual")
+        (persona / "persona_config.json").write_text("{}")
+        deny("persona_config.json")
+        with pytest.raises(OSError):
+            PersonaConfig.load(persona / "persona_config.json", persona_dir=persona)
+    finally:
+        store.close()
+        hebbian.close()

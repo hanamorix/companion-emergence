@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from brain import tunables
-from brain.health.json_io import read_json, write_json
+from brain import dev_constants, tunables
+from brain.health.entries import Members, Parts
+from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.ingest.extract import format_transcript, format_turn_line
 from brain.utils.file_lock import file_lock
 from brain.utils.log_throttle import warn_throttled
@@ -233,7 +234,7 @@ def load_user_name(persona_dir: Path) -> str | None:
     try:
         from brain.persona_config import PersonaConfig
 
-        return PersonaConfig.load(persona_dir / "persona_config.json").user_name
+        return PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_name
     except Exception:  # noqa: BLE001
         return None
 
@@ -243,7 +244,7 @@ def load_user_pronouns(persona_dir: Path) -> dict | None:
     try:
         from brain.persona_config import PersonaConfig
 
-        return PersonaConfig.load(persona_dir / "persona_config.json").user_pronouns
+        return PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_pronouns
     except Exception:  # noqa: BLE001
         return None
 
@@ -274,37 +275,57 @@ def load_emotion_vocab() -> str:
 CHUNKED_SINCE_FILE = "extraction_chunked_since.json"
 
 
-def _chunked_since_entries(path: Path) -> dict[str, str] | None:
-    """The raw ``{"sessions": {sid: iso}}`` map, or None when the file is missing or damaged."""
-    data = read_json(path, default=lambda: None, expect=dict) if path.is_file() else None
-    sessions = data.get("sessions") if isinstance(data, dict) else None
-    return sessions if isinstance(sessions, dict) else None
+def _check_marker(value: object) -> None:
+    if lenient_utc(value) is None:
+        raise ValueError(f"not a time: {value!r}")
+
+
+# One entry per session (#838 3.13, 3.16): a damaged marker costs only its own session.
+_CHUNKED_SINCE_ENTRIES = Parts({"sessions": Members(_check_marker)})
+
+
+def _chunked_since(path: Path, dry_reads: DryRunReads | None = None, *, persona_dir: Path | None = None) -> dict:
+    """The file, ``{"sessions": {sid: iso}}``; no sessions when it is missing. A damaged file is repaired entry by entry;
+    ``dry_reads`` (a dry run's collector) makes the read write nothing and records a damaged file. One that cannot be read
+    raises ``OSError``: nothing is saved over it and no backfill is planned without its marks (#838 B72)."""
+    if not path.is_file():
+        return {"sessions": {}}
+    return read_json(
+        path,
+        default=lambda: {"sessions": {}},
+        recover=Recovery.CONTENT,
+        entries=_CHUNKED_SINCE_ENTRIES,
+        dry_reads=dry_reads,
+        persona_dir=persona_dir,
+    )
 
 
 def mark_chunked_extraction(persona_dir: Path, session_id: str, first_row: datetime | None) -> None:
     """Record, once per session, where chunked extraction began in it: ``first_row``, the ts of the first row the session's
     first chunked pass extracts (the start of the span after its cursor; now when no row has a parseable ts). A no-op once the
-    session has a readable entry. A damaged file or entry is written again (it would otherwise read as "no marker" for good).
+    session has a readable entry.
     The read-modify-write holds ``file_lock(<marker>)`` (passes of different sessions can run at once) and the write is atomic.
     Best-effort: a failed write is logged and the next pass tries again."""
     path = persona_dir / CHUNKED_SINCE_FILE
-    entries = _chunked_since_entries(path)
-    if entries is not None and lenient_utc(entries.get(session_id)) is not None:
-        return
     since = (first_row or datetime.now(UTC)).isoformat()
     try:
+        if lenient_utc(_chunked_since(path, persona_dir=persona_dir)["sessions"].get(session_id)) is not None:
+            return
         with file_lock(path):
-            entries = _chunked_since_entries(path) or {}
-            if lenient_utc(entries.get(session_id)) is not None:
+            data = _chunked_since(path, persona_dir=persona_dir)
+            if lenient_utc(data["sessions"].get(session_id)) is not None:
                 return
-            entries[session_id] = since
-            write_json(path, {"sessions": entries})
+            data["sessions"][session_id] = since
+            # The shared backup chain (#838 spec 7.2). [#838 E4] A restore returns the marker file as it was before its last
+            # write: the newest session's marker is dropped and the next chunked pass records it again with a LATER first-row
+            # time, so rows between the two are planned for extraction again (whether that duplicates a memory is unchecked).
+            write_json(path, data, backups=dev_constants.BACKUP_COPIES, persona_dir=persona_dir)
     except OSError:
         logger.warning("could not record where chunked extraction began (%s); retrying on the next pass", path, exc_info=True)
 
 
-def chunked_extraction_since(persona_dir: Path) -> dict[str, datetime]:
-    """Each session's marker time (sessions with an unreadable entry, or all of them when the file is missing or damaged, are
-    absent). Read-only: writes nothing, takes no lock."""
-    entries = _chunked_since_entries(persona_dir / CHUNKED_SINCE_FILE) or {}
+def chunked_extraction_since(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> dict[str, datetime]:
+    """Each session's marker time (all are absent when the file is missing). Takes no lock; a damaged file is repaired as it
+    is read, except in a dry run (``dry_reads``); one that cannot be read raises (see ``_chunked_since``)."""
+    entries = _chunked_since(persona_dir / CHUNKED_SINCE_FILE, dry_reads, persona_dir=persona_dir)["sessions"]
     return {sid: ts for sid, raw in entries.items() if isinstance(sid, str) and (ts := lenient_utc(raw)) is not None}

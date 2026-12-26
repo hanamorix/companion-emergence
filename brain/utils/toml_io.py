@@ -17,6 +17,8 @@ Surface:
 * :class:`TomlDocument`: the text of a file as lines. It edits a SINGLE-LINE ``key = value`` entry in place (only the value
   text changes; a trailing ``# comment``, every other line, the BOM and the file's own line endings stay byte for byte),
   inserts a new entry before the first ``[table]`` header, and reads or replaces the comment lines directly above an entry.
+* ``read_lines(raw, registry, copy_names)`` and ``repair_toml(raw, copy, registry, comments, usable)``: a settings file that
+  does not parse, read line by line, and turned into one that does with the damaged settings taken from a copy (#838 10.1).
 
 Reader: the stdlib ``tomllib`` only. Writer: stdlib only; the flat ``key = value`` plus comments shape needs no TOML
 library, and a third-party one would be an extra install on every platform. ``tomllib`` is imported here and nowhere else.
@@ -33,6 +35,7 @@ import os
 import re
 import threading
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -150,7 +153,8 @@ def _decode(raw: bytes, path: Path | None) -> str:
         raise TomlFileError(path, "damaged", "not valid UTF-8", line, col) from exc
 
 
-def _result_from_raw(raw: bytes, path: Path) -> TomlRead:
+def result_from_bytes(raw: bytes, path: Path) -> TomlRead:
+    """:func:`read_toml_result` of bytes already read from ``path`` (which only names the file in the result)."""
     body = raw[len(_BOM) :] if raw.startswith(_BOM) else raw
     if body == b"":
         return TomlRead("empty", {}, raw, path=path)
@@ -170,8 +174,12 @@ def read_toml_result(path: Path | str) -> TomlRead:
     except FileNotFoundError:
         return TomlRead("missing", {}, kind="missing", reason="no such file", path=path)
     except OSError as exc:
+        # imported here: this module loads before the notice's own imports can
+        from brain.health import question_notice
+
+        question_notice.note(path)
         return TomlRead("io", {}, kind="io", reason=_clean_reason(str(exc)), path=path)
-    return _result_from_raw(raw, path)
+    return result_from_bytes(raw, path)
 
 
 def read_toml(path: Path | str) -> dict[str, Any]:
@@ -302,7 +310,7 @@ def same_value(a: Any, b: Any) -> bool:
 # --------------------------------------------------------------------------------------------------
 
 
-def _write_target(path: Path) -> Path:
+def write_target(path: Path) -> Path:
     """Where a write to ``path`` really lands: a symbolic link to an existing file (a dotfile manager's) is written THROUGH, so
     the link survives; anything else, including a dangling link, is the path itself."""
     try:
@@ -322,7 +330,7 @@ def write_toml_text(path: Path | str, data: bytes, *, fsync: bool = True) -> Non
     save), so a reader sees the old file or the new one whole, never a torn one. A symbolic link to an existing file is
     written through (the link stays a link; the temp file is made beside the target).
     """
-    path = _write_target(Path(path))
+    path = write_target(Path(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     save_bytes_atomic(path, data, fsync=fsync)
 
@@ -473,6 +481,21 @@ def _chain(parsed: dict[str, Any]) -> tuple[str, ...]:
     return tuple(path)
 
 
+def _split_lines(text: str) -> list[tuple[str, str]]:
+    """``[(line, its line end)]``: "\\n", "\\r\\n", or "" for a last line with no final newline."""
+    pieces = text.split("\n")
+    lines: list[tuple[str, str]] = []
+    for k, piece in enumerate(pieces):
+        if k == len(pieces) - 1:
+            if piece:
+                lines.append((piece, ""))
+        elif piece.endswith("\r"):
+            lines.append((piece[:-1], "\r\n"))
+        else:
+            lines.append((piece, "\n"))
+    return lines
+
+
 @dataclass
 class _Line:
     content: str
@@ -514,18 +537,14 @@ class TomlDocument:
         """Parse ``raw`` (raises :class:`TomlFileError`, ``damaged``, with the failing line) and keep it as lines."""
         text = _decode(raw, path)
         parse_toml(text, path=path)
-        pieces = text.split("\n")
-        eol = "\r\n" if len(pieces) > 1 and pieces[0].endswith("\r") else "\n"
-        lines: list[_Line] = []
-        for k, piece in enumerate(pieces):
-            if k == len(pieces) - 1:
-                if piece:
-                    lines.append(_Line(piece, ""))
-            elif piece.endswith("\r"):
-                lines.append(_Line(piece[:-1], "\r\n"))
-            else:
-                lines.append(_Line(piece, "\n"))
+        lines = [_Line(content, term) for content, term in _split_lines(text)]
+        eol = "\r\n" if lines and lines[0].term == "\r\n" else "\n"
         return cls(lines, raw.startswith(_BOM), eol, path)
+
+    def use_common_line_end(self) -> None:
+        """Give lines added from now on the ending most lines have, not the first line's."""
+        ends = [ln.term for ln in self._lines if ln.term]
+        self._eol = "\r\n" if 2 * ends.count("\r\n") > len(ends) else "\n"
 
     # -- output -------------------------------------------------------------------------------------------
     def text(self) -> str:
@@ -690,3 +709,358 @@ class TomlDocument:
         self._lines[start:end] = new
         self._changed()
         return True
+
+
+# --------------------------------------------------------------------------------------------------
+# A settings file that does not parse (#838 10.1): what still reads, and the repair a yes runs
+# --------------------------------------------------------------------------------------------------
+# "registry" is the app's own setting names with their defaults. A line in "the app's own form" is a registered full name in
+# quotes; it always counts.
+
+_DAMAGED_CHARS = re.compile("[\x00-\x08\x0a-\x1f\x7f\udc80-\udcff]+")  # no TOML line holds these; \udcxx: a byte not UTF-8
+_WHITE = " \t"  # TOML's white space; str.strip() would also drop damaged control characters
+_LINE_ERRORS = (TomlFileError, _UnscannableError, ValueError, RecursionError)
+
+
+def _clean(s: str) -> str:
+    """``s`` fit to stand in a comment: a damaged character among the leading spaces goes, any other becomes one mark."""
+    lead = len(s) - len(s.lstrip())
+    return _DAMAGED_CHARS.sub("", s[:lead]) + _DAMAGED_CHARS.sub("\ufffd", s.lstrip())
+
+
+def _tidy(s: str) -> str:
+    """Damage inside a comment costs that line's setting nothing."""
+    cpos = _lex_line(s, 0, None)[2]
+    return s if cpos is None else s[:cpos] + _clean(s[cpos:])
+
+
+def _hurt(s: str) -> bool:
+    return bool(_DAMAGED_CHARS.search(s.strip(_WHITE)))
+
+
+def _leaves(data: dict[str, Any], prefix: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
+    """{key path: value}; an empty table is a value."""
+    out: dict[tuple[str, ...], Any] = {}
+    for k, v in data.items():
+        if isinstance(v, dict) and v:
+            out.update(_leaves(v, (*prefix, k)))
+        else:
+            out[(*prefix, k)] = v
+    return out
+
+
+def _statement(text: str) -> dict[tuple[str, ...], Any] | None:
+    """:func:`_leaves` of whole ``key = value`` lines, else None."""
+    if _DAMAGED_CHARS.search(text.replace("\n", "")):
+        return None
+    try:
+        found = _leaves(parse_toml(text))
+    except _LINE_ERRORS:
+        return None
+    return found if found and not any(isinstance(v, dict) for v in found.values()) else None
+
+
+def _damaged_key(s: str) -> tuple[tuple[str, ...], int] | None:
+    """``(key path, index of "=")`` when the name of a damaged line still reads."""
+    try:
+        eq = _split_key(s)
+        if _DAMAGED_CHARS.search(s[:eq]):
+            return None
+        return _chain(parse_toml(s[:eq] + " = 0")), eq
+    except _LINE_ERRORS:
+        return None
+
+
+def _app_form(s: str, registry: dict[str, Any]) -> bool:
+    found = _statement(_tidy(s))
+    return bool(
+        s.lstrip(_WHITE).startswith('"') and found and len(found) == 1 and len(next(iter(found))) == 1
+        and next(iter(found))[0] in registry
+    )
+
+
+def _array_block(texts: list[str], i: int) -> int | None:
+    """The line after the undamaged ``[[name]]`` block that starts at ``texts[i]``, or None when it does not read."""
+    for k in range(i + 1, len(texts) + 1):
+        if k < len(texts) and not texts[k].lstrip(_WHITE).startswith("["):
+            continue
+        block = "\n".join(texts[i:k])
+        if _DAMAGED_CHARS.search(block.replace("\n", "")):
+            return None
+        try:
+            parse_toml(block)
+        except TomlFileError:
+            continue
+        return k
+    return None
+
+
+def _empty_table_name(s: str) -> str | None:
+    """The name of a whole, undamaged ``name = {}`` line."""
+    if _hurt(s):
+        return None
+    try:
+        found = _leaves(parse_toml(s))
+    except _LINE_ERRORS:
+        return None
+    return ".".join(next(iter(found))) if list(found.values()) == [{}] else None
+
+
+def _read_damaged(raw: bytes, registry: dict[str, Any], copy_names: set[str]):
+    """The file line by line: ``(bom, lines, items, array blocks)``. An item is ``[kind, first line, last line, x]``:
+
+    ``keep``     stays as it is (blank, comment, header)
+    ``good``     x = {key path: value}, in use
+    ``moved``    x = the same, a line in the app's own form below a header where nothing else counts
+    ``named``    x = (key path, index of "="), damaged, its name still reads
+    ``lost``     damaged, its name does not
+    ``unused``   reads, but can no longer be tied to its name or section
+
+    After any damaged line, and until the next header that reads, a name counts only when the app or the copy knows it at that
+    place, and a short name only when no other section has the same one: the damage may have taken a header with it.
+    """
+    bom = raw.startswith(_BOM)
+    lines = _split_lines((raw[len(_BOM) :] if bom else raw).decode("utf-8", "surrogateescape"))  # the file may not be UTF-8
+    texts = [s for s, _ in lines]
+    known = set(registry) | copy_names
+    items: list[list[Any]] = []
+    blocks: list[str] = []
+    prefix: tuple[str, ...] | None = ()
+    wary = False
+    i = 0
+
+    def counts(path: tuple[str, ...]) -> bool:
+        name, short = ".".join((prefix or ()) + path), "." + ".".join(path)
+        return name in known and not any(other != name and other.endswith(short) for other in known)
+
+    while i < len(texts):
+        s = texts[i]
+        code = s.strip(_WHITE)
+        if not code or code.startswith("#"):
+            items.append(["keep", i, i, None])
+            wary |= _hurt(s)
+            i += 1
+            continue
+        if code.startswith("["):
+            end = _array_block(texts, i) if code.startswith("[[") else None
+            if end is not None:  # kept whole: what stands in it is not an app setting
+                items.append(["keep", i, end - 1, None])
+                blocks.append("\n".join(texts[i:end]))
+                prefix, i = None, end
+                continue
+            t = _tidy(s)
+            try:
+                header = None if _DAMAGED_CHARS.search(t) or code.startswith("[[") else _chain(parse_toml(t))
+            except _LINE_ERRORS:
+                header = None
+            items.append(["keep" if header is not None else "lost", i, i, None])
+            wary = header is None or _hurt(s)
+            # no header has read yet: a damaged one becomes a comment and what follows is still above the first one
+            prefix = header if header is not None or prefix != () else ()
+            i += 1
+            continue
+        empty = _empty_table_name(s)
+        if empty is not None and empty not in registry:
+            items.append(["keep", i, i, None])
+            i += 1
+            continue
+        found = _statement(_tidy(s))
+        last = i
+        whole = False  # one damaged entry over several lines
+        if found is None:
+            depth, ml, _ = _lex_line(s, 0, None)
+            joined, k = _tidy(s), i
+            while (depth > 0 or ml) and k + 1 < len(texts):
+                k += 1
+                joined += "\n" + texts[k]
+                depth, ml, _ = _lex_line(texts[k], depth, ml)
+            if k > i and depth <= 0 and ml is None:
+                found = _statement(joined)
+                if found:
+                    last = k
+                elif _statement("\n".join(_clean(x) for x in joined.split("\n"))) and not any(
+                    _app_form(texts[x], registry) for x in range(i + 1, k + 1)
+                ):
+                    whole, end = True, k  # a bad byte inside a closed list or text
+        key = _damaged_key(s)
+        if found and key and ".".join((prefix or ()) + key[0]) in registry and any(len(q) > len(key[0]) for q in found):
+            found = None  # a setting that became a table is a wrong value
+        if found is None:
+            ok = key is not None and prefix is not None and (not wary or counts(key[0]))
+            last = end if whole and ok else i
+            items.append(["named" if ok else "lost", i, last, (prefix + key[0], key[1]) if ok else None])
+            wary = True
+            opened = not (whole and ok) and _lex_line(s, 0, None)[1] is not None
+            i = last + 1
+            while opened and i < len(texts) and not _app_form(texts[i], registry):
+                stripped = texts[i].strip(_WHITE)
+                items.append(["keep" if not stripped or stripped.startswith("#") else "unused", i, i, None])
+                i += 1
+            continue
+        if prefix is not None and (not wary or all(counts(q) for q in found)):
+            items.append(["good", i, last, {prefix + q: v for q, v in found.items()}])
+        elif _app_form(s, registry) and prefix != ():
+            # Known and accepted: an app-form line under a [section] of the user's, not in force until then, counts once
+            # that section can no longer be told. The repair names it.
+            items.append(["moved", i, last, found])
+        else:
+            items.append(["unused", i, last, None])
+        wary |= any(_hurt(texts[x]) for x in range(i, last + 1))
+        i = last + 1
+    return bom, lines, items, blocks
+
+
+def _merge(items: list[list[Any]]) -> tuple[dict[str, Any], set[tuple[str, ...]]]:
+    """``(the settings that read, the key paths given twice with different values)``."""
+    seen: dict[tuple[str, ...], Any] = {}
+    twice: set[tuple[str, ...]] = set()
+    for kind, _first, _last, found in items:
+        if kind in ("good", "moved"):
+            for path, value in found.items():
+                if path in seen and not same_value(seen[path], value):
+                    twice.add(path)
+                seen.setdefault(path, value)
+    values: dict[str, Any] = {}
+    for path, value in sorted(seen.items(), key=lambda kv: -len(kv[0])):  # the shallowest spelling wins, as flatten_toml
+        if path not in twice:
+            values[".".join(path)] = value
+    return values, twice
+
+
+def read_lines(raw: bytes, registry: dict[str, Any], copy_names: set[str]) -> dict[str, Any]:
+    """The settings of a text that does not parse that can still be read, as dotted keys."""
+    return _merge(_read_damaged(raw, registry, copy_names)[2])[0]
+
+
+def repair_toml(
+    raw: bytes,
+    copy: bytes,
+    registry: dict[str, Any],
+    comments: Callable[[str, TomlDocument | None], list[str]],
+    usable: Callable[[str, Any], bool],
+) -> tuple[bytes | None, dict[str, Any]]:
+    """``raw``, a settings text that does not parse, turned into one that does: ``(new bytes or None, report)``.
+
+    Only the damaged settings change, found in ``copy`` (which parses) by name, never by line: a value is replaced where it
+    stands, a line that cannot be used becomes a comment, and a setting the file no longer shows is put in above the first
+    header. ``comments(name, copy document or None)`` are the lines over a setting put in; ``usable(name, value)`` says whether
+    the copy's value fits. The report: ``from_copy`` and ``default`` ({name: value}), ``left_out`` (no value to give),
+    ``commented`` (line numbers), ``moved`` and ``took_over`` (names), ``whole`` (nothing read: the copy as it is) and
+    ``refused`` (why nothing may be written, then the bytes are None).
+    """
+    report: dict[str, Any] = {
+        "from_copy": {}, "default": {}, "left_out": [], "commented": [], "moved": [], "took_over": [], "whole": False,
+        "refused": None,
+    }
+    cdoc = TomlDocument.from_bytes(copy)
+    cp = cdoc.values()
+    bom, lines, items, blocks = _read_damaged(raw, registry, set(cp))
+    values, twice = _merge(items)
+    if not values:
+        report.update(whole=True, from_copy=dict(cp))
+        return copy, report
+    try:
+        blocked = flatten_toml(parse_toml("\n".join(blocks)))
+    except TomlFileError as exc:
+        report["refused"] = str(exc)
+        return None, report
+    names = set(values)
+    want = {**blocked, **values}
+    named = {".".join(x[0]) for kind, _i, _j, x in items if kind == "named"} | {".".join(p) for p in twice}
+
+    def fill(name: str) -> tuple[Any, str] | None:
+        """The value a damaged or missing setting gets."""
+        if name in cp and usable(name, cp[name]):
+            value, source = cp[name], "from_copy"
+        elif name in registry:
+            value, source = registry[name], "default"
+        else:
+            return None
+        try:
+            dumps_value(value)
+        except TomlFileError:
+            return None
+        return value, source
+
+    absent = [n for n in [*cp, *sorted(set(registry) - set(cp))] if n not in names | named | set(blocked)]
+    done: set[str] = set()
+    shown: set[tuple[str, ...]] = set()
+    top: list[tuple[str, Any]] = []
+    out: dict[int, list[tuple[str, str]]] = {}
+    ends: dict[int, int] = {}
+
+    def comment_out(i: int, j: int) -> list[tuple[str, str]]:
+        report["commented"] += [k + 1 for k in range(i, j + 1) if lines[k][0].strip(_WHITE)]
+        return [
+            ("# " + _clean(s) if s.strip(_WHITE) and not s.lstrip(_WHITE).startswith("#") else _clean(s), term)
+            for s, term in lines[i : j + 1]
+        ]
+
+    for kind, i, j, x in items:
+        ends[i] = j
+        if kind == "keep":
+            new = [(_clean(s), term) for s, term in lines[i : j + 1]]
+        elif kind in ("lost", "unused"):
+            new = comment_out(i, j)
+        elif kind == "moved":
+            ((path, value),) = x.items()
+            new = comment_out(i, j)
+            report["moved"].append(".".join(path))
+            if path not in twice and path not in shown:
+                top.append((path[0], value))
+                shown.add(path)
+        elif kind == "named" or any(p in twice for p in x):
+            path = x[0] if kind == "named" else next(p for p in x if p in twice)
+            name = ".".join(path)
+            got = fill(name)
+            eq = x[1] if kind == "named" else (_damaged_key(lines[i][0]) or (path, None))[1]
+            if name in done or name in names or got is None or eq is None:
+                new = comment_out(i, j)
+                if name not in done and name not in names and name not in report["left_out"]:
+                    report["left_out"].append(name)
+            else:
+                s = lines[i][0]
+                cpos = _lex_line(s, 0, None)[2]
+                tail = ""
+                if cpos is not None and cpos > eq:  # a comment behind the value that still reads stays
+                    tail = _DAMAGED_CHARS.sub("", s[len(s[:cpos].rstrip()) : cpos]) + _clean(s[cpos:])
+                new = [(s[:eq] + "= " + dumps_value(got[0]) + tail, lines[j][1])]
+                want[name], report[got[1]][name] = got[0], got[0]
+                done.add(name)
+        elif any(p in shown for p in x):
+            new = comment_out(i, j)  # the same setting with the same value again
+        else:
+            shown.update(x)
+            new = [(_clean(s), term) for s, term in lines[i : j + 1]]
+        out[i] = new
+    # An empty line behind lines that became comments, or a leftover "# default:" line would stand over the next setting.
+    made = set(report["commented"])  # 1-based, so "e + 1 in made" is the line e, the last of its item
+    seq: list[tuple[str, str]] = []
+    for i in sorted(out):
+        seq += out[i]
+        e = ends[i]
+        if e + 1 in made and e + 1 < len(lines) and lines[e + 1][0].strip(_WHITE) and e + 2 not in made:
+            seq.append(("", out[i][-1][1] or "\n"))
+    text = "".join(s + term for s, term in seq)
+    try:
+        doc = TomlDocument.from_bytes((_BOM if bom else b"") + text.encode("utf-8"))
+        doc.use_common_line_end()
+        for name, value in top:
+            want[name] = value
+            doc.insert(name, value, comments(name, None))
+        for name in absent:
+            got = None if name in done or name in want else fill(name)
+            if got is not None:
+                doc.insert(name, got[0], comments(name, cdoc if got[1] == "from_copy" else None))
+                want[name], report[got[1]][name] = got[0], got[0]
+            elif name in cp and name not in done and name not in want:
+                report["left_out"].append(name)
+    except (TomlFileError, UnicodeEncodeError, RecursionError) as exc:  # a header too deep to walk
+        report["refused"] = str(exc)
+        return None, report
+    if any(kind == "lost" for kind, *_ in items):  # a setting written two ways: the other spelling is now in force
+        report["took_over"] = sorted(n for n in names if cdoc.state(n) == "ambiguous" and doc.state(n) != "ambiguous")
+    if not doc.verify(want):
+        report["refused"] = "the repaired text did not read back correctly"
+        return None, report
+    return doc.to_bytes(), report

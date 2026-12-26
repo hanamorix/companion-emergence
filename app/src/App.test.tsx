@@ -155,6 +155,7 @@ vi.mock("./hooks/useRestartBridge", async (importOriginal) => {
 });
 
 // ── Import App after all mocks are in place ───────────────────────────────────
+import { invoke } from "@tauri-apps/api/core";
 import App from "./App";
 import { NOTICE_ROLLED_BACK } from "./brainRecovery";
 
@@ -349,7 +350,7 @@ describe("App tunables notice (#462)", () => {
   afterEach(cleanup);
 
   const cases: Array<[TunablesNotice, RegExp]> = [
-    [{ kind: "unreadable", line: 7, column: 12, reason: "Invalid statement" }, /tunables\.toml could not be read at line 7, column 12 \(Invalid statement\)/],
+    [{ kind: "unreadable", line: 7, column: 12, reason: "Invalid statement" }, /tunables\.toml\) has a problem at line 7, column 12 \(Invalid statement\)/],
     [{ kind: "unreadable", line: null, column: null, reason: null }, /Fix the file to use your settings again/],
   ];
 
@@ -516,7 +517,7 @@ describe("App rebuild notice (HRF)", () => {
     const rebuild = await screen.findByTestId("rebuild-notice");
     const tun = screen.getByTestId("tunables-notice");
     expect(tun).toHaveAttribute("role", "status");
-    expect(tun).toHaveTextContent(/tunables\.toml could not be read at line 7, column 12 \(Invalid statement\)/);
+    expect(tun).toHaveTextContent(/tunables\.toml\) has a problem at line 7, column 12 \(Invalid statement\)/);
     expect(tun.compareDocumentPosition(rebuild) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
@@ -544,6 +545,57 @@ describe("App rebuild notice (HRF)", () => {
 
     const el = await screen.findByTestId("rebuild-notice");
     expect(within(el).queryAllByRole("button")).toHaveLength(0);
+  });
+});
+
+describe("App database repair notice (#838)", () => {
+  let noted = true;
+
+  beforeEach(() => {
+    noted = true;
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === "read_damage_note" && noted ? { damage: { databases: ["memories.db"] }, ask: [], info: [] } : undefined,
+    );
+    readAppConfig.mockReset().mockResolvedValue(baseConfig("nell"));
+    writeAppConfig.mockReset().mockResolvedValue(undefined);
+    listPersonas.mockReset();
+    ensureBridgeCurrent.mockReset().mockResolvedValue("ok");
+    setAlwaysOnTop.mockReset().mockResolvedValue(undefined);
+    brainLoginStatus.mockReset().mockResolvedValue({ authorized: true });
+    fetchPersonaState.mockReset().mockRejectedValue(new Error("bridge down"));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.mocked(invoke).mockImplementation(async () => undefined);
+  });
+
+  it.each([
+    ["the launch screen", () => new Promise<undefined>(() => undefined), "damage-notice"],
+    ["the main screen", async () => undefined, "chat-panel"],
+  ])("shows on %s while the note exists, and goes with it", async (_name, start, screenMark) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ensureBridgeRunning.mockReset().mockImplementation(start);
+    render(<App />);
+    await screen.findByTestId(screenMark); // the launch screen has a notice of its own: be on the screen under test
+    expect(await screen.findByTestId("damage-notice")).toHaveTextContent("memories.db");
+
+    noted = false;
+    await vi.advanceTimersByTimeAsync(6000);
+    await waitFor(() => expect(screen.queryByTestId("damage-notice")).toBeNull());
+  });
+
+  it("asks on the launch-failed screen, and a yes is followed by a Retry", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === "read_damage_note" ? { damage: null, ask: ["persona_config.json"], info: [] } : undefined,
+    );
+    ensureBridgeRunning.mockReset().mockRejectedValue(new Error("supervisor start failed (exit 1): cannot read"));
+    brainOverlayStatus.mockResolvedValue({ active_commit: null, confirmed: true, undo: "revert" });
+    render(<App />);
+    await screen.findByText(/Brain startup needs attention/);
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(ensureBridgeRunning).toHaveBeenCalledTimes(2));
   });
 });
 

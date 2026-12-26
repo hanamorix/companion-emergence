@@ -2,7 +2,7 @@
 
 `emotion_vocabulary.json` is changed by this module and by nothing else: adding a name, changing an entry's fields, merging two
 entries that tidy to the same name, and removing an entry are `add`, `replace_fields`, `merge` and `remove`. The repair of a damaged
-file (`repair`, which `read`'s HEAL default is) runs json_io's own recovery (quarantine, restore a backup or reset to the default),
+file (`repair`, which `read`'s HEAL default is) runs json_io's own recovery (keep the damaged copy aside, restore a backup or reset to the default),
 which adds no name, under this module's file lock, and makes the copy match the repaired file (#803 step 16); nothing else writes
 the file. The rebuild step and the OG migrator, the two noted exceptions to "only the bridge calls this" (section 9), call this module
 too. `reload_entries` and `reload` make the registry match what the file holds, exactly (names the file no longer holds are removed),
@@ -39,17 +39,25 @@ import copy
 import logging
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from brain import dev_constants
 from brain.emotion import vocab_heal_marker, vocabulary
 from brain.emotion.vocabulary import Emotion
-from brain.health.adaptive import DEFAULT_BACKUP_COUNT, compute_treatment
-from brain.health.json_io import JsonFileError, JsonRead, Recovery, read_json_result, write_json
-from brain.utils import file_lock
-from brain.utils.log_throttle import warn_throttled
+from brain.health.adaptive import compute_treatment
+from brain.health.entries import Items, Parts
+from brain.health.json_io import (
+    DryRunReads,
+    JsonFileError,
+    JsonRead,
+    Recovery,
+    read_json_result,
+    write_json,
+)
+from brain.utils import file_lock, file_ops
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
@@ -91,28 +99,37 @@ def default_vocabulary() -> dict:
     return {"version": 1, "emotions": []}
 
 
-def validate_schema(data: object) -> None:
-    """The one check that the file holds an `emotions` list."""
-    if not isinstance(data, dict) or not isinstance(data.get("emotions"), list):
-        raise ValueError("emotion_vocabulary schema invalid: missing 'emotions' list")
-
-
-def read(path: Path, *, recover: Recovery = Recovery.HEAL) -> JsonRead:
+def read(
+    path: Path,
+    *,
+    recover: Recovery = Recovery.HEAL,
+    dry_reads: DryRunReads | None = None,
+    persona_dir: Path | None = None,
+) -> JsonRead:
     """Read her vocabulary file under a recovery policy (see `json_io.read_json_result`); a missing file reads as no entries.
 
     HEAL (the default) is `repair`: the one way a damaged file of hers is repaired. Every other policy reads and writes nothing.
+    ``dry_reads`` (a ``--dry-run`` command's collector) makes the read write nothing whatever the policy; a damaged file is read
+    from its backups and recorded in it with this module's ``repair`` as what a yes does.
     """
-    if recover is Recovery.HEAL:
-        return repair(path)[0]
-    return read_json_result(path, default=default_vocabulary, recover=recover, validate=validate_schema)
+    if dry_reads is None and recover is Recovery.HEAL:
+        return repair(path, persona_dir=persona_dir)[0]
+    res = read_json_result(
+        path, default=default_vocabulary, recover=recover, entries=_ENTRIES, dry_reads=dry_reads, persona_dir=persona_dir
+    )
+    if dry_reads is not None:
+        dry_reads.use_repair(path, partial(repair, path, persona_dir=dry_reads.persona_dir))  # the file's own accessor, not a generic heal
+    return res
 
 
-def repair(path: Path) -> tuple[JsonRead, int]:
-    """Repair a damaged vocabulary file through this module (#803 step 16, VC1): json_io's own heal for the file, whole (quarantine the
+def repair(path: Path, *, persona_dir: Path | None = None) -> tuple[JsonRead, int]:
+    """Repair a damaged vocabulary file through this module (#803 step 16, VC1): json_io's own heal for the file, whole (keep the
     bad file, restore a good backup or reset to the default), run under this file's lock and ending with the copy matching the file.
 
-    Only the owner calls this (the bridge: the loader's HEAL read, the growth scheduler, `walk_persona`, the owner's reload); a process
-    that is not the owner reads with `Recovery.RAISE` or `Recovery.CONTENT` and never repairs.
+    Any process calls this for a file whose content is bad (the loaders' reload and first load, `walk_persona`, a dry run's yes; in the
+    bridge also the growth scheduler and the vocabulary repair's reads), as spec 3.9 and #838 B6 say; a file that cannot be read (kind
+    io) is never repaired. ``persona_dir`` is the persona folder the damaged bytes are kept under (``damaged_files/``) and whose alarm
+    log gets the repair's row; every caller passes it.
 
     A healthy or missing file is returned as read: no lock, no write. A file whose content is bad takes the file lock with the bounded
     wait, and inside it json_io's heal runs (it re-validates under its own `<name>.heal.lock`, so a file another actor fixed in between
@@ -121,24 +138,26 @@ def repair(path: Path) -> tuple[JsonRead, int]:
     vocabulary function), `_REGISTRY_LOCK` innermost (the reload). Callers hold neither this lock nor the registry lock.
 
     Returns (the heal's `JsonRead`, the count of registry changes the reload made; 0 when nothing was repaired): the `anomaly` says
-    what was done. A repair that fails (the lock wait ran out, the heal could not quarantine or install) logs one warning, leaves the file as found and the copy as it was, and raises what the heal raised
+    what was done. A repair that fails (the lock wait ran out, the heal could not keep the file aside or install) logs one warning, leaves the file as found and the copy as it was, and raises what the heal raised
     (`JsonFileError`, `LockTimeoutError`: both OSError); an unreadable file (kind io) raises as the heal's read did. A reload that
     cannot read the repaired file is logged and left: the file changed, so the next read's stat check reloads.
     """
     try:
-        return read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, validate=validate_schema), 0
+        return read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, entries=_ENTRIES, persona_dir=persona_dir), 0  # json-io: ok -- 3.9 (repair itself)
     except JsonFileError as damaged:
         if damaged.kind == "io":
             raise
     try:
         with file_lock.locked_within(path, dev_constants.EMOTION_VOCABULARY_LOCK_WAIT_S), vocabulary.suspended():
-            res = read_json_result(path, default=default_vocabulary, recover=Recovery.HEAL, validate=validate_schema)
+            res = read_json_result(
+                path, default=default_vocabulary, recover=Recovery.HEAL, entries=_ENTRIES, persona_dir=persona_dir
+            )
             if res.anomaly is not None:
                 # A restored or reset file may lack names her memories use: the next store-carrying load heals again (#784 A4 item 2).
                 vocab_heal_marker.clear(path)
             changes = 0
             try:
-                changes, _read = reload(path)
+                changes, _read = reload(path, persona_dir=persona_dir)
             except (OSError, ValueError) as exc:
                 logger.warning("vocabulary: the copy could not be matched to the repaired %s (%s: %s); the next read reloads it", path.name, type(exc).__name__, exc)
             return res, changes
@@ -147,12 +166,28 @@ def repair(path: Path) -> tuple[JsonRead, int]:
         raise
 
 
+def repair_and_clean(path: Path, *, persona_dir: Path | None = None) -> JsonRead:
+    """`repair`, then, in the owner and only when something was repaired, the owner's clean-up of what the repair left.
+
+    For a caller that repairs outside the copy's own load and reload (the health walk, the vocabulary repair's reads): `repair` notes
+    the repaired file's key, so no reload follows, and without this a core entry or twins in a restored backup would stay until the
+    owner's next explicit load. Returns the repair's read; when the clean-up ran, its data is what the file holds after it.
+    """
+    res, _changes = repair(path, persona_dir=persona_dir)
+    if res.anomaly is not None and vocabulary.is_bridge_owner() and clean_owner_file(path, res.data, persona_dir=persona_dir).ran:
+        try:
+            res = replace(res, data=repair(path, persona_dir=persona_dir)[0].data)  # healthy now: a plain read
+        except (OSError, ValueError) as exc:  # the repair was made: keep its record, with the data read before the clean-up
+            logger.warning("vocabulary: %s could not be read again after its clean-up (%s: %s)", path.name, type(exc).__name__, exc)
+    return res
+
+
 def backup_count(path: Path) -> int:
     """How many backups a write of her vocabulary file keeps: the adaptive count, else the default when the audit log cannot be read."""
     try:
         return compute_treatment(path.parent, path.name).backup_count
     except (OSError, ValueError):
-        return DEFAULT_BACKUP_COUNT
+        return dev_constants.BACKUP_COPIES
 
 
 # ------------------------------------------------------------------------------------------------
@@ -196,6 +231,24 @@ def _entry_to_emotion(entry: dict) -> Emotion:
     )
 
 
+# The entries of her file (#838 3.13, 3.16): each item of `emotions`, named by its tidied name. Every read of the file goes through
+# this module, which passes this. A name over the length limit and a core feeling are a good entry here, carried in the file and
+# left out of the registry (`_match_registry`).
+_ENTRIES = Parts(
+    {"emotions": Items(_entry_to_emotion, name=lambda raw: vocabulary.canonical_name(str(raw["name"])))}
+)
+
+
+def _writable_entry(entry: dict) -> bool:
+    """Whether the read would keep this entry: the declaration's own check, asked before the write so a feeling is never
+    saved and then taken out at the next read."""
+    try:
+        _entry_to_emotion(entry)
+    except _ENTRY_ERRORS:
+        return False
+    return True
+
+
 def _match_registry(data: dict) -> int:
     """Make the registry hold exactly what a parsed vocabulary dict holds, plus the framework's own entries; the count of changes.
 
@@ -204,18 +257,12 @@ def _match_registry(data: dict) -> int:
 
     An entry of the file is added, or has its fields replaced when its Emotion differs from the registered one; a registered name
     the file no longer holds is removed. An entry the gate refuses (empty once tidied, or too long) is skipped with the gate's warning
-    and stays in the file; an entry that fails validation is skipped with a warning (so a registered name whose file entry has turned
-    invalid is removed, which is what a fresh load gives); a core name stays the framework's entry; of two entries that tidy the same
-    the first in the file wins. The framework's entries are never removed. An unchanged file changes nothing (0).
+    and stays in the file; a core name stays the framework's entry; of two entries that tidy the same the first in the file wins.
+    The framework's entries are never removed. An unchanged file changes nothing (0). Every entry here has passed the read's check.
     """
     wanted: dict[str, Emotion] = {}
     for entry in data.get("emotions", []):
-        try:
-            emotion = _entry_to_emotion(entry)
-        except _ENTRY_ERRORS as exc:
-            entry_name = entry.get("name", "<unnamed>") if isinstance(entry, dict) else "<not a dict>"
-            logger.warning("skipping emotion entry %r: %s", entry_name, exc)
-            continue
+        emotion = _entry_to_emotion(entry)
         key = vocabulary.gate_name(emotion.name)
         if key is None:
             continue  # the gate has logged why
@@ -247,7 +294,7 @@ def reload_entries(data: dict) -> int:
         return _match_registry(data)
 
 
-def reload(path: Path) -> tuple[int, JsonRead]:
+def reload(path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> tuple[int, JsonRead]:
     """Read her file (never repairing it: `Recovery.RAISE`) and make the registry match it exactly, in ONE critical section under
     `_REGISTRY_LOCK`; then note the stat key of the bytes read (from the same open handle) as the key the copy matches.
 
@@ -256,10 +303,19 @@ def reload(path: Path) -> tuple[int, JsonRead]:
     noted key is None. Lock order: the registry lock only (json_io's own read takes no file lock under RAISE); the writers take the file
     lock and then the registry lock, so there is no cycle. The registry lock is held across the file read, so on Windows a read that
     has to retry a sharing violation can make a writer's registry step wait for a moment.
+
+    ``dry_reads`` (a ``--dry-run`` command's collector): the read writes nothing, a damaged file is read from its backups (else no
+    entries; it never raises for bad content) and the key noted is the file's own, taken before the read, never a backup's, so a
+    changed file is read again.
     """
     with _REGISTRY_LOCK, vocabulary.suspended():
-        res = read(path, recover=Recovery.RAISE)
-        key = _key_of(res)  # before the sync: a read with no key raises with the registry untouched
+        if dry_reads is None:
+            res = read(path, recover=Recovery.RAISE, persona_dir=persona_dir)  # json-io: ok -- 3.9 (reload, spec line 90)
+            key = _key_of(res)  # before the sync: a read with no key raises with the registry untouched
+        else:
+            seen = file_ops.stat_path(path)
+            res = read(path, recover=Recovery.RAISE, dry_reads=dry_reads, persona_dir=persona_dir)  # json-io: ok -- 3.9 (reload, a dry run's walk)
+            key = None if seen is None else seen.key
         count = _match_registry(res.data)
         vocabulary.note_copy_key(path, key)
     return count, res
@@ -272,24 +328,6 @@ def _key_of(res: JsonRead) -> tuple[int, int, int] | None:
     if res.sig is None:
         raise ValueError("a vocabulary read with no stat key")  # RAISE reads give one; the caller treats this as an unreadable file
     return res.sig
-
-
-def _note_if_unregistrable(path: Path, key: str, entry: dict) -> None:
-    """An `add` met an entry of her file that the registry skips (it fails `_entry_to_emotion`): the file is the record, so the name
-    is still `used`, but `vocabulary.get` will not know it. Say so, once per interval per file and name, with the entry's problem."""
-    try:
-        _entry_to_emotion(entry)
-    except _ENTRY_ERRORS as exc:
-        warn_throttled(
-            logger,
-            f"vocabulary_file:unregistrable_entry:{path}:{key}",
-            "vocabulary: %s holds an entry %r that is not registered (%s: %s); an add of that name is answered `used` from the file",
-            path.name,
-            key,
-            type(exc).__name__,
-            exc,
-            exc_info=False,
-        )
 
 
 def _register_new(entry: dict) -> None:
@@ -323,7 +361,7 @@ def _replace_registered(entry: dict) -> None:
 _Mutation = Callable[[dict], tuple[Any, "Callable[[], None] | None"]]
 
 
-def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
+def _transact(path: Path, mutate: _Mutation, action: str, *, persona_dir: Path | None = None) -> tuple[Any, bool]:
     """Lock, re-read, mutate, write verified, then run the registry step. Returns (payload, ok); ok False = `cannot_write`.
 
     The copy follows the file (#803 step 15): before anything else the owner's copy is checked against the file
@@ -342,11 +380,13 @@ def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
     registry_error: Exception | None = None
     try:
         with file_lock.locked_within(path, dev_constants.EMOTION_VOCABULARY_LOCK_WAIT_S), vocabulary.suspended():
-            res = read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, validate=validate_schema)
+            res = read_json_result(
+                path, default=default_vocabulary, recover=Recovery.RAISE, entries=_ENTRIES, persona_dir=persona_dir
+            )
             data = res.data
             payload, registry_step = mutate(data)
             if registry_step is not None:
-                if not write_json(path, data, backups=count, verify=True):
+                if not write_json(path, data, backups=count, verify=True, persona_dir=persona_dir):
                     raise OSError("the write did not verify (the previous file was restored)")
                 # Still inside the file lock, so two writers' registry changes follow their file changes in the same order.
                 # A registry error is kept apart from the file errors handled below: the file is written, so it is not a
@@ -364,7 +404,7 @@ def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
                         except Exception as exc:  # noqa: BLE001  re-raised below, after the file lock is released
                             registry_error = exc
                         else:
-                            _note_written_key(path, data)
+                            _note_written_key(path, data, persona_dir=persona_dir)
     except (OSError, ValueError) as exc:
         logger.warning("vocabulary: %s of %s failed (%s: %s); the file and the registry are as they were", action, path.name, type(exc).__name__, exc)
         return None, False
@@ -373,7 +413,7 @@ def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
     return payload, True
 
 
-def _note_written_key(path: Path, written: dict) -> None:
+def _note_written_key(path: Path, written: dict, *, persona_dir: Path | None = None) -> None:
     """After a verified write and its registry step, in the same registry-lock block: the copy matches the file again.
 
     Called only when the copy matched the file this write started from (the caller decided that under the registry lock, see
@@ -387,7 +427,7 @@ def _note_written_key(path: Path, written: dict) -> None:
     if vocabulary.followed_path() != Path(path):
         return
     try:
-        back = read(path, recover=Recovery.RAISE)
+        back = read(path, recover=Recovery.RAISE, persona_dir=persona_dir)
     except (OSError, ValueError):
         return
     if back.outcome == "ok" and back.sig is not None and back.data == written:
@@ -420,12 +460,13 @@ def _writable_key(raw: str) -> str | None:
     return key
 
 
-def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> list[NameResult]:
+def add(
+    path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]], *, persona_dir: Path | None = None
+) -> list[NameResult]:
     """Add names to her vocabulary file: one result per `(raw_name, fields_or_None)` item, in order.
 
     A name the gate refuses, and a core feeling, is `refused`. A name whose tidied form is already in the FILE is `used` under the spelling there and
-    nothing is written for it (the registry is not consulted: the file is the record; an entry the registry skips as invalid is still
-    `used`, with a throttled warning naming its problem, `_note_if_unregistrable`). Any other name is appended under its
+    nothing is written for it (the registry is not consulted: the file is the record). Any other name is appended under its
     tidied form with the given fields over the defaults (placeholder description, `persona_extension`, the placeholder half-life,
     clamp 10.0) and registered. One locked write for the whole list.
     """
@@ -444,7 +485,6 @@ def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> li
         for i, raw, key, fields in accepted:
             if key in index:
                 spelling = _entry_name(index[key])
-                _note_if_unregistrable(path, key, index[key])
                 results[i] = NameResult(raw, spelling, "used")
                 continue
             entry: dict[str, Any] = {
@@ -455,6 +495,9 @@ def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> li
             }
             entry.update({k: v for k, v in fields.items() if k != "name"})
             entry = {"name": key, **entry}
+            if not _writable_entry(entry):
+                results[i] = NameResult(raw, None, "refused")
+                continue
             emotions.append(entry)
             index[key] = entry
             new_entries.append(entry)
@@ -463,7 +506,7 @@ def add(path: Path, items: Sequence[tuple[str, Mapping[str, Any] | None]]) -> li
             return results, None
         return results, lambda: [_register_new(e) for e in new_entries]
 
-    by_index, ok = _transact(path, mutate, "add")
+    by_index, ok = _transact(path, mutate, "add", persona_dir=persona_dir)
     out: list[NameResult] = []
     for i, (raw, key, _fields) in enumerate(gated):
         if key is None:
@@ -480,6 +523,7 @@ def replace_fields(
     changes: Mapping[str, Mapping[str, Any]],
     *,
     only_if: Callable[[dict], bool] | None = None,
+    persona_dir: Path | None = None,
 ) -> list[NameResult]:
     """Change fields of existing entries: `changes` maps a raw name to the fields to set; one result per name, one locked write.
 
@@ -509,6 +553,9 @@ def replace_fields(
             if all(k in entry and entry[k] == v for k, v in update.items()):
                 results[raw] = NameResult(raw, _entry_name(entry), "used")
                 continue
+            if not _writable_entry({**entry, **update}):
+                results[raw] = NameResult(raw, None, "refused")
+                continue
             entry.update(update)
             touched.append(entry)
             results[raw] = NameResult(raw, _entry_name(entry), "used", True)
@@ -516,7 +563,7 @@ def replace_fields(
             return results, None
         return results, lambda: [_replace_registered(e) for e in touched]
 
-    by_raw, ok = _transact(path, mutate, "replace_fields")
+    by_raw, ok = _transact(path, mutate, "replace_fields", persona_dir=persona_dir)
     out: list[NameResult] = []
     for raw, key, _fields in gated:
         if key is None:
@@ -583,7 +630,7 @@ def merge_twin_entries(data: dict, only: set[str] | None = None) -> list[tuple[s
     return dropped
 
 
-def merge(path: Path, names: Iterable[str] | None = None) -> MergeResult:
+def merge(path: Path, names: Iterable[str] | None = None, *, persona_dir: Path | None = None) -> MergeResult:
     """Merge twin entries in her vocabulary file (the rule of `merge_twin_entries`); `names` limits it to those names.
 
     Nothing is written when there is no twin. The registered entry of each merged name becomes the merged entry. A core feeling is
@@ -599,11 +646,11 @@ def merge(path: Path, names: Iterable[str] | None = None) -> MergeResult:
         kept = [index[k] for k in {vocabulary.canonical_name(spelling) for _dropped, spelling in pairs} if k in index]
         return pairs, lambda: [_replace_registered(e) for e in kept]
 
-    pairs, ok = _transact(path, mutate, "merge")
+    pairs, ok = _transact(path, mutate, "merge", persona_dir=persona_dir)
     return MergeResult(pairs or [], cannot_write=not ok)
 
 
-def remove(path: Path, name: str) -> NameResult:
+def remove(path: Path, name: str, *, persona_dir: Path | None = None) -> NameResult:
     """Remove every entry whose name tidies to `name` from her vocabulary file, with a verified write.
 
     The registry entry goes too, except a framework (baseline) entry, which stays registered. A name that tidies to nothing is
@@ -612,13 +659,15 @@ def remove(path: Path, name: str) -> NameResult:
     key = vocabulary.canonical_name(name)
     if not key:
         return NameResult(name, None, "refused")
-    removed, ok = _remove_where(path, lambda tidied: tidied == key, "remove")
+    removed, ok = _remove_where(path, lambda tidied: tidied == key, "remove", persona_dir=persona_dir)
     if not ok:
         return NameResult(name, None, "cannot_write")
     return NameResult(name, key, "used", True) if removed else NameResult(name, None, "missing")
 
 
-def _remove_where(path: Path, wanted: Callable[[str], bool], action: str) -> tuple[list[str], bool]:
+def _remove_where(
+    path: Path, wanted: Callable[[str], bool], action: str, *, persona_dir: Path | None = None
+) -> tuple[list[str], bool]:
     """The one removal: drop every dict entry whose tidied name satisfies `wanted`, in one verified locked write.
 
     Returns (the spellings removed, ok); ok False = `cannot_write`. Entries that are not dicts, have no "name" key (`_entry_name`)
@@ -647,7 +696,7 @@ def _remove_where(path: Path, wanted: Callable[[str], bool], action: str) -> tup
 
         return gone, registry_step
 
-    gone, ok = _transact(path, mutate, action)
+    gone, ok = _transact(path, mutate, action, persona_dir=persona_dir)
     return (gone if ok else []), ok
 
 
@@ -662,7 +711,7 @@ class CoreRemoval:
     cannot_write: bool = False
 
 
-def remove_core_entries(path: Path) -> CoreRemoval:
+def remove_core_entries(path: Path, *, persona_dir: Path | None = None) -> CoreRemoval:
     """Remove every entry her file holds for a core feeling (#801 section 8), with a verified write; run at each bridge start-up and
     in the rebuild step. After the first run it finds nothing and writes nothing.
 
@@ -675,13 +724,13 @@ def remove_core_entries(path: Path) -> CoreRemoval:
     if not path.exists():
         return CoreRemoval([])
     try:
-        emotions = read(path, recover=Recovery.RAISE).data["emotions"]
+        emotions = read(path, recover=Recovery.RAISE, persona_dir=persona_dir).data["emotions"]
     except (OSError, ValueError) as exc:
         logger.warning("vocabulary: the check for core feelings in %s could not read it (%s: %s); it is left as it is", path.name, type(exc).__name__, exc)
         return CoreRemoval([], cannot_write=True)
     if not _holds_core_entry(emotions):
         return CoreRemoval([])
-    removed, ok = _remove_where(path, vocabulary.is_baseline, "remove core entries")
+    removed, ok = _remove_where(path, vocabulary.is_baseline, "remove core entries", persona_dir=persona_dir)
     if removed:
         logger.warning("vocabulary: removed core feeling entries %s from %s (the framework holds their definitions)", sorted(removed), path.name)
     return CoreRemoval(removed, cannot_write=not ok)
@@ -701,7 +750,7 @@ def owner_file_needs_cleanup(data: dict) -> bool:
     return bool(merge_twin_entries(copy.deepcopy(data)))
 
 
-def clean_owner_file(path: Path, data: dict) -> OwnerCleanup:
+def clean_owner_file(path: Path, data: dict, *, persona_dir: Path | None = None) -> OwnerCleanup:
     """The owner's start-up steps on her file (#801 sections 3 and 8), run at the bridge's start-up and by every owner load or reload
     that finds a core name or twins in `data` (what was just read): remove any entry for a core feeling, then merge twins under the
     first spelling, both through the shared writer. Nothing is run, and no lock taken, when `data` holds neither.
@@ -716,11 +765,11 @@ def clean_owner_file(path: Path, data: dict) -> OwnerCleanup:
     core: CoreRemoval | None = None
     merged: MergeResult | None = None
     try:
-        core = remove_core_entries(path)  # through the module name: callers and tests may replace it
+        core = remove_core_entries(path, persona_dir=persona_dir)  # through the module name: callers and tests may replace it
     except Exception:
         logger.exception("vocabulary: the removal of core feelings from %s stopped; the twin merge goes on", path.name)
     try:
-        merged = merge(path)
+        merged = merge(path, persona_dir=persona_dir)
         if merged.cannot_write:
             logger.warning("vocabulary: the twin merge of %s could not be written (the writer logged why); the twins stay until the next load", path.name)
         if merged.pairs:
@@ -730,12 +779,12 @@ def clean_owner_file(path: Path, data: dict) -> OwnerCleanup:
     return OwnerCleanup(core, merged)
 
 
-def load(path: Path, *, recover: Recovery = Recovery.HEAL) -> tuple[int, BrainAnomaly | None]:
+def load(path: Path, *, recover: Recovery = Recovery.HEAL, persona_dir: Path | None = None) -> tuple[int, BrainAnomaly | None]:
     """Make the registry match what her vocabulary file holds, exactly (see `reload_entries`); no write of the vocabulary. Returns
     (count of registry changes, anomaly). Test-only API: no production code calls it (the loader reads and syncs itself).
 
-    `recover` is the read policy (`read`): HEAL quarantines and restores a damaged file (json_io's own recovery), RAISE raises
+    `recover` is the read policy (`read`): HEAL restores or resets a damaged file, keeping a copy aside under `persona_dir` (json_io's own recovery), RAISE raises
     `JsonFileError` for it.
     """
-    res = read(path, recover=recover)
+    res = read(path, recover=recover, persona_dir=persona_dir)
     return reload_entries(res.data), res.anomaly

@@ -28,6 +28,11 @@ from tests.claude_spawn_guard import (
 # tests.shard: `--shard i/N` splits the suite across CI runners (#746); without the option it does nothing.
 pytest_plugins = ["pytester", "tests.shard"]
 
+# #838: the real child processes the tests start inherit this. A child that meets a damaged database then ends no process and
+# starts no repair; without it, it ends the test runner, which holds a run record for the database it made
+# (`brain.bridge.stop_everything.STOP_OFF_ENV`). `_no_real_stop` turns it off in this process, where the acts are recorded.
+os.environ["KINDLED_TEST_STOP_OFF"] = "the-test-suite"
+
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Refuse a ``no_base_failure`` or ``slow`` mark that gives no reason or sits on a module or class (tests/no_base_failure.py)."""
@@ -37,6 +42,23 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     problems += marker_problems(items, "real_rebuild_step") + marker_problems(items, "real_rebuild_child")
     if problems:
         raise pytest.UsageError("\n".join(problems))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> Iterator[None]:
+    """No test leaves the data home it set for the tests after it: the two variables are put back once all its fixtures are torn down.
+
+    A fixture with a ``MonkeyPatch`` of its own (``tests/home_support.py``) is set up after ``monkeypatch`` and torn down before
+    it, so a test that sets ``KINDLED_HOME`` through ``monkeypatch`` puts back the fixture's folder, not what was there before.
+    A hook, because no fixture order can get behind it.
+    """
+    before = {name: os.environ.get(name) for name in ("KINDLED_HOME", "NELLBRAIN_HOME")}
+    yield
+    for name, value in before.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
@@ -313,7 +335,7 @@ def _reset_cli_throttle() -> Iterator[None]:
 # attributed to the test that was running in the process that wrote it. It is installed once, when this module is
 # imported, and cannot be removed; while no test has a guard registered it returns at once.
 
-_QUEUE_FILE = pending._QUEUE_FILENAME
+_QUEUE_FILE = pending.PendingQueue(".").path.name
 _QUEUE_GUARDS: list[tuple[str, list[str]]] = []  # (directory of the guarded queue, offences of the running test)
 _WRITE_FLAGS = sum(getattr(os, name, 0) for name in ("O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC"))
 
@@ -557,6 +579,46 @@ def _no_real_rebuild_child(request: pytest.FixtureRequest, monkeypatch: pytest.M
     module.Popen = popen
     monkeypatch.setattr("brain.bridge.daemon.subprocess", module, raising=False)
     return spawns
+
+
+@pytest.fixture(autouse=True)
+def _no_real_stop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[Any, ...]]]:
+    """#838: a test that damages a database must not start a repair process, end another process or exit this one.
+
+    The stop's three acts (`brain.bridge.stop_everything`: `spawn_repair`, `_kill_command`, `_hard_exit`) are recorded in the
+    list this fixture yields, `(name, *arguments)`, and the once-per-process state the stop and the shared open keep is fresh
+    for each test. `raising=False` and a `find_spec` guard: the new-tests-fail-on-base check runs this conftest against old
+    product code.
+    """
+    calls: list[tuple[Any, ...]] = []
+    if importlib.util.find_spec("brain.bridge.stop_everything") is None:
+        yield calls
+        return
+    from brain.bridge import kill, stop_everything
+    from brain.utils import sqlite_open
+
+    def _kill(pid: int, token: str | None) -> Any:
+        calls.append(("kill", pid, token))
+        return kill.KillResult("killed", "recorded", [], True)
+
+    def _spawn(persona_dir: Any, end: Any = ()) -> bool:
+        calls.append(("spawn", persona_dir, list(end)))
+        mark = getattr(importlib.import_module("brain.health.damage_note"), "mark_repair_started", None)
+        if mark is not None:  # what the started repair would do first: the finder waits for it
+            mark(persona_dir)
+        return True
+
+    monkeypatch.setattr(stop_everything, "spawn_repair", _spawn)
+    monkeypatch.setattr(stop_everything, "_kill_command", _kill)
+    monkeypatch.setattr(stop_everything, "_hard_exit", lambda persona_dir: calls.append(("hard_exit", persona_dir)))
+    monkeypatch.setattr(stop_everything, "_spawned", set())
+    monkeypatch.setattr(stop_everything, "_stop_is_off", lambda persona_dir: False, raising=False)
+    monkeypatch.setattr(sqlite_open, "_repair_process", False)
+    monkeypatch.setattr(sqlite_open, "_tool_server", False)
+    monkeypatch.setattr(sqlite_open, "_put_back_pending", set())
+    monkeypatch.setattr(sqlite_open, "_run_recorded", set())
+    monkeypatch.setattr(sqlite_open, "_checked", set(), raising=False)
+    yield calls
 
 
 @pytest.fixture

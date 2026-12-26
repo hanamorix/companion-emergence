@@ -118,12 +118,20 @@ def test_bc10_characterization_heal_restores_from_bak1_and_the_live_path_is_neve
 
     t = threading.Thread(target=poll)
     t.start()
-    cfg, anomaly = PersonaConfig.load_with_anomaly(path)
+    from brain.health import json_io
+
+    # the heal as a site that passes its persona folder runs it (json_io's ``persona_dir`` keyword; no PersonaConfig read passes it yet)
+    res = json_io._read(
+        path, lambda: {}, json_io.Recovery.HEAL, json_io._json_kind(dict, None), (), False, persona_dir=tmp_path
+    )
+    anomaly = res.anomaly
     stop.set()
     t.join()
     assert anomaly is not None and anomaly.action == "restored_from_bak1"
     assert not any(absent), "the corrupt file is kept by a link/copy, never renamed away from the live path"
-    assert list(tmp_path.glob("persona_config.json.corrupt-*"))
+    assert list(tmp_path.glob("damaged_files/*/persona_config.json"))
+    cfg, anomaly2 = PersonaConfig.load_with_anomaly(path)  # the public read of the restored file
+    assert anomaly2 is None and cfg.provider == "claude-cli"
 
 
 def test_bc11_a_save_with_verify_restores_bak1_and_waits_for_a_heal_in_progress(tmp_path: Path, monkeypatch) -> None:
@@ -165,15 +173,16 @@ def test_bc15_an_append_between_a_rewriters_read_and_replace_is_not_lost(tmp_pat
         )
     target = emit.read_candidates(tmp_path)[0].candidate_id
     started, finish = threading.Event(), threading.Event()
-    real = emit.read_candidates
+    real = emit.iter_jsonl_raw
 
-    def slow_read(pd):
-        out = real(pd)
-        started.set()
-        finish.wait()
+    def slow_read(path, **kwargs):
+        out = list(real(path, **kwargs))
+        if not started.is_set():  # the remover's read only
+            started.set()
+            finish.wait()
         return out
 
-    emit.read_candidates = slow_read
+    emit.iter_jsonl_raw = slow_read
     threads: list[threading.Thread] = []
     try:
         remover = threading.Thread(target=emit.remove_candidate, args=(tmp_path, target))
@@ -193,9 +202,9 @@ def test_bc15_an_append_between_a_rewriters_read_and_replace_is_not_lost(tmp_pat
     finally:
         finish.set()  # whatever assert ended the test early, no thread stays parked on the gate
         finish_threads(*threads)
-        emit.read_candidates = real
-    ids = {c.source_id for c in real(tmp_path)}
-    assert "late" in ids and target not in {c.candidate_id for c in real(tmp_path)}
+        emit.iter_jsonl_raw = real
+    kept = emit.read_candidates(tmp_path)
+    assert "late" in {c.source_id for c in kept} and target not in {c.candidate_id for c in kept}
 
 
 def test_bc17_the_new_sidecars_are_ignored_by_the_sweep_and_the_walker(tmp_path: Path) -> None:

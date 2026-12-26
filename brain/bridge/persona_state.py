@@ -21,7 +21,6 @@ until then, mode is binary.
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from datetime import UTC, datetime
@@ -38,8 +37,9 @@ from brain.body.session_hours import (
 # import it without crossing into the bridge layer. See the new module's
 # docstring for the migration context.
 from brain.bridge import background_jobs, model_error, provider_auth
-from brain.health.json_io import read_json, read_json_result
+from brain.engines.daemon_state import read_daemon_state
 from brain.utils.log_throttle import warn_throttled
+from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +75,10 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         switch-over did not complete and the bridge started on the state
         saved before, while the persona is not switched over (Hana's point 5
         on #633); `log_path` is the runtime log holding the error
-      - tunables_notice: {"kind", "line", "column", "reason"} | None — a
-        tunables.toml that could not be read and was left as it is, until the
-        user fixes it (#462)
+      - tunables_notice: {"kind", "line", "column", "reason", "settings",
+        "from_copy"} | None — a tunables.toml that could not be read, or holds
+        a value of the wrong type, and was left as it is, until the user fixes
+        it (#462)
 
     Never raises. Each subsystem failure contributes None / {} rather
     than propagating.
@@ -140,8 +141,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         # whichever process found it, so the window shows it until the persona is switched over: {"reason": <one line>,
         # "log_path": <the runtime log holding the error>}, else None. A pure read; the notice is cleared by its writer, never here.
         "rebuild_notice": _build_rebuild_notice(persona_dir),
-        # #462: a tunables.toml that could not be read, left as it is and persisted beside the file so EVERY bridge reports
-        # it until the user fixes it: {"kind": "unreadable", "line": <int | None>, "column": <int | None>, "reason": <text>}, else None.
+        # #462: a tunables.toml that could not be read, or holds a wrong value, left as it is and persisted beside the file so
+        # EVERY bridge reports it until the user fixes it (`tunables.current_notice`: kind "unreadable" or "wrong_type"), else None.
         "tunables_notice": tunables.current_notice(),
     }
 
@@ -302,19 +303,18 @@ def _build_embedding_download_notice() -> dict[str, Any] | None:
 def _felt_time_recovered(persona_dir: Path) -> bool:
     """True iff felt-time state was rebuilt from logs and no tick has run since.
 
-    Reads the persisted state file directly to avoid the side effect of
-    constructing a FeltTime instance just for this read. Once the
+    Reads the state file through felt time's own repairing read, not
+    `load_or_recover`, whose replay this flag is not about. Once the
     supervisor's heartbeat-tick runs, replayed is cleared and the
     banner naturally drops on the next /persona/state poll.
 
-    Fail-soft: returns False on any read or parse error so a half-booted
+    Fail-soft: returns False when the read raises so a half-booted
     brain doesn't pin the banner on permanently.
     """
-    state_file = persona_dir / "felt_time_state.json"
-    if not state_file.exists():
-        return False
     try:
-        return bool(json.loads(state_file.read_text(encoding="utf-8")).get("replayed", False))
+        from brain.felt_time.state import read_state_file
+
+        return bool(read_state_file(persona_dir).data.get("replayed", False))
     except Exception:  # noqa: BLE001
         return _flag_failed("felt_time_recovered")
 
@@ -409,7 +409,7 @@ def _build_connection(persona_dir: Path) -> dict[str, Any]:
         from brain.persona_config import PersonaConfig
         from brain.pronouns import preset_key_for
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         out["provider"] = cfg.provider
         if cfg.provider == "claude-cli":
             chat_model = model_for_tier(TIER_INTERACTIVE_CHAT)
@@ -422,9 +422,14 @@ def _build_connection(persona_dir: Path) -> dict[str, Any]:
         out["notes_folder"] = cfg.notes_folder
     except Exception:  # noqa: BLE001
         logger.warning("persona_state: persona_config read failed", exc_info=True)
-    hb = read_json_result(persona_dir / "heartbeat_state.json", default=dict, expect=dict)
-    if hb.outcome == "ok":  # missing or unreadable: left unset (the module reports an unreadable one)
-        out["last_heartbeat_at"] = hb.data.get("last_tick_at")
+    try:
+        from brain.engines.heartbeat import HeartbeatState
+
+        hb = HeartbeatState.load(persona_dir / "heartbeat_state.json", persona_dir=persona_dir)
+        if hb is not None:  # missing, or nothing in it could be read: left unset
+            out["last_heartbeat_at"] = iso_utc(hb.last_tick_at)
+    except Exception:  # noqa: BLE001
+        logger.warning("persona_state: heartbeat_state read failed", exc_info=True)
     return out
 
 
@@ -548,10 +553,7 @@ def _build_interior(persona_dir: Path) -> dict[str, Any]:
         "reflex": None,
     }
     try:
-        ds_path = persona_dir / "daemon_state.json"
-        if not ds_path.exists():
-            return out
-        ds = read_json(ds_path, default=dict, expect=dict)
+        ds = read_daemon_state(persona_dir).data
         if last_dream := ds.get("last_dream"):
             # Prefer the full summary over the 80-char theme slice; theme is
             # a hard-cut headline (``mem.content[:80]``) that lands
@@ -622,6 +624,6 @@ def _build_soul(persona_dir: Path) -> tuple[dict | None, dict | None]:
         newest = max(actives, key=lambda c: (c.crystallized_at, c.resonance))
         strongest = max(actives, key=lambda c: (c.resonance, c.crystallized_at))
         return _soul_moment(newest), (None if strongest.id == newest.id else _soul_moment(strongest))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.warning("persona_state: soul highlight read failed", exc_info=True)
         return None, None

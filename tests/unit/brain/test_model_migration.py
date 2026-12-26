@@ -375,6 +375,74 @@ def test_a_late_persona_is_not_cleared_when_its_values_could_not_be_written(monk
     assert _overrides()[_CHAT] == "claude-opus-5" and "model" not in _cfg("late")
 
 
+def _told(persona_dir: Path) -> list[dict]:
+    """The information entries of the persona's window notice."""
+    from brain.health import question_notice
+
+    return question_notice.read(persona_dir)["info"]
+
+
+@pytest.mark.parametrize(
+    ("saved", "install_chat", "decided_before", "told"),
+    [
+        ({"model": "opus"}, None, True, 1),
+        ({"model": "opus", "tiers": {"background-generative": "opus"}}, None, True, 1),
+        ({"tiers": {"background-generative": "opus"}}, None, True, 0),  # a background job alone
+        ({"model": "opus"}, "haiku", True, 0),  # the setting is no longer the default: nothing changes
+        ({"model": "opus"}, None, False, 0),  # the first decision
+    ],
+    ids=["chat", "chat-and-background", "background-only", "setting-changed", "first-decision"],
+)
+def test_the_window_is_told_only_of_a_chat_model_the_late_application_changed(saved, install_chat, decided_before, told) -> None:
+    """#838 B38 (A-75): one notice, naming the model now in use; a second start adds none."""
+    if decided_before:
+        _persona("first", model="sonnet", opened="2026-02-01T00:00:00Z")
+        migrate_persona_models(_home(), None)
+    if install_chat:
+        set_job_models({_CHAT_JOB: install_chat})
+    persona = _persona("late", opened="2026-09-01T00:00:00Z", **saved)
+    migrate_persona_models(_home(), persona)
+    migrate_persona_models(_home(), persona)
+    entries = _told(persona)
+    assert len(entries) == told
+    if "tiers" in saved:  # the background job really was applied
+        assert _overrides()["model.background_generative"] == "claude-opus-5"
+    if told:
+        assert "claude-opus-5" in entries[0]["why"] and "picker" in entries[0]["why"]
+    assert "model" not in _cfg("late") and "tier_models" not in _cfg("late")
+
+
+def test_the_applied_model_notice_stands_beside_earlier_notices_about_the_same_file() -> None:
+    from brain.health import question_notice
+
+    _persona("first", model="sonnet", opened="2026-02-01T00:00:00Z")
+    migrate_persona_models(_home(), None)
+    late = _persona("late", model="opus", opened="2026-09-01T00:00:00Z")
+    question_notice.add_info(late, tunables.FILE_NAME, "it could not be repaired")
+    question_notice.add_info(late, tunables.FILE_NAME, "it was repaired", repaired=True)
+    migrate_persona_models(_home(), late)
+    whys = [entry["why"] for entry in _told(late)]
+    assert whys[:2] == ["it could not be repaired", "it was repaired"]
+    assert len(whys) == 3 and "claude-opus-5" in whys[2]
+
+
+def test_a_notice_that_cannot_be_written_is_logged_and_the_keys_are_still_cleared(monkeypatch, caplog) -> None:
+    from brain.health import question_notice
+
+    _persona("first", model="sonnet", opened="2026-02-01T00:00:00Z")
+    migrate_persona_models(_home(), None)
+    late = _persona("late", model="opus", opened="2026-09-01T00:00:00Z")
+
+    def refuse(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(question_notice, "add_info", refuse)
+    with caplog.at_level(logging.WARNING):
+        migrate_persona_models(_home(), late)
+    assert "model" not in _cfg("late") and _overrides()[_CHAT] == "claude-opus-5"
+    assert "could not tell the user" in caplog.text
+
+
 def test_legacy_keys_that_reappear_after_a_backup_restore_are_cleared_and_never_applied() -> None:
     a = _persona("only", model="opus", opened="2026-01-01T00:00:00Z")
     migrate_persona_models(_home(), a)
@@ -461,7 +529,7 @@ def test_an_upgrade_after_a_downgrade_keeps_the_settings_and_folds_what_the_olde
 
 def test_the_pass_through_field_holds_raw_values_and_save_reemits_them_only_while_non_empty(tmp_path) -> None:
     p = tmp_path / "persona_config.json"
-    p.write_text(json.dumps({"provider": "claude-cli", "model": "banana", "tier_models": {"x": 1}}))
+    p.write_text(json.dumps({"provider": "claude-cli", "searcher": "ddgs", "model": "banana", "tier_models": {"x": 1}}))
     cfg = PersonaConfig.load(p)
     assert cfg.legacy_model_settings == {"model": "banana", "tier_models": {"x": 1}}  # never interpreted
     cfg.save(p)
@@ -490,29 +558,40 @@ def test_a_wizard_fixture_config_with_a_saved_sonnet_migrates_to_the_shipped_def
 # ---------------------------------------------------------------------------
 
 
-def test_a_content_damaged_persona_file_is_skipped_and_does_not_block_the_others(caplog) -> None:
+def test_a_content_damaged_persona_file_is_repaired_and_does_not_block_the_others() -> None:
     bad = _persona("broken", opened="2026-05-01T00:00:00Z")
     (bad / "persona_config.json").write_text("{not json", encoding="utf-8")
     _persona("fine", model="opus", opened="2026-01-01T00:00:00Z")
-    with caplog.at_level(logging.INFO):
-        migrate_persona_models(_home(), None)
+    migrate_persona_models(_home(), None)
     assert _overrides()[_CHAT] == "claude-opus-5"
-    assert (bad / "persona_config.json").read_text() == "{not json"  # never healed or quarantined by another persona's start
-    assert not list(bad.glob("persona_config.json.corrupt-*"))
-    assert "broken" in caplog.text and json.loads(_marker().read_text())["personas_skipped"] == ["broken"]
+    assert _cfg("broken")["provider"] == "claude-cli"  # repaired as every read repairs it, the damaged bytes kept
+    assert [p.read_text() for p in bad.glob("damaged_files/*/persona_config.json")] == ["{not json"]
+    assert json.loads(_marker().read_text())["personas_skipped"] == []
+
+
+def test_clearing_a_damaged_persona_file_repairs_it_and_does_not_raise() -> None:
+    bad = _persona("broken", opened="2026-05-01T00:00:00Z")
+    (bad / "persona_config.json").write_text("{not json", encoding="utf-8")
+    model_migration._clear_persona(bad, True, frozenset())
+    assert _cfg("broken")["provider"] == "claude-cli"
+    # an I/O fault is not damage: it still raises
+    (bad / "persona_config.json").unlink()
+    (bad / "persona_config.json").mkdir()
+    with pytest.raises(OSError):
+        model_migration._clear_persona(bad, True, frozenset())
 
 
 def test_a_persisting_io_fault_is_skipped_with_a_warning_naming_the_persona(monkeypatch, caplog) -> None:
     _persona("unreadable", model="claude-opus-4-9", opened="2026-05-01T00:00:00Z")
     _persona("fine", model="opus", opened="2026-01-01T00:00:00Z")
-    real = model_migration.read_json_result
+    real = model_migration.read_persona_config
 
     def flaky(path, **kw):
         if "unreadable" in str(path):
             raise JsonFileError(path, "io", "denied")
         return real(path, **kw)
 
-    monkeypatch.setattr(model_migration, "read_json_result", flaky)
+    monkeypatch.setattr(model_migration, "read_persona_config", flaky)
     with caplog.at_level(logging.WARNING):
         migrate_persona_models(_home(), None)
     assert _overrides()[_CHAT] == "claude-opus-5"
@@ -524,7 +603,7 @@ def test_no_lock_is_held_while_the_persona_files_are_read(monkeypatch) -> None:
     from brain.utils.file_lock import file_lock
 
     _persona("a", model="opus", opened="2026-01-01T00:00:00Z")
-    real = model_migration.read_json_result
+    real = model_migration.read_persona_config
     free_during_reads: list[bool] = []
 
     def probing(path, **kw):
@@ -532,7 +611,7 @@ def test_no_lock_is_held_while_the_persona_files_are_read(monkeypatch) -> None:
             free_during_reads.append(bool(got_marker and got_tun))
         return real(path, **kw)
 
-    monkeypatch.setattr(model_migration, "read_json_result", probing)
+    monkeypatch.setattr(model_migration, "read_persona_config", probing)
     migrate_persona_models(_home(), None)
     assert free_during_reads and all(free_during_reads)
 
@@ -680,7 +759,7 @@ def test_the_lifespan_runs_sync_then_the_json_fold_then_the_persona_migration_th
     real_migrate = model_migration.migrate_persona_models
     real_touch = PersonaConfig.touch_last_opened
 
-    monkeypatch.setattr(tunables, "sync_file", lambda: (calls.append("sync"), real_sync())[1])
+    monkeypatch.setattr(tunables, "sync_file", lambda **kw: (calls.append("sync"), real_sync(**kw))[1])
     monkeypatch.setattr(tm, "migrate_legacy_json", lambda h, **kw: (calls.append("fold"), real_fold(h, **kw))[1])
     monkeypatch.setattr(model_migration, "migrate_persona_models", lambda h, p: (calls.append("migrate"), real_migrate(h, p))[1])
     monkeypatch.setattr(PersonaConfig, "touch_last_opened", lambda self: (calls.append("touch"), real_touch(self))[1])

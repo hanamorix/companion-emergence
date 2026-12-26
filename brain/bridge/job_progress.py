@@ -1,7 +1,8 @@
 """Generic per-job pause/resume progress store (ram-spike-fix INC-10, spec §4).
 
 A pausable gated job that has no cursor/state file of its own (today: only
-the forgetting sub-step of the maintenance job — every other pausable job
+the forgetting sub-step and the JSONL pass of the maintenance job; forgetting's file holds a completion
+record after a clean finish, see ``brain.forgetting`` — every other pausable job
 reuses an existing cursor file named in 2-plan.md's S32 table, e.g.
 the embedding-backfill cursor, the
 ``calibration_log`` table itself, or a session's own extraction cursor)
@@ -51,7 +52,8 @@ def load_progress(persona_dir: Path, job: str) -> dict:
     """Load ``job``'s saved progress. Missing/corrupt -> ``{}`` (fail toward
     redoing a little work from scratch, never toward silently skipping
     some)."""
-    return read_json(_progress_path(persona_dir, job), default=dict, expect=dict)
+    # Accepted (#838 B72, P4): a read that fails starts the cursor anew; not saving would stop the job with the fault.
+    return read_json(_progress_path(persona_dir, job), default=dict, expect=dict, persona_dir=persona_dir)
 
 
 def clear_progress(persona_dir: Path, job: str) -> None:

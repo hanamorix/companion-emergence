@@ -8,7 +8,8 @@ choice is not about severity but about cause:
 - ``"item"``: the failure depends on the item's own data and will fail the same way again, so retrying costs work and gets
   nowhere; the item is set aside with the error as evidence.
 
-The mapping is by exception TYPE, never by message text. Each branch states why it sits where it does:
+The mapping is by exception TYPE (and, for one error, SQLite's code), never by message text. Each branch states why it sits
+where it does:
 
 - ``ThrottleDeferred`` (an expired login, a shutdown refusal): a refusal that says "not now" (#473). It is a ``RuntimeError``,
   which would otherwise read as an item fault, so it is checked first.
@@ -17,7 +18,8 @@ The mapping is by exception TYPE, never by message text. Each branch states why 
   raised by the filesystem the job reads and writes, not by the item; it recurs for any item and clears when the environment
   does.
 - ``sqlite3.IntegrityError``, ``DataError``, ``ProgrammingError``, ``InterfaceError``: a constraint, a size or a binding: they
-  depend on the row.
+  depend on the row. Not the bare constraint error (``SQLITE_CONSTRAINT`` with no extended code): SQLite raises it over a
+  damaged search index, which is a fault of the store.
 - any other ``sqlite3.Error`` (``OperationalError``: locked, busy, full, I/O, "no such table"; ``DatabaseError``: corrupt or not a
   database; ``InternalError``; ``NotSupportedError``): store-wide, the same for every item.
 - everything else, including ``TypeError``, ``ValueError``, ``KeyError``, ``MemoryError`` and any unknown type: deterministic in
@@ -25,6 +27,10 @@ The mapping is by exception TYPE, never by message text. Each branch states why 
 
 ``sqlite3.ProgrammingError`` is also what a CLOSED store and a store used from the wrong thread raise, for every item. So before
 anyone acts on an item verdict, :func:`settle_scope` confirms the store itself is usable with one cheap read.
+
+Accepted edge (#838 step 23g, P4): a damaged database whose SQLite error text is not UTF-8 raises ``UnicodeDecodeError``, which
+reads as ``"item"``; the probe raises on a damaged store and settles it. Met on one item while the probe still reads, that item is
+set aside with the error as evidence.
 """
 
 from __future__ import annotations
@@ -55,7 +61,9 @@ def failure_scope(exc: BaseException) -> Scope:
         return "environment"
     if isinstance(exc, OSError):
         return "environment"
-    if isinstance(exc, _ITEM_SQLITE):
+    # the bare constraint error, with no code of which constraint: what a damaged search index raises (#838 B76)
+    bare_constraint = getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT
+    if isinstance(exc, _ITEM_SQLITE) and not bare_constraint:
         return "item"
     if isinstance(exc, sqlite3.Error):
         return "environment"

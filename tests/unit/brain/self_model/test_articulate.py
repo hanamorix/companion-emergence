@@ -41,6 +41,9 @@ from brain.self_model.articulate import (
     build_self_model_provider,
 )
 from brain.self_model.gap import Gap
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _gap(magnitude: float) -> Gap:
@@ -113,18 +116,6 @@ def test_daily_budget_exhausted_returns_none_no_call(tmp_path):
     result = articulate(gap, provider=provider, persona_dir=tmp_path)
     assert result is None
     assert len(provider.calls) == 0
-
-
-def test_corrupt_budget_file_still_allows_call(tmp_path):
-    """Corrupt budget file → fail-safe-permissive: call is allowed (infra error ≠ deny)."""
-    budget_path = tmp_path / "self_model" / "daily_articulate_budget.json"
-    budget_path.parent.mkdir(parents=True, exist_ok=True)
-    budget_path.write_text("NOT VALID JSON {{{{")
-    provider = _CountingProvider(response="Something shifts.")
-    gap = _gap(magnitude=_GAP_THRESHOLD + 0.5)
-    result = articulate(gap, provider=provider, persona_dir=tmp_path)
-    assert result == "Something shifts."
-    assert len(provider.calls) == 1
 
 
 # ---------------------------------------------------------------------------

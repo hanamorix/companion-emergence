@@ -19,10 +19,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from brain.health.json_io import read_json_result, write_json
+from brain.health.entries import Items, Parts, Value
+from brain.health.json_io import JsonRead, Recovery, read_json_result, write_json
 from brain.self_model.gap import UNSET, Gap
 from brain.utils.file_lock import locked_within
-from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ _UNRESOLVED_STATUSES = frozenset({"open", "acknowledged"})
 
 def _gap_to_dict(gap: Gap) -> dict:
     out = {
+        **gap.extra,
         "per_channel": gap.per_channel,
         "magnitude": gap.magnitude,
         "unnamed_pressure": gap.unnamed_pressure,
@@ -95,6 +96,73 @@ def _gap_from_dict(d: dict) -> Gap:
         channel_cooldowns=d.get("channel_cooldowns") or {},
         directions=_directions_from(d.get("directions")),
         reset_seen=d["reset_seen"] if "reset_seen" in d else UNSET,
+        extra={k: v for k, v in d.items() if k not in _GAP_KEYS},
+    )
+
+
+# ── The file's entries (#838 3.13, 3.16) ──────────────────────────────────────
+
+# The fields every version has written since 2026-06-13, and the two added later: what `_gap_to_dict` writes.
+_GAP_FIELDS = (
+    "per_channel", "magnitude", "unnamed_pressure", "note", "status", "first_seen_ts", "last_seen_ts", "sustained_ticks",
+    "channel_cooldowns",
+)
+_GAP_KEYS = frozenset({*_GAP_FIELDS, "directions", "reset_seen"})
+
+
+def _check_gap(d: dict) -> None:
+    """A whole gap: the nine fields, its numbers numbers, and one `_gap_from_dict` accepts."""
+    for name in _GAP_FIELDS:
+        d[name]  # noqa: B018 -- a missing field is a KeyError
+    per_channel = d["per_channel"]
+    if not isinstance(per_channel, dict):
+        raise TypeError("per_channel is an object")
+    for value in (*per_channel.values(), d["magnitude"], d["unnamed_pressure"], d["sustained_ticks"]):
+        if type(value) not in (int, float):
+            raise TypeError(f"not a number: {value!r}")
+    _gap_from_dict(d)
+
+
+def _check_current(value: object) -> None:
+    if value is not None:
+        _check_gap(value)  # type: ignore[arg-type]
+
+
+def _check_cleared(value: object) -> None:
+    if not isinstance(value, bool):
+        raise TypeError("a flag")
+
+
+def _fresh_document() -> dict:
+    return {"current_gap": None, "gap_history": []}
+
+
+# A gap's name is when it was first seen. The current gap and the history share names: a gap moves from one to the other, a good
+# current gap is never overwritten, and a put-back one whose place is taken goes into the history (3.15).
+_ENTRIES = Parts(
+    {
+        "current_gap": Value(
+            _check_current,
+            written=(dict, type(None)),
+            default=lambda: None,
+            name=lambda gap: gap["first_seen_ts"],
+            kind="gap",
+            spill="gap_history",
+        ),
+        "gap_history": Items(_check_gap, name=lambda gap: gap["first_seen_ts"], kind="gap"),
+        "windowed_peak_cleared": Value(_check_cleared, written=(bool,), sometimes=True),
+    }
+)
+
+
+def _read(persona_dir: Path) -> JsonRead:
+    """The one read of the state file. One that cannot be read raises ``OSError``, so no writer saves over it (#838 B72)."""
+    return read_json_result(
+        _state_path(persona_dir),
+        default=_fresh_document,
+        recover=Recovery.CONTENT,
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
     )
 
 
@@ -126,59 +194,20 @@ def load_or_recover(persona_dir: Path) -> tuple[SelfModelState, bool]:
 
     Returns (state, recovered):
     - Missing file  → (fresh state, False)   — normal first-run
-    - Corrupt JSON  → (fresh state, True)    — R-state recovery
     - Valid file    → (loaded state, False)
-    - Valid file with malformed gaps → (the gaps that parse, True): a bad
-      current_gap loads as None and a bad history entry is left out, so one
-      bad entry no longer costs the whole history (#558).
+    - Damaged file  → (the state the repair left, True): a bad gap is taken from
+      a backup, and left out only when none has it (#838 3.13).
+    - A file that cannot be read → raises ``OSError``
     """
-    path = _state_path(persona_dir)
-    # An unreadable, corrupt or non-object file is the module's default (None) and its evidence is logged there.
-    res = read_json_result(path, default=lambda: None, expect=dict)
+    res = _read(persona_dir)
     if res.outcome == "missing":
         return SelfModelState(), False
-    if res.outcome == "defaulted":
-        return SelfModelState(), True
-    raw = res.data
-
-    problems: list[str] = []
-    current_gap: Gap | None = None
-    raw_gap = raw.get("current_gap")
-    if raw_gap is not None:
-        try:
-            current_gap = _gap_from_dict(raw_gap)
-        except Exception as exc:  # noqa: BLE001 -- a malformed current gap loads as None
-            problems.append(f"dropped a malformed current_gap ({exc})")
-
-    gap_history: list[Gap] = []
-    raw_history = raw.get("gap_history") or []
-    if not isinstance(raw_history, list):
-        problems.append(f"dropped gap_history: expected a list, got {type(raw_history).__name__}")
-        raw_history = []
-    bad: list[str] = []
-    for item in raw_history:
-        try:
-            gap_history.append(_gap_from_dict(item))
-        except Exception as exc:  # noqa: BLE001 -- a malformed entry is left out, the rest load
-            bad.append(str(exc))
-    if bad:
-        problems.append(f"dropped {len(bad)} of {len(raw_history)} gap_history entries ({'; '.join(bad)})")
-
-    state = SelfModelState(current_gap=current_gap, gap_history=gap_history)
-    if problems:
-        return _recovered(path, state, "; ".join(problems))
-    return state, False
-
-
-def _recovered(path: Path, state: SelfModelState, why: str) -> tuple[SelfModelState, bool]:
-    """Keep what parsed, and say so: every caller discards the flag (#367)."""
-    # Callers load this every chat turn until the supervisor saves over it.
-    warn_throttled(
-        logger, f"self_model_state:{path}",
-        "self-model state %s: %s; kept %d gap_history entries", path, why, len(state.gap_history),
-        exc_info=False,
+    raw_gap = res.data.get("current_gap")
+    state = SelfModelState(
+        current_gap=None if raw_gap is None else _gap_from_dict(raw_gap),
+        gap_history=[_gap_from_dict(item) for item in res.data.get("gap_history", [])],
     )
-    return state, True
+    return state, res.outcome != "ok"
 
 
 @contextmanager
@@ -202,37 +231,37 @@ def locked(persona_dir: Path) -> Iterator[None]:
 
 # The one-time windowed-peak repair's own record of having cleared the gap (#752): a top-level key in this file, set
 # by the same save that clears it, so the clear and its record can't come apart. It isn't part of SelfModelState, so no
-# writer has to carry it: `save` keeps it once it is on disk. Additive: an older brain ignores it.
+# writer has to carry it: `save` keeps it once it is on disk, as it keeps any name it does not know. Additive: an older
+# brain ignores it.
 _CLEARED_KEY = "windowed_peak_cleared"
-
-
-def _cleared_on_disk(persona_dir: Path) -> bool:
-    # The same read as `load_or_recover`, so it adds no new side effect.
-    res = read_json_result(_state_path(persona_dir), default=lambda: None, expect=dict)
-    return res.outcome == "ok" and isinstance(res.data, dict) and res.data.get(_CLEARED_KEY) is True
 
 
 def windowed_peak_cleared(persona_dir: Path) -> bool:
     """True when the state file records that the windowed-peak repair cleared its gap (#752).
 
-    A missing, unreadable or non-object file, or any value other than ``true``, is False.
+    A missing or unreadable file, or any value other than ``true``, is False.
     """
-    return _cleared_on_disk(persona_dir)
+    try:
+        return _read(persona_dir).data.get(_CLEARED_KEY) is True
+    except OSError:  # 2.3: the read reported it
+        return False
 
 
 def save(persona_dir: Path, state: SelfModelState, *, windowed_peak_cleared: bool = False) -> None:
     """Atomically persist state via write_json.
 
     ``windowed_peak_cleared`` is passed only by the one-time repair (#752). The key is written when it is True or the
-    file on disk already holds it, and never written False, so a writer that builds its state from scratch keeps it.
+    file on disk already holds it, and never written False, so a writer that builds its state from scratch keeps it. Names
+    on disk that the app does not know are written back.
     """
     payload: dict = {
+        **{k: v for k, v in _read(persona_dir).data.items() if k not in _fresh_document()},
         "current_gap": _gap_to_dict(state.current_gap) if state.current_gap is not None else None,
         "gap_history": [_gap_to_dict(g) for g in state.gap_history],
     }
-    if windowed_peak_cleared or _cleared_on_disk(persona_dir):
+    if windowed_peak_cleared:
         payload[_CLEARED_KEY] = True
-    write_json(_state_path(persona_dir), payload, backups=3)
+    write_json(_state_path(persona_dir), payload, backups=3, persona_dir=persona_dir)
 
 
 # ── Gap transition helper ─────────────────────────────────────────────────────

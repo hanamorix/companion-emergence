@@ -30,14 +30,20 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import numpy as np
 
 from brain import dev_constants, tunables
+from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import (
     OpenProfile,
-    PrivateTextConnection,
-    close_on_error,
+    drop_search_index,
+    hand_over_a_search_index,
+    mend_transaction,
     open_store_connection,
+    rebuild_search_index,
+    save_past_a_damaged_index,
+    search_index_is_the_app_s,
+    unrecorded_transaction,
 )
 from brain.utils.time import lenient_utc
 
@@ -547,6 +553,30 @@ class Memory:
         )
 
 
+# The memories' search index and its vocabulary, and the triggers that keep it. The salvage and the mend make them with these,
+# never with what a damaged file says of them.
+SEARCH_NAMES = ("memories_fts", "memories_vocab")
+SEARCH_TABLES = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    content, content='memories', content_rowid='rowid'
+)""",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_vocab USING fts5vocab('memories_fts', 'row')",
+)
+SEARCH_TRIGGERS = (
+    """CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+END""",
+)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -899,34 +929,39 @@ CREATE TABLE IF NOT EXISTS judge_knob_calibration (
 -- External-content FTS5 shadow index (P2 relevance overhaul). `memories` is a
 -- rowid table (id TEXT PRIMARY KEY → implicit integer rowid), so external
 -- content with content_rowid='rowid' indexes only `content` (no duplication).
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-    content, content='memories', content_rowid='rowid'
-);
+-- (the statement, and the vocabulary's below, are `SEARCH_TABLES`)
+""" + ";\n".join(SEARCH_TABLES) + """;
 
 -- Tier-1 passive-recall salience: zero-dependency corpus IDF straight from
 -- SQLite's own fts5vocab shadow of memories_fts ('row' mode → one row per
 -- term with its document frequency in column `doc`). Virtual/read-only (no
 -- storage, no write path); must be created AFTER memories_fts since it
 -- indexes that table's content.
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_vocab USING fts5vocab('memories_fts', 'row');
 
 -- Schema-level sync triggers: they live in the DB and fire on WHICHEVER
 -- connection performs the write, so every one of the ~15 MemoryStore
 -- connections maintains the index atomically within its own transaction.
-CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, content)
-        VALUES ('delete', old.rowid, old.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, content)
-        VALUES ('delete', old.rowid, old.content);
-    INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
+-- (the statements are `SEARCH_TRIGGERS`)
+""" + ";\n".join(SEARCH_TRIGGERS) + """;
 """
 
+
+# The columns of ``memories`` that an older file lacks until the store opens it, with what each is added as. The salvage reads
+# the names too (#838 S235).
+ADDED_COLUMNS = {
+    "state": "TEXT NOT NULL DEFAULT 'active'",
+    "content_snapshot": "TEXT",
+    "recall_count": "REAL NOT NULL DEFAULT 0",
+    "peak_emotion_intensity": "REAL NOT NULL DEFAULT 0.0",  # filled too: `_add_peak_column`
+    # F1 (#259): nullable with no default; the embedding backfill picks the rows up.
+    "embedding": "BLOB",
+    "embedding_model_id": "TEXT",
+    "cluster_id": "INTEGER",
+    "cluster_model_id": "TEXT",
+}
+# Columns a file can hold that this version does not make. A table or column that a later version stops making belongs here, or
+# the salvage takes every older file for a damaged one (#838 S235).
+FORMER_COLUMNS = {"judge_selftune_state": {"consumed_through_id": "INTEGER"}}
 
 _ALLOWED_FILTER_COLUMNS = frozenset({"domain", "memory_type"})
 
@@ -1093,12 +1128,12 @@ def _ordering_sql(sql: str) -> str:
 
 
 def memories_profile() -> OpenProfile:
-    """The open profile of memories.db: the long busy timeout (S48, S58).
+    """The open profile of memories.db: the long busy timeout (S48, S58), and every row change recorded (#838 spec 8.4).
 
     Built on every open, not once at import, because the constant is read at each
     construction (tests and tuning change it).
     """
-    return OpenProfile(busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S)
+    return OpenProfile(busy_timeout_s=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S, record_changes=True)
 
 
 class BacklogRow(NamedTuple):
@@ -1120,7 +1155,15 @@ class MemoryStore:
     fails on any other writer and names the few read-only exceptions.
     """
 
-    def __init__(self, db_path: str | Path, *, integrity_check: bool = True) -> None:
+    @classmethod
+    def layout_setup(cls, db_path: str | Path) -> Callable[[sqlite3.Connection], None]:
+        """This store's own layout step, as the ``setup`` of an open that is not a store: the repair runs it on a restored copy
+        before the logged changes are applied, so that a column or table a newer version added is there (#838 spec 8.7)."""
+        store = cls.__new__(cls)
+        store._db_path = Path(db_path)
+        return store._finish_open
+
+    def __init__(self, db_path: str | Path, *, integrity_check: bool = True, dry_reads: object | None = None) -> None:
         self._db_path = Path(db_path)
         # The open sequence is shared (brain.utils.sqlite_open): connect, integrity
         # check, WAL, busy_timeout, then `_finish_open` (row factory, schema,
@@ -1133,7 +1176,37 @@ class MemoryStore:
             integrity_check=integrity_check,
             profile=memories_profile(),
             setup=self._finish_open,
+            dry_reads=dry_reads,
         )
+
+    def _add_peak_column(self, conn: sqlite3.Connection, *, seed: bool) -> None:
+        """Add ``peak_emotion_intensity`` and fill it from each row's current intensities, in one transaction that records
+        nothing (#838 spec 8.4, "The peak column"): both happen or neither, and a database that cannot be written fails the
+        open, so the next open does both. Column existence is the marker that the fill was done (v0.0.33 Track 3).
+
+        Accepted edge (#838 B21, P4): with room on the disk to add the column but not to fill it, the store does not open
+        until both can be done.
+
+        ``seed`` is False for an old layout with no ``emotions_json`` (v0.0.12 has ``emotions``): its rows keep 0.0.
+        Intensities already erased by the pre-v0.0.32 stub decay are unrecoverable and keep 0.0 too (spec D4). A row whose
+        own data cannot be read keeps 0.0: it must not fail every open."""
+        with unrecorded_transaction(conn, self._db_path):
+            # looked at again under the write lock: another process may have added it meanwhile
+            if "peak_emotion_intensity" in {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}:
+                return
+            conn.execute("ALTER TABLE memories ADD COLUMN peak_emotion_intensity REAL NOT NULL DEFAULT 0.0")
+            if not seed:
+                return
+            # read as bytes and by rowid, so that text that is not UTF-8 cannot fail the read
+            for row in conn.execute("SELECT rowid, CAST(emotions_json AS BLOB) AS emotions FROM memories").fetchall():
+                try:
+                    emotions = json.loads(row["emotions"]) or {}
+                    values = [float(v) for v in emotions.values() if isinstance(v, (int, float))]
+                except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                    continue
+                values = [v for v in values if not math.isnan(v)]  # NaN is stored as NULL, which the column refuses
+                if values:
+                    conn.execute("UPDATE memories SET peak_emotion_intensity = ? WHERE rowid = ?", (max(values), row["rowid"]))
 
     def _finish_open(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
@@ -1143,59 +1216,13 @@ class MemoryStore:
         # CREATE TABLE IF NOT EXISTS leaves pre-existing tables alone, so
         # we check for missing columns + add them with their defaults.
         existing = {row[1] for row in self._conn.execute("PRAGMA table_info(memories)").fetchall()}
-        if "state" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN state TEXT NOT NULL DEFAULT 'active'"
-            )
-        if "content_snapshot" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN content_snapshot TEXT")
-        if "recall_count" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN recall_count REAL NOT NULL DEFAULT 0"
-            )
-        if "peak_emotion_intensity" not in existing:
-            self._conn.execute(
-                "ALTER TABLE memories ADD COLUMN peak_emotion_intensity "
-                "REAL NOT NULL DEFAULT 0.0"
-            )
-            # One-time seed from current intensities (column-existence is the
-            # marker; v0.0.33 Track 3). Intensities already erased by the
-            # pre-v0.0.32 stub decay are unrecoverable — those rows keep an
-            # honest 0.0 (spec D4). Fail-soft wholesale: old schemas (e.g.
-            # v0.0.12) use ``emotions`` not ``emotions_json`` — skip seeding
-            # entirely if the column is absent; rows keep DEFAULT 0.0.
-            if "emotions_json" in existing:
-                try:
-                    for row in self._conn.execute(
-                        "SELECT id, emotions_json FROM memories"
-                    ).fetchall():
-                        try:
-                            emotions = json.loads(row["emotions_json"]) or {}
-                            vals = [
-                                float(v)
-                                for v in emotions.values()
-                                if isinstance(v, (int, float))
-                            ]
-                        except (ValueError, TypeError):
-                            vals = []
-                        if vals:
-                            self._conn.execute(
-                                "UPDATE memories SET peak_emotion_intensity = ? WHERE id = ?",
-                                (max(vals), row["id"]),
-                            )
-                except sqlite3.OperationalError as exc:
-                    logger.warning("peak seeding skipped: %s", exc)
-        # F1 (#259): embedding/cluster columns. Nullable, no default — existing
-        # rows land NULL and are picked up by the embedding backfill (a later
-        # increment); this migration step only guarantees the columns exist.
-        if "embedding" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN embedding BLOB")
-        if "embedding_model_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN embedding_model_id TEXT")
-        if "cluster_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN cluster_id INTEGER")
-        if "cluster_model_id" not in existing:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN cluster_model_id TEXT")
+        for column, declared in ADDED_COLUMNS.items():
+            if column in existing:
+                continue
+            if column == "peak_emotion_intensity":
+                self._add_peak_column(conn, seed="emotions_json" in existing)
+            else:
+                self._conn.execute(f"ALTER TABLE memories ADD COLUMN {column} {declared}")
         # F2b (#276 §5): score_scale migration for a `calibration_log` table
         # that pre-dates this column (I9 — legacy DBs keep working; never
         # drop/rewrite). Same idempotent existing-columns-check pattern as
@@ -1254,53 +1281,97 @@ class MemoryStore:
         # Index on state — used by forgetting pass to find fading rows fast.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_state ON memories(state)")
         self._conn.commit()
-        # FTS5 integrity-check/rebuild backstop (formerly `_boot_fts_backstop`,
-        # run unconditionally on EVERY open) has moved to a once-per-process
-        # check in `brain.memory.db_health.run_fts_health_check_once`, called
-        # explicitly by the bridge lifespan before the first store open
-        # (spec §6c, S60/S61/S74) — not from this constructor, so a per-turn
-        # `MemoryStore()` open never takes the write lock this check needs.
+        # The FTS5 integrity-check/rebuild backstop (formerly `_boot_fts_backstop`,
+        # run unconditionally on EVERY open) is `brain.memory.db_health`, called
+        # at the bridge's start, by the hourly copy job, and by the shared open
+        # when an integrity check does not pass (#838 B90), not from this
+        # constructor, so a later `MemoryStore()` open never takes the write lock
+        # this check needs.
 
     def close(self) -> None:
         """Close the underlying connection. Safe to call multiple times."""
         self._conn.close()
 
     # --- FTS health check (brain.memory.db_health) -----------------------------
-    # The once-per-process FTS check runs on a connection of its own BEFORE any
-    # MemoryStore exists for the persona: constructing one would run the integrity
-    # check (raising instead of classifying) and create the schema (hiding the
-    # `no_schema` and `fts_missing_backfilled` outcomes). So these are static, take
-    # that raw connection, and hold the SQL; db_health decides what the result
-    # means and when to end the transaction.
+    # The FTS check of an open and of the hourly copy job runs on a connection of
+    # its own, never through a MemoryStore: constructing one would run the
+    # integrity check (raising instead of classifying) and create the schema
+    # (hiding the `no_schema` and `fts_missing` outcomes). So these are
+    # static, take that bare connection, and hold the SQL; db_health decides what
+    # the result means and when to end the transaction.
 
     @staticmethod
     def connect_for_fts_health(db_path: str | Path) -> sqlite3.Connection:
         """Open `db_path` for the FTS health check: the long memories busy timeout at
-        connect and as a pragma, and nothing else (no integrity check, no schema, no WAL
-        change). The connection is closed if the pragma raises."""
-        timeout_s = dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S
-        conn = sqlite3.connect(str(db_path), timeout=timeout_s, factory=PrivateTextConnection)
-        with close_on_error(conn):
-            conn.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)}")
-        return conn
+        connect and as a pragma, and change recording; no integrity check, no schema, no WAL
+        change. A database whose layout cannot be read for the triggers does not open: the
+        store's own open and its integrity check follow."""
+        return open_store_connection(
+            db_path,
+            caller="MemoryStore",
+            integrity_check=False,
+            profile=replace(memories_profile(), wal_fallback=False, journal_mode=None),
+        )
+
+    # The write a save makes, into `memories` so that the triggers run, for the trial that is rolled back (#838 B89).
+    FTS_TRIAL_WRITE = (
+        "INSERT INTO memories (id, content, memory_type, domain, emotions_json, tags_json, created_at) "
+        "VALUES ('trial', 'trial', 'trial', 'trial', '{}', '[]', '2000-01-01T00:00:00+00:00')"
+    )
 
     @staticmethod
     def fts_integrity_check(conn: sqlite3.Connection) -> None:
-        """Run the FTS5 integrity-check command; raises `sqlite3.DatabaseError` on damage."""
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')")
+        """Run the FTS5 integrity-check command; raises `sqlite3.DatabaseError` on damage. Rank 1 compares the index with the
+        memories' texts too: a text changed without its trigger reads as damage of the index, which is then made from the text
+        as it now is (#838 B76)."""
+        conn.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)")
+
+    @staticmethod
+    def fts_is_the_app_s(conn: sqlite3.Connection) -> bool:
+        """False when a statement of the search index, or a trigger on `memories`, is not the one the app makes."""
+        return search_index_is_the_app_s(conn, _SCHEMA, SEARCH_NAMES, "memories")
+
+    @staticmethod
+    def fts_row_counts(conn: sqlite3.Connection) -> tuple[int, int]:
+        """The memories, and the texts in their index (read from `_docsize`: the external-content index counts the memories)."""
+        memories = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        return memories, conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0]
+
+    @staticmethod
+    def fts_remake(conn: sqlite3.Connection) -> None:
+        """The one mend of the search index, for a connection with no open transaction: everything of it is dropped, made anew
+        and filled from the memories, and committed only when the new index passes; otherwise this raises and what was there
+        stays."""
+        with mend_transaction(conn):
+            MemoryStore.fts_drop(conn)
+            MemoryStore.fts_make_and_rebuild(conn)
+            for statement in SEARCH_TRIGGERS:
+                conn.execute(statement)
+            MemoryStore.fts_integrity_check(conn)
+            memories, indexed = MemoryStore.fts_row_counts(conn)
+            if memories != indexed or not MemoryStore.fts_is_the_app_s(conn):
+                raise sqlite3.DatabaseError(
+                    "the search index is damaged, and the new one the app made does not pass its check"
+                )
 
     @staticmethod
     def fts_rebuild(conn: sqlite3.Connection) -> None:
         """Rebuild the FTS5 index from the `memories` table. The caller ends the transaction."""
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+        rebuild_search_index(conn, "memories_fts")
 
     @staticmethod
-    def fts_create_schema_and_rebuild(conn: sqlite3.Connection) -> None:
-        """Create the schema (the same idempotent statements `__init__` runs) and backfill the
-        FTS index from the existing rows, for a legacy persona that has `memories` rows but no
-        `memories_fts` yet. The caller ends the transaction."""
-        conn.executescript(_SCHEMA)
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+    def fts_drop(conn: sqlite3.Connection) -> None:
+        """Drop the search index, its vocabulary and every trigger on `memories`; a statement or table of it that damage made
+        unloadable raises."""
+        drop_search_index(conn, SEARCH_NAMES, "memories")
+
+    @staticmethod
+    def fts_make_and_rebuild(conn: sqlite3.Connection) -> None:
+        """Make the search index, and nothing else of the schema, on a database that holds ``memories`` and none, and fill it
+        (a salvage's new database, #838 8.11). The caller ends the transaction."""
+        for statement in SEARCH_TABLES:
+            conn.execute(statement)
+        MemoryStore.fts_rebuild(conn)
 
     @property
     def db_path(self) -> Path:
@@ -1400,7 +1471,10 @@ class MemoryStore:
         `checked_emotions` itself (`add_memory`, which gates on the checked feelings) so the check runs once.
 
         A failed write is rolled back when this call opened the transaction it ran in (a transaction the caller already
-        had open is left as it was), so a failure does not leave one open for the next writer.
+        had open is left as it was), so a failure does not leave one open for the next writer. A write that fails as over a
+        damaged search index is the exception: any open transaction is rolled back, the index is checked and mended
+        (`_mend_search_index`), and when that leaves no damage unmended the memory is written once more. A caller's earlier
+        writes in that transaction are then lost although this call succeeds, so no caller holds one across it.
 
         After the commit, when `fold` is true, the emotion engine is told (`on_memory_committed`): the hook applies the
         memory's own emotions to the engine's state under its lock (a commit is never queued) and never raises into this call. `fold=False` is for a write that is not new
@@ -1436,50 +1510,47 @@ class MemoryStore:
         """
         if check_names:
             memory = self.checked(memory)
-        with self._rolls_back_on_error():
-            rowid = self._insert_memory_row(memory)
-            self._conn.commit()
+
+        def save() -> int | None:
+            with self._rolls_back_on_error():
+                rowid = self._insert_memory_row(memory)
+                self._conn.commit()
+            return rowid
+
+        rowid = save_past_a_damaged_index(self._conn, save, self._mend_search_index)
         if fold:
             self._notify_committed(memory, rowid)
         return memory.id
+
+    def _mend_search_index(self) -> bool:
+        """Check the search index on this store's own connection and mend it, when the save of a new memory failed as it does
+        over a damaged index (#838 B76, B86); True when the check ran to its end and left no damage unmended, also when
+        another process had mended it just before. An index that is left unmended is asked about once more, and a file that
+        cannot be saved into goes to the repair (B89).
+
+        This is done for a new memory only. A change of an old memory's words, a fade, an unfade or a delete that fails over a
+        damaged index fails until the index is mended (the memory stays as it was), and a search of an index damaged since
+        the last check of it can come back empty or with an error until a save fails, a restart of the bridge or the next
+        hourly copy run (#838 B90)."""
+        if str(self._db_path) == ":memory:":
+            return False
+        # imported here: db_health imports this module
+        from brain.memory.db_health import check_and_mend_search_index
+
+        if check_and_mend_search_index(self._conn, self._db_path):
+            return True
+        hand_over_a_search_index(Path(self._db_path), "MemoryStore")
+        return False
 
     def _insert_memory_row(self, memory: Memory) -> int | None:
         """The one INSERT of a memory row, uncommitted: `create` and `create_grief_touch_unless_recent` both run it, so the column list is written once.
 
         Returns the new row's rowid (`cursor.lastrowid`), which the caller hands to the emotion engine after the commit.
         """
-        try:
-            metadata_json = json.dumps(memory.metadata)
-        except TypeError as exc:
-            raise TypeError(
-                f"Memory.metadata for id={memory.id!r} contains non-JSON-serialisable values: {exc}"
-            ) from exc
+        columns = _memory_columns(memory)
         cursor = self._conn.execute(
-            """
-            INSERT INTO memories (
-                id, content, memory_type, domain, emotions_json, tags_json,
-                importance, score, created_at, last_accessed_at, active,
-                metadata_json, peak_emotion_intensity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                memory.id,
-                memory.content,
-                memory.memory_type,
-                memory.domain,
-                json.dumps(memory._stored_emotions),
-                json.dumps(memory.tags),
-                memory.importance,
-                memory._stored_score,
-                memory.created_at.isoformat(),
-                memory.last_accessed_at.isoformat() if memory.last_accessed_at else None,
-                1 if memory.active else 0,
-                metadata_json,
-                max(
-                    [memory._stored_peak]
-                    + [float(v) for v in memory._stored_emotions.values()]
-                ),
-            ),
+            f"INSERT INTO memories ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",  # noqa: S608
+            tuple(columns.values()),
         )
         return cursor.lastrowid
 
@@ -3674,7 +3745,7 @@ class MemoryStore:
                 lowered,
             ).fetchall()
             df_by_term = {row["term"]: int(row["doc"]) for row in rows}
-        except sqlite3.Error:
+        except DATABASE_FAULTS:
             warn_throttled(logger, "term_stats", "recall: could not look up the words of a message", exc_message=False)
             return {}
         stats: dict[str, tuple[int, float]] = {}
@@ -3988,7 +4059,7 @@ class MemoryStore:
         ):
             try:
                 emotions = json.loads(stored)
-            except ValueError:
+            except (TypeError, ValueError, RecursionError):  # RecursionError: nested past the parser's limit
                 continue
             if isinstance(emotions, dict) and emotions:
                 found[memory_id] = list(emotions)
@@ -4218,7 +4289,8 @@ class MemoryStore:
         engine is told nothing). After the commit, when `fold` is true, the engine hears of the row as `create` tells it.
 
         Raises RuntimeError when the connection is already inside a transaction, as its siblings do, and, on any
-        database error inside the transaction, rolls back and raises it again.
+        database error inside the transaction, rolls back and raises it again (over a damaged search index, after the check,
+        the transaction runs once more, as in `create`).
         """
         referent_id = memory.metadata.get("grief_referent_id")
         if not isinstance(referent_id, str) or not referent_id:
@@ -4228,16 +4300,23 @@ class MemoryStore:
         if self._recent_grief_touch_exists(referent_id, hours):
             return None
         memory = self.checked(memory)  # before the write lock is taken, and only when a touch will be written
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            if self._recent_grief_touch_exists(referent_id, hours):
+
+        def save() -> int | None:  # None: a touch is there and nothing is written
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._recent_grief_touch_exists(referent_id, hours):
+                    self._conn.rollback()
+                    return None
+                rowid = self._insert_memory_row(memory)
+                self._conn.commit()
+            except BaseException:
                 self._conn.rollback()
-                return None
-            rowid = self._insert_memory_row(memory)
-            self._conn.commit()
-        except BaseException:
-            self._conn.rollback()
-            raise
+                raise
+            return rowid
+
+        rowid = save_past_a_damaged_index(self._conn, save, self._mend_search_index)
+        if rowid is None:
+            return None
         if fold:
             self._notify_committed(memory, rowid)
         return memory.id
@@ -4274,6 +4353,34 @@ class MemoryStore:
             params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_memory(row) for row in rows]
+
+
+def _memory_columns(memory: Memory) -> dict[str, Any]:
+    """The columns of a new memory's row and their values, as `MemoryStore` writes them; the salvage fills a damaged column
+    with the same values (#838 8.11)."""
+    try:
+        metadata_json = json.dumps(memory.metadata)
+    except TypeError as exc:
+        raise TypeError(f"Memory.metadata for id={memory.id!r} contains non-JSON-serialisable values: {exc}") from exc
+    return {
+        "id": memory.id,
+        "content": memory.content,
+        "memory_type": memory.memory_type,
+        "domain": memory.domain,
+        "emotions_json": json.dumps(memory._stored_emotions),
+        "tags_json": json.dumps(memory.tags),
+        "importance": memory.importance,
+        "score": memory._stored_score,
+        "created_at": memory.created_at.isoformat(),
+        "last_accessed_at": memory.last_accessed_at.isoformat() if memory.last_accessed_at else None,
+        "active": 1 if memory.active else 0,
+        "metadata_json": metadata_json,
+        "peak_emotion_intensity": max([memory._stored_peak] + [float(v) for v in memory._stored_emotions.values()]),
+        # a new memory holds the defaults; one added back by a recovery holds its fading, full text and recall count
+        "state": memory.state,
+        "content_snapshot": memory.content_snapshot,
+        "recall_count": memory.recall_count,
+    }
 
 
 def _row_to_memory(row: sqlite3.Row) -> Memory:

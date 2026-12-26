@@ -23,29 +23,39 @@ This module makes the memory the fire would have made, for every such fire, once
   linked, never written again, whatever the gate did with its candidate. The link (``output_memory_id``) is the natural
   marker: a linked fire is never a candidate. A crash anywhere resumes without duplicates; the one window left is a crash
   between an enqueue and its journal line, with the gate then folding that single candidate before the next pass.
-* Never rewrites or deletes: the notes and ``interests.json`` are only read, and the research log gains only the links (its
-  first form is copied to ``research_log.pre_recovery.json`` before the first change).
+* Never rewrites or deletes: the notes and ``interests.json`` are only read, each through its own read (which repairs a
+  damaged file, as every read of it does), and the research log gains only the links (its first form is copied to
+  ``research_log.pre_recovery.json`` before the first change).
 """
 from __future__ import annotations
 
 import dataclasses
 import logging
 import re
-import sqlite3
 import sys
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
 from brain.engines.research import ResearchFire, ResearchLog, build_research_memory
-from brain.engines.research_notes import notes_path
+from brain.engines.research_notes import notes_path, read_notes
 from brain.engines.research_session import parse_session_output
-from brain.health.json_io import Recovery, append_jsonl, read_json, read_jsonl, write_json
+from brain.health.integrity_retry import DATABASE_FAULTS
+from brain.health.json_io import (
+    JsonFileError,
+    Recovery,
+    append_jsonl,
+    read_json,
+    read_jsonl,
+    write_json,
+)
 from brain.memory.pending import PendingQueue, route_write
 from brain.memory.store import MemoryStore
 from brain.utils.atomic_write import save_with_backup_text
 from brain.utils.file_lock import file_lock
+from brain.utils.file_ops import stat_path
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -55,7 +65,7 @@ JOURNAL_FILE = "research_recovery_written.jsonl"
 PRE_RECOVERY_LOG = "research_log.pre_recovery.json"
 
 _HEADER = re.compile(r"^## Session (\d{4}-\d{2}-\d{2})[ \t]*$", re.MULTILINE)
-_COUNTERS = ("recovered", "resumed", "ambiguous", "no_block", "interest_missing", "unreadable_notes", "errors")
+_COUNTERS = ("recovered", "resumed", "ambiguous", "no_block", "interest_missing", "errors")
 
 # An item that failed (a notes file that cannot be read, a write that raised) is left aside for the rest of this process
 # and retried at the next start, so a persistent fault cannot make the job loop at every idle pass; the other interests
@@ -85,7 +95,8 @@ def _fire_date(fire: ResearchFire) -> str:
 
 def _load_state(persona_dir: Path) -> dict:
     """The state file, read tolerantly: an unknown key is ignored and a value of the wrong type counts as absent."""
-    data = read_json(persona_dir / STATE_FILE, default=dict)
+    # A file that cannot be read raises, here and in the journal: recovery is put off and nothing is saved over it (#838 B72).
+    data = read_json(persona_dir / STATE_FILE, default=dict, recover=Recovery.CONTENT, persona_dir=persona_dir)
     if not isinstance(data, dict):
         data = {}
     counts = data.get("counts")
@@ -104,14 +115,26 @@ def _queued_recovered(persona_dir: Path) -> list:
     ]
 
 
+def _load_journal(persona_dir: Path) -> dict[str, str]:
+    """Fire key -> memory id, of the fires already recovered; empty with no journal."""
+    path = persona_dir / JOURNAL_FILE
+    if not path.exists():
+        return {}
+    rows = read_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)
+    return {r["key"]: r["memory_id"] for r in rows if "key" in r and "memory_id" in r}
+
+
 def has_recovery_work(persona_dir: Path) -> bool:
     """True while recovery has not finished and the gate has dealt with what the last pass handed it."""
-    if str(persona_dir) in _STALLED or _load_state(persona_dir).get("done"):
+    if str(persona_dir) in _STALLED:
         return False
     try:
+        if _load_state(persona_dir).get("done"):
+            return False
+        _load_journal(persona_dir)
         return not _queued_recovered(persona_dir)
     except (OSError, ValueError) as exc:
-        logger.warning("research recovery waits: the pending queue could not be read (%s)", exc)
+        logger.warning("research recovery waits: a file could not be read (%s)", exc)
         return False
 
 
@@ -120,7 +143,7 @@ def _recoverable_blocks(persona_dir: Path, interest_id: str) -> dict[str, list[s
     path = notes_path(persona_dir, interest_id)
     if not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8")
+    text = read_notes(path, persona_dir)
     headers = list(_HEADER.finditer(text))
     found: dict[str, list[str]] = {}
     for n, header in enumerate(headers):
@@ -132,10 +155,17 @@ def _recoverable_blocks(persona_dir: Path, interest_id: str) -> dict[str, list[s
 
 
 def _scopes(persona_dir: Path) -> dict[str, str]:
-    """Interest id -> scope, read as plain data: nothing is healed, quarantined or defaulted."""
-    data = read_json(persona_dir / "interests.json", default=dict, recover=Recovery.DEFAULT)
-    items = data.get("interests", []) if isinstance(data, dict) else []
-    return {i["id"]: i["scope"] for i in items if isinstance(i, dict) and "id" in i and isinstance(i.get("scope"), str)}
+    """Interest id -> scope; empty with no file, or one that cannot be read at all (an I/O fault)."""
+    path = persona_dir / "interests.json"
+    try:
+        if stat_path(path) is None:
+            return {}
+        interests = InterestSet.load(path, default_path=DEFAULT_INTERESTS_PATH, persona_dir=persona_dir)
+    except OSError as exc:
+        if isinstance(exc, JsonFileError) and exc.kind != "io":
+            raise
+        return {}
+    return {i.id: i.scope for i in interests.interests}
 
 
 def run_recovery(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
@@ -145,7 +175,9 @@ def run_recovery(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     """
     try:
         return _run_pass(persona_dir, store)
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, JsonFileError) and exc.kind == "io" and exc.path.name in (STATE_FILE, JOURNAL_FILE):
+            raise  # no stall: the due probe reads both, and the pass is tried again once they do (#838 B72)
         _STALLED.add(str(persona_dir))
         raise
 
@@ -155,10 +187,9 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     if state.get("done"):
         return dict.fromkeys(_COUNTERS, 0)
     log_path = persona_dir / "research_log.json"
-    log = ResearchLog.load(log_path) if log_path.exists() else ResearchLog()
+    log = ResearchLog.load(log_path, persona_dir=persona_dir) if log_path.exists() else ResearchLog()
     journal_path = persona_dir / JOURNAL_FILE
-    journal = {r["key"]: r["memory_id"] for r in read_jsonl(journal_path) if "key" in r and "memory_id" in r} \
-        if journal_path.exists() else {}
+    journal = _load_journal(persona_dir)
     skipped = set(state.get("skipped", []))
     deferred = _DEFERRED.setdefault(str(persona_dir), set())
     counts = dict.fromkeys(_COUNTERS, 0)
@@ -186,7 +217,9 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
             _link(persona_dir, log_path, linked)
 
     remaining = [
-        f for f in ResearchLog.load(log_path).fires if f.output_memory_id is None and _fire_key(f) not in skipped
+        f
+        for f in ResearchLog.load(log_path, persona_dir=persona_dir).fires
+        if f.output_memory_id is None and _fire_key(f) not in skipped
     ] if log_path.exists() else []
     before = state["counts"]
     totals = {k: (before[k] if isinstance(before.get(k), int) else 0) + counts[k] for k in _COUNTERS}
@@ -203,7 +236,7 @@ def _run_pass(persona_dir: Path, store: MemoryStore) -> dict[str, int]:
     )
     logger.info(
         "research recovery pass: recovered=%d resumed=%d ambiguous=%d no_block=%d interest_missing=%d "
-        "unreadable_notes=%d errors=%d%s",
+        "errors=%d%s",
         *(counts[k] for k in _COUNTERS), " (finished)" if done else "",
     )
     if remaining and all(_fire_key(f) in deferred for f in remaining):
@@ -223,10 +256,6 @@ def _pair(
     """Pair this interest's memory-less fires with recoverable blocks by UTC date; skip (and count) what is unsure."""
     try:
         blocks = _recoverable_blocks(persona_dir, interest_id)
-    except UnicodeDecodeError:
-        counts["unreadable_notes"] += len(fires)
-        skipped.update(_fire_key(f) for f in fires)
-        return []
     except OSError as exc:
         logger.warning("research recovery: notes of %s could not be read (%s)", interest_id, exc)
         counts["errors"] += 1
@@ -299,7 +328,7 @@ def _write_pairs(
                 append_jsonl(journal_path, {"key": _fire_key(fire), "memory_id": memory_id})
                 counts["recovered"] += 1
             linked[_fire_key(fire)] = memory_id
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, *DATABASE_FAULTS) as exc:
             logger.warning("research recovery: fire %s could not be recovered (%s: %s)", _fire_key(fire), type(exc).__name__, exc)
             counts["errors"] += 1
             deferred.add(_fire_key(fire))
@@ -310,10 +339,10 @@ def _link(persona_dir: Path, log_path: Path, linked: dict[str, str]) -> None:
     pre = persona_dir / PRE_RECOVERY_LOG
     if not pre.exists():
         save_with_backup_text(pre, log_path.read_text(encoding="utf-8"), keep_backups=False, newline="\n")
-    log = ResearchLog.load(log_path)
+    log = ResearchLog.load(log_path, persona_dir=persona_dir)
     fires = tuple(
         dataclasses.replace(f, output_memory_id=linked[_fire_key(f)])
         if f.output_memory_id is None and _fire_key(f) in linked else f
         for f in log.fires
     )
-    ResearchLog(fires=fires).save(log_path)
+    dataclasses.replace(log, fires=fires).save(log_path, persona_dir=persona_dir)

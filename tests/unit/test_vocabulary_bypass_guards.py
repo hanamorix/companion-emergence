@@ -103,11 +103,17 @@ def literal_sites(trees: Mapping[str, ast.Module], defining: frozenset[str]) -> 
     for rel, tree in trees.items():
         if rel in defining:
             continue
-        docs = _docstring_nodes(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
-                if _NAME_TOKEN.search(node.value) and not any(c.isspace() for c in node.value):
-                    hits.append((rel, node.lineno))
+        named = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _NAME_TOKEN.search(node.value)
+            and not any(c.isspace() for c in node.value)
+        ]
+        if named:  # the docstrings are looked for only here: a second walk of every file is over the CPU budget
+            docs = _docstring_nodes(tree)
+            hits.extend((rel, node.lineno) for node in named if id(node) not in docs)
     return hits
 
 
@@ -178,22 +184,40 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         "the bridge's start-up: the path goes to load_persona_vocabulary_with_anomaly (the loader, the owner's load)",
     ),
     ("bridge/supervisor.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (2, _IMPORT),
-    ("bridge/supervisor.py", "load_persona_vocabulary(vocabulary_path(persona_dir), store=store)"): (2, "heartbeat and soul-review: " + _LOAD),
+    ("bridge/supervisor.py", "load_persona_vocabulary(vocabulary_path(persona_dir), store=store, persona_dir=persona_dir)"): (
+        2,
+        "heartbeat and soul-review: " + _LOAD,
+    ),
+    ("health/unreadable.py", "VOCABULARY_FILENAME,"): (1, "the list of saved files' classes (" + _NAME_LIST + ")"),
+    ("health/unreadable.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
+    ("health/unreadable.py", "if path.name == VOCABULARY_FILENAME:"): (
+        1,
+        "a yes that puts an older copy over her file clears the heal marker (the name is compared only)",
+    ),
+    ("recovery/engine.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (1, _IMPORT),
+    ("recovery/engine.py", "vocab_heal_marker.clear(vocabulary_path(persona_dir))"): (
+        1,
+        "recover's restores clear the heal marker (the path only finds the marker; her file is not opened)",
+    ),
+    ("recovery/engine.py", "vocab_heal_marker.clear(vocabulary_path(persona_dir))  # as after `nell recover`: their names are unchecked"): (
+        1,
+        "the add-back clears the heal marker (the path only finds the marker; her file is not opened)",
+    ),
     ("cli.py", "VOCABULARY_FILENAME,"): (1, "the walker's file list of `nell health check` (" + _NAME_LIST + ")"),
     ("cli.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("cli.py", "load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True)"): (
+    ("cli.py", "load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)"): (
         1,
         "`nell interest list`: " + _LOAD + " (read-only: no repair, no write)",
     ),
-    ("cli.py", "vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir))"): (
+    ("cli.py", "vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir)"): (
         1,
         "the rebuild step's removal of core entries: the shared writer's own function (spec section 9)",
     ),
-    ("emotion/vocabulary_access.py", "persona_loader.adopt_copy(vocabulary_file.vocabulary_path(persona_dir))"): (
+    ("emotion/vocabulary_access.py", "vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir, **dry_kwargs(dry_reads)"): (
         1,
         "the no-bridge read-only path: the loader adopts the copy of her file",
     ),
-    ("emotion/vocabulary_access.py", "written = vocabulary_file.add(vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at])"): (
+    ("emotion/vocabulary_access.py", "vocabulary_file.vocabulary_path(persona_dir), [kept[i] for i in valid_at], persona_dir=persona_dir"): (
         1,
         "the owner's add: the shared writer's own function",
     ),
@@ -203,22 +227,30 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
     ),
     ("health/alarm.py", "VOCABULARY_FILENAME,"): (1, "the set of identity files whose reset raises an alarm (" + _NAME_LIST + ")"),
     ("health/alarm.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
+    ("health/question_notice.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (2, _IMPORT),
+    ("health/question_notice.py", 'VOCABULARY_FILENAME: f"the app builds the emotion list from {kindled}\'s memories",'): (
+        1,
+        "what the window's notice about a gone link to her file says is used meanwhile (the name only, nothing is opened)",
+    ),
+    ("health/question_notice.py", 'told = ("voice.md", "tunables.toml", "persona_config.json", "creative_dna.json", VOCABULARY_FILENAME, "identity_ed25519.key")'): (
+        1,
+        "the files whose held-back write at a gone link is also told in the window (#838 B75; the name only, nothing is opened)",
+    ),
     ("health/vocab_repair.py", "vocab_path = vocabulary_file.vocabulary_path(persona_dir)"): (
         1,
-        "the vocabulary repair's read: json_io `read_json` with `Recovery.CONTENT` (no repair, no write); every change goes through vocabulary_file",
+        "the vocabulary repair's path: it reads through `vocabulary_file.repair_and_clean` and every change goes through vocabulary_file",
     ),
-    ("health/vocab_repair.py", "vocabulary_file.vocabulary_path(persona_dir),"): (
+    ("health/vocab_repair.py", "data = vocabulary_file.repair_and_clean(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir).data"): (
         1,
-        "the placeholder check's read: json_io `read_json` with `Recovery.CONTENT` (no repair, no write)",
+        "the placeholder check's read: through the accessor (`vocabulary_file.repair_and_clean`)",
     ),
-    ("health/walker.py", 'VOCABULARY_FILENAME: {"version": 1, "emotions": []},'): (1, "the walker's table of default file contents (" + _NAME_LIST + ")"),
     ("health/walker.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("health/walker.py", "if name == VOCABULARY_FILENAME:"): (
+    ("health/walker.py", "anomaly = _read_vocabulary(persona_dir / VOCABULARY_FILENAME, persona_dir=persona_dir)"): (
         1,
-        "picks her file out of the walker's list: it goes to `_read_vocabulary`, which repairs only in the owner, through vocabulary_file",
+        "the walker's own branch for her file: it goes to `_read_vocabulary`, which repairs in any process, through vocabulary_file",
     ),
     ("mcp_server/__init__.py", "from brain.emotion.vocabulary_file import vocabulary_path"): (1, _IMPORT),
-    ("mcp_server/__init__.py", "load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True)"): (
+    ("mcp_server/__init__.py", "load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)"): (
         1,
         "the MCP server's start: " + _LOAD + " (read-only: no repair, no write)",
     ),
@@ -226,10 +258,14 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the migrator's first vocabulary file: written by `vocabulary_file.add` (the shared writer) before any memory is created",
     ),
-    ("recovery/engine.py", 'for name in ("memories.db", "hebbian.db", VOCABULARY_FILENAME):'): (
+    ("recovery/engine.py", "for name in (*PAIR_DATABASES, VOCABULARY_FILENAME):"): (
+        1,
+        "the recover backup names her file beside the databases it copies; the byte copy is the next pinned line",
+    ),
+    ("recovery/engine.py", "if name == VOCABULARY_FILENAME:  # not a database: a byte copy"): (
         1,
         "the recover backup copies her file byte for byte with shutil.copy2: this site READS THE FILE ITSELF, not through vocabulary_file or "
-        "json_io (known, behaviour unchanged here; recorded in step17-decisions.md for Planning)",
+        "json_io (#838 spec 8.10: a plain safety copy; recorded in step17-decisions.md for Planning)",
     ),
     ("recovery/engine.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
     ("self_model/reconcile.py", 'VOCABULARY_FILENAME: f"the file that holds your list of emotion names ({VOCABULARY_FILENAME})",'): (
@@ -426,8 +462,11 @@ def test_the_registry_and_the_copy_state_are_used_only_by_their_owners() -> None
     sources = _brain_sources()
     vocab_private = _private(top_level_names(trees[VOCABULARY]))
     file_private = _private(top_level_names(trees[VOCABULARY_FILE]))
-    hits = [(rel, n) for rel, n, _name in module_misuse(trees, "vocabulary", _vocabulary_allowed(vocab_private))]
-    hits += [(rel, n) for rel, n, _name in module_misuse(trees, "vocabulary_file", _vocabulary_file_allowed(file_private))]
+    # Each shape module_misuse flags needs the module's name written in the file, so a file without "vocabulary" cannot hit.
+    # Walk only the files that name it: the call then stays within the CPU budget (tests/slow_budget.py).
+    naming = {rel: tree for rel, tree in trees.items() if "vocabulary" in sources[rel]}
+    hits = [(rel, n) for rel, n, _name in module_misuse(naming, "vocabulary", _vocabulary_allowed(vocab_private))]
+    hits += [(rel, n) for rel, n, _name in module_misuse(naming, "vocabulary_file", _vocabulary_file_allowed(file_private))]
     problems = pin_problems(_keyed(sources, hits), PINNED_RESTRICTED_USES)
     assert not problems, (
         "the registry (_REGISTRY, register, replace_entry, _unregister), the copy-following state or a private name of the vocabulary "
@@ -587,7 +626,7 @@ TIDIER_HITS: dict[tuple[str, str], tuple[int, str]] = {
     ("engines/research_notes.py", '_SAFE = re.compile(r"[^A-Za-z0-9._-]")'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("engines/research_notes.py", 'safe = _SAFE.sub("_", interest_id) or "_"'): (1, "not a feeling name: makes an interest id safe for a file name"),
     ("update/install.py", 'return re.sub(r"[-_.]+", "-", name).lower()'): (1, "not a feeling name: normalizes a pip requirement name (PEP 503 form)"),
-    ("health/attempt_heal.py", 'return iso_utc(now).replace(":", "-")'): (1, "not a feeling name: a timestamp made safe for a quarantine file name"),
+    ("utils/time.py", 'return iso_utc(now).replace(":", "-")'): (1, "not a feeling name: a timestamp made safe for a quarantine file name"),
     ("memory/known_names.py", "if ch.isalnum():"): (1, "not a feeling name: the text as the full-text index's tokenizer sees it (words of letters and digits), for the known-names search"),
     ("memory/store.py", 'pieces = [p for token in query for p in re.split(r"[^A-Za-z0-9]+", token)]'): (1, "not a feeling name: splits a recall search query into words"),
     ("memory/store.py", 'pieces = re.split(r"[^A-Za-z0-9]+", query)'): (1, "not a feeling name: splits a recall search query into words"),

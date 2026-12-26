@@ -61,7 +61,7 @@ def build_outbound_recall_block(
         lines.append(f'- {local_display(r.ts)} ({urgency}) — "{preview}" — state: {state}')
 
     if unclear_rows:
-        user_name = PersonaConfig.load(persona_dir / "persona_config.json").user_name or "the user"
+        user_name = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_name or "the user"
         lines.append("")
         lines.append("Pending uncertainty:")
         for r in unclear_rows:

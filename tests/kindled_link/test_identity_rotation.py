@@ -35,15 +35,13 @@ def test_rotate_new_key_loaded_by_load_or_create(tmp_path) -> None:
 def test_rotate_key_file_is_atomic(tmp_path, monkeypatch) -> None:
     """A mid-write failure leaves the OLD key in place, not a truncated file."""
 
-    import brain.kindled_link.identity as idmod
-
     KindledIdentity.load_or_create(tmp_path)
     original_key_id = KindledIdentity.load_or_create(tmp_path).key_id
 
     def fail_replace(src, dst):
         raise OSError("disk full")
 
-    monkeypatch.setattr(idmod.os, "replace", fail_replace)
+    monkeypatch.setattr("os.replace", fail_replace)
     with pytest.raises(OSError):
         KindledIdentity.rotate(tmp_path)
 

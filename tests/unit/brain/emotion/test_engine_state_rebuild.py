@@ -186,14 +186,14 @@ def test_no_bridge_her_file_is_read_read_only_for_the_run(tmp_path: Path) -> Non
     assert sorted(p.name for p in tmp_path.iterdir()) == [VOCAB]
 
 
-@pytest.mark.no_base_failure(reason="a pin of the old fault behavior kept: on base a file that was not JSON also left the built-in answer and was not touched")
+@pytest.mark.no_base_failure(reason="a pin of the old fault behavior kept: on base a file that could not be read also left the built-in answer")
 def test_no_bridge_and_an_unreadable_file_leave_the_built_in_answer(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    (tmp_path / VOCAB).write_text("{not json", encoding="utf-8")
+    (tmp_path / VOCAB).mkdir()  # there, and cannot be read
     engine = _engine(tmp_path)
     with caplog.at_level(logging.WARNING):
         assert engine.half_life("joy") == 3.0
         assert engine.half_life("unknown_word") == 14.0
-    assert (tmp_path / VOCAB).read_text(encoding="utf-8") == "{not json"  # read-only: nothing quarantined or reset
+    assert (tmp_path / VOCAB).is_dir()  # nothing quarantined or reset
 
 
 def test_the_bridge_answers_the_lookup_for_a_process_that_keeps_no_copy_and_each_call_asks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,7 +263,7 @@ def test_the_owner_reads_the_registry_on_every_call(tmp_path: Path) -> None:
 @pytest.mark.no_base_failure(reason="step 15 moved the setup from the registry to her file (a non-owner's copy now follows the file); the base engine already read that file's half-life and answered the built-in one with one warning for a number that is not finite and above zero, so this is unchanged by design")
 @pytest.mark.parametrize(
     ("name", "days"),
-    [("odd_zero", 0), ("odd_negative", -3), ("odd_nan", float("nan")), ("odd_inf", float("inf"))],
+    [("odd_zero", 0), ("odd_negative", -3)],  # NaN and infinity are a damaged entry, repaired by the read (#838 3.14)
 )
 def test_a_half_life_that_is_not_a_finite_number_above_zero_takes_the_built_in_answer_with_one_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, days: float
@@ -895,14 +895,15 @@ def test_a_run_record_with_more_fields_than_today_keeps_the_known_ones(tmp_path:
     assert state.emotions["joy"].snapshot[0].run == RunRecord("2026-06-05", -1, "2026-06-08")
 
 
-def test_a_state_still_holding_the_dropped_oldest_entry_field_is_valid_and_it_is_not_written_back(tmp_path: Path) -> None:
-    """A state written by a development build carries `oldest_entry_at`; whatever it holds, the state stays usable and the key goes at the next save."""
+def test_a_state_still_holding_the_dropped_oldest_entry_field_is_valid_and_it_is_carried_unread(tmp_path: Path) -> None:
+    """A state written by a development build carries `oldest_entry_at`; whatever it holds, the state stays usable. Nothing reads
+    the key, and like any name the app does not know it is written back (#838 3.13)."""
     for value in ("not a time", [], 5, None, "2026-06-01T00:00:00Z"):
         data = _valid_json()
         data["oldest_entry_at"] = value
         engine_files.validate_state(data)
         state = engine_files.state_from_json(data, label=f"leftover {tmp_path}")
-        assert "oldest_entry_at" not in engine_files.state_to_json(state)
+        assert engine_files.state_to_json(state)["oldest_entry_at"] == value
         assert not hasattr(state, "oldest_entry_at")
 
 
@@ -1470,7 +1471,9 @@ def test_the_files_are_written_with_the_modes_the_design_names(
 
     monkeypatch.setattr(engine_files, "write_json", spy)
     engine_files.save_state(tmp_path, _full_state())
-    assert calls == [("emotion_state.json", {"backups": 3, "indent": None, "verify": False})]
+    [(name, kwargs)] = calls
+    kwargs.pop("keep_no_copy")  # the S78 question, tested by its behaviour in test_save_state_damaged_838.py
+    assert (name, kwargs) == ("emotion_state.json", {"backups": 3, "indent": None, "verify": False, "persona_dir": tmp_path})
 
 
 # --- is_live() ---------------------------------------------------------------------------------

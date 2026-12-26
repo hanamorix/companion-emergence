@@ -97,7 +97,8 @@ notes while you're away, and Kindled Links (preview).
   removed on LOSE). Migration settling window (import-grace exemption).
 - MCP tool server with privacy-aware audit logging.
 - Health checks and data-file self-healing.
-- SQLite WAL + 5s busy_timeout on MemoryStore + HebbianMatrix + WorksStore.
+- SQLite WAL + busy_timeout: 30s on MemoryStore + HebbianMatrix, 5s on
+  WorksStore.
 - JSONL readers stream line-by-line (no full-file memory spike).
 - About 15,000 Python tests, run in parallel in CI on macOS, Ubuntu and
   Windows (Python 3.13 and 3.14); ruff clean.

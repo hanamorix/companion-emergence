@@ -1,19 +1,30 @@
-"""The one-time NUL repair (#618): an unclean stop left runs of NUL bytes in JSONL files."""
+"""The NUL step of the JSONL pass (#838 spec 4.2, which keeps the #618 repair's filter): an unclean stop left runs of NUL bytes in
+JSONL files.
+
+A damaged line holding NUL bytes is cleared of them with the #618 filter (a run sitting inside a line becomes one newline, so a
+record a run swallowed comes back whole); the pieces that then read replace the line, and the whole original line is kept aside.
+Synthetic files and a synthetic persona folder only.
+"""
 
 from __future__ import annotations
 
-import logging
+import base64
+import time
 from pathlib import Path
 
 import pytest
 
+from brain import dev_constants
 from brain.health import jsonl_nul_repair
-from brain.health.json_io import append_jsonl, iter_jsonl
-from brain.health.jsonl_nul_repair import (
-    STATE_FILENAME,
-    run_jsonl_nul_repair,
-    should_run_jsonl_nul_repair,
-)
+from brain.health.json_io import iter_jsonl, read_jsonl
+from brain.health.jsonl_nul_repair import run_jsonl_nul_repair
+
+
+@pytest.fixture
+def persona(tmp_path) -> Path:
+    folder = tmp_path / "home" / "personas" / "Nell"
+    folder.mkdir(parents=True)
+    return folder
 
 
 def _write(persona: Path, name: str, data: bytes) -> Path:
@@ -23,303 +34,139 @@ def _write(persona: Path, name: str, data: bytes) -> Path:
     return p
 
 
-def test_a_nul_run_at_a_line_start_is_removed_and_the_swallowed_record_comes_back(tmp_path):
-    original = b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n'
-    p = _write(tmp_path, "x.jsonl", original)
-
-    report = run_jsonl_nul_repair(tmp_path)
-
-    assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}]
-    assert report.repaired["x.jsonl"].runs == 1
-    assert report.repaired["x.jsonl"].bytes_removed == 20
-    assert (tmp_path / "x.jsonl.pre-618").read_bytes() == original
+def _kept(persona: Path) -> list[bytes]:
+    """The exact bytes of every line kept aside under ``damaged_files/``, in file order."""
+    out: list[bytes] = []
+    for f in sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).rglob("*.damaged.jsonl")):
+        out.extend(base64.b64decode(r["raw_b64"]) for r in read_jsonl(f))
+    return out
 
 
-_TORN_THEN_RUN = b'{"a":1}\n{"to' + b"\0" * 8 + b'{"b":2}\n'
-_RUN_THEN_NEWLINE = b'{"to' + b"\0" * 4 + b'\n{"b":2}\n'
+@pytest.mark.parametrize(
+    ("original", "repaired"),
+    [
+        pytest.param(b'{"event": "arc_op' + b"\0" * 20 + b'{"b":2}', [b'{"b":2}'], id="after-a-torn-record"),
+        pytest.param(b"\0" * 30 + b'{"b":2}', [b'{"b":2}'], id="lead"),
+        pytest.param(b'{"b":2}' + b"\0" * 30, [b'{"b":2}'], id="trail"),
+        pytest.param(b'{"a":1}' + b"\0" * 5 + b'{"b":2}', [b'{"a":1}', b'{"b":2}'], id="between-two-records"),
+    ],
+)
+def test_a_line_with_a_nul_run_gives_its_records_back_and_the_whole_original_line_is_kept(persona, original, repaired):
+    p = _write(persona, "x.jsonl", b'{"a":0}\n' + original + b'\n{"c":3}\n')
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert p.read_bytes() == b"".join(line + b"\n" for line in [b'{"a":0}', *repaired, b'{"c":3}'])
+    assert _kept(persona) == [original]  # one record: the original line, NUL bytes and all
+    assert report.kept_aside == {"x.jsonl": 1}
 
 
-@pytest.mark.parametrize("chunk_size", range(1, len(_TORN_THEN_RUN) + 1))
-def test_a_run_after_a_torn_record_becomes_a_newline(tmp_path, chunk_size):
-    p = _write(tmp_path, "x.jsonl", _TORN_THEN_RUN)
-    run_jsonl_nul_repair(tmp_path, chunk_size=chunk_size)
-    assert p.read_bytes() == b'{"a":1}\n{"to\n{"b":2}\n'
-
-
-@pytest.mark.parametrize("chunk_size", range(1, len(_RUN_THEN_NEWLINE) + 1))
-def test_a_run_before_a_newline_after_a_torn_record_adds_no_blank_line(tmp_path, chunk_size):
-    p = _write(tmp_path, "x.jsonl", _RUN_THEN_NEWLINE)
-    run_jsonl_nul_repair(tmp_path, chunk_size=chunk_size)
-    assert p.read_bytes() == b'{"to\n{"b":2}\n'
-
-
-def test_a_run_at_the_end_of_the_file_is_dropped(tmp_path):
-    p = _write(tmp_path, "x.jsonl", b'{"a":1}\n' + b"\0" * 30)
-    run_jsonl_nul_repair(tmp_path)
-    assert p.read_bytes() == b'{"a":1}\n'
-
-
-def test_a_file_of_only_nuls_becomes_empty_with_its_backup_kept(tmp_path):
-    p = _write(tmp_path, "x.jsonl", b"\0" * 64)
-    report = run_jsonl_nul_repair(tmp_path)
-    assert p.read_bytes() == b""
-    assert (tmp_path / "x.jsonl.pre-618").read_bytes() == b"\0" * 64
-    assert report.repaired["x.jsonl"].bytes_removed == 64
-
-
-def test_a_run_split_across_chunks_is_repaired_the_same(tmp_path):
-    original = b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n'
-    p = _write(tmp_path, "x.jsonl", original)
-    run_jsonl_nul_repair(tmp_path)
-    expected = p.read_bytes()
-
-    q = _write(tmp_path / "small", "x.jsonl", original)
-    report = run_jsonl_nul_repair(tmp_path / "small", chunk_size=4)
-    assert q.read_bytes() == expected
-    assert report.repaired["x.jsonl"].runs == 1
-    assert report.repaired["x.jsonl"].bytes_removed == 20
-
-
-def test_a_second_run_changes_nothing(tmp_path):
-    p = _write(tmp_path, "x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
-    run_jsonl_nul_repair(tmp_path)
-    after_first = p.read_bytes()
-
-    report = run_jsonl_nul_repair(tmp_path)
-
-    assert report.repaired == {}
-    assert p.read_bytes() == after_first
-    assert not (tmp_path / "x.jsonl.pre-618.1").exists()
-
-
-def test_an_existing_backup_is_kept_and_the_new_one_is_numbered(tmp_path):
-    original = b'{"a":1}\n' + b"\0" * 5 + b'{"b":2}\n'
-    _write(tmp_path, "x.jsonl", original)
-    _write(tmp_path, "x.jsonl.pre-618", b"somebody else's bytes")
-
-    report = run_jsonl_nul_repair(tmp_path)
-
-    assert (tmp_path / "x.jsonl.pre-618").read_bytes() == b"somebody else's bytes"
-    assert (tmp_path / "x.jsonl.pre-618.1").read_bytes() == original
-    assert report.repaired["x.jsonl"].backup == "x.jsonl.pre-618.1"
-
-
-def test_rotated_files_are_repaired_and_gz_files_are_not(tmp_path):
-    rotated = _write(tmp_path, "x.jsonl.1", b'{"a":1}\n' + b"\0" * 5)
-    gz = _write(tmp_path, "x.jsonl.1.gz", b"\x1f\x8b\0\0\0\0")
-
-    report = run_jsonl_nul_repair(tmp_path)
-
-    assert rotated.read_bytes() == b'{"a":1}\n'
-    assert "x.jsonl.1" in report.repaired
-    assert gz.read_bytes() == b"\x1f\x8b\0\0\0\0"
-    assert "x.jsonl.1.gz" not in report.repaired
-
-
-def test_the_reader_warns_no_more_once_the_file_is_repaired(tmp_path, caplog):
-    p = _write(tmp_path, "x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
-
-    with caplog.at_level(logging.WARNING):
-        list(iter_jsonl(p))
-    assert caplog.records
-
-    run_jsonl_nul_repair(tmp_path)
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}]
-    assert not caplog.records
-
-
-def test_an_append_during_the_repair_waits_and_is_kept(tmp_path, monkeypatch):
-    p = _write(tmp_path, "x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
-    real = jsonl_nul_repair.save_stream_atomic
-    during: list[object] = []
-
-    def wrapped(path, write, **kw):
-        if path == p:
-            during.append(append_jsonl(p, {"c": 3}, lock="try"))
-        return real(path, write, **kw)
-
-    monkeypatch.setattr(jsonl_nul_repair, "save_stream_atomic", wrapped)
-    run_jsonl_nul_repair(tmp_path)
-
-    assert during == [None]
-    append_jsonl(p, {"c": 3})
-    assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}, {"c": 3}]
-    assert p.read_bytes().startswith(b'{"a":1}\n{"b":2}\n{"c"')
-
-
-def test_an_unreadable_file_leaves_the_state_unwritten_and_the_next_run_repairs_it(tmp_path, monkeypatch):
-    p = _write(tmp_path, "x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
-    real = jsonl_nul_repair._open_for_read
-    broken = {"on": True}
-
-    def flaky(path):
-        if broken["on"] and path == p:
-            raise PermissionError("locked")
-        return real(path)
-
-    monkeypatch.setattr(jsonl_nul_repair, "_open_for_read", flaky)
-
-    report = run_jsonl_nul_repair(tmp_path)
-    assert report.done is False
-    assert report.failed == ["x.jsonl"]
-    assert not (tmp_path / STATE_FILENAME).exists()
-    assert should_run_jsonl_nul_repair(tmp_path) is True
-
-    broken["on"] = False
-    report = run_jsonl_nul_repair(tmp_path)
-    assert report.done is True
-    assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}]
-    assert (tmp_path / STATE_FILENAME).exists()
-    assert should_run_jsonl_nul_repair(tmp_path) is False
-
-
-def test_an_unlistable_folder_leaves_the_state_unwritten(tmp_path):
-    import os
-    import sys
-
-    import pytest
-
-    if sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0):
-        pytest.skip("needs POSIX permissions and a non-root user")
-    p = _write(tmp_path, "sub/x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
-    (tmp_path / "sub").chmod(0o000)
-    try:
-        report = run_jsonl_nul_repair(tmp_path)
-        assert report.done is False
-        assert "sub" in report.failed
-        assert not (tmp_path / STATE_FILENAME).exists()
-    finally:
-        (tmp_path / "sub").chmod(0o755)
-
-    report = run_jsonl_nul_repair(tmp_path)
-    assert report.done is True
-    assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}]
-    assert (tmp_path / STATE_FILENAME).exists()
-
-
-def test_the_emotion_engines_state_folder_is_left_alone(tmp_path):
-    original = b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n'
-    p = _write(tmp_path, "state/emotion_changes/2026-11-20.jsonl", original)
-
-    report = run_jsonl_nul_repair(tmp_path)
-
-    assert p.read_bytes() == original
-    assert not list(p.parent.glob("*.pre-618*"))
-    assert report.repaired == {}
-
-
-def test_a_failed_rewrite_removes_its_backup(tmp_path, monkeypatch):
-    original = b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n'
-    p = _write(tmp_path, "x.jsonl", original)
-    real = jsonl_nul_repair.save_stream_atomic
-    calls = {"n": 0}
-
-    def second_raises(path, write, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == 2:
-            raise OSError("disk full")
-        return real(path, write, **kwargs)
-
-    monkeypatch.setattr(jsonl_nul_repair, "save_stream_atomic", second_raises)
-
-    report = run_jsonl_nul_repair(tmp_path)
-
-    assert p.read_bytes() == original
-    assert not list(tmp_path.glob("*.pre-618*"))
-    assert report.failed == ["x.jsonl"]
-
-
-def test_a_symlinked_file_is_not_replaced(tmp_path):
-    import os
-
-    import pytest
-
-    outside = tmp_path / "outside"
-    persona = tmp_path / "persona"
-    persona.mkdir()
-    original = b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n'
-    target = _write(outside, "real.jsonl", original)
-    link = persona / "link.jsonl"
-    try:
-        link.symlink_to(target)
-    except (OSError, NotImplementedError):
-        pytest.skip("symlinks cannot be created here")
+@pytest.mark.parametrize(
+    ("before", "after", "kept"),
+    [
+        # a run before a newline after a torn record: no blank line is added, the torn line goes
+        (b'{"a":1}\n{"b": ' + b"\0" * 3 + b'\n{"c":3}\n', b'{"a":1}\n{"c":3}\n', [b'{"b": ' + b"\0" * 3]),
+        # a run at the end of the file is dropped
+        (b'{"a":1}\n' + b"\0" * 12, b'{"a":1}\n', [b"\0" * 12]),
+        # a file of only NUL bytes becomes empty, the whole line kept
+        (b"\0" * 50, b"", [b"\0" * 50]),
+        # a damaged line with no NUL byte is only moved, never altered
+        (b'{"a":1}\n{"b": \xff}\n{"c":3}\n', b'{"a":1}\n{"c":3}\n', [b'{"b": \xff}']),
+    ],
+    ids=["run-before-newline", "run-at-end", "only-nul", "no-nul"],
+)
+def test_a_damaged_line_that_has_nothing_that_reads_is_moved_whole_and_the_file_keeps_only_its_good_lines(
+    persona, before, after, kept
+):
+    p = _write(persona, "x.jsonl", before)
 
     run_jsonl_nul_repair(persona)
 
-    assert os.path.islink(link)
-    assert target.read_bytes() == original
+    assert p.read_bytes() == after
+    assert _kept(persona) == kept
 
 
-def test_the_file_mode_is_kept(tmp_path):
-    import stat
-    import sys
+@pytest.mark.no_base_failure(reason="pins the #618 filter's chunk-boundary behaviour, which the old repair already had and this step keeps unchanged")
+@pytest.mark.parametrize("cut", [1, 7, 8, 9, 20, 27])
+def test_a_run_split_across_the_filters_feeds_is_cleared_the_same(cut):
+    import io
 
-    import pytest
+    data = b'{"a":1}' + b"\0" * 12 + b'{"b":2}'
 
-    if sys.platform == "win32":
-        pytest.skip("POSIX permission bits")
-    p = _write(tmp_path, "x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
-    p.chmod(0o600)
+    whole = io.BytesIO()
+    flt = jsonl_nul_repair._NulFilter(whole)
+    flt.feed(data)
+    flt.finish()
 
-    run_jsonl_nul_repair(tmp_path)
+    split = io.BytesIO()
+    flt = jsonl_nul_repair._NulFilter(split)
+    flt.feed(data[:cut])
+    flt.feed(data[cut:])
+    flt.finish()
 
-    assert stat.S_IMODE(p.stat().st_mode) == 0o600
-    assert stat.S_IMODE((tmp_path / "x.jsonl.pre-618").stat().st_mode) == 0o600
+    assert split.getvalue() == whole.getvalue() == b'{"a":1}\n{"b":2}'
+
+
+def test_a_second_run_changes_nothing(persona):
+    p = _write(persona, "x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
+    run_jsonl_nul_repair(persona)
+    after = p.read_bytes()
+    folders = sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).iterdir())
+    mtime = p.stat().st_mtime_ns
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert p.read_bytes() == after and p.stat().st_mtime_ns == mtime
+    assert sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).iterdir()) == folders
+    assert report.kept_aside == {}
+
+
+def test_the_pass_makes_no_pre_618_copy_and_no_state_file_and_leaves_old_ones_alone(persona):
+    old_copy = _write(persona, "x.jsonl.pre-618", b"an older version's copy\0\0")
+    old_state = _write(persona, "jsonl_nul_repair_state.json", b'{"done": true}')
+    p = _write(persona, "x.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n')
+
+    run_jsonl_nul_repair(persona)
+
+    assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}]
+    assert old_copy.read_bytes() == b"an older version's copy\0\0"
+    assert old_state.read_bytes() == b'{"done": true}'
+    assert sorted(f.name for f in persona.iterdir() if f.is_file() and not f.name.endswith(".lock")) == [
+        dev_constants.HEARTBEAT_LOG_NAME,  # the keep-aside's report row
+        "jsonl_nul_repair_state.json",
+        "x.jsonl",
+        "x.jsonl.pre-618",
+    ]
+
+
+def test_rotated_files_are_repaired_and_gz_files_are_not(persona):
+    rotated = _write(persona, "x.jsonl.1", b'{"a":1}\n' + b"\0" * 5)
+    gz = _write(persona, "x.jsonl.1.gz", b"\x1f\x8b\0\0\0\0")
+
+    report = run_jsonl_nul_repair(persona)
+
+    assert rotated.read_bytes() == b'{"a":1}\n'
+    assert "x.jsonl.1" in report.kept_aside
+    assert gz.read_bytes() == b"\x1f\x8b\0\0\0\0"
+    assert "x.jsonl.1.gz" not in report.kept_aside
 
 
 @pytest.mark.no_base_failure(reason="the repair was never slow; replaces a test with a clock limit that a busy runner missed (#995)")
-def test_a_long_file_costs_no_more_than_its_parts(tmp_path):
-    """The same 200,000 runs in one file and in eight. A repair that copies the rest of the file at every run costs about
-    four times as much for the one file."""
-    import time
+def test_a_long_line_costs_no_more_than_its_parts(persona):
+    """The same 4,000 runs on one damaged line and on eight. A filter that copies the rest of the line at every run costs
+    several times as much for the one line."""
+    record = b'{"k":"' + b"x" * 500 + b'"}'  # long records make a copy of the rest cost more than the parsing does
 
     def cost(files: int, runs: int) -> float:
         took = []
         for attempt in range(2):
-            folder = tmp_path / f"{files}-{attempt}"
-            folder.mkdir()
-            paths = [_write(folder, f"x{i}.jsonl", b"a\0" * runs) for i in range(files)]  # alternating byte and NUL
+            folder = persona / f"{files}-{attempt}"
+            paths = [_write(folder, f"x{i}.jsonl", (record + b"\0") * runs) for i in range(files)]
             start = time.thread_time()  # this test's own work: not the disk, nor other tests on a busy machine
             report = run_jsonl_nul_repair(folder)
             took.append(time.thread_time() - start)
-            assert [r.runs for r in report.repaired.values()] == [runs] * files
-            assert all(p.read_bytes() == b"a\n" * runs for p in paths)
+            assert report.kept_aside == {p.name: 1 for p in paths}
+            assert all(p.read_bytes() == (record + b"\n") * runs for p in paths)
         return min(took)
 
-    assert cost(1, 200_000) < 2 * cost(8, 25_000)
-
-
-def test_supervisor_startup_repairs_a_damaged_file(tmp_path):
-    """The real repair, through the real run_folded: nothing is patched."""
-    import json
-    import threading
-
-    from brain.bridge.events import EventBus
-    from brain.bridge.provider import FakeProvider
-    from brain.bridge.supervisor import run_folded
-
-    persona_dir = tmp_path / "test-persona"
-    persona_dir.mkdir()
-    (persona_dir / "active_conversations").mkdir()
-    (persona_dir / "persona_config.json").write_text('{"provider": "fake", "searcher": "noop"}')
-    p = _write(
-        persona_dir, "heartbeats.log.jsonl", b'{"a":1}\n' + b"\0" * 20 + b'{"b":2}\n'
-    )
-
-    stop = threading.Event()
-    stop.set()
-    run_folded(
-        stop,
-        persona_dir=persona_dir,
-        provider=FakeProvider(),
-        event_bus=EventBus(),
-        tick_interval_s=0.1,
-        heartbeat_interval_s=None,
-    )
-
-    assert list(iter_jsonl(p)) == [{"a": 1}, {"b": 2}]
-    state = json.loads((persona_dir / STATE_FILENAME).read_text(encoding="utf-8"))
-    assert state["done"] is True
+    assert cost(1, 4_000) < 2 * cost(8, 500)

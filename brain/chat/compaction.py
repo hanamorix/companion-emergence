@@ -34,12 +34,15 @@ from brain import prompt_strings
 from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import LLMProvider
 from brain.ingest.buffer import (
+    NotNow,
     acquire_compaction_lock,
     archive_once,
+    keep_damaged_turns_aside,
     read_cursor,
     read_session,
     release_compaction_lock,
     rewrite_session_atomic,
+    session_append_lock,
     turn_identity,
 )
 from brain.utils.time import to_local
@@ -424,6 +427,7 @@ class CompactionResult:
     fell_soft: bool          # provider failed → deterministic note used
     reaped_stale_lock: bool  # a crashed predecessor's lock was reaped
     reason: str = ""         # why a no-op happened (for the log)
+    not_now: NotNow | None = None  # the conversation cannot be rewritten now: busy, or the file at fault
 
 
 def _parse_ts(raw: object) -> datetime | None:
@@ -470,6 +474,24 @@ def summary_gen(row: dict | None) -> int:
         return 0
 
 
+def _still_held(persona_dir, session_id: str, removable: list[dict], summary: dict | None) -> bool:
+    """The look a rewrite takes under the append lock, before it writes anything (#838 B31): does the file still hold at
+    least one of the turns it is about to archive, or, where it archives none, the summary? False for a file that is gone
+    (a conversation closed during the model call stays closed).
+
+    Accepted cost of the lock (#838 B31): a message that waits for it holds the list of open conversations meanwhile, and
+    the bridge can stop answering altogether for that time, as it can during a rollover or a repair of damaged lines; the
+    compaction runs more often than those. From the call of ``keep_damaged_turns_aside`` to the replace, the archive write
+    included, measured once on a loaded virtual machine: 0.3 s for a conversation file of 1 MB, 0.9 s at 5 MB, 1.9 s at
+    20 MB. A put-back of lost lines adds about 2 s at 5 MB and 4 to 12 s at 20 MB. A slower disk was not measured.
+
+    Accepted edge: with a daily copy, a file made anew after a close gets the old summary put back into it. A fold that
+    only graduates then passes this look, graduates that summary into the new file and archives it a second time. That
+    needs a close during the fold's model call and a later message before the lock; no turn is lost or doubled."""
+    wanted = {turn_identity(t) for t in removable or [summary]}
+    return any(turn_identity(t) in wanted for t in read_session(persona_dir, session_id))
+
+
 def compact_conversation(
     persona_dir,
     session_id: str,
@@ -492,11 +514,15 @@ def compact_conversation(
 
     reaped = False
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
-        return CompactionResult(False, 0, 0, False, False, reason="locked")
+        return CompactionResult(False, 0, 0, False, False, reason="locked", not_now=NotNow(None))
     # We acquired (possibly after reaping); we can't cheaply tell here whether a
     # reap happened, so surface it via the lock module if needed later. Keep
     # False — reaping is logged inside acquire on the rare path.
     try:
+        # Before the first read, so that a record recovered from a damaged line (a summary too) is in it.
+        kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True)
+        if isinstance(kept, NotNow):
+            return CompactionResult(False, 0, 0, False, reaped, reason="not_now", not_now=kept)
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -631,47 +657,50 @@ def compact_conversation(
             },
         }
 
-        # --- Archive BEFORE mutating the live buffer (lossless-before-lossy) ----
-        # Archive the removed raw turns and, when folding, the old summary being
-        # superseded (so the provenance chain keeps every faded version).
-        archive_records = list(removable)
-        if fold_existing_summary and existing_summary is not None:
-            archive_records.append(existing_summary)
-        try:
-            written = archive_once(persona_dir, session_id, archive_records, new_gen=new_gen)
-            if written <= 0 and archive_records:
-                raise OSError("archive append wrote zero bytes")
-        except Exception:
-            logger.exception(
-                "compaction: archive write failed session=%s; buffer left untouched",
-                session_id,
-            )
-            return CompactionResult(
-                False, 0, summary_gen(existing_summary), fell_soft, reaped,
-                reason="archive_failed",
-            )
+        # --- Archive and rewrite, under the append lock ------------------------
+        # The append lock (#838 B31) is taken only now, after the model call, and held
+        # to the replace: a turn saved meanwhile waits and goes into the rewritten file.
+        with session_append_lock(persona_dir, session_id):
+            kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True, lock_held=True)
+            if isinstance(kept, NotNow):
+                return CompactionResult(False, 0, summary_gen(existing_summary), fell_soft, reaped, reason="not_now", not_now=kept)
+            if not _still_held(persona_dir, session_id, removable, existing_summary):
+                return CompactionResult(False, 0, summary_gen(existing_summary), fell_soft, reaped, reason="nothing_aged")
 
-        # --- Install [summary, *retained] atomically ---------------------------
-        # Re-read the live buffer just before the rewrite and rebuild the retained
-        # set from CURRENT turns minus the archived ones (by identity). The
-        # summarize step above is a slow provider call (the claude CLI, seconds);
-        # a concurrent chat turn for this session may have appended new turns via
-        # ingest_turn during that window. Rewriting from the stale snapshot would
-        # os.replace those appends away (lost-update). Reconstructing from the
-        # re-read preserves them — shrinking the loss window from the whole
-        # summarize to the µs between this re-read and os.replace. (`ingest_turn`
-        # takes no compaction lock by design — appends must stay fast.)
-        archived_ids: list[tuple] = [turn_identity(t) for t in removable]
-        current = read_session(persona_dir, session_id)
-        _, current_raw = _split_buffer(current)
-        retained_now: list[dict] = []
-        for t in current_raw:
-            tid = turn_identity(t)
-            if tid in archived_ids:
-                archived_ids.remove(tid)  # consume once (multiset-safe vs dup turns)
-            else:
-                retained_now.append(t)
-        rewrite_session_atomic(persona_dir, session_id, [summary_row, *retained_now])
+            # Archive BEFORE mutating the live buffer (lossless-before-lossy): the removed
+            # raw turns and, when folding, the old summary being superseded (so the
+            # provenance chain keeps every faded version).
+            archive_records = list(removable)
+            if fold_existing_summary and existing_summary is not None:
+                archive_records.append(existing_summary)
+            try:
+                written = archive_once(persona_dir, session_id, archive_records, new_gen=new_gen)
+                if written <= 0 and archive_records:
+                    raise OSError("archive append wrote zero bytes")
+            except Exception:
+                logger.exception(
+                    "compaction: archive write failed session=%s; buffer left untouched",
+                    session_id,
+                )
+                return CompactionResult(
+                    False, 0, summary_gen(existing_summary), fell_soft, reaped,
+                    reason="archive_failed",
+                )
+
+            # Install [summary, *retained] atomically. The retained set is rebuilt from the
+            # CURRENT turns minus the archived ones (by identity), so the turns appended
+            # during the model call stay.
+            archived_ids: list[tuple] = [turn_identity(t) for t in removable]
+            current = read_session(persona_dir, session_id)
+            _, current_raw = _split_buffer(current)
+            retained_now: list[dict] = []
+            for t in current_raw:
+                tid = turn_identity(t)
+                if tid in archived_ids:
+                    archived_ids.remove(tid)  # consume once (multiset-safe vs dup turns)
+                else:
+                    retained_now.append(t)
+            rewrite_session_atomic(persona_dir, session_id, [summary_row, *retained_now])
         retained = retained_now
         logger.info(
             "compaction: session=%s gen=%d folded=%s compacted_n=%d fell_soft=%s",
@@ -850,10 +879,12 @@ def _install_cascade_row(
     existing_summary: dict | None,
     removable: list[dict],
     now: datetime,
-) -> int | None:
-    """Archive (removed raw + old summary) BEFORE rewrite, then install the new
-    sectioned summary row + retained tail in ONE atomic rewrite. Returns the new
-    gen, or ``None`` on an archive failure (buffer left untouched)."""
+) -> int | NotNow | None:
+    """Under the append lock: archive (removed raw + old summary) BEFORE rewrite, then install
+    the new sectioned summary row + retained tail in ONE atomic rewrite. Returns the new
+    gen; the buffer is left untouched when this returns ``None`` (an archive failure),
+    ``NotNow`` (``keep_damaged_turns_aside``) or 0 (the file no longer holds what was read,
+    or is gone: ``_still_held``; nothing is written, the archive included)."""
     new_gen = summary_gen(existing_summary) + 1
     all_untils = [_parse_ts(s.get("covers_until_ts")) for s in new_sections.values()]
     covers_until = _iso_seconds(max([u for u in all_untils if u], default=now))
@@ -870,35 +901,44 @@ def _install_cascade_row(
         },
     }
 
-    # Lossless-before-lossy: archive the removed raw turns and the superseded
-    # summary (provenance) and verify the byte write before mutating the buffer.
-    archive_records = list(removable)
-    if existing_summary is not None:
-        archive_records.append(existing_summary)
-    if archive_records:
-        try:
-            written = archive_once(persona_dir, session_id, archive_records, new_gen=new_gen)
-            if written <= 0:
-                raise OSError("archive append wrote zero bytes")
-        except Exception:
-            logger.exception(
-                "cascade: archive write failed session=%s; buffer left untouched", session_id
-            )
-            return None
+    # The append lock (#838 B31), taken after the folds' model calls and held to the
+    # replace: a turn saved meanwhile waits and goes into the rewritten file.
+    with session_append_lock(persona_dir, session_id):
+        kept = keep_damaged_turns_aside(persona_dir, session_id, marker_held=True, lock_held=True)
+        if isinstance(kept, NotNow):
+            return kept
+        if not _still_held(persona_dir, session_id, removable, existing_summary):
+            return 0
 
-    # Atomic single write: re-read the live buffer and subtract the archived raw by
-    # identity so a concurrent append during the slow fold is not clobbered.
-    archived_ids: list[tuple] = [turn_identity(t) for t in removable]
-    current = read_session(persona_dir, session_id)
-    _, current_raw = _split_buffer(current)
-    retained_now: list[dict] = []
-    for t in current_raw:
-        tid = turn_identity(t)
-        if tid in archived_ids:
-            archived_ids.remove(tid)
-        else:
-            retained_now.append(t)
-    rewrite_session_atomic(persona_dir, session_id, [summary_row, *retained_now])
+        # Lossless-before-lossy: archive the removed raw turns and the superseded
+        # summary (provenance) and verify the byte write before mutating the buffer.
+        archive_records = list(removable)
+        if existing_summary is not None:
+            archive_records.append(existing_summary)
+        if archive_records:
+            try:
+                written = archive_once(persona_dir, session_id, archive_records, new_gen=new_gen)
+                if written <= 0:
+                    raise OSError("archive append wrote zero bytes")
+            except Exception:
+                logger.exception(
+                    "cascade: archive write failed session=%s; buffer left untouched", session_id
+                )
+                return None
+
+        # Atomic single write: re-read the live buffer and subtract the archived raw by
+        # identity, so the turns appended during the folds' model calls stay.
+        archived_ids: list[tuple] = [turn_identity(t) for t in removable]
+        current = read_session(persona_dir, session_id)
+        _, current_raw = _split_buffer(current)
+        retained_now: list[dict] = []
+        for t in current_raw:
+            tid = turn_identity(t)
+            if tid in archived_ids:
+                archived_ids.remove(tid)
+            else:
+                retained_now.append(t)
+        rewrite_session_atomic(persona_dir, session_id, [summary_row, *retained_now])
     return new_gen
 
 
@@ -927,6 +967,8 @@ def cascade_conversation(
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
         return CascadeResult(False, 0, 0, reason="locked")
     try:
+        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, marker_held=True), NotNow):
+            return CascadeResult(False, 0, 0, reason="not_now")
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -1022,10 +1064,14 @@ def cascade_conversation(
             new_sections=new_sections, existing_summary=existing_summary,
             removable=removable, now=now,
         )
+        if isinstance(new_gen, NotNow):
+            return CascadeResult(False, 0, summary_gen(existing_summary), reason="not_now")
         if new_gen is None:
             return CascadeResult(
                 False, 0, summary_gen(existing_summary), reason="archive_failed"
             )
+        if new_gen == 0:
+            return CascadeResult(False, 0, summary_gen(existing_summary), reason="nothing_aged")
         logger.info(
             "cascade: session=%s gen=%d compacted_n=%d tiers=%s evicted=%d",
             session_id, new_gen, len(removable), sorted(new_sections), len(evicted_keys),
@@ -1063,6 +1109,8 @@ def emergency_fold_24h(
     if not acquire_compaction_lock(persona_dir, session_id, stale_s=lock_stale_s):
         return CascadeResult(False, 0, 0, reason="locked")
     try:
+        if isinstance(keep_damaged_turns_aside(persona_dir, session_id, marker_held=True), NotNow):
+            return CascadeResult(False, 0, 0, reason="not_now")
         turns = read_session(persona_dir, session_id)
         existing_summary, raw_turns = _split_buffer(turns)
 
@@ -1113,10 +1161,14 @@ def emergency_fold_24h(
             new_sections=new_sections, existing_summary=existing_summary,
             removable=removable, now=now,
         )
+        if isinstance(new_gen, NotNow):
+            return CascadeResult(False, 0, summary_gen(existing_summary), reason="not_now")
         if new_gen is None:
             return CascadeResult(
                 False, 0, summary_gen(existing_summary), reason="archive_failed"
             )
+        if new_gen == 0:
+            return CascadeResult(False, 0, summary_gen(existing_summary), reason="nothing_aged")
         logger.info(
             "cascade: emergency_fold session=%s gen=%d compacted_n=%d evicted=%d",
             session_id, new_gen, len(removable), len(evicted_keys),

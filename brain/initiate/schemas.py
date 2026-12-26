@@ -132,6 +132,9 @@ class InitiateCandidate:
     claimed_at: str | None = None
     # Voice-edit-only payload (None for kind="message").
     proposal: dict[str, Any] | None = None
+    # The paths of the queue files in damaged_files/ this candidate was taken in from, joined with "|" (#838 2.3): the review leaves
+    # it alone while any of them is there, so nothing from them is sent twice.
+    leftover: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = {
@@ -148,6 +151,8 @@ class InitiateCandidate:
         }
         if self.proposal is not None:
             d["proposal"] = self.proposal
+        if self.leftover is not None:
+            d["leftover"] = self.leftover
         return d
 
     def to_jsonl(self) -> str:
@@ -167,6 +172,7 @@ class InitiateCandidate:
             semantic_context=SemanticContext.from_dict(d["semantic_context"]),
             claimed_at=d.get("claimed_at"),
             proposal=d.get("proposal"),
+            leftover=d.get("leftover"),
         )
 
     @classmethod

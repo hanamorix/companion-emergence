@@ -388,7 +388,7 @@ def test_a_failed_queue_write_is_logged_and_start_up_goes_on_with_the_entry_at_t
     assert state_of(persona).switch_over_at == NOW
     assert _progress(persona) == dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED
     (entry,) = pending.read_jsonl(persona / "pending_candidates.jsonl")
-    assert entry["emotions"] == {"pride": 0.3}  # at the old, faint scale, and never multiplied later
+    assert entry["emotions"] == {"pride": 0.3}  # at the old, faint scale until the gate claims it
     assert any("old scale" in r.getMessage() and "waiting" in r.getMessage() for r in caplog.records)
 
 

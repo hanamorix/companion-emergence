@@ -95,6 +95,26 @@ def test_cli_health_show_with_treatment_history(monkeypatch, tmp_path: Path, cap
     assert "Pending alarms: 0" in out
 
 
+@pytest.mark.parametrize(
+    "kept",
+    ["damaged_files/2026-01-01T00-00-00Z/works.db", "models/relevance_judge.2026-01-01T00-00-00Z"],
+    ids=["in-damaged-files", "judge-folder"],
+)
+def test_cli_health_show_says_how_long_a_kept_file_stays(monkeypatch, tmp_path: Path, capsys, kept):
+    monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
+    persona_dir = _setup_persona(tmp_path / "personas")
+    when = datetime.now(UTC) - timedelta(hours=2)
+    older = "user_preferences.json.corrupt-1"  # deleted by its modified time, so no days are said of it
+    _write_audit_log(
+        persona_dir, [_anomaly_entry("user_preferences.json", when, quarantine_path=path) for path in (kept, older)]
+    )
+
+    assert main(["health", "show", "--persona", "testpersona"]) == 0
+
+    out = capsys.readouterr().out
+    assert f"{kept} (kept for 14 days)\n" in out and f"{older}\n" in out
+
+
 # ---------------------------------------------------------------------------
 # nell health check
 # ---------------------------------------------------------------------------
@@ -126,6 +146,19 @@ def test_cli_health_check_corrupt_file_self_heals(monkeypatch, tmp_path: Path, c
     assert rc == 0
     out = capsys.readouterr().out
     assert "⚠️" in out or "WARNING" in out or "user_preferences.json" in out
+
+
+def test_cli_health_check_names_an_unreadable_file_and_goes_on(monkeypatch, tmp_path: Path, capsys):
+    monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
+    persona_dir = _setup_persona(tmp_path / "personas")
+    (persona_dir / "voicecraft.md").mkdir()
+
+    rc = main(["health", "check", "--persona", "testpersona"])
+
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "❌  voicecraft.md: could not be read or repaired (" in out
+    assert "hebbian.db: OK" in out
 
 
 def test_cli_health_check_unhealable_returns_exit_2(monkeypatch, tmp_path: Path):

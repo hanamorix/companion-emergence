@@ -10,6 +10,7 @@ import re
 from contextlib import suppress
 from pathlib import Path
 
+from brain.chat.voice import read_sound_voice
 from brain.health.json_io import iter_jsonl_reversed
 from brain.initiate.schemas import AuditRow
 from brain.soul.store import SoulStore, VoiceEvolution
@@ -22,6 +23,8 @@ PASSAGE_REPEATED = "The text it would replace appears more than once in the voic
 ALREADY_THERE = "The new text is already in the voice file."
 APPLIED_WITH_OTHER_TEXT = "It was already applied, with other text."
 MAYBE_APPLIED = "An earlier Accept may have applied it already."
+VOICE_DAMAGED = "The voice file is damaged, so this change cannot be made."
+VOICE_UNREADABLE = "The voice file cannot be read, so this change cannot be made."
 NEVER_SHOWN = "It was never shown to you."
 ALREADY_REJECTED = "You already rejected it."
 
@@ -42,13 +45,14 @@ def why_not_open(row: AuditRow) -> str | None:
 
 def waiting_proposals(persona_dir: Path) -> list[dict[str, str | None]]:
     """The proposals that were shown and not answered, oldest first, with the event's fields, for an app that has just
-    started (#925). Only reads. An answer can be recorded only in the active audit log, so the yearly archives are left out.
+    started (#925). Changes no proposal or memory; the voice file is read as the accept route reads it, so both give the same
+    reason for a damaged one. An answer can be recorded only in the active audit log, so the yearly archives are left out.
 
     An edit with a saved evolution was accepted, even when writing that down failed. A row with a field of the wrong type is
     left out by itself."""
     rows = []
     # Backwards: this reader skips a damaged line with one throttled warning that doesn't quote it, and the app asks often.
-    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl"):
+    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl", persona_dir=persona_dir):
         if raw.get("kind") != "voice_edit_proposal":
             continue
         with suppress(*_BAD_ROW):
@@ -57,8 +61,7 @@ def waiting_proposals(persona_dir: Path) -> list[dict[str, str | None]]:
                 rows.append(row)
     if not rows:
         return []
-    voice_path = persona_dir / "voice.md"
-    voice = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+    voice = read_sound_voice(persona_dir)
     applied = _evolutions_by_id(persona_dir)
     waiting = []
     for row in reversed(rows):
@@ -90,8 +93,11 @@ def without_blank_edges(text: str) -> str:
     return re.sub(r"\A(?:[ \t]*\n)+|(?:\n[ \t]*)+\Z", "", text.replace("\r\n", "\n"))
 
 
-def why_not_applicable(row: AuditRow, voice: str, with_edits: str | None = None) -> str | None:
-    """The reason the edit in `row` can't be made in `voice`, or None when it can. `with_edits` is the user's own new text."""
+def why_not_applicable(row: AuditRow, voice: str | None, with_edits: str | None = None) -> str | None:
+    """The reason the edit in `row` can't be made in `voice`, or None when it can. `with_edits` is the user's own new text.
+    `voice` None: the voice file is damaged."""
+    if voice is None:
+        return VOICE_DAMAGED
     old_text, new_text = proposed_texts(row)
     return _refusal(old_text, with_edits or new_text, row.diff, voice)
 

@@ -28,7 +28,7 @@ from brain.growth.crystallizers.vocabulary import (
 )
 from brain.growth.log import GrowthLogEvent, append_growth_event
 from brain.growth.proposal import EmotionProposal
-from brain.health.json_io import Recovery
+from brain.health.json_io import DryRunReads, Recovery, dry_kwargs
 from brain.memory.store import MemoryStore
 
 if TYPE_CHECKING:
@@ -72,6 +72,7 @@ def run_growth_tick(
     *,
     dry_run: bool = False,
     anomalies_collector: list[BrainAnomaly] | None = None,
+    dry_reads: DryRunReads | None = None,
 ) -> GrowthTickResult:
     """Run all crystallizers, apply their proposals atomically.
 
@@ -98,10 +99,13 @@ def run_growth_tick(
     file (corruption, schema mismatch) gets appended so it surfaces in the
     audit log + compact CLI alongside heartbeat-engine anomalies. Pass None
     when calling `run_growth_tick` standalone (e.g., from tests).
+
+    `dry_reads` is a `--dry-run` command's collector (#838 S99): the reads this tick makes of `bridge.json` and her vocabulary file
+    then write nothing and record a damaged or unreadable file for the command's report.
     """
     log_path = persona_dir / "emotion_growth.log.jsonl"
 
-    current_names, vocab_anomaly = _read_current_vocabulary_names(persona_dir)
+    current_names, vocab_anomaly = _read_current_vocabulary_names(persona_dir, dry_reads)
     if vocab_anomaly is not None and anomalies_collector is not None:
         anomalies_collector.append(vocab_anomaly)
 
@@ -198,20 +202,22 @@ def run_growth_tick(
 
 def _read_current_vocabulary_names(
     persona_dir: Path,
+    dry_reads: DryRunReads | None = None,
 ) -> tuple[set[str], BrainAnomaly | None]:
     """Return (set of emotion names in their tidied form, optional anomaly) for her vocabulary.
 
     The names come from the lookup (`vocabulary_access.lookup`, "all": every entry of her vocabulary, the framework's own
     included), tidied, because the dedupe compares tidied names. In the bridge (the owner) the file is also read for its health:
-    a damaged file is repaired through the accessor (`vocabulary_file.repair`: quarantined and restored from a backup or reset to
+    a damaged file is repaired through the accessor (`vocabulary_file.repair`: restored from a backup or reset to
     the default under the file's lock, the registry then matching the file), and the anomaly is returned so the caller (run_growth_tick) feeds it into its `anomalies_collector` and it surfaces in the heartbeat audit log.
     Logs WARNING locally too. A missing file gives no anomaly (fresh persona; expected). Another process does not read it for
-    health: it must not quarantine or reset a file the bridge owns.
+    health here (it makes no anomaly of its own); a damaged file its lookup reads is repaired by the reload, except in a dry run
+    (``dry_reads``), which reads it from its backups and records it.
     """
     vocab_path = vocabulary_file.vocabulary_path(persona_dir)
     anomaly = None
-    if vocabulary.is_bridge_owner() and vocab_path.exists():
-        anomaly = vocabulary_file.read(vocab_path, recover=Recovery.HEAL).anomaly
+    if vocabulary.is_bridge_owner() and vocab_path.exists() and dry_reads is None:
+        anomaly = vocabulary_file.read(vocab_path, recover=Recovery.HEAL, persona_dir=persona_dir).anomaly
         if anomaly is not None:
             logger.warning(
                 "growth scheduler: emotion_vocabulary at %s anomaly %s (action=%s); "
@@ -220,7 +226,7 @@ def _read_current_vocabulary_names(
                 anomaly.kind,
                 anomaly.action,
             )
-    return set(vocabulary_access.lookup(persona_dir, vocabulary_access.ALL)), anomaly
+    return set(vocabulary_access.lookup(persona_dir, vocabulary_access.ALL, **dry_kwargs(dry_reads))), anomaly
 
 
 def _entry_fields(proposal: EmotionProposal) -> dict:

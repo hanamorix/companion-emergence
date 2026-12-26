@@ -29,6 +29,10 @@ from brain.bridge.chat import ChatMessage, StreamError
 from brain.bridge.provider import ClaudeCliProvider, ProviderError
 from brain.bridge.server import build_app
 from brain.utils import log_throttle
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 FIXDIR = Path(__file__).parent / "fixtures"
 F219 = [json.loads(x) for x in (FIXDIR / "cli_2_1_219_model_not_found.ndjson").read_text(encoding="utf-8").splitlines() if x.strip()]
@@ -336,17 +340,10 @@ def test_assistant_error_scan_survives_a_line_that_really_recurses():
 
 
 @pytest.mark.no_base_failure(reason="covers the recursion arm on every interpreter, including 3.14+ (#678)")
-def test_assistant_error_scan_survives_a_recursion_error_from_the_parser(monkeypatch):
-    real_loads = json.loads
-
-    def loads(text, *args, **kwargs):
-        if text == _DEEP_LINE:
-            raise RecursionError("maximum recursion depth exceeded")
-        return real_loads(text, *args, **kwargs)
-
-    monkeypatch.setattr(provider_mod.json, "loads", loads)
+def test_assistant_error_scan_survives_a_recursion_error_from_the_parser(deep_is_unloadable):
+    # the shared marker and fixture (tests/deep_nesting.py): the same wrapper every deep-nesting test uses, no copy of it here
     real = _ndjson(_reword(F302))
-    stdout = _DEEP_LINE + "\n" + real + _DEEP_LINE
+    stdout = DEEP_MARKER + "\n" + real + DEEP_MARKER
     assert provider_mod._assistant_error_code(stdout) == "model_not_found"
 
 

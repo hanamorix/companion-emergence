@@ -138,7 +138,7 @@ def build_system_message(
     try:
         from brain.persona_config import PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         user_name = cfg.user_name or None
     except Exception:  # noqa: BLE001
         pass
@@ -582,7 +582,7 @@ def _load_user_name(persona_dir: Path) -> str | None:
     try:
         from brain.persona_config import PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         return cfg.user_name or None
     except Exception:  # noqa: BLE001
         return None
@@ -1318,7 +1318,7 @@ def _build_recall_block(
     try:
         try:
             heb = HebbianMatrix(persona_dir / "hebbian.db", integrity_check=False)
-        except Exception:  # noqa: BLE001 — hebbian is a tie-breaker; degrade to None
+        except Exception:  # noqa: BLE001 — hebbian is a tie-breaker; degrade to None  # json-io: ok -- #838 6.4
             heb = None
             _note_failure("recall: association weights")
         try:
@@ -1860,7 +1860,7 @@ def _legacy_capped_tokens(ranked: list[str]) -> list[str]:
 
 def _count_soul_candidates(persona_dir: Path) -> int:
     """Count pending soul_candidates.jsonl entries. Zero if file missing."""
-    records = read_jsonl(persona_dir / "soul_candidates.jsonl")
+    records = read_jsonl(persona_dir / "soul_candidates.jsonl", persona_dir=persona_dir)
     return sum(1 for r in records if r.get("status", "auto_pending") == "auto_pending")
 
 
@@ -2082,7 +2082,7 @@ def _build_recent_growth_block(persona_dir: Path, *, window_days: int = 7) -> st
     cutoff = datetime.now(UTC) - timedelta(days=window_days)
 
     try:
-        entries = read_behavioral_log(log_path, since=cutoff)
+        entries = read_behavioral_log(log_path, since=cutoff, persona_dir=persona_dir)
     except Exception:  # noqa: BLE001
         _note_failure("recent growth")
         return ""

@@ -2,13 +2,13 @@
 
 Each RAISE/CONTENT site is exercised with a read fault that is NOT a directory (a denied open), so a site
 demoted to DEFAULT is caught, and a destructive step cannot fail on its own and hide the demotion.
+``read_raw_keys`` is DEFAULT on purpose (#838 B60): its pin expects the empty set.
 The best-effort/encoder pins call the real writers with a NaN row. Nothing touches a persona directory.
 """
 
 from __future__ import annotations
 
 import ast
-import builtins
 import json
 import logging
 import math
@@ -19,29 +19,8 @@ from types import SimpleNamespace
 import pytest
 
 from brain.health import json_io as jio
-from brain.utils import file_ops
 
 NOW = datetime(2026, 1, 1, 12, tzinfo=UTC)
-
-
-@pytest.fixture
-def deny(monkeypatch):
-    """deny("needle"): any open() by json_io or file_ops of a path containing the needle raises PermissionError (not a directory)."""
-    real_open = builtins.open
-    needles: list[str] = []
-
-    def fake_open(file, *a, **k):
-        if any(n in str(file) for n in needles):
-            raise PermissionError(13, "denied")
-        return real_open(file, *a, **k)
-
-    monkeypatch.setattr(jio, "open", fake_open, raising=False)  # the streaming readers open through json_io
-    monkeypatch.setattr(file_ops, "open", fake_open, raising=False)  # the whole-file reads open through file_ops
-
-    def add(needle: str) -> None:
-        needles.append(needle)
-
-    return add
 
 
 # ---------------------------------------------------------------------------------------------
@@ -82,17 +61,17 @@ def test_mut_prune_does_not_shrink_the_log_when_the_read_fails_midway(tmp_path: 
     assert path.read_bytes() == before
 
 
-def test_mut_user_preferences_read_raw_keys_raises_on_an_unreadable_file(tmp_path: Path, deny) -> None:
+def test_mut_user_preferences_read_raw_keys_is_empty_for_an_unreadable_file(tmp_path: Path, deny) -> None:
     from brain.user_preferences import read_raw_keys
 
     p = tmp_path / "user_preferences.json"
     p.write_text('{"dream_every_hours": 3}')
     assert read_raw_keys(p) == {"dream_every_hours"}
     p.write_bytes(b"\xff{")
-    assert read_raw_keys(p) == set()  # bad content: the empty set
+    assert read_raw_keys(p, persona_dir=tmp_path) == set()  # bad content, repaired: the empty set
+    p.write_text('{"dream_every_hours": 3}')
     deny("user_preferences.json")
-    with pytest.raises(OSError):
-        read_raw_keys(p)
+    assert read_raw_keys(p) == set()  # as if the file were not there (#838 B60)
 
 
 def test_mut_og_soul_and_reflex_log_and_soul_candidates_raise_on_an_unreadable_source(tmp_path: Path, deny) -> None:
@@ -473,18 +452,15 @@ def test_mut_soul_candidate_rewrites_write_nan_as_null(tmp_path: Path) -> None:
     assert json.loads((tmp_path / "soul_candidates.jsonl").read_text())["importance"] is None
 
 
-def test_mut_maker_charge_with_a_legacy_nan_clamps_only_the_charge(tmp_path: Path, caplog) -> None:
-    import logging
-
+def test_mut_maker_charge_with_a_legacy_nan_costs_only_the_charges_own_entry(tmp_path: Path) -> None:
     import brain.maker.charge as mc
 
     p = mc._charge_path(tmp_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text('{"charge": NaN, "last_tick_ts": "t1", "last_fire_ts": "f1", "prior_soul_count": 2}')
-    with caplog.at_level(logging.WARNING, logger="brain.maker.charge"):
-        state = mc.load_charge(tmp_path)
-    assert (state.charge, state.last_tick_ts, state.last_fire_ts, state.prior_soul_count) == (0.0, "t1", "f1", 2)
-    assert any("not finite" in r.getMessage() for r in caplog.records)  # one line of evidence
+    state = mc.load_charge(tmp_path)
+    # the charge, its parts and when it was last aged are one entry (#838 3.16); the other two are their own
+    assert (state.charge, state.last_tick_ts, state.last_fire_ts, state.prior_soul_count) == (0.0, None, "f1", 2)
     mc.save_charge(tmp_path, state)  # and the next strict save does not raise
     assert json.loads(p.read_text())["last_fire_ts"] == "f1"
 

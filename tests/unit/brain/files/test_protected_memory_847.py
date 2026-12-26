@@ -595,8 +595,9 @@ def test_c14_a_replacement_and_another_writer_both_land(env, monkeypatch, repo_r
         return real_lw(*args, **kw)
 
     if other == "self-check":  # an update that writes its lock-free copy must lose the other entry
-        stale = pm.load()
-        monkeypatch.setattr(pm, "_read_for_update", lambda path: stale)
+        stale = {k: [list(i) for i in v] for k, v in pm.load().items()}
+        real_read = pm.read_json  # the re-read under the lock is the one that names a recovery policy
+        monkeypatch.setattr(pm, "read_json", lambda p, **kw: stale if "recover" in kw else real_read(p, **kw))
     monkeypatch.setattr(pm, "locked_within", inject_then_lock)
     pm.remember([netrc])
     data = _identities_file(env)

@@ -104,7 +104,9 @@ def test_adding_a_core_feeling_through_the_shared_function_is_refused_after_the_
 def test_the_removal_runs_in_the_vocabulary_load_before_the_state_check(persona_dir, emotion_engine_stub, monkeypatch):
     order: list[str] = []
     real_remove = vocabulary_file.remove_core_entries
-    monkeypatch.setattr(vocabulary_file, "remove_core_entries", lambda path: (order.append("remove"), real_remove(path))[1])
+    monkeypatch.setattr(
+        vocabulary_file, "remove_core_entries", lambda path, **kw: (order.append("remove"), real_remove(path, **kw))[1]
+    )
     monkeypatch.setattr(server, "run_state_names_pass", lambda pd: order.append("state pass"))
     _with_core_entries(persona_dir)
     _start_bridge(persona_dir)

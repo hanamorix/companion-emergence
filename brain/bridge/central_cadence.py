@@ -105,6 +105,9 @@ GATED_JOB_ORDER: tuple[str, ...] = (
     "weekly_selftune",
     "finalize",
     "initiate_review",
+    # The weekly backup zips (#838 spec 7.8, 7.9), then the hourly database copy (#838 spec 8.3), which is last.
+    "weekly_backup",
+    "db_copy",
 )
 
 
@@ -219,7 +222,9 @@ def run_central_pass(
     # missing/corrupt file as "last ran now", chat idle or not, so the
     # one-full-interval clock starts when the file is first found missing
     # (not at the first lull). The loaded state is reused below: this
-    # function is the only writer of these files (single supervisor thread).
+    # function is the writer of these files (single supervisor thread), but for the
+    # database copy's, which an open in any process writes as due now (#838 spec 8.6);
+    # one written while the copy runs is overwritten, and the next open writes it again.
     initialised: set[str] = set()
     states: dict[str, persisted_cadence.CadenceState] = {}
     for job in ordered:

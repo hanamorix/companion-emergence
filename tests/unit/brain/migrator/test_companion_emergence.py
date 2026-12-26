@@ -9,6 +9,8 @@ from brain.migrator.companion_emergence import (
     migrate_companion_emergence,
     preflight_companion_emergence,
 )
+from brain.migrator.install_swap import OutputRefused
+from brain.migrator.report import format_report
 
 
 def _make_v012_persona(root: Path, name: str = "canary") -> Path:
@@ -22,8 +24,11 @@ def _make_v012_persona(root: Path, name: str = "canary") -> Path:
     conn.execute("INSERT INTO memories VALUES ('m1','hello',7,'fact','test','2026-01-01T00:00:00Z','{}','[]',1)")
     conn.commit()
     conn.close()
-    sqlite3.connect(persona_dir / "hebbian.db").close()
-    sqlite3.connect(persona_dir / "crystallizations.db").close()
+    for db_name, table in (("hebbian.db", "hebbian_edges"), ("crystallizations.db", "crystallizations")):
+        conn = sqlite3.connect(persona_dir / db_name)
+        conn.execute(f"CREATE TABLE {table} (id TEXT)")
+        conn.commit()
+        conn.close()
     (persona_dir / "persona_config.json").write_text(json.dumps({
         "persona_name": name, "user_name": "bob",
         "voice_template": "nell-example", "provider": "claude-cli", "model": "sonnet",
@@ -121,6 +126,9 @@ def test_migrate_copies_dir_and_writes_app_config(tmp_path, monkeypatch):
     assert report.memories_migrated == 1
     assert report.bytes_copied > 0
     assert report.source_kind == "companion-emergence"
+    # it is installed: nothing is left to install
+    text = format_report(report)
+    assert "\n       relaunch Companion Emergence\n" in text and "install as a persona" not in text
 
 
 def test_migrate_refuses_without_force_on_existing_target(tmp_path, monkeypatch):
@@ -129,7 +137,7 @@ def test_migrate_refuses_without_force_on_existing_target(tmp_path, monkeypatch)
     monkeypatch.setenv("KINDLED_HOME", str(kindled_home))
     (kindled_home / "personas" / "canary").mkdir(parents=True)
 
-    with pytest.raises(FileExistsError, match="already exists"):
+    with pytest.raises(OutputRefused, match="already exists"):
         migrate_companion_emergence(CompanionEmergenceMigrateArgs(
             input_dir=src, install_as="canary", force=False,
         ))

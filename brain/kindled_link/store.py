@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import secrets
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -170,7 +171,16 @@ class ConsentTransitionError(ValueError):
     """An illegal consent transition or a re-consumed invite."""
 
 
+# The columns of ``peers`` that an older file lacks until the store opens it (the salvage reads them too, #838 S235).
+ADDED_PEER_COLUMNS = ("relay_mailbox", "previous_identity_pub")
+
+
 class KindledLinkStore:
+    @classmethod
+    def layout_setup(cls, db_path: str | Path) -> Callable[[sqlite3.Connection], None]:
+        """This store's own layout step, as the ``setup`` of an open that is not a store (#838 spec 8.7, 8.11)."""
+        return cls.__new__(cls)._finish_open
+
     def __init__(self, db_path: str | Path, *, integrity_check: bool = True) -> None:
         # The open sequence (integrity check, WAL, busy_timeout) is shared: see
         # brain.utils.sqlite_open.
@@ -191,15 +201,10 @@ class KindledLinkStore:
         """Additive column migrations for DBs created before a column existed
         (CREATE TABLE IF NOT EXISTS won't add a column to an existing table)."""
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(peers)")}
-        if "relay_mailbox" not in cols:
-            self._conn.execute("ALTER TABLE peers ADD COLUMN relay_mailbox TEXT")
-            self._conn.commit()
-        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(peers)")}
-        if "previous_identity_pub" not in cols:
-            self._conn.execute(
-                "ALTER TABLE peers ADD COLUMN previous_identity_pub TEXT"
-            )
-            self._conn.commit()
+        for column in ADDED_PEER_COLUMNS:
+            if column not in cols:
+                self._conn.execute(f"ALTER TABLE peers ADD COLUMN {column} TEXT")
+                self._conn.commit()
 
     def upsert_peer(
         self,

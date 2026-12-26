@@ -62,6 +62,7 @@ def test_the_cursor_round_trips_and_an_old_file_has_none(tmp_path: Path) -> None
 def test_the_state_gains_only_the_cursor() -> None:
     assert {f.name for f in dataclasses.fields(ArcsState)} == {
         "open", "recently_closed", "last_pass_ts_iso", "replayed", "anchor_cursor_iso",
+        "extra",  # #838 3.13: saved names this app does not know
     }
 
 
@@ -219,6 +220,16 @@ def test_a_state_without_a_count_that_is_up_to_date_is_not_rebuilt(tmp_path: Pat
     raw.pop("log_events", None)
     (tmp_path / STATE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
     assert not load_or_recover(tmp_path).replayed
+
+
+def test_a_repaired_state_is_rebuilt_whatever_it_counted(tmp_path: Path) -> None:
+    """A repair writes the last pass as null (#838 3.8): an entry it dropped is only in the log. A damaged log line does
+    not keep the count, and so the state, from being saved."""
+    append_event(tmp_path, _closed("a"))
+    with (tmp_path / LOG_FILENAME).open("ab") as log:
+        log.write(b"damaged\n")
+    save_state(tmp_path, ArcsState(last_pass_ts_iso=None))
+    assert load_or_recover(tmp_path).replayed
 
 
 def test_the_state_counts_the_log_it_holds(tmp_path: Path) -> None:

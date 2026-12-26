@@ -10,7 +10,8 @@ seen, and an old file that turns up later (an imported or restored persona) is h
 before ``touch_last_opened``, and (b) at the start of the CLI write commands. It has two steps.
 
 1. DECISION (only while the marker ``<home>/model_migration.done`` is absent). Every persona's config is read
-   read-only BEFORE the migration lock is taken (a damaged file is skipped with a log, never healed). Candidates are
+   BEFORE the migration lock is taken (a damaged file is repaired first, as every read repairs it; one that cannot be read or
+   repaired is skipped with a log). Candidates are
    personas on the Claude provider kind with a valid saved ``model`` or valid ``tier_models`` (a persona on another
    provider kind never chose a Claude model, so its saved value is never applied). With no candidate nothing is written
    and NO marker is written, so a persona imported later still goes through the decision. Otherwise the candidate with
@@ -26,7 +27,8 @@ before ``touch_last_opened``, and (b) at the start of the CLI write commands. It
    decision did not consider (its config appeared after the decision, or it was skipped by the scan) has its valid
    Claude values applied the same way: written with ``only_if_default=True``, so an install whose value for the job still
    equals the shipped default takes the persona's value, and an install that has changed it keeps it and the persona's value is discarded
-   with a log line. If that write cannot be made nothing is cleared (the next start retries). Then the persona's own
+   with a log line. A CHAT model changed this way is also told in that persona's folder (the window's notice); the
+   first decision tells nothing. If that write cannot be made nothing is cleared (the next start retries). Then the persona's own
    legacy keys are removed from its own file, and every saved model text removed without being applied is logged (an
    unusable text at WARNING, a valid one at INFO), so no saved value ever disappears without a trace. The cost per
    start is one read of the launching persona's own file and a key-presence test. Other personas' files are never
@@ -46,17 +48,24 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from brain import dev_constants, paths
+from brain import dev_constants, paths, tunables
 from brain.bridge.model_tier import (
     CLAUDE_TIERS,
     is_valid_model,
+    model_for_tier,
     resolve_choice,
     set_job_models,
     shipped_default,
     unsupported_display,
 )
-from brain.health.json_io import JsonFileError, Recovery, read_json, read_json_result, write_json
-from brain.persona_config import DEFAULT_PROVIDER, KNOWN_PROVIDERS, LEGACY_MODEL_KEYS
+from brain.health import question_notice
+from brain.health.json_io import JsonFileError, Recovery, read_json_result, write_json
+from brain.persona_config import (
+    DEFAULT_PROVIDER,
+    KNOWN_PROVIDERS,
+    LEGACY_MODEL_KEYS,
+    read_persona_config,
+)
 from brain.tunables import TunablesWriteError
 from brain.utils.file_lock import LockTimeoutError, locked_within
 from brain.utils.time import lenient_utc
@@ -98,21 +107,17 @@ def _provider_kind(data: dict[str, Any]) -> str:
 
 
 def _scan_candidates(skipped: list[str]) -> list[_Candidate]:
-    """Read every persona's config read-only; the personas worth considering, newest first."""
+    """Read every persona's config (a damaged one is repaired); the personas worth considering, newest first."""
     found: list[_Candidate] = []
     for name in paths.list_persona_names():
         path = paths.get_persona_dir(name) / "persona_config.json"
         try:
-            res = read_json_result(path, default=dict, recover=Recovery.CONTENT, expect=dict)
-        except JsonFileError as exc:  # an I/O fault that persisted
+            res = read_persona_config(path, persona_dir=path.parent)  # a damaged one is repaired first
+        except JsonFileError as exc:  # an I/O fault that persisted, or a repair that failed
             logger.warning("model migration: could not read persona %s's config (%s); skipped", name, exc)
             skipped.append(name)
             continue
-        if res.outcome == "defaulted":
-            logger.info("model migration: persona %s's config is damaged (%s); skipped", name, res.kind)
-            skipped.append(name)
-            continue
-        if res.outcome != "ok":
+        if res.outcome == "missing":
             continue  # no config file: nothing to migrate
         if _provider_kind(res.data) != _CLAUDE_PROVIDER:
             continue  # its saved model was never a Claude choice
@@ -174,6 +179,9 @@ def _decide(home: Path) -> tuple[bool, frozenset[str]]:
     marker = _marker_path(home)
     if marker.exists():
         return True, _marker_considered(marker)
+    # Accepted edge (#838 B38): a decision tells the window nothing. In rare cases (an earlier decision's marker was lost,
+    # or a persona comes from another install that had already made the move) it can bring back a model the user had given
+    # up, when a repair or a restore put the old keys back, and only the log tells of it.
     skipped: list[str] = []
     candidates = _scan_candidates(skipped)  # BEFORE the lock: the hold below stays short by construction
     if not candidates:
@@ -216,9 +224,25 @@ def _decide(home: Path) -> tuple[bool, frozenset[str]]:
     return False, frozenset()
 
 
-def _apply_late(name: str, chat: str | None, tiers: dict[str, str]) -> bool:
+def _tell_chat_model(persona_dir: Path) -> None:
+    """Tell the window of ``persona_dir`` which chat model is now in use. Never raises: a notice that cannot be written
+    is logged and must not hold up the clearing of the keys. The setting is the whole install's although the notice lies
+    in one persona's folder."""
+    try:
+        words = (
+            f"{paths.kindled_name(persona_dir)} now chats with {model_for_tier(_CHAT)}. This applies to all kindled. You can "
+            "change it in the model picker."
+        )
+        question_notice.add_info(persona_dir, tunables.FILE_NAME, words, repaired=True)
+    except Exception:  # noqa: BLE001 - the model is applied; the clearing goes on
+        logger.warning("model migration: could not tell the user about the applied chat model", exc_info=True)
+
+
+def _apply_late(persona_dir: Path, chat: str | None, tiers: dict[str, str]) -> bool:
     """Apply a persona's valid saved values that the decision did not consider: written only where the install's value still equals the
-    shipped default, otherwise discarded with a log. False when the write could not be made (nothing may be cleared)."""
+    shipped default, otherwise discarded with a log. A changed chat model is told in the persona's folder. False when the
+    write could not be made (nothing may be cleared)."""
+    name = persona_dir.name
     cand = _Candidate(name, chat, tiers, datetime.fromtimestamp(0, UTC), "late")
     updates = _winner_updates([cand])
     try:
@@ -228,6 +252,10 @@ def _apply_late(name: str, chat: str | None, tiers: dict[str, str]) -> bool:
         return False
     if written:
         logger.info("model migration: persona %s's saved model applied to %s (the install had no setting)", name, sorted(written))
+    if _CHAT in written:
+        # Accepted edge (#838 B38): stopped between the write above and this notice, the notice is lost and only the log
+        # tells of it (the next start finds the setting changed and writes nothing).
+        _tell_chat_model(persona_dir)
     for job in sorted(set(updates) - set(written)):
         logger.info(
             "model migration: persona %s's saved model %s for %s was not applied (the install's value was already changed) and is discarded",
@@ -246,7 +274,7 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
     path = persona_dir / "persona_config.json"
     if not path.exists():
         return
-    data = read_json(path, recover=Recovery.RAISE, expect=dict)
+    data = read_persona_config(path, persona_dir=persona_dir).data  # the raw data, repaired when damaged
     legacy = {k: data[k] for k in LEGACY_MODEL_KEYS if k in data}
     if not legacy:
         return
@@ -257,7 +285,7 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
         return  # the decision failed: nothing is lost, the next start retries
     applied = False
     if applicable and persona_dir.name not in considered:
-        if not _apply_late(persona_dir.name, chat, tiers):
+        if not _apply_late(persona_dir, chat, tiers):
             return
         applied = True
     if not applied and ("model" in legacy or "tier_models" in legacy):
@@ -273,7 +301,14 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
     for key in legacy:
         del data[key]
     treatment = compute_treatment(path.parent, path.name)
-    write_json(path, data, indent=2, backups=treatment.backup_count, verify=treatment.verify_after_write)
+    write_json(
+        path,
+        data,
+        indent=2,
+        backups=treatment.backup_count,
+        verify=treatment.verify_after_write,
+        persona_dir=persona_dir,
+    )
     try:
         paths.cadence_state_path(persona_dir, _STALE_STAMP).unlink(missing_ok=True)
     except OSError:
@@ -291,8 +326,8 @@ def migrate_persona_models(home: Path, persona_dir: Path | None) -> None:
 
 
 def pending_legacy() -> bool:
-    """Read-only: True while some Claude persona's config still holds a valid saved model (applied or discarded when
-    that persona next starts, or by the first decision)."""
+    """True while some Claude persona's config still holds a valid saved model (applied or discarded when that persona next
+    starts, or by the first decision). It writes nothing but the repair of a damaged config."""
     try:
         return bool(_scan_candidates([]))
     except Exception:  # noqa: BLE001

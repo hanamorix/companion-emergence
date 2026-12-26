@@ -13,6 +13,7 @@ import pytest
 from brain.bridge.chat import ChatMessage, ChatResponse
 from brain.bridge.provider import LLMProvider
 from brain.engines.consolidation import Decision, run_consolidation
+from brain.health import question_notice
 from brain.health.json_io import append_jsonl
 from brain.ingest import pipeline
 from brain.ingest.buffer import (
@@ -1658,7 +1659,8 @@ def test_a_crash_between_the_archive_append_and_its_marker_loses_no_row(
 def test_a_writer_that_takes_no_append_lock_keeps_the_buffer_and_the_retry_archives_its_row(
     tmp_path: Path, store: MemoryStore, hebbian: HebbianMatrix, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C5: compaction's whole-file rewrite takes no append lock; a row it leaves in the buffer during the archive write is never removed unarchived."""
+    """C5: where a rewrite runs without the append lock (a filesystem that refuses locks), a row it leaves in the buffer during the
+    archive write is never removed unarchived."""
     from brain.ingest import buffer as buffer_mod
 
     rows = _seed_closable(
@@ -1875,3 +1877,26 @@ def test_the_ghost_unlink_runs_under_the_append_lock(
     # positive control: with nobody holding the lock the probe writes, so None above means "held"
     buf.touch()
     assert append_jsonl(buf, probe, lock="try") is not None
+
+
+def test_a_poison_file_that_cannot_be_written_is_reported_and_noted_for_the_maintenance_pass(tmp_path: Path, monkeypatch) -> None:
+    """#838 B22: the error reaches the caller, the alarm log names the file, and the unreadable pass will read it again."""
+    sid = "sess_poison"
+    ingest_turn(tmp_path, {"session_id": sid, "speaker": "user", "text": "x"})
+    write_backoff(tmp_path, sid, failures=3, first_failure_at=datetime.now(UTC).isoformat())
+    span = tmp_path / "active_conversations" / "poison" / f"{sid}.span.jsonl"
+    span.parent.mkdir(parents=True)
+    span.write_text('{"speaker": "user"}\n', encoding="utf-8")
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError(13, "locked")
+
+    monkeypatch.setattr(pipeline, "append_jsonl", refused)
+
+    with pytest.raises(OSError):
+        pipeline.poison_unextracted_span(tmp_path, sid)
+
+    assert span in question_notice.noted(tmp_path)
+    rows = [json.loads(line) for line in (tmp_path / "heartbeats.log.jsonl").read_text().splitlines()]
+    assert [(a["file"], a["kind"]) for row in rows for a in row["anomalies"]] == [(span.name, "io_fault")]
+    assert read_cursor(tmp_path, sid) is None

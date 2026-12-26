@@ -1,9 +1,10 @@
 """Group D of the json_io phase-2 migration: modules with JSON state reads, heals and backup saves.
 
 Main's rule: a migration never WIDENS what a caller swallows. Each reader below is in the mode the site map
-gives it (DEFAULT: a handler swallowed an I/O fault before; CONTENT: only bad content fell back; RAISE: nothing
-was swallowed; RESTORE: the two budget files). A directory where the file should be is an I/O fault on every
-platform. Writers: the file parses back with the stdlib, a second save replaces it, no temp file is left.
+gives it (DEFAULT: a handler swallowed an I/O fault before; CONTENT: only bad content falls back; HEAL: the two
+budget files; RAISE: an import source, left as it is, whose damage and I/O faults both raise). A directory where
+the file should be is an I/O fault on every platform. Writers: the file parses back with the stdlib, a second save
+replaces it, no temp file is left.
 Each test calls the REAL function on a ``tmp_path``. Nothing here touches a persona directory.
 """
 
@@ -16,6 +17,9 @@ from pathlib import Path
 import pytest
 
 from brain.health.json_io import JsonFileError
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 NOW = datetime(2026, 1, 1, 12, tzinfo=UTC)
 
@@ -29,7 +33,7 @@ def _imp(mod: str):
 # name -> (relative file, call(pd), mode, what a missing file returns (checked by `==` unless None))
 READERS = {
     "forgetting._load_forgetting_state": (
-        "forgetting_state.json", lambda pd: _imp("brain.forgetting")._load_forgetting_state(pd), "DEFAULT", {}),
+        "forgetting_state.json", lambda pd: _imp("brain.forgetting")._load_forgetting_state(pd), "CONTENT", {}),
     "forgetting._load_migration_grace": (
         "source-manifest.json", lambda pd: _imp("brain.forgetting")._load_migration_grace(pd), "DEFAULT", (None, 0.0)),
     "soul_candidate_repair._load_state": (
@@ -43,13 +47,13 @@ READERS = {
     "recovery.cli._bridge_is_live": (
         "bridge.json", lambda pd: _imp("brain.recovery.cli")._bridge_is_live(pd), "DEFAULT", False),
     "reflection_gate._load": (
-        "reflection_state.json", lambda pd: _imp("brain.chat.reflection_gate")._load(pd), "RAISE", {}),
+        "reflection_state.json", lambda pd: _imp("brain.chat.reflection_gate")._load(pd), "CONTENT", {}),
     "migrator.companion_emergence._read_source_lived_age": (
         "felt_time_state.json",
-        lambda pd: _imp("brain.migrator.companion_emergence")._read_source_lived_age(pd), "DEFAULT", 0.0),
+        lambda pd: _imp("brain.migrator.companion_emergence")._read_source_lived_age(pd), "RAISE", 0.0),
     "migrator.og_interests.extract_soul_names_best_effort": (
         "nell_soul.json",
-        lambda pd: _imp("brain.migrator.og_interests").extract_soul_names_best_effort(pd), "CONTENT", set()),
+        lambda pd: _imp("brain.migrator.og_interests").extract_soul_names_best_effort(pd), "RAISE", set()),
     "persona_state._build_connection": (
         "heartbeat_state.json", lambda pd: _imp("brain.bridge.persona_state")._build_connection(pd), "DEFAULT", None),
     "persona_state._build_interior": (
@@ -91,7 +95,7 @@ def test_group_d_reader_corrupt_bytes(tmp_path: Path, name: str) -> None:
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_bytes(b"\xff{not json")
     if mode == "RAISE":
-        with pytest.raises(ValueError):
+        with pytest.raises(JsonFileError):
             call(pd)
     else:
         call(pd)  # DEFAULT and CONTENT: bad content takes the fallback
@@ -167,25 +171,45 @@ def test_group_d_relevance_judge_snapshot_complete_manifest_fallbacks(tmp_path: 
 
 
 # ---------------------------------------------------------------------------------------------
-# The two budget files: RESTORE (guard R17)
+# The two budget files: HEAL (#838 3.4, S44, S45)
 # ---------------------------------------------------------------------------------------------
 
 
-def test_group_d_attunement_budget_restores_a_corrupt_file_from_the_previous_save_and_fails_closed_without_one(
-    tmp_path: Path,
-) -> None:
-    from brain.attunement import budget
+def _attunement_charge(pd: Path) -> bool:
+    return _imp("brain.attunement.budget").consume_call(pd, now=datetime.now(UTC), cap=5)
 
-    pd = tmp_path
-    for _ in range(2):
-        assert budget.consume_call(pd, now=NOW, cap=5) is True
-    path = budget._budget_path(pd)
+
+def _articulate_charge(pd: Path) -> bool:
+    module = _imp("brain.self_model.articulate")
+    assert module._budget_allows(pd) is True
+    return module._budget_check_and_consume(pd)
+
+
+@pytest.mark.parametrize("with_backup", [True, False], ids=["backup", "no-backup"])
+@pytest.mark.parametrize(
+    ("module", "charge"),
+    [("brain.attunement.budget", _attunement_charge), ("brain.self_model.articulate", _articulate_charge)],
+    ids=["attunement", "self-model"],
+)
+def test_group_d_a_damaged_budget_is_restored_or_read_as_empty_and_saved(
+    tmp_path: Path, module: str, charge, with_backup: bool
+) -> None:
+    pd = tmp_path / "persona"
+    pd.mkdir()
+    path = _imp(module)._budget_path(pd)
+    assert charge(pd) is True
+    assert charge(pd) is True  # the second save leaves a .bak1 holding a count of 1
+    if not with_backup:
+        path.with_name(f"{path.name}.bak1").unlink()
     path.write_bytes(b"{torn")
-    assert budget.get_remaining(pd, now=NOW, cap=5) == 4  # restored from the previous save (one call lost)
-    path.write_bytes(b"{torn")
-    for bak in path.parent.glob("daily_budget.json.bak*"):
-        bak.unlink()
-    assert budget.get_remaining(pd, now=NOW, cap=5) == 0  # no good copy: still fails CLOSED
+
+    assert charge(pd) is True  # the work runs
+
+    assert json.loads(path.read_text())["count"] == (2 if with_backup else 1)
+    kept = list((pd / "damaged_files").rglob(path.name))
+    assert [p.read_bytes() for p in kept] == [b"{torn"]
+    rows = (pd / "heartbeats.log.jsonl").read_text().splitlines()
+    assert [a["file"] for row in rows for a in json.loads(row)["anomalies"]] == [path.name]
 
 
 def test_group_d_attunement_budget_unreadable_file_propagates(tmp_path: Path) -> None:
@@ -198,25 +222,45 @@ def test_group_d_attunement_budget_unreadable_file_propagates(tmp_path: Path) ->
         budget.get_remaining(tmp_path, now=NOW, cap=5)
 
 
-def test_group_d_articulate_budget_restore_corrupt_and_io(tmp_path: Path) -> None:
+@pytest.mark.no_base_failure(reason="behaviour kept: split out of the old restore test; an I/O fault raised before the move to HEAL too")
+def test_group_d_articulate_budget_unreadable_file_propagates(tmp_path: Path) -> None:
     from brain.self_model import articulate
 
-    pd = tmp_path
-    articulate._save_budget(pd, {"date": "2026-01-01", "count": 1})
-    articulate._save_budget(pd, {"date": "2026-01-01", "count": 2})
-    path = articulate._budget_path(pd)
-    path.write_bytes(b"{torn")
-    assert articulate._load_budget(pd) == {"date": "2026-01-01", "count": 1}  # the previous save
-    path.write_bytes(b"{torn")
-    for bak in path.parent.glob("*.bak*"):
-        bak.unlink()
-    with pytest.raises(ValueError):
-        articulate._load_budget(pd)  # no good copy: the caller keeps its fail-safe-permissive branch
-    path.unlink()
-    path.mkdir()
-    with pytest.raises(OSError) as exc:
-        articulate._load_budget(pd)
-    assert not isinstance(exc.value, ValueError)  # an I/O fault must not look like "corrupt: allow"
+    p = articulate._budget_path(tmp_path)
+    p.parent.mkdir(parents=True)
+    p.mkdir()
+    with pytest.raises(OSError):
+        articulate._budget_allows(tmp_path)
+
+
+# ---------------------------------------------------------------------------------------------
+# A file holding the empty value reads as no data (#838 3.12: what a heal resets to)
+# ---------------------------------------------------------------------------------------------
+
+_EMPTY_READS = {
+    "pronoun_nudge": ("pronoun_nudge.json", lambda pd, _f: _imp("brain.bridge.pronoun_nudge").build_pronoun_nudge_entries(pd), []),
+    "files.pending": ("r.json", lambda _pd, f: _imp("brain.files.pending")._read(f), None),
+    "shutdown_record": (
+        "record.json", lambda pd, _f: _imp("brain.bridge.shutdown_progress").read_record(pd, "record.json"), None),
+    "engine_progress": (None, lambda pd, _f: _imp("brain.emotion.engine_files").read_progress(pd), None),
+    "command_run": ("run.json", lambda _pd, f: _imp("brain.emotion.engine_files")._read_command_run(f), None),
+    "emergence_soul": (
+        "soul_template.json", lambda pd, _f: _imp("brain.migrator.emergence_kit")._read_emergence_kit_soul(pd), None),
+    "og_creative_dna": (
+        "data/nell_creative_dna.json",
+        lambda pd, _f: _imp("brain.migrator.og_journal_dna").migrate_creative_dna(persona_dir=pd / "out", og_root=pd),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_EMPTY_READS))
+def test_group_d_a_file_holding_the_empty_value_reads_as_no_data(tmp_path: Path, name: str) -> None:
+    rel, call, expected = _EMPTY_READS[name]
+    f = _imp("brain.emotion.engine_files").progress_path(tmp_path) if rel is None else tmp_path / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("{}")
+    assert call(tmp_path, f) == expected
 
 
 # ---------------------------------------------------------------------------------------------
@@ -249,10 +293,11 @@ def test_group_d_writers_roundtrip_and_leave_no_temp(tmp_path: Path) -> None:
     assert (pd / "emotion_vocabulary.json").read_bytes().isascii()
     budget._save(pd, {"date": "d", "count": 1})
     assert json.loads(budget._budget_path(pd).read_text()) == {"date": "d", "count": 1}
-    pass2_queue._save_queue_unlocked(pd, [{"id": "x"}])
-    assert pass2_queue._load_queue_unlocked(pd) == [{"id": "x"}]
-    reflection_gate._atomic_write(pd, {"k": {"last_reflection_ts": "t"}})
-    assert reflection_gate._load(pd) == {"k": {"last_reflection_ts": "t"}}
+    pass2_queue._save_queue_unlocked(pd, [{"id": "x", "kind": "monologue"}])
+    assert pass2_queue._load_queue_unlocked(pd) == [{"id": "x", "kind": "monologue"}]
+    stamp = {"k": {"last_reflection_ts": "2026-01-01T00:00:00+00:00"}}
+    reflection_gate._atomic_write(pd, stamp)
+    assert reflection_gate._load(pd) == stamp
     _save_cursor(pd, "model-1", 42)
     assert _load_cursor(pd, "model-1") == 42
     assert _load_cursor(pd, "model-2") is None  # a model swap resets the cursor

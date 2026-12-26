@@ -18,6 +18,9 @@ from brain.growth.scheduler import (
     run_growth_tick,
 )
 from brain.memory.store import MemoryStore
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 @pytest.fixture(autouse=True)
@@ -143,17 +146,17 @@ def test_run_growth_tick_in_another_process_with_no_bridge_adds_nothing_and_leav
     assert vocabulary.get("lingering") is None
 
 
-def test_run_growth_tick_in_another_process_does_not_heal_a_damaged_file(persona_dir: Path, store: MemoryStore) -> None:
-    """The health read of the names heals (quarantines and resets) a damaged file, which only the bridge may do."""
+def test_run_growth_tick_in_another_process_repairs_a_damaged_file_through_the_lookup(persona_dir: Path, store: MemoryStore) -> None:
+    """#838 B6 (S99): the tick makes no health read of its own in a process that is not the bridge (no anomaly), but the lookup of the
+    names reloads her file, and any process hands a damaged file to `vocabulary_file.repair` there."""
     path = persona_dir / "emotion_vocabulary.json"
     path.write_text("{corrupt{{", encoding="utf-8")
     vocabulary.set_bridge_owner(False)
     anomalies: list = []
     with patch("brain.growth.scheduler.crystallize_vocabulary", return_value=[]):
         run_growth_tick(persona_dir, store, datetime.now(UTC), anomalies_collector=anomalies)
-    assert path.read_text(encoding="utf-8") == "{corrupt{{"
+    assert json.loads(path.read_text(encoding="utf-8"))["emotions"] == []
     assert anomalies == []
-    assert list(persona_dir.glob("emotion_vocabulary.json.corrupt-*")) == []
 
 
 def test_run_growth_tick_in_another_process_adds_through_the_bridge(
@@ -522,7 +525,14 @@ def test_read_current_vocabulary_names_corrupt_quarantines_restores_bak(
     vocab_path = persona_dir / "emotion_vocabulary.json"
     bak1 = persona_dir / "emotion_vocabulary.json.bak1"
     bak1.write_text(
-        json.dumps({"version": 1, "emotions": [{"name": "joy"}, {"name": "love"}]}),
+        json.dumps(
+            {
+                "version": 1,
+                "emotions": [
+                    {"name": n, "description": "d", "category": "core", "decay_half_life_days": 3.0} for n in ("joy", "love")
+                ],
+            }
+        ),
         encoding="utf-8",
     )
     vocab_path.write_text("{corrupt{{", encoding="utf-8")
@@ -536,9 +546,9 @@ def test_read_current_vocabulary_names_corrupt_quarantines_restores_bak(
     # Anomaly captures the heal action so caller can surface to audit log
     assert anomaly is not None
     assert anomaly.action == "restored_from_bak1"
-    # Original quarantined
-    corrupt_files = list(persona_dir.glob("emotion_vocabulary.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # the damaged bytes are kept under damaged_files/, nothing beside the file
+    assert not list(persona_dir.glob("emotion_vocabulary.json.corrupt-*"))
+    assert [p.read_text(encoding="utf-8") for p in persona_dir.glob("damaged_files/*/emotion_vocabulary.json")] == ["{corrupt{{"]
 
 
 def test_read_current_vocabulary_names_corrupt_no_bak_resets_to_default(

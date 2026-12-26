@@ -42,20 +42,19 @@ def extract_crystallizations_from_og(
       - 'malformed'          (missing required field, bad timestamp, etc.)
       - 'revoked'            (entry has revoked_at — skip; the new framework
                               has its own revoke flow, we don't import history)
+      - 'crystallizations is not a list' (the whole list is left out)
 
     Missing nell_soul.json file → ([], []) silently. Caller decides whether
     that's an anomaly.
     """
-    # CONTENT: a missing, corrupt or non-object file is ([], []) (the module warns); an unreadable one raises.
-    data = read_json(
-        og_data_dir / "nell_soul.json", default=lambda: None, recover=Recovery.CONTENT, expect=dict
-    )
-    if data is None:
+    # RAISE: a missing file is ([], []); a damaged, non-object or unreadable one raises and is left as it is.
+    data = read_json(og_data_dir / "nell_soul.json", default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
+    if not data:
         return [], []
 
     crystals_raw = data.get("crystallizations") or []
     if not isinstance(crystals_raw, list):
-        return [], []
+        return [], [{"id": "?", "reason": "crystallizations is not a list"}]
 
     active: list[Crystallization] = []
     skipped: list[dict] = []
