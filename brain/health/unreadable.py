@@ -544,8 +544,7 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             words = OFFERS[wanted[name]][1](persona_dir, name)
         except Exception as exc:  # one offer must not hold the other answers
             logger.exception("the yes about %s could not be carried out", name)
-            why = f"it could not be done: {system_error(exc, persona_dir / name)}"  # wording: owner, end of build
-            _could_not(persona_dir, name, why)
+            _could_not(persona_dir, name, _offer_failed(persona_dir, wanted[name], name, exc))
             failed.add(name)
         else:
             # an add-back question takes further folders while the app runs: one that now names a folder which this yes did not
@@ -575,9 +574,9 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
             why = _restore(persona_dir, path, classify(name), wait=True)
         except Exception as exc:  # one file must not hold the other answers, or be asked about for ever
             logger.exception("the replacement of %s failed", path)
-            why = f"it could not be replaced: {system_error(exc, path)}"  # wording: owner, end of build
+            why = _not_replaced(system_error(exc, path))
         if why is not None:
-            _could_not(persona_dir, name, why)
+            _could_not(persona_dir, name, f"{path}: {why}")
             failed.add(name)
         _record_answer(persona_dir, question_notice.REPLACE, name, "yes")
     stop = _note_databases(persona_dir, databases, failed)
@@ -610,7 +609,10 @@ def _answer_settings(persona_dir: Path, answer: str) -> bool:
     except Exception as exc:  # the other answers and the look go on
         logger.exception("the answer about %s could not be carried out", tunables.FILE_NAME)
         why = system_error(exc, get_home() / tunables.FILE_NAME)
-        settled, words = False, f"it could not be repaired: {why}. You can correct it by hand."  # wording: owner, end of build
+        settled, words = False, (
+            f"Your settings file could not be repaired: {why}. You can correct it by hand. The app will ask again the next "
+            "time it starts."
+        )
     try:
         if not settled:
             # Accepted edge (#838 6.5, P4): a yes that met only a passing fault (a busy lock, a write that failed) is a "no" too,
@@ -638,7 +640,12 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
         elif _database_copies_ok(persona_dir, damage_note.databases_to_note(name)):
             wanted[name] = damage_note.databases_to_note(name)
         else:
-            _could_not(persona_dir, name, "it has no valid copy")  # wording: owner, end of build
+            _could_not(
+                persona_dir,
+                name,
+                f"{path}: This file cannot be read and no usable backup can be put in its place, so nothing was changed. "
+                "Check the disk and the folder's permissions. If that does not help, report it on the project's GitHub page.",
+            )
             failed.add(name)
         _record_answer(persona_dir, question_notice.REPLACE, name, "yes")
     noted = sorted({database for group in wanted.values() for database in group})
@@ -649,13 +656,23 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
             # a note was there already: only the databases it names are repaired by it
             covered = set(damage_note.noted_databases(persona_dir))
             for name in [n for n, group in wanted.items() if not set(group) <= covered]:
-                _could_not(persona_dir, name, "another database is being repaired")  # wording: owner, end of build
+                _could_not(
+                    persona_dir,
+                    name,
+                    f"{persona_dir / name}: Another database is being repaired, so this one was left as it is. The app will "
+                    "ask again the next time it starts.",
+                )
                 failed.add(name)
                 del wanted[name]
             noted = sorted({database for group in wanted.values() for database in group})
     except (OSError, ValueError) as exc:
         for name in wanted:
-            _could_not(persona_dir, name, f"the damage note could not be written: {system_error(exc)}")  # wording: owner, end of build
+            _could_not(
+                persona_dir,
+                name,
+                f"{persona_dir / name}: The repair could not be started: {system_error(exc)}. Free up disk space or check the "
+                "folder's permissions. If the file still cannot be read, the app will ask again the next time it starts.",
+            )
             failed.add(name)
         return []
     for database in noted:
@@ -675,7 +692,33 @@ def _could_not(persona_dir: Path, name: str, why: str) -> None:
 
 
 def _record_answer(persona_dir: Path, question: str, name: str, answer: str) -> None:
-    question_notice.record(persona_dir, question, name, "answered", f"the user answered {answer}")  # wording: owner, end of build
+    question_notice.record(persona_dir, question, name, "answered", f"you answered {answer}")
+
+
+def _offer_failed(persona_dir: Path, question: str, name: str, exc: Exception) -> str:
+    """The box for a yes to an offer that could not be carried out. An add-back is listed under a kept-aside folder, and no
+    file stands in front of it or of a new key."""
+    # here, not at the top, as for the offers: the engine loads modules that import this one
+    from brain.recovery.engine import PartlyAddedBack
+
+    if isinstance(exc, PartlyAddedBack):
+        return str(exc)
+    error = system_error(exc, persona_dir / name)
+    if question == question_notice.ADD_BACK:
+        return (
+            f"Your yes to adding memories back could not be carried out: {error}. The app will ask again the next time it "
+            "starts."
+        )
+    if question == question_notice.NEW_KEY:
+        return f"Your yes to making a new key could not be carried out: {error}. The app will ask again the next time it starts."
+    return (
+        f"{persona_dir / name}: Your yes could not be carried out: {error}. If the file still cannot be read, the app will ask "
+        "again the next time it starts."
+    )
+
+
+def _not_replaced(error: object) -> str:
+    return f"The file could not be replaced: {error}. If it still cannot be read, the app will ask again the next time it starts."
 
 
 def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
@@ -693,7 +736,7 @@ def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
 
     question_notice.update(persona_dir, change)
     if made:
-        question_notice.record(persona_dir, question_notice.REPLACE, name, "offered", "the user is asked to replace it")  # wording: owner, end of build
+        question_notice.record(persona_dir, question_notice.REPLACE, name, "offered", "you were asked to replace it")
 
 
 def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool | None:
@@ -971,14 +1014,17 @@ def _restore(persona_dir: Path, path: Path, file_class: FileClass, *, wait: bool
                     return None
                 done = _replace(persona_dir, path, file_class)
     if done == _CHANGED:
-        return "it changed while it was being replaced"  # wording: owner, end of build
+        return (
+            "The file changed while the app was replacing it, so the app left it as it is. If it still cannot be read, the app "
+            "will ask again the next time it starts."
+        )
     if done is None:
         return None
     # Outside the locks: the alarm log may be the very file, and its append takes that lock.
     action, kept, fault = done
     if action is None:
         _report(persona_dir, path, fault)
-        return f"it could not be replaced: {system_error(fault, path)}"  # wording: owner, end of build
+        return _not_replaced(system_error(fault, path))
     question_notice.forget(path, persona_dir)
     report_anomaly(
         persona_dir,

@@ -77,7 +77,10 @@ def _has_data(db: Path) -> bool:
     copy is there is damaged: it raises, is not connected to and nothing in the source is moved (#838 spec 8.5)."""
     state = database_file_state(db)
     if state is DatabaseFile.EMPTIED:
-        raise sqlite3.DatabaseError(f"{db} is missing or empty while a copy of it exists")
+        raise sqlite3.DatabaseError(
+            f"{db.name} in the folder you chose is missing or empty, although a backup copy of it exists. Nothing was "
+            "restored. Choose another folder."
+        )
     return state is DatabaseFile.PRESENT
 
 
@@ -122,7 +125,7 @@ def read_source_memories(
         if unread is None:
             rows = conn.execute("SELECT * FROM memories").fetchall()
         elif info and not table_as_made(conn, "memories.db", "memories"):
-            unread.append("the memories table is not as the app makes it")
+            unread.append("the list of memories in the file is damaged")
             rows = []
         else:
             before = len(unread)
@@ -159,16 +162,16 @@ def read_source_memories(
                 values = mended
             try:
                 memory = _memory_of(values)
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError):
                 if unread is None:
                     raise
                 if not comparing:
-                    unread.append(str(exc))
+                    unread.append("a memory has no id, text or time that can be read")
                 continue
             if memory is not None:
                 out[memory.id] = memory
             elif unread is not None and not comparing:
-                unread.append("a memory with no id, text or time that reads")
+                unread.append("a memory has no id, text or time that can be read")
     return out
 
 
@@ -275,19 +278,19 @@ def read_source_edges(
         try:
             rows = []
             if column_info(conn, "hebbian_edges") and not table_as_made(conn, "hebbian.db", "hebbian_edges"):
-                unread.append("the links table is not as the app makes it")
+                unread.append("the list of links in the file is damaged")
             else:
                 rows = _readable_rows(conn, "hebbian_edges", "memory_a, memory_b, weight", unread, comparing, held)
             for row in rows:
                 try:
                     weight = float(row["weight"])
-                except (ValueError, TypeError) as exc:
-                    unread.append(str(exc))
+                except (ValueError, TypeError):
+                    unread.append("the strength of a link is not a number")
                     continue
                 if math.isfinite(weight):
                     edges.append((row["memory_a"], row["memory_b"], min(max(weight, 0.0), MAX_WEIGHT)))
                 else:
-                    unread.append("a link weight that is no number")
+                    unread.append("the strength of a link is not a number")
         finally:
             conn.close()
     except DATABASE_FAULTS as exc:

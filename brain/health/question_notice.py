@@ -54,7 +54,8 @@ from pathlib import Path
 from typing import Any
 
 from brain import dev_constants
-from brain.paths import get_home
+from brain.files.path_identity import real_path
+from brain.paths import get_home, kindled_name
 from brain.utils.damaged_files import relative_to_persona, until_words
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, is_dangling_link, list_dir
@@ -177,7 +178,7 @@ def offer(persona_dir: Path, question: str, name: str, why: str, **extra: object
 
     update(persona_dir, change)
     if made:
-        record(persona_dir, question, name, "offered", "the user is asked")  # wording: owner, end of build
+        record(persona_dir, question, name, "offered", "you were asked")
 
 
 def add_info(folder: Path, name: str, why: str, *, repaired: bool = False, found_at: object = None) -> None:
@@ -225,23 +226,30 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None,
     damaged file is kept. ``merged`` is the entry repair's ``Repair``, None when nothing in the file read (restored whole or
     reset): then, as when the lost settings' names cannot be read, only the file and the kept copy are named. A repair that
     changed nothing of the user's says nothing. A file with no declared settings (``d_mode.json``) is told when its reader
-    gives the words, ``said``. Never raises: the repair stands.
+    gives the words, ``said``, which are the whole box but for the kept copy. Never raises: the repair stands.
 
     Accepted edge (#838 B38): stopped between a repair and its notice, the notice is lost; the log row and the kept copy
     tell of it."""
     if path.name not in USER_SETTINGS_FILES and not said:
         return
     try:
-        if merged is not None:
-            in_use = _settings_in_use(persona_dir, path)
-            touched = dict.fromkeys([*(name for name, _backup in merged.put_back), *merged.left_out])
-            shown = {name: json.dumps(in_use[name], default=str) for name in touched if name in in_use}  # json-io: ok -- words, no file
-            said = "; ".join(f"{name} is now {value}" for name, value in shown.items())
-            if not said and (touched or not merged.maybe_missing):
-                return
-        why = f"it was damaged and repaired: {said or 'what the damaged part held is not known'}"  # wording: owner, end of build
+        why = said
+        if not why:
+            changed = ""
+            if merged is not None:
+                in_use = _settings_in_use(persona_dir, path)
+                touched = dict.fromkeys([*(name for name, _backup in merged.put_back), *merged.left_out])
+                shown = {name: json.dumps(in_use[name], default=str) for name in touched if name in in_use}  # json-io: ok -- words, no file
+                changed = "; ".join(f"{name} is now {value}" for name, value in shown.items())
+                if not changed and (touched or not merged.maybe_missing):
+                    return
+            why = f"{path}: This settings file was damaged and the app repaired it."
+            if changed:
+                why += f" These settings changed: {changed}. Check them, and set them again if you want something else."
+            else:
+                why += " Some settings may have been lost, and the app cannot tell which. Check your settings."
         if kept is not None:
-            why += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
+            why += f" The damaged file is kept at {kept}{until_words(kept)}, then deleted."
         add_info(persona_dir, path.name, why, repaired=True)
     except Exception:  # noqa: BLE001 - telling must not undo a repair
         logger.warning("could not tell the user about the repair of %s", path, exc_info=True)
@@ -272,18 +280,44 @@ def link_gone(path: Path, persona_dir: Path | str | None) -> bool:
     return True
 
 
+def _link_words(persona_dir: Path, name: str) -> str:
+    """The notice about ``name``, a link whose target is gone: the settings file lies in the app's home, every other one in the
+    persona folder."""
+    # here, not at the top: that package loads modules that import this one
+    from brain.emotion.vocabulary import VOCABULARY_FILENAME
+
+    path = (get_home() if name == "tunables.toml" else persona_dir) / name
+    target = real_path(path) or os.readlink(path)
+    gone = (
+        f"is a link to {target}, and there is nothing at that place. It may have been moved or renamed, or be on a drive that "
+        "is not connected."
+    )
+    if name.endswith(".key"):
+        return (
+            f"{path}, the key that pairs this kindled with others, {gone} Pairing is off and nothing was written. Bring "
+            f"{target} back, or remove the link. If you remove it, the app puts back its second copy of the key if it can. If "
+            "it cannot, it may ask about a new key or make one, and everyone paired would have to pair again."
+        )
+    kindled = kindled_name(persona_dir)
+    used = {
+        "voice.md": f"{kindled} uses the starter voice",
+        "creative_dna.json": "the app uses the standard creative style",
+        VOCABULARY_FILENAME: f"the app builds the emotion list from {kindled}'s memories",
+    }.get(name, "the app uses the standard settings")
+    return (
+        f"{path} {gone} The app is not using the file and has written nothing there. Meanwhile {used}. Bring {target} back, or "
+        "remove the link. If the app saves a change to this file first, a normal file takes the place of the link, and "
+        f"{target} is no longer read."
+    )
+
+
 def tell_while_linked(persona_dir: Path, name: str, stands: bool) -> None:
     """Keep the information notice about ``name``, a link whose target is gone, while ``stands``: shown until the user closes
     it, then not again before the next start (the entry's "no" becomes "ask" there). Else both entries go. It takes the place
     of any other entry of ``name``: there is nothing to ask about a file that is not there. A dry run writes nothing."""
     if _muted.get() or (not stands and name not in read(persona_dir)["files"]):
         return
-    why = (  # wording: owner, end of build
-        "it is a link to a place that is not there, so the app is not using it and nothing was written. Bring the target back "
-        "or remove the link."
-    )
-    if name.endswith(".key"):
-        why += " Linking is off until then."  # wording: owner, end of build
+    why = _link_words(persona_dir, name) if stands else ""
 
     def change(data: dict[str, Any]) -> None:
         entry = data["files"].get(name)

@@ -28,6 +28,7 @@ from brain.health.json_io import (
     iter_jsonl,
     read_json_result,
 )
+from brain.paths import kindled_name
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,12 @@ def read_d_mode(persona_dir: Path) -> JsonRead:
     res = read_json_result(path, default=lambda: {"mode": "stateless"}, expect=dict, recover=Recovery.HEAL, persona_dir=persona_dir)  # json-io: ok -- 3.10
     if res.anomaly is not None:
         kept = res.anomaly.quarantine_path
-        said = f'mode is now "{_mode_in_use(res.data) or "stateless"}"'  # wording: owner, end of build
+        said = (
+            f'{path} was damaged and the app repaired it. The setting "mode" is now "{_mode_in_use(res.data) or "stateless"}". '
+            f'With "adaptive", {kindled_name(persona_dir)} looks at how its earlier messages to you went when it decides '
+            'whether to send a new one on its own. With "stateless", the standard value, it does not. If you want the other '
+            f"value, change it in {path}."
+        )
         question_notice.tell_repaired(persona_dir, path, None, None if kept is None else persona_dir / kept, said=said)
     return res
 

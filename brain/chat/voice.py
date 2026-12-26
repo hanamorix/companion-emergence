@@ -26,12 +26,13 @@ from brain import dev_constants, prompt_strings
 from brain.files.path_identity import real_path
 from brain.health import question_notice
 from brain.health.anomaly import BrainAnomaly
-from brain.health.json_io import read_text_result
+from brain.health.json_io import _backups, read_text_result
+from brain.paths import kindled_name
 from brain.utils.atomic_write import save_with_backup_text
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, until_words
 from brain.utils.file_lock import locked_within
 from brain.utils.file_ops import is_link, read_bytes_stat, stat_path
-from brain.utils.time import _filename_safe_timestamp, iso_utc
+from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display
 
 logger = logging.getLogger(__name__)
 
@@ -87,11 +88,12 @@ def _tell_the_user(persona_dir: Path, name: str, anomaly: BrainAnomaly) -> None:
                 question_notice.offer(persona_dir, question_notice.VOICE, name, why)
         elif anomaly.action.startswith("restored_from_bak"):
             found = stat_path(path)  # a restored backup keeps its own modified time
-            when = "" if found is None else f" of {iso_utc(datetime.fromtimestamp(found.mtime_ns / 1e9, UTC))}"
-            why = f"it was damaged and put back from its backup{when}"  # wording: owner, end of build
+            when = "" if found is None else f" from {_time_of(found.mtime_ns)}"
+            said = f"{_called(persona_dir, name)} ({path}) was damaged, so the app put back the backup{when}."
+            why = f"{said} Changes made after that time are not in it. Check the file."
             if anomaly.quarantine_path is not None:
                 kept = persona_dir / anomaly.quarantine_path
-                why += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
+                why += f" The damaged file, which may hold newer text, is kept at {kept}{until_words(kept)}, then deleted."
             question_notice.add_info(persona_dir, name, why, repaired=True)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the read has its own row; the next read asks again
         logger.warning("could not tell the user about %s (%s)", path, exc)
@@ -112,18 +114,43 @@ def _offer_words(persona_dir: Path, name: str) -> str | None:
     # the old file is kept.
     if not removed and (text is not None or not _default(persona_dir, name)):
         return None
-    kept_for = f"The damaged file is kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."  # wording: owner, end of build
+    backup = "There is no backup."
+    for copy in _backups(path):
+        if (found := stat_path(copy)) is not None:
+            backup = f"The last backup, from {_time_of(found.mtime_ns)}, cannot be used."
+            break
+    nothing = "" if text is not None else " and nothing in it can be read"
+    said = f"{_called(persona_dir, name)} ({path}) is damaged{nothing}. {backup}"
+    if name == _NAME:
+        said += f" Until it is fixed, {kindled_name(persona_dir)} uses the starter voice."
     if is_link(path):
-        link = "It is a link: a yes puts a plain file in the link's place, and the file it points to is not changed."
-        kept_for = f"{link} {kept_for}"  # wording: owner, end of build
+        target = real_path(path)
+        said += (
+            f" This file is a link to {target}. If you say yes, a plain file takes the place of the link. The file at "
+            f"{target} is not changed. Later changes to it will not show in {path}."
+        )
     if text is None:
         instead = "the starter voice" if name == _NAME else "an empty file"
-        # wording: owner, end of build
-        return f"{name} is damaged and nothing readable is left in it. Replace it with {instead}? {kept_for}"
-    return (  # wording: owner, end of build
-        f"{name} is damaged. A salvage removes {removed} bytes in {gaps} places and marks each {_GAP}. Salvage it? "
-        f"{kept_for}"
+        ask = f"Replace it with {instead}?"
+    else:
+        ask = (
+            f"Remove the damaged parts? {removed} bytes in {gaps} places would be removed, and each place marked with {_GAP}."
+        )
+    return (
+        f"{said} {ask} The damaged file is kept in {persona_dir / dev_constants.DAMAGED_FILES_DIRNAME} for "
+        f"{dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days and then deleted. If you say no, the app will ask again the next "
+        "time it starts."
     )
+
+
+def _called(persona_dir: Path, name: str) -> str:
+    """How a text names ``voice.md`` or ``voicecraft.md``."""
+    which = "voice file" if name == _NAME else "second voice file"
+    return f"{kindled_name(persona_dir)}'s {which}"
+
+
+def _time_of(mtime_ns: int) -> str:
+    return local_display(iso_utc(datetime.fromtimestamp(mtime_ns / 1e9, UTC)))
 
 
 def look_offer(persona_dir: Path, name: str, _entry: dict[str, Any]) -> str | None:
@@ -158,12 +185,16 @@ def accept_offer(persona_dir: Path, name: str) -> str:
             save_with_backup_text(path, _default(persona_dir, name), keep_backups=False)
         else:
             save_with_backup_text(path, text, keep_backups=False, newline="")  # the line ends stay as they were
-    instead = "the starter voice" if name == _NAME else "an empty file"
-    done = f"{instead} was written to" if text is None else f"the salvaged {path.stem} is in"  # wording: owner, end of build
-    words = f"{done} {path}; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
+    if text is not None:
+        words = f"The repaired file is at {path}. Read it and fill in what is missing where you see {_GAP}."
+    elif name == _NAME:
+        words = f"The starter voice was saved to {path}. You can read and edit it."
+    else:
+        words = f"An empty file was saved to {path}. You can write in it."
+    words += f" The damaged file is kept at {kept}{until_words(kept)}, then deleted."
     if linked:
-        replaced = f"{path} was a link to {target} and is now a plain file; the file it pointed to is not changed."
-        words = f"{words}. {replaced}"  # wording: owner, end of build
+        replaced = f"{path} was a link to {target}. The app replaced the link with a plain file. The file at {target} was not changed."
+        words = f"{replaced} {words}"
     return words
 
 

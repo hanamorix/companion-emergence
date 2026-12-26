@@ -1061,6 +1061,6 @@ def repair_toml(
     if any(kind == "lost" for kind, *_ in items):  # a setting written two ways: the other spelling is now in force
         report["took_over"] = sorted(n for n in names if cdoc.state(n) == "ambiguous" and doc.state(n) != "ambiguous")
     if not doc.verify(want):
-        report["refused"] = "the repaired text would not read back as intended"
+        report["refused"] = "the repaired text did not read back correctly"
         return None, report
     return doc.to_bytes(), report

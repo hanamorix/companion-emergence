@@ -22,22 +22,24 @@ from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore, _coerce_utc
+from brain.paths import kindled_name
 from brain.recovery.report import RecoveryReport
 from brain.recovery.source_reader import _memory_of, read_source_edges, read_source_memories
 from brain.utils.damaged_files import UNTIL_DAY_PATTERN, kept_until, until_day, until_words
 from brain.utils.file_ops import stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
+    DatabaseFile,
     RowTally,
     copy_database,
+    database_file_state,
     decoded_text,
     look_before_connect,
-    mended_words,
     open_copy_source,
     remove_database_files,
     untouched_uri_options,
 )
-from brain.utils.time import parse_filename_safe_timestamp
+from brain.utils.time import local_display, parse_filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -380,7 +382,14 @@ class AddBack(NamedTuple):
 
 
 def add_back_offer(
-    persona_dir: Path, name: str, folders: frozenset[str], copied: str, lost: str | None, *, unused: bool = False
+    persona_dir: Path,
+    name: str,
+    folders: frozenset[str],
+    copied: str,
+    lost: str | None,
+    *,
+    unused: bool = False,
+    by_record: bool = True,
 ) -> AddBack:
     """The offer to add the memories of the damaged ``memories.db`` back, made before the repair moves it, so its words hold
     before and after the swap. ``folders`` are the kept-aside folders, ``name`` one of them, ``copied`` the copy's time,
@@ -388,30 +397,55 @@ def add_back_offer(
     holds. With ``unused`` the offer is of what only a salvage's unused hourly copy holds, made at ``copied`` (``lost`` None,
     #838 8.11, B94). The day in the words is set where they are written (`_with_day`)."""
     try:
-        found_at = damage_note.read_note(persona_dir).get("found_at")
+        note = damage_note.read_note(persona_dir)
     except (OSError, ValueError):  # json-io: ok -- #838 spec 8.5: then this is taken for new damage
-        found_at = None
+        note = {}
+    found_at = note.get("found_at")
+    kindled = kindled_name(persona_dir)
     if unused:
-        what = (  # wording: owner, end of build
-            f"The hourly copy, {copied}, was not used, and it, or for a database without one the replaced file, holds memories "
-            "or links which the repaired database does not have. It may be from another moment, so some of them may be older "
-            "than what you have, or changed since. Ones that you had forgotten or that were merged are left out where the app "
-            "has a record of it, and others that were deleted on purpose may be among them. Add them back from the kept copy? "
+        copy = f"the hourly copy of {copied}" if by_record else f"the hourly copy, dated {copied} by the file itself"
+        why = (
+            f"{kindled}'s memories, or the links between them, were damaged, missing or out of date. The repair did not use "
+            f"{copy}. That copy, or the old file that is replaced, holds memories or links between memories that the repaired "
+            "database does not have. Add them back from the kept copy? Some may be older than what you have now, or have "
+            "changed since. Memories that were forgotten or merged are left out where the app has a record of it. Others that "
+            "were deleted on purpose may come back. An added memory can carry damage that the app cannot detect. The copy is "
+            f"kept{until_words(name)}, then deleted, and this question goes away with it. If you say no, the app will ask "
+            "again the next time it starts."
         )
-    elif lost is None:
-        what = (  # wording: owner, end of build
-            f"The database is put back from the copy of {copied}, with the changes recorded after it. The file that is replaced "
-            "holds memories or links which the repaired database does not have. Add them back from the kept damaged file? "
+        return AddBack(name, why, found_at, lost is None, folders, unused)
+    db = persona_dir / "memories.db"
+    if note.get("older") in PAIR_DATABASES:
+        state = "had lost saved changes"
+    elif database_file_state(db) is not DatabaseFile.PRESENT:
+        state = "were missing or empty"
+    else:
+        state = "were damaged"
+    opening = (
+        f"{kindled}'s memories, or the links between them ({db}), {state}. The memory database is put back from the hourly "
+        f"copy of {local_display(copied)}"
+    )
+    paths = ", ".join(str(persona_dir / folder / "memories.db") for folder in sorted(folders))
+    one = len(folders) == 1
+    if one:
+        kept = f"That file is kept{until_words(name)}, and this question goes away with it."
+    else:
+        kept = f"Those files are kept at least{until_words(name)}. This question goes away when they are deleted."
+    files = "file" if one else "files"
+    if lost is None:
+        what = (
+            f"{opening}, with the changes recorded after that. The file that is replaced also holds memories, or links between "
+            f"memories, that the repaired database does not have.\nAdd back memories and links from the damaged or older "
+            f"{files} ({paths})? Only those that are then missing are added."
         )
     else:
-        what = (  # wording: owner, end of build
-            f"The database is put back from the copy of {copied}: the changes made after it could not be redone ({lost}). "
-            "What was saved after that time may be missing, more if the app was busy or off. Add back the newer memories from "
-            "the kept damaged file? "
+        what = (
+            f"{opening}. The newest changes could not be redone ({lost}), so what was saved after that time may be missing.\n"
+            f"Add back memories from the damaged or older {files} ({paths})? Only memories that are then missing are added."
         )
-    why = (  # wording: owner, end of build
-        f"{what}An added memory can carry damage that no check catches. "
-        f"The {'copy' if unused else 'damaged file'} is kept{until_words(name)}, and this question goes with it."
+    why = (
+        f"{what} An added memory can carry damage that the app cannot detect. {kept} If you say no, the app will ask again "
+        "the next time it starts."
     )
     return AddBack(name, why, found_at, lost is None, folders, unused)
 
@@ -534,6 +568,10 @@ def _readings(persona_dir: Path, folders: list[str], db: str) -> list[tuple[list
         else:
             readings.append((with_wal, (logged[0], True)))
     return readings
+
+
+class PartlyAddedBack(sqlite3.DatabaseError):
+    """A yes to adding memories back that could not be carried out in full: the text is the whole box for it."""
 
 
 class _HeldFileError(Exception):
@@ -671,20 +709,41 @@ def add_back(persona_dir: Path, name: str) -> str:
     tally.left_out.extend(row for row in tally.replaced if row[1] not in valid)
     tally.left_out[:] = [row for row in dict.fromkeys(tally.left_out) if row[1] not in valid]
     tally.replaced[:] = [row for row in dict.fromkeys(tally.replaced) if row[1] in valid]
-    words = f"{added} memories were added back"  # wording: owner, end of build
-    if compared:  # links alone can be what was offered
-        words = f"{added} memories and {linked} links were added back"  # wording: owner, end of build
+    parts = []
+    if added:
+        parts.append("1 memory" if added == 1 else f"{added} memories")
+    if compared and linked:  # links alone can be what was offered
+        one = "1 link between memories" if linked == 1 else f"{linked} links between memories"
+        parts.append(one)
+    if parts:
+        verb = "was" if len(parts) == 1 and (added or linked) == 1 else "were"
+        counted = f"{' and '.join(parts)} {verb} added back."
+    else:
+        counted = "Nothing was added back."
     if unread:
         logger.warning("add-back of %s: %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])
-        until = _with_day(persona_dir, until_words(name), folders)
-        words += f"; part of what is kept{until} could not be read, so not all may be back"  # wording: owner
-    mended = mended_words("memories.db", tally)
-    if mended is not None:
-        words += f". {mended}"  # wording: owner, end of build
+    mended = []
+    if tally.replaced:
+        mended.append(f"In {len(tally.replaced)} memories a damaged value was replaced.")
+    if tally.left_out:
+        mended.append(f"{len(tally.left_out)} memories could be read but not added.")
     if not every or held_fault is not None:
         fault = held_fault or unread[0]
-        raise sqlite3.DatabaseError(f"not all of it could be read yet ({words}): {fault}")  # wording: owner, end of build
-    return words
+        raise PartlyAddedBack(
+            " ".join(
+                [
+                    "Your yes to adding memories back could not be fully carried out, because some of the kept files could "
+                    "not be read or are in use.",
+                    counted,
+                    *mended,
+                    f"The problem: {fault}. The app will ask again the next time it starts.",
+                ]
+            )
+        )
+    said = [counted]
+    if unread:
+        said.append("Some of what the app kept could not be read or added, so some memories or links may still be missing.")
+    return " ".join(said + mended)
 
 
 def _apply_memory_restores(persona_dir: Path, plan: RestorePlan) -> dict[str, int]:
@@ -754,7 +813,7 @@ def run_recovery(
             with closing(open_copy_source(src_file)) as source:
                 copy_database(source, backup_dir / name)
         except DATABASE_FAULTS as exc:
-            raise sqlite3.DatabaseError(f"{src_file} could not be copied, nothing was restored: {exc}") from exc
+            raise sqlite3.DatabaseError(f"{src_file} could not be copied: {exc}. Nothing was restored.") from exc
     backup = str(backup_dir)
     # This open checks the links' integrity: a damaged hebbian.db stops the recovery before anything is applied, not half way
     # through. (memories.db was opened and checked by the plan.)

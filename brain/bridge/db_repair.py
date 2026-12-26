@@ -461,10 +461,12 @@ class _HeldOffer:
                 if new.unsure:
                     self._cannot_tell(about, "it could not be compared")
                 return
-            made = _copy_time(self._persona_dir, unused[0].name, database_copy_path(unused[0]))
+            made, by_record = _copy_time(self._persona_dir, unused[0].name, database_copy_path(unused[0]))
             folders = {folder} | set(self._held.folders if self._held is not None else ())
             self._name = self._name or folder
-            self._held = recovery.add_back_offer(self._persona_dir, self._name, frozenset(folders), made, None, unused=True)
+            self._held = recovery.add_back_offer(
+                self._persona_dir, self._name, frozenset(folders), made, None, unused=True, by_record=by_record
+            )
             self._copy_folder = folder
             self.aside.folders.add(folder)  # for `_count_the_days`
             self._seen = False

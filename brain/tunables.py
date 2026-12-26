@@ -571,8 +571,14 @@ def repair_on_yes(persona_dir: Path) -> tuple[bool, str]:
     report = repair_from_copy(persona_dir)
     if report["refused"] is not None:
         where = f" (the damage is at line {report['line']})" if report["line"] else ""
-        # wording: owner, end of build
-        return False, f"the app could not repair it{where}: {report['refused']}. You can correct it by hand."
+        by_hand = "You can correct it by hand."
+        again = "The app will ask again the next time it starts."
+        if report.get("unexpected"):
+            return False, f"Your settings file could not be repaired: {report['refused']}. {by_hand} {again}"
+        words = f"The app could not repair your settings file{where}: {report['refused']}. The file was not changed. {by_hand}"
+        if report["refused"] == "the repaired text did not read back correctly":
+            words += f" {again}"
+        return False, words
     if not report["changed"]:
         _drop_inactive_marker()
         return True, ""
@@ -580,23 +586,24 @@ def repair_on_yes(persona_dir: Path) -> tuple[bool, str]:
 
 
 def _repair_words(report: dict[str, Any]) -> str:
-    """What the repair did: each setting put back with its value, what became a comment, and the kept copy. Wording: owner,
-    end of build."""
+    """What the repair did: each setting put back with its value, what became a comment, and the kept copy."""
     if report.get("whole"):
-        said = ["the whole start-up copy was put in its place"]
+        said = ["the whole file was replaced by the last good copy"]
     else:
         said = [
             f"{name} is now {toml_io.dumps_value(value)} ({source})"
-            for key, source in (("from_copy", "from the start-up copy"), ("default", "the default"))
+            for key, source in (("from_copy", "from the last good copy"), ("default", "the standard value"))
             for name, value in report.get(key, {}).items()
         ]
-        said += [f"{name}: its other spelling is now in use" for name in report.get("took_over", [])]
+        said += [f"{name}: the other spelling of this name in the file is now used" for name in report.get("took_over", [])]
         if report.get("left_out"):
             said.append(f"left out: {', '.join(report['left_out'])}")
         if report.get("commented"):
-            said.append(f"lines made comments: {', '.join(map(str, report['commented']))}")
-    said.append(f"the damaged file is kept at {report['kept']}{until_words(report['kept'])}")
-    return "it was repaired: " + "; ".join(said)
+            said.append(f"these lines were switched off: {', '.join(map(str, report['commented']))}")
+    return (
+        f"{_file_path()}: Your settings file was repaired: {'; '.join(said)}. Check these settings. The damaged file is kept "
+        f"at {report['kept']}{until_words(report['kept'])}, then deleted."
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -873,9 +880,9 @@ def repair_from_copy(persona_dir: Path) -> dict[str, Any]:
             report.update(line=res.line, column=res.column)
             copy = toml_io.read_toml_result(_copy_path(path))
             if copy.outcome != "ok":
-                report["refused"] = "there is no start-up copy to take from"
+                report["refused"] = "there is no saved copy to repair it from"
             elif res.outcome == "io" and is_link(path):
-                report["refused"] = "the file is a link; nothing older is put over what it leads to"
+                report["refused"] = "the file is a link to another file, and the app does not write old settings over that file"
             elif res.outcome == "io":
                 data = copy.raw
                 report.update(whole=True, from_copy=toml_io.flatten_toml(copy.data))
@@ -900,7 +907,7 @@ def repair_from_copy(persona_dir: Path) -> dict[str, Any]:
                     raise
                 report.update(changed=True, kept=str(kept))
     except (OSError, LockTimeoutError) as exc:  # json-io: ok -- #838 10.1: the file is not changed and the report says why
-        report["refused"] = str(exc)
+        report.update(refused=str(exc), unexpected=True)
     if report["changed"]:
         logger.warning(
             "tunables: %s was repaired from the start-up copy of %s: from the copy %r, now the default %r, left out %r, "
