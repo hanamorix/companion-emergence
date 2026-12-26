@@ -325,7 +325,7 @@ DAMAGE_ROW = ("sqlite_integrity_fail", "memories.db")
 def _copy_due(persona: Path) -> bool:
     """True when the hourly copy job's cadence says now."""
     state = persisted_cadence.load_cadence(persona, dev_constants.DB_COPY_CADENCE_FILE)
-    return state.next_at is not None and persisted_cadence.is_due(state, now=datetime.now(UTC))
+    return state.next_at is not None and state.next_at <= datetime.now(UTC)
 
 
 @pytest.mark.parametrize(
