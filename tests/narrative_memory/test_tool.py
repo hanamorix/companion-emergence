@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from brain.narrative_memory.arc import Arc, ArcMember
 from brain.narrative_memory.state import (
     LOG_FILENAME,
@@ -63,6 +65,33 @@ def test_list_open_arcs_returns_open_and_recently_closed(tmp_path: Path):
     assert len(result["recently_closed"]) == 1
     assert result["recently_closed"][0]["title"] == "the prior one"
     assert result["recently_closed"][0]["final_member_count"] == 14
+
+
+def test_list_open_arcs_says_how_long_ago_in_clock_hours(tmp_path: Path):
+    """#976: the fields hold plain elapsed hours, so they are not called "lived"."""
+    save_state(
+        tmp_path,
+        ArcsState(
+            open={"arc_1": _arc("arc_1", "one")}, recently_closed=[_arc("arc_old", "two", state="closed")],
+            last_pass_ts_iso="2026-05-19T11:00:00+00:00",
+        ),
+    )
+    result = list_open_arcs(persona_dir=tmp_path)
+    assert set(result["open"][0]) == {
+        "arc_id", "title", "seed_anchor_type", "opened_hours_ago", "last_extended_hours_ago", "member_count",
+    }
+    # It opened on 15 May and grew last on 19 May.
+    assert result["open"][0]["opened_hours_ago"] - result["open"][0]["last_extended_hours_ago"] == pytest.approx(96, abs=0.01)
+    assert set(result["recently_closed"][0]) == {"arc_id", "title", "closed_hours_ago", "final_member_count"}
+
+
+def test_list_open_arcs_gives_the_twenty_that_grew_last_and_counts_the_rest(tmp_path: Path):
+    arcs = [_arc(f"arc_{i}", f"arc {i}", last_extended_iso=f"2026-05-{i + 1:02d}T10:00:00+00:00") for i in range(23)]
+    for count, more in ((23, 3), (20, None)):
+        save_state(tmp_path, ArcsState(open={a.id: a for a in arcs[:count]}, last_pass_ts_iso="2026-05-30T11:00:00+00:00"))
+        result = list_open_arcs(persona_dir=tmp_path)
+        assert [a["title"] for a in result["open"]] == [f"arc {i}" for i in reversed(range(count))][:20]
+        assert result.get("more_open") == more
 
 
 def test_list_open_arcs_cold_start_returns_empty(tmp_path: Path):

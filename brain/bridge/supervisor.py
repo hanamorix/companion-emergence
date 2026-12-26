@@ -129,7 +129,6 @@ from brain.memory.embedding_backfill import (
 from brain.memory.embedding_backfill import (
     tick_interval_seconds as _backfill_tick_interval_seconds,
 )
-from brain.memory.embedding_matrix import build_embedding_matrix
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.judge_selftune import _run_judge_selftune_tick
 from brain.memory.store import MemoryStore
@@ -2746,7 +2745,6 @@ def _run_narrative_memory_pass(
     # is only exercised on the (slow) soul-review cadence.
     from brain.felt_time import FeltTime
     from brain.forgetting import SoulExemptionsUnavailableError, _load_soul_linked_ids
-    from brain.forgetting.policy import is_exempt as forgetting_is_exempt
     from brain.forgetting.salience import score as forgetting_salience
     from brain.narrative_memory.moments import sweep_moments
 
@@ -2769,33 +2767,11 @@ def _run_narrative_memory_pass(
             logger.warning("narrative-memory pass: memories.db cannot be opened", exc_info=True)
         hebbian = HebbianMatrix(persona_dir / "hebbian.db")
         stack.callback(hebbian.close)
-        matrix = build_embedding_matrix(store.db_path) if store is not None else None
 
         # FeltTime read — get_state() is cheap, doesn't tick.
         felt_time_state = FeltTime(persona_dir=persona_dir).get_state()
 
         soul_linked = crystallised_ids | under_review_ids
-
-        class _EmbeddingsByMemoryId:
-            """Adapter exposing the narrative_memory EmbeddingsView protocol.
-
-            F1 increment 2: pure read off the warm matrix, keyed by
-            memory_id directly — no more store.get() (which would bump
-            recall_count) + embeddings_cache.get_or_compute() compute-on-miss
-            (approved flag-3 read-only behavior: an unembedded memory simply
-            has no membership vector this pass, it is never embedded as a
-            side effect of a membership check). Returns None on a miss (id
-            unknown to the matrix, or not yet embedded) or if the matrix
-            itself raises (defensive — the membership path falls back).
-            """
-
-            def get(self, memory_id: str):
-                try:
-                    return matrix.get(memory_id)
-                except Exception:
-                    return None
-
-        embeddings_view = _EmbeddingsByMemoryId()
 
         def _candidate_pool(_persona_dir, *, opened_at_iso: str):
             return store.list_since_iso(opened_at_iso, include_fading=True) if store is not None else []
@@ -2810,12 +2786,9 @@ def _run_narrative_memory_pass(
             )
 
         def _is_exempt(memory):
-            return forgetting_is_exempt(
-                memory,
-                soul_crystallised_ids=crystallised_ids,
-                under_review_ids=under_review_ids,
-                now_lived_age_hours=felt_time_state.lived_age_hours,
-            )
+            # Not forgetting's own rule: that one also protects every memory of the last 30 days, and a fresh memory is
+            # the likeliest to belong to an open arc (#952).
+            return memory.id in soul_linked
 
         narrative_memory_run_pass(
             persona_dir,
@@ -2827,7 +2800,6 @@ def _run_narrative_memory_pass(
             salience_score=_salience,
             is_exempt=_is_exempt,
             hebbian=hebbian,
-            embeddings=embeddings_view,
             felt_time_state=felt_time_state,
             store_available=store is not None,
         )
