@@ -179,6 +179,25 @@ def test_three_in_a_row_make_her_wait_longer_and_a_late_reply_resets_it(
     assert compute_user_presence(tmp_path).ignore_streak == 0
 
 
+def test_new_year_does_not_raise_the_count(tmp_path: Path) -> None:
+    """The yearly rotation archives the message that was answered and leaves the ones passed over in the live log."""
+    for n, hours in enumerate((150, 145, 140, 135, 130, 125)):
+        _sent(tmp_path, f"ia_{n}", sent=hours, seen=hours)
+        _chat(tmp_path, hours - 2)
+    _sent(tmp_path, "ia_answered", sent=90, seen=90, then="replied_explicit")
+    _sent(tmp_path, "ia_last", sent=50, seen=50)
+    _chat(tmp_path, 48)
+    _tick(tmp_path)
+    assert compute_user_presence(tmp_path).ignore_streak == 1
+
+    next_year = datetime(datetime.now(UTC).year + 1, 1, 1, 1, tzinfo=UTC)
+    supervisor._run_log_rotation_tick(tmp_path, _Bus(), now=next_year)
+
+    live = (tmp_path / "initiate_audit.jsonl").read_text(encoding="utf-8")
+    assert "ia_answered" not in live and live.count("ia_") >= 7
+    assert compute_user_presence(tmp_path).ignore_streak == 1
+
+
 def test_an_answer_that_comes_while_the_tick_runs_stands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _sent(tmp_path, "ia_1", sent=26, seen=25)
     _chat(tmp_path, 20)
