@@ -709,8 +709,9 @@ def _has_backup(persona_dir: Path, path: Path, relative: str) -> bool | None:
 
 def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
     """Whether each of ``names`` has a verified copy a restore could go back to (spec 6.5, 8.3): it passes the integrity check
-    and holds its table, and for the pair the pair record's size and counter match both copies. The replace offer asks, and so does the mend of a
-    short index of the live pair (8.7). Accepted edge (P4): a copy whose only fault is a short index counts as none here,
+    and holds its table, and for the pair the pair record's size and counter match both copies. The replace offer asks, so does the mend of a
+    short index of the live pair (8.7), and the hourly job before it removes an older copy for want of room (#838 B99). The
+    copies are opened read-only and immutable, which needs no room on the disk. Accepted edge (P4): a copy whose only fault is a short index counts as none here,
     although the repair, which mends its temp, could use it (a disk that damaged the copy after it was checked)."""
     record: dict = {}
     try:
@@ -727,12 +728,12 @@ def _database_copies_ok(persona_dir: Path, names: list[str]) -> bool:
             found = stat_path(copy)
             if found is None:
                 return False
-            if not copy_holds_its_table(copy, name):
+            if not copy_holds_its_table(copy, name, "&immutable=1"):
                 logger.warning("a copy of %s cannot be used (%s is damaged or does not hold its table)", names, name)
                 return False
             if len(names) > 1:
                 entry = record.get(name)
-                if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy)):
+                if not isinstance(entry, dict) or (entry.get("size"), entry.get("counter")) != (found.size, stored_counter(copy, "&immutable=1")):
                     return False
     except (*DATABASE_FAULTS, OSError, BrainIntegrityError) as exc:  # json-io: ok -- #838 spec 6.5: no usable copy, so no question
         logger.warning("a copy of %s cannot be used (%s)", names, exc)
