@@ -326,10 +326,12 @@ def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_on
             raise OSError(errno.ENOSPC, "disk is full")
         real(source, dest, stop)
 
-    def connect(database, *args, **kwargs):  # with no room, a copy or a finished temporary opens only as immutable
+    # With no room, a copy or a finished temporary opens only as immutable, or as the job's check of its temporary copy does:
+    # in exclusive mode, which makes no ``-shm`` (#838 B100).
+    def connect(database, *args, **kwargs):
         name = str(database)
         there = name.startswith("file:") or Path(name).exists()  # the copy's own new file is not there yet
-        if there and name.split("?")[0].endswith((".bak1", ".tmp")) and "immutable=1" not in name:
+        if there and name.split("?")[0].endswith((".bak1", ".tmp")) and not ("immutable=1" in name or "mode=rw" in name):
             raise sqlite3.OperationalError("disk I/O error")
         return real_connect(database, *args, **kwargs)
 

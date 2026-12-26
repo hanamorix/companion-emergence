@@ -267,9 +267,9 @@ def _accept_copy(copy: Path, db: Path) -> None:
     replace the old one. That is the integrity check, which reads the whole copy (spec 8.3), and a copy with no table: ``db`` had bytes when
     the job looked at it, so it was emptied since. A database still being created waits for the next run.
 
-    Both reads are read-only and immutable, so that no side file appears beside the copy (#838 B101): the temporary copy is the
-    job's own and nothing else writes it."""
-    check_database_file(copy, caller=f"database copy of {db.name}", read_only=True, uri_options="&immutable=1")
+    No side file that takes room appears beside the copy (#838 B101): the check runs on the job's own file, whose list of
+    tables it edits and rolls back (#838 B100), and the look for a table reads it read-only and immutable."""
+    check_database_file(copy, caller=f"database copy of {db.name}", own_copy=True)
     with closing(open_copy_source(copy, "&immutable=1")) as conn:
         if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
             raise BrainIntegrityError(str(db), "the copy holds no tables; the database was emptied while it was copied")

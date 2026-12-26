@@ -123,6 +123,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -365,10 +366,8 @@ def full_check_rows(conn: sqlite3.Connection) -> list[str]:
         if not _is_read_only_refusal(exc):
             raise
     with closing(sqlite3.connect("", factory=PrivateTextConnection)) as copy:  # SQLite's own temporary database
-        # Held in memory, so that the check takes no room on a disk (the hourly copy and the repair count none): the cache
-        # size is a limit, not an allocation, and with it no page of the copy or its journal is written out.
-        copy.execute(f"PRAGMA cache_size = {-(2**30)}")
-        copy.execute("PRAGMA journal_mode = MEMORY")
+        # Its cache stays at SQLite's small default and the rest goes to its temporary file: memory does not grow with the
+        # database. That takes the database's size of room for as long as the check runs; with none it cannot be made.
         with _read_snapshot(conn):  # a held file fails after the wait; the backup alone would try for ever
             conn.backup(copy)
         try:
@@ -376,12 +375,15 @@ def full_check_rows(conn: sqlite3.Connection) -> list[str]:
         except sqlite3.OperationalError as exc:
             if not _is_read_only_refusal(exc):
                 raise
-        # A header's "write version" from a newer SQLite, or a damaged byte of it, forbids every write, to a copy too: it is
-        # set back in the copy, which is then held in memory.
-        data = bytearray(copy.serialize())
-        data[18:20] = b"\x01\x01"
-        copy.deserialize(bytes(data))
-        return _check_without_virtual_tables(copy)
+    # A header's "write version" from a newer SQLite, or a damaged byte of it, forbids every write, to a copy too, and SQLite's
+    # own temporary database cannot have it set back: a copy in a file of a folder of our own, gone after the check.
+    with tempfile.TemporaryDirectory() as folder:
+        other = Path(folder) / "full_check.db"
+        with _read_snapshot(conn):
+            copy_database(conn, other)
+        write_bytes_at(other, 18, b"\x01\x01")
+        with closing(sqlite3.connect(other, factory=PrivateTextConnection)) as copy:
+            return _check_without_virtual_tables(copy)
 
 
 def _is_read_only_refusal(exc: sqlite3.OperationalError) -> bool:
@@ -2531,6 +2533,19 @@ def open_copy_source(db_path: str | Path, uri_options: str = "") -> sqlite3.Conn
     )
 
 
+def _open_own_copy(path: str | Path) -> sqlite3.Connection:
+    """A connection to the hourly job's temporary copy, which nothing else opens: writable, so that the full check runs on the
+    file itself and takes no second copy (memory or room of the database's size, #838 B100), with no side file that takes room
+    (#838 B101). In exclusive mode there is no ``-shm`` and the ``-wal`` stays empty; a rollback copy keeps its journal in
+    memory. A file too damaged for that is left to the check."""
+    conn = sqlite3.connect(_file_uri(path, "rw"), uri=True, isolation_level=None, factory=PrivateTextConnection)
+    with close_on_error(conn), suppress(*integrity_retry.DATABASE_FAULTS):
+        conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            conn.execute("PRAGMA journal_mode = MEMORY")
+    return conn
+
+
 def check_database_file(
     path: str | Path,
     *,
@@ -2539,13 +2554,16 @@ def check_database_file(
     uri_options: str = "",
     mends: Path | None = None,
     full: bool = True,
+    own_copy: bool = False,
 ) -> None:
     """Run the integrity check on a database file, on a connection of its own that is closed: a file nothing else has open (a
     finished copy), or with ``read_only`` a live one that the check itself must not write (``uri_options``: see
     `open_copy_source`). ``mends``: see `_check_and_mend`; ``full``: see `check_integrity`. A file that passes is also asked
-    whether its search index takes a write (`check_search_index_takes_a_write`)."""
+    whether its search index takes a write (`check_search_index_takes_a_write`). ``own_copy``: see `_open_own_copy`."""
 
     def connect() -> sqlite3.Connection:
+        if own_copy:
+            return _open_own_copy(path)
         if read_only:
             return open_copy_source(path, uri_options)
         return sqlite3.connect(str(path), factory=PrivateTextConnection)

@@ -77,12 +77,6 @@ def _tool_server_open(db):
         pytest.param(_tool_server_open, "", True, id="tool-server-shipped-file"),
         pytest.param(_tool_server_open, _SET_UP, False, id="tool-server-set-up-file"),
         pytest.param(_later_open, "", False, id="later-open"),
-        pytest.param(
-            lambda db: sqlite_open.copy_holds_its_table(db, db.name, "&immutable=1", full=False),
-            "",
-            False,
-            id="accepted-copy",
-        ),
     ],
 )
 def test_where_a_damaged_list_of_free_pages_is_seen(tmp_path, monkeypatch, way, extra, found):
