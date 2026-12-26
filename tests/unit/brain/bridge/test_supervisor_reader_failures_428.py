@@ -110,5 +110,5 @@ def test_a_badly_encoded_row_does_not_put_its_text_in_the_log(
     for what in ("recent crystallizations", "recent dreams"):
         (found,) = [r for r in caplog.records if r.levelno >= logging.WARNING and f"{what} read failed" in r.getMessage()]
         trace = logging.Formatter().format(found)
-        assert "OperationalError" in trace and "store.py" in trace
+        assert "DamagedTextError" in trace and "store.py" in trace
     assert "secret line" not in caplog.text

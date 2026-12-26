@@ -115,6 +115,7 @@ from brain.ingest.pipeline import (
 )
 from brain.initiate.audit import awaits_answer
 from brain.initiate.review import _rest_state_from_energy, run_initiate_review_tick
+from brain.initiate.silence import record_silences
 from brain.initiate.user_pattern import compute_user_presence
 from brain.memory import cost_series, embeddings, floor_startup, recall_diagnostics, reranker
 from brain.memory.embedding_backfill import (
@@ -3428,6 +3429,15 @@ def _run_initiate_review_tick(
         cap_per_tick = getattr(config, "initiate_review_cap_per_tick", 3) or 3
     except Exception:
         cap_per_tick = 3
+    # Before the presence read: the ignore streak in it counts what this records (#941).
+    try:
+        record_silences(persona_dir)
+    except Exception as exc:
+        warn_throttled(
+            logger, "supervisor:record_silences",
+            "supervisor initiate review: messages passed over could not be recorded (%s); the next tick tries again",
+            type(exc).__name__, exc_message=False,
+        )
     try:
         _user_presence = compute_user_presence(persona_dir)
     except Exception:

@@ -54,7 +54,11 @@ def _decode_text(raw: bytes) -> str:
     except UnicodeDecodeError:
         pass  # raised outside the handler: Python's own error holds the text too, and would be kept as the context
     del raw  # a traceback that shows local variables would show it
-    raise sqlite3.OperationalError("Could not decode to UTF-8 (text left out)")
+    raise DamagedTextError("Could not decode to UTF-8 (text left out)")
+
+
+class DamagedTextError(sqlite3.OperationalError):
+    """A stored text is not valid UTF-8. The driver's own error type, told apart because no later read can heal it (#992)."""
 
 
 @dataclass(frozen=True)

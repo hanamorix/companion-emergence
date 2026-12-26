@@ -233,6 +233,9 @@ class AuditRow:
 
     @classmethod
     def from_dict(cls, d: dict) -> AuditRow:
+        # "?" for half an emoji, which a model's JSON escape can leave in her words: no file, database or answer to the app
+        # can hold one. Here, so that what the app shows is what an accept applies.
+        d = {k: v.encode("utf-8", "replace").decode("utf-8") if isinstance(v, str) else v for k, v in d.items()}
         return cls(
             audit_id=d["audit_id"],
             candidate_id=d["candidate_id"],

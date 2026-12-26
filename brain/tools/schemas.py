@@ -144,7 +144,7 @@ SCHEMAS: dict[str, dict] = {
                 },
                 "who_or_what": {
                     "type": "string",
-                    "description": "Optional: who or what this is about (e.g. 'hana', 'jordan', 'writing').",
+                    "description": "Optional: who or what this is about (e.g. a person's name, 'writing', 'the garden').",
                 },
                 "resonance": {
                     "type": "integer",
@@ -319,7 +319,7 @@ SCHEMAS: dict[str, dict] = {
                 },
                 "domain": {
                     "type": "string",
-                    "description": "Domain: 'relationship', 'creative_writing', 'self', 'lo_personal', 'intimacy', 'coding', etc.",
+                    "description": "Domain: 'relationship', 'creative_writing', 'self', 'personal', 'intimacy', 'coding', etc.",
                 },
                 "emotions": {
                     "type": "object",
@@ -696,7 +696,7 @@ SCHEMAS: dict[str, dict] = {
                     "description": (
                         "A short note of this thought in first person, in {companion_name}'s own "
                         "framing, for her own memory and the inner-life Feed (e.g. 'I "
-                        "searched for Loopy and felt fond when nothing surfaced'). 1-2 sentences."
+                        "searched for the old garden and felt fond when nothing surfaced'). 1-2 sentences."
                     ),
                 },
                 "surface": {
