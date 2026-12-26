@@ -40,7 +40,7 @@ class _Held(FakeProvider):
     def chat(self, messages, *, tools=None, options=None) -> ChatResponse:
         asked = [m.content_text() for m in messages if m.role == "user"][-1]
         self.calls.append(gate := threading.Event())
-        assert gate.wait(_WAIT)
+        assert gate.wait(2 * _WAIT)  # longer than any test waits, so a reply never ends by itself before a test gives up
         if self.fail:
             raise ProviderError("claude_cli_error", "login expired")
         return ChatResponse(content=f"answer to {asked}", tool_calls=[])
@@ -66,8 +66,8 @@ class _Bridge:
 
     async def send(self, text: str):
         """The socket and the first frame's type, or its error code."""
-        # max_queue=None: the tests read one frame only, and a client with 16 unread stops reading, so it never answers the
-        # bridge's close and the conversation stays busy for 20 seconds (#1018).
+        # max_queue=None: the tests read one frame only, and a client with more than 16 unread stops reading, so it doesn't
+        # answer the bridge's close and the conversation stays busy for 10 to 20 seconds (#1018).
         url = f"ws://127.0.0.1:{self.port}/stream/{self.session_id}"
         ws = await websockets.connect(url, origin="null", proxy=None, max_queue=None)
         with contextlib.suppress(websockets.ConnectionClosed):  # a busy conversation is refused before it reads anything
