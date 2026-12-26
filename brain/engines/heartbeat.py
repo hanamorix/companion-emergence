@@ -111,8 +111,9 @@ _STATE_ENTRIES = Parts(
     },
     # Every repair of this file writes the faded-up-to time as null, which reads as "faded up to now": a time from a backup
     # is older and would fade a span twice (#960). So a repair leaves out at most the span since the last fading.
-    # Accepted edge [#838 P4]: a backup installed whole (nothing of the live file reads, or the file cannot be read) keeps
-    # its own times, and the span since it is faded again.
+    # Accepted edges [#838 P4]: a backup installed whole (a healthy one when nothing of the live file reads, or when the file
+    # cannot be read) keeps its own times, and the span since it is faded again. So is one span when damage changes only
+    # this member's name in a file that still parses (3.14, limit 2) after a tick that ended early.
     unset="last_decay_at",
 )
 

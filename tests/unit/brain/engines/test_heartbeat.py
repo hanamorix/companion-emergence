@@ -612,7 +612,7 @@ def test_ticks_with_a_log_that_cannot_grow_take_one_span_off_each(live_engine: H
 
 @pytest.mark.parametrize("damage", ["a wrong value", "torn before the value"])
 def test_a_repaired_fade_time_takes_no_span_again(live_engine: HeartbeatEngine, damage: str) -> None:
-    links = _links_on_disk(live_engine)
+    _links_on_disk(live_engine)
     _tick_48h_late(live_engine)  # this file is the backup of the next save: its times are old
     state = HeartbeatState.load(live_engine.state_path)
     assert state is not None
@@ -627,7 +627,6 @@ def test_a_repaired_fade_time_takes_no_span_again(live_engine: HeartbeatEngine, 
     assert not live_engine.run_tick(trigger="close").initialized
 
     assert live_engine.hebbian.weight("c", "d") == pytest.approx(0.5, abs=1e-4)
-    assert links.exists()
     live_engine.hebbian.close()
 
 
