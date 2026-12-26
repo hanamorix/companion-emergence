@@ -2035,7 +2035,7 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
         # what it lacks. Accepted edge (B99, P4): after a new log (also after a salvage, or a restore without replay), a
         # crash or changes made unrecorded, with nothing recorded before the next hourly copy, this refuses although that
         # database lost nothing. The pair is refused together, so what the other one's log holds is not made again either:
-        # of it only the newer memories and links are offered back.
+        # with the pair record there, only the newer memories and links are offered back.
         if damaged is None and high < copy:
             raise ReplayImpossibleError("the change log does not reach back to the copy")  # wording: owner, end of build
         if max(high, damaged or 0) - last > 1:

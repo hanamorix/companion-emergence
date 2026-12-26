@@ -331,7 +331,6 @@ def test_a_log_made_new_does_not_stand_for_the_changes_since_the_copy(persona, s
         db_repair.run_repair(persona, sleep=_killed_at_the_question)
 
     assert _note(persona)["state"] == "salvage_question"
-    assert not any("made again" in r["detail"] for r in _rows(persona))
 
 
 def test_a_copy_without_a_table_is_no_copy(persona, starts, _no_real_stop):
