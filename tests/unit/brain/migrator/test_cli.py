@@ -65,7 +65,7 @@ def test_run_migrate_refuses_nonempty_output_without_force(og_dir: Path, tmp_pat
     (out / "pre-existing.txt").write_text("x")
 
     args = MigrateArgs(input_dir=og_dir, output_dir=out, install_as=None, force=False)
-    with pytest.raises(OutputRefused, match="--force"):
+    with pytest.raises(OutputRefused, match="add --force"):
         run_migrate(args)
 
 

@@ -309,7 +309,7 @@ def test_migrate_emergence_kit_refuses_clobber_without_force(tmp_path: Path) -> 
     output_dir.mkdir()
     (output_dir / "existing.txt").write_text("don't clobber me")
 
-    with pytest.raises(OutputRefused, match="--force"):
+    with pytest.raises(OutputRefused, match="add --force"):
         migrate_emergence_kit(
             EmergenceKitMigrateArgs(
                 input_dir=input_dir,
