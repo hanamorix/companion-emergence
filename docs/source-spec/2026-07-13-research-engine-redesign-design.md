@@ -54,7 +54,7 @@ is a memory-vignette generator, not a research organ:
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `status` | `"active" \| "dormant"` | `"active"` | Dormant = closed by her verdict or retired by the sweep. Excluded from selection. A keyword-bump that crosses `pull_threshold` revives it to active. |
+| `status` | `"active" \| "dormant"` | `"active"` | Dormant = closed by her verdict or retired by the sweep. Excluded from selection. A keyword-bump that reaches `pull_threshold` revives it to active. Closing lowers `pull_score` to `pull_threshold - 1.0` at most, where a new interest starts, so it takes about ten bumps of 0.1 (#889, 2026-12-26; before, one was enough). |
 | `origin` | `str` | `"bootstrap"` | Where the interest came from: `bootstrap`, `conversation`, `side_quest`, `sweep`. Labels only — no branching logic on it. |
 
 Back-compat: `Interest.from_dict` treats absent fields as defaults, so existing
@@ -157,7 +157,7 @@ Then, in order:
    section absent.
 3. Apply VERDICT:
    - `continue` — nothing beyond the normal cooldown update.
-   - `close` — interest `status="dormant"` (notes retained; revivable by keyword-bump).
+   - `close` — interest `status="dormant"`, `pull_score` at most `pull_threshold - 1.0` (#889; notes retained; revivable by keyword-bumps).
    - `spawn:` — create new interests (origin `side_quest`, `pull_score` seeded at
      `pull_threshold - 1.0` so they need one real bump before firing), deduped casefold
      against ALL existing topics (active + dormant), hard cap 2 per session.
@@ -197,7 +197,7 @@ VERDICT `spawn:` from §5.3 — research-born tangents, origin `"side_quest"`.
   memories + the current interest list.
 - Output (strict JSON, `extract_json_object`): ≤3 proposed new interests (origin `"sweep"`)
   + ≤3 proposed retirements (active → dormant). Same dedupe + below-threshold seeding
-  as 6.1. Retirement only sets `status` — never deletes, never touches notes.
+  as 6.1. Retirement closes the interest as in 5.3 (`status` and `pull_score`) — never deletes, never touches notes.
 - Runs inside `background_slot` on a weekly cadence (`SWEEP_INTERVAL_HOURS` = 168), fail-soft on
   every error. *Corrected 2026-11-27 (#799): this line used to say it "counts against a small daily
   budget"; no daily budget was built for the sweep.*
