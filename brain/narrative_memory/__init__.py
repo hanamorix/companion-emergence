@@ -33,6 +33,7 @@ from brain.narrative_memory.state import (
     load_or_recover,
     save_state,
 )
+from brain.utils.sqlite_open import DamagedTextError
 
 _LOG = logging.getLogger(__name__)
 
@@ -372,10 +373,11 @@ def run_pass(
             try:
                 weighed = _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id, closing=True)
                 had_loss = _had_something_to_lose(arc, store_for_grief, grave_by_id)
-            except sqlite3.OperationalError:  # can heal: this arc and the rest wait for the next pass, as below (#992)
-                _LOG.warning("narrative_memory: arc_id=%s could not be read; it stays open for now", arc_id, exc_info=True)
-                break
-            except Exception:  # noqa: BLE001 - one damaged member must not keep every arc open
+            except Exception as exc:  # noqa: BLE001 - one damaged member must not keep every arc open
+                if isinstance(exc, sqlite3.OperationalError) and not isinstance(exc, DamagedTextError):
+                    # Can heal: closed now, this arc would never be grieved, so it waits for the next pass (#992).
+                    _LOG.warning("narrative_memory: arc_id=%s could not be read; it stays open for now", arc_id, exc_info=True)
+                    continue
                 _LOG.exception("narrative_memory: cannot tell what arc_id=%s lost; it closes without grief", arc_id)
                 had_loss = False
             closed = _replace(
@@ -476,7 +478,7 @@ def _weighed(
             arc=arc, store=store, persona_dir=persona_dir, grave_by_id=grave_by_id
         )
     except Exception as exc:  # noqa: BLE001
-        if closing and isinstance(exc, sqlite3.OperationalError):
+        if closing and isinstance(exc, sqlite3.OperationalError) and not isinstance(exc, DamagedTextError):
             raise
         _LOG.exception("narrative_memory: cannot read what arc_id=%s feels; it keeps its weight", arc.id)
         return arc

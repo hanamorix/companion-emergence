@@ -4192,9 +4192,11 @@ class MemoryStore:
         return False
 
     def arc_close_grief_exists(self, arc_id: str) -> bool:
-        """True if the close of this arc was already grieved, so a close that is tried again does not grieve twice (#953)."""
-        for row in self._conn.execute("SELECT metadata_json FROM memories WHERE memory_type = 'grief_event'"):
-            meta = _safe_load_metadata(row["metadata_json"])
+        """True if the close of this arc was already grieved, so a close that is tried again does not grieve twice (#953).
+
+        Read as bytes: one grief memory with a damaged text must not fail the look, and with it every close (#992)."""
+        for (raw,) in self._conn.execute("SELECT CAST(metadata_json AS BLOB) FROM memories WHERE memory_type = 'grief_event'"):
+            meta = _safe_load_metadata(raw.decode("utf-8", "replace") if raw is not None else None)
             if meta.get("grief_subtype") == "arc_close" and meta.get("grief_referent_id") == arc_id:
                 return True
         return False

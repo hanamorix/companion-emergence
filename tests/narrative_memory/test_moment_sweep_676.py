@@ -486,15 +486,46 @@ def test_an_arc_that_cannot_be_read_while_it_closes_stays_open_until_it_can(tmp_
         assert closing(f"read-{failing}", failing) == (2, [], 2), f"read {failing} failed"
 
 
-@pytest.mark.no_base_failure(reason="pins what the change leaves alone: a damaged member does not keep its arc open (#992)")
-def test_a_member_that_can_never_be_read_does_not_keep_its_arc_open(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _damage(persona: Path, column: str, where: str, *values: str) -> None:
+    """Text that is not valid UTF-8: no later read can heal it."""
+    with sqlite3.connect(persona / "memories.db") as db:
+        assert db.execute(f"UPDATE memories SET {column} = CAST(x'7bff7d' AS TEXT) WHERE {where}", values).rowcount == 1
+    db.close()
+
+
+@pytest.mark.no_base_failure(reason="pins what the change leaves alone: a damaged memory does not keep any arc open (#992)")
+def test_a_damaged_memory_keeps_no_arc_open(persona: Path) -> None:
+    _grieving(persona, "a", "b", "c")
+    damaged = load_or_recover(persona).open["a"].members[1].memory_id
+    _damage(persona, "content", "id = ?", damaged)
+    assert _pass(persona, lived=200.0)["closed"] == 3 and _grief(persona) == ["arc_close"] * 2
+
+
+def test_an_arc_that_stays_unreadable_holds_back_only_itself(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _grieving(persona, "a", "b", "c")
+    unreadable = load_or_recover(persona).open["a"].members[1].memory_id
+    real = MemoryStore.get
+
+    def get(self: MemoryStore, memory_id: str, **kwargs: Any) -> Memory | None:
+        if memory_id == unreadable:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(self, memory_id, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "get", get)
+    assert _pass(persona, lived=200.0)["closed"] == 2
+    assert [a.id for a in _open(persona)] == ["a"] and _grief(persona) == ["arc_close"] * 2
+
+
+def test_a_damaged_grief_memory_keeps_no_arc_open(persona: Path) -> None:
+    """Whether a close was grieved already is looked up in all of them (#953)."""
     _grieving(persona, "a")
-
-    def broken(*_args: Any, **_kwargs: Any) -> None:
-        raise ValueError("not a memory")
-
-    monkeypatch.setattr(MemoryStore, "get", broken)
+    _pass(persona, lived=200.0)
+    _damage(persona, "metadata_json", "memory_type = 'grief_event'")
+    _grieving(persona, "b")
     assert _pass(persona, lived=200.0)["closed"] == 1
+    with sqlite3.connect(persona / "memories.db") as db:
+        assert db.execute("SELECT count(*) FROM memories WHERE memory_type = 'grief_event'").fetchone() == (2,)
+    db.close()
 
 
 def test_with_the_forgotten_memories_unreadable_nothing_closes(persona: Path) -> None:
