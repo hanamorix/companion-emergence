@@ -2661,15 +2661,30 @@ def test_what_only_an_unused_copy_holds_is_offered_and_added_back(
     assert {names[b] if names[a] == "old" else names[a] for a, b in edges} == links
 
 
-@pytest.mark.parametrize("copies", ["nothing-new", "damaged", "unreadable"])
+@pytest.mark.parametrize("copies", ["nothing-new", "damaged", "unreadable", "uncomparable"])
 def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, starts, _no_real_stop, monkeypatch, copies):
     _older_pair_beside_a_copy(persona)
+    waits: list = []
     if copies == "nothing-new":  # no copy of the memories, and the copy of the links holds none
         (persona / "memories.db.bak1").unlink()
         _run(persona / "hebbian.db.bak1", "DELETE FROM hebbian_edges")
     elif copies == "damaged":
         for name in PAIR:
             (persona / f"{name}.bak1").write_bytes(GARBAGE)
+    elif copies == "uncomparable":  # #838 B99 row 28: once for each reason, over three attempts
+        reasons, swap = ["the disk", "the disk", "another"], db_repair._swap
+
+        def cannot(*args):  # the fault's text names the attempt's own folder
+            raise OSError(errno.EIO, reasons.pop(0), str(args[-1]))
+
+        def fails_twice(*args, **kwargs):
+            if reasons:
+                raise OSError(errno.EIO, "the swap")
+            swap(*args, **kwargs)
+
+        monkeypatch.setattr(db_repair.recovery, "compare_with_copy", cannot)
+        monkeypatch.setattr(db_repair, "_swap", fails_twice)
+        waits = [lambda: None] * 4
     else:
         holds = db_repair.copy_holds_its_table
 
@@ -2680,9 +2695,10 @@ def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, star
 
         monkeypatch.setattr(db_repair, "copy_holds_its_table", fails)
 
-    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1)))
+    db_repair.run_repair(persona, sleep=_user(lambda: _press(persona, "yes", 1), *waits))
 
     assert _note(persona) is None and starts == ["bob"] and not _offers(persona)
     assert len(_kept(persona, "memories.db")) == 1, "the swap's own folder alone"
     log = (persona / dev_constants.HEARTBEAT_LOG_NAME).read_text(encoding="utf-8")
-    assert log.count("it cannot be told what the hourly copy holds") == {"nothing-new": 0, "damaged": 2, "unreadable": 1}[copies]
+    rows = {"nothing-new": 0, "damaged": 2, "unreadable": 1, "uncomparable": 2}[copies]
+    assert log.count("it cannot be told what the hourly copy holds") == rows

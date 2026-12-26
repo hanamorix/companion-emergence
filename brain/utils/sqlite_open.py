@@ -2002,7 +2002,8 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
     ``ReplayImpossibleError`` when the replay would not be in full: the log is missing, damaged or cannot be read; two or more
     numbers are missing in a row (one is the crash between the two commits, S43), or three or more in front of a ``decay`` row,
     which stands for two numbers; ``damaged``, the damaged file's counter, is more than one above the last number the log gave
-    out; a decay's amount is none a decay can have; or a layout is not what the copy or the triggers have. A statement that
+    out; ``damaged`` is unknown and that last number is below the copy's counter; a decay's amount is none a decay can have; or
+    a layout is not what the copy or the triggers have. A statement that
     fails raises its ``sqlite3.Error``, which `is_not_the_files_fault` tells apart.
 
     Accepted edges (#838 step 24b, P4):
@@ -2030,6 +2031,13 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
                 raise ReplayImpossibleError("changes are missing from the change log")
             last = seq
         high = _log_high_water(conn, log)
+        # A log that never gave out the copy's number was made anew since, and a damaged file that says nothing cannot show
+        # what it lacks. Accepted edge (B99, P4): after a new log (also after a salvage, or a restore without replay), a
+        # crash or changes made unrecorded, with nothing recorded before the next hourly copy, this refuses although that
+        # database lost nothing. The pair is refused together, so what the other one's log holds is not made again either:
+        # with the pair record there, only the newer memories and links are offered back.
+        if damaged is None and high < copy:
+            raise ReplayImpossibleError("the change log does not reach back to the copy")  # wording: owner, end of build
         if max(high, damaged or 0) - last > 1:
             raise ReplayImpossibleError("the last changes are missing from the change log")
         layouts = f"{_LOG_SCHEMA}.{_quoted(f'{Path(db_path).stem}_layouts')}"
