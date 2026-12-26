@@ -10,7 +10,8 @@ from brain.tools.schemas import build_schemas
 
 
 def test_no_tool_description_names_people_from_one_companions_life() -> None:
-    read_by_her = json.dumps(build_tools_list(companion_name="Canary"), ensure_ascii=False)
+    as_json = json.dumps(build_tools_list(companion_name="Canary"), ensure_ascii=False)
+    read_by_her = re.sub(r"\\[nrt]", " ", as_json)  # an escaped line break would hide the name right after it
     assert re.findall(r"(?i)\b(?:hana|jordan|loopy|henryk|nell|lo_personal)\b", read_by_her) == []
 
 
