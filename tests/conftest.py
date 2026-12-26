@@ -30,11 +30,12 @@ pytest_plugins = ["pytester", "tests.shard"]
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Refuse a ``no_base_failure`` or ``slow`` mark that gives no reason or sits on a module or class (tests/no_base_failure.py)."""
+    """Refuse a ``no_base_failure``, ``slow``, ``reads_source`` or rebuild mark that gives no reason or sits on a module or class (tests/no_base_failure.py)."""
     from tests.no_base_failure import marker_problems
 
     problems = marker_problems(items) + marker_problems(items, "slow")
     problems += marker_problems(items, "real_rebuild_step") + marker_problems(items, "real_rebuild_child")
+    problems += marker_problems(items, "reads_source")
     if problems:
         raise pytest.UsageError("\n".join(problems))
 
