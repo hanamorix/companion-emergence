@@ -48,6 +48,7 @@ def _powershell(runtime: Path, *args: str) -> int:
 
 @windows_only
 @pytest.mark.slow(reason="starts PowerShell several times")
+@pytest.mark.no_base_failure(reason="Windows only, and the check runs on Linux, where it is skipped; the script is new")
 def test_finds_and_stops_only_what_runs_from_the_runtime_folder(tmp_path):
     ping = Path("C:/Windows/System32/PING.EXE")
     runtime = tmp_path / "Companion Emergence" / "python-runtime"
