@@ -17,21 +17,21 @@ from brain.migrator.transform import SkippedMemory
 
 SourceKind = Literal["nellbrain", "emergence-kit", "companion-emergence"]
 
-# PLACEHOLDER WORDING (#838): the final texts are the owner's.
 _COMPLETE_HEADLINE = "Migration complete."
-_INCOMPLETE_HEADLINE = "Import incomplete: part of the source could not be read or could not be used."
+_INCOMPLETE_HEADLINE = "Import incomplete: some things could not be brought over."
 _ADVICE_AFTER_INSTALL = (
-    "A new import builds the kindled anew, so put these files right and run the same command again with --force. The "
-    "kindled installed now is then replaced and kept as a backup beside it."
+    "To bring them over, fix the files listed above and run the same command again with --force. Do this before you use this "
+    "kindled: the new import starts from the beginning, so what happens with this kindled in between will not be in the new "
+    "one. The kindled imported now is then replaced and kept as a backup, which the app never deletes."
 )
 _ADVICE_AFTER_OUTPUT = (
-    "A new import starts over, so put these files right and run the same command again with --force. The output folder "
-    "written now is then replaced and kept as a backup beside it."
+    "To bring them over, fix the files listed above and run the same command again with --force. The output folder written "
+    "now is then replaced and kept as a backup, which the app never deletes."
 )
 
 
 def _count(value: int | None) -> str:
-    return "not counted" if value is None else f"{value:,}"  # PLACEHOLDER WORDING (#838)
+    return "not counted" if value is None else f"{value:,}"
 
 
 @dataclass(frozen=True)
@@ -224,19 +224,19 @@ def format_report(report: MigrationReport) -> str:
             if step > 1:
                 lines.append("")
             installs = "--install-as" in report.next_steps_install_cmd  # any other command starts an installed one
-            lines.append(f"  {step}. When satisfied, install as a persona:" if installs else f"  {step}. Start it:")  # wording: owner, end of build
+            lines.append(f"  {step}. When satisfied, install as a persona:" if installs else f"  {step}. To start chatting:")
             lines.append(f"       {report.next_steps_install_cmd}")
             if installs:
                 lines.append(f"       {INSTALL_AS_NEEDS_FORCE}")
 
     if report.uncounted:
         lines.append("")
-        lines.append("Databases whose rows could not be counted:")  # PLACEHOLDER WORDING (#838)
+        lines.append("Databases that could not be counted (copied as they are):")
         lines.extend(f"  - {item.file}: {item.reason}" for item in report.uncounted)
 
     if report.left_out:
         lines.append("")
-        lines.append("Left out because it could not be read or could not be used:")  # PLACEHOLDER WORDING (#838)
+        lines.append("Left out:")
         lines.extend(f"  - {item.file}: {item.reason}" for item in report.left_out)
         lines.append("")
         lines.append(report.advice)

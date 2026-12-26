@@ -146,7 +146,7 @@ class Interest:
 
 def _check_version(value: object) -> None:
     if type(value) is not int:
-        raise ValueError(f"interests version must be a number, got {value!r}")
+        raise ValueError(f"interests: the version must be a whole number, got {value!r}")
 
 
 # The entries of interests.json (#838 3.13, 3.16): each item of `interests`, named by its `id`, and the two parts every version

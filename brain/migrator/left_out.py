@@ -29,6 +29,25 @@ def _reason(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
+#: The reasons a reader gives as a code, in words.
+_REASON_WORDS = {
+    "missing_id": "a memory with no id",
+    "missing_content": "a memory with no text",
+    "non_numeric_emotion": "a memory with a feeling that is not a number",
+    "unparseable_created_at": "a memory with a date that cannot be read",
+    "unknown_love_type": "a crystallization with a kind of love the app does not know",
+    "malformed": "a crystallization in the wrong form",
+    "crystallizations is not a list": "the crystallizations are not a list",
+}
+
+
+def _in_words(reason: str) -> str:
+    code, _, error = reason.partition(": ")
+    if code == "malformed" and error:
+        return f"{_REASON_WORDS[code]}: {error}"
+    return _REASON_WORDS.get(reason, reason)
+
+
 def left_out(path: Path, exc: BaseException) -> LeftOut:
     """``path`` left out because of ``exc``. An error that carries its own path (``JsonFileError``) names that file instead."""
     return LeftOut(str(getattr(exc, "path", path)), _reason(exc))
@@ -38,8 +57,8 @@ def dropped_entries(path: Path, reasons: list[str]) -> list[LeftOut]:
     """One item for the entries of ``path`` a reader dropped as unusable, one reason each; nothing for none."""
     if not reasons:
         return []
-    # PLACEHOLDER WORDING (#838): the final text is the owner's.
-    return [LeftOut(str(path), f"{len(reasons)} entries could not be used ({'; '.join(sorted(set(reasons))[:3])})")]
+    words = sorted({_in_words(reason) for reason in reasons})
+    return [LeftOut(str(path), f"entries that could not be used: {len(reasons)} ({'; '.join(words[:3])})")]
 
 
 @contextmanager
@@ -49,5 +68,4 @@ def stops_import(path: Path, errors: type[BaseException] | tuple[type[BaseExcept
         yield
     except errors as exc:
         item = left_out(path, exc)
-        # PLACEHOLDER WORDING (#838): the final text is the owner's.
-        raise ImportStopped(f"{item.file}: {item.reason}. Nothing was installed.") from exc
+        raise ImportStopped(f"The import stopped at {item.file}: {item.reason}. Nothing was installed.") from exc

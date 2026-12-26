@@ -58,10 +58,10 @@ def extract_arcs_from_og(og_reflex_engine_path: Path, dropped: list[str] | None 
     result: list[dict[str, Any]] = []
     for key_node, value_node in zip(arcs_node.keys, arcs_node.values, strict=True):
         if not isinstance(key_node, ast.Constant) or not isinstance(key_node.value, str):
-            dropped.append("an arc without a text name")
+            dropped.append("an arc with no name")
             continue
         if not isinstance(value_node, ast.Dict):
-            dropped.append("an arc that is not a dict")
+            dropped.append("an arc in the wrong form")
             continue
         name = key_node.value
         try:

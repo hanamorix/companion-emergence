@@ -38,23 +38,24 @@ def _default_factory() -> dict[str, Any]:
 def check_text(value: object) -> None:
     """One item of ``strengths``, ``influences`` or ``avoid``: a non-empty text."""
     if not (isinstance(value, str) and value):
-        raise ValueError(f"creative_dna: not a text: {value!r}")
+        raise ValueError(f"creative style: not text: {value!r}")
 
 
 def check_tendency(value: dict) -> None:
     """One tendency: what its readers use and its writers always write (#838 3.16)."""
-    if not (isinstance(value["name"], str) and value["name"] and isinstance(value["reasoning"], str)):
-        raise ValueError("creative_dna: a tendency needs a text name and a text reasoning")
+    name = value.get("name")
+    if not (isinstance(name, str) and name and isinstance(value.get("reasoning"), str)):
+        raise ValueError("creative style: each tendency needs a name and a reason, both as text")
 
 
 def _check_version(value: object) -> None:
     if type(value) not in (int, float):
-        raise ValueError(f"creative_dna version must be a number, got {value!r}")
+        raise ValueError(f"creative style: the version must be a number, got {value!r}")
 
 
 def _check_core_voice(value: object) -> None:
     if not isinstance(value, str):
-        raise ValueError("creative_dna core_voice must be a text")
+        raise ValueError("creative style: the core voice must be text")
 
 
 def _texts() -> Items:

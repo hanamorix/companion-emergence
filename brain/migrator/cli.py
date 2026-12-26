@@ -200,10 +200,10 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
         )
         failed = [r.raw for r in results if r.outcome == "cannot_write"]
         if failed:
-            vocabulary_skipped_reason = f"migrate_error: the vocabulary file could not be written ({len(failed)} names)"
+            vocabulary_skipped_reason = f"could not be converted: the vocabulary file could not be written ({len(failed)} names)"
         vocabulary_emotions_migrated = sum(1 for r in results if r.changed)  # what was written, whatever else failed
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        vocabulary_skipped_reason = f"migrate_error: {exc}"
+        vocabulary_skipped_reason = f"could not be converted: {exc}"
 
     # ---- memories ----
     # try/finally around store.close() so a mid-loop exception on disk-backed
@@ -284,7 +284,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
                     )
                     reflex_arcs_migrated = len(og_arcs)
                 except (OSError, ValueError) as exc:
-                    reflex_arcs_skipped_reason = f"extract_error: {exc}"
+                    reflex_arcs_skipped_reason = f"could not be read from the old app: {exc}"
                     not_read.append(left_out(og_reflex_path, exc))
             not_read += dropped_entries(og_reflex_path, dropped)
     else:
@@ -319,7 +319,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
                 )
                 interests_migrated = len(og_interests)
             except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
-                interests_skipped_reason = f"migrate_error: {exc}"
+                interests_skipped_reason = f"could not be converted: {exc}"
                 not_read.append(left_out(og_interests_path, exc))
             not_read += dropped_entries(og_interests_path, dropped)
     else:
@@ -350,7 +350,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
                     with stops_import(soul_path, UnicodeError):  # a lone surrogate in the text cannot be stored
                         soul_store.create(crystal)
                 except sqlite3.IntegrityError:
-                    dropped.append("an id that is there twice")
+                    dropped.append("the same entry twice")
                     continue
                 crystallizations_migrated += 1
         finally:
@@ -371,7 +371,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
         if not creative_dna_migrated:
             creative_dna_skipped_reason = "og file not present"
     except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
-        creative_dna_skipped_reason = f"migrate_error: {exc}"
+        creative_dna_skipped_reason = f"could not be converted: {exc}"
         not_read.append(left_out(creative_dna_path, exc))
     not_read += dropped_entries(creative_dna_path, dropped)
 
@@ -385,7 +385,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
             store=journal_store,
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        journal_memories_skipped_reason = f"migrate_error: {exc}"
+        journal_memories_skipped_reason = f"could not be converted: {exc}"
     finally:
         journal_store.close()
 
@@ -411,7 +411,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
             for i in integrity_issues
         ]
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        legacy_skipped_reason = f"copy_error: {exc}"
+        legacy_skipped_reason = f"could not be copied: {exc}"
         not_read.append(left_out(args.input_dir, exc))
 
     # ---- soul_candidates schema migration ----
@@ -429,7 +429,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
         soul_candidates_migrated = sc_migrated
         soul_candidates_skipped_missing_memory_id = sc_skipped
     except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
-        soul_candidates_skipped_reason = f"migrate_error: {exc}"
+        soul_candidates_skipped_reason = f"could not be converted: {exc}"
         not_read.append(left_out(soul_candidates_path, exc))
     not_read += dropped_entries(soul_candidates_path, dropped)
 
@@ -445,7 +445,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
             dropped=dropped,
         )
     except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
-        reflex_log_skipped_reason = f"migrate_error: {exc}"
+        reflex_log_skipped_reason = f"could not be converted: {exc}"
         not_read.append(left_out(reflex_log_path, exc))
     not_read += dropped_entries(reflex_log_path, dropped)
 

@@ -34,9 +34,10 @@ class OutputRefused(RuntimeError):  # noqa: N818 - named for what it is, as `Imp
     """A run refused for where it would write. Nothing was changed."""
 
 
-# Said by every text that points to `--install-as`. PLACEHOLDER WORDING (#838): the final text is the owner's.
+# Said by every text that points to `--install-as`.
 INSTALL_AS_NEEDS_FORCE = (
-    "If a kindled of that name exists, --install-as needs --force, and the old one is then kept as a backup beside it."
+    "If a kindled of that name exists, --install-as needs --force. The old one is then kept as a backup beside it, which the "
+    "app never deletes."
 )
 
 
@@ -51,13 +52,15 @@ def ensure_clobber_safe(path: Path, force: bool) -> None:
     if _holds_nothing(path):
         return
     if not force:
-        raise OutputRefused(f"Output directory is non-empty: {path}. Pass --force to overwrite.")
-    if not any(file_ops.stat_path(path / m) for m in _MIGRATOR_MARKER_FILES):
         raise OutputRefused(
-            f"Output directory {path} is not empty and does not contain any of "
-            f"{sorted(_MIGRATOR_MARKER_FILES)} — refusing to clobber an "
-            f"unrelated directory even with --force. Choose a different "
-            f"output path or remove the directory first."
+            f"The output folder {path} is not empty. Choose an empty folder. If this one holds an earlier import, add --force: "
+            "what is in it now is then kept in a backup folder beside it, which the app never deletes."
+        )
+    if not any(file_ops.stat_path(path / m) for m in _MIGRATOR_MARKER_FILES):
+        names = ", ".join(sorted(_MIGRATOR_MARKER_FILES))
+        raise OutputRefused(
+            f"The output folder {path} is not empty and does not look like an earlier import (it has none of {names}). It is "
+            "not touched, even with --force. Choose another folder."
         )
 
 
@@ -77,16 +80,17 @@ def refuse_input_overlap(input_dir: Path, final_dir: Path) -> None:
     source = input_dir.resolve()
     for target in (final_dir, final_dir.with_name(f"{final_dir.name}.new")):
         if _overlaps(source, target.resolve()):
-            raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-                f"The input folder {input_dir} is, lies in or holds {target}, which the install writes to. Copy the input to "
-                "a folder apart from the personas folder and import from there. Nothing was changed."
+            raise OutputRefused(
+                f"The folder to import from, {input_dir}, overlaps {target}, which the install writes to (they are the same, "
+                "or one is inside the other). Copy what you want to import to a folder away from where the kindled are kept, "
+                "and import from there. Nothing was changed."
             )
 
 
 def _output_in_use(out: Path) -> str:
-    return (  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-        f"The output folder {out} is in use: another process holds {out / LOCKFILE} or a file in it. Stop it first, or use "
-        f"--install-as <name>. {INSTALL_AS_NEEDS_FORCE} Nothing was changed."
+    return (
+        f"The output folder {out} is in use: another program holds {out / LOCKFILE} or a file in that folder. Stop that "
+        f"program first, or use --install-as <name>. {INSTALL_AS_NEEDS_FORCE} Nothing was changed."
     )
 
 
@@ -98,28 +102,29 @@ def refuse_output(out: Path, input_dir: Path, force: bool) -> None:
         except NotADirectoryError:  # it lies under the file
             continue
         if found is not None and not found.is_dir:
-            raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
+            raise OutputRefused(
                 f"{path} is a file, so {out} cannot be a folder. Choose another output folder. Nothing was changed."
             )
     personas = get_home() / "personas"
     entries = (personas / name for name in file_ops.list_dir(personas))
     kindled = [personas, *(p for p in entries if (st := file_ops.stat_path(p)) is not None and st.is_dir)]
     if any(_overlaps(out, folder.resolve()) for folder in kindled):
-        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            f"{out} is a kindled's own folder, lies in one or holds one (the kindleds are in {personas}). --output does not "
-            f"write there. Use --install-as <name>. {INSTALL_AS_NEEDS_FORCE} Nothing was changed."
+        raise OutputRefused(
+            f"{out} is, is inside, or contains the folder where the kindled are kept, or a kindled's own folder (the kindled "
+            f"are kept in {personas}). --output does not write there. Use --install-as <name>. {INSTALL_AS_NEEDS_FORCE} "
+            "Nothing was changed."
         )
     if _overlaps(out, input_dir.resolve()):
-        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            f"The input folder {input_dir} and the output folder {out} are the same folder, or one lies in the other. "
-            "Choose an output folder apart from the input. Nothing was changed."
+        raise OutputRefused(
+            f"The input folder {input_dir} and the output folder {out} are the same, or one is inside the other. Choose a "
+            "separate output folder. Nothing was changed."
         )
     # Accepted edge: a mount this does not see (a bind mount) makes the rename at the swap fail, with nothing moved. Windows
     # does not rename a folder a process has as its current one; this process sees only its own, which is the shell's.
     if file_ops.is_mount(out) or (_IS_WINDOWS and _lies_in(Path.cwd(), out)):
-        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            f"{out} cannot be moved aside: it is a mount point, or (on Windows) the current folder lies in it. Choose "
-            "another folder, or run the command from elsewhere. Nothing was changed."
+        raise OutputRefused(
+            f"{out} cannot be moved aside: it is a drive or mount point, or (on Windows) you are running the command from "
+            "inside it. Choose another folder, or run the command from somewhere else. Nothing was changed."
         )
     # The probe that writes nothing. It reads a held lock with an unreadable process id as free; `install_over` takes the
     # lock itself before it moves anything, and refuses then (accepted: only the work is lost).
@@ -127,9 +132,7 @@ def refuse_output(out: Path, input_dir: Path, force: bool) -> None:
         raise OutputRefused(_output_in_use(out))
     above = next(p for p in out.parents if file_ops.stat_path(p) is not None)
     if not (file_ops.is_writable(above) and file_ops.is_writable(out)):
-        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            f"No right to write {out} or the folder it is in. Nothing was changed."
-        )
+        raise OutputRefused(f"You do not have permission to write to {out} or the folder it is in. Nothing was changed.")
     ensure_clobber_safe(out, force)
 
 
@@ -146,9 +149,9 @@ def _name_left_backups(final_dir: Path) -> None:
     with suppress(OSError):  # a folder that cannot be listed: nothing to name, and the run goes on as it would
         for name in file_ops.list_dir(final_dir.parent):
             if name.startswith(f"{final_dir.name}.backup-"):
-                print(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-                    f"There is nothing at {final_dir}, and an earlier import left {final_dir.parent / name}: it holds what "
-                    "was there before that import. Rename it back if you want it.",
+                print(
+                    f"There is nothing at {final_dir}. An earlier import left {final_dir.parent / name}, which holds what was "
+                    f"there before. If you want it back, rename it to {final_dir}.",
                     file=sys.stderr,
                 )
 
@@ -165,8 +168,8 @@ def _dropped_if_stopped(build: Path) -> Iterator[None]:
         # A build folder that cannot be removed stays behind and is named; the error that stopped the run is the one raised.
         try:
             _remove_build(build)
-        except OSError as exc:  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            print(f"{build} could not be removed ({exc}). Remove it by hand.", file=sys.stderr)
+        except OSError as exc:
+            print(f"{build} could not be removed ({exc}). Delete it yourself.", file=sys.stderr)
         raise
 
 
@@ -178,9 +181,9 @@ def install_build(final_dir: Path) -> Iterator[Path]:
     try:
         _remove_build(build)
     except OSError as exc:
-        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            f"{build}, left by an earlier run, could not be removed ({exc}). Remove it by hand, then run again. "
-            "Nothing was changed."
+        raise OutputRefused(
+            f"{build}, left over from an earlier run, could not be removed ({exc}). Delete it yourself, then run the import "
+            "again. Nothing was changed."
         ) from exc
     file_ops.make_new_dir(build)
     with _dropped_if_stopped(build):
@@ -204,8 +207,7 @@ def output_build(out: Path) -> Iterator[Path]:
         except PersonaInUseError as exc:  # a lock taken during the run; its own words speak of an installed persona
             with suppress(OSError):  # one that cannot be deleted is named by `_dropped_if_stopped`
                 _remove_build(build)
-            # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            gone = " What this run built was deleted." if file_ops.stat_path(build) is None else ""
+            gone = " What this run had built was deleted." if file_ops.stat_path(build) is None else ""
             raise OutputRefused(_output_in_use(out) + gone) from exc
 
 
@@ -216,10 +218,9 @@ class PersonaInUseError(RuntimeError):
     def __init__(self, final_dir: Path, os_error: OSError | None = None, *, source: bool = False) -> None:
         name = final_dir.name
         if source:
-            super().__init__(  # wording: owner, end of build
-                f"The folder to import from, {final_dir}, belongs to a kindled that is running or starting: another process "
-                f"holds {final_dir / LOCKFILE}. Stop it first (quit the app that runs it), then run the migrate again. "
-                "Nothing was copied."
+            super().__init__(
+                f"The folder to import from, {final_dir}, belongs to a kindled that is running or starting: another program "
+                f"holds {final_dir / LOCKFILE}. Quit the app that runs it, then run the import again. Nothing was copied."
             )
             return
         if os_error is None:
@@ -248,21 +249,28 @@ def refuse_if_in_use(final_dir: Path) -> None:
 def refuse_install_over(final_dir: Path, force: bool) -> None:
     """An install's refusals before any work: a persona that is there without --force, or one that is in use."""
     if file_ops.stat_path(final_dir) is not None and not force:
-        raise OutputRefused(  # PLACEHOLDER WORDING (#838): the final text is the owner's.
-            f"A Kindled named `{final_dir.name}` already exists at {final_dir}. Re-run with --force to back up and overwrite."
+        raise OutputRefused(
+            f"A kindled named {final_dir.name} already exists at {final_dir}. Nothing was changed. To replace it, run the same "
+            "command again with --force. The old one is then kept as a backup beside it, which the app never deletes."
         )
     refuse_if_in_use(final_dir)  # #754: install_over checks again at the swap
 
 
-def _where_it_is(final_dir: Path, work_dir: Path, backup: Path) -> str:
-    """What a swap that did not run to its end says about the folder that was at ``final_dir``."""
-    # PLACEHOLDER WORDING (#838): the final text is the owner's.
+def _where_it_is(final_dir: Path, work_dir: Path, backup: Path, stopped: BaseException) -> str:
+    """What a swap that did not run to its end says about the folder that was at ``final_dir``, and why it ended."""
+    if isinstance(stopped, KeyboardInterrupt):
+        reason = "you stopped it"
+    elif isinstance(stopped, PersonaInUseError):  # its own words are a whole paragraph
+        reason = "a file in the folder is open"
+    else:
+        reason = str(stopped) or type(stopped).__name__
+    opening = f"The import did not finish ({reason})."
     if file_ops.stat_path(work_dir) is None:  # the new folder was renamed
-        kept = "" if file_ops.stat_path(backup) is None else f" What was there is kept at {backup}."
-        return f"Stopped. The new folder is in place at {final_dir}.{kept}"
+        kept = "" if file_ops.stat_path(backup) is None else f" What was there before is kept at {backup}."
+        return f"{opening} The new folder is in place at {final_dir}.{kept}"
     if file_ops.stat_path(backup) is None:
-        return f"Stopped. What was at {final_dir} is there as before."
-    return f"Stopped. What was at {final_dir} is now at {backup}: rename it back."
+        return f"{opening} What was at {final_dir} is still there."
+    return f"{opening} What was at {final_dir} is now at {backup}. Rename it back to {final_dir}."
 
 
 def install_over(final_dir: Path, work_dir: Path) -> Path | None:
@@ -302,16 +310,16 @@ def install_over(final_dir: Path, work_dir: Path) -> Path | None:
                 file_ops.delete_file(backup / LOCKFILE)
                 file_ops.remove_empty_dir(backup)
                 return None
-        # PLACEHOLDER WORDING (#838): the final text is the owner's. On stderr, apart from a `--json` report.
-        print(f"What was at {final_dir} is kept at {backup}.", file=sys.stderr)
-    except BaseException:
+        # On stderr, apart from a `--json` report.
+        print(f"What was at {final_dir} is kept at {backup}. The app never deletes it.", file=sys.stderr)
+    except BaseException as stopped:
         # A file held open in the build (antivirus on Windows) fails the second rename, and Ctrl+C can come between the
         # two: put the live folder back rather than leave its path empty. Still under the lock on POSIX. Accepted edge: a
         # second Ctrl+C, or a kill, can stop this too; the next import to that name then names the backup.
         if file_ops.stat_path(final_dir) is None:
             with suppress(OSError):
                 os.rename(backup, final_dir)  # atomic-write: ok -- puts a persona directory back from its backup (a directory rename), not a file write
-        print(_where_it_is(final_dir, work_dir, backup), file=sys.stderr)
+        print(_where_it_is(final_dir, work_dir, backup, stopped), file=sys.stderr)
         raise
     finally:
         if fd is not None:

@@ -151,7 +151,7 @@ def _import_kit_crystallizations(
     crystals = soul.get("crystallizations")
     if not isinstance(crystals, list) or not crystals:
         if crystals and not isinstance(crystals, list):
-            skipped_reasons.append("crystallizations is not a list")
+            skipped_reasons.append("the crystallizations are not a list")
         return 0, "no crystallizations to import"
 
     imported = 0
@@ -159,12 +159,12 @@ def _import_kit_crystallizations(
     try:
         for raw in crystals:
             if not isinstance(raw, dict):
-                skipped_reasons.append("non-dict entry")
+                skipped_reasons.append("a crystallization in the wrong form")
                 continue
             crystal_id = raw.get("id") or raw.get("crystal_id")
             moment = raw.get("moment") or raw.get("text") or raw.get("content")
             if not crystal_id or not moment:
-                skipped_reasons.append("missing id or moment")
+                skipped_reasons.append("a crystallization with a part missing")
                 continue
             try:
                 ts_raw = raw.get("crystallized_at") or raw.get("created_at")
@@ -196,7 +196,7 @@ def _import_kit_crystallizations(
                 soul_store.create(crystal)
                 imported += 1
             except Exception as exc:  # noqa: BLE001
-                skipped_reasons.append(f"create error: {exc}")
+                skipped_reasons.append(f"a crystallization that could not be saved: {exc}")
     finally:
         soul_store.close()
     skipped_summary = (
@@ -303,7 +303,7 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, work_dir: Path)
         soul = _read_emergence_kit_soul(args.input_dir)
     except OSError as exc:  # JsonFileError: damaged or unreadable; left out and named (3.12)
         soul = None
-        soul_error = f"migrate_error: {exc}"
+        soul_error = f"could not be converted: {exc}"
         not_read.append(left_out(soul_path, exc))
     soul_dropped: list[str] = []
     crystals_imported, soul_skipped_reason = _import_kit_crystallizations(
@@ -317,7 +317,7 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs, work_dir: Path)
         personality_copied = _copy_personality_file(args.input_dir, work_dir)
     except OSError as exc:
         personality_copied = False
-        personality_missing_reason = f"copy_error: {exc}"
+        personality_missing_reason = f"could not be copied: {exc}"
         not_read.append(left_out(args.input_dir / "personality.json", exc))
 
     # Write a small source-manifest with which kit + input dir was

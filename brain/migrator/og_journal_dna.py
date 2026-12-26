@@ -54,11 +54,11 @@ def migrate_creative_dna(*, persona_dir: Path, og_root: Path, dropped: list[str]
 
     core_voice = style.get("core_voice", "")
     if not isinstance(core_voice, str):
-        dropped.append("core_voice is not a text")
+        dropped.append("the core voice is not text")
         core_voice = ""
     tendencies = style.get("tendencies", [])
     if not isinstance(tendencies, (list, dict)):
-        dropped.append("tendencies is neither a list nor an object")
+        dropped.append("the tendencies are not in a usable form")
     new = {
         "version": 1,
         "core_voice": core_voice,

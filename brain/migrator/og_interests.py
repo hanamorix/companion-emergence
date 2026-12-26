@@ -45,7 +45,7 @@ def extract_interests_from_og(
     result: list[dict[str, Any]] = []
     for item in og_items:
         if not isinstance(item, dict):
-            dropped.append("an interest that is not an object")
+            dropped.append("an interest in the wrong form")
             continue
         transformed = _transform_interest(item, soul_lower)
         if transformed is None:

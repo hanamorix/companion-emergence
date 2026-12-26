@@ -80,8 +80,7 @@ def _count_rows(db: Path, table: str) -> int:
     # another persona's folder: an empty or missing database is not connected to, and nothing there is moved (#838 8.5)
     state = database_file_state(db)
     if state is DatabaseFile.EMPTIED:
-        # PLACEHOLDER WORDING (#838): the final text is the owner's.
-        raise sqlite3.DatabaseError("the database is empty or missing while a copy of it is there")
+        raise sqlite3.DatabaseError("the database is empty or missing, although a backup copy of it exists")
     if state is not DatabaseFile.PRESENT:
         return 0
     # This only reads: a mode=ro open, outside the shared open (#838 spec 8.5), that makes and changes no file in the source
@@ -212,8 +211,7 @@ def _migrate_companion_emergence_locked(args: CompanionEmergenceMigrateArgs) -> 
     preflight = preflight_companion_emergence(args.input_dir)
     if not preflight["ok"]:
         first = preflight["errors"][0]
-        # PLACEHOLDER WORDING (#838): the final text is the owner's.
-        raise ImportStopped(f"{args.input_dir}: {first['code']}: {first['message']} Nothing was installed.")
+        raise ImportStopped(f"{args.input_dir} cannot be imported, so nothing was installed. {first['message']}")
 
     target_dir = get_persona_dir(args.install_as)
     refuse_install_over(target_dir, args.force)  # before any work

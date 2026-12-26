@@ -65,7 +65,7 @@ def migrate_soul_candidates(
             continue
         if not og.get("memory_id"):
             skipped_missing_memory_id += 1
-            dropped.append("a candidate without memory_id")
+            dropped.append("a candidate with no memory attached")
             continue
 
         new = _transform(og)

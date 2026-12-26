@@ -53,16 +53,16 @@ def migrate_reflex_log(
     og_fires = og.get("fires", [])
     if not isinstance(og_fires, list):
         logger.warning("nell_reflex_log.json 'fires' is not a list; skipping")
-        dropped.append("'fires' is not a list")
+        dropped.append("the list of fires is not a list")
         return 0
 
     migrated_fires: list[dict[str, Any]] = []
     for og_fire in og_fires:
         if not isinstance(og_fire, dict):
-            dropped.append("a fire that is not an object")
+            dropped.append("a fire in the wrong form")
             continue
         if "arc" not in og_fire or "fired_at" not in og_fire:
-            dropped.append("a fire without arc or fired_at")
+            dropped.append("a fire with no arc or no time")
             continue
         new_fire = {
             "arc": og_fire["arc"],
