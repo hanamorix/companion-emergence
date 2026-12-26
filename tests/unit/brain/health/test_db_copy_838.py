@@ -310,9 +310,10 @@ def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_on
     if case == "no-older-taken":
         for name in names[:2]:
             _older(persona, name).unlink()
-    short = {"one-byte-short": -1, "out-of-reach": -olders - 1, "room-found": 2 * unit, "bad-current-copy": -18 * unit // 10}
-    spare = size_of(copies) - 1 if case == "no-older-taken" else opened + short.get(case, 0)
-    capacity = used() + need + spare  # an emulated disk
+    lone = size_of([persona / names[2]]) + 4096  # what ``known_names.db`` needs, its own ``-shm`` made by its open
+    short = {"one-byte-short": -1, "out-of-reach": -olders - 1, "room-found": 2 * unit, "bad-current-copy": lone - 1 + 32768 - need}
+    short["no-older-taken"] = size_of(copies) - 1  # the older copy is written from the current one
+    capacity = used() + need + opened + short.get(case, 0)  # an emulated disk
     if case == "room-found":  # what a killed run left is not room that is taken
         (persona / "memories.db.bak1.tmp").write_bytes(b"x" * int(2.5 * unit))
     real_connect = sqlite3.connect
