@@ -36,7 +36,7 @@ from brain.memory.store import Memory, MemoryStore
 from brain.search.base import WebSearcher
 from brain.utils.emotion import format_emotion_summary
 from brain.utils.file_lock import file_lock
-from brain.utils.llm_output import extract_json_object
+from brain.utils.llm_output import extract_json_object, loads_whole, whole_text
 from brain.utils.memory import days_since_human
 from brain.utils.spline import monotone_spline
 from brain.utils.time import iso_utc, parse_iso_utc
@@ -594,7 +594,7 @@ class ResearchEngine:
             start, end = raw.find("["), raw.rfind("]")
             if start == -1 or end <= start:
                 return False
-            topics = json.loads(raw[start : end + 1])
+            topics = loads_whole(raw[start : end + 1])
             if not isinstance(topics, list):
                 return False
             str_topics = [str(t).strip() for t in topics if str(t).strip()]
@@ -647,10 +647,11 @@ class ResearchEngine:
         once its research session has run.
         """
         if not interest.related_keywords:
-            mems = self.store.search_text(interest.topic, active_only=True, limit=5, bump=False)
+            mems = self.store.search_text(whole_text(interest.topic), active_only=True, limit=5, bump=False)
         else:
             seed_ids: set[str] = set()
-            for kw in interest.related_keywords[:5]:
+            # An interest saved before #1008 can hold half an emoji, which the store's search can't take.
+            for kw in map(whole_text, interest.related_keywords[:5]):
                 # The store's search is a substring one: "art" also finds "party". Keep the newest three that mention the
                 # keyword by the heartbeat bump's rule (#887 review), out of enough rows that others don't crowd them out.
                 hits = self.store.search_text(kw, active_only=True, limit=_KEYWORD_SEARCH_LIMIT, bump=False)

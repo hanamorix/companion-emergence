@@ -55,6 +55,12 @@ def test_loads_json_object_rejects_a_non_object():
         loads_json_object("[1, 2]")
 
 
+def test_two_halves_of_an_emoji_side_by_side_are_one_emoji():
+    from brain.utils.llm_output import whole_text
+
+    assert whole_text("a \ud83c" + "\udf0a \udf0a\ud83c") == "a \U0001f30a ??"
+
+
 def test_loads_json_object_reads_half_an_emoji_as_a_question_mark_at_any_depth():
     """#1001. Everything else, a whole emoji and a number too, stays as the model wrote it."""
     from brain.utils.llm_output import loads_json_object

@@ -25,6 +25,7 @@ from brain.health.json_io import append_jsonl, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.state_compat import from_known_fields
 from brain.utils.file_ops import stat_path
+from brain.utils.llm_output import loads_whole
 
 log = logging.getLogger(__name__)
 
@@ -275,7 +276,7 @@ def run_relationship_reflection(
         raise _default_throttle.ThrottleDeferred("relationship reflection: no background slot")
 
     try:
-        data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        data = loads_whole(raw[raw.index("{"):raw.rindex("}") + 1])
     except Exception as exc:  # noqa: BLE001 — malformed → unchanged
         record_parse_failure(
             persona_dir, site="kindled_relationship", raw=raw, error=type(exc).__name__, keep_raw=False

@@ -53,6 +53,7 @@ from brain.bridge.chat import (
 from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier
 from brain.bridge.usage_log import log_usage
 from brain.health.json_io import append_jsonl
+from brain.utils.llm_output import whole_text
 from brain.utils.time import format_local, parse_iso_utc
 
 logger = logging.getLogger(__name__)
@@ -104,8 +105,8 @@ _JSON_LINE_ERRORS: tuple[type[BaseException], ...] = (ValueError, RecursionError
 
 def _text_only(value: object) -> str:
     """The value if it is a string, else "". A JSON `null` (or a number) in a text field is not text: `str(None)`
-    would put the literal word "None" into a reply (#467)."""
-    return value if isinstance(value, str) else ""
+    would put the literal word "None" into a reply (#467). Half an emoji reads as "?" (#1008)."""
+    return whole_text(value) if isinstance(value, str) else ""
 
 # The result-frame subtype the CLI reports when --max-budget-usd stops a turn (exit code 1).
 _BUDGET_SUBTYPE: str = "error_max_budget_usd"
@@ -1556,6 +1557,7 @@ class ClaudeCliProvider(LLMProvider):
                 pass
 
             delta_chunks: list[str] = []
+            half = ""  # the first half of an emoji the last piece ended in
             assistant_snapshot: str | None = None
             assistant_error: str | None = None  # #448: last assistant frame's error code (model_not_found)
             done_emitted = False
@@ -1631,8 +1633,14 @@ class ClaudeCliProvider(LLMProvider):
                             if isinstance(delta, dict) and delta.get("type") == "text_delta":
                                 text = delta.get("text")
                                 if isinstance(text, str):
-                                    delta_chunks.append(text)
-                                    yield TextDelta(text=text)
+                                    # A piece can end in the first half of an emoji: it waits for the piece with the other
+                                    # half (#1008). Cleaned by itself, each half would become a "?".
+                                    text = half + text
+                                    half = text[-1] if "\ud800" <= text[-1:] <= "\udbff" else ""
+                                    text = _text_only(text.removesuffix(half))
+                                    if text or not half:
+                                        delta_chunks.append(text)
+                                        yield TextDelta(text=text)
                     elif t == "assistant":
                         _code = obj.get("error")
                         if isinstance(_code, str) and _ERROR_CODE_SHAPE.fullmatch(_code):
@@ -1662,13 +1670,16 @@ class ClaudeCliProvider(LLMProvider):
                                         parts.append(blk["text"])
                                     else:
                                         dropped_malformed = True
-                            joined = "".join(parts)
+                            joined = _text_only("".join(parts))
                             if joined or not dropped_malformed:
                                 assistant_snapshot = joined
                     elif t == "user":
                         _collect_builtin_results(obj, builtin_calls)
                     elif t == "result":
                         result_text = _text_only(obj.get("result", ""))
+                        if half:  # nothing more comes
+                            delta_chunks.append(_text_only(half))
+                            yield TextDelta(text=delta_chunks[-1])
                         metadata: dict[str, Any] = {
                             k: obj[k]
                             for k in ("duration_ms", "num_turns", "stop_reason", "is_error")
@@ -1733,6 +1744,9 @@ class ClaudeCliProvider(LLMProvider):
                             detail=f"exit {rc}: {stderr_text[:200]}",
                         )
                     else:
+                        if half:
+                            delta_chunks.append(_text_only(half))
+                            yield TextDelta(text=delta_chunks[-1])
                         content = "".join(delta_chunks) or (assistant_snapshot or "")
                         yield StreamDone(content=content, metadata={})
 

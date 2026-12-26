@@ -14,7 +14,6 @@ Safety rails (load-bearing — do not remove):
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import uuid
@@ -25,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from brain.health.json_io import Recovery, read_jsonl, write_jsonl
 from brain.health.parse_failures import record_parse_failure
-from brain.utils.llm_output import find_json_object_block
+from brain.utils.llm_output import find_json_object_block, loads_whole
 from brain.utils.time import within_cooldown
 
 if TYPE_CHECKING:
@@ -205,8 +204,8 @@ def parse_decision(raw: str, candidate_id: str) -> Decision:
         )
 
     try:
-        data = json.loads(block)
-    except (ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError; RecursionError: nested past the limit
+        data = loads_whole(block)
+    except ValueError as exc:
         return Decision(
             candidate_id=candidate_id,
             decision="defer",

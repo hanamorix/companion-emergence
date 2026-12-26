@@ -14,7 +14,6 @@ State file ``<persona_dir>/vocab_repair_state.json`` → idempotent skip.
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,7 +26,7 @@ from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import Recovery, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import MemoryStore
-from brain.utils.llm_output import extract_json_object
+from brain.utils.llm_output import extract_json_object, loads_whole
 
 if TYPE_CHECKING:
     from brain.bridge.provider import LLMProvider
@@ -365,7 +364,7 @@ def _describe_stubs(
                     raw = provider.generate(user_prompt, system=_DESCRIBE_SYSTEM)
                 # #173: Haiku may fence its reply; use the shared tolerant extractor.
                 try:
-                    mapping: dict = json.loads(extract_json_object(raw))
+                    mapping: dict = loads_whole(extract_json_object(raw))
                 except ValueError as exc:
                     record_parse_failure(persona_dir, site="vocab_repair", raw=raw, error=str(exc))
                     raise

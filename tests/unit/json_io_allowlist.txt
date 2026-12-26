@@ -9,9 +9,8 @@ brain/bridge/provider.py::write::2   # held: #464, provider config on the chat p
 brain/bridge/server.py::not-file-io::3   # not-file: sqlite-or-wire
 brain/chat/tool_loop.py::not-file-io::3   # not-file: prompt-or-log
 brain/cli.py::not-file-io::11   # not-file: prompt-or-log
-brain/engines/consolidation.py::not-file-io::4   # not-file: model-reply
-brain/engines/interest_sweep.py::not-file-io::1   # not-file: model-reply
-brain/engines/research.py::not-file-io::3   # not-file: model-reply
+brain/engines/consolidation.py::not-file-io::3   # not-file: model-reply
+brain/engines/research.py::not-file-io::2   # not-file: model-reply
 brain/engines/research_session.py::not-file-io::1   # not-file: model-reply
 brain/felt_time/anchors.py::legacy:iter_jsonl_skipping_corrupt::1   # held: felt-time audit first (Roy 2026-10-14)
 brain/felt_time/chat_log.py::legacy:iter_jsonl_skipping_corrupt::1   # held: felt-time audit first (Roy 2026-10-14)
@@ -20,9 +19,7 @@ brain/growth/crystallizers/creative_dna.py::not-file-io::4   # not-file: model-r
 brain/growth/crystallizers/reflex.py::not-file-io::2   # not-file: model-reply
 brain/health/attempt_heal.py::write::1   # held: save_with_backup is kept byte-identical for the held felt-time files
 brain/health/jsonl_reader.py::not-file-io::1   # legacy helper (deleted at migration)
-brain/health/vocab_repair.py::not-file-io::1   # not-file: model-reply
 brain/ingest/emotion_tagger.py::not-file-io::1   # not-file: model-reply
-brain/ingest/extract.py::not-file-io::1   # not-file: model-reply
 brain/initiate/adaptive.py::not-file-io::2   # not-file: string-codec
 brain/initiate/d_call_schema.py::not-file-io::2   # not-file: string-codec
 brain/initiate/reflection.py::not-file-io::1   # not-file: model-reply
@@ -32,7 +29,7 @@ brain/kindled_link/codec.py::not-file-io::1   # not-file: string-codec
 brain/kindled_link/connect_code.py::not-file-io::1   # not-file: string-codec
 brain/kindled_link/privacy_gate.py::not-file-io::3   # not-file: model-reply
 brain/kindled_link/protocol.py::not-file-io::1   # not-file: string-codec
-brain/kindled_link/relationship.py::not-file-io::9   # not-file: sqlite-or-wire
+brain/kindled_link/relationship.py::not-file-io::8   # not-file: sqlite-or-wire
 brain/kindled_link/session_engine.py::not-file-io::1   # not-file: sqlite-or-wire
 brain/kindled_link/tick.py::not-file-io::3   # not-file: sqlite-or-wire
 brain/maker/maker.py::not-file-io::1   # not-file: model-reply
@@ -47,7 +44,6 @@ brain/migrator/report.py::not-file-io::1   # not-file: string-codec
 brain/notes/compose.py::not-file-io::1   # not-file: model-reply
 brain/recovery/report.py::not-file-io::1   # not-file: string-codec
 brain/recovery/source_reader.py::not-file-io::2   # not-file: sqlite-or-wire
-brain/soul/review.py::not-file-io::1   # not-file: model-reply
 brain/soul/store.py::not-file-io::2   # not-file: sqlite-or-wire
 brain/tools/impls/get_soul.py::not-file-io::1   # not-file: string-codec
 brain/tools/impls/read_file.py::not-file-io::1   # not-file: string-codec
