@@ -455,23 +455,23 @@ def test_find_json_object_block_is_linear_on_a_reply_of_many_unclosed_braces(uni
     # S2 of the round-4 review: each `{` that failed to decode re-scanned to the end of the text, so 8000 braces took 5 s (the
     # classifier is exposed to a degenerate repetition reply). Growth, not a wall-clock ceiling: four times the text takes
     # about four times as long when linear and sixteen times as long when quadratic; 8x (plus 50 ms for timer noise) tells them
-    # apart on any host, because both sizes slow down together under load. The quadratic one takes seconds at these sizes.
+    # apart on any host. The quadratic one takes seconds at these sizes. The long text is measured up to ten times, until one time
+    # is short enough: a machine that is busy for a moment slows down some of them (#1029), a quadratic scan all of them.
     import time
 
     from brain.utils.llm_output import find_json_object_block
 
-    def best_of_three(repeats: int) -> float:
+    def seconds(repeats: int) -> float:
         text = unit * repeats
-        best = float("inf")
-        for _ in range(3):
-            started = time.perf_counter()
-            find_json_object_block(text, prefer_key="verdict")
-            best = min(best, time.perf_counter() - started)
-        return best
+        started = time.perf_counter()
+        find_json_object_block(text, prefer_key="verdict")
+        return time.perf_counter() - started
 
-    small = best_of_three(2_500)
-    large = best_of_three(10_000)
-    assert large < 8 * small + 0.05, f"{small:.4f}s for 2500 repeats of {unit!r}, {large:.4f}s for 10000"
+    small = min(seconds(2_500) for _ in range(3))
+    large: list[float] = []
+    while not large or min(large) >= 8 * small + 0.05:
+        assert len(large) < 10, f"{small:.4f}s for 2500 repeats of {unit!r}, {min(large):.4f}s for 10000"
+        large.append(seconds(10_000))
 
 
 def test_find_json_object_block_still_finds_the_answer_after_many_unclosed_braces():
