@@ -551,8 +551,8 @@ def test_c20a_widen_on_no_resolution_finds_it_and_matches_oracle(
     widened: list[dict] = []
     real_reversed = up.iter_jsonl_reversed
 
-    def spy_reversed(path):
-        for row in real_reversed(path):
+    def spy_reversed(path, **kwargs):
+        for row in real_reversed(path, **kwargs):
             widened.append(row)
             yield row
 
@@ -586,6 +586,44 @@ def test_c20b_saturation_within_window_n_max_logs_and_returns_sane_value(
     assert any(
         "no resolution found within window_n_max" in r.message for r in caplog.records
     )
+
+
+def _sent_and_held(*sent: tuple[str, int]) -> list[dict]:
+    """Messages with a state, each followed by that many held-back impulses, a minute apart."""
+    start = datetime(2026, 5, 1, tzinfo=UTC)
+    rows = [(state, n) for state, held in sent for n in range(held + 1)]
+    return [
+        {"audit_id": str(i), "ts": (start + timedelta(minutes=i)).isoformat(), "decision": "hold" if n else "send_notify",
+         "delivery": None if n else {"current_state": state}}
+        for i, (state, n) in enumerate(rows)
+    ]
+
+
+def test_the_limit_counts_messages_and_not_rows(tmp_path: Path) -> None:
+    from brain.initiate.user_pattern import _compute_ignore_streak_bounded
+
+    _write_audit_rows(tmp_path, _sent_and_held(*[("dismissed", 1)] * 6))
+    assert _compute_ignore_streak_bounded(tmp_path, window_n=2, window_n_max=4) == 4
+
+
+@pytest.mark.no_base_failure(reason="main stopped here too; the first version of #1026 counted the half it had read")
+def test_a_log_that_cannot_be_read_to_the_end_counts_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The answer can be in the part that is missing, and a count too high makes her wait up to a day."""
+    import brain.health.json_io as jio
+    from brain.initiate.user_pattern import compute_user_presence
+
+    _write_audit_rows(tmp_path, _sent_and_held(("replied_explicit", 400), *[("dismissed", 0)] * 6))
+    assert compute_user_presence(tmp_path).ignore_streak == 6
+    real = jio._lines_backwards
+
+    def breaks_off(f):
+        for n, line in enumerate(real(f)):
+            if n == 380:  # past the first window, before the reply
+                raise OSError("bad sector")
+            yield line
+
+    monkeypatch.setattr(jio, "_lines_backwards", breaks_off)
+    assert compute_user_presence(tmp_path).ignore_streak == 0
 
 
 # ---------------------------------------------------------------------------

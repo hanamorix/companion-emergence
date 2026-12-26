@@ -198,8 +198,8 @@ def _compute_ignore_streak_bounded(
     `_compute_ignore_streak`'s full scan uses — so exact parity holds by
     construction, not re-derivation. If the primary window contains no
     resolution, widens once to the newest window_n_max messages that were
-    sent, however far back they are (round 6's "don't silently undercount"
-    rule); if even that finds none, returns the (disclosed, logged)
+    sent, however far back in the live log they are (round 6's "don't
+    silently undercount" rule); if even that finds none, returns the (disclosed, logged)
     saturation count.
 
     No persisted state, no event hook, no lock, no bootstrap, no cadence
@@ -214,7 +214,7 @@ def _compute_ignore_streak_bounded(
     rows = _read_ignore_streak_window(persona_dir, window_n)
     if not _has_resolution(rows):
         # Only messages that were sent count toward the limit: held-back impulses can fill any number of rows (#1026).
-        with closing(iter_jsonl_reversed(audit_path)) as newest_first:
+        with closing(iter_jsonl_reversed(audit_path, recover=Recovery.RAISE)) as newest_first:
             sent = (r for r in newest_first if r.get("decision") in _SEND_DECISIONS)
             rows = list(islice(sent, window_n_max))[::-1]
         if not _has_resolution(rows):
