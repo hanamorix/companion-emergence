@@ -42,12 +42,12 @@ from brain.utils.sqlite_open import (
     hand_over_a_search_index,
     is_not_the_files_fault,
     mend_search_index,
+    mend_transaction,
     open_store_connection,
     save_past_a_damaged_index,
     search_index_is_the_app_s,
     search_index_lost_its_words,
     strict_wal_profile,
-    write_transaction,
 )
 from brain.works import Work
 
@@ -168,7 +168,7 @@ def remake_search_index(conn: sqlite3.Connection) -> None:
     """Make the search index of ``works.db`` anew around its own texts, the only copy of some of them: committed only when the
     new index passes and holds as many texts as were read. A text that cannot be read or written back raises, and what was
     there stays."""
-    with write_transaction(conn):
+    with mend_transaction(conn):
         # A plain read, which raises over a row it cannot read, inside the transaction, so that no work saved in between is
         # lost. Each row keeps its `rowid`; the column `id` of that table reads NULL when its statement lost its PRIMARY KEY.
         texts = conn.execute("SELECT rowid, c0, c1, c2, c3 FROM works_fts_content").fetchall()

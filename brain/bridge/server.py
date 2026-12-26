@@ -1495,7 +1495,7 @@ def build_app(
         # statement, a bad averages record) lasts until the next hourly copy run or bridge start, or until a save fails;
         # chat that never goes idle puts the copy run off. Until then a search can miss memories or fail, a new memory can be
         # indexed wrongly, while the memory itself is saved, and edits, fades and deletes are not mended at their failure.
-        check_search_index(persona_dir / "memories.db")
+        check_search_index(persona_dir / "memories.db", finder="bridge start")
         _vocab_store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
         try:
             _vocabulary_loaded = ensure_persona_vocabulary_loaded(persona_dir, store=_vocab_store)

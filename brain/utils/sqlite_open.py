@@ -554,29 +554,43 @@ def _is_covered(db_path: Path) -> bool:
     return db_path.name in {Path(name).name for name in names}
 
 
-def check_search_index(db_path: Path, conn: sqlite3.Connection | None = None, *, once: bool = True) -> bool | None:
+def check_search_index(
+    db_path: Path, conn: sqlite3.Connection | None = None, *, once: bool = True, finder: str | None = None
+) -> bool | None:
     """The check of a search index: of ``memories.db`` (#838 B90: at the bridge's start; in any other process when a first
     open's integrity check names only indexes; and in the hourly copy job), and of ``works.db`` (#838 B76: after its integrity check
     has passed), and of either when the integrity check of the live file ends in SQLite's plain error (B89). On ``conn`` when
     one is given, the database told by its name; else on an open of its own of ``memories.db``, where ``once`` makes the check
     at most once per process. A fault of the check itself does not fail the open; a refusal of its own open (the damage note,
-    or a database that lost changes) does, and so does a database held past the whole wait. On ``conn`` it returns what the
-    check returns, None when a fault from outside kept it from its end."""
+    or a database that lost changes) does, and so does a database held past the whole wait. It returns what the check
+    returns, None when a fault from outside kept it from its end.
+
+    ``finder``: given by a caller that would not otherwise end in damage. When what the check found is left unmended, the file
+    goes to the repair's check (`hand_over_a_search_index`), which stops the app for damage; a held database or a disk fault
+    there fails nothing (#838 B99)."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
         if conn is None:
             from brain.memory import db_health
 
-            (db_health.run_fts_health_check_once if once else db_health.run_fts_health_check)(db_path)
+            mended = (db_health.run_fts_health_check_once if once else db_health.run_fts_health_check)(db_path)
         elif db_path.name == "memories.db":
             from brain.memory import db_health
 
-            return db_health.check_and_mend_search_index(conn, db_path)
+            mended = db_health.check_and_mend_search_index(conn, db_path)
         else:
             from brain.works import store as works_store
 
-            return works_store.check_and_mend_search_index(conn, db_path)
+            mended = works_store.check_and_mend_search_index(conn, db_path)
+        if mended is False and finder is not None:
+            try:
+                hand_over_a_search_index(db_path, finder)
+            except (BrainIntegrityError, sqlite3.Error) as exc:
+                if integrity_retry.is_damage(exc):
+                    raise
+                logger.warning("%s was not checked after a mend of its search index that was not kept (%s)", db_path, exc)
+        return mended
     except BrainIntegrityError:
         raise
     except Exception as exc:  # noqa: BLE001 - a bug in the check must not lock the user out (spec 8.7)
@@ -653,7 +667,7 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
                 _file_uri(db_path, "rw"), uri=True, timeout=timeout, isolation_level=None, factory=PrivateTextConnection
             )
         ) as conn:
-            with write_transaction(conn):
+            with mend_transaction(conn):
                 if _index_holds_more(conn):
                     return False
                 logger.warning("rebuilding the indexes of %s: %s", db_path, found.detail)
@@ -746,9 +760,9 @@ def _mend_a_search_index(db_path: Path, found: BrainIntegrityError, timeout: flo
     """The mend of the search index of the live ``memories.db`` or ``works.db`` whose integrity check ends in SQLite's plain
     error (#838 B89), or, for ``works.db`` where `_mend_indexes` could not rebuild it, comes back as rows that all say that a
     search index is malformed (how newer SQLite words a dropped table of the index, #838 B76; its "fts5:" rows, damaged
-    blocks, stay damage as older SQLite's error over them does), whoever asked. Not ``memories.db``: newer SQLite's check of it
-    can leave out the free list, so such rows do not show that nothing else is wrong. No other case: a mend of a file that is damaged
-    otherwise can write over pages that could still be read, before the repair keeps the file. On a plain connection, so that
+    blocks, stay damage as older SQLite's error over them does), whoever asked. Not ``memories.db``: SQLite's check of it can
+    leave out the list of free pages (issue 1021), so such rows do not show that nothing else is wrong. No other case: a file
+    that is damaged otherwise goes to the repair as it is (`mend_transaction` keeps no mend of it). On a plain connection, so that
     no open of the store runs a check inside this one. True when it was tried to its end, False when a fault from outside (a
     held database, a full disk) stopped it, None when this is no case for it."""
     from brain.works.location import WORKS_DB_FILENAME
@@ -869,11 +883,9 @@ def _connect_checked(
 
     When a first open's check of ``memories.db`` does not pass and names only indexes, its search index is checked and the
     integrity check made once more, before anything is stopped or the open fails (#838 B90). Any other failure gets no mend
-    here: the mend makes the index anew, and in a damaged file it can write over pages that are wrongly listed as free, so
-    memories that could still be read would be gone before the repair keeps the file. A dropped table of the index reads as
-    "SQL logic error", which `_check_and_mend` mends itself (B89). What is left, where such a write can still happen: that
-    mend on the plain error, which can hide a damaged list of free pages; the hourly copy job; and the check after a failed
-    save of a memory. None of the three has a passed integrity check just before."""
+    here. A dropped table of the index reads as "SQL logic error", which `_check_and_mend` mends itself (B89). No mend of an
+    index is committed over other damage (`mend_transaction`, B99); one that is not kept leaves the second check's rows, which
+    end this open as damage."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.works.location import WORKS_DB_FILENAME
 
@@ -1094,7 +1106,7 @@ def open_store_connection(
 
                                 if path.name == WORKS_DB_FILENAME:
                                     with close_on_error(conn):
-                                        check_search_index(path, conn)
+                                        check_search_index(path, conn, finder=caller)
                         finally:
                             _checking.discard(key)
         except sqlite3.Error as exc:
@@ -1171,6 +1183,30 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
     except BaseException:
         conn.rollback()
         raise
+
+
+@contextmanager
+def mend_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """The write transaction of every mend of an index (#838 B99): committed only when the file, checked whole inside it, is
+    sound or has nothing wrong but indexes. In a file whose list of free pages names pages in use, a mend writes over them; the
+    check sees that before the commit. Else a ``sqlite3.DatabaseError`` with the check's rows, and nothing is written. SQLite's
+    check can leave out the list of free pages (issue 1021), so a file it passes is not known to be whole.
+
+    ``cache_spill`` is off, so that no page reaches the file before the check: a rollback journal does not hold what a free page
+    held."""
+    spill = conn.execute("PRAGMA cache_spill").fetchone()[0]
+    conn.execute("PRAGMA cache_spill=OFF")
+    try:
+        with write_transaction(conn):
+            yield
+            conn.execute("SAVEPOINT mend")  # without the pair a newer SQLite's check does not see the new search index
+            conn.execute("RELEASE mend")
+            # every row: the pragma's default stops at 100, which rows of one index alone can fill
+            rows = [str(row[0]) for row in conn.execute(f"{integrity_retry.INTEGRITY_CHECK}({2**31 - 1})").fetchall()]
+            if rows != ["ok"] and not all(_INDEX_ONLY_ROW.match(row) for row in rows):
+                raise sqlite3.DatabaseError(f"the mend was not kept: {'; '.join(rows)}")
+    finally:
+        conn.execute(f"PRAGMA cache_spill={int(spill)}")
 
 
 @contextmanager

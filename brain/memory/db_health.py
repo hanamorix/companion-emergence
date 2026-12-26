@@ -26,7 +26,7 @@ and an index that has lost where its words are.
 
 This module decides what a result means (classify, once-per-process, log, end
 the transaction). The SQL that opens the connection and writes (the
-checks, the mend, the schema-and-backfill) lives in `MemoryStore`
+checks and the mend) lives in `MemoryStore`
 (`connect_for_fts_health`, `fts_*`): the store is the only writer of
 memories.db, and `tests/unit/test_memories_db_single_writer.py` keeps it so.
 What any search index takes (the comparison of statements, the drop, the mend
@@ -59,7 +59,7 @@ _checked_paths: set[Path] = set()
 
 # Outcomes that have the index made anew (S60, B76): real damage or a stale
 # index, never a lock timeout.
-_REBUILD_ON = {"damaged", "malformed", "count_mismatch", "changed_statement", "no_index_words"}
+_REBUILD_ON = {"damaged", "malformed", "count_mismatch", "changed_statement", "no_index_words", "fts_missing"}
 
 
 def _classify_error_message(msg: str) -> str:
@@ -127,26 +127,6 @@ def _end_txn(conn: sqlite3.Connection) -> None:
             pass
 
 
-def _create_and_backfill_fts(conn: sqlite3.Connection) -> tuple[str, str | None]:
-    """A legacy persona: `memories` already has rows but `memories_fts`
-    doesn't exist yet (this check now runs BEFORE the first `MemoryStore`
-    open, so it can observe this state — the retired `_boot_fts_backstop`
-    never could, since it ran after schema creation). Build the FTS schema
-    (the same idempotent statements `MemoryStore.__init__` runs, through
-    `MemoryStore.fts_create_schema_and_rebuild`, so the two can never drift) and backfill
-    every existing row via `rebuild`, so this persona's pre-existing
-    memories don't silently sit outside the FTS index for this process's
-    whole lifetime (code-red-team pass 1, M2)."""
-    try:
-        MemoryStore.fts_create_schema_and_rebuild(conn)
-    except DATABASE_FAULTS as exc:
-        _end_txn(conn)
-        msg = str(exc)
-        return _classify_error(exc), msg
-    _end_txn(conn)
-    return "fts_missing_backfilled", None
-
-
 def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     """Compare the index's statements, run the FTS5 integrity-check in its own
     short transaction, and classify the outcome (S60). Ends the transaction on
@@ -174,11 +154,10 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
             # retired `_boot_fts_backstop`, which ran AFTER schema creation
             # and so never saw this state — it can observe `memories_fts`
             # missing while `memories` is already populated). Only the
-            # first case is a true no-op; the second must build the FTS
-            # schema and backfill it now, or the persona's pre-existing
-            # memories silently never enter the FTS index for this entire
-            # process lifetime (the once-per-process flag would prevent any
-            # later retry).
+            # first case is a true no-op; the second is mended like any
+            # damaged index, or the persona's pre-existing memories silently
+            # never enter the FTS index for this entire process lifetime
+            # (the once-per-process flag would prevent any later retry).
             mem_exists = (
                 conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='memories'"
@@ -188,7 +167,7 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
             if not mem_exists:
                 result, error = "no_schema", None
             else:
-                result, error = _create_and_backfill_fts(conn)
+                result, error = "fts_missing", None
         else:
             # A lock timeout, or any other non-corruption error, is
             # `could_not_check` — never corruption (S60; see
@@ -215,7 +194,7 @@ def _classify_and_run(conn: sqlite3.Connection) -> tuple[str, str | None]:
     return ("no_index_words" if no_words else "healthy"), None
 
 
-def run_fts_health_check_once(db_path: str | Path) -> None:
+def run_fts_health_check_once(db_path: str | Path) -> bool | None:
     """Run the FTS5 health check against `db_path` at most once per process.
 
     A second (or 21st) call for the same resolved path in this process is a
@@ -226,18 +205,18 @@ def run_fts_health_check_once(db_path: str | Path) -> None:
     resolved = Path(db_path).resolve()
     with _lock:
         if resolved in _checked_paths:
-            return
+            return None
         _checked_paths.add(resolved)
 
     # the path as given, so that this open and the store's report under one key through a linked folder
-    run_fts_health_check(db_path)
+    return run_fts_health_check(db_path)
 
 
-def run_fts_health_check(db_path: str | Path) -> None:
+def run_fts_health_check(db_path: str | Path) -> bool | None:
     """The check itself, on a connection of its own: each call makes it (#838 B90)."""
     conn = MemoryStore.connect_for_fts_health(db_path)
     try:
-        check_and_mend_search_index(conn, db_path)
+        return check_and_mend_search_index(conn, db_path)
     finally:
         conn.close()
 
@@ -253,8 +232,9 @@ def check_and_mend_search_index(conn: sqlite3.Connection, db_path: str | Path) -
         return True
     if result not in _REBUILD_ON:
         logger.warning("memories_fts check of %s: %s (%s)", resolved, result, error)
-        return True if result == "fts_missing_backfilled" else None  # else the check could not be made
-    report = partial(_report_rebuilt, resolved, result)
+        return None  # the check could not be made
+    # a missing index that is made writes no row: nothing was wrong that the user would have met
+    report = (lambda: None) if result == "fts_missing" else partial(_report_rebuilt, resolved, result)
     return mend_search_index(logger, conn, resolved, "memories_fts", result, error, MemoryStore.fts_remake, report)
 
 

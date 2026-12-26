@@ -37,12 +37,12 @@ from brain.utils.sqlite_open import (
     OpenProfile,
     drop_search_index,
     hand_over_a_search_index,
+    mend_transaction,
     open_store_connection,
     rebuild_search_index,
     save_past_a_damaged_index,
     search_index_is_the_app_s,
     unrecorded_transaction,
-    write_transaction,
 )
 from brain.utils.time import lenient_utc
 
@@ -1295,7 +1295,7 @@ class MemoryStore:
     # The FTS check of an open and of the hourly copy job runs on a connection of
     # its own, never through a MemoryStore: constructing one would run the
     # integrity check (raising instead of classifying) and create the schema
-    # (hiding the `no_schema` and `fts_missing_backfilled` outcomes). So these are
+    # (hiding the `no_schema` and `fts_missing` outcomes). So these are
     # static, take that bare connection, and hold the SQL; db_health decides what
     # the result means and when to end the transaction.
 
@@ -1341,7 +1341,7 @@ class MemoryStore:
         """The one mend of the search index, for a connection with no open transaction: everything of it is dropped, made anew
         and filled from the memories, and committed only when the new index passes; otherwise this raises and what was there
         stays."""
-        with write_transaction(conn):
+        with mend_transaction(conn):
             MemoryStore.fts_drop(conn)
             MemoryStore.fts_make_and_rebuild(conn)
             for statement in SEARCH_TRIGGERS:
@@ -1368,14 +1368,6 @@ class MemoryStore:
         (a salvage's new database, #838 8.11). The caller ends the transaction."""
         for statement in SEARCH_TABLES:
             conn.execute(statement)
-        MemoryStore.fts_rebuild(conn)
-
-    @staticmethod
-    def fts_create_schema_and_rebuild(conn: sqlite3.Connection) -> None:
-        """Create the schema (the same idempotent statements `__init__` runs) and backfill the
-        FTS index from the existing rows, for a legacy persona that has `memories` rows but no
-        `memories_fts` yet. The caller ends the transaction."""
-        conn.executescript(_SCHEMA)
         MemoryStore.fts_rebuild(conn)
 
     @property

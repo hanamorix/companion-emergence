@@ -106,6 +106,9 @@ def is_damage(exc: BaseException) -> bool:
     return all(int(code) & 0xFF in _DAMAGE_CODES for code in re.findall(r"error code[= ](\d+)", detail))
 
 
+INTEGRITY_CHECK = "PRAGMA main.integrity_check"  # main: an attached change log is not this database
+
+
 def run_integrity_check_with_retry(
     conn: sqlite3.Connection, db_path: str | Path, *, caller: str = ""
 ) -> list:
@@ -138,7 +141,7 @@ def run_integrity_check_with_retry(
     attempts = dev_constants.SQLITE_INTEGRITY_CHECK_RETRY_ATTEMPTS
     for attempt in range(1, attempts + 1):
         try:
-            result = conn.execute("PRAGMA main.integrity_check").fetchall()  # an attached change log is not this database
+            result = conn.execute(INTEGRITY_CHECK).fetchall()
         except sqlite3.DatabaseError as exc:
             msg = str(exc).lower()
             is_transient = any(

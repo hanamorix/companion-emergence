@@ -132,7 +132,7 @@ def test_the_set_is_every_db_by_name_outside_the_skipped_folders(persona):
 @pytest.fixture
 def no_index_check(monkeypatch):
     """For a ``memories.db`` that is not the app's: the job's check of its search index would open it and start its log."""
-    monkeypatch.setattr(db_copy, "check_search_index", lambda db, once: None)
+    monkeypatch.setattr(db_copy, "check_search_index", lambda db, **kwargs: None)
 
 
 @pytest.mark.usefixtures("no_index_check")

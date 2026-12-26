@@ -33,6 +33,7 @@ from brain.memory.store import Memory, MemoryStore
 from brain.utils import sqlite_open
 from brain.utils.failure_scope import failure_scope
 from brain.utils.sqlite_open import OpenProfile
+from brain.works import store as works_store
 from tests.thread_support import finish_threads, release_at_teardown
 
 
@@ -508,7 +509,7 @@ def test_legacy_persona_missing_fts_table_is_backfilled_not_skipped(tmp_home):
 
     lines = _health_log_lines(tmp_home, persona)
     assert len(lines) == 1
-    assert lines[0]["result"] == "fts_missing_backfilled"
+    assert lines[0]["result"] == "fts_missing"
 
     conn2 = sqlite3.connect(str(db))
     try:
@@ -628,8 +629,48 @@ def test_a_held_database_at_the_check_leaves_the_failed_integrity_check_standing
         MemoryStore(db)
 
 
-def _two_faults(tmp_home, monkeypatch, *damages):
-    """A memories.db of 400 memories whose free-page list names pages that hold memories, after ``damages``."""
+_SHORT_INDEX = "DELETE FROM memories_fts_docsize WHERE id = 5"
+# SQLite's check can leave out the list of free pages (issue 1021): this is a damage it reports.
+_BAD_COUNTER = "PRAGMA ignore_check_constraints = 1; UPDATE change_counter SET id = 2"
+
+
+def _first_open(db: Path) -> None:
+    MemoryStore(db).close()
+
+
+def _hourly_job(db: Path) -> None:
+    sqlite_open._checked.add(str(db.absolute()))  # the bridge's first open is long past
+    db_copy._check_memories_index(db)
+
+
+def _failed_save(db: Path) -> None:
+    sqlite_open._checked.add(str(db.absolute()))
+    with closing(MemoryStore(db, integrity_check=False)) as store:
+        store.create(_mem("pear"))
+
+
+def _rebuild_past_the_cache(db: Path) -> None:
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA cache_size = 10")
+        MemoryStore.fts_remake(conn)
+
+
+@pytest.mark.parametrize(
+    ("damages", "way"),
+    [
+        pytest.param(
+            (_SHORT_INDEX, _BAD_COUNTER),
+            _first_open,
+            id="reported-damage",
+            marks=pytest.mark.no_base_failure(reason="an open already mends nothing beside damage that is reported"),
+        ),
+        pytest.param(("DROP TABLE memories_fts_idx",), _first_open, id="plain-error-at-an-open"),
+        pytest.param((_SHORT_INDEX,), _hourly_job, id="hourly-job"),
+        pytest.param((_STRUCTURE,), _failed_save, id="failed-save"),
+        pytest.param((_SHORT_INDEX, "PRAGMA journal_mode = DELETE"), _rebuild_past_the_cache, id="rollback-journal"),
+    ],
+)
+def test_a_damaged_file_is_not_written_to_before_the_repair_takes_it(tmp_home, monkeypatch, damages, way):
     db = tmp_home / "memories.db"
     with closing(MemoryStore(db)) as store:
         for i in range(400):
@@ -637,7 +678,7 @@ def _two_faults(tmp_home, monkeypatch, *damages):
     _new_process()
     for damage in damages:
         _spoil(db, damage)
-    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:  # free pages
         conn.execute("CREATE TABLE junk(b)")
         conn.executemany("INSERT INTO junk VALUES(?)", [(b"j" * 3000,)] * 60)
         conn.execute("DROP TABLE junk")
@@ -656,59 +697,47 @@ def _two_faults(tmp_home, monkeypatch, *damages):
         raise exc
 
     monkeypatch.setattr(sqlite_open, "check_failed", stop)
-    return db
-
-
-def _memories_left(db: Path) -> int:
-    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
-        return conn.execute("SELECT COUNT(*) FROM memories NOT INDEXED WHERE content LIKE 'apple %'").fetchone()[0]
-
-
-_SHORT_INDEX = "DELETE FROM memories_fts_docsize WHERE id = 5"
-
-
-def test_a_damaged_file_is_not_written_to_before_the_repair_takes_it(tmp_home, monkeypatch):
-    # The second damage is a row that every SQLite reports: 3.53.1 says nothing of the free list of memories.db (find of
-    # #838 step 85), so there it is what keeps the file from being mended.
-    bad_counter = "PRAGMA ignore_check_constraints = 1; UPDATE change_counter SET id = 2"
-    db = _two_faults(tmp_home, monkeypatch, _SHORT_INDEX, bad_counter)
-
-    with pytest.raises(BrainIntegrityError):
-        MemoryStore(db)
-
-    assert _memories_left(db) == 400
-
-
-def _first_open(db: Path) -> None:
-    MemoryStore(db).close()
-
-
-def _hourly_job(db: Path) -> None:
-    sqlite_open._checked.add(str(db.absolute()))  # the bridge's first open is long past
-    db_copy._check_memories_index(db)
-
-
-def _failed_save(db: Path) -> None:
-    sqlite_open._checked.add(str(db.absolute()))
-    with closing(MemoryStore(db, integrity_check=False)) as store:
-        store.create(_mem("pear"))
-
-
-@pytest.mark.parametrize(
-    ("damage", "way"),
-    [
-        pytest.param("DROP TABLE memories_fts_idx", _first_open, id="plain-error-at-an-open"),
-        pytest.param(_SHORT_INDEX, _hourly_job, id="hourly-job"),
-        pytest.param(_STRUCTURE, _failed_save, id="failed-save"),
-    ],
-)
-def test_a_mend_of_the_search_index_writes_over_no_memory(tmp_home, monkeypatch, damage, way):
-    db = _two_faults(tmp_home, monkeypatch, damage)
 
     with suppress(BrainIntegrityError, sqlite3.DatabaseError):
         way(db)
 
-    assert _memories_left(db) == 400
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM memories NOT INDEXED WHERE content LIKE 'apple %'").fetchone()[0] == 400
+
+
+def test_no_mend_of_works_or_of_an_ordinary_index_is_kept_over_other_damage(tmp_home):
+    works, db = tmp_home / "works.db", _seeded_db(tmp_home)
+    works_store.WorksStore(works).schema_version()
+    for path in (works, db):  # an index 199 entries short, and after them a NULL where none is allowed
+        _spoil(path, f"CREATE TABLE many(a); INSERT INTO many VALUES {'(1),' * 199}(NULL); CREATE INDEX i ON many(a) WHERE 0")
+        _spoil(path, "UPDATE sqlite_master SET sql = 'CREATE INDEX i ON many(a)' WHERE name = 'i'")
+        _spoil(path, "UPDATE sqlite_master SET sql = 'CREATE TABLE many(a NOT NULL)' WHERE name = 'many'")
+
+    with closing(sqlite3.connect(works)) as conn, pytest.raises(sqlite3.DatabaseError, match="not kept"):
+        works_store.remake_search_index(conn)
+    found = BrainIntegrityError(str(db), "row 5 missing from index idx_memories_domain")
+    assert not sqlite_open._mend_indexes(db, found, 5.0, db)
+
+
+@pytest.mark.no_base_failure(reason="every mend was kept before; this holds the check to the same")
+def test_a_mend_is_kept_when_only_an_index_is_left_wrong(tmp_home):
+    db = _seeded_db(tmp_home)
+    partial = "UPDATE sqlite_master SET sql = sql || ' WHERE rowid != 5' WHERE name = 'idx_memories_domain'"
+    whole = "UPDATE sqlite_master SET sql = replace(sql, ' WHERE rowid != 5', '') WHERE name = 'idx_memories_domain'"
+    for damage in (partial, "REINDEX", whole, _SHORT_INDEX):
+        _spoil(db, damage)
+
+    with closing(sqlite3.connect(db)) as conn:
+        MemoryStore.fts_remake(conn)
+        assert conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0] == 5
+
+
+def test_a_mend_not_kept_goes_to_the_repairs_check_and_a_held_database_there_fails_nothing(tmp_home, monkeypatch):
+    db, looked = _seeded_db(tmp_home), []
+    monkeypatch.setattr(db_health, "run_fts_health_check", lambda path: False)
+    monkeypatch.setattr(sqlite_open, "check_database_file", lambda path, **kw: looked.append(kw["caller"]) or _held(path))
+
+    assert sqlite_open.check_search_index(db, once=False, finder="hourly copy") is False and looked == ["hourly copy"]
 
 
 def test_the_bridges_start_checks_the_search_index(tmp_home, monkeypatch):

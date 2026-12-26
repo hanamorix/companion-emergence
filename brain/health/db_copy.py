@@ -28,7 +28,7 @@ a new file put in its place, is damage as at an open, and neither copy is replac
 cannot be made.
 
 Before it copies ``memories.db``, and after that comparison, the job checks its search index and makes it anew when it is
-damaged (``sqlite_open.check_search_index``, #838 B90).
+damaged (``sqlite_open.check_search_index``, #838 B90); a mend that is not kept hands the file to the repair's check (B99).
 
 The job writes copies, clears those logs, mends that index and starts that stop, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
 restores from the copies and replays the logs onto them. A failure (a backup, a check, a
@@ -236,7 +236,7 @@ def _check_memories_index(db: Path) -> None:
     """The check of the memories' search index, made each time before ``memories.db`` is copied (#838 B90). A failure does not
     stop the copy."""
     try:
-        check_search_index(db, once=False)
+        check_search_index(db, once=False, finder="hourly copy")
     except (sqlite3.Error, BrainIntegrityError) as exc:  # held or refused: the copy meets and reports what is wrong
         logger.warning("the search index of %s was not checked (%s)", db, exc)
 
