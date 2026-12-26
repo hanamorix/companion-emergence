@@ -28,6 +28,9 @@ _DREAM_LIMIT = 3
 _LAST_TALK_CHARS = 1000
 # A stop with its closing quote, before a space; a stop of a script that puts no space after it.
 _SENTENCE_END = re.compile(r"[.!?…]+[\"'”’»)\]]*(?=\s)|[。！？।؟]+[”’」』)]*")
+# The line chat adds for a shared file (`_resolve_shared_file_lines`). A note is written without tools, so only its first
+# part is kept: not where the file is, nor the hint to open it.
+_SHARED_FILE = re.compile(r'^(\[the user shared a file(?: "[\s\S]{1,255}?")?): .*\]$', re.MULTILINE)
 
 # Text externalized to prompt_strings.toml [notes.runner] (issue #129 stage 2c).
 _WIRE_NOTE_BACK_MESSAGE_SEGMENTS = prompt_strings.register_segments(
@@ -83,11 +86,12 @@ def _last_session_summary(persona_dir: Path, user_name: str | None) -> str:
     room = _LAST_TALK_CHARS
     for turn in reversed(newest):
         who = f"{names[turn['speaker']]}: "
-        line = who + " ".join(turn["text"].split())
+        text = _SHARED_FILE.sub(r"\1]", turn["text"])
+        line = who + " ".join(text.split())
         if len(line) > room:
             if lines:
                 break
-            line = who + " ".join(_cut(turn["text"].strip(), room - len(who)).split())
+            line = who + " ".join(_cut(text.strip(), room - len(who)).split())
         lines.append(line)
         room -= len(line) + 1
     return "".join(f"\n{line}" for line in reversed(lines))

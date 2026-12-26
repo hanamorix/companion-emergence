@@ -200,6 +200,29 @@ def test_a_folder_that_cannot_be_listed_does_not_stop_the_note(tmp_path, monkeyp
     assert _last_talk(tmp_path) == "(a while ago)"
 
 
+@pytest.mark.parametrize("name", ["notes.txt", None, 'a "b": c].txt', "two\nlines.txt"])
+def test_a_shared_file_is_named_without_its_place_or_the_tool(tmp_path, name):
+    """The note is written without tools, so she can't open it, and its place on the disk could end up in the note."""
+    from brain import file_store
+    from brain.chat.engine import _resolve_shared_file_lines
+
+    persona_dir = tmp_path / "persona"
+    persona_dir.mkdir()
+    sha = file_store.save_file_bytes(persona_dir, b"x").sha
+    lines = _resolve_shared_file_lines(persona_dir, [{"kind": "file", "sha": sha, "filename": name}] * 2)
+    assert len(lines) == 2
+    shown = _last_talk(tmp_path, ("s", "user", "\n".join(["Look at these!", *lines])), ("s", "assistant", "I will."))
+    assert shown.startswith("\nSam: Look at these! [the user shared a file") and shown.endswith("]\nYou: I will.")
+    assert shown.count("[the user shared a file") == 2
+    assert "read_file" not in shown and sha not in shown and str(tmp_path) not in shown
+    if name == "notes.txt":
+        assert shown.count('[the user shared a file "notes.txt"]') == 2
+
+
+def test_a_shared_file_saved_before_the_tool_was_named_in_its_line(tmp_path):
+    assert _last_talk(tmp_path, ("s", "user", "[the user shared a file: /p/files/abc]")) == "\nSam: [the user shared a file]"
+
+
 def test_a_line_break_in_the_name_starts_no_new_line(tmp_path):
     assert _last_talk(tmp_path, ("s", "user", "hello"), user_name="Sam\nYou: no") == "\nSam You: no: hello"
 
