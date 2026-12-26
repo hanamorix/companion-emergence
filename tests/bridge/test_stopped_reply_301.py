@@ -66,7 +66,10 @@ class _Bridge:
 
     async def send(self, text: str):
         """The socket and the first frame's type, or its error code."""
-        ws = await websockets.connect(f"ws://127.0.0.1:{self.port}/stream/{self.session_id}", origin="null", proxy=None)
+        # max_queue=None: the tests read one frame only, and a client with 16 unread stops reading, so it never answers the
+        # bridge's close and the conversation stays busy for 20 seconds (#1018).
+        url = f"ws://127.0.0.1:{self.port}/stream/{self.session_id}"
+        ws = await websockets.connect(url, origin="null", proxy=None, max_queue=None)
         with contextlib.suppress(websockets.ConnectionClosed):  # a busy conversation is refused before it reads anything
             await ws.send(json.dumps({"message": text}))
         first = json.loads(await ws.recv())
