@@ -220,12 +220,13 @@ A file whose bytes cannot be read is noted in the question notice by whoever mee
 | `validate_persona_name` | brain/paths.py:29 | Raise ValueError unless the name matches `[A-Za-z0-9_-]{1,40}`; the single persona-name validator. |
 | `home_for_env` | brain/paths.py:81 | Resolve the app home directory for this process or for another process's environment: KINDLED_HOME, then deprecated NELLBRAIN_HOME, then the platform default. |
 | `get_home` | brain/paths.py:117 | Root directory for all app state (home_for_env for this process). |
-| `get_persona_dir` | brain/paths.py:124 | Directory for one persona's private data, after validating the name. |
-| `list_persona_names` | brain/paths.py:136 | Sorted names of valid persona directories under `<home>/personas/`; `[]` if none. |
-| `get_cache_dir` | brain/paths.py:161 | Cache directory (embeddings, computed matrices), resolved like get_home. |
-| `get_log_dir` | brain/paths.py:173 | Log file directory, resolved like get_home. |
-| `cadence_state_path` | brain/paths.py:199 | Path of a persona's cadence state file under `<persona>/cadence/`, moving a legacy root-level file into place on first use. |
-| `presence_state_path` | brain/paths.py:227 | Path of the persona's `presence_state.json` sidecar (directly under the persona dir). |
+| `kindled_name` | brain/paths.py:124 | The kindled's name as a text for the user says it (folder name, underscores as spaces, first letter capital). |
+| `get_persona_dir` | brain/paths.py:132 | Directory for one persona's private data, after validating the name. |
+| `list_persona_names` | brain/paths.py:144 | Sorted names of valid persona directories under `<home>/personas/`; `[]` if none. |
+| `get_cache_dir` | brain/paths.py:169 | Cache directory (embeddings, computed matrices), resolved like get_home. |
+| `get_log_dir` | brain/paths.py:181 | Log file directory, resolved like get_home. |
+| `cadence_state_path` | brain/paths.py:207 | Path of a persona's cadence state file under `<persona>/cadence/`, moving a legacy root-level file into place on first use. |
+| `presence_state_path` | brain/paths.py:235 | Path of the persona's `presence_state.json` sidecar (directly under the persona dir). |
 
 ## Settings
 

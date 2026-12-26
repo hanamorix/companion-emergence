@@ -84,29 +84,24 @@ Where to see it:
 
 It holds no path, user name or computer name, so it is safe to paste into a bug report.
 
-<!-- PLACEHOLDER wording, owner at end of build -->
-## Going back to the older copy of a database
+## Going back to an older backup of a database
 
-The app keeps two copies of each database in the persona's folder:
+The app keeps two backups of each database in the kindled's folder, beside the database. `<database>.bak1` is made about once an hour. `<database>.bak2` is taken from it about once a day. The date on a `.bak2` file is when it was taken. What is in it is older: about an hour of use, or longer if the app was off. The app never puts a `.bak2` back by itself. When the disk is nearly full, the app takes no new `.bak2`. If there is no room for a new `.bak1`, and deleting the `.bak2` would make enough, the app deletes it and says so in the damage report. So a `.bak2` can be much older, or not there at all.
 
-- `<name>.bak1`, the current copy, made about once an hour.
-- `<name>.bak2`, the older copy, taken from the current one about once a day.
+1. Check that the `.bak2` files are there. For memories and links you need both `memories.db.bak2` and `hebbian.db.bak2`.
+2. Quit the app and stop the background service: `nell supervisor stop --persona <name>`
+3. Move these out of the folder and keep them. If `database_damage.json` is there, move it first.
+   - For memories and links, always all of these: `memories.db`, `hebbian.db`, every file whose name begins with `memories.db-` or `hebbian.db-`, `memories.db.bak1`, `hebbian.db.bak1`, `db_pair_copy.json` and the folder `change_log`.
+   - For another database: `<database>`, every file whose name begins with `<database>-`, and `<database>.bak1`.
 
-The date on a `.bak2` file is when it was taken. What is in it is older than that: about an hour of use, longer if the app had been off. The app does not tell you when to use it, and never uses it by itself. When the disk is nearly full, no new older copy is taken. When there is no room for the new current copy and removing the older copy would make that room, the app removes the older copy and writes that in the damage report. So the older copy can be much older, or not there at all.
+**Warning:** do step 4 before you start the app. If the app starts without these copies, it makes an empty database, and within a day it can write that over the backups that are still in the folder. Then only the files you moved out are left.
 
-To put it back:
-
-1. Check that the `.bak2` files you need are there. For memories and links you need both `memories.db.bak2` and `hebbian.db.bak2`.
-2. Quit the app and stop the background service: `nell supervisor stop --persona <name>`.
-3. Move these out of the persona's folder, and keep them. If `database_damage.json` is there, move it first: a repair that is still waiting goes by it.
-   - For memories and links, always both: `memories.db`, `hebbian.db`, every file whose name begins with `memories.db-` or `hebbian.db-`, `memories.db.bak1`, `hebbian.db.bak1`, `db_pair_copy.json` and the folder `change_log`.
-   - For another database: `<name>`, every file whose name begins with `<name>-`, and `<name>.bak1`.
 4. Copy (do not rename) each `.bak2` to the database's own name. For example, copy `memories.db.bak2` to `memories.db`.
-5. Start the app.
+5. Start the app. If it does not start, a repair that failed may still be waiting to try again. Wait 10 minutes and start it again.
 
-After putting back memories and links, the app's damage report notes for each of the two that the change log holds fewer changes than the database. That is expected after these steps.
+After putting back memories and links, the health report (`nell health show`) has a line for each of the two change logs, marked `alarmed_unrecoverable`. That is expected.
 
-What was saved since the older copy is only in the files you moved out. If `db_pair_copy.json` and `change_log` stay in place, the app takes the older file for damage and puts the current copy back over it.
+What was saved since the older backup is only in the files you moved out. If `db_pair_copy.json`, `change_log` and the `.bak1` files stay where they are, the app takes the older file for damaged and puts the newer backup back over it.
 
 ## Memories forgotten before the #362 fix
 
