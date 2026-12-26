@@ -33,6 +33,7 @@ from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
 from brain.utils.sqlite_open import (
+    DamagedTextError,
     OpenProfile,
     PrivateTextConnection,
     close_on_error,
@@ -4249,12 +4250,22 @@ class MemoryStore:
         Includes ``state='fading'`` rows by default — their content is a
         deterministic summary, still eligible for arc membership. Lost
         rows are gone (hard-deleted) so they never appear here.
+
+        A memory whose text is damaged is left out: it would fail every pass, and no arc would close again (#992).
         """
-        sql = "SELECT * FROM memories WHERE created_at > ?"
+        where = "WHERE created_at > ?"
         if not include_fading:
-            sql += " AND state = 'active'"
-        sql += " ORDER BY created_at ASC"
-        rows = self._conn.execute(sql, (opened_at_iso,)).fetchall()
+            where += " AND state = 'active'"
+        where += " ORDER BY created_at ASC"
+        try:
+            rows = self._conn.execute(f"SELECT * FROM memories {where}", (opened_at_iso,)).fetchall()
+        except DamagedTextError:
+            rows = []
+            for (rowid,) in self._conn.execute(f"SELECT rowid FROM memories {where}", (opened_at_iso,)).fetchall():
+                try:
+                    rows += self._conn.execute("SELECT * FROM memories WHERE rowid = ?", (rowid,)).fetchall()
+                except DamagedTextError:
+                    logger.warning("memories.db: the text of the memory in row %d is damaged; it is left out", rowid)
         return [_row_to_memory(row) for row in rows]
 
     def _list_filter(
