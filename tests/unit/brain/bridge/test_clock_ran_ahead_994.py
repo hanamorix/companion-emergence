@@ -5,11 +5,13 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from brain.bridge import central_cadence, persisted_cadence
+from brain.bridge import central_cadence, model_tier, persisted_cadence
+from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import FakeProvider
 from brain.engines.heartbeat import (
     HeartbeatConfig,
@@ -17,7 +19,12 @@ from brain.engines.heartbeat import (
     HeartbeatResult,
     HeartbeatState,
 )
+from brain.growth.arc_storage import append_removed_arc
+from brain.growth.crystallizers.reflex import _build_corpus
 from brain.growth.scheduler import GrowthTickResult
+from brain.initiate.emit import emit_initiate_candidate
+from brain.initiate.review import run_initiate_review_tick
+from brain.initiate.schemas import SemanticContext
 from brain.initiate.user_pattern import compute_user_presence
 from brain.kindled_link.cadence import save_tick_cadence, tick_is_due
 from brain.kindled_link.relationship import reflection_is_due, save_reflection_cadence
@@ -141,3 +148,31 @@ def test_a_job_is_due_again_once_the_clock_is_right(tmp_path: Path, due_after_ru
 def test_a_clock_set_back_a_little_does_not_run_a_job_twice(tmp_path: Path, due_after_running_at) -> None:
     ahead = timedelta(seconds=2), timedelta(hours=5, minutes=59)
     assert _due_with_the_clock_ahead_by(tmp_path, due_after_running_at, *ahead) == [False, False]
+
+
+def test_the_reach_out_gate_reads_no_negative_age(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The review is due at once after such a clock, with an impulse in its queue that was written under it."""
+    asked: list[str] = []
+
+    class _Gate(FakeProvider):
+        def generate(self, prompt: str, *, system: str | None = None) -> str:
+            asked.append(prompt)
+            raise ThrottleDeferred("not now")
+
+    monkeypatch.setattr(model_tier, "build_tier_provider", lambda *_a, **_k: _Gate())
+    emit_initiate_candidate(
+        tmp_path, kind="message", source="dream", source_id="d1", semantic_context=SemanticContext(), now=NOW + timedelta(days=365)
+    )
+    run_initiate_review_tick(tmp_path, provider=FakeProvider(), voice_template="", now=NOW)
+    assert len(asked) == 1 and "ts: 0 min ago" in asked[0]
+
+
+def test_the_growth_check_reads_no_more_days_than_there_are(tmp_path: Path) -> None:
+    arc = SimpleNamespace(name="old_arc", trigger={}, description="d", prompt_template="p")
+    append_removed_arc(tmp_path, arc=arc, removed_at=NOW + timedelta(days=365), removed_by="user_edit", reasoning=None)
+    with closing(MemoryStore(tmp_path / "memories.db")) as store:
+        corpus = _build_corpus(
+            store=store, persona_dir=tmp_path, persona_name="Canary", persona_pronouns=None, current_arcs=[],
+            removed_arc_names={"old_arc"}, emotion_vocabulary=[], now=NOW, look_back_days=30,
+        )
+    assert [removed["days_remaining_in_graveyard"] for removed in corpus["recently_removed_arcs"]] == [15]
