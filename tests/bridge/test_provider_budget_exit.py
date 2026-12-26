@@ -20,11 +20,15 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
-from brain.bridge.provider import _BUDGET_EXCEEDED_MSG, ProviderError
+from brain.bridge.provider import _BUDGET_EXCEEDED_MSG, ClaudeCliProvider, ProviderError
+from brain.bridge.server import build_app
+from brain.ingest.buffer import read_session
 from tests.bridge.test_provider_builtin_tool_audit import (
     _AUTH_TEXT,
     _blocking,
+    _fake_popen,
     _lines,
     _mcp_row_during_run,
     _persona,
@@ -77,6 +81,39 @@ def test_text_branch_over_budget_exit_1_returns_the_graceful_reply(tmp_path):
     assert [(r["name"], r["origin"], r["outcome"], r["error"]) for r in rows] == [
         ("WebSearch", "cli_builtin", "error", "no result before the stream ended")
     ]
+
+
+def _piece(text: str) -> dict:
+    return {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}}
+
+
+@pytest.mark.parametrize(
+    ("pieces", "reply"),
+    [
+        (["Let me ", "look. "], f"Let me look. \n\n{_BUDGET_EXCEEDED_MSG}"),
+        pytest.param(
+            [], _BUDGET_EXCEEDED_MSG, marks=pytest.mark.no_base_failure(reason="the note alone was right before; it must not come twice")
+        ),
+    ],
+    ids=["after some text", "before any text"],
+)
+def test_a_streamed_turn_stopped_at_its_limit_shows_and_stores_the_note_once(persona_dir, monkeypatch, pieces, reply):
+    """#1040: the note was only in the final text, which is not used once a piece was sent."""
+    import brain.bridge.provider as provider_module
+
+    monkeypatch.setenv("NELL_STREAM_CHUNK_DELAY_MS", "0")
+    monkeypatch.setattr(provider_module, "get_provider", lambda _n, **_k: ClaudeCliProvider(probe_model="haiku"))
+    frames = [*map(_piece, pieces), _result_frame()]
+    with TestClient(build_app(persona_dir=persona_dir, client_origin="tests")) as c:
+        sid = c.post("/session/new", json={"client": "tests"}).json()["session_id"]
+        monkeypatch.setattr(provider_module.subprocess, "Popen", lambda *_a, **_k: _fake_popen(iter(_lines(frames)), 1))
+        shown = ""
+        with c.websocket_connect(f"/stream/{sid}") as ws:
+            ws.send_json({"message": "hi"})
+            while (frame := ws.receive_json())["type"] != "done":
+                shown += frame.get("text", "")
+    assert shown == reply
+    assert [t["text"] for t in read_session(persona_dir, sid) if t["speaker"] == "assistant"] == [reply]
 
 
 def _usage_rows(persona_dir: Path) -> list[dict]:

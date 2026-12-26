@@ -1678,7 +1678,10 @@ class ClaudeCliProvider(LLMProvider):
                         # Over-budget catastrophe backstop: the CLI hit --max-budget-usd.
                         # Flush any partial text already streamed + append the cut-off note.
                         if _is_over_budget_frame(obj):
-                            partial = "".join(delta_chunks).strip() or result_text.strip()
+                            said = "".join(delta_chunks).strip()
+                            if said:  # the final text is not used once text was streamed, so the note is a piece too (#1040)
+                                yield TextDelta(text=f"\n\n{_BUDGET_EXCEEDED_MSG}")
+                            partial = said or result_text.strip()
                             cutoff = (
                                 f"{partial}\n\n{_BUDGET_EXCEEDED_MSG}"
                                 if partial

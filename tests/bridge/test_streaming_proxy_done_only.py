@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from brain.bridge.chat import ChatMessage, StreamDone
+from brain.bridge.chat import ChatMessage, StreamDone, TextDelta
 from brain.bridge.server import _end_chunk_stream, _StreamingProxy
 
 
@@ -110,8 +110,6 @@ class _FakeProgressiveProvider:
         tools: list[dict[str, Any]] | None = None,
         options: dict[str, Any] | None = None,
     ):
-        from brain.bridge.chat import TextDelta
-
         for word in ["hello", " ", "world"]:
             yield TextDelta(text=word)
         # StreamDone with content matching the deltas — should NOT
@@ -129,3 +127,18 @@ def test_streaming_proxy_does_not_double_queue_when_deltas_arrived() -> None:
         "NOT be queued a second time — that would render the reply twice."
     )
     assert resp.content == "hello world"
+
+
+class _FakeEmptyPiecesProvider(_FakeDoneOnlyProvider):
+    """The pieces hold no text; only the final text does."""
+
+    def chat_stream(self, messages, *, tools=None, options=None):
+        yield TextDelta(text="")
+        yield TextDelta(text="\n")
+        yield StreamDone(content="hello world", metadata={})
+
+
+def test_pieces_without_text_do_not_hide_the_final_text() -> None:
+    resp, chunks = asyncio.run(_drive_proxy(_FakeEmptyPiecesProvider()))
+    assert "".join(chunks).strip() == "hello world"
+    assert resp.content == "".join(chunks)
