@@ -1064,6 +1064,7 @@ def test_s179_a_reranking_turn_and_the_recording_of_its_cost_touch_no_verdict(
     reranker_mod._record_rerank_cost(_MODEL, _STORE, 3 * _X5, 3.0, 1e6)
 
 
+@pytest.mark.reads_source(reason="walks reranker.py's AST for the callers of the verdict helpers")
 def test_s179_only_the_lull_job_entry_points_touch_the_verdict() -> None:
     """A2g: nothing on the reply path (`rerank_for_recall` and the callers of the rerank) writes
     or deletes a verdict: the verdict helpers are called only from the due check and the job."""

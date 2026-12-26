@@ -323,6 +323,7 @@ def test_n5_the_matcher_calls_the_shared_rules_through_its_namespace(monkeypatch
     assert kn.match_known_names("i will", _known("will")) == ["will"]
 
 
+@pytest.mark.reads_source(reason="walks the AST of all of brain/ for private copies of the name rules")
 def test_n5_no_private_copy_of_the_shared_rules() -> None:
     shared = {"is_stopword_name", "stopword_name_occurrence_ok", "followed_by_apostrophe_t",
               "contraction_stems"}

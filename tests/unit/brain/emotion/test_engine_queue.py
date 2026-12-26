@@ -905,6 +905,7 @@ _RAW_FILE_ATTRS = frozenset(
 )
 
 
+@pytest.mark.reads_source(reason="walks engine_files.py's AST and counts its locked_within calls")
 def test_engine_files_makes_no_raw_file_call_and_takes_the_lock_in_one_place() -> None:
     tree = ast.parse(Path(engine_files.__file__).read_text(encoding="utf-8"))
     raw: list[str] = []
