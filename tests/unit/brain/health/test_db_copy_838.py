@@ -279,15 +279,17 @@ def test_the_older_copy_never_takes_the_room_of_the_current_one(persona, monkeyp
 
 
 @pytest.mark.parametrize(
-    "case, free, gone",  # ``free`` in databases' sizes; ``gone``: by place in ``names``
+    "case, gone, renewed",  # by place in ``names``: ``gone``, no older copy afterwards
     [
-        ("gives-way", 0.2, [0, 1]),
-        ("too-tight", 0.05, []),  # removing it would not leave the little more a copy takes
-        ("room-found", 3, []),  # the copy fails all the same
-        ("bad-current-copy", 0.2, [2]),
+        ("exactly-the-room", [], [0, 1, 2]),
+        ("one-byte-short", [0, 1], [0, 1, 2]),
+        ("out-of-reach", [], []),  # one byte short even without the older copies
+        ("room-found", [], []),  # the copy fails all the same
+        ("bad-current-copy", [2], [2]),
+        ("no-older-taken", [0, 1], [0, 1, 2]),  # it would leave the next current copy one byte short
     ],
 )
-def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_one(persona, monkeypatch, case, free, gone):
+def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_one(persona, monkeypatch, case, gone, renewed):
     names, unit, real = ["memories.db", "hebbian.db", "known_names.db"], 1_000_000, db_copy.copy_database
     for name, table in zip(names, ["memories", "hebbian_edges", "other"], strict=True):
         _make(persona / name, "x" * unit)
@@ -300,19 +302,34 @@ def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_on
     if case == "bad-current-copy":
         _bak(persona, "hebbian.db").write_bytes(b"not a database " * 400)
     used = lambda: sum(p.stat().st_size for p in persona.rglob("*") if p.is_file())  # noqa: E731
-    capacity = used() + int(free * unit)  # an emulated disk
+    size_of = lambda paths: sum(p.stat().st_size for p in paths)  # noqa: E731
+    live, copies = [persona / n for n in names[:2]], [_bak(persona, n) for n in names[:2]]
+    olders = size_of(_older(persona, n) for n in names[:2])
+    need = size_of([*live, persona / RECORD]) + 2 * 4096  # one page of each, for the copy's journal
+    opened = 2 * 32768  # the ``-shm`` that opening each database of the pair makes
+    if case == "no-older-taken":
+        for name in names[:2]:
+            _older(persona, name).unlink()
+    lone = size_of([persona / names[2]]) + 4096  # what ``known_names.db`` needs, its own ``-shm`` made by its open
+    short = {"one-byte-short": -1, "out-of-reach": -olders - 1, "room-found": 2 * unit, "bad-current-copy": lone - 1 + 32768 - need}
+    short["no-older-taken"] = size_of(copies) - 1  # the older copy is written from the current one
+    capacity = used() + need + opened + short.get(case, 0)  # an emulated disk
     if case == "room-found":  # what a killed run left is not room that is taken
         (persona / "memories.db.bak1.tmp").write_bytes(b"x" * int(2.5 * unit))
     real_connect = sqlite3.connect
 
     def copy_if_it_fits(source, dest, stop):
-        size = Path(source.execute("PRAGMA database_list").fetchone()[2]).stat().st_size
-        if case == "room-found" or size > capacity - used():
+        database = Path(source.execute("PRAGMA database_list").fetchone()[2])
+        unit_named = "known_names.db" if database.name == "known_names.db" else "memories.db and hebbian.db"
+        assert not [r for r in _rows(persona) if f"older copy of {unit_named}" in r["detail"]]  # no row before the copy
+        if case == "room-found" or database.stat().st_size > capacity - used():
             raise OSError(errno.ENOSPC, "disk is full")
         real(source, dest, stop)
 
-    def connect(database, *args, **kwargs):  # with no room, a current copy opens only as immutable
-        if str(database).split("?")[0].endswith(".bak1") and "immutable=1" not in str(database):
+    def connect(database, *args, **kwargs):  # with no room, a copy or a finished temporary opens only as immutable
+        name = str(database)
+        there = name.startswith("file:") or Path(name).exists()  # the copy's own new file is not there yet
+        if there and name.split("?")[0].endswith((".bak1", ".tmp")) and "immutable=1" not in name:
             raise sqlite3.OperationalError("disk I/O error")
         return real_connect(database, *args, **kwargs)
 
@@ -324,10 +341,10 @@ def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_on
 
     monkeypatch.undo()
     assert [_older(persona, name).exists() for name in names] == [place not in gone for place in range(3)]
-    renewed = {"gives-way": names, "bad-current-copy": names[2:]}.get(case, [])
-    assert [name for name in names if _bak(persona, name).read_bytes().count(b"new")] == renewed
+    assert [place for place, name in enumerate(names) if _bak(persona, name).read_bytes().count(b"new")] == renewed
     told = [r["detail"] for r in _rows(persona) if "removed to make room" in r["detail"]]
-    assert len(told) == bool(gone) and (case != "gives-way" or "memories.db and hebbian.db" in told[0])
+    assert len(told) == (case in ("one-byte-short", "bad-current-copy"))
+    assert case != "one-byte-short" or "memories.db and hebbian.db" in told[0]
 
 
 @pytest.mark.parametrize("how", ["check", "backup"])
@@ -338,10 +355,10 @@ def test_a_failed_copy_keeps_the_old_copy_and_is_reported(persona, monkeypatch, 
     if how == "check":
         real = db_copy.check_database_file
 
-        def check(path, *, caller):
+        def check(path, **options):
             if Path(path).name == f"{Path(bad).name}.bak1.tmp":
                 raise BrainIntegrityError(str(path), "row 1 missing from index")
-            real(path, caller=caller)
+            real(path, **options)
 
         monkeypatch.setattr(db_copy, "check_database_file", check)
     else:
@@ -389,9 +406,9 @@ def test_the_copies_are_checked_after_the_window_so_a_commit_during_the_check_di
     _copied_once(persona)
     real = db_copy.check_database_file
 
-    def commit_then_check(path, *, caller):
+    def commit_then_check(path, **options):
         _commit(persona / "memories.db", "during the check")
-        real(path, caller=caller)
+        real(path, **options)
 
     monkeypatch.setattr(db_copy, "check_database_file", commit_then_check)
     assert db_copy.copy_databases(persona) is True
@@ -803,7 +820,7 @@ def test_nothing_is_cleared_unless_the_whole_pair_is_published(persona, monkeypa
     stems = ["memories", "hebbian"]
     if how == "check":
 
-        def check(path, *, caller):
+        def check(path, **options):
             raise BrainIntegrityError(str(path), "row 1 missing from index")
 
         monkeypatch.setattr(db_copy, "check_database_file", check)

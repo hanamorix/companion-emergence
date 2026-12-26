@@ -58,9 +58,15 @@ Accepted edges (#838 step 20, P4):
   process is killed between them, the older pair is of two moments until it is next due.
 - [B99] the room a copy needs counts the ``-wal``, so the older copy can go when the copy would just have fitted, and it is
   gone even when the copy then fails.
-- [#838 step 88] an older copy stays when its removal would leave less than ``dev_constants.DB_COPY_SPARE_BYTES`` over, and
-  so does the current copy as it is. A disk with room for database and ``-wal`` but not for the little more a copy takes
-  removes nothing, and the copy fails and is reported.
+- [B101] what a copy needs beside database and ``-wal`` (:func:`_copy_need`) is derived from measures on a small memory disk
+  and was not itself measured: a file system that takes more than these pages could still end with the older copy removed and
+  the new one failed. The current copy and the database are not touched, the failure is reported, and the next run with room
+  renews.
+- [B101] the look follows the first read of the live databases: where no connection holds them and the disk has no room for
+  their ``-shm``, that read fails first, so nothing is removed or renewed; the failure is reported.
+- [B101] the row of a removal is written after the copy was tried: a process killed during the copy leaves none.
+- [B101] an older copy can be taken and removed in one run where the first read then makes a ``-shm`` that was not on the disk
+  when it was taken; the next run sees it.
 """
 
 from __future__ import annotations
@@ -166,11 +172,9 @@ def copy_databases(
                 _check_memories_index(pair[0])
             if present == pair:
                 if _take_older(persona_dir, pair, stopping, databases):
-                    _make_room(persona_dir, pair)
                     pair_kept = _copy_pair(persona_dir, pair, stopping, stop_clearing)
             else:
                 for db in present:
-                    _make_room(persona_dir, [db])
                     _copy_one(persona_dir, db, stopping)
     for db in databases:
         if db in handled:
@@ -180,7 +184,6 @@ def copy_databases(
         try:
             with retire_guard(persona_dir, db):
                 if _look(persona_dir, db) is DatabaseFile.PRESENT and _take_older(persona_dir, [db], stopping, databases):
-                    _make_room(persona_dir, [db])
                     _copy_one(persona_dir, db, stopping)
         except OSError as exc:  # the guard's lock file
             _report(persona_dir, db, exc)
@@ -262,9 +265,12 @@ def _temp(copy: Path) -> Path:
 def _accept_copy(copy: Path, db: Path) -> None:
     """The one place a finished copy of ``db`` is accepted as its next ``.bak1`` or ``.bak2``: it raises when the copy must not
     replace the old one. That is the integrity check, which reads the whole copy (spec 8.3), and a copy with no table: ``db`` had bytes when
-    the job looked at it, so it was emptied since. A database still being created waits for the next run."""
-    check_database_file(copy, caller=f"database copy of {db.name}")
-    with closing(open_copy_source(copy)) as conn:
+    the job looked at it, so it was emptied since. A database still being created waits for the next run.
+
+    Both reads are read-only and immutable, so that no side file appears beside the copy (#838 B101): the temporary copy is the
+    job's own and nothing else writes it."""
+    check_database_file(copy, caller=f"database copy of {db.name}", read_only=True, uri_options="&immutable=1")
+    with closing(open_copy_source(copy, "&immutable=1")) as conn:
         if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
             raise BrainIntegrityError(str(db), "the copy holds no tables; the database was emptied while it was copied")
 
@@ -291,29 +297,49 @@ def _bytes(paths: Iterable[Path]) -> int:
     return sum(there.size for path in paths if (there := stat_path(path)) is not None)
 
 
-def _live_size(databases: list[Path]) -> int:
-    """What a new copy of ``databases`` needs: each database and its ``-wal``."""
-    return _bytes(p for db in databases for p in (db, db.with_name(db.name + "-wal")))
+def _page_size(db: Path) -> int:
+    """The page size of ``db``, read from its current copy, which has the same one, with no side file; 0 with no copy that can
+    be read (no older copy is removed beside such a one)."""
+    try:
+        with closing(open_copy_source(database_copy_path(db), "&immutable=1")) as conn:
+            return conn.execute("PRAGMA page_size").fetchone()[0]
+    except sqlite3.Error:
+        return 0
 
 
-def _make_room(persona_dir: Path, databases: list[Path]) -> None:
-    """Before the current copy of ``databases`` (one database, or the pair): remove their older copies when the disk has no
-    room for the new one, removing them makes it, and every current copy of them is one a restore could go back to (build
-    answer B99). The look decides, whatever the copy then does."""
+def _copy_need(databases: list[Path]) -> int:
+    """The room a new copy of ``databases`` (one database, or the pair) needs: each database and its ``-wal`` (build answer
+    B99), and what the copy writes besides (B101): one page of each, for the temporary copy's journal, and for the pair the pair
+    record."""
+    record = [databases[0].parent / dev_constants.DB_PAIR_RECORD_FILENAME] if len(databases) > 1 else []
+    live = [p for db in databases for p in (db, db.with_name(db.name + "-wal"))]
+    return _bytes(live + record) + sum(map(_page_size, databases))
+
+
+def _make_room(persona_dir: Path, databases: list[Path]) -> bool:
+    """Before the current copy of ``databases`` (one database, or the pair), whose live files are open and have been read, so
+    that their ``-shm`` is counted as used: remove their older copies when the disk has no room for the new one, removing them
+    makes it, and every current copy of them is one a restore could go back to (build answers B99, B101). The look decides,
+    whatever the copy then does. True when they were removed: the caller then calls :func:`_report_removed` once the copy was
+    tried, so that the row takes none of the freed room."""
     olders = [database_older_copy_path(db) for db in databases]
     try:
-        need, free = _live_size(databases), shutil.disk_usage(persona_dir).free
-        # a copy takes a little more than its database: without it the older copy would go and the new one still fail
-        if free < need and need + dev_constants.DB_COPY_SPARE_BYTES <= free + _bytes(olders):
-            names = [relative_to_persona(persona_dir, db).as_posix() for db in databases]
-            if _database_copies_ok(persona_dir, names):
+        need, free = _copy_need(databases), shutil.disk_usage(persona_dir).free
+        if free < need <= free + _bytes(olders):
+            if _database_copies_ok(persona_dir, [relative_to_persona(persona_dir, db).as_posix() for db in databases]):
                 for older in olders:
                     delete_file(older)  # if the pair's second cannot be removed, the row is that failure's alone
-                no_room = OSError(errno.ENOSPC, "not enough free space for the current copy", str(persona_dir))
-                note = f"the older copy of {' and '.join(names)} was removed to make room for the new current copy"  # wording: owner, end of build
-                _report(persona_dir, databases[0], no_room, note=note, look_again=False)
+                return True
     except OSError as exc:
         _report(persona_dir, databases[0], exc)
+    return False
+
+
+def _report_removed(persona_dir: Path, databases: list[Path]) -> None:
+    names = " and ".join(relative_to_persona(persona_dir, db).as_posix() for db in databases)
+    no_room = OSError(errno.ENOSPC, "not enough free space for the current copy", str(persona_dir))
+    note = f"the older copy of {names} was removed to make room for the new current copy"  # wording: owner, end of build
+    _report(persona_dir, databases[0], no_room, note=note, look_again=False)
 
 
 def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[], bool], every: list[Path]) -> bool:
@@ -332,7 +358,7 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
         # What a current copy will hold is its database and the -wal; a long -wal overstates it, which leaves out the older
         # copy rather than the current one.
         pair = [persona_dir / name for name in PAIR_DATABASES]
-        largest = max(map(_live_size, [pair, *([db] for db in every)]))
+        largest = max(map(_copy_need, [pair, *([db] for db in every)]))
         # the older copy is written from the current one, and its rename frees the one it replaces
         left = shutil.disk_usage(persona_dir).free - _bytes(map(database_copy_path, databases))
         if left + _bytes(map(database_older_copy_path, databases)) < largest:
@@ -358,9 +384,12 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
 
 def _copy_one(persona_dir: Path, db: Path, stopping: Callable[[], bool]) -> None:
     temp = _temp(database_copy_path(db))
+    removed = False
     try:
         remove_database_files(temp)
         with closing(open_copy_source(db)) as source:
+            source.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # makes the ``-shm`` the look counts
+            removed = _make_room(persona_dir, [db])
             copy_database(source, temp, stopping)
         _accept_copy(temp, db)
         _publish(temp, database_copy_path(db))
@@ -371,11 +400,14 @@ def _copy_one(persona_dir: Path, db: Path, stopping: Callable[[], bool]) -> None
         hand_over_a_refused_copy(db, exc)
     finally:
         remove_database_files(temp)
+        if removed:
+            _report_removed(persona_dir, [db])
 
 
-def record_entry(database: Path, copied_at: str) -> dict:
-    """One file's entry in the pair record (spec 8.3): when it was taken, its size and its change counter."""
-    return {"copied_at": copied_at, "size": stat_path(database).size, "counter": stored_counter(database)}
+def record_entry(database: Path, copied_at: str, uri_options: str = "") -> dict:
+    """One file's entry in the pair record (spec 8.3): when it was taken, its size and its change counter. ``uri_options``: as
+    `open_copy_source`'s."""
+    return {"copied_at": copied_at, "size": stat_path(database).size, "counter": stored_counter(database, uri_options)}
 
 
 def _data_version(conn: sqlite3.Connection) -> int:
@@ -388,6 +420,7 @@ def _copy_pair(
     """Copy the pair as one unit; False if it was discarded because a commit landed while it was being copied."""
     temps = [_temp(database_copy_path(db)) for db in pair]
     at = pair[0]  # the database a failure is reported for
+    removed = False
     try:
         for temp in temps:
             remove_database_files(temp)
@@ -396,6 +429,10 @@ def _copy_pair(
             at = pair[1]
             with closing(open_copy_source(pair[1])) as second:
                 sources = (first, second)
+                for db, source in zip(pair, sources, strict=True):
+                    at = db
+                    source.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # makes the ``-shm`` the look counts
+                removed = _make_room(persona_dir, pair)  # ahead of the window that a commit throws away
                 before, after = [], []
                 for db, source in zip(pair, sources, strict=True):
                     at = db
@@ -415,7 +452,7 @@ def _copy_pair(
         for at, temp in zip(pair, temps, strict=True):
             _accept_copy(temp, at)
         record_path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
-        record = {db.name: record_entry(temp, when) for db, temp, when in zip(pair, temps, copied_at, strict=True)}
+        record = {db.name: record_entry(temp, when, "&immutable=1") for db, temp, when in zip(pair, temps, copied_at, strict=True)}
         at = pair[0]
         write_json(record_path, {})  # no pair while the two publishes are under way: an empty record reads as none (8.3)
         for at, temp in zip(pair, temps, strict=True):
@@ -433,4 +470,6 @@ def _copy_pair(
     finally:
         for temp in temps:
             remove_database_files(temp)
+        if removed:
+            _report_removed(persona_dir, pair)
     return True
