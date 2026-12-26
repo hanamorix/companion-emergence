@@ -19,12 +19,19 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, write_jsonl
+from brain.health.json_io import (
+    Recovery,
+    append_jsonl,
+    iter_jsonl,
+    iter_jsonl_reversed,
+    write_jsonl,
+)
 from brain.health.log_rotation import year_archives
 from brain.initiate import presence_state
 from brain.initiate.d_call_schema import DCallRow
 from brain.initiate.schemas import AuditRow, StateName
 from brain.utils.file_lock import file_lock
+from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +144,31 @@ def awaits_answer(row: dict) -> bool:
         return sent.decision in _SEND_DECISIONS and "replied_explicit" not in states and "dismissed" not in states
     except (AttributeError, KeyError, TypeError):
         return False
+
+
+def waiting_messages(persona_dir: Path, *, now: datetime) -> list[dict[str, str]]:
+    """The messages she sent in the 24 hours before ``now`` that were neither answered nor closed, oldest first, with the
+    fields of their `initiate_delivered` event, for an app that has just started (#936). Voice edits have their own list."""
+    waiting = []
+    # Backwards, so it stops at the first row that is too old: the app asks often.
+    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl"):
+        at = lenient_utc(raw.get("ts"))
+        if at is None:
+            continue
+        if at < now - timedelta(hours=24):
+            break
+        if raw.get("kind") != "voice_edit_proposal" and awaits_answer(raw):
+            row = AuditRow.from_dict(raw)
+            shown = {
+                "audit_id": row.audit_id,
+                "body": row.tone_rendered,
+                "urgency": "notify" if row.decision == "send_notify" else "quiet",
+                "state": (row.delivery or {}).get("current_state") or "delivered",
+                "timestamp": row.ts,
+            }
+            if all(isinstance(value, str) for value in shown.values()):  # a damaged row is left out by itself
+                waiting.append(shown)
+    return waiting[::-1]
 
 
 def _reply_lag_seconds(send_ts_str: str, reply_at_str: str) -> float | None:

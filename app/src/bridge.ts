@@ -204,6 +204,9 @@ export interface PersonaState {
   /** The voice edits that were shown and not answered, oldest first (#925). The event that brings one comes once; these keep
    *  it through a reload. Optional so older bridge builds without the field degrade to none. */
   voice_edits_waiting?: VoiceEditWaiting[];
+  /** The messages she sent on her own in the last 24 hours that were neither answered nor closed, oldest first (#936). As
+   *  above: they keep the cards through a reload, and older bridge builds without the field degrade to none. */
+  messages_waiting?: MessageWaiting[];
   /** Gated background jobs and/or the heartbeat currently running in the
    *  bridge process (ram-spike-fix INC-11), ordered LONGEST-RUNNING FIRST
    *  by the bridge; [] when none are. Optional so older bridge builds
@@ -262,6 +265,15 @@ export interface BackgroundJob {
    *  server-side from `time.monotonic()`; not wall-clock, don't format it
    *  as a timestamp. */
   running_for_seconds: number;
+}
+
+/** One of `PersonaState.messages_waiting`: the fields its `initiate_delivered` event had, with the state it is in now. */
+export interface MessageWaiting {
+  audit_id: string;
+  body: string;
+  urgency: "notify" | "quiet";
+  state: string;
+  timestamp: string;
 }
 
 /** One of `PersonaState.voice_edits_waiting`: the fields its `initiate_delivered` event had. */
