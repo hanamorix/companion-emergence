@@ -317,7 +317,7 @@ def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_st
 
 
 def test_a_log_made_new_does_not_stand_for_the_changes_since_the_copy(persona, starts, _no_real_stop):
-    """FOUND-LATER row 22: the change made after the copy is in no log, and nothing shows it."""
+    """#838 B99 row 22: the change made after the copy is in no log, and nothing else shows it."""
     _copied_persona(persona)
     (persona / RECORD).unlink()
     shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)

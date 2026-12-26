@@ -232,6 +232,19 @@ def _no_store_method(*args, **kwargs):
     raise AssertionError("the replay is plain SQL")
 
 
+def test_a_new_log_beside_a_counter_that_can_be_read_is_replayed(persona, starts):
+    """#838 B99 row 22: the damaged file's counter says that nothing changed since the copy."""
+    _remember(persona, "old")
+    expected = _copy(persona)
+    shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+    MemoryStore(persona / "memories.db").close()  # an open makes the logs anew
+    HebbianMatrix(persona / "hebbian.db").close()
+    _zero_a_table_page(persona / "memories.db")
+    _write_note(persona)
+    _repair(persona)
+    _assert_replayed(persona, expected, starts)
+
+
 def _open(persona: Path, name: str) -> None:
     (MemoryStore if name == "memories.db" else HebbianMatrix)(persona / name).close()
 
