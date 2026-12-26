@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Literal
 
 from brain.health.json_io import Recovery, read_json, read_json_result, write_json
 from brain.utils.file_lock import file_lock
-from brain.utils.time import iso_utc, parse_iso_utc
+from brain.utils.time import iso_utc, parse_iso_utc, within_cooldown
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
@@ -261,10 +261,8 @@ class InterestSet:
                 continue
             if i.pull_score < pull_threshold:
                 continue
-            if i.last_researched_at is not None:
-                hours_since = (now - i.last_researched_at).total_seconds() / 3600.0
-                if hours_since < cooldown_hours:
-                    continue
+            if within_cooldown(i.last_researched_at, now, cooldown_hours):
+                continue
             out.append(i)
 
         def sort_key(i: Interest) -> tuple[float, float]:

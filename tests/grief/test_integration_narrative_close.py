@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 
 
@@ -73,10 +72,6 @@ def test_arc_close_writes_grief_breadcrumb_when_emotion_heavy(tmp_path: Path) ->
         def weight(self, a: str, b: str) -> float:
             return 0.0
 
-    class _StubEmbeddings:
-        def get(self, memory_id: str) -> np.ndarray | None:
-            return None
-
     run_pass(
         tmp_path,
         event_bus=_NullBus(),
@@ -85,7 +80,6 @@ def test_arc_close_writes_grief_breadcrumb_when_emotion_heavy(tmp_path: Path) ->
         salience_score=lambda memory, ctx: 0.5,
         is_exempt=lambda memory: False,
         hebbian=_StubHebbian(),
-        embeddings=_StubEmbeddings(),
         felt_time_state=_FakeFeltTime(),
     )
 
@@ -186,10 +180,6 @@ def test_arc_close_grieves_when_all_members_forgotten(tmp_path: Path) -> None:
         def weight(self, a: str, b: str) -> float:
             return 0.0
 
-    class _StubEmbeddings:
-        def get(self, memory_id: str) -> np.ndarray | None:
-            return None
-
     run_pass(
         tmp_path,
         event_bus=_NullBus(),
@@ -198,7 +188,6 @@ def test_arc_close_grieves_when_all_members_forgotten(tmp_path: Path) -> None:
         salience_score=lambda memory, ctx: 0.5,
         is_exempt=lambda memory: False,
         hebbian=_StubHebbian(),
-        embeddings=_StubEmbeddings(),
         felt_time_state=_FakeFeltTime(),
     )
 
