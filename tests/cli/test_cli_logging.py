@@ -264,7 +264,7 @@ def test_an_unreadable_private_row_is_one_line_on_the_terminal_and_its_text_is_i
     assert command.stderr == "WARNING: prompt assembly: recent journal failed; left out of this turn\n"
     for name in ("cli.log", "runtime-canary.log"):
         saved = (tmp_path / "logs" / name).read_text(encoding="utf-8")
-        assert "\nTraceback (most recent call last):\n" in saved and "store.py" in saved and "OperationalError" in saved
+        assert "\nTraceback (most recent call last):\n" in saved and "store.py" in saved and "DamagedTextError" in saved
         assert "secret line" not in saved
 
 
