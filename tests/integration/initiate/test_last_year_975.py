@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from brain.bridge.feed import build_outreach_entries, build_soul_entries
-from brain.health.json_io import append_jsonl, read_jsonl
+from brain.health.json_io import append_jsonl, read_jsonl, write_jsonl
 from brain.initiate.ambient import build_outbound_recall_block
 from brain.initiate.audit import read_recent_audit
 from brain.initiate.gates import check_send_allowed, count_recent_sends
@@ -120,6 +120,27 @@ def test_an_old_unclear_answer_does_not_hide_the_dismissals_after_it(tmp_path: P
     assert _compute_ignore_streak_bounded(tmp_path) == 6
     _log(tmp_path, _sent("reply", "replied_explicit", "2027-06-02T10:00:00+00:00"))
     assert _compute_ignore_streak_bounded(tmp_path) == 0
+
+
+def _held_back(year: int) -> list[dict[str, Any]]:
+    start = datetime(year, 6, 1, tzinfo=UTC)
+    return [_row(f"{year}-{i}", "hold", None, ts=(start + timedelta(minutes=i)).isoformat()) for i in range(3_100)]
+
+
+@pytest.mark.parametrize(("answer", "ignored"), [("replied_explicit", 1), ("acknowledged_unclear", 1), (None, 7)])
+def test_thousands_of_held_back_impulses_do_not_hide_what_was_ignored(tmp_path: Path, answer: str | None, ignored: int) -> None:
+    """#1026: the same count before the rotation, after it, and once the new year has as many again."""
+    rows = [_sent(f"d{d}", "dismissed", f"2026-01-0{d}T10:00:00+00:00") for d in range(1, 8)]
+    if answer:
+        rows.insert(6, _sent("answer", answer, "2026-01-06T12:00:00+00:00"))
+    log = tmp_path / "initiate_audit.jsonl"
+    write_jsonl(log, rows + _held_back(2026))
+    counts = [_compute_ignore_streak_bounded(tmp_path)]
+    _rotate(tmp_path)
+    counts.append(_compute_ignore_streak_bounded(tmp_path))
+    write_jsonl(log, read_jsonl(log) + _held_back(2027))
+    counts.append(_compute_ignore_streak_bounded(tmp_path))
+    assert counts == [ignored] * 3
 
 
 @pytest.mark.no_base_failure(reason="the old code reads no archive, so it cannot count a row twice; this guards the new reading")

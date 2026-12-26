@@ -548,10 +548,19 @@ def test_c20a_widen_on_no_resolution_finds_it_and_matches_oracle(
         seen_ns.append(n)
         return real_window(persona_dir, n)
 
+    widened: list[dict] = []
+    real_reversed = up.iter_jsonl_reversed
+
+    def spy_reversed(path):
+        for row in real_reversed(path):
+            widened.append(row)
+            yield row
+
     monkeypatch.setattr(up, "_read_ignore_streak_window", spy)
+    monkeypatch.setattr(up, "iter_jsonl_reversed", spy_reversed)
     bounded = _compute_ignore_streak_bounded(tmp_path, window_n=5, window_n_max=30)
     assert bounded == oracle
-    assert seen_ns == [5, 30]  # primary window, then the widened read
+    assert (seen_ns, len(widened)) == ([5], 30)  # primary window, then the widened read
 
 
 def test_c20b_saturation_within_window_n_max_logs_and_returns_sane_value(
