@@ -83,37 +83,44 @@ def test_text_branch_over_budget_exit_1_returns_the_graceful_reply(tmp_path):
     ]
 
 
+_SAID = {"type": "assistant", "message": {"content": [{"type": "text", "text": "hello"}]}}
+
+
 def _piece(text: str) -> dict:
     return {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}}
 
 
 @pytest.mark.parametrize(
-    ("pieces", "reply"),
+    ("frames", "reply"),
     [
-        (["Let me ", "look. "], f"Let me look. \n\n{_BUDGET_EXCEEDED_MSG}"),
+        ([_piece("Let me "), _piece("look. "), _result_frame()], f"Let me look. \n\n{_BUDGET_EXCEEDED_MSG}"),
+        ([_piece("\n"), {**_result_frame(), "result": "part"}], f"\npart\n\n{_BUDGET_EXCEEDED_MSG}"),
+        ([_piece("\n"), _SAID, {"type": "result", "result": ""}], "\nhello"),
+        ([_piece("\n"), _SAID], "\nhello"),
         pytest.param(
-            [], _BUDGET_EXCEEDED_MSG, marks=pytest.mark.no_base_failure(reason="the note alone was right before; it must not come twice")
+            [_result_frame()],
+            _BUDGET_EXCEEDED_MSG,
+            marks=pytest.mark.no_base_failure(reason="the note alone was right before; it must not come twice"),
         ),
     ],
-    ids=["after some text", "before any text"],
+    ids=["limit after some text", "limit after a line break", "line break, empty result", "line break, no result", "limit before any text"],
 )
-def test_a_streamed_turn_stopped_at_its_limit_shows_and_stores_the_note_once(persona_dir, monkeypatch, pieces, reply):
-    """#1040: the note was only in the final text, which is not used once a piece was sent."""
+def test_a_streamed_reply_shows_and_stores_what_only_its_last_frames_hold(persona_dir, monkeypatch, frames, reply):
+    """#1040: the final text, with the note about the limit, was not used once any piece was sent."""
     import brain.bridge.provider as provider_module
 
     monkeypatch.setenv("NELL_STREAM_CHUNK_DELAY_MS", "0")
     monkeypatch.setattr(provider_module, "get_provider", lambda _n, **_k: ClaudeCliProvider(probe_model="haiku"))
-    frames = [*map(_piece, pieces), _result_frame()]
     with TestClient(build_app(persona_dir=persona_dir, client_origin="tests")) as c:
         sid = c.post("/session/new", json={"client": "tests"}).json()["session_id"]
-        monkeypatch.setattr(provider_module.subprocess, "Popen", lambda *_a, **_k: _fake_popen(iter(_lines(frames)), 1))
+        monkeypatch.setattr(provider_module.subprocess, "Popen", lambda *_a, **_k: _fake_popen(iter(_lines(frames))))
         shown = ""
         with c.websocket_connect(f"/stream/{sid}") as ws:
             ws.send_json({"message": "hi"})
             while (frame := ws.receive_json())["type"] != "done":
                 shown += frame.get("text", "")
     assert shown == reply
-    assert [t["text"] for t in read_session(persona_dir, sid) if t["speaker"] == "assistant"] == [reply]
+    assert [t["text"] for t in read_session(persona_dir, sid) if t["speaker"] == "assistant"] == [reply.strip()]
 
 
 def _usage_rows(persona_dir: Path) -> list[dict]:

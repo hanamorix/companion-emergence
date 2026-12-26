@@ -1701,7 +1701,7 @@ class ClaudeCliProvider(LLMProvider):
                                 # the EOF branch does, instead of a blank reply.
                                 content = (
                                     result_text
-                                    or "".join(delta_chunks)
+                                    or "".join(delta_chunks).strip()  # a line break alone is no reply (#1040)
                                     or (assistant_snapshot or "")
                                 )
                                 yield StreamDone(content=content, metadata=metadata)
@@ -1736,7 +1736,8 @@ class ClaudeCliProvider(LLMProvider):
                             detail=f"exit {rc}: {stderr_text[:200]}",
                         )
                     else:
-                        content = "".join(delta_chunks) or (assistant_snapshot or "")
+                        # Pieces without visible text strip to "", so the assistant frame's text is used (#1040).
+                        content = "".join(delta_chunks).strip() or (assistant_snapshot or "")
                         yield StreamDone(content=content, metadata={})
 
             except GeneratorExit:
