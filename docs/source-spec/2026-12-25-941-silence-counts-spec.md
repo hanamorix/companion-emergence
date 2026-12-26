@@ -46,5 +46,6 @@ Both texts were approved by the owner on 2026-12-25.
 - A card on a visible window that nobody is looking at counts as seen.
 - Whether a chat line was about her message isn't judged. Within the hour it is unclear whatever it says; later it is silence whatever it says.
 - An archive folder that can't be listed looks empty, so a chat line in it is missed.
+- The yearly rotation archives answered messages, and the count reads the archives (#978). If the newest archive can't be read, older passed-over messages count again until the next answer, so she may wait up to 24 hours between notifications.
 - In the track record, a message counted as unclear stays unclear after a late reply (#999).
 - A reply in the few milliseconds between writing the state and writing the memory leaves the older memory text. The log and the count are right.

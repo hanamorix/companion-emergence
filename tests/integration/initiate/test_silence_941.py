@@ -193,8 +193,8 @@ def test_new_year_does_not_raise_the_count(tmp_path: Path) -> None:
     next_year = datetime(datetime.now(UTC).year + 1, 1, 1, 1, tzinfo=UTC)
     supervisor._run_log_rotation_tick(tmp_path, _Bus(), now=next_year)
 
-    live = (tmp_path / "initiate_audit.jsonl").read_text(encoding="utf-8")
-    assert "ia_answered" not in live and live.count("ia_") >= 7
+    live = {row["audit_id"] for row in json_io.read_jsonl(tmp_path / "initiate_audit.jsonl")}
+    assert live == {*(f"ia_{n}" for n in range(6)), "ia_last"}
     assert compute_user_presence(tmp_path).ignore_streak == 1
 
 
