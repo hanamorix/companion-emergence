@@ -373,8 +373,12 @@ def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held:
         return held.get(session_id) or next(iter(held.values()))
     try:
         read_archive_marker(persona_dir, session_id)
-    except OSError:  # json-io: ok -- #838 B72: the read reported it
-        return NotNow(_archive_marker_path(persona_dir, session_id).relative_to(persona_dir).as_posix())
+    except OSError as exc:  # json-io: ok -- #838 B72: the read reported it
+        marker = _archive_marker_path(persona_dir, session_id)
+        # lazy: those modules import this one
+        from brain.health.daily_copy import _reason
+
+        return NotNow(marker.relative_to(persona_dir).as_posix(), _reason(exc, marker))
     kept = keep_damaged_lines(persona_dir, _session_path(persona_dir, session_id), marker_held=marker_held, lock_held=lock_held)
     return NotNow(None) if kept is None else kept  # None: another holds the marker, or a damaged line arrived meanwhile
 

@@ -417,7 +417,7 @@ def add_back_offer(
     db = persona_dir / "memories.db"
     if note.get("older") in PAIR_DATABASES:
         state = "had lost saved changes"
-    elif database_file_state(db) is not DatabaseFile.PRESENT:
+    elif any(database_file_state(persona_dir / member) is not DatabaseFile.PRESENT for member in PAIR_DATABASES):
         state = "were missing or empty"
     else:
         state = "were damaged"

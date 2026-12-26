@@ -318,12 +318,14 @@ def _offer_new_key(persona_dir: Path, key_path: Path) -> None:
         else:
             made = local_display(iso_utc(datetime.fromtimestamp(copy.mtime_ns / 1e9, UTC)))
             backup = f"Its backup, from {made}, cannot be used."
-        state = "is damaged" if key_path in damaged else "is missing"
-        ending = "and cannot be repaired"
+        if key_path in damaged:
+            key_is = f"The key that pairs this kindled with others ({key_path}) is damaged and cannot be repaired."
+        else:
+            key_is = "The key that pairs this kindled with others is missing and cannot be repaired."
         folder = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
         kept = f" The damaged files are kept in {folder} for {days} days and then deleted." if damaged else ""
         why = (
-            f"The key that pairs this kindled with others ({key_path}) {state} {ending}. {backup} Make a new key? Everyone "
+            f"{key_is} {backup} Make a new key? Everyone "
             "paired with this kindled will have to pair again. Until there is a new key, this kindled cannot connect to "
             f"others. If you say no, the app will ask again the next time it starts.{kept}"
         )

@@ -483,7 +483,7 @@ def rebuild_zip(
         # where no hard link can be made.
         needed = 2 * (0 if found is None else found.size) + new_bytes({info.filename for info in infos})
         if shutil.disk_usage(zip_path.parent).free < needed:
-            raise OSError(errno.ENOSPC, f"no room to make {zip_path.name} new")
+            raise OSError(errno.ENOSPC, f"there is no room to make {zip_path.name} new")
         with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_BZIP2) as out:
 
             def put(name: str, data: bytes) -> None:

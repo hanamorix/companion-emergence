@@ -1484,10 +1484,6 @@ def _findings(
     words += [sentence for _, _, said, _ in ready for sentence in said]
     words += unfinished
     words += [paragraph for _, _, _, paragraphs in ready for paragraph in paragraphs]
-    words.append(
-        "The makers of the database software (SQLite) say recovered data cannot be fully trusted. Entries may be changed or "
-        "no longer fit together. Deleted entries may come back."
-    )
     if unreadable:
         words.append(damage_note.unreadable_words(unreadable))
     if in_the_way:
@@ -1495,6 +1491,10 @@ def _findings(
     if unreadable or in_the_way:
         words.append(damage_note.help_words(bool(in_the_way)))
         words.append("Even if you say yes, the app stays stopped until that is solved.")
+    words.append(
+        "The makers of the database software (SQLite) say recovered data cannot be fully trusted. Entries may be changed or "
+        "no longer fit together. Deleted entries may come back."
+    )
     if absent:
         words.append("Use what can be read in its place? The rest will be missing.")
     else:
