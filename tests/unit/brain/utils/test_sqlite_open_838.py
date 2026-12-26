@@ -239,7 +239,7 @@ def test_c1_a_sidecar_that_vanishes_is_skipped_and_the_rest_is_moved(persona, mo
     kept = sqlite_open.move_database_aside(db, persona, replacement_follows=False)
     assert kept is not None
     assert sorted(p.name for p in kept.parent.iterdir()) == sorted(f"known_names.db{s}" for s in files if s != "-wal")
-    assert [r["detail"] for r in _rows(persona)] == ["database set kept aside (3 file(s))"]
+    assert [r["detail"] for r in _rows(persona)] == ["files of this database were kept aside (3 files)"]
 
 
 def test_c1_a_failing_move_of_the_main_file_leaves_it_live_reports_once_and_never_raises(persona, monkeypatch, caplog):
@@ -350,7 +350,7 @@ def test_c2_one_row_per_set_names_the_live_file_and_the_kept_main_file(persona, 
     assert row["kind"] == "sqlite_integrity_fail" and row["action"] == "kept_aside"
     assert row["file"] == "known_names.db"  # never a -journal / -wal / -shm / .corrupt- name (B5 Q4)
     assert row["quarantine_path"] == kept.relative_to(persona).as_posix()
-    assert row["detail"] == "database set kept aside (4 file(s))"
+    assert row["detail"] == "files of this database were kept aside (4 files)"
     assert not [r for r in caplog.records if "illegal" in r.getMessage()]  # the pair is legal
 
 

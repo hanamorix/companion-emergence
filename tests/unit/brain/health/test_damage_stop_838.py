@@ -108,7 +108,7 @@ def test_no_database_opens_while_there_is_a_note(persona, _no_real_stop, name, o
     (persona / "kindled_link").mkdir()
     _write_note(persona)
     for _ in range(2):
-        with pytest.raises(BrainIntegrityError, match=r"repair pending \(memories\.db, hebbian\.db\)"):
+        with pytest.raises(BrainIntegrityError, match=r"the app has stopped: memories\.db, hebbian\.db"):
             opener(persona / name)
     assert not (persona / name).exists(), "nothing connected"
     assert _no_real_stop == [("spawn", persona, [])], "one spawn per process"
@@ -116,7 +116,7 @@ def test_no_database_opens_while_there_is_a_note(persona, _no_real_stop, name, o
 
 def test_a_note_that_cannot_be_read_counts_as_a_note(persona):
     _write_note(persona, "{ not json")
-    with pytest.raises(BrainIntegrityError, match="the note cannot be read"):
+    with pytest.raises(BrainIntegrityError, match="The app cannot tell which database it is"):
         _open(persona / "memories.db")
 
 
@@ -136,9 +136,9 @@ def unseen(persona, monkeypatch) -> Path:
 
 
 def _says_unseen(said: str, path: Path) -> None:
-    assert said.count(str(path)) == 1 and "Permission denied" in said and "start it again then" in said
+    assert said.count(str(path)) == 1 and "Permission denied" in said and "then try again" in said
     assert said.count(path.name) == 1, "no second, quoted copy of the path (its backslashes doubled on Windows)"
-    assert "damaged, repair" not in said and "repair pending" not in said
+    assert "so the app has stopped" not in said
 
 
 @pytest.mark.parametrize("check", [True, False], ids=["checked", "unchecked"])
@@ -404,7 +404,7 @@ def test_a_start_that_finds_a_note_starts_the_repair_and_nothing_else(persona, m
     assert cli.main(["supervisor", command, "--persona", "bob"]) == code
 
     assert [call[0] for call in _no_real_stop] == ["spawn"]
-    assert "repair pending (memories.db, hebbian.db)" in capsys.readouterr().err
+    assert "the app has stopped: memories.db, hebbian.db" in capsys.readouterr().err
     assert daemon.status_dict(persona)["repair_pending"] is True
 
 
@@ -444,7 +444,7 @@ def test_a_dry_run_under_a_note_writes_no_row_and_names_the_database(persona, _n
     except BrainIntegrityError as exc:
         said = str(exc)
 
-    assert "repair pending (memories.db, hebbian.db)" in said
+    assert "the app has stopped: memories.db, hebbian.db" in said
     assert _rows(persona) == []
 
 
@@ -692,7 +692,7 @@ def test_damage_outside_the_set_and_in_a_copy_stops_nothing(persona, _no_real_st
 def test_a_damaged_baseline_is_refused_and_stops_nothing(persona, _no_real_stop):
     path = persona / "memory_activation_baseline.db"
     _not_a_database(path)
-    with pytest.raises(BrainIntegrityError, match="put-back pending"):
+    with pytest.raises(BrainIntegrityError, match="replaces it while it is running"):
         _open(path)
     assert _note(persona) is None and _no_real_stop == []
 
@@ -710,7 +710,7 @@ def test_the_copy_jobs_finding(persona, _no_real_stop, name, noted):
 
     if noted is None:
         assert _note(persona) is None and _no_real_stop == []
-        with pytest.raises(BrainIntegrityError, match="put-back pending"):
+        with pytest.raises(BrainIntegrityError, match="replaces it while it is running"):
             _open(persona / name, check=False)
     else:
         assert _note(persona)["databases"] == noted

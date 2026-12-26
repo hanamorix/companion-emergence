@@ -155,7 +155,7 @@ def test_a_yes_repairs_the_file_keeps_the_damaged_one_and_tells(home, persona, l
     assert b'"a.n" = 7' in (home / _FILE).read_bytes()
     assert [p.read_bytes() for p in persona.glob(f"damaged_files/*/{_FILE}")] == [damaged]
     [told] = _info(persona)
-    assert ("the whole start-up copy" if cannot_be_read else "a.n is now 7 (from the start-up copy)") in told
+    assert ("the whole file was replaced by the last good copy" if cannot_be_read else "a.n is now 7 (from the last good copy)") in told
     assert "damaged_files" in told and f"{_FILE} until 2" in told
     assert _state(home) is None and imports and not list(persona.glob("question_request*"))
 
@@ -167,7 +167,7 @@ def test_a_yes_that_cannot_repair_counts_as_no_and_says_the_line(home, persona, 
     unreadable.run_unreadable_pass(persona, at_start=True)
     assert _state(home) == "no"
     [told] = _info(persona)
-    assert "could not repair it" in told and "line 1" in told and "by hand" in told
+    assert "could not repair your settings file" in told and "line 1" in told and "by hand" in told
     assert (home / _FILE).read_bytes() == _BAD
 
 
@@ -265,7 +265,7 @@ def test_a_file_of_which_nothing_reads_is_named_with_its_kept_copy_only(persona)
     path.write_bytes(b"\0\0\0")
     PersonaConfig.load(path, persona_dir=persona)
     [told] = _info(persona)
-    assert " is now " not in told and "not known" in told and "damaged_files" in told
+    assert " is now " not in told and "cannot tell which" in told and "damaged_files" in told
 
 
 def test_a_repair_of_the_kindleds_own_file_tells_nothing(persona):

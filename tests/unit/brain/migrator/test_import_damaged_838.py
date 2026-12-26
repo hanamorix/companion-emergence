@@ -72,7 +72,7 @@ def _names(report: dict) -> dict[str, str]:
 def _assert_stopped(home: Path, capsys, code: int, named: str) -> None:
     err = capsys.readouterr().err
     assert code == 1
-    assert named in err and "Nothing was installed." in err and "Traceback" not in err
+    assert named in err and "othing was installed." in err and "Traceback" not in err
     assert not (home / "personas" / "bob").exists()
     assert not (home / "personas" / "bob.new").exists()  # no half-built folder
 
@@ -151,12 +151,12 @@ def test_another_damaged_source_of_the_old_app_is_left_out_and_named(tmp_path, h
     report = _report(capsys)
     assert code == 0 and (home / "personas" / "bob" / "memories.db").is_file()
     assert list(_names(report)) == [Path(rel).name] and all(_names(report).values())
-    assert report["headline"].startswith("Import incomplete") and "builds the kindled anew" in report["advice"]
+    assert report["headline"].startswith("Import incomplete") and "starts from the beginning" in report["advice"]
     assert "run the same command again with --force" in report["advice"] and "kept as a backup" in report["advice"]
-    assert report["headline"].endswith("could not be used.")
+    assert report["headline"].endswith("could not be brought over.")
     text = (home / "personas" / "bob" / "migration-report.md").read_text()
-    assert "Left out because it could not be read or could not be used:" in text
-    assert text.startswith("Import incomplete") and Path(rel).name in text.split("Left out because")[1]
+    assert "Left out:" in text
+    assert text.startswith("Import incomplete") and Path(rel).name in text.split("Left out:")[1]
     assert text.rstrip().endswith(report["advice"])
     assert _snapshot(src) == before
 
@@ -191,7 +191,7 @@ def test_dropped_entries_and_skipped_lines_are_named_with_their_number(tmp_path,
     code = _migrate(data, "--json")
 
     report = _report(capsys)
-    counts = {name: reason.split()[0] for name, reason in _names(report).items()}
+    counts = {name: reason.split("used: ")[-1].split()[0] for name, reason in _names(report).items()}
     assert code == 0
     assert counts == {
         "memories_v2.json": "1",
@@ -281,8 +281,8 @@ def test_damaged_kit_memories_stop_the_import(tmp_path, home, capsys, name, cont
     ("content", "expected"),
     [
         (_BROKEN, "malformed"),
-        ({"crystallizations": [{"id": "c1"}, "x", {"id": "c2", "moment": "m", "resonance": float("inf")}]}, "2 entries"),
-        ({"crystallizations": {"a": 1}}, "1 "),
+        ({"crystallizations": [{"id": "c1"}, "x", {"id": "c2", "moment": "m", "resonance": float("inf")}]}, "entries that could not be used: 2 "),
+        ({"crystallizations": {"a": 1}}, "entries that could not be used: 1 "),
         (None, "io: [Errno"),
     ],
     ids=["damaged", "entries", "not-a-list", "unreadable"],

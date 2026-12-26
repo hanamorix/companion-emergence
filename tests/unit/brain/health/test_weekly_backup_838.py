@@ -546,7 +546,7 @@ def test_the_entry_of_a_folder_is_no_member(persona: Path) -> None:
     assert not folders & _readable(target).keys() and _readable(target)[SECOND] == members[SECOND]
     (row,) = [a["detail"] for a in _rows(persona) if a["action"] == "kept_aside"]
     assert f"lost from the backup: {FIRST};" in row, row
-    assert "entries that look like folders, not taken over: fold-s/, fold-d/, fold-b/" in row, row
+    assert "entries that look like folders were not taken over: fold-s/, fold-d/, fold-b/" in row, row
 
 
 def test_too_little_memory_damages_an_lzma_member_and_no_bzip2_one(persona: Path, monkeypatch) -> None:
@@ -766,8 +766,8 @@ NO_NAME = FIRST.replace("archived", "archivad")
 @pytest.mark.parametrize(
     ("list_name", "header_name", "list_broken", "kept_as", "said"),
     [
-        (OTHER, None, False, "own", [f"names it {OTHER} and the header {FIRST}, kept under neither, as {OTHER}."]),
-        (SECOND, None, False, "own", [f"names it {SECOND} and the header {FIRST}, kept under neither, as {SECOND}."]),
+        (OTHER, None, False, "own", [f"names it {OTHER} and the header names it {FIRST}; it is kept under neither, as {OTHER}."]),
+        (SECOND, None, False, "own", [f"names it {SECOND} and the header names it {FIRST}; it is kept under neither, as {SECOND}."]),
         (NO_NAME, None, False, FIRST, []),
         (None, OTHER, True, OTHER, [f"only the header gives: {OTHER}"]),
         (NO_NAME, NO_NAME.replace("archivad", "archivid"), False, None, [f"lost from the backup: {NO_NAME}"]),
@@ -816,7 +816,7 @@ def test_two_texts_that_claim_one_name_are_both_kept_under_names_of_their_own(pe
     expected = own | {BUFFER: members[BUFFER]} | added
     assert _members(persona, "conversations.zip") == expected
     (row,) = [a for a in _rows(persona) if a["action"] == "kept_aside"]
-    assert f"two claimed the name {FIRST}" in row["detail"] and all(name in row["detail"] for name in own), row["detail"]
+    assert f"more than one file claimed the name {FIRST}" in row["detail"] and all(name in row["detail"] for name in own), row["detail"]
     assert "only the header" not in row["detail"], row["detail"]
 
     (persona / FIRST).write_bytes(members[FIRST])

@@ -31,6 +31,10 @@ MOVED = rf._DAMAGED_BLOB_MOVED
 KEPT = rf._DAMAGED_BLOB_KEPT
 
 
+def _refused(text: str, blob: Path, **more: str) -> dict:
+    return {"error": text.format(kind="picture" if blob.parent.name == "images" else "file", path=blob, **more)}
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     monkeypatch.setattr(log_throttle, "_last", {})
@@ -149,7 +153,7 @@ def test_c4_a_damaged_stored_blob_is_refused_with_none_of_its_content_and_moved_
     assert damaged != good and len(damaged) == len(good)
     blob.write_bytes(damaged)
     out = _read(persona, blob)
-    assert out == {"error": MOVED}  # the whole answer: none of the file's own text came back
+    assert out == _refused(MOVED, blob)  # the whole answer: none of the file's own text came back
     assert not blob.exists() and _kept(persona) == {f"{folder}/{blob.name}": damaged}
     rows = _rows(persona)
     assert len(rows) == 1 and rows[0]["anomalies"][0]["action"] == "blob_moved_aside"
@@ -161,7 +165,7 @@ def test_c14_the_refusal_says_what_was_wrong_in_plain_words_with_no_dash():
     for text in (MOVED, KEPT):
         assert "no longer match its name" in text and "damaged" in text and "not shown" in text
         assert "—" not in text and "–" not in text and " - " not in text
-    assert "set aside" in MOVED and "could not be set aside" in KEPT
+    assert "was moved aside" in MOVED and "could not be moved aside" in KEPT
 
 
 def test_c4_a_good_non_utf8_stored_file_still_gets_the_binary_note(persona):
@@ -178,7 +182,7 @@ def test_c4_a_stored_image_the_setting_does_not_open_is_judged_in_the_text_branc
     blob = _image(persona, PNG + b"2")
     damaged = _flip(PNG + b"2", 500)
     blob.write_bytes(damaged)
-    assert _read(persona, blob) == {"error": MOVED}
+    assert _read(persona, blob) == _refused(MOVED, blob)
 
 
 def test_c4_a_read_error_while_the_rest_of_a_non_utf8_blob_is_read_is_a_read_failure_not_damage(persona, monkeypatch):
@@ -308,7 +312,8 @@ def test_c4_a_files_folder_that_is_a_symlink_out_of_the_persona_is_refused_when_
     assert file_store.stored_blob_sha(persona, blob) == blob.name  # recognised by identity...
     with caplog.at_level("WARNING"):
         out = _read(persona, persona / "files" / blob.name)
-    assert out == {"error": KEPT}  # ...refused, but the root decision (by spelling) does not hold it: left where it is
+    # ...refused, but the root decision (by spelling) does not hold it: left where it is
+    assert out == _refused(KEPT, blob, reason="it is not inside your own folder")
     assert blob.exists() and _rows(persona) == [] and _kept(persona) == {}
     assert any("left where it is" in r.getMessage() for r in caplog.records)
 
@@ -326,6 +331,6 @@ def test_c4_the_move_keeps_the_mode_of_the_damaged_blob(persona):
     blob = _file(persona, TEXT)
     blob.write_bytes(TEXT + b"x")
     blob.chmod(0o640)
-    assert _read(persona, blob) == {"error": MOVED}
+    assert _read(persona, blob) == _refused(MOVED, blob)
     kept = next((persona / dev_constants.DAMAGED_FILES_DIRNAME).rglob(blob.name))
     assert kept.stat().st_mode & 0o777 == 0o640

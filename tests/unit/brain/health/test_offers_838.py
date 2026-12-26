@@ -21,6 +21,7 @@ from brain.health.alarm import compute_pending_alarms
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery import engine as recovery
+from brain.utils.time import local_display
 from tests.unit.brain.bridge.test_db_repair_838 import (
     PAIR,
     Killed,
@@ -72,9 +73,9 @@ def _walk_reads(persona: Path, name: str) -> None:
 # (the file, its damaged bytes, whether it has a chain of damaged backups, what a yes writes (None: the file's default),
 # what the question says of it)
 _DAMAGED_TEXTS = [
-    pytest.param(b"my\x00\x00 voice\xff\xfe!", False, b"my!~~~! voice!~~~!!", "removes 4 bytes in 2 places", id="nul-and-bad-bytes"),
-    pytest.param(b"a\r\n\x80b\r\n", True, b"a\r\n!~~~!b\r\n", "removes 1 bytes in 1 places", id="damaged-backups-line-ends-kept"),
-    pytest.param(b"\x00\x00\x00", True, None, "nothing readable", id="only-nul"),
+    pytest.param(b"my\x00\x00 voice\xff\xfe!", False, b"my!~~~! voice!~~~!!", "4 bytes in 2 places would be removed", id="nul-and-bad-bytes"),
+    pytest.param(b"a\r\n\x80b\r\n", True, b"a\r\n!~~~!b\r\n", "1 bytes in 1 places would be removed", id="damaged-backups-line-ends-kept"),
+    pytest.param(b"\x00\x00\x00", True, None, "nothing in it can be read", id="only-nul"),
 ]
 
 
@@ -97,9 +98,10 @@ def test_a_damaged_voice_is_offered_and_changed_only_on_a_yes(persona, name, dam
 
     assert path.read_bytes() == damaged
     why = _files(persona)[name]["why"]
-    assert _files(persona)[name]["state"] == question_notice.ASK and why.startswith(name) and said in why
+    assert _files(persona)[name]["state"] == question_notice.ASK and str(path) in why and said in why
+    assert why.startswith("Bob's ")  # the kindled's name, from its folder
     assert ("starter voice" if name == "voice.md" else "an empty file") in why or written is not None
-    assert why.endswith("The damaged file is kept for 14 days.")
+    assert f"kept in {persona / 'damaged_files'} for 14 days" in why
     assert (name, "json_parse_error", "voice_offered") in _rows(persona)
     _press(persona, "voice", "no", name)
     _walk_reads(persona, name)
@@ -160,7 +162,7 @@ def test_a_yes_about_a_damaged_linked_voice_replaces_the_link_and_nothing_behind
     path.symlink_to(target)
 
     _walk_reads(persona, name)
-    assert "puts a plain file in the link's place" in _files(persona)[name]["why"]
+    assert "a plain file takes the place of the link" in _files(persona)[name]["why"]
     _press(persona, "voice", "no", name)
     assert path.is_symlink() and not _kept_voice(persona, name)
     unreadable.run_unreadable_pass(persona, at_start=True)
@@ -190,7 +192,7 @@ def test_a_voice_put_back_from_its_backup_is_told_with_the_time_and_the_kept_cop
 
     assert (persona / name).read_bytes() == b"mine" and _files(persona) == {}
     (why,) = _info(persona)
-    assert "2023-11-14T22:13:20" in why and str(persona / "damaged_files") in why and f"{name} until 2" in why
+    assert local_display("2023-11-14T22:13:20Z") in why and str(persona / "damaged_files") in why and f"{name} until 2" in why
 
 
 # ── the add-back ────────────────────────────────────────────────────────────
@@ -237,7 +239,7 @@ def test_the_offer_is_written_before_a_file_moves_and_a_kill_keeps_the_first_one
     after_name, after = _offer(persona)
     assert after_name == name and set(entry["folders"]) < set(after["folders"]), "one question, which takes the new folder"
     entry = after  # the words are written anew by an attempt that cannot replay
-    assert "The damaged file is kept until 2" in entry["why"] and entry["why"].endswith("this question goes with it.")
+    assert "Those files are kept at least until 2" in entry["why"] and entry["why"].endswith("the next time it starts.")
     assert (persona / name / "memories.db").exists()
     assert sum(row[2] == "add_back_offered" for row in _rows(persona)) == 1
 
@@ -392,7 +394,7 @@ def test_a_yes_adds_what_the_restored_database_lacks(persona, starts, _no_real_s
     assert _files(persona) == {}
     (why,) = _info(persona)
     assert why.startswith("3 memories were added back")
-    assert "part of what is kept until 2" in why  # the kept hebbian.db is the damaged one
+    assert "Some of what the app kept could not be read or added" in why  # the kept hebbian.db is the damaged one
     assert not (persona / "source-manifest.json").exists()
     assert sum(row[2] == "add_back_answered" for row in _rows(persona)) == 2
 
@@ -503,8 +505,11 @@ def test_an_add_back_from_a_damaged_or_deleted_kept_file(persona, kept, added):
     assert _contents(persona) == (added or [])
     (why,) = _info(persona)
     if added is None:  # nothing was read: the yes is not settled, and is asked again at the next start
-        assert "could not be done" in why and _files(persona)[name]["state"] == question_notice.NO
+        assert "could not be fully carried out" in why and _files(persona)[name]["state"] == question_notice.NO
     else:  # a value that no copy has is counted: a damaged time as left out (#838 B62), bad bytes as replaced (S233)
-        counted = {"a-time-that-does-not-read": "were left out: 1", "a-value-that-is-no-text": "was replaced: 1"}
+        counted = {
+            "a-time-that-does-not-read": "1 memories could be read but not added",
+            "a-value-that-is-no-text": "In 1 memories a damaged value was replaced",
+        }
         said = counted.get(kept, "could not be read")
         assert said in why and _files(persona) == {}

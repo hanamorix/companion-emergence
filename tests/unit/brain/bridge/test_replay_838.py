@@ -300,22 +300,22 @@ def test_an_older_database_put_back_by_hand_is_restored_over_and_the_row_says_so
     details = {r["file"]: r["detail"] for r in _rows(persona) if r["action"] == action}
     head = "the database was older than the app's own records of it; the older file is kept at "
     assert details[name].startswith(head)
-    assert "; restored from the copy of " in details[name]
-    assert (", with the changes logged after it" in details[name]) == log_kept
+    assert "; restored from the backup of " in details[name]
+    assert (", with the changes recorded after it" in details[name]) == log_kept
     kept = details[name].removeprefix(head).split(";")[0]
     assert (persona / kept).read_bytes() == older
-    assert details["hebbian.db" if name == "memories.db" else "memories.db"].startswith("restored from the copy of ")
+    assert details["hebbian.db" if name == "memories.db" else "memories.db"].startswith("restored from the backup of ")
     assert _state(persona) == expected
 
     (why,) = _info(persona, name)
     copied = json.loads((persona / RECORD).read_text(encoding="utf-8"))[name]["copied_at"]
     deleted_after = kept_until(Path(kept).parts[1])
     assert "older than the app's own records of it" in why
-    assert f"The copy made at {local_display(copied)} was put in its place" in why
-    assert ("with the changes logged after it" in why) == log_kept
-    assert ("could not be put back" in why) != log_kept
-    assert f"kept at {persona / kept} until {to_local(deleted_after).date().isoformat()}." in why
-    assert "quit the app" in why and "into an empty one" in why
+    assert f"replaced it with the hourly copy of {local_display(copied)}" in why
+    assert ("redid the changes saved since then" in why) == log_kept
+    assert ("could not be redone" in why) != log_kept
+    assert f"kept at {persona / kept} until {to_local(deleted_after).date().isoformat()}, then deleted." in why
+    assert "quit the app" in why and "into an empty one" not in why and "Make an empty folder" in why
     offers = [e["question"] for e in question_notice.read(persona)["files"].values()]
     assert offers == ([] if log_kept else [question_notice.ADD_BACK])
     # the day is the sweep's
@@ -430,7 +430,7 @@ def test_a_notice_without_the_kept_place_names_the_folder_and_no_day(persona, st
     _repair(persona)
 
     (why,) = _info(persona, "memories.db")
-    assert f"kept at {persona / dev_constants.DAMAGED_FILES_DIRNAME}. " in why
+    assert f"kept at {persona / dev_constants.DAMAGED_FILES_DIRNAME} for 14 days" in why
 
 
 @pytest.mark.parametrize("cause", ["another-finder-wrote-the-note", "the-notice-cannot-be-written"])
@@ -637,14 +637,17 @@ def test_what_no_record_holds_is_found_offered_and_brought_back(persona, starts,
     _repair(persona)
 
     assert memories.isdisjoint(_ids(persona)) and links.isdisjoint(_links(persona)), "the replay did not have them"
-    assert f"only the replaced file holds {len(memories)} memories and {len(links)} links" in _memory_rows_row(persona)
+    held = f"{len(memories)} {'memory' if len(memories) == 1 else 'memories'} and {len(links)} {'link' if len(links) == 1 else 'links'}"
+    assert f"only the replaced file holds {held}" in _memory_rows_row(persona)
     assert "cannot be told" not in _memory_rows_row(persona)
     ((name, entry),) = _offers(persona).items()
     assert entry["compared"] == "yes"
     before = set(_ids(persona))
     words = recovery.add_back(persona, name)
     assert set(_ids(persona)) - before == memories and links <= _links(persona)
-    assert words.startswith(f"{len(memories)} memories and {len(links)} links were added back")
+    for count, one, many in ((len(memories), "memory", "memories"), (len(links), "link between memories", "links between memories")):
+        assert (f"{count} {one if count == 1 else many}" in words) == bool(count)
+    assert "added back." in words
 
 
 def _with_an_older_memories_file(persona: Path, mids: dict) -> None:
@@ -749,7 +752,7 @@ def test_a_cut_write_ahead_log_is_not_counted_as_nothing(persona, starts, _no_re
     _repair(persona)
 
     assert "in the wal" in _ids(persona), "the replay has it"
-    assert "it cannot be told whether unrecorded changes are lost with it" in _memory_rows_row(persona)
+    assert "it cannot be told whether changes that were never recorded are lost" in _memory_rows_row(persona)
     assert not _offers(persona)
 
 
@@ -788,7 +791,7 @@ def test_a_comparison_that_tells_nothing_says_so_and_the_repair_ends(persona, st
 
     assert _note(persona) is None and len(starts) == 1 and _state(persona) == expected
     row = _memory_rows_row(persona)
-    assert "it cannot be told whether unrecorded changes are lost with it" in row and "replaced file holds" not in row
+    assert "it cannot be told whether changes that were never recorded are lost" in row and "replaced file holds" not in row
     assert not _offers(persona)
 
 
@@ -831,7 +834,7 @@ def test_an_old_memories_file_put_back_is_in_use_or_asked_about(persona, starts,
 
     note = _note(persona)
     if note is not None:  # asked: the salvage of what reads of the old file
-        assert "memories.db (1 memories)" in note["words"]
+        assert "This can still be read: 1 memories" in note["words"]
         return
     for name in _offers(persona):
         recovery.add_back(persona, name)
@@ -1197,7 +1200,7 @@ def test_a_replay_that_cannot_run_in_full_restores_the_copy_alone(persona, start
     assert _state(persona) == copies, "nothing of either log is in"
     assert "restored_without_replay" in _actions(persona)
     detail = [r["detail"] for r in _rows(persona) if r["action"] == "restored_without_replay"]
-    assert all("could not be replayed" in text for text in detail)
+    assert all("could not be redone" in text for text in detail)
     if spoil is not _a_file_where_the_log_folder_belongs:  # no log there: the app runs without recording until it is gone
         assert _kept(persona, f"change_log/{LOGS['memories.db']}.db"), "the log is made anew"
         _assert_usable(persona)

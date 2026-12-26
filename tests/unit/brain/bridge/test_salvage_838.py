@@ -208,10 +208,10 @@ def _stand_in(folder: Path, does: str) -> Path:
     [
         pytest.param("not-a-program", None, id="will-not-start"),
         pytest.param(sys.executable, None, id="exits-with-an-error"),
-        pytest.param("timeout", "it passed its time limit", id="time-limit", marks=_HAS_PROGRAM),
-        pytest.param("page-cap", "it ran out of room to write", id="page-cap", marks=_HAS_PROGRAM),
-        pytest.param("kill -9 $$", "it was ended by signal 9", id="killed", marks=_STAND_IN),
-        pytest.param("kill -11 $$", "it was ended by signal 11", id="crashed", marks=_STAND_IN),
+        pytest.param("timeout", "it took longer than 0 minutes", id="time-limit", marks=_HAS_PROGRAM),
+        pytest.param("page-cap", "it produced too much data", id="page-cap", marks=_HAS_PROGRAM),
+        pytest.param("kill -9 $$", "it was stopped", id="killed", marks=_STAND_IN),
+        pytest.param("kill -11 $$", "it was stopped", id="crashed", marks=_STAND_IN),
     ],
 )
 def test_a_program_that_cannot_be_used_leaves_python_s_reading(tmp_path, monkeypatch, program, why):
@@ -262,8 +262,7 @@ def test_a_program_that_did_not_finish_is_said_in_the_question_or_the_notice(
     words = _note(persona)["words"]
     assert _note(persona)["state"] == ("cannot_be_read_or_fixed" if spoil else "salvage_question")
     for read in ("memories.db", *([] if spoil else ["the hourly copy of memories.db"])):
-        said = f"SQLite's recovery program did not finish reading {read} (it was ended by signal 9)"
-        assert f"{said}, so the damaged file may hold more than was read." in words
+        assert f"The database recovery program did not finish on {read} (it was stopped)." in words
 
 
 def test_a_salvage_whose_last_step_fails_is_not_asked_again(persona, starts, _no_real_stop, monkeypatch):
@@ -759,7 +758,7 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
         def step() -> None:
             assert _bytes(persona) == before and not _kept(persona, "memories.db"), "nothing before the yes"
             seen.append((_note(persona)["state"], _note(persona)["words"]))
-            assert "a question is waiting in the app's window" in damage_note.refusal_words(persona)
+            assert "A question is waiting for your answer in the app's window" in damage_note.refusal_words(persona)
             assert not list(persona.glob("question_request_0000000000002.json")), "a no is taken"
             if answer:
                 _press(persona, answer, 2 if answer == "no" else 3)
@@ -769,9 +768,9 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
     db_repair.run_repair(persona, sleep=_user(look("no"), lambda: None, look("yes")))
 
     assert [state for state, _ in seen] == ["salvage_question"] * 2
-    assert "5 memories" in seen[0][1] and "3 links" in seen[0][1] and "suspect" in seen[0][1]
-    assert "In hebbian.db, entries with a damaged value that was replaced: 0. Entries that could be read and were left out: 1." in seen[0][1]
-    assert "A no changes nothing: the app stays stopped" in seen[0][1] and "kept for 14 days." in seen[0][1]
+    assert "5 memories" in seen[0][1] and "3 links" in seen[0][1] and "cannot be fully trusted" in seen[0][1]
+    assert "1 entries could be read but not kept." in seen[0][1]
+    assert "If you say no, nothing is changed and the app stays stopped." in seen[0][1] and "for 14 days" in seen[0][1]
     assert _note(persona) is None and starts == ["bob"] and other.exists()
     assert [p.name for p in persona.glob("question_request*")] == [other.name]
     assert _content(persona) == (original[0], wanted)
@@ -861,11 +860,11 @@ def test_a_pair_with_one_member_that_cannot_be_read_is_left_whole(persona, start
     assert {name: (persona / name).read_bytes() if (persona / name).exists() else None for name in PAIR} == before
     note = _note(persona)
     assert note["state"] == "cannot_be_read_or_fixed" and starts == []
-    assert note["words"].startswith(f"{lost} cannot be read or fixed.") and "GitHub" in note["words"]
+    assert note["words"].startswith(f"{lost} cannot be read or repaired.") and "GitHub" in note["words"]
     assert "einstall" in note["words"] and not (persona / dev_constants.DAMAGED_FILES_DIRNAME).exists()
     assert _actions(persona, "database_unfixable") == [lost]
     _new_process()
-    with pytest.raises(BrainIntegrityError, match="cannot be read or fixed"):
+    with pytest.raises(BrainIntegrityError, match="cannot be read or repaired"):
         MemoryStore(persona / "memories.db")
 
     (persona / lost).write_bytes(good[lost])  # a later start reads it
@@ -1027,8 +1026,9 @@ def test_a_hebbian_db_that_is_gone_gets_the_question_and_no_links(persona, start
 
     words = _ask(persona)
 
-    assert "5 memories" in words and ("links between memories are gone" in words) == (log or record)
-    assert ("nothing can be read of it" in words) == bool(copy)
+    assert "5 memories" in words and ("links between memories (hebbian.db) are gone" in words) == (log or record)
+    said = "Their last backup is from" if log or record else "How much can be read from it cannot be counted."
+    assert (said in words) == bool(copy)
     _agree(persona)
     assert starts == ["bob"] and _content_of_memories(persona) == memories
     assert [kept.read_bytes() for kept in _kept(persona, "hebbian.db.bak1")] == ([copy] if copy else [])
@@ -1075,7 +1075,7 @@ def test_a_memories_db_that_gives_no_memory_counts_as_unreadable(persona, starts
         assert (persona / "memories.db.bak1").exists() == bool(copy), "a group that cannot be fixed keeps its copies"
         assert not (persona / dev_constants.DAMAGED_FILES_DIRNAME).exists()
     else:
-        assert f"memories.db ({offered})" in words
+        assert f"This can still be read: {offered}" in words
 
 
 @pytest.mark.parametrize(
@@ -1104,10 +1104,10 @@ def test_a_readable_copy_is_offered_when_nothing_can_be_read_of_the_file(persona
 
     words = _ask(persona)
 
-    assert "memories.db comes from the hourly copy" in words and "after the copy is missing" in words
-    said = words.split("comes from the hourly copy")[1].split("SQLite says")[0]
+    assert "cannot use anything from the damaged memories.db." in words and "is missing." in words
+    said = words.split("cannot use anything from the damaged memories.db.")[1].split("The makers of")[0]
     own_date = cause in ("record-empty", "record-gone", "record-not-matching")
-    assert ("by the file's own date" in said.split("There is also")[0]) == own_date
+    assert ("The date on that file is" in said.split("There is also")[0]) == own_date
     _agree(persona)
     assert [row[:2] for row in _content(persona)[0]] == [row[:2] for row in original[0]]
     assert [kept.read_bytes() for kept in _kept(persona, "memories.db")] == [GARBAGE]
@@ -1131,9 +1131,9 @@ def test_a_file_read_in_part_is_offered_and_its_copy_named_and_kept(persona, sta
 
     words = _ask(persona)
 
-    assert f"memories.db ({len(kept)} memories)" in words and "memories.db could not be read to the end" in words
+    assert f"This can still be read: {len(kept)} memories" in words and "More may be missing from memories.db" in words
     assert "hebbian.db could not be read" not in words and "comes from the hourly copy" not in words
-    assert "305 memories can be read of it" in words and "4 links can be read of it" in words and "14 days" in words
+    assert "305 memories can be read from it" in words and "4 links can be read from it" in words and "14 days" in words
     _agree(persona)
     assert _content_of_memories(persona) == kept and 250 < len(kept) < 305
     assert all(_kept(persona, f"{name}.bak1") for name in PAIR) and not list(persona.glob("*.bak1"))
@@ -1174,8 +1174,8 @@ def test_a_full_disk_or_a_held_file_fails_the_attempt_and_never_leads_to_the_old
     note = _note(persona)
     assert note["state"] == "failed" and note["failure_file"] == named and said in note["failure_error"]
     refused = damage_note.refusal_words(persona)
-    assert "failed and is being tried again (memories.db, hebbian.db)" in refused and said in refused
-    assert (named is None) or f"({named})" in refused
+    assert "stopped: memories.db, hebbian.db. The repair did not work" in refused and said in refused
+    assert (named is None) or f"did not work on {named}: " in refused
 
 
 def test_a_further_attempt_reads_the_wal_that_an_earlier_one_moved_aside(persona, starts, _no_real_stop, monkeypatch):
@@ -1675,7 +1675,7 @@ def test_the_question_says_how_many_entries_were_mended(persona, starts, _no_rea
 
     words = _ask(persona)
 
-    said = "In memories.db, entries with a damaged value that was replaced: 1. Entries that could be read and were left out: 0."
+    said = "In memories.db, a damaged value was replaced in 1 entries."
     assert (said in words) is spoiled and ("damaged value" in words) is spoiled and "5 memories" in words
 
 
@@ -1721,10 +1721,8 @@ def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
     faded = _query(persona / "memories.db", "SELECT state, content_snapshot, recall_count FROM memories WHERE id = 'b'")
     assert faded == [("fading", "full b", 2.0 if copy else 0.0)]
     counts = (2, 0) if copy else (1, 1)
-    assert words.endswith(
-        f"In memories.db, entries with a damaged value that was replaced: {counts[0]}. "
-        f"Entries that could be read and were left out: {counts[1]}."
-    )
+    left = f" {counts[1]} memories could be read but not added." if counts[1] else ""
+    assert words.endswith(f"In {counts[0]} memories a damaged value was replaced.{left}")
 
 
 def test_the_copy_the_restore_used_is_kept_beside_the_damaged_database(persona):
@@ -2398,13 +2396,14 @@ def test_unconfirmed_rows_are_asked_about_in_a_second_question(
 
     links_in = {tuple(sorted(row)) for row in _query(persona / "hebbian.db", "SELECT memory_a, memory_b FROM hebbian_edges")}
     got = {i for (i,) in _query(persona / "memories.db", ids)}
-    assert "look like memories" in seen[0] and ("No changes nothing" in seen[0]) is (not goes_on)
+    assert "like a memory" in seen[0] or "like memories" in seen[0]
+    assert ("If you say no, nothing is changed" in seen[0]) is (not goes_on)
     assert _note(persona) is None and ("m50" in got) is copy, "the copy's own rows are not looked through"
     assert len(_query(persona / "memories.db", "SELECT 1 FROM memories_fts")) == len(got)
     if answer == "no":
         assert got == (kept if confirmed else before)
         assert links_in == (chain | {("a", "b")} if confirmed else every)
-        assert not confirmed or "with 1 links" in seen[0]
+        assert not confirmed or "1 link that belongs to" in seen[0]
     else:
         assert {"a", "m80", "m90"} <= got <= before | {"new"} and ("new" in got) is copy
         assert links_in == (every if copy else every - {("a", "m50")})
@@ -2650,7 +2649,7 @@ def test_what_only_an_unused_copy_holds_is_offered_and_added_back(
 
     [(folder, entry)] = _offers(persona).items()
     assert len(entry["folders"]) == (1 if without else 2)
-    assert entry["compared"] == "yes" and "by the file's own date, was not used" in entry["why"]
+    assert entry["compared"] == "yes" and "by the file itself. That copy" in entry["why"]
     if without == "memories.db":  # filled with a copy: the live file is never the kept one
         assert not (persona / without).samefile(persona / next(f for f in entry["folders"]) / without)
     recovery.add_back(persona, folder)
@@ -2701,4 +2700,4 @@ def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, star
     assert len(_kept(persona, "memories.db")) == 1, "the swap's own folder alone"
     log = (persona / dev_constants.HEARTBEAT_LOG_NAME).read_text(encoding="utf-8")
     rows = {"nothing-new": 0, "damaged": 2, "unreadable": 1, "uncomparable": 2}[copies]
-    assert log.count("it cannot be told what the hourly copy holds") == rows
+    assert log.count("the app cannot tell what it holds") == rows

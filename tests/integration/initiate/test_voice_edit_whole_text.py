@@ -37,8 +37,8 @@ _NO_REPLACEMENT = "It doesn't say what the new text would be."
 _NOT_FOUND = "The text it would replace isn't in the voice file."
 _REPEATED = "The text it would replace appears more than once in the voice file."
 _ALREADY_THERE = "The new text is already in the voice file."
-_DAMAGED = "[placeholder] The voice file is damaged."
-_UNREADABLE = "[placeholder] The voice file can't be read."
+_DAMAGED = "The voice file is damaged, so this change cannot be made."
+_UNREADABLE = "The voice file cannot be read, so this change cannot be made."
 
 
 @pytest.fixture

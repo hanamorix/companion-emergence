@@ -718,7 +718,7 @@ def _refuse_already_running(persona_dir: Path, out: dict | None) -> int:
     """cmd_start's state-file "already running" refusal (S57 wording). Returns 2."""
     cur = state_file.read(persona_dir)
     if cur is None:  # the record vanished between the caller's check and this read: nothing to name
-        print("bridge already running", file=sys.stderr)
+        print(_LOCK_HELD_MSG, file=sys.stderr)
         return 2
     print(f"the app's background service is already running (port {cur.port}, process {cur.pid})", file=sys.stderr)
     if out is not None and cur.pid is not None and cur.port is not None:

@@ -127,7 +127,7 @@ def test_a_dry_run_names_each_damaged_file_and_changes_nothing_when_not_told_to_
         after = [row for row in after if row[0] not in {f"personas/bob/{name}" for name in _SOUL_ALLOWED}]
     assert after == before
     for name in sorted(expected):
-        assert any(name in line and "not repaired" in line for line in err.splitlines()), (name, err)
+        assert any(name in line and "not repaired" in line.lower() for line in err.splitlines()), (name, err)
     others = {p.name for p in persona.glob("*.json")} - expected
     assert not [n for n in others if n in err]
 
@@ -158,7 +158,7 @@ def test_a_dry_run_over_a_healthy_persona_asks_nothing(
     monkeypatch.setattr(stop_watch, "_interactive", lambda: True)
     monkeypatch.setattr("builtins.input", refuse)
     main(_ROUTES[mode][0])
-    assert "not repaired" not in capsys.readouterr().err
+    assert "not repaired" not in capsys.readouterr().err.lower()
 
 
 def test_a_heartbeat_dry_run_with_a_growth_tick_due_reads_bridge_json_by_the_walk(
@@ -287,7 +287,7 @@ def test_refusing_a_second_bridge_with_no_record_left_does_not_crash(persona: Pa
     (persona / "bridge.json").unlink()
     assert state_file.read(persona) is None
     assert daemon._refuse_already_running(persona, {}) == 2
-    assert "bridge already running" in capsys.readouterr().err
+    assert "already starting, or a repair is running" in capsys.readouterr().err
 
 
 def test_a_dry_run_that_is_refused_still_names_what_it_read(
@@ -359,7 +359,7 @@ def test_service_install_and_recover_dry_runs_read_no_persona_file(
     cli.main(["recover", "--persona", "bob", "--dry-run"])
     assert folder_listing(persona) == before
     assert persona_reads == []
-    assert "not repaired" not in capsys.readouterr().err
+    assert "not repaired" not in capsys.readouterr().err.lower()
 
 
 # Files a mode reads beside the JSON ones of `_ROUTES`. A missing database is left out of the table: with a copy it is damage.
@@ -520,7 +520,7 @@ def test_a_dry_run_does_what_the_real_run_does_with_a_file_that_is_not_damaged(
     if isinstance(dry, tuple) or (mode != "backfill" and not isinstance(real, tuple)):
         assert dry == real
     label = target.name
-    named = [line for line in err.splitlines() if "not repaired" in line and label in line]
+    named = [line for line in err.splitlines() if "not repaired" in line.lower() and label in line]
     assert len(named) == (1 if state == "unreadable" else 0), err
 
 
@@ -542,6 +542,6 @@ def test_a_dry_run_that_stops_still_reports_and_offers(
 
     assert isinstance(result, tuple) and stops_at in result[1] or "unable to open" in str(result)  # the error still comes out
     err = capsys.readouterr().err
-    assert len([line for line in err.splitlines() if stops_at in line and "could not be read; not repaired" in line]) == 1, err
+    assert len([line for line in err.splitlines() if stops_at in line and "could not be read. Not repaired" in line]) == 1, err
     assert "persona_config.json: repaired." in err
     assert json.loads((persona / "persona_config.json").read_text(encoding="utf-8"))["user_name"] == "Bob"

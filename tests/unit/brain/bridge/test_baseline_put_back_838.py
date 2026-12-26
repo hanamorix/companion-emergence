@@ -145,7 +145,7 @@ def test_a_failed_attempt_stays_refused_and_the_next_pass_finishes(persona, _no_
         patch.setattr(db_repair, "replace_file" if copy == "good" else "move_database_aside", held)
         db_repair.put_back_rebuildable(persona)
 
-    with pytest.raises(BrainIntegrityError, match="put-back pending"):
+    with pytest.raises(BrainIntegrityError, match="replaces it while it is running"):
         MemoryActivationBaseline(db)
 
     db_repair.put_back_rebuildable(persona)

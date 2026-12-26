@@ -307,7 +307,7 @@ def test_a_held_file_keeps_the_question_and_nothing_older_is_added(persona, monk
         busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
         reader = "read_source_memories" if db == "memories.db" else "read_source_edges"
         patch.setattr(recovery, reader, _fail_nth(getattr(recovery, reader), 1, busy))
-        with pytest.raises(sqlite3.DatabaseError, match="not all of it could be read yet"):
+        with pytest.raises(sqlite3.DatabaseError, match="could not be fully carried out"):
             recovery.add_back(persona, new)
     held_back = _contents(persona)
     assert "older text" not in held_back and "newer text" not in held_back and not weights(), "nothing is added"
@@ -355,7 +355,7 @@ def test_the_links_of_a_memory_that_did_not_get_in_are_taken_out(persona, monkey
         monkeypatch.setattr(HebbianMatrix, "remove_edge", failing)
 
     if fault == "refused":
-        assert recovery.add_back(persona, name).startswith("2 memories and 1 links were added back")
+        assert recovery.add_back(persona, name).startswith("2 memories and 1 link between memories were added back")
     else:
         with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
             recovery.add_back(persona, name)

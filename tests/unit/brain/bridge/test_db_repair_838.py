@@ -311,7 +311,7 @@ def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_st
     assert {name: (persona / name).read_bytes() for name in PAIR} == live
     note = _note(persona)
     assert note["state"] == "salvage_question" and starts == []
-    assert "memories.db comes from the hourly copy" in note["words"]
+    assert "cannot use anything from the damaged memories.db." in note["words"]
     assert not _kept(persona, "memories.db")
     assert {r["file"] for r in _rows(persona) if r["action"] == "alarmed_unrecoverable"} == set(PAIR)
 
@@ -369,7 +369,7 @@ def test_a_copy_that_opens_but_fails_its_check_is_not_swapped_in(persona, starts
     assert path.read_bytes() == GARBAGE and starts == []
     note = _note(persona)
     assert note["state"] == "salvage_question", "what reads of the copy is asked about, never swapped by itself"
-    assert "works.db comes from the hourly copy" in note["words"] and "works.db could not be read to the end" in note["words"]
+    assert "cannot use anything from the damaged works.db." in note["words"] and "More may be missing from works.db" in note["words"]
 
 
 # ---- failures and kills ------------------------------------------------------------------------------------------------------
@@ -414,7 +414,7 @@ def test_a_failed_repair_keeps_the_app_stopped_and_is_tried_again(
 
     def sleep(seconds: float) -> None:
         sqlite_open._repair_process = False  # as another process sees it
-        with pytest.raises(BrainIntegrityError, match=r"repair failed and is being tried again \(.*\): injected"):
+        with pytest.raises(BrainIntegrityError, match=r"The repair did not work: injected"):
             MemoryStore(persona / "memories.db")
         sqlite_open._repair_process = True
         seen.append((seconds, _note(persona)["state"], len(starts), daemon.lock_holder(persona) is not None))
@@ -440,7 +440,7 @@ def test_a_killed_repair_leaves_the_note_and_the_next_one_finishes(
             db_repair.run_repair(persona, sleep=_no_sleep)
     assert _note(persona) is not None and starts == []
     _new_process()
-    with pytest.raises(BrainIntegrityError, match="repair pending"):
+    with pytest.raises(BrainIntegrityError, match="wait for the repair"):
         MemoryStore(persona / "memories.db")
     _new_process()
 
@@ -763,7 +763,7 @@ def test_a_database_behind_a_linked_folder_is_left_until_the_folder_is_back(
     if copy:
         assert _old_rows(persona / name) == [("old",)] and _note(persona) is None and len(starts) == 1
         restored = [r["detail"] for r in _rows(persona) if r["action"] == "database_restored" and r["file"] == name]
-        assert restored and "restored from the copy of " in restored[0]
+        assert restored and "restored from the backup of " in restored[0]
     else:
         assert _note(persona)["state"] == "cannot_be_read_or_fixed" and "folders" not in _note(persona)["words"]
 
@@ -895,12 +895,12 @@ def _never_had_a_memory_beside_a_lost_one(persona: Path) -> None:
 @pytest.mark.parametrize(
     ("make", "noted", "told", "rows"),
     [
-        pytest.param(lambda p: _gone(p, "memories.db"), PAIR, {"memories.db": "under the name memories.db-wal"},
+        pytest.param(lambda p: _gone(p, "memories.db"), PAIR, {"memories.db": "with the name memories.db-wal"},
                      {"memories.db": "gone"}, id="memories-gone"),
-        pytest.param(lambda p: _gone(p, "hebbian.db"), PAIR, {"hebbian.db": "best done at once"},
+        pytest.param(lambda p: _gone(p, "hebbian.db"), PAIR, {"hebbian.db": "may put that copy in place"},
                      {"hebbian.db": "gone"}, id="links-gone"),
         pytest.param(_empty_works, ["works.db"], {}, {"works.db": "no entries"}, id="other-empty"),
-        pytest.param(_gone_behind_a_link, ["data/works.db"], {"data/works.db": "no such file"}, {"data/works.db": "gone"},
+        pytest.param(_gone_behind_a_link, ["data/works.db"], {"data/works.db": "There is no file "}, {"data/works.db": "gone"},
                      id="gone-behind-a-link", marks=pytest.mark.skipif(sys.platform == "win32", reason="makes a link")),
         pytest.param(_never_had_a_memory_beside_a_lost_one, [*PAIR, "works.db"], {"memories.db": "holds no memories"},
                      {"memories.db": "no entries", "hebbian.db": "no entries"}, id="never-had-one-and-the-note-stays"),
@@ -925,7 +925,7 @@ def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, n
     lost_one_stays = make is _never_had_a_memory_beside_a_lost_one
     assert (stays, len(starts)) == ((["works.db"], 0) if lost_one_stays else (None, 1))
     for kept in _kept(persona, "*-wal"):
-        assert str(kept) in info[kept.name[:-4]] and " until " in info[kept.name[:-4]]
+        assert str(kept) in info[kept.name[:-4]] and "Do this before " in info[kept.name[:-4]]
 
 
 @pytest.mark.parametrize(

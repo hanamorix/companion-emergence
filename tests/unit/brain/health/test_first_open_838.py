@@ -184,7 +184,7 @@ def test_a_damaged_baseline_stays_refused_for_the_process(persona, _no_real_stop
     path.write_bytes(b"not a database " * 400)
 
     for _ in range(2):
-        with pytest.raises(BrainIntegrityError, match="put-back pending"):
+        with pytest.raises(BrainIntegrityError, match="replaces it while it is running"):
             _open(path)
 
     assert _note(persona) is None and _no_real_stop == []

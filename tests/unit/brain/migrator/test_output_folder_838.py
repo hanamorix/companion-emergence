@@ -209,7 +209,7 @@ def test_an_incomplete_output_run_speaks_of_the_output_folder(tmp_path, capsys, 
     report = json.loads(said.splitlines()[0]) if said.startswith("{") else None
     advice = report["advice"] if report else said.rstrip().splitlines()[-1]
     assert "--force" in advice and "output folder" in advice and "kindled" not in advice
-    assert "could not be used" in (report["headline"] if report else said)
+    assert "could not be brought over" in (report["headline"] if report else said)
     if source == "nellbrain":
         assert install_swap.INSTALL_AS_NEEDS_FORCE in said
 

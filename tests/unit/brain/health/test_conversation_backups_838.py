@@ -410,7 +410,8 @@ def test_what_cannot_be_told_is_not_now_and_names_the_file(persona: Path, monkey
         assert acquire_compaction_lock(persona, NEXT)
         fault = _segment_folder(persona)
 
-    assert keep_damaged_turns_aside(persona, SID) == NotNow(fault)
+    held = keep_damaged_turns_aside(persona, SID)
+    assert isinstance(held, NotNow) and held.file == fault
     assert fault in _held_reports(persona)
 
 
@@ -536,7 +537,7 @@ def test_the_tool_says_why_it_folded_nothing(persona: Path, why: str) -> None:
     _write(persona, ONE, TWO)
     if why == "busy":
         assert acquire_compaction_lock(persona, SID)
-        expected = "busy"
+        expected = "could not be worked on just now"
     else:
         expected = _segment_folder(persona)
 

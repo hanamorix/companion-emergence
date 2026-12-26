@@ -173,9 +173,9 @@ def test_a_dry_run_names_a_damaged_database_and_changes_nothing(
     assert _files(persona) == before
     assert _no_real_stop == []
     said = capsys.readouterr()
-    assert f"{db}: is damaged; not repaired. The app may be running on it." in said.err
+    assert f"{db}: damaged, not repaired." in said.err
     assert ("Repair the damaged files now?" in said.out) == bool(answer), "no terminal, no question"
-    assert ("A yes can stop the app while a database is repaired." in said.out) == bool(answer)
+    assert ("the app stops while a database is repaired" in said.out) == bool(answer)
 
 
 @pytest.mark.parametrize(
@@ -194,7 +194,7 @@ def test_the_question_says_a_yes_stops_the_app_only_for_a_database_that_does(per
 
     cli.offer_dry_run_repairs(SimpleNamespace(notes=[], damaged=[found]), persona, ask=True)
 
-    assert [("can stop the app" in question) for question in asked] == [warned]
+    assert [("the app stops while" in question) for question in asked] == [warned]
 
 
 @pytest.mark.parametrize(
@@ -215,7 +215,7 @@ def test_json_output_ends_with_the_line_that_names_the_damaged_database(
     assert "Repair the damaged files now?" not in out and _no_real_stop == []
 
 
-_STARTED, _MENDED = "the repair has been started.", "repaired."
+_STARTED, _MENDED = "repair started.", "repaired."
 _YES = [
     ("dream", "memories.db", "pages", _STARTED),
     ("soul-review", "crystallizations.db", "pages", _STARTED),

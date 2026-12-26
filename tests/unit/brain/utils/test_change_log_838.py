@@ -380,7 +380,7 @@ def test_a_database_behind_its_log_is_handed_over_with_nothing_written_to_it(tmp
     with closing(sqlite3.connect(db, isolation_level=None)) as holder:
         if held:
             holder.execute("BEGIN IMMEDIATE")
-        with pytest.raises(BrainIntegrityError, match="behind its change log"):
+        with pytest.raises(BrainIntegrityError, match="Changes that were recorded are missing from it"):
             _open(db, profile=OpenProfile(0.05, record_changes=True))
     assert (_log(db), db.read_bytes()) == (logged, held_bytes)
     assert damage_note.noted_databases(tmp_path) == ["memories.db", "hebbian.db"]
@@ -450,7 +450,7 @@ def test_a_dry_run_command_reports_a_database_behind_its_log_and_offers_the_repa
 
     assert cli.main(["dream", "--persona", "bob", "--dry-run"]) == 1
 
-    assert f"{name}: has lost saved changes" in capsys.readouterr().err
+    assert f"{name}: damaged, some saved changes are missing" in capsys.readouterr().err
     assert (persona / name).read_bytes() == held
     assert bool(damage_note.noted_databases(persona)) == (answer == "y")
     assert damage_note.noted_field(persona, "older") == (name if answer == "y" else None)
