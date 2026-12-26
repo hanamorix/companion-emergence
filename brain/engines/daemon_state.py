@@ -19,7 +19,7 @@ from typing import Literal
 
 from brain.health.anomaly import BrainAnomaly
 from brain.health.json_io import Recovery, read_json_result, write_json
-from brain.utils.time import iso_utc, parse_iso_utc
+from brain.utils.time import iso_utc, parse_iso_utc, too_far_ahead
 
 logger = logging.getLogger(__name__)
 
@@ -368,7 +368,7 @@ def get_residue_context(state: DaemonState, *, now: datetime | None = None) -> s
             continue
         try:
             hours_ago = (now - entry.timestamp).total_seconds() / 3600.0
-            if abs(hours_ago) > _RESIDUE_WINDOW_HOURS:  # that far ahead is from a clock that ran ahead: not recent either (#1025)
+            if hours_ago > _RESIDUE_WINDOW_HOURS or too_far_ahead(entry.timestamp, now):  # a clock that ran ahead (#1025)
                 continue
             hours_ago = max(0.0, hours_ago)
             label = key.replace("last_", "").replace("_", " ")

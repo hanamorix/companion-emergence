@@ -127,6 +127,13 @@ def test_recent_activity_is_not_from_the_future(ahead: timedelta, expected: str)
     assert get_residue_context(DaemonState(last_dream=fire), now=NOW) == expected
 
 
+def test_how_long_activity_is_recent_does_not_move_the_limit_for_a_wrong_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two limits that are both 48 hours: a shorter one for what is recent leaves a time a little ahead alone."""
+    monkeypatch.setattr("brain.engines.daemon_state._RESIDUE_WINDOW_HOURS", 1)
+    fire = DaemonFireEntry(timestamp=NOW + 3 * HOUR, dominant_emotion="joy", intensity=5, theme="t", summary="The sea.")
+    assert get_residue_context(DaemonState(last_dream=fire), now=NOW) == 'Previous dream (0h ago): "The sea."'
+
+
 def test_the_user_last_wrote_zero_days_ago_not_minus_three_hours(tmp_path: Path) -> None:
     _user_turn(tmp_path, "active_conversations/s1.jsonl", NOW + 3 * HOUR)
     assert days_since_human(NOW, persona_dir=tmp_path) == 0.0
