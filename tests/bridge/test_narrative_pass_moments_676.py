@@ -131,7 +131,7 @@ def test_a_dream_with_no_label_opens_nothing_and_still_feeds_an_open_arc(ready: 
     _dream(ready, seed_id="m1", dream_id="gone too")
     _arcs_pass(ready)
     assert [(a.title, _members(a)) for a in _open(ready)] == [("tea", ["m1", "gone too"])]
-    assert load_or_recover(ready).anchor_cursor_iso > now
+    assert load_or_recover(ready).anchor_cursor_iso > _CURSOR
 
 
 def _growth(persona_dir: Path, type_: str, name: str, seeds: tuple[str, ...], at: datetime | None = None) -> None:
@@ -223,8 +223,7 @@ def test_wherever_a_pass_dies_the_next_one_ends_with_the_same_arcs(tmp_path: Pat
         for n in range(1, writes + 1):
             _, arcs, grieved = run(tmp_path / f"{after}-{n}", n, after=after)
             assert arcs == whole, f"write {n}, {'after' if after else 'before'} it"
-            # a pass that dies between the close and its grief loses the grief (#953)
-            assert grieved == (0 if (n, after) == (2, True) else 1), (n, after)
+            assert grieved == 1, (n, after)  # the grief is written before the close (#953)
 
 
 def test_an_older_dream_is_not_looked_up(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:

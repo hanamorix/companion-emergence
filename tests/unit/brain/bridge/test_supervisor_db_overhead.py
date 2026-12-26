@@ -656,7 +656,7 @@ def test_maintenance_pass_defers_expensive_work_when_throttle_denies(tmp_path):
         persona_dir, "maintenance_cadence.json"
     )
     assert cadence_state.next_at is not None
-    assert supervisor.persisted_cadence.is_due(cadence_state, now=datetime.now(UTC))
+    assert supervisor.persisted_cadence.is_due(cadence_state, now=datetime.now(UTC), interval_s=6 * 3600.0)
 
 
 def test_maintenance_pass_runs_expensive_work_when_throttle_grants(tmp_path):

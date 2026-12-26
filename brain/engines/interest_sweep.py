@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from brain import prompt_strings
-from brain.engines._interests import InterestSet, interests_lock, spawn_interest
+from brain.engines._interests import InterestSet, close_interest, interests_lock, spawn_interest
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import extract_json_object, loads_whole
 from brain.utils.memory import list_conversation_memories
@@ -100,11 +100,11 @@ def run_sweep_tick(
                 updated = []
                 for i in interests.interests:
                     if i.id in retire_ids and i.status == "active":
-                        updated.append(dataclasses.replace(i, status="dormant"))
+                        updated.append(close_interest(i))
                         result["retired"] += 1
                     else:
                         updated.append(i)
-                interests = InterestSet(interests=tuple(updated))
+                interests = dataclasses.replace(interests, interests=tuple(updated))
 
             if result["spawned"] or result["retired"]:
                 interests.save(interests_path)

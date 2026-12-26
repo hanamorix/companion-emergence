@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
@@ -48,6 +48,9 @@ class DCallRow:
     tick_note: str | None = None
     # #533: the label of the provider that made the call this row records (best effort, null when unknown); additive (I5)
     model: str | None = None
+    # #979: what was decided about which candidate, as the review tick followed it; the calibration closer reads it. Each has
+    # candidate_id, source, source_id, decision, confidence and reason. Empty on rows from before it; additive (I5)
+    decisions: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -65,6 +68,7 @@ class DCallRow:
             "retry_count": self.retry_count,
             "tick_note": self.tick_note,
             "model": self.model,
+            "decisions": self.decisions,
         }
         return d
 
@@ -73,6 +77,7 @@ class DCallRow:
 
     @classmethod
     def from_dict(cls, d: dict) -> DCallRow:
+        decisions = d.get("decisions")
         return cls(
             d_call_id=d["d_call_id"],
             ts=d["ts"],
@@ -88,6 +93,7 @@ class DCallRow:
             retry_count=d.get("retry_count", 0),
             tick_note=d.get("tick_note"),
             model=d.get("model"),
+            decisions=[x for x in decisions if isinstance(x, dict)] if isinstance(decisions, list) else [],
         )
 
     @classmethod

@@ -12,6 +12,7 @@ entry. The seam is marked below.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,12 @@ from brain.notes import write as _write
 logger = logging.getLogger(__name__)
 
 _DREAM_LIMIT = 3
+_LAST_TALK_CHARS = 1000
+# A stop with its closing quote, before a space; a stop of a script that puts no space after it.
+_SENTENCE_END = re.compile(r"[.!?…]+[\"'”’»)\]]*(?=\s)|[。！？।؟]+[”’」』)]*")
+# The line chat adds for a shared file (`_resolve_shared_file_lines`). A note is written without tools, so only its first
+# part is kept: not where the file is, nor the hint to open it.
+_SHARED_FILE = re.compile(r'^(\[the user shared a file(?: "[\s\S]{1,255}?")?): .*\]$', re.MULTILINE)
 
 # Text externalized to prompt_strings.toml [notes.runner] (issue #129 stage 2c).
 _WIRE_NOTE_BACK_MESSAGE_SEGMENTS = prompt_strings.register_segments(
@@ -50,19 +57,44 @@ def _emotion_summary(store: Any) -> str:
     return f"peak intensity {peak:.1f}" if peak else ""
 
 
-def _last_session_summary(persona_dir: Path) -> str:
+def _cut(text: str, room: int) -> str:
+    """`text` up to the last sentence that ends within `room`. When that would leave less than half of it: up to the end of
+    a line, else of a word, else all that fits, with an ellipsis."""
+    text = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+    # Only what can fit is searched: the pattern is slow on a long run of stops.
+    ends = [m.end() for m in _SENTENCE_END.finditer(text[: room + 1]) if m.end() <= room]
+    if ends and ends[-1] * 2 >= room:
+        return text[: ends[-1]]
+    head = text[: room - 1]
+    cut = next((at for at in (head.rfind("\n"), head.rfind(" ")) if at * 2 >= room), len(head))
+    return head[:cut] + "…"
+
+
+def _last_session_summary(persona_dir: Path, user_name: str | None) -> str:
+    """The last whole messages of the newest conversation, a line each with who said it, up to _LAST_TALK_CHARS (#951)."""
+    from brain.bridge.provider import _narrative_name
+    from brain.ingest import buffer
+
+    names = {"user": _narrative_name(user_name) or "User", "assistant": "You"}
     try:
-        from brain.ingest.buffer import list_active_sessions, read_session
-        sessions = list_active_sessions(persona_dir)
-        if not sessions:
-            return ""
-        turns = read_session(persona_dir, sessions[-1])
+        newest = buffer.last_conversation_turns(persona_dir)
     except Exception:
-        logger.exception("notes.runner: reading last session failed")
+        logger.exception("notes.runner: reading the last conversation failed")
         return ""
-    texts = [str(t.get("content", "")) for t in turns if t.get("content")]
-    joined = " ".join(texts)[-400:]
-    return joined.strip()
+
+    lines: list[str] = []
+    room = _LAST_TALK_CHARS
+    for turn in reversed(newest):
+        who = f"{names[turn['speaker']]}: "
+        text = _SHARED_FILE.sub(r"\1]", turn["text"])
+        line = who + " ".join(text.split())
+        if len(line) > room:
+            if lines:
+                break
+            line = who + " ".join(_cut(text.strip(), room - len(who)).split())
+        lines.append(line)
+        room -= len(line) + 1
+    return "".join(f"\n{line}" for line in reversed(lines))
 
 
 def make_note_and_wire(*, persona_dir: Path, config: Any, provider: Any,
@@ -85,7 +117,7 @@ def make_note_and_wire(*, persona_dir: Path, config: Any, provider: Any,
         emotion_summary = _emotion_summary(store)
     finally:
         store.close()
-    last_session_summary = _last_session_summary(persona_dir)
+    last_session_summary = _last_session_summary(persona_dir, getattr(config, "user_name", None))
 
     # Compose (the LLM call) runs INSIDE the held background slot so the
     # concurrency cap + chat-yield apply to it — mirroring maker (defer #57).

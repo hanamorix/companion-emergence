@@ -182,6 +182,17 @@ def test_the_edges_of_both_texts_never_join_lines(
     assert _voice(persona) == _VOICE.replace(shown_old, shown_new)
 
 
+def test_half_an_emoji_is_shown_and_applied_the_same(persona: Path) -> None:
+    """A model's JSON escape can leave half an emoji in her words; no file or answer can hold one."""
+    event = _propose(persona, old_text="two", new_text="TWO \ud83d", rationale="because \ud83d")
+    with TestClient(build_app(persona_dir=persona, client_origin="tests")) as client:
+        (waiting,) = client.get("/persona/state").json()["voice_edits_waiting"]
+    assert (waiting["new_text"], waiting["cannot_apply"]) == ("TWO ?", None)
+    r = _accept(persona, event["audit_id"])
+    assert (r.status_code, r.json()["applied"]) == (200, "TWO ?")
+    assert _evolutions(persona) == [("two", "TWO ?")]
+
+
 def test_accepting_twice_applies_the_edit_once(persona: Path) -> None:
     """`two` is still in the file after the first accept, so only the saved voice evolution tells them apart."""
     event = _propose(persona, diff="", old_text="two", new_text="two\nadded line")

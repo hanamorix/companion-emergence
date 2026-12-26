@@ -295,5 +295,5 @@ def test_a_badly_encoded_row_does_not_put_its_text_in_the_log(
     for block in ("recent journal", "soul highlights"):
         (found,) = _warnings(caplog, block)
         trace = logging.Formatter().format(found)
-        assert "OperationalError" in trace and "store.py" in trace  # what failed, and where
+        assert "DamagedTextError" in trace and "store.py" in trace  # what failed, and where
     assert "secret line" not in caplog.text

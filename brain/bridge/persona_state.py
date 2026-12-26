@@ -101,6 +101,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         "pending_writes": _build_pending_writes(persona_dir),
         # #925: the voice edits shown and not answered, with the fields of their event, so a reload of the app keeps them.
         "voice_edits_waiting": _build_voice_edits_waiting(persona_dir),
+        # #936: the same for the cards of the messages she sent on her own, for a day.
+        "messages_waiting": _build_messages_waiting(persona_dir, now=now),
         "connection": connection,
         "mode": "live",
         "recovering": _is_recovering(persona_dir),
@@ -315,6 +317,17 @@ def _felt_time_recovered(persona_dir: Path) -> bool:
         return bool(json.loads(state_file.read_text(encoding="utf-8")).get("replayed", False))
     except Exception:  # noqa: BLE001
         return _flag_failed("felt_time_recovered")
+
+
+def _build_messages_waiting(persona_dir: Path, *, now: datetime) -> list[dict]:
+    """`audit.waiting_messages`, or [] with a throttled warning when it can't be read."""
+    try:
+        from brain.initiate.audit import waiting_messages
+
+        return waiting_messages(persona_dir, now=now)
+    except Exception:  # noqa: BLE001
+        warn_throttled(logger, "persona_state:messages_waiting", "persona_state: messages_waiting read failed")
+        return []
 
 
 def _build_voice_edits_waiting(persona_dir: Path) -> list[dict]:
