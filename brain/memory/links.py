@@ -31,8 +31,10 @@ def most_alike(store: MemoryStore, hebbian: HebbianMatrix, memory_id: str) -> li
     """
     if not _linkable(store.get(memory_id, bump=False)):
         return []
+    # Others of its batch may have linked to it already.
+    wanted = min(ALIKE_LINK_COUNT, ALIKE_LINK_MAX_PER_MEMORY - len(hebbian.neighbors(memory_id)))
     ids, unit = build_embedding_matrix(store.db_path).stacked()
-    if memory_id not in ids:
+    if memory_id not in ids or wanted <= 0:
         return []
     found: list[Memory] = []
     for i in np.argsort(-(unit @ unit[ids.index(memory_id)])):
@@ -41,7 +43,7 @@ def most_alike(store: MemoryStore, hebbian: HebbianMatrix, memory_id: str) -> li
         memory = store.get(ids[i], bump=False)
         if memory is not None and _linkable(memory):
             found.append(memory)
-            if len(found) == ALIKE_LINK_COUNT:
+            if len(found) == wanted:
                 break
     return found
 

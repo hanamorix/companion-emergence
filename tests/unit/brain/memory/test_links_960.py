@@ -20,7 +20,7 @@ from brain.engines.dream import DreamEngine
 from brain.engines.heartbeat import HeartbeatEngine
 from brain.memory import embedding_matrix, embeddings, links
 from brain.memory.hebbian import HebbianMatrix
-from brain.memory.pending import PendingQueue
+from brain.memory.pending import ClaimedBatch, PendingQueue
 from brain.memory.store import Memory, MemoryStore
 
 
@@ -129,6 +129,24 @@ def test_a_batch_builds_the_matrix_once_and_a_call_that_fails_does_not_cost_the_
     saved = persona.saves("a b c e", "a b c f", "a b c g", "a b c h", classifier=judge)
     assert len(saved) == 3 and all(near in persona.links(new) for new in saved)
     assert len(builds) == 1
+
+
+def test_a_batch_that_is_all_alike_gives_no_memory_more_than_ten(persona: _Persona) -> None:
+    saved = persona.saves(*(f"a b c d e f g h {n}" for n in range(30)))
+    assert max(len(persona.links(new)) for new in saved) == 10
+
+
+def test_a_batch_whose_file_cannot_be_removed_is_linked(persona: _Persona, monkeypatch: pytest.MonkeyPatch) -> None:
+    near = persona.holds("a b c d")
+
+    def held(_claim: Any) -> None:
+        raise PermissionError("another program has the file open")
+
+    monkeypatch.setattr(ClaimedBatch, "close", held)
+    with contextlib.suppress(PermissionError):
+        persona.saves("a b c e")
+    [saved] = [m.id for m in persona.store.list_active() if m.content == "a b c e"]
+    assert persona.links(saved) == {near: 0.5}
 
 
 def test_a_correction_keeps_its_strong_link(persona: _Persona) -> None:
