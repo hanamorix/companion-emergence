@@ -644,9 +644,10 @@ def last_conversation_turns(persona_dir: Path) -> list[dict]:
         None,
     )
     if newest is None:  # its archive was last written at or after that turn, so no older one is opened
-        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := _archived_file_session(p.name))}
-        # A user turn later than ``last`` was saved while the clock ran ahead (#1025).
-        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid, lambda ts: ts <= last) == last), "")
+        # (unless the turn was saved while the clock ran ahead: the archive can have been written under the right one, #1025)
+        since = last if last <= datetime.now(UTC) else _EPOCH
+        written = {parsed[0] for p in archived_files_written_since(persona_dir, since) if (parsed := _archived_file_session(p.name))}
+        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid, lambda ts: ts == last)), "")
     rows = [row for _, path in sorted(archived.get(newest, [])) for row in read(path)] + active.get(newest, [])
     turns = {
         (str(row.get("ts")), row["speaker"], row["text"]): row
