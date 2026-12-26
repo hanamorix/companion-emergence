@@ -107,6 +107,12 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `check_integrity` | brain/utils/sqlite_open.py:100 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
 | `open_store_connection` | brain/utils/sqlite_open.py:115 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
 
+### `brain/utils/sqlite_program.py`
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `bundled_sqlite3` | brain/utils/sqlite_program.py:13 | Path of the `sqlite3` command-line program the app ships beside its Python, or None when there is none. Never runs it. |
+
 ## File access: log files on disk
 
 ### `brain/health/log_rotation.py`

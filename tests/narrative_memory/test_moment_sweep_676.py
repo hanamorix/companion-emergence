@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -151,17 +152,12 @@ def test_an_unknown_lived_age_holds_the_moments_for_the_next_pass(persona: Path,
     assert [a.title for a in _open(persona)] == ["dream"]
 
 
-def test_the_cursor_is_the_time_just_before_the_logs_were_read(persona: Path) -> None:
-    read_at: list[str] = []
-
-    def sweep(_dir: Path, cursor: str) -> list[_Moment]:
-        assert cursor == _CURSOR
-        read_at.append(datetime.now(UTC).isoformat())
-        return []
-
-    before = datetime.now(UTC).isoformat()
-    _pass(persona, sweep)
-    assert before <= load_or_recover(persona).anchor_cursor_iso <= read_at[0]
+def test_the_cursor_is_the_last_moment_read_not_the_time_of_the_pass(persona: Path) -> None:
+    """So a moment logged while the logs are read, or after a pass whose clock ran ahead, is still to come (#955)."""
+    _pass(persona, [])
+    assert load_or_recover(persona).anchor_cursor_iso == _CURSOR
+    _pass(persona, [_Moment("tea", ("m1",))])
+    assert load_or_recover(persona).anchor_cursor_iso == _LATER
 
 
 def test_a_moment_taken_twice_changes_nothing(persona: Path) -> None:
@@ -311,7 +307,7 @@ def test_with_no_memory_store_nothing_closes_and_moments_are_still_taken(
         result = _pass(persona, [_Moment("dream", ("m1",))], **over)
     state = load_or_recover(persona)
     assert (result["opened"], result["closed"], result["cursor"]) == (1, 0, "moved")
-    assert state.open["stale"].max_member_emotion_normalised == 0.7 and state.anchor_cursor_iso > _LATER
+    assert state.open["stale"].max_member_emotion_normalised == 0.7 and state.anchor_cursor_iso == _LATER
 
     if how != "missing":
         assert _pass(persona)["closed"] == 1 and _grief(persona) == ["arc_close"]
@@ -397,6 +393,62 @@ def test_a_close_that_cannot_tell_what_was_lost_still_closes(persona: Path, monk
     assert _pass(persona, lived=200.0)["closed"] == 1
     (arc,) = load_or_recover(persona).recently_closed
     assert arc.had_loss is False and _grief(persona) == []
+
+
+def _grieving(persona: Path, *arc_ids: str) -> None:
+    """Stale arcs that had something to lose."""
+    _hold(persona, *(_arc(i, "m1", _memory(persona, love=9.0), title=i, age=100.0, seed_memory_ids=("m1",)) for i in arc_ids))
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError("database is locked"), OSError(28, "No space left on device")])
+def test_an_arc_whose_grief_cannot_be_saved_stays_open_until_it_can(
+    persona: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    """Closed first, it would never be grieved: the next pass no longer looks at it (#953)."""
+    _grieving(persona, "a", "b")
+    tries: list[str] = []
+
+    def broken(*_args: Any, **_kwargs: Any) -> str:
+        tries.append("a grief")
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MemoryStore, "create", broken)
+        assert _pass(persona, lived=200.0)["closed"] == 0
+    assert [a.id for a in _open(persona)] == ["a", "b"] and _events(persona, "arc_closed") == []
+    assert len(tries) == 1, "a locked database makes every try wait, so the first one ends the sweep"
+
+    assert _pass(persona, lived=200.0)["closed"] == 2
+    assert _open(persona) == [] and _grief(persona) == ["arc_close"] * 2
+
+
+def test_a_close_that_failed_after_its_grief_does_not_grieve_twice(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _grieving(persona, "a")
+
+    def broken(*_args: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nm, "append_event", broken)
+        with pytest.raises(OSError):
+            _pass(persona, lived=200.0)
+    assert _grief(persona) == ["arc_close"], "the grief comes first (#953)"
+
+    assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == ["arc_close"]
+
+
+@pytest.mark.no_base_failure(reason="pins what the change leaves alone: an error that trying again cannot heal still closes (#953)")
+@pytest.mark.parametrize("failure", [ValueError("not a memory"), sqlite3.IntegrityError("constraint failed")])
+def test_grief_that_can_never_be_written_does_not_keep_its_arc_open(
+    persona: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    _grieving(persona, "a")
+
+    def broken(**_kwargs: Any) -> str:
+        raise failure
+
+    monkeypatch.setattr("brain.grief.breadcrumb.write_breadcrumb", broken)
+    assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == []
 
 
 def test_with_the_forgotten_memories_unreadable_nothing_closes(persona: Path) -> None:

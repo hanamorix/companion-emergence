@@ -372,7 +372,7 @@ def test_deploy_recalibration_gate_still_fires_for_an_existing_raw_scale_row_wit
             persisted_cadence.advance(now=datetime.now(UTC), interval_s=86400.0),
         )
         assert not persisted_cadence.is_due(
-            persisted_cadence.load_cadence(pd, _DEPLOY_RECAL_RETRY_CADENCE_FILE), now=datetime.now(UTC)
+            persisted_cadence.load_cadence(pd, _DEPLOY_RECAL_RETRY_CADENCE_FILE), now=datetime.now(UTC), interval_s=86400.0
         ), "fixture bug: the pre-seeded cadence must genuinely read as not-yet-due"
 
         store = MemoryStore(pd / "memories.db", integrity_check=False)

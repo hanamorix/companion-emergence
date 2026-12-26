@@ -131,8 +131,11 @@ def save(persona_dir: Path, state: SelfModelCadenceState) -> None:
 
 
 def is_due(state: SelfModelCadenceState, *, now: datetime) -> bool:
-    """True when the self-model reflection should run now."""
-    return state.next_reflection_at is None or now >= state.next_reflection_at
+    """True when the self-model reflection should run now, also when a clock that was far ahead ran it last
+    (as in ``brain/bridge/persisted_cadence.py``, #994)."""
+    if state.next_reflection_at is None or now >= state.next_reflection_at:
+        return True
+    return state.next_reflection_at - now >= 2 * timedelta(seconds=_BASE_INTERVAL_S)
 
 
 def compute_next_state(
