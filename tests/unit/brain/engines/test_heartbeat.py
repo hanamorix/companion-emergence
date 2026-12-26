@@ -301,6 +301,26 @@ def test_heartbeat_state_save_and_load_round_trips(tmp_path: Path) -> None:
     assert loaded.last_tick_at == when
 
 
+def test_the_time_the_links_are_faded_up_to_round_trips(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    state = HeartbeatState.fresh(trigger="open")
+    state.last_decay_at = datetime(2026, 4, 23, 10, 0, 0, tzinfo=UTC)
+    state.save(path)
+    loaded = HeartbeatState.load(path)
+    assert loaded is not None
+    assert loaded.last_decay_at == state.last_decay_at
+
+
+@pytest.mark.parametrize("damaged", ["garbage", 5, [1]])
+def test_a_damaged_time_the_links_are_faded_up_to_costs_only_itself(tmp_path: Path, damaged: object) -> None:
+    path = tmp_path / "state.json"
+    HeartbeatState.fresh(trigger="open").save(path)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "tick_count": 77, "last_decay_at": damaged}))
+    loaded = HeartbeatState.load(path)
+    assert loaded is not None
+    assert (loaded.tick_count, loaded.last_decay_at) == (77, None)
+
+
 def test_heartbeat_state_save_is_atomic(tmp_path: Path) -> None:
     """save() writes to <path>.new then renames — no partial writes on crash."""
     path = tmp_path / "state.json"
@@ -524,6 +544,71 @@ def test_hebbian_gc_prunes_weak_edges(live_engine: HeartbeatEngine) -> None:
     assert result.edges_pruned >= 1
     assert live_engine.hebbian.weight("a", "b") == 0.0
     assert live_engine.hebbian.weight("c", "d") > 0.0
+
+
+@pytest.mark.parametrize("broken", ["heartbeat memory", "state file"])
+def test_a_tick_cut_short_does_not_fade_the_same_time_again(
+    live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    """#960: the fading was stored at once and the time it counts from only at the end of the tick, so every tick that
+    broke off in between made the next one take the same time off again."""
+    from brain.engines import heartbeat
+
+    live_engine.hebbian.strengthen("a", "b", delta=0.5)
+    HeartbeatConfig(dream_every_hours=999, emit_memory="always").save(live_engine.config_path)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_tick_at -= timedelta(hours=48)
+    state.save(live_engine.state_path)
+
+    def fail(*_a, **_k):
+        raise OSError("broken")
+
+    with monkeypatch.context() as m:
+        m.setattr(heartbeat, *(("write_json", fail) if broken == "state file" else ("build_tier_provider", fail)))
+        for _ in range(3):
+            with pytest.raises(OSError, match="broken"):
+                live_engine.run_tick(trigger="close")
+    live_engine.run_tick(trigger="close")
+
+    # two days at 0.01 a day, once
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(0.48, abs=1e-4)
+
+
+def test_a_time_that_cannot_be_saved_leaves_the_fading_for_the_next_tick(
+    live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rest of the tick still runs: it is the only thing that takes chat memories out of the pending queue."""
+    live_engine.hebbian.strengthen("a", "b", delta=0.5)
+    HeartbeatConfig(dream_every_hours=999, emit_memory="never").save(live_engine.config_path)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_tick_at -= timedelta(hours=48)
+    state.save(live_engine.state_path)
+
+    real_save, saves = HeartbeatState.save, []
+
+    def fail_once(self: HeartbeatState, path: Path) -> None:
+        saves.append(path)
+        if len(saves) == 1:
+            raise PermissionError("locked by a virus scanner")
+        real_save(self, path)
+
+    monkeypatch.setattr(HeartbeatState, "save", fail_once)
+    live_engine.run_tick(trigger="close")
+    assert live_engine.hebbian.weight("a", "b") == 0.5
+    live_engine.run_tick(trigger="close")
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(0.48, abs=1e-4)
+
+
+@pytest.mark.no_base_failure(reason="guards the new early save: a dry run must not write it; nothing wrote it before")
+def test_a_dry_run_leaves_the_fading_for_the_next_tick(live_engine: HeartbeatEngine) -> None:
+    live_engine.run_tick(trigger="open")  # init
+    before = live_engine.state_path.read_bytes()
+    live_engine.run_tick(trigger="manual", dry_run=True)
+    assert live_engine.state_path.read_bytes() == before
 
 
 def test_research_always_deferred(live_engine: HeartbeatEngine) -> None:
