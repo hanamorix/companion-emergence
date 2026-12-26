@@ -19,6 +19,8 @@ on:
       - brain/cli.py
       - brain/paths.py
       - brain/bridge/state_file.py
+      - brain/utils/sqlite_program.py
+      - scripts/check_bundled_sqlite3.py
       - scripts/overlay_e2e.sh
   workflow_dispatch:
 
