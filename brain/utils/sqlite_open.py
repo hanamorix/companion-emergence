@@ -378,7 +378,7 @@ def full_check_rows(conn: sqlite3.Connection) -> list[str]:
     # A header's "write version" from a newer SQLite, or a damaged byte of it, forbids every write, to a copy too, and SQLite's
     # own temporary database cannot have it set back: a copy in a file of a folder of our own, gone after the check.
     with tempfile.TemporaryDirectory() as folder:
-        other = Path(folder) / "full_check.db"
+        other = Path(folder) / "full_check"  # no saved file of the app's: it takes no database's name
         with _read_snapshot(conn):
             copy_database(conn, other)
         write_bytes_at(other, 18, b"\x01\x01")
