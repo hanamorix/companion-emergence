@@ -87,9 +87,12 @@ def save_cadence_state(persona_dir: Path, state: ReviewCadenceState) -> None:
     write_json(_state_path(persona_dir), payload, indent=None, fsync=False)
 
 
-def is_due(state: ReviewCadenceState, *, now: datetime) -> bool:
-    """True when the soul review should run now (never-run, or wall-clock due)."""
-    return state.next_review_at is None or now >= state.next_review_at
+def is_due(state: ReviewCadenceState, *, now: datetime, normal_interval_s: float) -> bool:
+    """True when the soul review should run now (never-run, wall-clock due, or last run by a clock that was far ahead,
+    as in ``brain/bridge/persisted_cadence.py``, #994)."""
+    if state.next_review_at is None or now >= state.next_review_at:
+        return True
+    return state.next_review_at - now >= 2 * timedelta(seconds=normal_interval_s)
 
 
 def compute_next_state(

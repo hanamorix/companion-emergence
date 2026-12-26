@@ -80,7 +80,7 @@ def test_a_failed_engine_start_names_what_failed_and_where_but_not_the_memory(pe
     logs = [(get_log_dir() / name).read_text(encoding="utf-8") for name in ("runtime-nell.log", "cli-crash.log")]
     for text in (*logs, done.stderr):
         assert CLEAN in text, text
-        assert "sqlite3.OperationalError" in text and "Traceback (most recent call last)" in text
+        assert "sqlite_open.DamagedTextError" in text and "Traceback (most recent call last)" in text
         assert "engine_rebuild.py" in text
     assert _files_with_the_text() == []
     assert SECRET not in done.stderr + done.stdout

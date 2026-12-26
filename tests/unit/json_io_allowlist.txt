@@ -23,11 +23,11 @@ brain/emotion/vocabulary_file.py::skip::2   # held: #838 level 2
 brain/felt_time/chat_log.py::skip::1   # held: #838 level 2
 brain/files/protected_memory.py::skip::3   # held: #838 level 2
 brain/health/soul_candidate_repair.py::skip::1   # held: #838 level 2
+brain/ingest/buffer.py::skip::1   # held: #838 level 2
 brain/ingest/pipeline.py::skip::1   # held: #838 level 2
 brain/memory/recall_diagnostics.py::skip::1   # held: #838 level 2
 brain/migrator/companion_emergence.py::skip::1   # held: #838 level 2
 brain/model_migration.py::skip::1  # held: #838 level 2
-brain/notes/runner.py::skip::1   # held: #838 level 2
 brain/recovery/cli.py::skip::1   # held: #838 level 2
 
 

@@ -33,6 +33,7 @@ from brain import dev_constants, tunables
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
+from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import (
     OpenProfile,
     drop_search_index,
@@ -3726,10 +3727,10 @@ class MemoryStore:
         term absent from the vocabulary gets ``df=0`` (present in the store's
         vocabulary is exactly what "absent" means here; the caller treats
         ``df=0`` as both lowest-recall-value and, in ``_build_recall_block``,
-        "not recognised"). Fail-soft: returns ``{}`` when the store is empty
-        (``N == 0``, so any IDF would be undefined) or on any sqlite error —
-        callers fall back to non-IDF, non-``in_store`` salience. Read-only:
-        no write, no recall_count bump.
+        "not recognised"). An empty store gives ``(0, 0.0)`` for every term.
+        Fail-soft: returns ``{}`` on any sqlite error — callers fall back to
+        non-IDF, non-``in_store`` salience and must not call a term absent
+        (#428). Read-only: no write, no recall_count bump.
         """
         if not terms:
             return {}
@@ -3737,7 +3738,7 @@ class MemoryStore:
         try:
             n = int(self._conn.execute("SELECT count(*) FROM memories").fetchone()[0])
             if n == 0:
-                return {}
+                return dict.fromkeys(lowered, (0, 0.0))
             placeholders = ",".join("?" * len(lowered))
             rows = self._conn.execute(
                 f"SELECT term, doc FROM memories_vocab WHERE term IN ({placeholders})",
@@ -3745,6 +3746,7 @@ class MemoryStore:
             ).fetchall()
             df_by_term = {row["term"]: int(row["doc"]) for row in rows}
         except DATABASE_FAULTS:
+            warn_throttled(logger, "term_stats", "recall: could not look up the words of a message", exc_message=False)
             return {}
         stats: dict[str, tuple[int, float]] = {}
         for term in lowered:
@@ -4263,9 +4265,11 @@ class MemoryStore:
         return False
 
     def arc_close_grief_exists(self, arc_id: str) -> bool:
-        """True if the close of this arc was already grieved, so a close that is tried again does not grieve twice (#953)."""
-        for row in self._conn.execute("SELECT metadata_json FROM memories WHERE memory_type = 'grief_event'"):
-            meta = _safe_load_metadata(row["metadata_json"])
+        """True if the close of this arc was already grieved, so a close that is tried again does not grieve twice (#953).
+
+        Read as bytes: one grief memory with a damaged text must not fail the look, and with it every close (#992)."""
+        for (raw,) in self._conn.execute("SELECT CAST(metadata_json AS BLOB) FROM memories WHERE memory_type = 'grief_event'"):
+            meta = _safe_load_metadata(raw.decode("utf-8", "replace") if raw is not None else None)
             if meta.get("grief_subtype") == "arc_close" and meta.get("grief_referent_id") == arc_id:
                 return True
         return False

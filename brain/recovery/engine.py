@@ -727,7 +727,8 @@ def add_back(persona_dir: Path, name: str) -> str:
         noun = "memory" if len(tally.replaced) == 1 else "memories"
         mended.append(f"In {len(tally.replaced)} {noun} a damaged value was replaced.")
     if tally.left_out:
-        mended.append(f"{len(tally.left_out)} memories could be read but not added.")
+        noun = "memory" if len(tally.left_out) == 1 else "memories"
+        mended.append(f"{len(tally.left_out)} {noun} could be read but not added.")
     if not every or held_fault is not None:
         fault = held_fault or unread[0]
         raise PartlyAddedBack(

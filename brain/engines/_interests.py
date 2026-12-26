@@ -248,7 +248,8 @@ class InterestSet:
         Unknown topics return self unchanged (caller decides whether to add).
 
         If the interest is dormant and its new pull_score >= revive_threshold,
-        it will be revived to active status.
+        it will be revived to active status. One closed before #889 still has
+        the pull it was closed with; it starts from where closing puts it now.
         """
         out: list[Interest] = []
         matched = False
@@ -256,6 +257,8 @@ class InterestSet:
         for i in self.interests:
             if i.topic.lower() == lower:
                 matched = True
+                if i.status == "dormant" and i.pull_score >= revive_threshold:
+                    i = close_interest(i, pull_threshold=revive_threshold)
                 new_score = i.pull_score + amount
                 new_status = i.status
                 if i.status == "dormant" and new_score >= revive_threshold:
@@ -400,6 +403,13 @@ def derive_topic_keywords(topic: str) -> tuple[str, ...]:
         if len(out) == _KEYWORD_MAX:
             break
     return tuple(out)
+
+
+def close_interest(interest: Interest, *, pull_threshold: float = 6.0) -> Interest:
+    """The interest, dormant, with no more pull than a new one starts with: it has to earn its way back (#889, the owner's choice)."""
+    from dataclasses import replace
+
+    return replace(interest, status="dormant", pull_score=min(interest.pull_score, pull_threshold - 1.0))
 
 
 def spawn_interest(

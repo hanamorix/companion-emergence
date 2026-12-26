@@ -1091,11 +1091,11 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/felt_time/chat_log.py",
         "brain/files/protected_memory.py",
         "brain/health/soul_candidate_repair.py",
+        "brain/ingest/buffer.py",
         "brain/ingest/pipeline.py",
         "brain/memory/recall_diagnostics.py",
         "brain/migrator/companion_emergence.py",
         "brain/model_migration.py",
-        "brain/notes/runner.py",
         "brain/recovery/cli.py",
     }, held
     from tests.source_tree import brain_sources

@@ -262,8 +262,9 @@ def run_central_pass(
             continue
         try:
             if job.cadence_file is not None:
+                assert job.interval_s is not None
                 state = states.get(job.name)
-                due = state is not None and persisted_cadence.is_due(state, now=now_wall())
+                due = state is not None and persisted_cadence.is_due(state, now=now_wall(), interval_s=job.interval_s)
             else:
                 assert job.has_work is not None
                 due = bool(job.has_work())

@@ -769,7 +769,7 @@ def test_nothing_changes_before_the_yes_and_the_yes_swaps_the_pair(persona, star
 
     assert [state for state, _ in seen] == ["salvage_question"] * 2
     assert "5 memories" in seen[0][1] and "3 links" in seen[0][1] and "cannot be fully trusted" in seen[0][1]
-    assert "1 entries could be read but not kept." in seen[0][1]
+    assert "1 entry could be read but not kept." in seen[0][1]
     assert "If you say no, nothing is changed and the app stays stopped." in seen[0][1] and "for 14 days" in seen[0][1]
     assert _note(persona) is None and starts == ["bob"] and other.exists()
     assert [p.name for p in persona.glob("question_request*")] == [other.name]
@@ -1721,7 +1721,7 @@ def test_the_add_back_mends_what_it_adds_and_says_how_many(persona, copy):
     faded = _query(persona / "memories.db", "SELECT state, content_snapshot, recall_count FROM memories WHERE id = 'b'")
     assert faded == [("fading", "full b", 2.0 if copy else 0.0)]
     counts = (2, 0) if copy else (1, 1)
-    left = f" {counts[1]} memories could be read but not added." if counts[1] else ""
+    left = " 1 memory could be read but not added." if counts[1] else ""
     noun = "memory" if counts[0] == 1 else "memories"
     assert words.endswith(f"In {counts[0]} {noun} a damaged value was replaced.{left}")
 

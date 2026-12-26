@@ -246,7 +246,7 @@ def _render_candidate_summary(c: InitiateCandidate, *, now: datetime) -> str:
     """Render a single candidate for D's user message."""
     try:
         c_ts = datetime.fromisoformat(c.ts)
-        age_min = int((now - c_ts).total_seconds() / 60)
+        age_min = max(0, int((now - c_ts).total_seconds() / 60))  # an impulse can be from a clock that ran ahead (#994)
         age_str = f"{age_min} min ago"
     except ValueError:
         age_str = "unknown"

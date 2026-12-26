@@ -42,6 +42,12 @@ def test_a_missing_program_and_one_that_fails_both_stop_the_check(monkeypatch, t
         check.main()
 
 
+def test_a_repair_that_reads_without_the_program_stops_the_check(monkeypatch):
+    monkeypatch.setattr("brain.utils.sqlite_open.bundled_sqlite3", lambda: None)
+    with pytest.raises(SystemExit, match="did not read the damaged database"):
+        check.check_salvage()
+
+
 def test_a_program_with_linenoise_in_it_needs_the_notice_beside_it(tmp_path):
     program = tmp_path / "sqlite3"
     program.write_bytes(b"\x00nothing else in here\x00")

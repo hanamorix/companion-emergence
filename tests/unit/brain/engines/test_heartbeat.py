@@ -514,6 +514,32 @@ def test_second_tick_leaves_stored_emotions_as_written(live_engine: HeartbeatEng
     assert reloaded._stored_emotions == {"love": 9.0, "tenderness": 5.0}
 
 
+@pytest.mark.parametrize(
+    ("days_away", "left"),
+    [
+        pytest.param(6, 0.83, marks=pytest.mark.no_base_failure(reason="a gap under the limit fades in full, as before")),
+        (8, 0.82),
+        (90, 0.82),
+        (3650, 0.82),
+    ],
+)
+def test_one_gap_fades_the_links_by_a_week_at_most(live_engine: HeartbeatEngine, days_away: int, left: float) -> None:
+    """#1025: links lose 0.01 a day, so a hundred days with the app closed, or one tick under a clock that was wrong,
+    took every one of 1 or less. The owner chose the limit: one gap counts for seven days at most."""
+    live_engine.hebbian.strengthen("a", "b", delta=0.89)
+    HeartbeatConfig(dream_every_hours=99999, emit_memory="never").save(live_engine.config_path)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_tick_at -= timedelta(days=days_away)
+    state.save(live_engine.state_path)
+
+    live_engine.run_tick(trigger="open")
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(left, abs=1e-4)
+    live_engine.run_tick(trigger="close")  # what the limit left out is not taken off later
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(left, abs=1e-4)
+
+
 def test_dream_gate_respects_config(live_engine: HeartbeatEngine) -> None:
     """dream_every_hours config gates dream firing."""
     _seed_conversation(live_engine.store, "seed", importance=9.0)
@@ -832,6 +858,33 @@ def test_the_heartbeat_memory_prompt_names_no_decay_pass(
     assert "decay" not in captured["system"].lower()
     assert "—" not in captured["system"]
     assert captured["system"].startswith("You are Nell. You just finished a background heartbeat cycle")
+
+
+def test_the_tick_after_a_clock_that_ran_ahead_counts_no_negative_time(
+    live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#994: that tick dreams, so it also writes a heartbeat memory; the last tick was "a year from now" then."""
+    prompts: list[str] = []
+
+    class CapturingProvider(FakeProvider):
+        def generate(self, prompt, *, system=None):
+            prompts.append(prompt)
+            return super().generate(prompt, system=system)
+
+    monkeypatch.setattr("brain.engines.heartbeat.build_tier_provider", lambda persona_dir, tier: CapturingProvider())
+    _seed_conversation(live_engine.store, "seed", importance=9.0)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    state.last_tick_at = state.last_dream_at = state.last_tick_at + timedelta(days=365)
+    state.save(live_engine.state_path)
+
+    result = live_engine.run_tick(trigger="close")
+
+    assert result.dream_id is not None and result.heartbeat_memory_id is not None
+    assert [p for p in prompts if p.startswith("elapsed=")] == ["elapsed=0.0h, edges_pruned=0, dream_fired=yes"]
+    assert result.elapsed_seconds == 0.0
+    row = json.loads(live_engine.heartbeat_log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["elapsed_seconds"] == 0.0
 
 
 def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_loads_and_carries_it(

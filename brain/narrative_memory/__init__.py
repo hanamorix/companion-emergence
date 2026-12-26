@@ -33,6 +33,7 @@ from brain.narrative_memory.state import (
     load_or_recover,
     save_state,
 )
+from brain.utils.sqlite_open import may_heal
 
 _LOG = logging.getLogger(__name__)
 
@@ -105,7 +106,6 @@ def run_pass(
     touched_arc_ids: set[str] = set()
 
     # --- Moment sweep (#676 D2, D4) ---
-    # Read before the logs are, so a moment written while they are read falls after the cursor.
     sweep_time = _now_iso()
     cursor = _parse_ts(state.anchor_cursor_iso)
     moments: list[_MomentLike] = []
@@ -120,8 +120,10 @@ def run_pass(
         until = _parse_ts(sweep_time)
         fresh = [(at, m) for at, m in timed if at is not None and cursor < at <= until]
         moments = [m for _, m in sorted(fresh, key=lambda pair: pair[0])]
-    if cursor_move != "held":
+    if cursor_move == "cutover":
         state.anchor_cursor_iso = sweep_time
+    elif moments:  # the last moment read, not this pass's time: a clock that runs ahead must not skip what follows (#955)
+        state.anchor_cursor_iso = moments[-1].ts_iso
 
     # What this pass opens, adds and evicts, logged in one write before anything grieves or closes (#676 D27). Several
     # moments can share one time, so a rebuilt cursor cannot tell which of them a half-written log had taken.
@@ -370,12 +372,17 @@ def run_pass(
                 continue
 
             try:
+                weighed = _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id, closing=True)
                 had_loss = _had_something_to_lose(arc, store_for_grief, grave_by_id)
-            except Exception:  # noqa: BLE001 - one damaged member must not keep every arc open
+            except Exception as exc:  # noqa: BLE001 - one damaged member must not keep every arc open
+                if may_heal(exc):
+                    # Can heal: closed now, this arc would never be grieved, so it waits for the next pass (#992).
+                    _LOG.warning("narrative_memory: arc_id=%s could not be read; it stays open for now", arc_id, exc_info=True)
+                    continue
                 _LOG.exception("narrative_memory: cannot tell what arc_id=%s lost; it closes without grief", arc_id)
                 had_loss = False
             closed = _replace(
-                _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id),
+                weighed,
                 state="closed",
                 closed_at_iso=_now_iso(),
                 lived_age_at_close=lived_age_now,
@@ -462,14 +469,18 @@ def _had_something_to_lose(arc: Arc, store: Any, grave_by_id: dict[Any, dict] | 
     )
 
 
-def _weighed(arc: Arc, *, store: Any, persona_dir: Path, grave_by_id: dict[Any, dict] | None) -> Arc:
+def _weighed(
+    arc: Arc, *, store: Any, persona_dir: Path, grave_by_id: dict[Any, dict] | None, closing: bool = False
+) -> Arc:
     """The arc with its members' strongest feeling as its weight. When that cannot be read, the arc keeps the weight it
-    has: one damaged member must not fail every pass."""
+    has: one damaged member must not fail every pass. For a closing arc, an error that can heal is raised (#992)."""
     try:
         strongest, dominant = _compute_arc_close_emotion_inputs(
             arc=arc, store=store, persona_dir=persona_dir, grave_by_id=grave_by_id
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if closing and may_heal(exc):
+            raise
         _LOG.exception("narrative_memory: cannot read what arc_id=%s feels; it keeps its weight", arc.id)
         return arc
     return _replace(arc, max_member_emotion_normalised=strongest, dominant_non_grief_emotion=dominant)

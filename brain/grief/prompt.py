@@ -218,15 +218,14 @@ def _read_closed_arcs(persona_dir: Path) -> list[dict]:
     simply passed is no loss, so the block never names it (#676 D25).
 
     Returns a list of dicts shaped for the ranker: id, title, closed_at_iso,
-    max_member_emotion_normalised. Recovers gracefully if narrative-memory
-    state is missing or unreadable — returns [].
+    max_member_emotion_normalised; [] if there is no narrative-memory state yet.
+    One that cannot be opened raises: the block is then left out, because "still."
+    would say that no arc was lost (#428). Damaged content is recovered from the
+    arcs log, or counts as none.
     """
-    try:
-        from brain.narrative_memory.state import load_or_recover
+    from brain.narrative_memory.state import load_or_recover
 
-        state = load_or_recover(persona_dir)
-    except Exception:
-        return []
+    state = load_or_recover(persona_dir)
 
     out: list[dict] = []
     for arc in getattr(state, "recently_closed", []) or []:

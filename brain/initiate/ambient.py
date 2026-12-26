@@ -19,6 +19,7 @@ from pathlib import Path
 
 from brain.initiate.audit import read_recent_audit
 from brain.memory.store import MemoryStore
+from brain.persona_config import PersonaConfig
 from brain.utils.time import format_local, local_display
 
 
@@ -60,14 +61,15 @@ def build_outbound_recall_block(
         lines.append(f'- {local_display(r.ts)} ({urgency}) — "{preview}" — state: {state}')
 
     if unclear_rows:
+        user_name = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).user_name or "the user"
         lines.append("")
         lines.append("Pending uncertainty:")
         for r in unclear_rows:
             preview = r.subject[:60] if r.subject else "(no subject)"
             # tz-local-display: outbound-recall "Pending uncertainty" row ts
             lines.append(
-                f'- {local_display(r.ts)} — "{preview}" — acknowledged_unclear '
-                "(no clear topical thread since you saw it)"
+                f'- {local_display(r.ts)}: "{preview}", acknowledged_unclear '
+                f"({user_name} wrote in the chat within an hour of seeing it; it may or may not have been an answer)"
             )
 
     return "\n".join(lines)

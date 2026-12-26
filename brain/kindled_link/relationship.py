@@ -410,7 +410,7 @@ def reflection_is_due(persona_dir, peer_id: str, now: datetime, *, interval_hour
         elapsed_h = (now - datetime.fromisoformat(last)).total_seconds() / 3600.0
     except (ValueError, TypeError):
         return True
-    return elapsed_h >= interval_hours
+    return abs(elapsed_h) >= interval_hours  # a last run that far ahead was by a wrong clock (#994)
 
 
 def save_reflection_cadence(persona_dir, peer_id: str, now: datetime) -> None:

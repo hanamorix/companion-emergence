@@ -66,6 +66,7 @@ from brain.initiate.emit import (
 from brain.initiate.gates import check_send_allowed
 from brain.initiate.memory import write_initiate_memory
 from brain.initiate.reflection import (
+    DDecision,
     DProviderError,
     DRateLimitError,
     DTimeoutError,
@@ -160,6 +161,8 @@ def _process_one_candidate(
     from brain.bridge.cli_throttle import ThrottleDeferred
 
     audit_id = make_audit_id(now)
+    # Read before the first model call and outside the `try`: an unreadable log raises here, so the candidate stays queued.
+    send_history = [] if candidate.kind == "voice_edit_proposal" else _build_send_history(persona_dir, now)
     try:
         if candidate.kind == "voice_edit_proposal":
             proposal = candidate.proposal or {}
@@ -258,7 +261,7 @@ def _process_one_candidate(
             decision_result = compose_decision(
                 provider,
                 rendered_message=tone_rendered,
-                recent_send_history=_build_send_history(persona_dir, now),
+                recent_send_history=send_history,
                 current_local_time=now,
                 voice_edit_acceptance_rate=None,
                 companion_name=companion_name,
@@ -464,7 +467,10 @@ def run_initiate_review_tick(
     # Before anything reads the queue: files moved to damaged_files/ because they could not be read come back in (#838 2.3).
     # When damaged_files/ cannot be listed this raises, so the review and the two jobs below stand still until it can.
     held = take_in_leftover_candidates(persona_dir)
-    run_calibration_closer_tick(persona_dir, now=now)
+    try:
+        run_calibration_closer_tick(persona_dir, now=now)
+    except Exception:
+        logger.exception("initiate review tick: could not bring the gate's track record up to date")
     run_resonance_tick(persona_dir, now=now, is_rest_state=is_rest_state)
     candidates = [
         c
@@ -474,6 +480,7 @@ def run_initiate_review_tick(
 
     if not candidates:
         return
+    _build_send_history(persona_dir, now)  # an unreadable log ends the tick here, before the gate's calls are paid for
 
     # --- D-reflection gate ---------------------------------------------------
     from brain.initiate.ambient import build_outbound_recall_block
@@ -547,6 +554,35 @@ def run_initiate_review_tick(
             # 3-failure promote-all below is not reached; the cadence retries next tick.
             logger.info("initiate review: D-reflection deferred: %s", exc)
             return
+        # candidate_index is the number the candidate was shown under in D's user message ("[1]", "[2]", ...), counting
+        # from 1 (#841). The first decision for a candidate counts; one candidate gets one outcome.
+        decided: dict[str, DDecision] = {}
+        for d in result.decisions:
+            if not 1 <= d.candidate_index <= len(candidates):
+                logger.warning(
+                    "D returned out-of-range candidate_index=%d (queue len=%d); skipping decision",
+                    d.candidate_index,
+                    len(candidates),
+                )
+            elif candidates[d.candidate_index - 1].candidate_id in decided:
+                logger.warning(
+                    "D returned a second decision for candidate_index=%d; keeping the first", d.candidate_index
+                )
+            else:
+                decided[candidates[d.candidate_index - 1].candidate_id] = d
+        # A candidate without a decision is recorded too (`decision` null): its impulse did come up.
+        dcall.decisions = [
+            {
+                "candidate_id": c.candidate_id,
+                "source": c.source,
+                "source_id": c.source_id,
+                "decision": d.decision if d else None,
+                "confidence": d.confidence if d else None,
+                "reason": d.reason if d else None,
+            }
+            for c in candidates
+            for d in (decided.get(c.candidate_id),)
+        ]
         append_d_call_row(persona_dir, dcall)
 
         if not result.decisions and dcall.failure_type is not None:
@@ -594,8 +630,6 @@ def run_initiate_review_tick(
                 return
             if dcall.failure_type == "rate_limit":
                 # Demote all to draft_space, remove from queue.
-                from brain.initiate.reflection import DDecision
-
                 for c in candidates:
                     synthetic = DDecision(
                         candidate_index=0,
@@ -614,36 +648,14 @@ def run_initiate_review_tick(
                 # Unknown failure type — promote all as safe default.
                 promote_ids = {c.candidate_id for c in candidates}
         else:
-            # Build the set of promoted candidate IDs from D's decisions. candidate_index is the number the
-            # candidate was shown under in D's user message ("[1]", "[2]", ...), counting from 1 (#841).
             promote_ids: set[str] = set()
-            decided_indices: set[int] = set()  # 0-based positions a decision was applied to
-            for d in result.decisions:
-                if not 1 <= d.candidate_index <= len(candidates):
-                    logger.warning(
-                        "D returned out-of-range candidate_index=%d (queue len=%d); skipping decision",
-                        d.candidate_index,
-                        len(candidates),
-                    )
-                    continue
-                idx = d.candidate_index - 1
-                if idx in decided_indices:
-                    # The first decision for a candidate counts; one candidate gets one outcome (#841).
-                    logger.warning(
-                        "D returned a second decision for candidate_index=%d; keeping the first", d.candidate_index
-                    )
-                    continue
-                decided_indices.add(idx)
-                c = candidates[idx]
-                if d.decision == "filter":
+            for c in candidates:
+                d = decided.get(c.candidate_id)
+                if d is not None and d.decision == "filter":
                     if not remove_candidate(persona_dir, c.candidate_id):
                         return  # B24: not out, so no draft line
                     demote_to_draft_space(persona_dir, candidate=c, decision=d, now=now)
-                else:
-                    promote_ids.add(c.candidate_id)
-            # Any candidate not covered by a D decision is promoted (safe default).
-            for i, c in enumerate(candidates):
-                if i not in decided_indices:
+                else:  # promoted, or not covered by a D decision (safe default)
                     promote_ids.add(c.candidate_id)
 
         # --- Three-prompt composition loop (promoted candidates only) -------

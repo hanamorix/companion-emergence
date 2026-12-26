@@ -22,6 +22,7 @@ from brain.chat.voice import read_own_voice
 from brain.engines._interests import (
     Interest,
     InterestSet,
+    close_interest,
     interests_lock,
     keyword_in_words,
     spawn_interest,
@@ -460,10 +461,9 @@ class ResearchEngine:
                 )
                 current = next((i for i in interests.interests if i.id == winner.id), None)
                 if current is not None:
-                    new_status = "dormant" if session.verdict == "close" else current.status
-                    interests = interests.upsert(
-                        dataclasses.replace(current, last_researched_at=now, status=new_status)
-                    )
+                    if session.verdict == "close":
+                        current = close_interest(current, pull_threshold=self.pull_threshold)
+                    interests = interests.upsert(dataclasses.replace(current, last_researched_at=now))
                 for topic in session.spawn_topics:
                     interests, _ = spawn_interest(
                         interests,

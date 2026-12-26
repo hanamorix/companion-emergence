@@ -200,7 +200,8 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> 
         )
         failed = [r.raw for r in results if r.outcome == "cannot_write"]
         if failed:
-            vocabulary_skipped_reason = f"could not be converted: the vocabulary file could not be written ({len(failed)} names)"
+            noun = "name" if len(failed) == 1 else "names"
+            vocabulary_skipped_reason = f"could not be converted: the vocabulary file could not be written ({len(failed)} {noun})"
         vocabulary_emotions_migrated = sum(1 for r in results if r.changed)  # what was written, whatever else failed
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         vocabulary_skipped_reason = f"could not be converted: {exc}"

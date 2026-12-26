@@ -544,6 +544,14 @@ FADE_IMPORTANCE_GAIN = 2.0
 # FADE_IMPORTANCE_GAIN so importance-10 survives >= 2 lived-years.
 HORIZON_IMPORTANCE_GAIN = 52.0
 
+# --- links by meaning (#960) ---------------------------------------------------
+# `brain.memory.links`: a new memory, or a dream about a memory without links, is linked to the COUNT memories most like
+# it, at the WEIGHT `add_memory` starts its links at (it fades in about 50 days unless a dream strengthens it). A memory
+# that already has MAX_PER_MEMORY links gets no more this way, so no single memory becomes a neighbour of everything.
+ALIKE_LINK_COUNT: int = 3
+ALIKE_LINK_WEIGHT: float = 0.5
+ALIKE_LINK_MAX_PER_MEMORY: int = 10
+
 # --- narrative memory arcs (moved here, #531) --------------------------------
 # `brain.narrative_memory.policy` (spec §2): an arc closes when its last extension was this many lived-hours ago,
 # and keeps at most this many members (past it related memories are evicted first, the lowest salience before the rest).

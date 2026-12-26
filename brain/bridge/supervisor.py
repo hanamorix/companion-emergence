@@ -115,6 +115,7 @@ from brain.ingest.pipeline import (
 )
 from brain.initiate.audit import awaits_answer
 from brain.initiate.review import _rest_state_from_energy, run_initiate_review_tick
+from brain.initiate.silence import record_silences
 from brain.initiate.user_pattern import compute_user_presence
 from brain.memory import cost_series, embeddings, floor_startup, recall_diagnostics, reranker
 from brain.memory.embedding_backfill import (
@@ -706,7 +707,9 @@ def run_folded(
                     break
                 if (
                     soul_review_interval_s is not None
-                    and soul_cadence.is_due(soul_cadence_state, now=datetime.now(UTC))
+                    and soul_cadence.is_due(
+                        soul_cadence_state, now=datetime.now(UTC), normal_interval_s=soul_review_interval_s
+                    )
                     and cli_throttle.slot_available()
                 ):
                     model_failures = 0
@@ -763,7 +766,7 @@ def run_folded(
                 if _stopping():  # #456 (D2): nothing new starts after a stop
                     break
                 if log_rotation_cadence_state is not None and persisted_cadence.is_due(
-                    log_rotation_cadence_state, now=datetime.now(UTC)
+                    log_rotation_cadence_state, now=datetime.now(UTC), interval_s=log_rotation_interval_s
                 ):
                     try:
                         _run_log_rotation_tick(persona_dir, event_bus)
@@ -789,7 +792,9 @@ def run_folded(
                     break
                 if (
                     vocab_repair_cadence_state is not None
-                    and persisted_cadence.is_due(vocab_repair_cadence_state, now=datetime.now(UTC))
+                    and persisted_cadence.is_due(
+                        vocab_repair_cadence_state, now=datetime.now(UTC), interval_s=vocab_repair_interval_s
+                    )
                     and (not vocab_repair_refused or cli_throttle.slot_available())
                 ):
                     vocab_repair_refused = False
@@ -812,7 +817,7 @@ def run_folded(
                 if _stopping():  # #456 (D2): nothing new starts after a stop
                     break
                 if pending_reconcile_cadence_state is not None and persisted_cadence.is_due(
-                    pending_reconcile_cadence_state, now=datetime.now(UTC)
+                    pending_reconcile_cadence_state, now=datetime.now(UTC), interval_s=pending_reconcile_interval_s
                 ):
                     try:
                         _run_pending_reconcile_tick(persona_dir)
@@ -835,7 +840,9 @@ def run_folded(
                     break
                 if (
                     voice_cadence_state is not None
-                    and persisted_cadence.is_due(voice_cadence_state, now=datetime.now(UTC))
+                    and persisted_cadence.is_due(
+                        voice_cadence_state, now=datetime.now(UTC), interval_s=voice_reflection_interval_s
+                    )
                     and cli_throttle.slot_available()
                 ):
                     voice_refused = False
@@ -3441,7 +3448,9 @@ def _deploy_recalibration_due(persona_dir: Path) -> bool:
             retry_cadence = persisted_cadence.load_cadence(
                 persona_dir, _DEPLOY_RECAL_RETRY_CADENCE_FILE
             )
-            if not persisted_cadence.is_due(retry_cadence, now=datetime.now(UTC)):
+            if not persisted_cadence.is_due(
+                retry_cadence, now=datetime.now(UTC), interval_s=_DEPLOY_RECAL_RETRY_INTERVAL_SECONDS
+            ):
                 logger.debug(
                     "deploy recalibration check: %s has no persisted floor yet (Change 1's "
                     "data-starvation ramp, or a genuinely fresh install) and was already "
@@ -3578,6 +3587,15 @@ def _run_initiate_review_tick(
         cap_per_tick = getattr(config, "initiate_review_cap_per_tick", 3) or 3
     except Exception:
         cap_per_tick = 3
+    # Before the presence read: the ignore streak in it counts what this records (#941).
+    try:
+        record_silences(persona_dir)
+    except Exception as exc:
+        warn_throttled(
+            logger, "supervisor:record_silences",
+            "supervisor initiate review: messages passed over could not be recorded (%s); the next tick tries again",
+            type(exc).__name__, exc_message=False,
+        )
     try:
         _user_presence = compute_user_presence(persona_dir)
     except Exception:

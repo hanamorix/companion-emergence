@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { acceptVoiceEdit, fetchActiveSession, fetchChatHistory, getBridgeCredentials, newSession, rejectVoiceEdit, snapshotSession, uploadImage, type VoiceEditWaiting } from "../bridge";
+import { acceptVoiceEdit, fetchActiveSession, fetchChatHistory, getBridgeCredentials, newSession, rejectVoiceEdit, snapshotSession, uploadImage, type MessageWaiting, type VoiceEditWaiting } from "../bridge";
 import { subscribeToBridgeEvents, type EventStream } from "../bridgeEvents";
 import { InitiateBanner, type InitiateMessage } from "./InitiateBanner";
 import { VoiceEditPanel, type VoiceEditProposal } from "./VoiceEditPanel";
@@ -176,6 +176,9 @@ interface Props {
   /** The voice edits still waiting for an answer, so a reload keeps their panels (#925).
    *  Source: PersonaState.voice_edits_waiting from /persona/state. */
   waitingVoiceEdits?: VoiceEditWaiting[];
+  /** Her messages of the last 24 hours still waiting for an answer, so a reload keeps their cards (#936).
+   *  Source: PersonaState.messages_waiting from /persona/state. */
+  waitingMessages?: MessageWaiting[];
 }
 
 /** The panel's proposal from an `initiate_delivered` event or an entry of `waitingVoiceEdits`: both carry the same fields. */
@@ -205,7 +208,7 @@ function voiceEditProposal(auditId: string, body: string, fields: Record<string,
  * message on the `done` frame. Avatar speaking animation runs from
  * stream-open until done, so the mouth animates while text appears.
  */
-export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltTimeRecovered = false, eventStream, mode = "live", uploadMaxBytes, waitingVoiceEdits }: Props) {
+export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltTimeRecovered = false, eventStream, mode = "live", uploadMaxBytes, waitingVoiceEdits, waitingMessages }: Props) {
   // A ref because the paste listener is bound once: it must judge by the cap of now, not the first render's.
   const uploadMaxRef = useRef(uploadMaxBytes);
   uploadMaxRef.current = uploadMaxBytes;
@@ -269,6 +272,30 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
   useEffect(() => {
     if (waitingVoiceEdits) addVoiceEdits(waitingVoiceEdits.map((w) => voiceEditProposal(w.audit_id, w.body, { ...w })));
   }, [waitingVoiceEdits]);
+  // The cards answered or closed here: a /persona/state read just before that still lists them (#936). A card given back
+  // after a failed reply is put back directly.
+  const doneCardsRef = useRef<Set<string>>(new Set());
+  // A banner given back after a failed card reply mounts again; its message was already read, so "read" is posted once per id.
+  const readPostedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const cards = (waitingMessages ?? []).filter((m) => !doneCardsRef.current.has(m.audit_id));
+    // The brain already knows these were seen, and may have noted more since: "read" again would undo that.
+    for (const m of cards) if (m.state !== "delivered") readPostedRef.current.add(m.audit_id);
+    setActiveBanners((prev) => {
+      const added = cards.filter((m) => !prev.some((b) => b.auditId === m.audit_id));
+      if (added.length === 0) return prev;
+      return [
+        ...prev,
+        ...added.map((m) => ({
+          auditId: m.audit_id,
+          body: m.body,
+          urgency: m.urgency,
+          state: m.state as InitiateMessage["state"],
+          timestamp: m.timestamp,
+        })),
+      ];
+    });
+  }, [waitingMessages]);
   const sessionRef = useRef<string | null>(null);
   const cancelRef = useRef<(() => void) | null>(null);
   // Monotonic bubble-id counter. Seeded from Date.now() so it starts well
@@ -502,8 +529,6 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
     }
   }
 
-  // A banner given back after a failed card reply mounts again; its message was already read, so "read" is posted once per id.
-  const readPostedRef = useRef<Set<string>>(new Set());
   const onBannerMounted = (auditId: string) => {
     if (readPostedRef.current.has(auditId)) return;
     readPostedRef.current.add(auditId);
@@ -511,6 +536,7 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
   };
   const onBannerDismiss = (auditId: string) => {
     void postInitiateState(auditId, "dismissed");
+    doneCardsRef.current.add(auditId);
     setActiveBanners((prev) => prev.filter((b) => b.auditId !== auditId));
   };
 
@@ -880,6 +906,7 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
   const onCardSendReply = (auditId: string, text: string) => {
     if (streaming || resolvingSession || !text.trim()) return;   // don't double-stream; don't send empty
     const banner = activeBanners.find((b) => b.auditId === auditId);
+    doneCardsRef.current.add(auditId); // the next /persona/state must not bring the card back while its reply is on the way
     setActiveBanners((prev) => prev.filter((b) => b.auditId !== auditId));
     const prepend: Message[] = banner
       ? [{ id: nextBubbleId(), from: "nell", text: banner.body, time: formatTime(), reachedOut: true }]

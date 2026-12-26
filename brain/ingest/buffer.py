@@ -668,6 +668,45 @@ def last_user_turn_ts(persona_dir: Path, *, read_only: bool = False) -> datetime
     return _latest_user_ts_in_archive(persona_dir, best, read_only=read_only)
 
 
+def last_conversation_turns(persona_dir: Path) -> list[dict]:
+    """The user and assistant rows, oldest first, of the conversation that holds the user's last turn; [] for none.
+
+    Its archived rows come first, then those still in its active file; a row in both (a close that stopped halfway) counts
+    once. A row with an unusable speaker or text is left out, and a file that cannot be read is skipped with a log line."""
+    last = last_user_turn_ts(persona_dir)
+    if last is None:
+        return []
+
+    def read(path: Path) -> list[dict]:
+        try:
+            return read_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)
+        except Exception:
+            logger.exception("last_conversation_turns: %s cannot be read; skipped", path.name)
+            return []
+
+    # The active files before the archive: rows only move from the first to the second, so none is missed in between.
+    folder = persona_dir / "active_conversations"
+    active = {sid: read(folder / f"{sid}.jsonl") for sid in list_active_sessions(persona_dir)}
+    archived: dict[str, list[tuple[int, Path]]] = {}
+    for path in archived_files_written_since(persona_dir, _EPOCH):
+        if (parsed := conversation_file_session(path.name)) is not None:
+            archived.setdefault(parsed[0], []).append((parsed[1], path))
+    newest = next(
+        (sid for sid, rows in active.items() if any(r.get("speaker") == "user" and lenient_utc(r.get("ts")) == last for r in rows)),
+        None,
+    )
+    if newest is None:  # its archive was last written at or after that turn, so no older one is opened
+        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := conversation_file_session(p.name))}
+        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid) == last), "")
+    rows = [row for _, path in sorted(archived.get(newest, [])) for row in read(path)] + active.get(newest, [])
+    turns = {
+        (str(row.get("ts")), row["speaker"], row["text"]): row
+        for row in rows
+        if row.get("speaker") in ("user", "assistant") and isinstance(row.get("text"), str) and row["text"].strip()
+    }
+    return list(turns.values())
+
+
 # --- Archive commit marker (Bug 3: idempotent archive-under-crash-retry) -----
 # A durable sidecar proving a specific archive-append batch completed, so a
 # crash-retry compaction pass can skip a redundant re-append ONLY when the

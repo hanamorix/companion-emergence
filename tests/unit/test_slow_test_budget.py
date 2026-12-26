@@ -1,7 +1,8 @@
 """The slow-test budget (#540, J12): the rule, the planted tests that show it bites, and the ratchet on the number of marks.
 
-Planted test files run in an in-process inner pytest session with the budget switched on through the environment and
-shrunk to 0.05 s of CPU so the plants stay quick (`KINDLED_SLOW_BUDGET_S`); they burn CPU in a loop (a sleep would not count).
+Planted test files run in an inner pytest session (in-process, except where it would leave something behind) with the budget
+switched on through the environment and shrunk to 0.05 s of CPU so the plants stay quick (`KINDLED_SLOW_BUDGET_S`); they burn
+CPU in a loop (a sleep would not count).
 """
 
 from __future__ import annotations
@@ -166,6 +167,38 @@ def test_with_the_budget_off_everything_passes(pytester: pytest.Pytester, monkey
         m.setenv("KINDLED_SLOW_BUDGET_S", "0.05")
         result = pytester.runpytest("-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:tdd-guard")
     result.assert_outcomes(passed=6, failed=1, xpassed=1)  # only the test that fails by itself
+
+
+_CLEAN_UP_PLANT = '''
+import gc
+
+KEPT = [[]]
+
+
+def test_the_garbage_collector_leaves_out_what_was_there_before_the_first_test():
+    made_by_the_test = [[]]
+    seen = {id(o) for o in gc.get_objects()}
+    assert id(made_by_the_test) in seen
+    assert id(KEPT) not in seen
+'''
+
+
+@pytest.mark.no_base_failure(
+    reason="test-suite machinery (#1003): the fix is in tests/conftest.py, which the base check keeps at the PR head; without it the plant finds KEPT and fails"
+)
+def test_a_budgeted_test_does_not_pay_for_the_clean_up_of_the_whole_process(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1003: one full collection scans every object of the process, and it lands on whichever test is running."""
+    pytester.makeini(_INNER_INI)
+    pytester.makeconftest("from tests.conftest import pytest_collection_finish  # noqa: F401\n")
+    pytester.makepyfile(_CLEAN_UP_PLANT)
+    with monkeypatch.context() as m:
+        m.setenv("KINDLED_SLOW_BUDGET", "1")
+        m.setenv("PYTHONPATH", str(REPO))
+        # A process of its own: what the hook freezes would stay frozen in this one for the rest of the session.
+        result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:tdd-guard")
+    result.assert_outcomes(passed=1)
 
 
 _LOG_PLANTS = '''

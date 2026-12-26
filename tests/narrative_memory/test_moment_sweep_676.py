@@ -152,17 +152,12 @@ def test_an_unknown_lived_age_holds_the_moments_for_the_next_pass(persona: Path,
     assert [a.title for a in _open(persona)] == ["dream"]
 
 
-def test_the_cursor_is_the_time_just_before_the_logs_were_read(persona: Path) -> None:
-    read_at: list[str] = []
-
-    def sweep(_dir: Path, cursor: str) -> list[_Moment]:
-        assert cursor == _CURSOR
-        read_at.append(datetime.now(UTC).isoformat())
-        return []
-
-    before = datetime.now(UTC).isoformat()
-    _pass(persona, sweep)
-    assert before <= load_or_recover(persona).anchor_cursor_iso <= read_at[0]
+def test_the_cursor_is_the_last_moment_read_not_the_time_of_the_pass(persona: Path) -> None:
+    """So a moment logged while the logs are read, or after a pass whose clock ran ahead, is still to come (#955)."""
+    _pass(persona, [])
+    assert load_or_recover(persona).anchor_cursor_iso == _CURSOR
+    _pass(persona, [_Moment("tea", ("m1",))])
+    assert load_or_recover(persona).anchor_cursor_iso == _LATER
 
 
 def test_a_moment_taken_twice_changes_nothing(persona: Path) -> None:
@@ -312,7 +307,7 @@ def test_with_no_memory_store_nothing_closes_and_moments_are_still_taken(
         result = _pass(persona, [_Moment("dream", ("m1",))], **over)
     state = load_or_recover(persona)
     assert (result["opened"], result["closed"], result["cursor"]) == (1, 0, "moved")
-    assert state.open["stale"].max_member_emotion_normalised == 0.7 and state.anchor_cursor_iso > _LATER
+    assert state.open["stale"].max_member_emotion_normalised == 0.7 and state.anchor_cursor_iso == _LATER
 
     if how != "missing":
         assert _pass(persona)["closed"] == 1 and _grief(persona) == ["arc_close"]
@@ -405,7 +400,14 @@ def _grieving(persona: Path, *arc_ids: str) -> None:
     _hold(persona, *(_arc(i, "m1", _memory(persona, love=9.0), title=i, age=100.0, seed_memory_ids=("m1",)) for i in arc_ids))
 
 
-@pytest.mark.parametrize("failure", [sqlite3.OperationalError("database is locked"), OSError(28, "No space left on device")])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sqlite3.OperationalError("database is locked"),
+        OSError(28, "No space left on device"),
+        sqlite3.DatabaseError("database disk image is malformed"),  # damage, which the app repairs (#838)
+    ],
+)
 def test_an_arc_whose_grief_cannot_be_saved_stays_open_until_it_can(
     persona: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
@@ -454,6 +456,83 @@ def test_grief_that_can_never_be_written_does_not_keep_its_arc_open(
 
     monkeypatch.setattr("brain.grief.breadcrumb.write_breadcrumb", broken)
     assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == []
+
+
+@pytest.mark.parametrize(
+    "failure", [sqlite3.OperationalError("disk I/O error"), sqlite3.DatabaseError("database disk image is malformed")]
+)
+def test_an_arc_that_cannot_be_read_while_it_closes_stays_open_until_it_can(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    """Closed with one of these reads missing, it would count as no loss or as weightless and never be grieved (#992)."""
+    real = MemoryStore.get
+    reads: list[str] = []
+
+    def closing(name: str, failing: int) -> tuple[int, list[str], int]:
+        persona = tmp_path / name
+        persona.mkdir()
+        kept, gone = _memory(persona, love=9.0), _memory(persona, love=9.0)
+        _hold(persona, _arc("lost", kept, gone, age=100.0), _arc("next", kept, gone, age=100.0))
+        _forget(persona, gone)
+
+        def get(self: MemoryStore, memory_id: str, **kwargs: Any) -> Memory | None:
+            reads.append(memory_id)
+            if len(reads) == failing:
+                raise failure
+            return real(self, memory_id, **kwargs)
+
+        reads.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(MemoryStore, "get", get)
+            _pass(persona, lived=200.0)
+        _pass(persona, lived=200.0)
+        return len(_events(persona, "arc_closed")), [a.id for a in _open(persona)], _grief(persona).count("arc_close")
+
+    assert closing("whole", 0) == (2, [], 2)
+    for failing in range(1, len(reads) + 1):
+        assert closing(f"read-{failing}", failing) == (2, [], 2), f"read {failing} failed"
+
+
+def _damage(persona: Path, column: str, where: str, *values: str) -> None:
+    """Text that is not valid UTF-8: no later read can heal it."""
+    with sqlite3.connect(persona / "memories.db") as db:
+        assert db.execute(f"UPDATE memories SET {column} = CAST(x'7bff7d' AS TEXT) WHERE {where}", values).rowcount == 1
+    db.close()
+
+
+@pytest.mark.no_base_failure(reason="pins what the change leaves alone: a damaged memory does not keep any arc open (#992)")
+def test_a_damaged_memory_keeps_no_arc_open(persona: Path) -> None:
+    _grieving(persona, "a", "b", "c")
+    damaged = load_or_recover(persona).open["a"].members[1].memory_id
+    _damage(persona, "content", "id = ?", damaged)
+    assert _pass(persona, lived=200.0)["closed"] == 3 and _grief(persona) == ["arc_close"] * 2
+
+
+def test_an_arc_that_stays_unreadable_holds_back_only_itself(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _grieving(persona, "a", "b", "c")
+    unreadable = load_or_recover(persona).open["a"].members[1].memory_id
+    real = MemoryStore.get
+
+    def get(self: MemoryStore, memory_id: str, **kwargs: Any) -> Memory | None:
+        if memory_id == unreadable:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(self, memory_id, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "get", get)
+    assert _pass(persona, lived=200.0)["closed"] == 2
+    assert [a.id for a in _open(persona)] == ["a"] and _grief(persona) == ["arc_close"] * 2
+
+
+def test_a_damaged_grief_memory_keeps_no_arc_open(persona: Path) -> None:
+    """Whether a close was grieved already is looked up in all of them (#953)."""
+    _grieving(persona, "a")
+    _pass(persona, lived=200.0)
+    _damage(persona, "metadata_json", "memory_type = 'grief_event'")
+    _grieving(persona, "b")
+    assert _pass(persona, lived=200.0)["closed"] == 1
+    with sqlite3.connect(persona / "memories.db") as db:
+        assert db.execute("SELECT count(*) FROM memories WHERE memory_type = 'grief_event'").fetchone() == (2,)
+    db.close()
 
 
 def test_with_the_forgotten_memories_unreadable_nothing_closes(persona: Path) -> None:

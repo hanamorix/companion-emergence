@@ -50,6 +50,7 @@ PATH_READERS = {
     "read_raw_keys",
     "read_reflex_arcs",
     "repair_and_clean",
+    "whole_events",
 }
 #: ``<receiver>.<name>`` forms whose bare name is too common to match alone.
 QUALIFIED = {

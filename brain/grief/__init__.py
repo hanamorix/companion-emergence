@@ -30,6 +30,7 @@ from brain.grief import breadcrumb, policy
 from brain.grief.prompt import render_grief_block
 from brain.grief.recall import handle_recall_touch
 from brain.memory.store import Memory, MemoryStore
+from brain.utils.sqlite_open import may_heal
 
 log = logging.getLogger(__name__)
 
@@ -125,6 +126,7 @@ def handle_arc_close(
     except (sqlite3.OperationalError, OSError):
         log.exception("grief.handle_arc_close could not save the grief for arc_id=%s", getattr(arc, "id", "?"))
         return False
-    except Exception:
+    except Exception as exc:
         log.exception("grief.handle_arc_close failed for arc_id=%s", getattr(arc, "id", "?"))
+        return not may_heal(exc)
     return True

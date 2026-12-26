@@ -12,9 +12,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from brain.health.json_io import Recovery, iter_jsonl
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.state import LOG_FILENAME, _figures, load_or_recover
+from brain.narrative_memory.state import LOG_FILENAME, _figures, load_or_recover, whole_events
 
 _OPEN_LIMIT = 20  # as many as the closed arcs it lists
 
@@ -153,7 +152,7 @@ def _reconstruct_arcs_from_log(log_path: Path, *, persona_dir: Path | None = Non
     Idempotent member-add; tolerates missing close events (open in state).
     """
     arcs_by_id: dict[str, dict[str, Any]] = {}
-    for event in iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir):
+    for event in whole_events(log_path, persona_dir=persona_dir):
         kind = event.get("event")
         arc_id = event.get("arc_id")
         if not isinstance(arc_id, str):

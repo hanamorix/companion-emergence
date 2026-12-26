@@ -131,7 +131,7 @@ def test_a_dream_with_no_label_opens_nothing_and_still_feeds_an_open_arc(ready: 
     _dream(ready, seed_id="m1", dream_id="gone too")
     _arcs_pass(ready)
     assert [(a.title, _members(a)) for a in _open(ready)] == [("tea", ["m1", "gone too"])]
-    assert load_or_recover(ready).anchor_cursor_iso > now
+    assert load_or_recover(ready).anchor_cursor_iso > _CURSOR
 
 
 def _growth(persona_dir: Path, type_: str, name: str, seeds: tuple[str, ...], at: datetime | None = None) -> None:

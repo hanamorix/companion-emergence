@@ -183,7 +183,21 @@ def _decode_text(raw: bytes) -> str:
     except UnicodeDecodeError:
         pass  # raised outside the handler: Python's own error holds the text too, and would be kept as the context
     del raw  # a traceback that shows local variables would show it
-    raise sqlite3.OperationalError("Could not decode to UTF-8 (text left out)")
+    raise DamagedTextError("Could not decode to UTF-8 (text left out)")
+
+
+def may_heal(exc: Exception) -> bool:
+    """True when the same read or write can work later: an operational error, or damage, which the app repairs (#838 8).
+    Not a text that is not UTF-8, which no later read can heal."""
+    if isinstance(exc, DamagedTextError):
+        return False
+    return isinstance(exc, sqlite3.OperationalError) or (
+        isinstance(exc, integrity_retry.DATABASE_FAULTS) and integrity_retry.is_damage(exc)
+    )
+
+
+class DamagedTextError(sqlite3.OperationalError):
+    """A stored text is not valid UTF-8. The driver's own error type, told apart because no later read can heal it (#992)."""
 
 
 # The only journal-mode statements this module runs: the profile picks one by name, so no other text reaches the PRAGMA.
@@ -3411,7 +3425,8 @@ def mended_words(name: str, tally: RowTally) -> str | None:
         noun = "entry" if len(tally.replaced) == 1 else "entries"
         said.append(f"In {name}, a damaged value was replaced in {len(tally.replaced)} {noun}.")
     if tally.left_out:
-        said.append(f"{len(tally.left_out)} entries could be read but not kept.")
+        noun = "entry" if len(tally.left_out) == 1 else "entries"
+        said.append(f"{len(tally.left_out)} {noun} could be read but not kept.")
     return " ".join(said) or None
 
 
