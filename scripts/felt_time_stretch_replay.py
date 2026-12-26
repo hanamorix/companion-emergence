@@ -22,6 +22,7 @@ Usage (from the repo root):
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import statistics
 import sys
@@ -41,11 +42,11 @@ _TICK = timedelta(minutes=15)  # the supervisor heartbeat, so moments in one tic
 
 
 def _rows(path: Path) -> list[dict]:
-    """Every JSON object line of a JSONL file; a bad line is skipped (stdlib only, read-only)."""
+    """Every JSON object line of a JSONL file (`.gz` too); a bad line is skipped (stdlib only, read-only)."""
     if not path.exists():
         return []
     out = []
-    with path.open(encoding="utf-8") as f:
+    with (gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8") as f:
         for line in f:
             try:
                 row = json.loads(line)
@@ -81,7 +82,8 @@ def independent_counts(persona_dir: Path) -> dict[str, int]:
     )
     soul = sum(
         1
-        for r in _rows(persona_dir / "soul_audit.jsonl")
+        for path in (*persona_dir.glob("soul_audit.*.jsonl.gz"), persona_dir / "soul_audit.jsonl")  # its year archives too (#954)
+        for r in _rows(path)
         if isinstance(r.get("crystallization_id"), str)
         and r["crystallization_id"]
         and r.get("dry_run") is False

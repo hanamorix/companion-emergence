@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { acceptVoiceEdit, fetchActiveSession, fetchChatHistory, getBridgeCredentials, newSession, rejectVoiceEdit, snapshotSession, uploadImage } from "../bridge";
+import { acceptVoiceEdit, fetchActiveSession, fetchChatHistory, getBridgeCredentials, newSession, rejectVoiceEdit, snapshotSession, uploadImage, type VoiceEditWaiting } from "../bridge";
 import { subscribeToBridgeEvents, type EventStream } from "../bridgeEvents";
 import { InitiateBanner, type InitiateMessage } from "./InitiateBanner";
 import { VoiceEditPanel, type VoiceEditProposal } from "./VoiceEditPanel";
 import { streamChat, type SharedFileRef } from "../streamChat";
 import { errString } from "../lib/errString";
 import { friendlyChatError } from "../lib/friendlyChatError";
+import { uploadTooLargeMessage } from "../lib/uploadLimit";
 import { resolveFrameUrl } from "../expressions";
 
 // Tauri invocation is best-effort here: browser dev or older Tauri builds
@@ -77,7 +78,6 @@ const ACCEPTED_MIME_TYPES = new Set([
   "application/pdf",
 ]);
 const ACCEPTED_EXTENSIONS = [".md", ".txt"];
-const MAX_BYTES = 20 * 1024 * 1024;
 // Mirrors the bridge's ChatReq.shared_files max_length=8 (#270). A transport
 // cap, not a behaviour threshold.
 const MAX_STAGED_FILES = 8;
@@ -169,6 +169,32 @@ interface Props {
    *  "live" so existing callers/tests that don't pass it see the
    *  original green-pill behavior. */
   mode?: "live" | "bridge_down" | "provider_down" | "offline";
+  /** The bridge's upload cap in bytes, checked when a file is staged.
+   *  Without one the file is sent and the bridge decides (#560).
+   *  Source: PersonaState.upload_max_bytes from /persona/state. */
+  uploadMaxBytes?: number | null;
+  /** The voice edits still waiting for an answer, so a reload keeps their panels (#925).
+   *  Source: PersonaState.voice_edits_waiting from /persona/state. */
+  waitingVoiceEdits?: VoiceEditWaiting[];
+}
+
+/** The panel's proposal from an `initiate_delivered` event or an entry of `waitingVoiceEdits`: both carry the same fields. */
+function voiceEditProposal(auditId: string, body: string, fields: Record<string, unknown>): VoiceEditProposal {
+  // #907: the brain says what Accept would change and whether it can; the app never reads that out of the diff.
+  // A brain older than these fields can't say it, so its proposal is shown but not offered.
+  const known = typeof fields.old_text === "string" && typeof fields.new_text === "string";
+  return {
+    auditId,
+    oldText: typeof fields.old_text === "string" ? fields.old_text : "",
+    newText: typeof fields.new_text === "string" ? fields.new_text : "",
+    rationale: body,
+    evidence: [],
+    voiceTemplate: "",
+    diff: typeof fields.diff === "string" ? fields.diff : "",
+    cannotApply: typeof fields.cannot_apply === "string"
+      ? fields.cannot_apply
+      : known ? null : "The brain didn't say exactly what it would change.",
+  };
 }
 
 /**
@@ -179,7 +205,10 @@ interface Props {
  * message on the `done` frame. Avatar speaking animation runs from
  * stream-open until done, so the mouth animates while text appears.
  */
-export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltTimeRecovered = false, eventStream, mode = "live" }: Props) {
+export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltTimeRecovered = false, eventStream, mode = "live", uploadMaxBytes, waitingVoiceEdits }: Props) {
+  // A ref because the paste listener is bound once: it must judge by the cap of now, not the first render's.
+  const uploadMaxRef = useRef(uploadMaxBytes);
+  uploadMaxRef.current = uploadMaxBytes;
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   // The composer text as of NOW, not as of the last render: a failed send (#301)
@@ -223,6 +252,23 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
   // reused instance would keep the draft it cleared when it sent.
   const [bannerDrafts, setBannerDrafts] = useState<Record<string, { text: string; n: number }>>({});
   const [activeVoiceEdits, setActiveVoiceEdits] = useState<VoiceEditProposal[]>([]);
+  // The edits answered here: a /persona/state read just before the answer still lists them (#925).
+  const answeredVoiceEditsRef = useRef<Set<string>>(new Set());
+  // An edit comes by event and with every state poll. The first one stays: its panel holds the user's text and any refusal.
+  const addVoiceEdits = (edits: VoiceEditProposal[]) =>
+    setActiveVoiceEdits((prev) => {
+      const added = edits.filter(
+        (e) => !answeredVoiceEditsRef.current.has(e.auditId) && !prev.some((v) => v.auditId === e.auditId),
+      );
+      return added.length > 0 ? [...prev, ...added] : prev;
+    });
+  const closeVoiceEdit = (auditId: string) => {
+    answeredVoiceEditsRef.current.add(auditId);
+    setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== auditId));
+  };
+  useEffect(() => {
+    if (waitingVoiceEdits) addVoiceEdits(waitingVoiceEdits.map((w) => voiceEditProposal(w.audit_id, w.body, { ...w })));
+  }, [waitingVoiceEdits]);
   const sessionRef = useRef<string | null>(null);
   const cancelRef = useRef<(() => void) | null>(null);
   // Monotonic bubble-id counter. Seeded from Date.now() so it starts well
@@ -356,10 +402,35 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
     };
   }, [persona]);
 
+  // Whether the newest message should stay in view: until the user scrolls up, and again once they are back at the end.
+  const followsEndRef = useRef(true);
+
   // Auto-scroll on new message or chunk
   useEffect(() => {
+    followsEndRef.current = true;
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, streaming]);
+
+  // The messages box changes height when something appears above the chat, or a card or staged file inside it (#945).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastTop = el.scrollTop;
+    const onScroll = () => {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop < 8) followsEndRef.current = true;
+      else if (el.scrollTop < lastTop) followsEndRef.current = false;
+      lastTop = el.scrollTop;
+    };
+    const observer = new ResizeObserver(() => {
+      if (followsEndRef.current) el.scrollTop = el.scrollHeight;
+    });
+    el.addEventListener("scroll", onScroll);
+    observer.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+    };
+  }, []);
 
   // ── Bridge /events subscription — initiate_delivered banners ───────────
   // When an injected stream is provided (tests), use it as-is. Otherwise
@@ -385,14 +456,7 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
 
       // Branch: voice_edit_proposal → inline VoiceEditPanel; all others → InitiateBanner.
       if (event.kind === "voice_edit_proposal") {
-        const diff = typeof event.diff === "string" ? event.diff : "";
-        const oldText = (diff.match(/^- (.*)$/m)?.[1] ?? "").trim();
-        const newText = (diff.match(/^\+ (.*)$/m)?.[1] ?? "").trim();
-        setActiveVoiceEdits((prev) =>
-          prev.some((v) => v.auditId === auditId)
-            ? prev
-            : [...prev, { auditId, oldText, newText, rationale: body, evidence: [], voiceTemplate: "" }],
-        );
+        addVoiceEdits([voiceEditProposal(auditId, body, event)]);
         return;
       }
 
@@ -483,9 +547,8 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
     if (!isAcceptedType(file.type, file.name)) {
       return `Unsupported file type: ${file.type || file.name}.`;
     }
-    if (file.size > MAX_BYTES) {
-      return `File too large (${(file.size / 1024 / 1024).toFixed(1)} MB; max 20 MB).`;
-    }
+    const tooLarge = uploadTooLargeMessage(file.size, uploadMaxRef.current);
+    if (tooLarge) return tooLarge;
     if (stagedRef.current.length >= MAX_STAGED_FILES) {
       return `Up to ${MAX_STAGED_FILES} files per message.`;
     }
@@ -909,7 +972,7 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
         ref={scrollRef}
         data-testid="chat-messages"
         style={{
-          flex: "1 1 auto",
+          flex: "1 1 72px",
           minHeight: "0",
           overflowY: "auto",
           padding: "16px 16px 10px",
@@ -1001,22 +1064,36 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               key={p.auditId}
               proposal={p}
               persona={persona}
-              onAccept={(id, withEdits) => {
-                void acceptVoiceEdit(persona, id, withEdits)
-                  .then(() => setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== id)))
-                  .catch((e) => console.error("voice-edit accept failed", e));
-              }}
-              onReject={(id) => {
-                void rejectVoiceEdit(persona, id)
-                  .then(() => setActiveVoiceEdits((prev) => prev.filter((v) => v.auditId !== id)))
-                  .catch((e) => console.error("voice-edit reject failed", e));
-              }}
+              onAccept={(id, withEdits) =>
+                acceptVoiceEdit(persona, id, withEdits)
+                  .then((res) => {
+                    if (res.ok) return closeVoiceEdit(id);
+                    setActiveVoiceEdits((prev) =>
+                      prev.map((v) => (v.auditId === id ? { ...v, cannotApply: res.cannotApply } : v)),
+                    );
+                  })
+                  .catch((e) => {
+                    console.error("voice-edit accept failed", e);
+                    throw e; // the panel tells the user
+                  })
+              }
+              onReject={(id) =>
+                rejectVoiceEdit(persona, id)
+                  .then(() => closeVoiceEdit(id))
+                  .catch((e) => {
+                    console.error("voice-edit reject failed", e);
+                    throw e;
+                  })
+              }
             />
           ))}
         </div>
       )}
       {stagedFiles.length > 0 && (
-        <div style={{ padding: "0 16px" }}>
+        <div
+          data-testid="staged-files"
+          style={{ flex: "0 1 auto", minHeight: 0, overflowY: "auto", padding: "0 16px" }}
+        >
           {stagedFiles.map((f) => (
             <StagedFileRow
               key={f.previewUrl}
@@ -1107,7 +1184,6 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
               fontSize: 13.5,
               resize: "none",
               minHeight: 18,
-              maxHeight: 192,
               overflowY: "auto",
               outline: "none",
             }}

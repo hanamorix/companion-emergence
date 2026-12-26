@@ -8,11 +8,12 @@ from __future__ import annotations
 import math
 import secrets
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from brain import dev_constants
 from brain.utils.sqlite_open import open_store_connection
+from brain.utils.time import lenient_utc
 
 
 def kindled_db_path(persona_dir) -> Path:
@@ -501,17 +502,34 @@ class KindledLinkStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def latest_cooldown_until(self, peer_id: str) -> str | None:
+    def latest_cooldown_until(self, peer_id: str, *, before: datetime | None = None) -> str | None:
         """The latest cooldown expiry (ISO string) across ALL ended sessions for
         a peer, or None if none is set. Uses MAX so a session that ended later
         but with an earlier cooldown cannot hide a still-cooling earlier-ended
-        session (ISO-8601 UTC strings sort chronologically)."""
+        session (ISO-8601 UTC strings sort chronologically). With ``before`` (UTC),
+        only expiries earlier than that count."""
         row = self._conn.execute(
             "SELECT MAX(cooldown_until) AS cu FROM sessions "
-            "WHERE peer_id = ? AND state = 'ended' AND cooldown_until IS NOT NULL",
-            (peer_id,),
+            "WHERE peer_id = ? AND state = 'ended' AND cooldown_until IS NOT NULL "
+            "AND (? IS NULL OR cooldown_until < ?)",
+            (peer_id, *[before and before.isoformat()] * 2),
         ).fetchone()
         return row["cu"] if row and row["cu"] else None
+
+    def _counted_from(self, table: str, row: sqlite3.Row, peer_id: str, now: datetime, recovery: timedelta) -> str:
+        """``row``'s ``updated_at``, moved to ``now`` in the table when it lies at least one full ``recovery`` ahead: it was
+        written while the computer's clock ran ahead, and the refill or the fading would wait until that date (#1007).
+        Less than that is left to pass: the clock may be behind now instead, and moving a right time back would count the
+        difference as time to recover."""
+        stored = lenient_utc(row["updated_at"])
+        if stored is None or stored - now < recovery:
+            return row["updated_at"]
+        self._conn.execute(  # not over a newer write: only the time that was read
+            f"UPDATE {table} SET updated_at = ? WHERE peer_id = ? AND updated_at = ?",
+            (now.isoformat(), peer_id, row["updated_at"]),
+        )
+        self._conn.commit()
+        return now.isoformat()
 
     # --- disclosure budget (Phase 4, parent §12; pull-computed refill) ---
     def get_disclosure_budget(self, peer_id: str, now: datetime) -> float:
@@ -521,7 +539,8 @@ class KindledLinkStore:
         ).fetchone()
         if row is None:
             return dev_constants.KINDLED_LINK_BUDGET_MAX
-        return self._refilled(row["budget"], row["updated_at"], now)
+        full = timedelta(days=dev_constants.KINDLED_LINK_BUDGET_MAX / dev_constants.KINDLED_LINK_BUDGET_REFILL_PER_DAY)
+        return self._refilled(row["budget"], self._counted_from("disclosure_budget", row, peer_id, now, full), now)
 
     def debit_disclosure_budget(
         self, peer_id: str, amount: float, now: datetime
@@ -585,7 +604,10 @@ class KindledLinkStore:
         ).fetchone()
         if row is None:
             return 0.0
-        return self._decayed_window(row["accumulated"], row["updated_at"], now)
+        window = timedelta(hours=dev_constants.KINDLED_LINK_PEER_EMOTION_WINDOW_HOURS)
+        return self._decayed_window(
+            row["accumulated"], self._counted_from("peer_emotion_window", row, peer_id, now, window), now
+        )
 
     def add_peer_emotion(self, peer_id: str, magnitude: float, now: datetime) -> float:
         if not math.isfinite(magnitude):  # defense-in-depth (stage-6 review)

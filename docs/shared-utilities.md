@@ -101,10 +101,11 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `OpenProfile` (class) | brain/utils/sqlite_open.py:39 | Settings that differ per store: busy timeout and WAL-failure policy. |
-| `close_on_error` | brain/utils/sqlite_open.py:59 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
-| `check_integrity` | brain/utils/sqlite_open.py:78 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
-| `open_store_connection` | brain/utils/sqlite_open.py:93 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
+| `PrivateTextConnection` (class) | brain/utils/sqlite_open.py:39 | The `factory=` of every `sqlite3.connect` in the brain: the error for a text that is not valid UTF-8 leaves the text out. A test holds every call to it. |
+| `OpenProfile` (class) | brain/utils/sqlite_open.py:61 | Settings that differ per store: busy timeout and WAL-failure policy. |
+| `close_on_error` | brain/utils/sqlite_open.py:81 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
+| `check_integrity` | brain/utils/sqlite_open.py:100 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
+| `open_store_connection` | brain/utils/sqlite_open.py:115 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
 
 ### `brain/utils/sqlite_program.py`
 
@@ -254,6 +255,13 @@ Storage is UTC everywhere; local time is for display only.
 | `count_throttled` | brain/utils/log_throttle.py:48 | Count one firing of an expected cap or gate under a key, log with the running count at a throttled level, and return the count. |
 
 ## Process and network
+
+### `brain/build_identity.py`
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `current` | brain/build_identity.py:84 | The one answer to "which build is running": version, commit, modified, build date; `str()` of it is what logs and commands show. Worked out once per process; `+unknown` when the commit can't be told. |
+| `recent_starts` | brain/build_identity.py:99 | The last n bridge starts of a persona with the build of each, from `bridge_starts.jsonl`. |
 
 ### `brain/process_identity.py`
 

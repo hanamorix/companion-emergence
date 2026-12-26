@@ -29,6 +29,7 @@ from pathlib import Path
 
 from brain.bridge.persisted_cadence import advance, is_due, load_cadence, save_cadence
 from brain.health.json_io import Recovery, iter_jsonl, read_jsonl, read_jsonl_tail
+from brain.health.log_rotation import year_archives
 from brain.initiate import presence_state
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import lenient_utc
@@ -89,11 +90,10 @@ class UserPresence:
 def _ignore_streak_from_rows(rows: list[dict]) -> int:
     """Count consecutive unanswered/dismissed proactive sends, most recent
     first, stopping at the first replied_explicit/acknowledged_unclear row.
+    A dismissed voice edit is passed over: the user answered it (#925).
 
-    Extracted verbatim from what `_compute_ignore_streak` has always done —
-    byte-identical walk, operating on plain dicts (matching what
-    read_jsonl/read_jsonl_tail produce). Shared,
-    unchanged, between `_compute_ignore_streak`'s full-file oracle and
+    Operates on plain dicts (matching what
+    read_jsonl/read_jsonl_tail produce). Shared between `_compute_ignore_streak`'s full-file oracle and
     `_compute_ignore_streak_bounded`'s bounded production path so exact
     parity holds by construction, not by re-derivation.
     """
@@ -104,6 +104,8 @@ def _ignore_streak_from_rows(rows: list[dict]) -> int:
         if row.get("decision") not in _SEND_DECISIONS:
             continue
         state = (row.get("delivery") or {}).get("current_state", "")
+        if row.get("kind") == "voice_edit_proposal" and state == "dismissed":
+            continue
         if state in _STREAK_STATES:
             streak += 1
         elif state in _RESET_STATES:
@@ -209,6 +211,16 @@ def _compute_ignore_streak_bounded(
                 "returning saturated count",
                 window_n_max,
             )
+    # The yearly rotation archives what was dismissed or answered, so the streak goes on in there (#975). Only a resolution
+    # from after an archive's year ends it: an older one can still be live, waiting for a clearer answer (#935).
+    for archive in reversed(year_archives(audit_path)):
+        year = archive.name.split(".")[1]
+        if len(rows) >= window_n_max or _has_resolution([r for r in rows if str(r.get("ts"))[:4] > year]):
+            break
+        # A rotation cut short leaves a row in both, and then maybe two versions of it in the archive; the newest counts.
+        have = {r.get("audit_id") for r in rows}
+        archived = {r.get("audit_id"): r for r in read_jsonl(archive)}
+        rows = [*(r for audit_id, r in archived.items() if audit_id not in have), *rows]
     return _ignore_streak_from_rows(rows)
 
 
@@ -334,6 +346,8 @@ def _read_valid_reply_lags(persona_dir: Path) -> list[float]:
     lags: list[float] = []
     for row in iter_jsonl(audit_path, recover=Recovery.RAISE):
         if row.get("decision") not in _SEND_DECISIONS:
+            continue
+        if row.get("kind") == "voice_edit_proposal":  # as in update_audit_state (#925)
             continue
         delivery = row.get("delivery") or {}
         if delivery.get("current_state") != "replied_explicit":

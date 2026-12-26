@@ -51,6 +51,33 @@ def test_the_warning_carries_the_active_traceback(caplog):
     assert rec.exc_info and rec.exc_info[0] is RuntimeError
 
 
+def test_exc_message_false_keeps_the_places_and_types_of_the_chain_but_no_message(caplog):
+    texts = ["private text", "private wrapper"]  # not on the raise lines: a traceback quotes those
+
+    def inner():
+        raise ValueError(texts[0])
+
+    with caplog.at_level(logging.DEBUG, logger=LOG.name):
+        for explicit in (True, False):  # the second one logs at DEBUG
+            try:
+                try:
+                    inner()
+                except ValueError as exc:
+                    exc.add_note("private note")
+                    if explicit:
+                        raise RuntimeError(texts[1]) from exc
+                    raise RuntimeError(texts[1])  # noqa: B904 - the chain Python makes by itself
+            except RuntimeError:
+                log_throttle.warn_throttled(LOG, "k", "thing %s failed", "x", exc_message=False)
+    assert _levels(caplog) == [logging.WARNING, logging.DEBUG]
+    assert "private" not in caplog.text
+    for rec in caplog.records:
+        assert rec.getMessage() == "thing x failed"  # one line: a terminal shows only this (#611)
+        trace = logging.Formatter().format(rec)
+        assert "in inner" in trace
+        assert trace.index("\nValueError") < trace.index("\nRuntimeError")
+
+
 def test_count_throttled_counts_every_firing_and_logs_loudly_once_per_interval(monkeypatch, caplog):
     # #368: a routine cap/gate firing is counted every time; the loud line
     # (at the caller's level, no traceback) carries the running count.
@@ -67,6 +94,13 @@ def test_count_throttled_counts_every_firing_and_logs_loudly_once_per_interval(m
     assert [r.levelno for r in recs] == [logging.INFO, logging.DEBUG, logging.INFO, logging.INFO]
     assert recs[-1].getMessage() == "gate x (3 since start)"
     assert all(r.exc_info is None for r in recs)
+
+
+def test_counts_since_start_sums_per_site_and_keeps_the_rest_of_a_key_out(caplog):
+    """#501: /health shows this. A key's tail can be a path or an emotion's name; it must not get there."""
+    for key in ("gate:too_soon", "gate:too_soon", "state:unreadable:/home/x/persona", r"state:unreadable:C:\x\persona", "bare"):
+        log_throttle.count_throttled(LOG, key, logging.INFO, "fired")
+    assert log_throttle.counts_since_start() == {"gate:too_soon": 2, "state:unreadable": 2, "bare": 1}
 
 
 def test_warn_and_count_do_not_cross_throttle_on_the_same_key(caplog):

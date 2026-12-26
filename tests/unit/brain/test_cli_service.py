@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import inspect
 import plistlib
 from pathlib import Path
 
 from brain import cli
+from brain.service import launchd, systemd, windows_service
 from brain.service.launchd import DoctorCheck, ServiceStatus
 
 
@@ -29,36 +31,42 @@ class _FakeBackend:
         self.tmp_path = tmp_path
         self.calls: list[tuple[str, dict]] = []
 
+    def _record(self, name: str, kwargs: dict) -> None:
+        """Every real backend must take the call too: a fake alone accepts whatever it was written for (#924)."""
+        # The real backends all draw their dry run under this one older name.
+        real_name = "build_launchd_plist_xml" if name == "render_service_config" else name
+        for real in (launchd, systemd, windows_service):
+            inspect.signature(getattr(real, real_name)).bind(**kwargs)
+        self.calls.append((name, kwargs))
+
     def resolve_nell_path(self, explicit=None):
-        self.calls.append(("resolve_nell_path", {"explicit": explicit}))
+        self._record("resolve_nell_path", {"explicit": explicit})
         return Path(explicit or self.tmp_path / "nell")
 
     def doctor_checks(self, *, persona, nell_path, env_path):
-        self.calls.append(
-            ("doctor_checks", {"persona": persona, "nell_path": nell_path, "env_path": env_path})
+        self._record(
+            "doctor_checks", {"persona": persona, "nell_path": nell_path, "env_path": env_path}
         )
         return [DoctorCheck("backend", True, "fake backend ok")]
 
     def install_service(self, *, persona, nell_path, env_path, nellbrain_home):
-        self.calls.append(
-            (
-                "install_service",
-                {
-                    "persona": persona,
-                    "nell_path": nell_path,
-                    "env_path": env_path,
-                    "nellbrain_home": nellbrain_home,
-                },
-            )
+        self._record(
+            "install_service",
+            {
+                "persona": persona,
+                "nell_path": nell_path,
+                "env_path": env_path,
+                "nellbrain_home": nellbrain_home,
+            },
         )
         return self.tmp_path / "fake.service"
 
-    def uninstall_service(self, *, persona, keep_plist):
-        self.calls.append(("uninstall_service", {"persona": persona, "keep_plist": keep_plist}))
+    def uninstall_service(self, *, persona, keep_config):
+        self._record("uninstall_service", {"persona": persona, "keep_config": keep_config})
         return self.tmp_path / "fake.service"
 
     def service_status(self, *, persona):
-        self.calls.append(("service_status", {"persona": persona}))
+        self._record("service_status", {"persona": persona})
         return ServiceStatus(
             label=f"fake.{persona}",
             plist_path=self.tmp_path / "fake.service",
@@ -68,16 +76,14 @@ class _FakeBackend:
         )
 
     def render_service_config(self, *, persona, nell_path, env_path, nellbrain_home):
-        self.calls.append(
-            (
-                "render_service_config",
-                {
-                    "persona": persona,
-                    "nell_path": nell_path,
-                    "env_path": env_path,
-                    "nellbrain_home": nellbrain_home,
-                },
-            )
+        self._record(
+            "render_service_config",
+            {
+                "persona": persona,
+                "nell_path": nell_path,
+                "env_path": env_path,
+                "nellbrain_home": nellbrain_home,
+            },
         )
         return "fake dry-run config\n"
 
@@ -293,7 +299,7 @@ def test_service_uninstall_calls_launchd_uninstall(monkeypatch, tmp_path: Path, 
     rc = cli.main(["service", "uninstall", "--persona", "nell", "--keep-plist"])
 
     assert rc == 0
-    assert ("uninstall_service", {"persona": "nell", "keep_plist": True}) in backend.calls
+    assert ("uninstall_service", {"persona": "nell", "keep_config": True}) in backend.calls
     assert "config kept" in capsys.readouterr().out
 
 

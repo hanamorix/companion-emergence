@@ -34,7 +34,7 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.search.base import NoopWebSearcher, WebSearcher
 from brain.utils.file_lock import file_lock
-from brain.utils.time import iso_utc, parse_iso_utc
+from brain.utils.time import iso_utc, lenient_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +214,7 @@ class HeartbeatState:
     last_growth_at: datetime  # tz-aware UTC; defaults to now on first save
     tick_count: int
     last_trigger: str
+    last_decay_at: datetime | None = None  # the links are faded up to here (#960); None: up to last_tick_at
 
     @classmethod
     def _parse_state_data(cls, data: object) -> HeartbeatState | None:
@@ -233,6 +234,7 @@ class HeartbeatState:
                 last_growth_at=parse_iso_utc(data.get("last_growth_at") or data["last_tick_at"]),
                 tick_count=int(data["tick_count"]),
                 last_trigger=str(data["last_trigger"]),
+                last_decay_at=lenient_utc(data.get("last_decay_at")),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -296,6 +298,7 @@ class HeartbeatState:
             "last_growth_at": iso_utc(self.last_growth_at),
             "tick_count": self.tick_count,
             "last_trigger": self.last_trigger,
+            "last_decay_at": iso_utc(self.last_decay_at) if self.last_decay_at else None,
         }
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
@@ -515,11 +518,21 @@ class HeartbeatEngine:
         """One tick's work, after the first-ever-tick and lock-skip returns."""
         elapsed_seconds = (now - state.last_tick_at).total_seconds()
 
-        # Hebbian decay + GC
-        edges_pruned = self._apply_hebbian_decay_and_gc(config, elapsed_seconds, dry_run=dry_run)
-
-        # Interest ingestion hook (zero LLM — keyword match bumps existing interests)
-        interests_bumped = self._try_bump_interests(state, now, config, dry_run)
+        # Hebbian decay + GC. The time is saved first: a tick that ends early must not leave the same span to be taken off
+        # again (#960). At worst a span is not taken off. If the time cannot be saved, the fading waits for the next tick.
+        edges_pruned = 0
+        if not dry_run:
+            faded_to = state.last_decay_at or state.last_tick_at
+            state.last_decay_at = now
+            try:
+                state.save(self.state_path)
+            except OSError:
+                logger.exception("heartbeat: could not save the state; the links are not faded this tick")
+                state.last_decay_at = faded_to
+            else:
+                edges_pruned = self._apply_hebbian_decay_and_gc(
+                    config, (now - faded_to).total_seconds(), dry_run=dry_run
+                )
 
         # Resolve persona_dir once — used for daemon_state writes later.
         if self.interests_path is not None:
@@ -531,18 +544,24 @@ class HeartbeatEngine:
         # idle cycle consolidates the accumulated pending-candidate queue before
         # the generative engines produce the next cycle's candidates. Fault-
         # isolated: a gate failure must not abort the tick. TEMP (Root 2 stopgap).
+        committed_ids: list[str] = []
         if not dry_run:
             try:
                 from brain.engines.consolidation import run_consolidation
 
-                run_consolidation(
+                committed_ids = run_consolidation(
                     self.store,
                     persona_dir=persona_dir,
                     provider=build_tier_provider(persona_dir, TIER_BACKGROUND_CLASSIFIER),
                     hebbian=self.hebbian,
-                )
+                ).committed_ids
             except Exception:  # noqa: BLE001
                 logger.exception("consolidation gate raised; continuing tick")
+
+        # Interest ingestion hook (zero LLM — keyword match bumps existing interests). After the consolidation gate, and
+        # fed the rows it just committed (#592): chat memories reach memories.db through the pending queue keeping their
+        # original created_at, so neither a bump before the gate nor a created-since-last-tick window saw them.
+        interests_bumped = self._try_bump_interests(state, now, config, dry_run, committed_ids=committed_ids)
 
         # Reflex evaluation (runs before dream gate so reflex outputs can seed dreams)
         reflex_fired, reflex_skipped_count, reflex_error = self._try_fire_reflex(
@@ -803,18 +822,28 @@ class HeartbeatEngine:
         now: datetime,
         config: HeartbeatConfig,
         dry_run: bool,
+        committed_ids: list[str] | tuple[str, ...] = (),
     ) -> int:
-        """Scan conversation memories since last tick, bump pull_scores on
+        """Scan conversation memories new since last tick, bump pull_scores on
         keyword matches against existing interests. Zero LLM calls.
         Returns count of interests touched.
+
+        "New" is two routes (#592): rows created since the last tick (direct writes), and ``committed_ids``, the rows
+        this tick's consolidation gate just committed from the pending queue, whose created_at can be far older.
         """
         if dry_run:
             return 0
         if self.interests_path is None:
             return 0
 
-        from brain.engines._interests import InterestSet, interests_lock
-        from brain.utils.memory import list_conversation_memories
+        from brain.engines._interests import (
+            InterestSet,
+            derive_topic_keywords,
+            interests_lock,
+            keyword_in_words,
+            text_words,
+        )
+        from brain.utils.memory import is_conversation_derived, list_conversation_memories
 
         # Pass 2's spawn runs on its own thread: the read..save is one locked step (no model call inside it).
         with interests_lock(self.interests_path):
@@ -823,19 +852,32 @@ class HeartbeatEngine:
                 return 0
 
             all_convos = list_conversation_memories(self.store, active_only=True, limit=50)
-            recent = [m for m in all_convos if m.created_at >= state.last_tick_at]
+            # The window ends at this tick's start (`now`, saved as the next tick's last_tick_at). A row written or touched
+            # during the tick (the gate's re-appraisal write-back moves created_at to the moment it runs) falls in the next
+            # tick's window, once; without the end it counted in this tick and the next.
+            recent = [m for m in all_convos if state.last_tick_at <= m.created_at < now]
+            seen = {m.id for m in recent}
+            for mid in committed_ids:
+                if mid in seen:
+                    continue
+                mem = self.store.get(mid, bump=False)  # bump=False: reading it here is not a recall
+                # created_at at or after `now`: the next tick's window counts it, so it is left for that tick.
+                if mem is not None and mem.active and is_conversation_derived(mem) and mem.created_at < now:
+                    recent.append(mem)
+                    seen.add(mid)
             if not recent:
                 return 0
 
             touched: set[str] = set()
             current = interests
             for mem in recent:
-                content_lower = mem.content.lower()
+                words = text_words(mem.content)
                 for interest in current.interests:
                     if interest.topic in touched:
                         continue
-                    for kw in interest.related_keywords:
-                        if kw.lower() in content_lower:
+                    # An interest saved with no keywords (research tangents before #592) matches its topic's words.
+                    for kw in interest.related_keywords or derive_topic_keywords(interest.topic):
+                        if keyword_in_words(kw, words):  # whole words: "star" is not in "start" (#887 review)
                             current = current.bump(
                                 interest.topic,
                                 amount=config.interest_bump_per_match,
@@ -1035,7 +1077,7 @@ class HeartbeatEngine:
                 None,
             )
             if mem is None:
-                mem = self.store.get(dream_id)
+                mem = self.store.get(dream_id, bump=False)  # bump=False: reading it here is not a recall
             if mem is None:
                 return
             dominant_emotion, intensity = self._peak_emotion(

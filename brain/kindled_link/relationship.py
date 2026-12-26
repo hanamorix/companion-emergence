@@ -207,7 +207,8 @@ def run_relationship_reflection(
 ) -> PeerRelationshipState:
     """One maturation pass (parent §13). Grounded-evidence gated, ≤1-stage
     promotion, two-tier regression (gradual −1 / hard-breach reset). Tool-less,
-    throttled, cap-counted, fail-soft (any error → unchanged state).
+    throttled, cap-counted, fail-soft (any error → unchanged state). A refused
+    background slot raises ThrottleDeferred: not a run, so still due (#849).
 
     regression_signal: optional external pressure dict carrying e.g.
       {"hold_count": int, "emotion_pressure": float}. When sustained pressure
@@ -263,14 +264,15 @@ def run_relationship_reflection(
     try:
         prompt = _build_reflection_prompt(current_stage=state.stage, transcript=transcript, engine_scale=engine_scale)
         with throttle.background_slot() as granted:
-            if not granted:
-                store.release_provider_slot(peer_id, today)  # no call → refund
-                return state
-            raw = provider.complete(prompt)
+            if granted:
+                raw = provider.complete(prompt)
     except Exception:  # noqa: BLE001 — fail soft, leave state unchanged
         store.release_provider_slot(peer_id, today)  # no completed call → refund
         log.warning("relationship reflection provider error; state unchanged", exc_info=True)
         return state
+    if not granted:
+        store.release_provider_slot(peer_id, today)  # no call → refund
+        raise _default_throttle.ThrottleDeferred("relationship reflection: no background slot")
 
     try:
         data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
@@ -384,14 +386,21 @@ _CADENCE_FILE = "relationship_cadence.json"
 
 
 def load_reflection_cadence(persona_dir) -> dict:
-    """Load the persisted reflection cadence state. Returns {"last_run": iso|None}."""
+    """Load the persisted reflection cadence state: {"last_run": iso|None, "peers": {peer_id: iso}}. A file written before
+    each peer had its own time (#927) has no "peers"."""
     p = Path(persona_dir) / "kindled_link" / _CADENCE_FILE
     return read_json(p, default=lambda: {"last_run": None}, expect=dict)  # fail-soft: never-run
 
 
-def reflection_is_due(persona_dir, now: datetime, *, interval_hours: float = 24.0) -> bool:
-    """Check if a reflection pass is due (wall-clock cadence, default 24h interval)."""
-    last = load_reflection_cadence(persona_dir).get("last_run")
+def _peer_times(state: dict) -> dict:
+    peers = state.get("peers")
+    return peers if isinstance(peers, dict) else {}
+
+
+def reflection_is_due(persona_dir, peer_id: str, now: datetime, *, interval_hours: float = 24.0) -> bool:
+    """Check if a reflection on this peer is due (wall-clock cadence, default 24h interval)."""
+    state = load_reflection_cadence(persona_dir)
+    last = _peer_times(state).get(peer_id) if "peers" in state else state.get("last_run")
     if not last:
         return True
     try:
@@ -401,11 +410,12 @@ def reflection_is_due(persona_dir, now: datetime, *, interval_hours: float = 24.
     return elapsed_h >= interval_hours
 
 
-def save_reflection_cadence(persona_dir, now: datetime) -> None:
-    """Persist the reflection cadence state (last_run timestamp)."""
+def save_reflection_cadence(persona_dir, peer_id: str, now: datetime) -> None:
+    """Persist this peer's time; the other peers keep theirs. `last_run` is still written for an older brain."""
+    peers = _peer_times(load_reflection_cadence(persona_dir))
     write_json(
         Path(persona_dir) / "kindled_link" / _CADENCE_FILE,
-        {"last_run": now.isoformat()},
+        {"last_run": now.isoformat(), "peers": {**peers, peer_id: now.isoformat()}},
         indent=None,
         fsync=False,
     )

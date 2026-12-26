@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, write_jsonl
+from brain.health.log_rotation import year_archives
 from brain.initiate import presence_state
 from brain.initiate.d_call_schema import DCallRow
 from brain.initiate.schemas import AuditRow, StateName
@@ -100,6 +101,7 @@ def update_audit_state(
                     found = True
                     if (
                         row.decision in _SEND_DECISIONS
+                        and row.kind != "voice_edit_proposal"  # #925: accepting an edit is no conversational reply
                         and new_state == "replied_explicit"
                         and old_state != "replied_explicit"
                     ):
@@ -114,6 +116,20 @@ def update_audit_state(
                 presence_state.fold_reply_lag(persona_dir, lag_seconds)
             except Exception:
                 logger.debug("update_audit_state: fold_reply_lag failed", exc_info=True)
+
+
+def awaits_answer(row: dict) -> bool:
+    """Whether this audit row was sent and neither replied to nor dismissed. `update_audit_state` only finds rows in the
+    active log, so the yearly rotation leaves these there (#935). A damaged row does not count: recording an answer
+    rewrites that log with the rows it can read, and would drop it."""
+    try:
+        sent = AuditRow.from_dict(row)
+        delivery = sent.delivery or {}
+        # Every state, not the current one: `read` can be recorded after an answer.
+        states = [delivery.get("current_state"), *(t.get("to") for t in delivery.get("state_transitions") or [])]
+        return sent.decision in _SEND_DECISIONS and "replied_explicit" not in states and "dismissed" not in states
+    except (AttributeError, KeyError, TypeError):
+        return False
 
 
 def _reply_lag_seconds(send_ts_str: str, reply_at_str: str) -> float | None:
@@ -138,34 +154,40 @@ def read_recent_audit(
     window_hours: float,
     now: datetime | None = None,
 ) -> Iterator[AuditRow]:
-    """Yield audit rows from the active file whose ts is within `window_hours`.
+    """Yield audit rows whose ts is within `window_hours` of `now` (defaults to datetime.now(UTC)), oldest first.
 
-    Streaming — does not load the full file. Archives are NOT scanned by
-    this reader (use iter_initiate_audit_full for that). The window is
-    relative to `now` (defaults to datetime.now(UTC)).
+    Reads the active file and the yearly archives the window reaches into (#975), and holds only the rows inside it.
+    An unreadable active file raises; an unreadable archive gives a warning, because it never heals.
     """
     path = persona_dir / "initiate_audit.jsonl"
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(hours=window_hours)
-    for rec in iter_jsonl(path, recover=Recovery.RAISE):
-        try:
-            row = AuditRow.from_dict(rec)
-        except KeyError:
-            continue
-        try:
-            row_ts = datetime.fromisoformat(row.ts)
-        except ValueError:
-            continue
-        if row_ts >= cutoff:
-            yield row
+    # A row is archived under the year as its ts is written; a day covers one written with another UTC offset.
+    first_year = (cutoff - timedelta(days=1)).year
+    archives = [a for a in year_archives(path) if int(a.name.split(".")[1]) >= first_year]
+    # A rotation cut short leaves a row in the archive and the active file; the last version read, the newest, counts.
+    rows: dict[str, tuple[datetime, AuditRow]] = {}
+    for log in (*archives, path):
+        for rec in iter_jsonl(log, recover=Recovery.RAISE if log == path else Recovery.DEFAULT):
+            try:
+                row = AuditRow.from_dict(rec)
+                row_ts = datetime.fromisoformat(row.ts)
+                if row_ts >= cutoff:
+                    rows[row.audit_id] = (row_ts, row)
+            except (KeyError, TypeError, ValueError):  # a time without an offset cannot be compared
+                continue
+    # The active file can hold rows older than an archived one: those still waiting for an answer (#935).
+    for _ts, row in sorted(rows.values(), key=lambda r: r[0]):
+        yield row
 
 
 def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:
-    """Yield every audit row across active + yearly archives, chronologically.
+    """Yield every audit row across active + yearly archives.
 
     Mirrors brain.soul.audit.iter_audit_full. Walks
     initiate_audit.YYYY.jsonl.gz archives oldest year -> newest year, then
-    the active file. Streaming via iter_jsonl so memory stays
+    the active file, whose first rows can be older than the last archived
+    ones: those still waiting for an answer (#935). Streaming via iter_jsonl so memory stays
     bounded.
     """
     if persona_dir.exists():

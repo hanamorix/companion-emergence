@@ -46,6 +46,7 @@ from brain.tools import NELL_TOOL_NAMES
 from brain.tools.dispatch import dispatch
 from brain.tools.naming import fill_tool_prefix, fill_tool_result, tool_prefix_of
 from brain.tools.schemas import build_schemas
+from brain.utils.log_throttle import count_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +176,12 @@ def _run_attunement_pass2(
         # (success or another failure). The budget lock makes the check-then-charge one step (review O-7).
         with _attunement_budget_lock(persona_dir):
             if _attunement_budget_remaining(persona_dir, now=datetime.now(UTC)) <= 0:
-                return  # budget exhausted; defer silently
+                # Budget exhausted: this turn's attunement read is dropped, not queued again (#501).
+                count_throttled(
+                    logger, "attunement:daily_budget", logging.INFO,
+                    "attunement: no daily budget left; this turn's read is skipped",
+                )
+                return
             # #830: offer the detector the patterns her prompt could show, by the same selection, read now (not stored on the
             # queued record). It can differ from what she saw: accepted.
             shown_patterns = select_surfaceable_patterns(read_learned_patterns(persona_dir))
@@ -259,7 +265,7 @@ def _find_monologue_text(invocations: list[dict]) -> str | None:
 
 
 def build_tools_list(
-    companion_name: str = "Nell",
+    companion_name: str,
     *,
     allowed: list[str] | None = None,
     tool_prefix: str = "",
@@ -371,7 +377,7 @@ def run_tool_loop(
     store: MemoryStore,
     hebbian: HebbianMatrix,
     persona_dir: Path,
-    companion_name: str = "Nell",
+    companion_name: str,
     recruited_allowed: list[str] | None = None,
     max_iterations: int = MAX_TOOL_ITERATIONS,
     signal=None,

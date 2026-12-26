@@ -212,7 +212,7 @@ def _seed_active_buffer(persona_dir: Path, *, hours_old: float) -> None:
 def test_get_body_state_dispatcher_injects_session_hours_from_active_buffer(
     tmp_path: Path,
 ) -> None:
-    """When the LLM calls get_body_state with no session_hours, the dispatcher
+    """When the LLM calls get_body_state with no session_hours, the tool
     must compute it from the active conversation buffer — matching what the
     UI's /persona/state path already does. Before this fix the MCP tool path
     returned session_hours=0.0 (fresh-persona defaults) even hours into a
@@ -226,10 +226,40 @@ def test_get_body_state_dispatcher_injects_session_hours_from_active_buffer(
     # the function-default 0.0. Allow ±0.1h tolerance (test runtime, ISO
     # parsing rounding).
     assert result["session_hours"] >= 2.9, (
-        f"dispatcher failed to inject session_hours; got "
+        f"session_hours was not worked out; got "
         f"session_hours={result['session_hours']!r} "
         f"(expected ~3.0 from 3h-old active buffer)"
     )
+
+
+def test_boot_says_how_long_the_session_has_lasted(tmp_path: Path) -> None:
+    """#959: `boot` asks for the body state itself, past the dispatcher, and always said 0 hours."""
+    ctx = _make_ctx(tmp_path)
+    _seed_active_buffer(tmp_path, hours_old=3.0)
+    assert dispatch("boot", {}, **ctx)["body_state"]["session_hours"] >= 2.9
+
+
+def test_a_pause_ends_the_session_for_her_only_after_half_an_hour(tmp_path: Path) -> None:
+    """#959: in a reply that takes longer than 5 minutes, the last saved turn is older than that."""
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from brain.body.session_hours import compute_active_session_hours
+
+    ctx = _make_ctx(tmp_path)
+    buffer = tmp_path / "active_conversations" / "s.jsonl"
+    buffer.parent.mkdir()
+    for pause, hours in [(1, 1.0), (6, 1.08), (29, 1.47), (31, 0.0)]:
+        now = datetime.now(UTC)
+        turns = [now - timedelta(minutes=pause + m) for m in (59, 40, 20, 0)]
+        buffer.write_text(
+            "".join(json.dumps({"ts": t.isoformat(), "speaker": "user", "text": "x"}) + "\n" for t in turns),
+            encoding="utf-8",
+        )
+        for body in (dispatch("get_body_state", {}, **ctx), dispatch("boot", {}, **ctx)["body_state"]):
+            assert body["session_hours"] == pytest.approx(hours, abs=0.02), pause
+        # the app's body panel and the attunement backfill ask whether a chat is going on right now: 5 minutes, as before
+        assert (compute_active_session_hours(tmp_path, now=now) > 0) == (pause < 5)
 
 
 def test_get_body_state_caller_session_hours_wins_over_dispatcher_injection(
@@ -241,6 +271,7 @@ def test_get_body_state_caller_session_hours_wins_over_dispatcher_injection(
     ctx = _make_ctx(tmp_path)
     _seed_active_buffer(tmp_path, hours_old=3.0)
 
+    assert dispatch("get_body_state", {"session_hours": 0}, **ctx)["session_hours"] == 0.0
     result = dispatch("get_body_state", {"session_hours": 1.5}, **ctx)
 
     assert result["session_hours"] == 1.5, (
@@ -373,3 +404,12 @@ def test_dispatch_recall_arc(tmp_path):
     ctx = _make_ctx(tmp_path)
     result = dispatch("recall_arc", {"query": "nonexistent"}, **ctx)
     assert result["match_type"] == "none"
+
+
+def test_get_body_state_tells_her_to_leave_an_unknown_session_length_out() -> None:
+    """A given 0.0 is taken as a real answer (above), so the argument text must not suggest it for "I don't know"."""
+    from brain.tools.schemas import SCHEMAS
+
+    text = SCHEMAS["get_body_state"]["parameters"]["properties"]["session_hours"]["description"]
+    assert "0.0" not in text
+    assert "Leave this out" in text

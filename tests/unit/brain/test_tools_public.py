@@ -32,7 +32,7 @@ def test_tool_loop_imports_from_brain_tools() -> None:
 
     # build_tools_list iterates the same names — easiest assertion is to
     # call it and confirm shape matches NELL_TOOL_NAMES
-    tools = tool_loop.build_tools_list()
+    tools = tool_loop.build_tools_list("Nell")
     names_in_tools = {t["function"]["name"] for t in tools}
     # SCHEMAS gates which names actually appear; intersect with NELL_TOOL_NAMES
     from brain.tools.schemas import SCHEMAS

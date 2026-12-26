@@ -11,8 +11,10 @@ failure is reported a few times a day and a later re-break warns again.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
+import traceback
 
 INTERVAL_S = 6 * 3600.0
 
@@ -22,6 +24,25 @@ INTERVAL_S = 6 * 3600.0
 _last: dict[str, float] = {}
 _counts: dict[str, int] = {}
 _lock = threading.Lock()
+
+
+class PrivateMessageError(Exception):
+    """Never raised: stands in a log record for an exception whose message is private, and prints as its shortened trace."""
+
+    def __str__(self) -> str:
+        return f"\n{self.args[0]}"
+
+
+def _trace_without_messages(exc: BaseException | None) -> str:
+    """The traceback of ``exc`` and of what led to it, oldest first: places and types only, no message and no notes."""
+    parts: list[str] = []
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        frames = "".join(traceback.format_tb(exc.__traceback__))
+        parts.append(f"Traceback (most recent call last):\n{frames}{type(exc).__name__}")
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return "\n\nwhich led to:\n\n".join(reversed(parts))
 
 
 def _due(key: str, interval_s: float) -> bool:
@@ -36,13 +57,18 @@ def _due(key: str, interval_s: float) -> bool:
 
 
 def warn_throttled(
-    logger: logging.Logger, key: str, msg: str, *args: object, exc_info: bool = True
+    logger: logging.Logger, key: str, msg: str, *args: object, exc_info: bool = True, exc_message: bool = True
 ) -> None:
     """Log ``msg % args`` (with the active exception unless ``exc_info=False``):
-    WARNING if ``key`` has not warned in the last ``INTERVAL_S``, DEBUG otherwise."""
+    WARNING if ``key`` has not warned in the last ``INTERVAL_S``, DEBUG otherwise.
+
+    ``exc_message=False`` is for reads of private text (#428): the traceback keeps where it failed and each
+    exception's type, not its message. SQLite quotes the text of a row that is not UTF-8 in its error."""
     with _lock:
         warn = _due("warn:" + key, INTERVAL_S)
-    (logger.warning if warn else logger.debug)(msg, *args, exc_info=exc_info)
+    # Handed over as the record's exception, so a terminal that shows only the message (#611) stays at one line.
+    exc = PrivateMessageError(_trace_without_messages(sys.exception())) if exc_info and not exc_message else exc_info
+    (logger.warning if warn else logger.debug)(msg, *args, exc_info=exc)
 
 
 def count_throttled(
@@ -59,10 +85,30 @@ def count_throttled(
 
     For events that are expected, not failures, so there is no traceback. Counts are
     in-process only and reset on restart; firings after the last loud line show
-    only at DEBUG until the next interval. Surfacing the counts in /health is a
-    follow-up (#368)."""
+    only at DEBUG until the next interval.
+
+    ``key`` starts with ``<area>:<site>``, two fixed names: ``/health`` shows that
+    part (``counts_since_start``), so no path, name or other text of the persona may
+    be in it. Anything after a second colon (a path that gives each file its own
+    interval) stays in this process."""
     with _lock:
         n = _counts[key] = _counts.get(key, 0) + 1
         loud = _due("count:" + key, interval_s)
     logger.log(level if loud else logging.DEBUG, msg + " (%d since start)", *args, n)
     return n
+
+
+def counts_since_start() -> dict[str, int]:
+    """How often each ``count_throttled`` site has fired in this process, summed per
+    ``<area>:<site>`` (the rest of a key can hold a path or an emotion's name).
+
+    Reader: ``/health``'s ``cap_counts_since_start`` (#501). The counts are kept in
+    memory only and start at 0 with every process, by decision: ``uptime_s`` in the
+    same answer is the time they cover."""
+    with _lock:
+        counts = dict(_counts)
+    out: dict[str, int] = {}
+    for key, n in counts.items():
+        site = ":".join(key.split(":", 2)[:2])
+        out[site] = out.get(site, 0) + n
+    return out

@@ -65,6 +65,7 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         most recent of a tie), or None when it is soul_highlight itself
       - mode: "live" | "offline" — derived from data availability
       - persona: str — persona name (from persona_dir.name)
+      - upload_max_bytes: int — the size cap POST /upload enforces now (#560)
       - background_jobs: list[{"name": str, "running_for_seconds": float}] —
         currently-running gated job/heartbeat names (ram-spike-fix INC-11),
         ordered LONGEST-RUNNING FIRST; [] when none are running
@@ -86,7 +87,7 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
     persona_name = persona_dir.name
     connection = _build_connection(persona_dir)
     soul_highlight, soul_strongest = _build_soul(persona_dir)
-    from brain import tunables
+    from brain import file_store, tunables
 
     return {
         "persona": persona_name,
@@ -98,14 +99,16 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         "soul_highlight": soul_highlight,
         "soul_strongest": soul_strongest,
         "pending_writes": _build_pending_writes(persona_dir),
+        # #925: the voice edits shown and not answered, with the fields of their event, so a reload of the app keeps them.
+        "voice_edits_waiting": _build_voice_edits_waiting(persona_dir),
         "connection": connection,
         "mode": "live",
         "recovering": _is_recovering(persona_dir),
         # #246: True while the brain's CLI login is expired (bridge-process state).
         "provider_auth_expired": provider_auth.state()["status"] == "expired",
         # #440: models the Claude CLI rejected (unknown, or not available to this account), limited to the ids the
-        # jobs are CONFIGURED with (not the ids they run now) so a rejected id stays in the notice while its job runs
-        # the shipped default instead. [] when none.
+        # jobs are configured with or run now, so a rejected id stays in the notice while its job runs the shipped
+        # default instead. `failing_jobs` (#539) names the jobs whose rejected model IS that default. [] when none.
         "model_rejections": _model_rejections(),
         # Jobs now running their shipped default because the id they are configured with was rejected:
         # [{"job", "configured", "using"}], [] when none.
@@ -116,6 +119,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         # #446: the model setting in tunables.toml that is not a usable model (the shipped default runs instead),
         # shown display-safe, else None. Only for a claude-cli persona.
         "model_unsupported": _model_unsupported(connection),
+        # #560: the byte cap POST /upload enforces right now (`files.upload_max_bytes`), so the app holds no figure of its own.
+        "upload_max_bytes": file_store.upload_max_bytes(),
         "felt_time_recovered": _felt_time_recovered(persona_dir),
         "narrative_memory_recovered": _narrative_memory_replayed(persona_dir),
         # ram-spike-fix INC-11 (spec §6, S15/S23/S38): gated jobs and/or the
@@ -167,9 +172,16 @@ def _build_rebuild_notice(persona_dir: Path) -> dict[str, str | None] | None:
 
 
 def _model_rejections() -> list[dict]:
-    from brain.bridge.model_tier import configured_job_models
+    from brain.bridge.model_tier import (
+        CLAUDE_TIERS,
+        configured_job_models,
+        jobs_on_default,
+        model_for_tier,
+    )
 
-    return model_error.state(only=set(configured_job_models().values()))
+    # The ids run now are in the list too: a fallback can land on a rejected default that no job is set to (#539).
+    ids = set(configured_job_models().values()) | {model_for_tier(job) for job in CLAUDE_TIERS}
+    return [{**rec, "failing_jobs": jobs_on_default(rec["model"])} for rec in model_error.state(only=ids)]
 
 
 def _model_fallbacks() -> list[dict]:
@@ -303,6 +315,17 @@ def _felt_time_recovered(persona_dir: Path) -> bool:
         return bool(json.loads(state_file.read_text(encoding="utf-8")).get("replayed", False))
     except Exception:  # noqa: BLE001
         return _flag_failed("felt_time_recovered")
+
+
+def _build_voice_edits_waiting(persona_dir: Path) -> list[dict]:
+    """`voice_edit.waiting_proposals`, or [] with a throttled warning when it can't be read."""
+    try:
+        from brain.initiate.voice_edit import waiting_proposals
+
+        return waiting_proposals(persona_dir)
+    except Exception:  # noqa: BLE001
+        warn_throttled(logger, "persona_state:voice_edits_waiting", "persona_state: voice_edits_waiting read failed")
+        return []
 
 
 def _build_pending_writes(persona_dir: Path) -> list[dict]:

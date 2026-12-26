@@ -172,6 +172,10 @@ def _entry_name(entry: Any) -> str | None:
 # refuses (ValueError, TypeError), and an integer too big for a float (OverflowError, from a hand-edited number such as 10**400).
 _ENTRY_ERRORS = (KeyError, ValueError, TypeError, OverflowError)
 
+# A category an older persona file may carry that the framework no longer has, and the one it is read as (#739). Only the registered
+# entry changes: the file keeps its word, so nothing is written for this and an older brain reads the file as before.
+_RETIRED_CATEGORIES = {"nell_specific": "persona_extension"}
+
 
 def _entry_to_emotion(entry: dict) -> Emotion:
     """Build an Emotion from a file entry. Raises one of `_ENTRY_ERRORS` on a missing or invalid field."""
@@ -180,10 +184,11 @@ def _entry_to_emotion(entry: dict) -> Emotion:
     for key in ("name", "description", "category", "decay_half_life_days"):
         if key not in entry:
             raise KeyError(f"missing required field {key!r}")
+    category = str(entry["category"])
     return Emotion(
         name=_entry_name(entry),  # type: ignore[arg-type]
         description=str(entry["description"]),
-        category=str(entry["category"]),  # type: ignore[arg-type]
+        category=_RETIRED_CATEGORIES.get(category, category),  # type: ignore[arg-type]
         decay_half_life_days=(
             None if entry["decay_half_life_days"] is None else float(entry["decay_half_life_days"])
         ),
