@@ -70,7 +70,7 @@ notes while you're away, and Kindled Links (preview).
 - Initiate physiology: autonomous outbound candidates, voice-edit proposals,
   draft-space demotion, D-reflection editorial filtering, adaptive-D
   calibration, drift telemetry, and recall-resonance memory activation.
-- Narrative memory: hebbian-OR-embedding arc membership, anchor-seeded
+- Narrative memory: arc membership by stored connection (#952), anchor-seeded
   narrative threads, lived-time staleness close, deterministic naming.
   `brain/narrative_memory/` + ambient block + two MCP tools.
 - Real forgetting: composite-salience curve that actually drops memories —

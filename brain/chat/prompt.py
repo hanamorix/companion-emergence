@@ -2007,12 +2007,13 @@ def _collect_soul_hints(soul_store: SoulStore, limit: int) -> tuple[str, ...]:
 
 
 def _collect_narrative_hints(persona_dir: Path, limit: int) -> tuple[str, ...]:
-    """Pull recent open-arc titles for monologue framing. Best-effort."""
+    """The titles of the open arcs that grew most recently, for monologue framing. Best-effort."""
     try:
         from brain.narrative_memory.state import load_or_recover
 
         state = load_or_recover(persona_dir=persona_dir)
-        arcs = list(state.open.values())[:limit]
+        # The arcs block's order (#976).
+        arcs = sorted(state.open.values(), key=lambda a: a.last_extended_at_iso, reverse=True)[:limit]
         return tuple(a.title for a in arcs if getattr(a, "title", None))
     except Exception:  # noqa: BLE001
         log.exception("narrative-hint collection failed; continuing without")

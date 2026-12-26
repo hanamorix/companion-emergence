@@ -16,38 +16,42 @@ from brain.health.json_io import Recovery, iter_jsonl
 from brain.narrative_memory.arc import Arc, ArcMember
 from brain.narrative_memory.state import LOG_FILENAME, _figures, load_or_recover
 
+_OPEN_LIMIT = 20  # as many as the closed arcs it lists
+
 
 def list_open_arcs(*, persona_dir: Path) -> dict[str, Any]:
-    """Return current open + recently-closed arcs.
+    """Return the open arcs that grew most recently + the recently closed ones.
 
-    Shape per spec §6:
+    Shape per spec §6, with #976's limit on the open ones and clock-time names:
       {
-        "open": [{arc_id, title, seed_anchor_type, opened_lived_hours_ago,
-                  last_extended_lived_hours_ago, member_count}, ...],
-        "recently_closed": [{arc_id, title, closed_lived_hours_ago,
+        "open": [{arc_id, title, seed_anchor_type, opened_hours_ago,
+                  last_extended_hours_ago, member_count}, ...],
+        "more_open": how many more are open; only there when some are left out,
+        "recently_closed": [{arc_id, title, closed_hours_ago,
                              final_member_count}, ...]
       }
     """
     state = load_or_recover(persona_dir)
+    newest_first = sorted(state.open.values(), key=lambda a: a.last_extended_at_iso, reverse=True)
+    left_out = len(newest_first) - _OPEN_LIMIT
     return {
         "open": [
             {
                 "arc_id": arc.id,
                 "title": arc.title,
                 "seed_anchor_type": arc.seed_anchor_type,
-                "opened_lived_hours_ago": _hours_ago(arc.opened_at_iso),
-                "last_extended_lived_hours_ago": _hours_ago(arc.last_extended_at_iso),
+                "opened_hours_ago": _hours_ago(arc.opened_at_iso),
+                "last_extended_hours_ago": _hours_ago(arc.last_extended_at_iso),
                 "member_count": len(arc.members),
             }
-            for arc in sorted(
-                state.open.values(), key=lambda a: a.last_extended_at_iso, reverse=True
-            )
+            for arc in newest_first[:_OPEN_LIMIT]
         ],
+        **({"more_open": left_out} if left_out > 0 else {}),
         "recently_closed": [
             {
                 "arc_id": arc.id,
                 "title": arc.title,
-                "closed_lived_hours_ago": _hours_ago(arc.closed_at_iso or ""),
+                "closed_hours_ago": _hours_ago(arc.closed_at_iso or ""),
                 "final_member_count": len(arc.members),
             }
             for arc in sorted(
