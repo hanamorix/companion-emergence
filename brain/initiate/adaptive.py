@@ -111,7 +111,8 @@ def read_recent_calibration_rows(
     *,
     limit: int,
 ) -> Iterator[CalibrationRow]:
-    """Yield the most-recent `limit` calibration rows, newest first.
+    """Yield the most-recent `limit` calibration rows, newest first, one per candidate: a message answered after it was
+    closed has a second row, and the later one counts (#999).
 
     Tolerant of missing file (yields nothing) and corrupt rows (skipped).
     """
@@ -121,8 +122,10 @@ def read_recent_calibration_rows(
             rows.append(CalibrationRow.from_dict(rec))
         except KeyError:
             continue
-    rows.reverse()
-    yield from rows[:limit]
+    newest: dict[str, CalibrationRow] = {}
+    for row in reversed(rows):
+        newest.setdefault(row.candidate_id, row)
+    yield from list(newest.values())[:limit]
 
 
 # Text externalized to prompt_strings.toml [initiate.adaptive] (issue #129 stage 1).

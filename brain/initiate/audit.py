@@ -296,7 +296,8 @@ def run_calibration_closer_tick(
     A promoted candidate closes when its message reaches one of _TERMINAL_STATES. A filtered one closes 48h after the
     decision, noting whether the same impulse (source and source_id) came up again in that time.
 
-    The decisions come from initiate_d_calls.jsonl. Idempotent: a candidate that has a row gets no second one.
+    The decisions come from initiate_d_calls.jsonl. Idempotent: a candidate that has a row gets another only when its message
+    was closed without a clear answer and got one later (#999).
     """
     from brain.initiate.adaptive import (
         CalibrationRow,
@@ -318,8 +319,10 @@ def run_calibration_closer_tick(
                 came_up.setdefault((d["source"], d["source_id"]), []).append(at)
                 if d.get("decision"):
                     decided[d["candidate_id"]] = (at, call, d)
-    seen_ids = {r.candidate_id for r in read_recent_calibration_rows(persona_dir, limit=sys.maxsize)}
-    decided = {cid: v for cid, v in decided.items() if cid not in seen_ids}
+    closed = {r.candidate_id: r.promoted_to_state for r in read_recent_calibration_rows(persona_dir, limit=sys.maxsize)}
+    # The user can still answer a message closed as unclear or unanswered (#999).
+    done = {cid for cid, state in closed.items() if state not in ("acknowledged_unclear", "unanswered")}
+    decided = {cid: v for cid, v in decided.items() if cid not in done}
     if not decided:
         return
 
@@ -337,13 +340,12 @@ def run_calibration_closer_tick(
         state = recurred = None
         if promoted:
             delivery = deliveries.get(candidate_id, {})
-            state = delivery.get("current_state")
-            if state not in _TERMINAL_STATES:
+            # Not the current state alone: `read` can be recorded after an answer.
+            ends = [t for t in delivery.get("state_transitions", []) if t.get("to") in _TERMINAL_STATES]
+            state = ends[-1]["to"] if ends else delivery.get("current_state")
+            if state not in _TERMINAL_STATES or state == closed.get(candidate_id):
                 continue
-            ts_closed = now.isoformat()
-            for transition in delivery.get("state_transitions", []):
-                if transition.get("to") == state:
-                    ts_closed = transition.get("at", ts_closed)
+            ts_closed = ends[-1].get("at", now.isoformat()) if ends else now.isoformat()
         else:
             if now - at < two_days:
                 continue
