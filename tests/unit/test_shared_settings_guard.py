@@ -796,8 +796,12 @@ ALLOW: tuple[tuple[str, str, str, tuple[str, ...], str], ...] = (
     ("APP-R3", "app/src-tauri/src/lib.rs", "string 'question_request'", ("dev_constants.QUESTION_REQUEST_PREFIX",),
      "real copy of the answer files' name prefix that cannot read the setting: Rust cannot import the Python constant and no "
      "bridge may be running to ask; tests/fixtures/question_notice/ ties the two (a Rust test and a Python test)"),
+    # The window's questions name the folder of damaged files (#838).
+    ("APP-R3", "app/src-tauri/src/lib.rs", "string 'damaged_files'", ("dev_constants.DAMAGED_FILES_DIRNAME",),
+     "real copy of the damaged files' folder name that cannot read the setting: Rust cannot import the Python constant and no "
+     "bridge may be running to ask"),
 )
-ALLOW_SIZE = 6
+ALLOW_SIZE = 7
 
 
 @pytest.fixture(scope="module")

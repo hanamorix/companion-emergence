@@ -227,7 +227,11 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
     ),
     ("health/alarm.py", "VOCABULARY_FILENAME,"): (1, "the set of identity files whose reset raises an alarm (" + _NAME_LIST + ")"),
     ("health/alarm.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
-    ("health/question_notice.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
+    ("health/question_notice.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (2, _IMPORT),
+    ("health/question_notice.py", 'VOCABULARY_FILENAME: f"the app builds the emotion list from {kindled}\'s memories",'): (
+        1,
+        "what the window's notice about a gone link to her file says is used meanwhile (the name only, nothing is opened)",
+    ),
     ("health/question_notice.py", 'told = ("voice.md", "tunables.toml", "persona_config.json", "creative_dna.json", VOCABULARY_FILENAME, "identity_ed25519.key")'): (
         1,
         "the files whose held-back write at a gone link is also told in the window (#838 B75; the name only, nothing is opened)",
