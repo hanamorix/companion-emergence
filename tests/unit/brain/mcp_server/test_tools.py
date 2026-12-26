@@ -321,6 +321,23 @@ def test_call_tool_compact_history_without_session_id_env_var_fails_loud(
     assert "session_id" in payload["error"]
 
 
+def test_an_answer_with_half_an_emoji_can_be_sent(persona_dir: Path, fake_stores) -> None:
+    """#1016: the library can't write such an answer out, and the whole server ended on it. A file name that is no valid text
+    (Linux allows one) reaches Python the same way."""
+    from mcp.server import Server
+
+    from brain.mcp_server.tools import register_tools
+
+    store, hebbian = fake_stores
+    server = Server("brain-tools")
+    register_tools(server, persona_dir=persona_dir, store=store, hebbian=hebbian)
+    listing = {"entries": ["caf\udce9.txt", "sea \U0001f30a.txt"]}
+    with patch("brain.mcp_server.tools.dispatch", return_value=listing):
+        result = asyncio.run(_get_call_handler(server)(_call_request("list_directory", {"path": "."})))
+    text = result.root.content[0].text
+    assert ascii(json.loads(text)["entries"]) == ascii(["caf?.txt", "sea \U0001f30a.txt"])
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 

@@ -171,7 +171,9 @@ def register_tools(
                 )
                 return [ImageContent(type="image", data=data_b64, mimeType=media_type)]
             result = fill_tool_result(result, tool_prefix)
-            payload = json.dumps(result, default=str, ensure_ascii=False)
+            # "?" for half an emoji or a file name that is no valid text: the library can't write one out and would end the
+            # whole server on it (#1016).
+            payload = json.dumps(result, default=str, ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
             monologue_text: str | None = (
                 result.get("monologue_text") if isinstance(result, dict) else None
             )
