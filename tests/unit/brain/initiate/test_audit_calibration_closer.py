@@ -218,6 +218,57 @@ def test_the_gate_is_shown_its_track_record(tmp_path: Path, tick: Tick) -> None:
     assert "0 reached replied_explicit" in block
 
 
+@pytest.mark.parametrize("silence", ["acknowledged_unclear", "unanswered"])
+def test_a_reply_after_the_message_was_closed_counts_as_a_reply(tmp_path: Path, tick: Tick, silence: str) -> None:
+    """#999: it counts once, as the reply, and is then closed for good."""
+    _emit(tmp_path, "d1")
+    tick((1, "promote"))
+    _answer(tmp_path, silence, _NOW + timedelta(hours=1))
+    log = tmp_path / "d_calibration.jsonl"
+    for minutes in (0, 15, 30):  # the message is looked at each time, and written down once
+        tick(at=_NOW + timedelta(hours=2, minutes=minutes))
+    assert [r.promoted_to_state for r in _closed(tmp_path)] == [silence]
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1
+
+    replied = _NOW + timedelta(hours=3)
+    _answer(tmp_path, "replied_explicit", replied)
+    _answer(tmp_path, "read", replied + timedelta(minutes=1))  # the app can say this after an answer
+    for hours in (4, 5):
+        tick(at=_NOW + timedelta(hours=hours))
+    assert [(r.promoted_to_state, r.ts_closed) for r in _closed(tmp_path)] == [("replied_explicit", replied.isoformat())]
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 2
+    block = build_calibration_block(tmp_path, user_name="Sam")
+    assert "1 reached replied_explicit" in block
+    assert f"0 reached {silence}" in block
+
+
+def test_read_recent_calibration_rows_gives_one_row_per_message(tmp_path: Path, tick: Tick) -> None:
+    """The number of rows asked for counts messages, so one closed twice does not push out the one before it."""
+    held = _emit(tmp_path, "d1")
+    tick((1, "filter"))
+    sent = _emit(tmp_path, "d2", _NOW + timedelta(hours=49))
+    tick((1, "promote"), at=_NOW + timedelta(hours=49))
+    for hours, state in ((50, "unanswered"), (51, "replied_explicit")):
+        _answer(tmp_path, state, _NOW + timedelta(hours=hours))
+        tick(at=_NOW + timedelta(hours=hours))
+    for limit in (2, 3):
+        rows = [(r.candidate_id, r.promoted_to_state) for r in read_recent_calibration_rows(tmp_path, limit=limit)]
+        assert rows == [(sent, "replied_explicit"), (held, None)]
+
+
+@pytest.mark.parametrize("steps", [None, [None, "read", 5]], ids=["none", "no objects"])
+def test_a_message_with_damaged_steps_counts_as_it_stands_and_stops_nothing(tmp_path: Path, tick: Tick, steps: object) -> None:
+    _emit(tmp_path, "d1")
+    _emit(tmp_path, "d2")
+    tick((1, "promote"), (2, "filter"))
+    log = tmp_path / "initiate_audit.jsonl"
+    row = json.loads(log.read_text(encoding="utf-8"))
+    row["delivery"] = {"current_state": "unanswered", "state_transitions": steps}
+    log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(hours=49))
+    assert [(r.decision, r.promoted_to_state) for r in _closed(tmp_path)] == [("filter", None), ("promote", "unanswered")]
+
+
 def test_a_waiting_impulse_with_a_damaged_time_stops_nothing(tmp_path: Path, tick: Tick) -> None:
     _emit(tmp_path, "d1")
     tick((1, "filter"))
