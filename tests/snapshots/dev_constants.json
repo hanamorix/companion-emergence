@@ -52,7 +52,6 @@
   "DATABASE_REPAIR_RETRY_4_S": "600.0",
   "DATABASE_SIDECAR_SUFFIXES": "('-journal', '-wal', '-shm')",
   "DB_COPY_CADENCE_FILE": "'db_copy_cadence.json'",
-  "DB_COPY_SPARE_BYTES": "131072",
   "DB_COPY_STEP_PAGES": "256",
   "DB_OLDER_COPY_AGE_HOURS": "24.0",
   "DB_PAIR_RECORD_FILENAME": "'db_pair_copy.json'",
