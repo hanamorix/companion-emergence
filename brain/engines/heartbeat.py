@@ -34,7 +34,7 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.search.base import NoopWebSearcher, WebSearcher
 from brain.utils.file_lock import file_lock
-from brain.utils.time import iso_utc, parse_iso_utc
+from brain.utils.time import iso_utc, lenient_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +214,7 @@ class HeartbeatState:
     last_growth_at: datetime  # tz-aware UTC; defaults to now on first save
     tick_count: int
     last_trigger: str
+    last_decay_at: datetime | None = None  # the links are faded up to here (#960); None: up to last_tick_at
 
     @classmethod
     def _parse_state_data(cls, data: object) -> HeartbeatState | None:
@@ -233,6 +234,7 @@ class HeartbeatState:
                 last_growth_at=parse_iso_utc(data.get("last_growth_at") or data["last_tick_at"]),
                 tick_count=int(data["tick_count"]),
                 last_trigger=str(data["last_trigger"]),
+                last_decay_at=lenient_utc(data.get("last_decay_at")),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -296,6 +298,7 @@ class HeartbeatState:
             "last_growth_at": iso_utc(self.last_growth_at),
             "tick_count": self.tick_count,
             "last_trigger": self.last_trigger,
+            "last_decay_at": iso_utc(self.last_decay_at) if self.last_decay_at else None,
         }
         treatment = compute_treatment(path.parent, path.name)
         write_json(path, payload, backups=treatment.backup_count, verify=treatment.verify_after_write)
@@ -516,8 +519,21 @@ class HeartbeatEngine:
         # Never negative: after a clock that ran ahead (#994) the last tick lies in the future, and she reads this span.
         elapsed_seconds = max(0.0, (now - state.last_tick_at).total_seconds())
 
-        # Hebbian decay + GC
-        edges_pruned = self._apply_hebbian_decay_and_gc(config, elapsed_seconds, dry_run=dry_run)
+        # Hebbian decay + GC. The time is saved first: a tick that ends early must not leave the same span to be taken off
+        # again (#960). At worst a span is not taken off. If the time cannot be saved, the fading waits for the next tick.
+        edges_pruned = 0
+        if not dry_run:
+            faded_to = state.last_decay_at or state.last_tick_at
+            state.last_decay_at = now
+            try:
+                state.save(self.state_path)
+            except OSError:
+                logger.exception("heartbeat: could not save the state; the links are not faded this tick")
+                state.last_decay_at = faded_to
+            else:
+                edges_pruned = self._apply_hebbian_decay_and_gc(
+                    config, (now - faded_to).total_seconds(), dry_run=dry_run
+                )
 
         # Resolve persona_dir once — used for daemon_state writes later.
         if self.interests_path is not None:

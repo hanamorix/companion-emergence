@@ -28,7 +28,7 @@ from brain.health.json_io import append_text
 from brain.health.parse_failures import record_parse_failure
 from brain.initiate.d_call_schema import DCallRow, make_d_call_id
 from brain.initiate.schemas import InitiateCandidate
-from brain.utils.llm_output import extract_json_object
+from brain.utils.llm_output import extract_json_object, whole_text
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ def _parse_decision(item: object) -> DDecision:
         raise ValueError(f"D decision is not promote or filter: {item['decision']!r}")
     if confidence not in _CONFIDENCES:
         raise ValueError(f"D confidence is not high, medium or low: {item['confidence']!r}")
-    return DDecision(candidate_index=index, decision=decision, reason=item["reason"], confidence=confidence)  # type: ignore[arg-type]
+    return DDecision(candidate_index=index, decision=decision, reason=whole_text(item["reason"]), confidence=confidence)  # type: ignore[arg-type]
 
 
 def parse_structured_response(raw: str) -> DReflectionResult:

@@ -49,13 +49,7 @@ def render_current_arc_block(persona_dir: Path) -> str:
 
 
 def _describe_arc(arc: Arc) -> str:
-    """e.g. 'opened 4 lived-days ago, 8 memories, last extended 3 lived-hours ago'.
-
-    Wall-clock approximation in v1 — the prompt renderer does NOT have
-    FeltTimeState available, so 'lived-X-ago' is rendered from the
-    wall-clock delta. This matches the pragmatism the ambient block needs:
-    it's a hint, not a precise read-out.
-    """
+    """e.g. 'opened 4 days ago, 8 memories, last extended 3 hours ago'. Clock time, so not called "lived" (#976)."""
     opened_hrs = _hours_ago(arc.opened_at_iso)
     extended_hrs = _hours_ago(arc.last_extended_at_iso)
     return (
@@ -77,5 +71,5 @@ def _hours_ago(iso: str) -> float:
 
 def _render_hours(hours: float) -> str:
     if hours >= 48.0:
-        return f"{hours / 24.0:.0f} lived-days"
-    return f"{hours:.0f} lived-hours"
+        return f"{hours / 24.0:.0f} days"
+    return f"{hours:.0f} hours"

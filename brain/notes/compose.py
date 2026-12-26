@@ -8,6 +8,7 @@ from pathlib import Path
 
 from brain import prompt_strings
 from brain.health.parse_failures import record_parse_failure
+from brain.utils.llm_output import whole_text
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +40,8 @@ def parse_note(raw: str) -> Note:
         data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
     except (ValueError, json.JSONDecodeError) as exc:
         raise ValueError(f"note output not parseable: {exc}") from exc
-    subject = str(data.get("subject", "")).strip()
-    body = str(data.get("body", "")).strip()
+    subject = whole_text(str(data.get("subject", ""))).strip()
+    body = whole_text(str(data.get("body", ""))).strip()
     if not body:
         raise ValueError("note has no body")
     return Note(subject=subject or "a note", body=body)

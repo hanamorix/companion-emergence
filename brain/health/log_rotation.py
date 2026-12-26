@@ -54,6 +54,15 @@ from brain.utils.time import lenient_utc
 logger = logging.getLogger(__name__)
 
 
+def year_archives(log_path: Path) -> list[Path]:
+    """The year archives of ``log_path`` (``<stem>.<year>.jsonl.gz``), oldest first; none for a log that has none.
+
+    The yearly rotation moves rows whether anyone has read them or not, so a reader that must miss nothing reads
+    these before the active log (#954).
+    """
+    return sorted(log_path.parent.glob(f"{log_path.stem}.[0-9][0-9][0-9][0-9]{log_path.suffix}.gz"))
+
+
 @contextmanager
 def _append_lock(log_path: Path) -> Iterator[None]:
     """Hold the appenders' lock for ``log_path``; a filesystem that refuses the lock degrades to unlocked.
