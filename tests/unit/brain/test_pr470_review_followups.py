@@ -456,7 +456,7 @@ def test_find_json_object_block_is_linear_on_a_reply_of_many_unclosed_braces(uni
     # classifier is exposed to a degenerate repetition reply). Growth, not a wall-clock ceiling: four times the text takes
     # about four times as long when linear and sixteen times as long when quadratic; 8x (plus 50 ms for timer noise) tells them
     # apart on any host. The quadratic one takes seconds at these sizes. The long text is measured up to ten times, until one time
-    # is short enough: a machine that is busy for a moment slows down some of them (#1029), a quadratic scan all of them.
+    # is short enough, with a second in between: a machine that stalls slows down some of them (#1029), a quadratic scan all.
     import time
 
     from brain.utils.llm_output import find_json_object_block
@@ -470,7 +470,8 @@ def test_find_json_object_block_is_linear_on_a_reply_of_many_unclosed_braces(uni
     small = min(seconds(2_500) for _ in range(3))
     large: list[float] = []
     while not large or min(large) >= 8 * small + 0.05:
-        assert len(large) < 10, f"{small:.4f}s for 2500 repeats of {unit!r}, {min(large):.4f}s for 10000"
+        assert len(large) < 3 or (len(large) < 10 and sum(large) < 30), f"{small:.4f}s for 2500 repeats of {unit!r}, {min(large):.4f}s for 10000"
+        time.sleep(1 if large else 0)
         large.append(seconds(10_000))
 
 
