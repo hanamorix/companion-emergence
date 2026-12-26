@@ -38,13 +38,38 @@ def test_it_asks_before_it_stops_and_no_is_the_silent_answer():
     assert "/SD IDNO" in text[ask : ask + 80]
 
 
-def test_the_old_python_folder_is_cleared_after_the_brain_has_stopped():
-    # setup.exe only copies over it. The old version's package record stayed beside the new one,
-    # and an updated brain said it was 0.0.42.
-    lines = [line.strip() for line in HOOKS.read_text(encoding="utf-8").splitlines()]
-    cleared = [i for i, line in enumerate(lines) if line.startswith("RMDir")]
-    assert [lines[i] for i in cleared] == ['RMDir /r "$INSTDIR\\python-runtime"']
-    assert cleared[0] > max(i for i, line in enumerate(lines) if line == "Quit")
+def _macro(name: str) -> list[str]:
+    text = HOOKS.read_text(encoding="utf-8")
+    body = text[text.index(f"!macro {name}\n") :]
+    lines = [line.strip() for line in body[: body.index("!macroend")].splitlines()[1:]]
+    return [line for line in lines if line and not line.startswith(";")]
+
+
+def test_the_old_python_folder_is_cleared_only_after_every_question():
+    # Cleared, because setup.exe only copies over it: the old version's package record stayed
+    # beside the new one, and an updated brain said it was 0.0.42. Last, because an installer that
+    # is cancelled at Tauri's question about the open app must leave a working app.
+    assert _macro("NSIS_HOOK_PREINSTALL") == [
+        "!insertmacro StopBrain",
+        '!insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"',
+        'RMDir /r "$INSTDIR\\python-runtime"',
+    ]
+
+
+def test_run_by_hand_it_asks_before_the_old_uninstaller_can_run():
+    # Its page "Uninstall before installing" (the default) comes right after the welcome page.
+    text = HOOKS.read_text(encoding="utf-8")
+    leave = "!define MUI_PAGE_CUSTOMFUNCTION_LEAVE StopBrainBeforeUninstall"
+    function = text[text.index("Function StopBrainBeforeUninstall") :]
+    assert leave in text
+    assert "!insertmacro StopBrain\n" in function[: function.index("FunctionEnd")]
+
+
+def test_only_a_clean_answer_from_the_script_lets_the_installer_go_on():
+    body = _macro("StopBrain")
+    ends = body.index("${If} $R9 != 0")  # not found, not started and a failed check included
+    assert "Quit" in body[ends:]
+    assert body.index("${EndIf}") < ends  # also when there was nothing to ask
 
 
 def _powershell(runtime: Path, *args: str) -> int:
@@ -53,6 +78,17 @@ def _powershell(runtime: Path, *args: str) -> int:
          "-Runtime", str(runtime), *args],
         stdin=subprocess.DEVNULL, timeout=120, check=False,
     ).returncode
+
+
+@windows_only
+@pytest.mark.no_base_failure(reason="Windows only, and the check runs on Linux, where it is skipped; the script is new")
+def test_a_check_that_fails_does_not_say_that_nothing_runs(tmp_path):
+    broken = f"function Get-CimInstance {{ Write-Error 'no WMI' }}; & '{SCRIPT}' -Runtime '{tmp_path}'; exit $LASTEXITCODE"
+    run = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", broken],
+        stdin=subprocess.DEVNULL, timeout=120, check=False,
+    )
+    assert run.returncode not in (0, 10)
 
 
 @windows_only

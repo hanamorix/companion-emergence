@@ -12,7 +12,8 @@ release.yml calls, in this order:
   fragments  one small JSON file per latest.json entry of this build
   manifest   latest.json from all fragments; fails on a missing or wrong entry
 
-Stdlib only: the workflow runs it with the bundled or the runner's python3.
+Stdlib only, and it must run on Python 3.10: the manifest is made with the python3 of the
+ubuntu-22.04 runner (test.yml's release-manifest job runs it there).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import argparse
 import json
 import sys
 import tarfile
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 DOWNLOADS = "https://github.com/hanamorix/companion-emergence/releases/download"
@@ -88,7 +89,7 @@ def build_manifest(fragments: Path, tag: str, now: datetime) -> dict:
     return {
         "version": tag.removeprefix("v"),
         "notes": "See the release page for changes.",
-        "pub_date": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "pub_date": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),  # noqa: UP017 - 3.10
         "platforms": platforms,
     }
 
@@ -120,7 +121,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "fragments":
             write_fragments(args.label, args.assets, args.tag, args.out)
         else:
-            text = json.dumps(build_manifest(args.fragments, args.tag, datetime.now(UTC)), indent=2) + "\n"
+            now = datetime.now(timezone.utc)  # noqa: UP017 - datetime.UTC came with 3.11
+            text = json.dumps(build_manifest(args.fragments, args.tag, now), indent=2) + "\n"
             args.out.write_text(text, encoding="utf-8")
             print(text, end="")
     except (OSError, ValueError) as exc:

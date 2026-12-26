@@ -208,6 +208,16 @@ def test_signing_and_manifest_use_the_script():
     assert names.index("Assemble latest.json") < names.index("Publish latest.json to release")
 
 
+def test_ci_makes_a_manifest_with_the_release_runners_own_python():
+    # The release job uses the python3 of its runner image, which can be older than the one the
+    # tests run on. Only a run on the same image shows that the script works there.
+    ci = yaml.safe_load((REPO / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8"))
+    job = ci["jobs"]["release-manifest"]
+    assert job["runs-on"] == WF["jobs"]["publish-update-manifest"]["runs-on"]
+    assert not any("setup-python" in s.get("uses", "") or "setup-uv" in s.get("uses", "") for s in job["steps"])
+    assert "python3 scripts/release_updater.py manifest" in job["steps"][-1]["run"]
+
+
 def test_only_the_signing_step_sees_the_updater_key():
     with_secrets = [s["name"] for job in WF["jobs"].values() for s in job["steps"]
                     if "TAURI_UPDATER" in json.dumps(s)]
