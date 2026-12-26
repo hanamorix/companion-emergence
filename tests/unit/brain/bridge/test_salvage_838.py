@@ -35,6 +35,8 @@ from brain.health import damage_note, db_copy, question_notice
 from brain.health.anomaly import BrainIntegrityError
 from brain.kindled_link.store import KindledLinkStore
 from brain.memory import db_health, known_names
+from brain.memory.clustering import run_clustering_pass
+from brain.memory.embeddings import resolve_embedding_model_id
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery import engine as recovery
@@ -1469,7 +1471,7 @@ def test_a_damaged_value_is_taken_from_the_copy_or_filled_in(tmp_path, column, b
         return
     expected = original if from_copy else {**original, column: filled}
     if column == "embedding" and not from_copy:
-        expected["embedding"] = None
+        expected["embedding"] = expected["embedding_model_id"] = None
     assert _row(out, "b") == expected and len(_query(out, "SELECT id FROM memories")) == 3
     assert (len(tally.replaced), len(tally.left_out)) == (1, 0)
     with closing(MemoryStore(out, integrity_check=False)) as store:
@@ -1517,6 +1519,26 @@ def test_a_count_in_an_older_integer_column_is_no_damage(tmp_path, monkeypatch, 
     counts = _query(out, "SELECT recall_count FROM memories ORDER BY id")
     assert counts == [(8.1,), (0.1,), (3.5 if copy else 0,)]
     assert (len(tally.replaced), len(tally.left_out)) == (1, 0)
+
+
+def test_a_vector_that_is_not_finite_is_taken_from_the_copy_or_made_anew(tmp_path):
+    path = _three(tmp_path)
+    sound, nan, inf = (struct.pack("<2f", 1.0, value) for value in (2.0, float("nan"), float("inf")))
+    write = "UPDATE memories SET embedding = ?, embedding_model_id = ? WHERE id = ?"
+    in_use = resolve_embedding_model_id()
+    copy = sqlite_open.database_copy_path(path)
+    shutil.copy(path, copy)
+    for db, vectors, model in ((copy, (sound, sound, inf), "older"), (path, (sound, nan, inf), in_use)):
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executemany(write, [(vector, model, ident) for ident, vector in zip("abc", vectors, strict=True)])
+    _bad_index(path, "idx_memories_domain")
+
+    out, _ = _salvaged(path, tmp_path)
+
+    got = [(_row(out, i)["embedding"], _row(out, i)["embedding_model_id"]) for i in "abc"]
+    assert got == [(sound, in_use), (sound, "older"), (None, None)]
+    with closing(MemoryStore(out, integrity_check=False)) as store:
+        assert run_clustering_pass(store, min_vectors=1).ran
 
 
 def test_a_vector_whose_model_is_lost_is_made_anew(tmp_path):
@@ -2478,7 +2500,7 @@ def test_two_offered_rows_under_one_number_both_go_in(tmp_path):
 
 @pytest.mark.parametrize(
     ("spoil", "offered"),
-    [(None, {1: False, 2: False}), ("free-list", {1: False, 2: False}), ("tables", {})],
+    [(None, {1: False, 2: False, 9: False}), ("free-list", {1: False, 2: False, 9: False}), ("tables", {})],
     ids=["sound", "free-list-damaged", "list-of-tables-fails"],
 )
 def test_only_rows_that_look_like_memories_are_offered(tmp_path, spoil, offered):
@@ -2488,6 +2510,8 @@ def test_only_rows_that_look_like_memories_are_offered(tmp_path, spoil, offered)
     full = list(row.values())
     older = full[: len(full) - len(sqlite_open._app_layouts("memories.db")[1]["memories"]) + 13]
     values = [full, older, [None, *full[1:]], [*full[:6], "abc", *full[7:]], full[:12], [*full, "extra"], full, full]
+    # a vector that is not finite keeps no memory back: it is mended as the memory is put
+    values.append(list((row | {"embedding": struct.pack("<f", float("nan"))}).values()))
     wide = len(full) + 1
     recovered, out = tmp_path / "recovered", tmp_path / "out"
     shutil.copyfile(path, out)

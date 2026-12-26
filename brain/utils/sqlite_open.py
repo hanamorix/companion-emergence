@@ -3501,6 +3501,14 @@ def _damaged(table: str, column: str, info: tuple[str, bool, int], value: object
             return True
     if table != "memories":
         return False
+    if column == "embedding" and isinstance(value, bytes):
+        import numpy as np  # here: the tool server imports this module and must not load numpy at its start
+
+        if len(value) % 4:
+            return True
+        # One NaN or infinity under the right model's name is never made anew, and it breaks every clustering pass.
+        with np.errstate(over="ignore", invalid="ignore"):
+            return not np.isfinite(np.linalg.norm(np.frombuffer(value, "<f4")))
     try:
         _row_to_memory({**_GOOD_MEMORY, column: value})
     except (ValueError, TypeError, OverflowError, RecursionError):
@@ -3524,7 +3532,7 @@ def mend_row(
     tests (#838 S233). Else a memory's column gets what the add-back's reader gives a memory that lacks it; a memory with no
     usable id, text or time, and a row of any other table, is left out. ``refused``: columns a CHECK of the new table refused.
 
-    Accepted edge (P4): of a vector and the name of its model, one taken from the copy can be older than the other.
+    Accepted edge (P4): the name of a vector's model, taken from the copy alone, can be older than the vector.
     """
     damaged = [
         column
@@ -3568,6 +3576,12 @@ def mend_row(
         # A vector without the name of its model is never read and never made again: both go, and it is made anew.
         if "embedding_model_id" in lacking and "embedding" in mended:
             mended["embedding"] = None
+    # A vector goes with the name of its own model: the copy's two, or neither.
+    if "embedding" in damaged and "embedding_model_id" in mended.keys() & info.keys():
+        name = None if other is None or mended["embedding"] is None else other.get("embedding_model_id")
+        if name is None or _damaged(table, "embedding_model_id", info["embedding_model_id"], name):
+            mended["embedding"] = name = None
+        mended["embedding_model_id"] = name
     if state:  # last: a ``content_snapshot`` that was itself mended counts
         mended["state"] = state_without_word(mended.get("content_snapshot"))
     return mended, damaged, key
@@ -3880,7 +3894,12 @@ def _collect_unconfirmed(
             if own_number not in unplaced or number is None or not least <= count <= len(columns):
                 continue
             row = dict(zip(columns[:count], values[:count], strict=True))
-            if not any(_damaged(table, column, info[column], value) for column, value in row.items()):
+            # A vector's bytes keep no row back: `mend_row` mends them as the row is put, and the text is not to be lost.
+            if not any(
+                _damaged(table, column, info[column], value)
+                for column, value in row.items()
+                if column != "embedding" or not isinstance(value, bytes)
+            ):
                 offer.append(Unconfirmed(made, own_number, table, row | {"rowid": number}, page in free))
 
 
