@@ -85,6 +85,8 @@ _DELTA_BOUND = 1.0
 # for the naming step, that the part saved before the step stays saved. The raw error goes to the log, never into the result.
 _NAMING_UNFINISHED = "the naming step did not finish this time"
 _CHANGE_UNFINISHED = "the step that applies your change to your emotions did not finish this time"
+# Added when the change was dropped and the gap could not be put back to how it was (#956; the owner approved the wording).
+_GAP_NOT_REOPENED = "The gap itself could not be reopened, so it still counts as acknowledged."
 
 # The tool results for an accept or revise whose channel is not one of her emotion names and cannot become one (#816). The
 # channel is checked before the gap is touched, so nothing is changed: the gap stays open and the channel gets no cooldown.
@@ -280,7 +282,8 @@ def is_channel_in_cooldown(gap, channel: str, *, now: datetime | None = None) ->
         return False
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=UTC)
-    return now < expiry
+    # An end two cooldowns away was written while the clock ran ahead, and holds nothing back (#1002).
+    return now < expiry < now + 2 * timedelta(hours=_TICK_HOURS * _RECONCILE_COOLDOWN_TICKS)
 
 
 def _write_self_authored_delta(persona_dir: Path, channel: str, delta: float) -> HookOutcome:
@@ -520,7 +523,10 @@ def _undo_acknowledgement(persona_dir: Path, before: Gap, acknowledged: Gap) -> 
             if state.current_gap == acknowledged:
                 save(persona_dir, SelfModelState(current_gap=before, gap_history=state.gap_history))
                 return None
-    except Exception as exc:  # noqa: BLE001  the tool result says the step did not finish and why; the cause goes to the log
+    except LockTimeoutError as exc:  # its text says already that the gap is marked as acknowledged
         return _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
+    except Exception as exc:  # noqa: BLE001  the tool result says the step did not finish and why; the cause goes to the log
+        failed = _step_failed(_CHANGE_UNFINISHED, "change", exc=exc)
+        return {"error": f"{failed['error']} {_GAP_NOT_REOPENED}"} if before.status == "open" else failed
     logger.warning("reconcile_self_read: the change was dropped and the gap has changed since; it was not put back")
     return {"error": f"{_CHANGE_UNFINISHED}: {_REASON_UNEXPECTED}"}

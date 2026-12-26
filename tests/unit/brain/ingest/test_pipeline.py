@@ -1197,6 +1197,22 @@ def test_snapshot_backoff_resumes_after_window_expires(
     assert read_backoff(tmp_path, sid) is None
 
 
+@pytest.mark.parametrize(("ahead", "calls"), [
+    (timedelta(days=30), 1),
+    pytest.param(timedelta(minutes=5), 0, marks=pytest.mark.no_base_failure(reason="guards that a small step still pauses")),
+])
+def test_snapshot_backoff_from_a_clock_that_ran_ahead_does_not_last(
+    tmp_path: Path, store: MemoryStore, hebbian: HebbianMatrix, tracking_provider: _TrackingProvider,
+    ahead: timedelta, calls: int,
+) -> None:
+    """A first failure a whole window ahead can't be real and pauses nothing (#1007); a small clock correction still does."""
+    sid = "sess_backoff_ahead"
+    ingest_turn(tmp_path, {"session_id": sid, "speaker": "Hana", "text": "hi"})
+    write_backoff(tmp_path, sid, failures=3, first_failure_at=(datetime.now(UTC) + ahead).isoformat())
+    extract_session_snapshot(tmp_path, sid, store=store, hebbian=hebbian, provider=tracking_provider)
+    assert tracking_provider.call_count == calls
+
+
 def test_snapshot_backoff_clears_on_success(
     tmp_path: Path,
     store: MemoryStore,

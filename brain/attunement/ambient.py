@@ -12,6 +12,7 @@ from pathlib import Path
 from brain import dev_constants
 from brain.attunement.schemas import LearnedPattern
 from brain.attunement.store import read_current_read, read_learned_patterns
+from brain.utils.time import within_cooldown
 
 _ATTUNEMENT_RENDER_CAP = 8
 
@@ -28,16 +29,7 @@ def _valence_phrase(valence: float, intensity: float) -> str:
 
 
 def _is_addressed_recently(last_addressed_at: str | None) -> bool:
-    if last_addressed_at is None:
-        return False
-    try:
-        addressed = datetime.fromisoformat(last_addressed_at.replace("Z", "+00:00"))
-        if addressed.tzinfo is None:
-            addressed = addressed.replace(tzinfo=UTC)
-    except ValueError:
-        return False
-    now = datetime.now(UTC)
-    return (now - addressed).total_seconds() < dev_constants.ATTUNEMENT_ADDRESS_COOLDOWN_HOURS * 3600
+    return within_cooldown(last_addressed_at, datetime.now(UTC), dev_constants.ATTUNEMENT_ADDRESS_COOLDOWN_HOURS)
 
 
 def select_surfaceable_patterns(patterns: list[LearnedPattern]) -> list[LearnedPattern]:
