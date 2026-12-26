@@ -106,7 +106,14 @@ _STATE_ENTRIES = Parts(
         "last_growth_at": Value(_optional_time, always=False, written=(str,)),  # not written by the first version
         "tick_count": Value(int, default=lambda: 0, written=(int,)),
         "last_trigger": Value(str, default=lambda: "manual", written=(str,)),
-    }
+        # Not in files of older versions, nor in a fresh state: its absence is never damage.
+        "last_decay_at": Value(_optional_time, sometimes=True, written=(str, type(None))),
+    },
+    # Every repair of this file writes the faded-up-to time as null, which reads as "faded up to now": a time from a backup
+    # is older and would fade a span twice (#960). So a repair leaves out at most the span since the last fading.
+    # Accepted edge [#838 P4]: a backup installed whole (nothing of the live file reads, or the file cannot be read) keeps
+    # its own times, and the span since it is faded again.
+    unset="last_decay_at",
 )
 
 
@@ -253,6 +260,7 @@ class HeartbeatState:
     tick_count: int
     last_trigger: str
     extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
+    last_decay_at: datetime | None = None  # the links are faded up to here (#960); None: up to last_tick_at
 
     @classmethod
     def _parse_state_data(cls, data: dict) -> HeartbeatState:
@@ -268,6 +276,8 @@ class HeartbeatState:
             tick_count=int(data["tick_count"]),
             last_trigger=str(data["last_trigger"]),
             extra=tuple((k, v) for k, v in data.items() if k not in _STATE_ENTRIES.parts),
+            # null: a repair took the value (``_STATE_ENTRIES``), so nothing before now is faded. No member: an older version.
+            last_decay_at=(_optional_time(data["last_decay_at"]) or datetime.now(UTC)) if "last_decay_at" in data else None,
         )
 
     @classmethod
@@ -351,6 +361,8 @@ class HeartbeatState:
             "last_growth_at": iso_utc(self.last_growth_at),
             "tick_count": self.tick_count,
             "last_trigger": self.last_trigger,
+            # left out when there is none: null would read as "faded up to now"
+            **({"last_decay_at": iso_utc(self.last_decay_at)} if self.last_decay_at else {}),
         }
 
 
@@ -581,8 +593,21 @@ class HeartbeatEngine:
         """One tick's work, after the first-ever-tick and lock-skip returns. ``reads`` is a dry run's collector."""
         elapsed_seconds = (now - state.last_tick_at).total_seconds()
 
-        # Hebbian decay + GC
-        edges_pruned = self._apply_hebbian_decay_and_gc(config, elapsed_seconds, dry_run=dry_run)
+        # Hebbian decay + GC. The time is saved first: a tick that ends early must not leave the same span to be taken off
+        # again (#960). At worst a span is not taken off. If the time cannot be saved, the fading waits for the next tick.
+        edges_pruned = 0
+        if not dry_run:
+            faded_to = state.last_decay_at or state.last_tick_at
+            state.last_decay_at = now
+            try:
+                state.save(self.state_path, persona_dir=self.state_path.parent)
+            except OSError:
+                logger.exception("heartbeat: could not save the state; the links are not faded this tick")
+                state.last_decay_at = faded_to
+            else:
+                edges_pruned = self._apply_hebbian_decay_and_gc(
+                    config, (now - faded_to).total_seconds(), dry_run=dry_run
+                )
 
         # Resolve persona_dir once — used for daemon_state writes later.
         if self.interests_path is not None:

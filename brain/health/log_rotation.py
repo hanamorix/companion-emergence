@@ -378,7 +378,10 @@ def is_year_archive_name(name: str) -> bool:
 
 
 def year_archives(persona_dir: Path, stem: str) -> list[Path]:
-    """The yearly archives ``<stem>.<YYYY>.jsonl.gz`` in ``persona_dir``, oldest year first; a missing folder gives none."""
+    """The yearly archives ``<stem>.<YYYY>.jsonl.gz`` in ``persona_dir``, oldest year first; a missing folder gives none.
+
+    The yearly rotation moves rows whether anyone has read them or not, so a reader that must miss nothing reads
+    these before the active log (#954)."""
     found = []
     for name in list_dir(persona_dir):
         match = _YEAR_ARCHIVE.fullmatch(name)
@@ -569,6 +572,17 @@ def read_year_archive(archive: Path, persona_dir: Path | None, *, repair: bool =
             _REPAIR_FAILED[str(archive)] = key
         report_io_fault(persona_dir, archive, exc)
     return ArchiveRead(a.rows, True)
+
+
+def archive_rows(archive: Path, persona_dir: Path) -> list[dict]:
+    """The records of :func:`read_year_archive`, for a reader that goes on without an archive it cannot read: it gives a
+    warning and no rows, so that one bad archive does not stop the reader for good (#954, #975)."""
+    try:
+        rows = read_year_archive(archive, persona_dir).rows
+    except OSError as exc:  # json-io: ok -- the read reports the I/O fault (6.1); the other logs are still read
+        warn_throttled(logger, f"year_archive:{archive}:unread", "year archive %s cannot be read: %s", archive, exc, exc_info=False)
+        return []
+    return [record for _text, record in rows]
 
 
 def repair_year_archive(archive: Path, persona_dir: Path) -> ArchiveRepair | None:

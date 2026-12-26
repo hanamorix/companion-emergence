@@ -94,7 +94,8 @@ class Members:
 class Parts:
     """An object with named parts: the top level of a file, or an object inside it. Part names are unique across the file.
     ``unset`` names a part of the top level written as null by a repair (the arcs' "last pass": null forces the replay of the
-    log until a pass has saved again, also after a crash between the repair and that save)."""
+    log until a pass has saved again, also after a crash between the repair and that save; the heartbeat's faded-up-to time:
+    null reads as now, so a backup's older time is not used again)."""
 
     parts: Mapping[str, Value | Items | Members | Parts]
     always: bool = True

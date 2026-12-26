@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import json
 import shutil
@@ -43,6 +44,17 @@ def test_known_rows_give_the_figures_worked_out_by_hand_and_the_persona_is_untou
     printed = json.dumps(out)
     for private in ("harbour", "stair", "dream one", "stillness", "a vow", "a lost one", "love"):
         assert private not in printed
+
+
+def test_moments_in_a_year_archive_count_too(tmp_path: Path) -> None:
+    script = _load()
+    persona = tmp_path / "persona"
+    script.write_known_persona(persona)
+    log = persona / "soul_audit.jsonl"
+    assert log.stat().st_size
+    (persona / "soul_audit.2025.jsonl.gz").write_bytes(gzip.compress(log.read_bytes()))
+    log.write_bytes(b"")
+    assert script.report(persona) == script.KNOWN_FIGURES
 
 
 @pytest.mark.parametrize("linked", [False, True])

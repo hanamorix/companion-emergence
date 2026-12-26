@@ -27,7 +27,7 @@ from brain.health.json_io import (
 )
 from brain.health.jsonl_nul_repair import decide_lines
 from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
-from brain.health.log_rotation import read_year_archive, year_archives
+from brain.health.log_rotation import archive_rows, read_year_archive, year_archives
 from brain.initiate import presence_state
 from brain.initiate.d_call_schema import DCallRow
 from brain.initiate.schemas import AuditRow, StateName
@@ -177,26 +177,33 @@ def read_recent_audit(
     window_hours: float,
     now: datetime | None = None,
 ) -> Iterator[AuditRow]:
-    """Yield audit rows from the active file whose ts is within `window_hours`.
+    """Yield audit rows whose ts is within `window_hours` of `now` (defaults to datetime.now(UTC)), oldest first.
 
-    Streaming — does not load the full file. Archives are NOT scanned by
-    this reader (use iter_initiate_audit_full for that). The window is
-    relative to `now` (defaults to datetime.now(UTC)).
+    Reads the active file and the yearly archives the window reaches into (#975), and holds only the rows inside it.
+    An unreadable active file raises; an unreadable archive gives a warning, because it never heals.
     """
     path = persona_dir / "initiate_audit.jsonl"
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(hours=window_hours)
-    for rec in iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
-        try:
-            row = AuditRow.from_dict(rec)
-        except KeyError:
-            continue
-        try:
-            row_ts = datetime.fromisoformat(row.ts)
-        except ValueError:
-            continue
-        if row_ts >= cutoff:
-            yield row
+    # A row is archived under the year as its ts is written; a day covers one written with another UTC offset.
+    first_year = (cutoff - timedelta(days=1)).year
+    archives = [a for a in year_archives(persona_dir, path.stem) if int(a.name.split(".")[1]) >= first_year]
+    # A rotation cut short leaves a row in the archive and the active file; the last version read, the newest, counts.
+    rows: dict[str, tuple[datetime, AuditRow]] = {}
+    for log in (*archives, path):
+        live = log == path
+        records = iter_jsonl(log, recover=Recovery.RAISE, persona_dir=persona_dir) if live else archive_rows(log, persona_dir)
+        for rec in records:
+            try:
+                row = AuditRow.from_dict(rec)
+                row_ts = datetime.fromisoformat(row.ts)
+                if row_ts >= cutoff:
+                    rows[row.audit_id] = (row_ts, row)
+            except (KeyError, TypeError, ValueError):  # a time without an offset cannot be compared
+                continue
+    # The active file can hold rows older than an archived one: those still waiting for an answer (#935).
+    for _ts, row in sorted(rows.values(), key=lambda r: r[0]):
+        yield row
 
 
 def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:
