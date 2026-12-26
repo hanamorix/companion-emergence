@@ -44,6 +44,7 @@ from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import append_jsonl
 from brain.ingest.emotion_tagger import EmotionTagger, make_emotion_tagger, tag_if_feelingless
 from brain.memory import embeddings as embeddings_mod
+from brain.memory import links
 from brain.memory.embedding_matrix import build_embedding_matrix
 from brain.memory.embeddings import cosine_similarity
 from brain.memory.hebbian import HebbianMatrix
@@ -446,7 +447,14 @@ def _run_locked(
             target = f" target_id={decision.target_id}" if decision is not None and decision.target_id else ""
             if _settle_failed_item(store, pending, persona_dir, claim, entry, cand, "pass2", exc, result, target):
                 break
-    claim.close()
+    # Once for the whole batch, at the end: each save makes the kept vector matrix stale, and with many memories building it is
+    # the expensive part. A process killed before this point leaves the batch saved, without links by meaning.
+    for new_id in result.committed_ids if hebbian is not None else []:
+        try:
+            links.link(store, hebbian, new_id, links.most_alike(store, hebbian, new_id))
+        except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted tick
+            logger.warning("consolidation gate: no links by meaning for id=%s", new_id, exc_info=True)
+    claim.close()  # last: its files can be held by another program (Windows), and that must not cost the links
     return result
 
 
