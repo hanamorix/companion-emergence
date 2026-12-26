@@ -1429,8 +1429,8 @@ def _build_recall_block(
     # combined query from a dedicated store.term_stats(tokens) read (Tier-1;
     # the old per-token "this token's own search returned nothing" predicate
     # cannot survive a single combined query). Matches the render string's
-    # literal claim ("no memory found"). Fail-soft: term_stats() itself
-    # returns {} on an empty store or any sqlite error.
+    # literal claim ("no memory found"). On any sqlite error term_stats()
+    # returns {}: nobody could look, so no word is listed (#428).
     # S71 (REVIEW-PENDING): the list keeps today's size and filter: it is
     # chosen from the tokens the old 10-token selector picked; the tokens
     # beyond that are searched but never listed.
@@ -1442,7 +1442,7 @@ def _build_recall_block(
     unfamiliar: list[str] = [
         t
         for t in legacy_tokens
-        if t not in listed_words and stats.get(t.lower(), (0, 0.0))[0] == 0
+        if t not in listed_words and t.lower() in stats and stats[t.lower()][0] == 0
     ]
 
     # B → A fallback: when noise risk is high, keep only proper-noun-shaped tokens.
@@ -1978,8 +1978,8 @@ def _build_fading_summary_block(persona_dir: Path, store: MemoryStore) -> str:
 
         return render_grief_block(persona_dir, store)
     except Exception:  # noqa: BLE001
-        log.exception("grief.render_grief_block failed — falling back to silent block")
-        return "memory · loss: still."
+        _note_failure("loss")
+        return ""  # "still." says that nothing was lost, and nobody could look (#428)
 
 
 def _build_interior_continuity_block(store: MemoryStore, *, user_name: str = "the user") -> str:
