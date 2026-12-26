@@ -9,7 +9,7 @@ describe("tunablesNoticeMessage", () => {
     expect(text).toContain("at line 7, column 12");
     expect(text).toContain("(Invalid statement)");
     expect(text).toContain("The settings that can still be read are in use");
-    expect(text).toContain("The file was left as it is");
+    expect(text).toContain("Your file was not changed");
     expect(text).toContain("Fix that line to use your settings again");
   });
 
@@ -22,8 +22,8 @@ describe("tunablesNoticeMessage", () => {
       settings: ["chat.a", "chat.b"],
       from_copy: ["chat.a"],
     });
-    expect(text).toContain("wrong type for chat.a, chat.b");
-    expect(text).toContain("Taken from the last start-up copy: chat.a.");
+    expect(text).toContain("wrong kind of value for chat.a, chat.b");
+    expect(text).toContain("Taken from that copy: chat.a.");
     expect(text).not.toContain("could not be read");
     expect(text).not.toContain("—");
   });
@@ -36,7 +36,7 @@ describe("tunablesNoticeMessage", () => {
 
   it("says to fix the file when the parser gave no position", () => {
     const text = tunablesNoticeMessage({ kind: "unreadable", line: null, column: null, reason: null });
-    expect(text).toContain("tunables.toml could not be read,");
+    expect(text).toContain("(tunables.toml) could not be read.");
     expect(text).not.toContain("at line");
     expect(text).not.toContain("()");
     expect(text).toContain("Fix the file to use your settings again");

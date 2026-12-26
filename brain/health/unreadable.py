@@ -107,7 +107,7 @@ from brain.utils.sqlite_open import (
     open_copy_source,
     stored_counter,
 )
-from brain.utils.time import _filename_safe_timestamp, iso_utc, parse_iso_utc
+from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display, parse_iso_utc
 from brain.works.location import WORKS_DB_FILENAME
 
 logger = logging.getLogger(__name__)
@@ -721,9 +721,47 @@ def _not_replaced(error: object) -> str:
     return f"The file could not be replaced: {error}. If it still cannot be read, the app will ask again the next time it starts."
 
 
+def _backup_line(persona_dir: Path, name: str) -> str:
+    """The line of ``name`` in the window's list: its path and from when the backup is that a yes puts in its place, and a
+    newer one that cannot be used. "" when the backup has no date to name (a zip member), or cannot be looked at."""
+    path = persona_dir / name
+    try:
+        if name.endswith(".db"):
+            record = read_json(
+                persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME,
+                default=dict,
+                recover=Recovery.HEAL,
+                expect=dict,
+                persona_dir=persona_dir,
+            )
+            entry = record.get(name)
+            if isinstance(entry, dict) and entry.get("copied_at"):
+                return f"{path}. Backup from {local_display(str(entry['copied_at']))}."
+            copy = stat_path(database_copy_path(path))
+            return "" if copy is None else f"{path}. Backup from {_time_of(copy.mtime_ns)}."
+        chain = [path.with_name(f"{path.name}.bak{i}") for i in range(1, dev_constants.BACKUP_COPIES + 1)]
+        chain.append(persona_dir / dev_constants.BACKUPS_DIRNAME / name)
+        newer = ""
+        for copy in chain:
+            found = stat_path(copy)
+            if found is None:
+                continue
+            if _valid(path, read_bytes_stat(copy)[0]):
+                return f"{path}. Backup from {_time_of(found.mtime_ns)}.{newer}"
+            newer = newer or f" The newer one from {_time_of(found.mtime_ns)} cannot be used."
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the box then names the file alone
+        logger.warning("the backup of %s cannot be looked at for its date (%s)", path, exc)
+    return ""
+
+
+def _time_of(mtime_ns: int) -> str:
+    return local_display(iso_utc(datetime.fromtimestamp(mtime_ns / 1e9, UTC)))
+
+
 def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
     """Make the listed file a question (``askable``) or take the question back; a "no" stays."""
     made: list[str] = []
+    line = _backup_line(persona_dir, name) if askable else ""
 
     def change(data: dict) -> None:
         entry = data["files"].get(name)
@@ -733,6 +771,8 @@ def _set_question(persona_dir: Path, name: str, askable: bool) -> None:
         if askable and entry.get("state") != state:
             made.append(name)
         entry["state"] = state
+        if line:
+            entry["why"] = line
 
     question_notice.update(persona_dir, change)
     if made:

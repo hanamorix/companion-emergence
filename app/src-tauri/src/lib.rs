@@ -888,6 +888,14 @@ pub struct DamageNotices {
     pub info: Vec<QuestionInfo>,
     /// Whether to ask the settings file's own question: may it be repaired from the start-up copy?
     pub settings: bool,
+    /// The line of each file to ask about, in the brain's words; a file without one is shown by its name.
+    pub lines: std::collections::BTreeMap<String, String>,
+    /// The kindled's folder of damaged files.
+    pub kept_in: String,
+    /// The full path of the soul list and of the settings file, and the local time of the settings file's saved copy.
+    pub soul_path: String,
+    pub settings_path: String,
+    pub settings_from: String,
 }
 
 /// The shared listing of a folder the app only reads: the names in it, none when it cannot be listed.
@@ -946,6 +954,10 @@ fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> Dama
         .filter(|file| !answered.contains(file) && !repairing(file))
         .collect();
     ask.sort();
+    let lines = ask
+        .iter()
+        .filter_map(|file| Some((file.clone(), notice["files"][file.as_str()]["why"].as_str()?.to_string())))
+        .collect();
     let mut offers: Vec<QuestionOffer> = notice["files"]
         .as_object()
         .into_iter()
@@ -981,7 +993,22 @@ fn read_damage_notices_at(dir: &std::path::Path, home: &std::path::Path) -> Dama
     let settings = marker["kind"] == "unreadable"
         && marker["state"] == "ask"
         && !answered.iter().any(|file| file == SETTINGS_FILE);
-    DamageNotices { damage, ask, offers, info, settings }
+    let settings_from = std::fs::metadata(home.join(format!("{SETTINGS_FILE}.bak1")))
+        .and_then(|found| found.modified())
+        .map(|time| chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%dT%H:%M:%S").to_string())
+        .unwrap_or_default();
+    DamageNotices {
+        damage,
+        ask,
+        offers,
+        info,
+        settings,
+        lines,
+        kept_in: dir.join("damaged_files").display().to_string(),
+        soul_path: dir.join("soul_candidates.jsonl").display().to_string(),
+        settings_path: home.join(SETTINGS_FILE).display().to_string(),
+        settings_from,
+    }
 }
 
 #[tauri::command]
@@ -1342,7 +1369,7 @@ async fn preflight_recover(
     // A damaged database ends the dry run with exit 1 and a last line that names it, which is no preflight (#838 spec 3.6).
     if !output.status.success() {
         return Err(format!(
-            "recover preflight exit {}: {}",
+            "The app could not check what can be restored. Nothing was changed. Details (code {}): {}",
             output.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&output.stderr).trim()
         ));
@@ -3522,6 +3549,11 @@ mod question_notice_tests {
                 }],
                 info: vec![info("interests.json", "it could not be replaced: the disk is full")],
                 settings: false,
+                lines: Default::default(),
+                kept_in: fixtures().join("damaged_files").display().to_string(),
+                soul_path: fixtures().join("soul_candidates.jsonl").display().to_string(),
+                settings_path: fixtures().join(SETTINGS_FILE).display().to_string(),
+                settings_from: String::new(),
             }
         );
     }
@@ -3631,7 +3663,18 @@ mod question_notice_tests {
         }
         // No notice, and something at its path that cannot be read as a file.
         let dir = tempfile::TempDir::new().unwrap();
-        let nothing = || DamageNotices { damage: None, ask: vec![], offers: vec![], info: vec![], settings: false };
+        let nothing = || DamageNotices {
+            damage: None,
+            ask: vec![],
+            offers: vec![],
+            info: vec![],
+            settings: false,
+            lines: Default::default(),
+            kept_in: dir.path().join("damaged_files").display().to_string(),
+            soul_path: dir.path().join("soul_candidates.jsonl").display().to_string(),
+            settings_path: dir.path().join(SETTINGS_FILE).display().to_string(),
+            settings_from: String::new(),
+        };
         assert_eq!(read_damage_notices_at(dir.path(), dir.path()), nothing());
         std::fs::create_dir(dir.path().join(QUESTION_NOTICE_FILE)).unwrap();
         assert_eq!(read_damage_notices_at(dir.path(), dir.path()), nothing());

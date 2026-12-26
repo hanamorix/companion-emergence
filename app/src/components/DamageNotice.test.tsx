@@ -48,8 +48,8 @@ describe("DamageNotice: the question", () => {
     const question = await screen.findByTestId("damage-question");
     expect(question).toHaveTextContent("memories.db");
     expect(question).toHaveTextContent("soul.json");
-    expect(question).toHaveTextContent("stops the app");
-    expect(question).toHaveTextContent("put back together");
+    expect(question).toHaveTextContent("the app stops while");
+    expect(question).toHaveTextContent("replaced together");
     expect(within(question).getAllByRole("button")).toHaveLength(2);
     expect(presses()).toEqual([]);
   });
@@ -71,7 +71,9 @@ describe("DamageNotice: the question", () => {
     ["No", "no"],
   ])("the settings file has its own question: %s names that file alone", async (button, answer) => {
     mockInvoke.mockImplementation(async (cmd) =>
-      cmd === "write_question_answer" ? undefined : { damage: null, ask: [], info: [], settings: true },
+      cmd === "write_question_answer"
+        ? undefined
+        : { damage: null, ask: [], info: [], settings: true, settings_path: "/k/tunables.toml" },
     );
     render(<DamageNotice persona="bob" />);
     const box = await screen.findByTestId("settings-question");
@@ -103,7 +105,7 @@ describe("DamageNotice: the question", () => {
     );
     render(<DamageNotice persona="bob" />);
     const box = await screen.findByTestId("damage-question");
-    expect(screen.getByTestId("soul-list-question")).toHaveTextContent("forgotten");
+    expect(screen.getByTestId("soul-list-question")).toHaveTextContent("Bob can forget or merge them");
     fireEvent.click(within(box).getByRole("button", { name: "Yes" }));
     await waitFor(() => expect(presses()).toEqual([{ persona: "bob", answer: "yes", files: ["voice.md"] }]));
   });

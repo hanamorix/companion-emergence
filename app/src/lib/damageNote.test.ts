@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 import { invoke } from "@tauri-apps/api/core";
-import { damageNoticeMessage, databaseWarnings, readDamageNote, readDamageNotices } from "./damageNote";
+import { damageNoticeMessage, databaseWarnings, kindledName, readDamageNote, readDamageNotices } from "./damageNote";
 
 const mockInvoke = vi.mocked(invoke);
 
@@ -15,8 +15,9 @@ beforeEach(() => {
 
 describe("readDamageNotices", () => {
   const offers = [{ question: "voice", file: "voice.md", why: "w" }];
-  const full = { damage: { databases: ["works.db"] }, ask: ["soul.json"], offers, info: [{ file: "a.json", why: "w" }], settings: true };
-  const none = { damage: null, ask: [], offers: [], info: [], settings: false };
+  const paths = { lines: {}, kept_in: "/k/damaged_files", soul_path: "/k/s.jsonl", settings_path: "/h/t.toml", settings_from: "" };
+  const full = { damage: { databases: ["works.db"] }, ask: ["soul.json"], offers, info: [{ file: "a.json", why: "w" }], settings: true, ...paths };
+  const none = { damage: null, ask: [], offers: [], info: [], settings: false, lines: {}, kept_in: "", soul_path: "", settings_path: "", settings_from: "" };
 
   it.each([
     ["everything", async () => full, full],
@@ -53,19 +54,19 @@ describe("damageNoticeMessage", () => {
   const databases = ["memories.db", "hebbian.db"];
   const named = "memories.db, hebbian.db";
 
+  const fixThat = "If the error says the disk is full or access is denied, fix that.";
   it.each([
-    [{ state: "waiting" }, `${named}. The repair is waiting for nothing to use the database.`],
-    [{ state: "restoring", words: "Use what can be read?" }, `A database repair is restoring: ${named}.`],
-    [{ state: "failed", failure_error: "no room", failure_file: "/k/w.db" }, `${named}. no room (/k/w.db)`],
-    [{ state: "failed", failure_error: "no room" }, `${named}. no room`],
-    [{ state: "failed" }, `tried again: ${named}.`],
-    [{ state: "salvage_question" }, "Your answer is waiting to be taken."],
-    [{ state: "cannot_be_read_or_fixed", words: "works.db cannot be read or fixed." }, "works.db cannot be read or fixed."],
-    [{ state: "something new" }, `the repair is not known to run: ${named}.`],
-    [{}, `the repair is not known to run: ${named}.`],
-  ])("says the state of %j", (note, ending) => {
-    const message = damageNoticeMessage({ databases, ...note }, false);
-    expect(message?.endsWith(ending)).toBe(true);
+    [{ state: "waiting" }, `stopped: ${named}. The repair starts as soon as`],
+    [{ state: "restoring", words: "Use what can be read?" }, "it will ask here."],
+    [{ state: "failed", failure_error: "no room", failure_file: "/k/w.db" }, "did not work on /k/w.db: no room."],
+    [{ state: "failed", failure_error: "no room" }, `did not work: no room. The app stays stopped`],
+    [{ state: "failed" }, fixThat],
+    [{ state: "salvage_question" }, "Your answer is saved."],
+    [{ state: "cannot_be_read_or_fixed", words: "works.db cannot be read or repaired." }, "works.db cannot be read or repaired."],
+    [{ state: "something new" }, `out of date: ${named}. The app does not know of a repair`],
+    [{}, `out of date: ${named}. The app does not know of a repair`],
+  ])("says the state of %j", (note, part) => {
+    expect(damageNoticeMessage({ databases, ...note }, false)).toContain(part);
   });
 
   it("says nothing about the note while the salvage question is on the screen", () => {
@@ -73,12 +74,18 @@ describe("damageNoticeMessage", () => {
   });
 
   it("reads without names", () => {
-    expect(damageNoticeMessage({ databases: [] }, false)).toMatch(/not known to run\.$/);
+    expect(damageNoticeMessage({ databases: [] }, false)).toContain("out of date. The app does not know of a repair");
   });
 
   it("names the file and the error of a note that cannot be looked at, and claims no repair", () => {
     const message = damageNoticeMessage({ databases: [], unseen: "/k/database_damage.json: permission denied" }, false);
     expect(message).toContain("/k/database_damage.json: permission denied");
     expect(message).not.toMatch(/repair|damaged/i);
+  });
+});
+
+describe("kindledName", () => {
+  it("is the folder's name as the chat shows it", () => {
+    expect(kindledName("my_bob")).toBe("My bob");
   });
 });

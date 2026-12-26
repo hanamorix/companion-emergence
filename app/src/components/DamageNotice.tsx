@@ -129,7 +129,7 @@ export function DamageNotice({ persona, onYes }: Props) {
     return null;
   }
 
-  const { damage, ask, offers, info, settings } = notices;
+  const { damage, ask, offers, info, settings, lines, kept_in, soul_path, settings_path, settings_from } = notices;
   if (!damage && ask.length === 0 && offers.length === 0 && info.length === 0 && !settings) return null;
   const line = damage && damageNoticeMessage(damage, offers.some((offer) => offer.question === "salvage"));
   // The soul list has no backup: a yes to put backups back must not be a yes to start it anew (#838 B73).
@@ -147,10 +147,10 @@ export function DamageNotice({ persona, onYes }: Props) {
           ]}
           send={(answer) => press(answer, restorable)}
         >
-          <div>{questionMessage(restorable)}</div>
+          <div>{questionMessage(restorable, kept_in)}</div>
           <ul style={{ maxHeight: 80, overflowY: "auto", textAlign: "left", margin: "4px 0" }}>
             {restorable.map((file) => (
-              <li key={file}>{file}</li>
+              <li key={file}>{lines[file] ?? file}</li>
             ))}
           </ul>
           {databaseWarnings(restorable).map((warning) => (
@@ -167,7 +167,7 @@ export function DamageNotice({ persona, onYes }: Props) {
           ]}
           send={(answer) => press(answer, [SOUL_LIST_FILE])}
         >
-          <div>{soulListQuestionMessage()}</div>
+          <div>{soulListQuestionMessage(persona, soul_path, kept_in)}</div>
         </AnswerBox>
       )}
       {settings && (
@@ -179,7 +179,7 @@ export function DamageNotice({ persona, onYes }: Props) {
           ]}
           send={(answer) => press(answer, [SETTINGS_FILE])}
         >
-          <div>{settingsQuestionMessage()}</div>
+          <div>{settingsQuestionMessage(settings_path, settings_from, kept_in)}</div>
         </AnswerBox>
       )}
       {offers.map((offer) => (
@@ -192,7 +192,7 @@ export function DamageNotice({ persona, onYes }: Props) {
           ]}
           send={(answer) => press(answer, [offer.file], offer.question)}
         >
-          <div>{offerMessage(offer.why)}</div>
+          <div style={{ whiteSpace: "pre-wrap" }}>{offerMessage(offer.why)}</div>
         </AnswerBox>
       ))}
       {info.map((entry) => (
@@ -203,7 +203,7 @@ export function DamageNotice({ persona, onYes }: Props) {
           answers={[["Close", "close"]]}
           send={(answer) => press(answer, [entry.file])}
         >
-          <div>{infoMessage(entry)}</div>
+          <div style={{ whiteSpace: "pre-wrap" }}>{infoMessage(entry)}</div>
         </AnswerBox>
       ))}
     </div>

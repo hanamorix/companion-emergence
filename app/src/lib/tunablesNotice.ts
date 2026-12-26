@@ -16,16 +16,15 @@ export function cleanReason(reason: string | null): string {
 }
 
 /** Plain-language text for a `tunables.toml` the brain could not read, or one with a value of the wrong type (#462, #529,
- *  #838 10.1): where the problem is, what is in use meanwhile, and that the file was left as it is. Wording: owner, end of
- *  build. */
+ *  #838 10.1): where the problem is, what is in use meanwhile, and that the file was left as it is. */
 export function tunablesNoticeMessage(notice: TunablesNotice): string {
   const fromCopy = (notice.from_copy ?? []).join(", ");
-  const copied = fromCopy ? ` Taken from the last start-up copy: ${fromCopy}.` : "";
+  const copied = fromCopy ? ` Taken from that copy: ${fromCopy}.` : "";
   if (notice.kind === "wrong_type") {
     return (
-      `Your tunables.toml has a value of the wrong type for ${(notice.settings ?? []).join(", ")}, ` +
-      `so the last start-up copy's value or the default is in use there.${copied} The file was left as it is. ` +
-      `Correct the value to use your setting again.`
+      `Your settings file (tunables.toml) has the wrong kind of value for ${(notice.settings ?? []).join(", ")}. ` +
+      `The app uses the value from the last good copy it saved, or the standard value.${copied} Your file was not ` +
+      `changed. Correct the value to use your setting again.`
     );
   }
   const hasLine = typeof notice.line === "number";
@@ -36,8 +35,15 @@ export function tunablesNoticeMessage(notice: TunablesNotice): string {
   const why = reason ? ` (${reason})` : "";
   const fix = hasLine ? "Fix that line to use your settings again." : "Fix the file to use your settings again.";
   // No line: the file could not be read at all, so nothing is read from it.
-  const inUse = hasLine
-    ? `. The settings that can still be read are in use; the others come from the last start-up copy or are the defaults.`
-    : `, so the settings read before stay in use, or else the defaults.`;
-  return `Your tunables.toml could not be read${where}${why}${inUse}${copied} The file was left as it is. ${fix}`;
+  if (!hasLine) {
+    return (
+      `Your settings file (tunables.toml) could not be read${why}. The app keeps using the settings it read before, ` +
+      `or else the standard values. Your file was not changed. ${fix}`
+    );
+  }
+  return (
+    `Your settings file (tunables.toml) has a problem${where}${why}. The settings that can still be read are in use. ` +
+    `The others come from the last good copy the app saved, or are the standard values.${copied} Your file was not ` +
+    `changed. ${fix}`
+  );
 }

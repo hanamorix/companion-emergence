@@ -349,7 +349,7 @@ describe("App tunables notice (#462)", () => {
   afterEach(cleanup);
 
   const cases: Array<[TunablesNotice, RegExp]> = [
-    [{ kind: "unreadable", line: 7, column: 12, reason: "Invalid statement" }, /tunables\.toml could not be read at line 7, column 12 \(Invalid statement\)/],
+    [{ kind: "unreadable", line: 7, column: 12, reason: "Invalid statement" }, /tunables\.toml\) has a problem at line 7, column 12 \(Invalid statement\)/],
     [{ kind: "unreadable", line: null, column: null, reason: null }, /Fix the file to use your settings again/],
   ];
 
@@ -508,7 +508,7 @@ describe("App rebuild notice (HRF)", () => {
     const rebuild = await screen.findByTestId("rebuild-notice");
     const tun = screen.getByTestId("tunables-notice");
     expect(tun).toHaveAttribute("role", "status");
-    expect(tun).toHaveTextContent(/tunables\.toml could not be read at line 7, column 12 \(Invalid statement\)/);
+    expect(tun).toHaveTextContent(/tunables\.toml\) has a problem at line 7, column 12 \(Invalid statement\)/);
     expect(tun.compareDocumentPosition(rebuild) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
