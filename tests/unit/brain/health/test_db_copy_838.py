@@ -7,6 +7,7 @@ still in the write-ahead log.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -275,6 +276,58 @@ def test_the_older_copy_never_takes_the_room_of_the_current_one(persona, monkeyp
         assert [_values(_bak(persona, name))[-1] for name in names] == [f"run {run}"] * 3
     older = [_values(_older(persona, name))[-1] for name in names if _older(persona, name).exists()]
     assert older == (["run 2"] * 3 if taken else []) and bool(_rows(persona)) is not taken  # left out means reported
+
+
+@pytest.mark.parametrize(
+    "case, free, gone",  # ``free`` in databases' sizes; ``gone``: by place in ``names``
+    [
+        ("gives-way", 0.2, [0, 1]),
+        ("too-tight", 0.05, []),  # removing it would not leave the little more a copy takes
+        ("room-found", 3, []),  # the copy fails all the same
+        ("bad-current-copy", 0.2, [2]),
+    ],
+)
+def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_one(persona, monkeypatch, case, free, gone):
+    names, unit, real = ["memories.db", "hebbian.db", "known_names.db"], 1_000_000, db_copy.copy_database
+    for name, table in zip(names, ["memories", "hebbian_edges", "other"], strict=True):
+        _make(persona / name, "x" * unit)
+        with closing(sqlite3.connect(persona / name)) as conn:
+            conn.execute(f"CREATE TABLE {table}(x)")
+    db_copy.copy_databases(persona)
+    for name in names:
+        _older(persona, name).write_bytes(_bak(persona, name).read_bytes())
+        _commit(persona / name, "new")
+    if case == "bad-current-copy":
+        _bak(persona, "hebbian.db").write_bytes(b"not a database " * 400)
+    used = lambda: sum(p.stat().st_size for p in persona.rglob("*") if p.is_file())  # noqa: E731
+    capacity = used() + int(free * unit)  # an emulated disk
+    if case == "room-found":  # what a killed run left is not room that is taken
+        (persona / "memories.db.bak1.tmp").write_bytes(b"x" * int(2.5 * unit))
+    real_connect = sqlite3.connect
+
+    def copy_if_it_fits(source, dest, stop):
+        size = Path(source.execute("PRAGMA database_list").fetchone()[2]).stat().st_size
+        if case == "room-found" or size > capacity - used():
+            raise OSError(errno.ENOSPC, "disk is full")
+        real(source, dest, stop)
+
+    def connect(database, *args, **kwargs):  # with no room, a current copy opens only as immutable
+        if str(database).split("?")[0].endswith(".bak1") and "immutable=1" not in str(database):
+            raise sqlite3.OperationalError("disk I/O error")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(db_copy.shutil, "disk_usage", lambda path: SimpleNamespace(free=capacity - used()))
+    monkeypatch.setattr(db_copy, "copy_database", copy_if_it_fits)
+    monkeypatch.setattr(sqlite_open.sqlite3, "connect", connect)
+
+    db_copy.copy_databases(persona)
+
+    monkeypatch.undo()
+    assert [_older(persona, name).exists() for name in names] == [place not in gone for place in range(3)]
+    renewed = {"gives-way": names, "bad-current-copy": names[2:]}.get(case, [])
+    assert [name for name in names if _bak(persona, name).read_bytes().count(b"new")] == renewed
+    told = [r["detail"] for r in _rows(persona) if "removed to make room" in r["detail"]]
+    assert len(told) == bool(gone) and (case != "gives-way" or "memories.db and hebbian.db" in told[0])
 
 
 @pytest.mark.parametrize("how", ["check", "backup"])

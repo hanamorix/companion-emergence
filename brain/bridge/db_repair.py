@@ -392,6 +392,14 @@ class _HeldOffer:
         self._left = 0.0  # seconds still to sleep before the next try
         self._failures = 0
         self._copy_folder: str | None = None  # the folder made for an unused copy (`from_copy`)
+        self._told: set[tuple[str, str]] = set()  # the rows `_cannot_tell` has written: (database, reason)
+
+    def _cannot_tell(self, name: str, why: str) -> None:
+        """The row of a salvage whose unused hourly copy of ``name`` cannot be read or compared (build answer B94), written
+        once for each database and reason in this process (B99): a swap that keeps failing comes here at every attempt."""
+        detail = f"it is kept aside, and it cannot be told what the hourly copy holds: {why}"  # wording: owner, end of build
+        if (name, why) not in self._told and _report(self._persona_dir, name, "kept_aside", detail):
+            self._told.add((name, why))
 
     def from_copy(self, found: dict[str, Path], stamp: str) -> None:
         """After a pair salvage's yes and before its swap: offer to add back what only a sound hourly copy that the salvage did
@@ -429,7 +437,7 @@ class _HeldOffer:
                     if not used:
                         unused.append(db)
                 elif not used:
-                    _cannot_tell(self._persona_dir, db.name, "it is damaged or does not hold its table")
+                    self._cannot_tell(db.name, "it is damaged or does not hold its table")
             if not unused:
                 return
             about = PAIR_DATABASES[0]
@@ -450,7 +458,7 @@ class _HeldOffer:
             if not (new.memories or new.links):
                 delete_tree(self._persona_dir / folder)
                 if new.unsure:
-                    _cannot_tell(self._persona_dir, about, "it could not be compared")
+                    self._cannot_tell(about, "it could not be compared")
                 return
             made = _copy_time(self._persona_dir, unused[0].name, database_copy_path(unused[0]))
             folders = {folder} | set(self._held.folders if self._held is not None else ())
@@ -464,7 +472,8 @@ class _HeldOffer:
             logger.warning("repair: what only the hourly copy holds could not be looked for (%s)", exc)
             with suppress(OSError):
                 delete_tree(self._persona_dir / folder)
-            _cannot_tell(self._persona_dir, about, str(exc))
+            # the fault's text can name this attempt's folder, which would make every attempt's reason a new one
+            self._cannot_tell(about, str(exc).replace(own, "(this attempt)"))
 
     def compare(self, temps: list[Path], begun: bool) -> recovery.Found:
         """What only the damaged pair in place holds, against the replayed ``temps`` (B65), before anything is moved: at every
@@ -1695,10 +1704,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
 
     A lost record refuses nothing here: the replay of the change logs brings both copies to one moment (#838 B93). Accepted
     edge (P4, the owner): with the record lost, one copy swapped by hand for an older one and exactly one cleared change
-    between it and its partner, the replay goes over that break and the change is lost without a word.
-
-    Known gap, not decided: a change log made new and still empty, beside a live file whose counter cannot be read, shows no
-    break at all, so with the record lost the copies go back with nothing replayed and no question."""
+    between it and its partner, the replay goes over that break and the change is lost without a word."""
     copies = [database_copy_path(db) for db in databases]
     found = [stat_path(copy) for copy in copies]
     if any(one is None for one in found):
@@ -1779,9 +1785,10 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
     return None
 
 
-def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *, failed: bool = False) -> None:
-    """One row of the repair (spec 6.1); a failure (``failed``) is one row per file per throttle interval."""
-    report_anomaly(
+def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *, failed: bool = False) -> bool:
+    """One row of the repair (spec 6.1); a failure (``failed``) is one row per file per throttle interval. True if a row was
+    written."""
+    return report_anomaly(
         persona_dir,
         BrainAnomaly(
             timestamp=datetime.now(UTC),
@@ -1794,12 +1801,6 @@ def _report(persona_dir: Path, name: str, action: AnomalyAction, detail: str, *,
         ),
         failure_of=persona_dir / name if failed else None,
     )
-
-
-def _cannot_tell(persona_dir: Path, name: str, why: str) -> None:
-    """The row of a salvage whose unused hourly copy of ``name`` cannot be read or compared (build answer B94)."""
-    detail = f"it is kept aside, and it cannot be told what the hourly copy holds: {why}"  # wording: owner, end of build
-    _report(persona_dir, name, "kept_aside", detail)
 
 
 #: What the put-back has kept, for as long as this bridge runs: a pass copies no unchanged file again, also at a ``-wal`` that

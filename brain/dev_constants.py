@@ -209,6 +209,9 @@ DB_COPY_CADENCE_FILE: str = "db_copy_cadence.json"
 DB_COPY_STEP_PAGES: int = 256
 # The age at which the older copy of a database, `<name>.bak2`, is taken again from the current one (#838 B92).
 DB_OLDER_COPY_AGE_HOURS: float = 24.0
+# The room a copy takes beside the database's own bytes (journal, `-shm` files of the copies, the pair record). An older copy is
+# removed for want of room only when that leaves this much over; measured need for the pair: between 64 and 96 KiB (#838 step 88).
+DB_COPY_SPARE_BYTES: int = 128 * 1024
 BACKUP_ZIP_INTERVAL_HOURS: float = 168.0
 # The companion files SQLite keeps beside a database file (the rollback journal, the write-ahead log and its shared-memory index).
 # A kept-aside database set moves them with the main file (#838 spec 8.1, `sqlite_open.move_database_aside`).

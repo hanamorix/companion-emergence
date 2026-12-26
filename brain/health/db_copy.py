@@ -11,7 +11,8 @@ Each database also has an older copy, ``<name>.bak2`` (build answer B92; :func:`
 the older one is missing or a day old by its own file time (``dev_constants.DB_OLDER_COPY_AGE_HOURS``), the current
 ``<name>.bak1`` is copied, checked and renamed over it. The pair's are taken together, only when both have a current copy and the
 pair record names them. None is taken that would leave the disk too little room for the next current copy. No step of the app
-reads the older copy: it is put back by hand (``docs/troubleshooting.md``).
+reads the older copy: it is put back by hand (``docs/troubleshooting.md``). It is removed, the pair's two together, when the
+disk has no room for the new current copy and removing it makes that room (build answer B99; :func:`_make_room`).
 
 Before any connection each database is looked at (``sqlite_open.database_file_state``). One that is missing or zero bytes is never
 connected to: with a copy it is damaged, reported (``sqlite_integrity_fail``), and its copy is left as it is, and for the pair
@@ -30,7 +31,7 @@ cannot be made.
 Before it copies ``memories.db``, and after that comparison, the job checks its search index and makes it anew when it is
 damaged (``sqlite_open.check_search_index``, #838 B90); a mend that is not kept hands the file to the repair's check (B99).
 
-The job writes copies, clears those logs, mends that index and starts that stop, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
+The job writes copies, removes an older one for want of room, clears those logs, mends that index and starts that stop, and nothing else; the repair of a damaged database (``brain.bridge.db_repair``)
 restores from the copies and replays the logs onto them. A failure (a backup, a check, a
 publish, a file that cannot be looked at) or a discarded pair is one throttled ``io_fault`` row naming the database by its
 persona-relative path, so it counts toward the alarm's recurring threshold and does not alarm on one row (spec 8.4, build answer
@@ -51,12 +52,15 @@ Accepted edges (#838 step 20, P4):
 - [s20 E4] a read-only open of a cleanly closed WAL database, or change log, leaves empty ``-wal`` and ``-shm`` files until its
   next writer closes.
 - [s20 E5] the edges of the empty-or-missing test (``sqlite_open.database_file_state``).
-- [B92] the integrity check of the older copy, like that of a new one, is not stopped by a message.
+- [B92] the integrity check of the older copy, like that of a new one, is not stopped by a message; nor is that of the current
+  copies before an older one is removed.
 - [B92] the two renames of the pair's older copies are not one step: where one ``.bak2`` had been removed by hand and the
   process is killed between them, the older pair is of two moments until it is next due.
-- [#838 step 84] the room for the next current copy is looked at when an older copy is taken and not kept afterwards. Growth
-  of the databases, or anything else that fills the disk, can later leave too little, and an existing ``.bak2`` is not given
-  up for it: the current copy then stays as it is, and is reported each run, until there is room again.
+- [B99] the room a copy needs counts the ``-wal``, so the older copy can go when the copy would just have fitted, and it is
+  gone even when the copy then fails.
+- [#838 step 88] an older copy stays when its removal would leave less than ``dev_constants.DB_COPY_SPARE_BYTES`` over, and
+  so does the current copy as it is. A disk with room for database and ``-wal`` but not for the little more a copy takes
+  removes nothing, and the copy fails and is reported.
 """
 
 from __future__ import annotations
@@ -79,10 +83,10 @@ from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import write_json
 from brain.health.report import report_anomaly, report_io_fault
-from brain.health.unreadable import database_is_held
+from brain.health.unreadable import _database_copies_ok, database_is_held
 from brain.memory.embedding_backfill import LEGACY_EMBEDDINGS_DB_FILENAME
 from brain.utils.damaged_files import is_skipped_dir_name, relative_to_persona
-from brain.utils.file_ops import replace_file, stat_path
+from brain.utils.file_ops import delete_file, replace_file, stat_path
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     CopyStoppedError,
@@ -148,6 +152,9 @@ def copy_databases(
     pair = [persona_dir / name for name in PAIR_DATABASES]
     pair_kept = True
     handled: list[Path] = []
+    for db in databases:  # what a killed run left is not room that is taken (:func:`_make_room`)
+        for copy in (database_copy_path(db), database_older_copy_path(db)):
+            remove_database_files(_temp(copy))
     if any(db in databases for db in pair) and not stopping():
         handled = pair
         states = [_look(persona_dir, db) for db in pair]
@@ -158,9 +165,11 @@ def copy_databases(
                 _check_memories_index(pair[0])
             if present == pair:
                 if _take_older(persona_dir, pair, stopping, databases):
+                    _make_room(persona_dir, pair)
                     pair_kept = _copy_pair(persona_dir, pair, stopping, stop_clearing)
             else:
                 for db in present:
+                    _make_room(persona_dir, [db])
                     _copy_one(persona_dir, db, stopping)
     for db in databases:
         if db in handled:
@@ -170,6 +179,7 @@ def copy_databases(
         try:
             with retire_guard(persona_dir, db):
                 if _look(persona_dir, db) is DatabaseFile.PRESENT and _take_older(persona_dir, [db], stopping, databases):
+                    _make_room(persona_dir, [db])
                     _copy_one(persona_dir, db, stopping)
         except OSError as exc:  # the guard's lock file
             _report(persona_dir, db, exc)
@@ -280,6 +290,31 @@ def _bytes(paths: Iterable[Path]) -> int:
     return sum(there.size for path in paths if (there := stat_path(path)) is not None)
 
 
+def _live_size(databases: list[Path]) -> int:
+    """What a new copy of ``databases`` needs: each database and its ``-wal``."""
+    return _bytes(p for db in databases for p in (db, db.with_name(db.name + "-wal")))
+
+
+def _make_room(persona_dir: Path, databases: list[Path]) -> None:
+    """Before the current copy of ``databases`` (one database, or the pair): remove their older copies when the disk has no
+    room for the new one, removing them makes it, and every current copy of them is one a restore could go back to (build
+    answer B99). The look decides, whatever the copy then does."""
+    olders = [database_older_copy_path(db) for db in databases]
+    try:
+        need, free = _live_size(databases), shutil.disk_usage(persona_dir).free
+        # a copy takes a little more than its database: without it the older copy would go and the new one still fail
+        if free < need and need + dev_constants.DB_COPY_SPARE_BYTES <= free + _bytes(olders):
+            names = [relative_to_persona(persona_dir, db).as_posix() for db in databases]
+            if _database_copies_ok(persona_dir, names):
+                for older in olders:
+                    delete_file(older)  # if the pair's second cannot be removed, the row is that failure's alone
+                no_room = OSError(errno.ENOSPC, "not enough free space for the current copy", str(persona_dir))
+                note = f"the older copy of {' and '.join(names)} was removed to make room for the new current copy"  # wording: owner, end of build
+                _report(persona_dir, databases[0], no_room, note=note, look_again=False)
+    except OSError as exc:
+        _report(persona_dir, databases[0], exc)
+
+
 def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[], bool], every: list[Path]) -> bool:
     """When an older copy of ``databases`` (one database, or the pair) is due, copy each current copy over its older one (build
     answer B92), all or none. False only when ``stopping`` cut it: no further copy starts. A failure is reported and leaves the
@@ -296,7 +331,7 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
         # What a current copy will hold is its database and the -wal; a long -wal overstates it, which leaves out the older
         # copy rather than the current one.
         pair = [persona_dir / name for name in PAIR_DATABASES]
-        largest = max(_bytes(p for db in group for p in (db, db.with_name(db.name + "-wal"))) for group in [pair, *([db] for db in every)])
+        largest = max(map(_live_size, [pair, *([db] for db in every)]))
         # the older copy is written from the current one, and its rename frees the one it replaces
         left = shutil.disk_usage(persona_dir).free - _bytes(map(database_copy_path, databases))
         if left + _bytes(map(database_older_copy_path, databases)) < largest:

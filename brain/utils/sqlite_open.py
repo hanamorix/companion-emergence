@@ -2038,7 +2038,8 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
     ``ReplayImpossibleError`` when the replay would not be in full: the log is missing, damaged or cannot be read; two or more
     numbers are missing in a row (one is the crash between the two commits, S43), or three or more in front of a ``decay`` row,
     which stands for two numbers; ``damaged``, the damaged file's counter, is more than one above the last number the log gave
-    out; a decay's amount is none a decay can have; or a layout is not what the copy or the triggers have. A statement that
+    out; ``damaged`` is unknown and that last number is below the copy's counter; a decay's amount is none a decay can have; or
+    a layout is not what the copy or the triggers have. A statement that
     fails raises its ``sqlite3.Error``, which `is_not_the_files_fault` tells apart.
 
     Accepted edges (#838 step 24b, P4):
@@ -2066,6 +2067,13 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
                 raise ReplayImpossibleError("changes are missing from the change log")
             last = seq
         high = _log_high_water(conn, log)
+        # A log that never gave out the copy's number was made anew since, and a damaged file that says nothing cannot show
+        # what it lacks. Accepted edge (B99, P4): after a new log (also after a salvage, or a restore without replay), a
+        # crash or changes made unrecorded, with nothing recorded before the next hourly copy, this refuses although that
+        # database lost nothing. The pair is refused together, so what the other one's log holds is not made again either:
+        # with the pair record there, only the newer memories and links are offered back.
+        if damaged is None and high < copy:
+            raise ReplayImpossibleError("the change log does not reach back to the copy")  # wording: owner, end of build
         if max(high, damaged or 0) - last > 1:
             raise ReplayImpossibleError("the last changes are missing from the change log")
         layouts = f"{_LOG_SCHEMA}.{_quoted(f'{Path(db_path).stem}_layouts')}"
@@ -2871,15 +2879,20 @@ def _about_the_data(exc: BaseException) -> bool:
     return not (isinstance(code, int) and code & 0xFF in _NOT_THE_CONTENT)
 
 
-def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] | None, *, sound: bool) -> bool:
+def _is_salvage(
+    out: Path, needs: str | None, expected: tuple[_Layout, _Layout] | None, *, sound: bool, uri_options: str = ""
+) -> bool:
     """True when ``out`` passes the integrity check, its list of tables holds together and is what ``expected`` asks
     (`_expected_layout`), and it holds a table, the one ``needs`` names among them, with a row in it unless ``out`` is the copy
     of a ``sound`` file (or has unconfirmed rows to offer, #838 B87Q)."""
     from brain.health.anomaly import BrainIntegrityError
 
     try:
-        check_database_file(out, caller="salvage")
-        with closing(sqlite3.connect(out, factory=PrivateTextConnection)) as conn:
+        check_database_file(out, caller="salvage", read_only=bool(uri_options), uri_options=uri_options)
+        connect = partial(open_copy_source, out, uri_options) if uri_options else partial(
+            sqlite3.connect, out, factory=PrivateTextConnection
+        )
+        with closing(connect()) as conn:
             if not _list_holds_together(conn):
                 return False
             if expected is not None and not _as_the_app_makes_it(_layout(conn), *expected):
@@ -2896,13 +2909,13 @@ def _is_salvage(out: Path, needs: str | None, expected: tuple[_Layout, _Layout] 
         return False
 
 
-def copy_holds_its_table(path: Path, name: str) -> bool:
+def copy_holds_its_table(path: Path, name: str, uri_options: str = "") -> bool:
     """Whether ``path``, a copy of the database ``name``, passes its check and holds its table (``memories.db`` and
     ``hebbian.db`` their own, another one some table), by the salvage's own test: a file of zero bytes passes SQLite's check
     and is no copy (#838 B93). The salvage's reading of ``hebbian.db`` asks for no table of its own: it takes what can be
-    read."""
+    read. ``uri_options`` (as `open_copy_source`'s): when given, ``path`` is opened read-only."""
     needs = dict(zip(PAIR_DATABASES, ("memories", _LINKS_TABLE), strict=True)).get(name)
-    return _is_salvage(path, needs, None, sound=True)
+    return _is_salvage(path, needs, None, sound=True, uri_options=uri_options)
 
 
 def _drop_triggers(path: Path) -> None:

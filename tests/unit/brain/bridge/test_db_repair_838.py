@@ -316,6 +316,23 @@ def test_without_a_verified_copy_nothing_is_swapped(persona, starts, _no_real_st
     assert {r["file"] for r in _rows(persona) if r["action"] == "alarmed_unrecoverable"} == set(PAIR)
 
 
+def test_a_log_made_new_does_not_stand_for_the_changes_since_the_copy(persona, starts, _no_real_stop):
+    """#838 B99 row 22: the change made after the copy is in no log, and nothing else shows it."""
+    _copied_persona(persona)
+    (persona / RECORD).unlink()
+    shutil.rmtree(persona / dev_constants.CHANGE_LOG_DIRNAME)
+    MemoryStore(persona / "memories.db").close()  # an open makes the logs anew, with nothing in them
+    HebbianMatrix(persona / "hebbian.db").close()
+    _new_process()
+    _damage(persona / "memories.db")  # so that its counter cannot be read
+    _write_note(persona)
+
+    with pytest.raises(Killed):  # it asks
+        db_repair.run_repair(persona, sleep=_killed_at_the_question)
+
+    assert _note(persona)["state"] == "salvage_question"
+
+
 def test_a_copy_without_a_table_is_no_copy(persona, starts, _no_real_stop):
     """#838 B93: a file of zero bytes passes SQLite's check; it is not put back, and the replace offer does not count it."""
     path = persona / "crystallizations.db"
