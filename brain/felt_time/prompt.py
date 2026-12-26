@@ -28,9 +28,10 @@ _ANCHOR_SHORT_NAME = {
 
 
 def _hours_ago(ts_iso: str, *, now: datetime | None = None) -> float:
+    """Never negative: a time saved while the computer's clock was ahead is in the future (#1025)."""
     now = now or datetime.now(UTC)
     delta = now - datetime.fromisoformat(ts_iso)
-    return delta.total_seconds() / 3600.0
+    return max(0.0, delta.total_seconds() / 3600.0)
 
 
 def _truncate_label(label: str, limit: int = 40) -> str:

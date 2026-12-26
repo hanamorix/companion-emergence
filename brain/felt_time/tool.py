@@ -31,7 +31,7 @@ def _serialise_state(state) -> dict[str, Any]:
         anchors[k] = {
             "ts": a.ts,
             "label": a.label,
-            "hours_ago": round((now - anchor_dt).total_seconds() / 3600.0, 1),
+            "hours_ago": max(0.0, round((now - anchor_dt).total_seconds() / 3600.0, 1)),  # as in the prompt block (#1025)
         }
     return {
         "lived_age_hours": round(state.lived_age_hours, 2),
