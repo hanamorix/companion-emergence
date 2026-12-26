@@ -26,9 +26,12 @@
         SetErrorLevel 1
         Quit
       stop_brain:
+      ; Hidden, because clicks on the busy window would run through the next pages afterwards.
+      HideWindow
       Banner::show /NOUNLOAD "Stopping Companion Emergence. This can take a few minutes."
       !insertmacro RunStopBrain "-Stop"
       Banner::destroy
+      BringToFront
     ${EndIf}
     ${If} $R9 != 0
       MessageBox MB_OK|MB_ICONSTOP "Companion Emergence could not be stopped, so nothing was updated. Restart the computer and try again." /SD IDOK

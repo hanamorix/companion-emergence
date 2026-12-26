@@ -65,6 +65,13 @@ def test_run_by_hand_it_asks_before_the_old_uninstaller_can_run():
     assert "!insertmacro StopBrain\n" in function[: function.index("FunctionEnd")]
 
 
+def test_clicks_while_it_stops_the_brain_cannot_run_through_the_next_pages():
+    # Windows keeps the clicks on a busy window and delivers them afterwards.
+    body = _macro("StopBrain")
+    stop = body.index('!insertmacro RunStopBrain "-Stop"')
+    assert body.index("HideWindow") < stop < body.index("BringToFront")
+
+
 def test_only_a_clean_answer_from_the_script_lets_the_installer_go_on():
     body = _macro("StopBrain")
     ends = body.index("${If} $R9 != 0")  # not found, not started and a failed check included
