@@ -560,7 +560,7 @@ def _rebuild_unreadable_judge(store, persona_dir: Path, read: PointerRead) -> bo
         # that checkpoint has been read through and checked here: the entry goes, so that the next look does not read it again
         with contextlib.suppress(OSError, ValueError):
             question_notice.forget(pointer, persona_dir)
-        aside, detail = None, f"the judge's pointer could not be read and was written anew: it names {used[0]}"
+        aside, detail = None, f"the memory judge's pointer could not be read and was written again: it names {used[0]}"
     else:
         # B33: nothing is moved that is a link, or lies behind one that leads out of the persona folder
         if is_link(root) or keep_aside_decision(pointer, persona_dir) is not KeepAside.PERSONA:
@@ -582,7 +582,7 @@ def _rebuild_unreadable_judge(store, persona_dir: Path, read: PointerRead) -> bo
         found_words = "could not be read" if damaged is None else f"was damaged ({damaged})"
         detail = (
             f"the memory judge {found_words} and was set aside; what earlier weeks taught it is not in the new one; "
-            f"its folder is kept at {aside}"
+            f"its folder is kept at {aside} for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days"
         )
     logger.warning("judge self-tune: %s", detail)
     report_anomaly(

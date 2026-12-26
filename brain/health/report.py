@@ -144,7 +144,8 @@ def report_io_fault(
             action="alarmed_unrecoverable",
             quarantine_path=None,
             likely_cause="unknown",
-            detail=_short_detail(exc if note is None else f"{note}: {exc}"),
+            # an ``exc`` with no words: the note is the whole row
+            detail=_short_detail(exc if note is None else f"{note}: {exc}" if str(exc) else note),
         ),
         failure_of=path if note is None else f"{path}:{note}",
     )

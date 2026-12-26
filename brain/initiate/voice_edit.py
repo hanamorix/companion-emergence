@@ -23,8 +23,8 @@ PASSAGE_REPEATED = "The text it would replace appears more than once in the voic
 ALREADY_THERE = "The new text is already in the voice file."
 APPLIED_WITH_OTHER_TEXT = "It was already applied, with other text."
 MAYBE_APPLIED = "An earlier Accept may have applied it already."
-VOICE_DAMAGED = "[placeholder] The voice file is damaged."  # wording: owner, end of build
-VOICE_UNREADABLE = "[placeholder] The voice file can't be read."  # wording: owner, end of build
+VOICE_DAMAGED = "The voice file is damaged, so this change cannot be made."
+VOICE_UNREADABLE = "The voice file cannot be read, so this change cannot be made."
 NEVER_SHOWN = "It was never shown to you."
 ALREADY_REJECTED = "You already rejected it."
 

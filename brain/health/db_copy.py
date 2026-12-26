@@ -213,7 +213,7 @@ def _look(persona_dir: Path, db: Path) -> DatabaseFile | None:
                 action="alarmed_unrecoverable",
                 quarantine_path=None,
                 likely_cause="unknown",
-                detail="the database file is missing or empty while a copy of it exists; the copy is left as it is",  # wording: owner, end of build
+                detail="the database file is missing or empty, although a backup of it exists. The backup is left as it is",
             ),
             failure_of=db,
         )
@@ -272,7 +272,7 @@ def _accept_copy(copy: Path, db: Path) -> None:
     check_database_file(copy, caller=f"database copy of {db.name}", own_copy=True)
     with closing(open_copy_source(copy, "&immutable=1")) as conn:
         if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
-            raise BrainIntegrityError(str(db), "the copy holds no tables; the database was emptied while it was copied")
+            raise BrainIntegrityError(str(db), "the new backup was thrown away: the database was emptied while it was copied")
 
 
 def _publish(temp: Path, copy: Path) -> None:
@@ -337,9 +337,8 @@ def _make_room(persona_dir: Path, databases: list[Path]) -> bool:
 
 def _report_removed(persona_dir: Path, databases: list[Path]) -> None:
     names = " and ".join(relative_to_persona(persona_dir, db).as_posix() for db in databases)
-    no_room = OSError(errno.ENOSPC, "not enough free space for the current copy", str(persona_dir))
-    note = f"the older copy of {names} was removed to make room for the new current copy"  # wording: owner, end of build
-    _report(persona_dir, databases[0], no_room, note=note, look_again=False)
+    note = f"the older backup of {names} was removed to make room for a new current one"
+    _report(persona_dir, databases[0], OSError(), note=note, look_again=False)
 
 
 def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[], bool], every: list[Path]) -> bool:
@@ -362,7 +361,7 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
         # the older copy is written from the current one, and its rename frees the one it replaces
         left = shutil.disk_usage(persona_dir).free - _bytes(map(database_copy_path, databases))
         if left + _bytes(map(database_older_copy_path, databases)) < largest:
-            raise OSError(errno.ENOSPC, "not enough free space for it and the next current copy", str(persona_dir))
+            raise OSError(errno.ENOSPC, "not enough free space for it and the next backup", str(persona_dir))
         for at, temp in zip(databases, temps, strict=True):
             remove_database_files(temp)
             # immutable: nothing appears beside the current copy
@@ -375,7 +374,7 @@ def _take_older(persona_dir: Path, databases: list[Path], stopping: Callable[[],
     except CopyStoppedError:
         return False
     except _FAILURES as exc:
-        _report(persona_dir, at, exc, note="the older copy was not taken")  # wording: owner, end of build
+        _report(persona_dir, at, exc, note="the older backup was not made")
     finally:
         for temp in temps:
             remove_database_files(temp)
@@ -450,7 +449,7 @@ def _copy_pair(
                     after.append(_data_version(source))
         if before != after:
             for db in pair:
-                why = RuntimeError("copy discarded: the database was written while it was being copied")
+                why = RuntimeError("the new backup was thrown away: the database was written while it was being copied")
                 _report(persona_dir, db, why, look_again=False)  # it was read
             return False
         for at, temp in zip(pair, temps, strict=True):

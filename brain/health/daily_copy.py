@@ -98,7 +98,7 @@ Key = Callable[[Line], Hashable | None]
 
 ACTIVE_FOLDER = "active_conversations"
 ARCHIVE_FOLDER = "archived_conversations"
-NOT_SHORTENED = "this conversation is not being shortened until this file is fixed"  # wording: owner, end of build
+NOT_SHORTENED = "this conversation cannot be folded until this file is fixed"
 
 
 class Unsettled(NamedTuple):
@@ -543,7 +543,7 @@ def _put_back(
             try:
                 old = link_aside(copy, persona_dir, _filename_safe_timestamp(datetime.now(UTC)))
             except OSError as exc:  # the old copy stays where it is; only the new one is not made
-                raise _CopyNotWrittenError(f"{copy}: the old copy cannot be kept aside: {exc}") from exc
+                raise _CopyNotWrittenError(f"{copy}: the old daily copy cannot be kept aside: {exc}") from exc
             finally:  # the file is already repaired: the row is written even when the old copy cannot be kept aside
                 if not nothing_lost:
                     report_anomaly(
@@ -555,7 +555,11 @@ def _put_back(
                             action="records_put_back",
                             quarantine_path=None if old is None else old.relative_to(persona_dir).as_posix(),
                             likely_cause="unknown",
-                            detail=f"{lost + headless} record(s) the file had lost are in it again, from its daily copy",
+                            detail=(
+                                "1 record the file had lost is in it again, from its daily copy"
+                                if lost + headless == 1
+                                else f"{lost + headless} records the file had lost are in it again, from its daily copy"
+                            ),
                         ),
                     )
             _write_copy(copy, data, read_bytes_stat(path)[1][1], mode)
@@ -593,7 +597,7 @@ def _write_copy(copy: Path, data: bytes, mtime_ns: int, mode: int) -> None:
         make_dirs(copy.parent)
         save_bytes_atomic(staged, data, mode=mode)
         if read_bytes_stat(staged)[0] != data:
-            raise OSError(f"{staged}: the copy read back differs from what was written")
+            raise OSError(f"{staged}: the daily copy read back differs from what was written")
         set_mtime_ns(staged, mtime_ns)
         replace_file(staged, copy)  # atomic-write: ok -- publishes the finished, read-back copy by rename
     except OSError as exc:

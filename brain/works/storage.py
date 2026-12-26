@@ -16,6 +16,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+from brain import dev_constants
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.integrity_retry import DATABASE_FAULTS
 from brain.health.json_io import check_text, read_text_result
@@ -163,12 +164,18 @@ def _write_anew(persona_dir: Path, work_id: str, path: Path, kind: str | None) -
             raise FileNotFoundError(f"no works database at {db}")
         saved = WorksStore(db).saved_page(work_id)
         # an older database that could not be merged yet may hold the work: nothing found then is no answer
-        if saved is None and stat_path(persona_dir / "data" / WORKS_DB_FILENAME) is not None:
-            raise FileNotFoundError(f"the older works database under {persona_dir / 'data'} is not merged yet")
+        unmerged = saved is None and stat_path(persona_dir / "data" / WORKS_DB_FILENAME) is not None
     except (*DATABASE_FAULTS, OSError, BrainIntegrityError, ValueError) as exc:
-        raise ValueError(f"damaged, and the works database cannot be asked; left as it is: {path}") from exc
+        raise ValueError(
+            f"your saved page is damaged, and the works database cannot be read. The page is left as it is: {path}"
+        ) from exc
+    if unmerged:
+        raise ValueError(
+            "your saved page is damaged, and your older works database is not merged yet, so the page cannot be written "
+            f"again. It is left as it is: {path}"
+        )
     if keep_aside_decision(path, persona_dir) is not KeepAside.PERSONA:
-        raise ValueError(f"damaged, and outside the persona folder; left as it is: {path}")
+        raise ValueError(f"your saved page is damaged and is outside your own folder. It is left as it is: {path}")
     now = datetime.now(UTC)
     stamp = _filename_safe_timestamp(now)
     if saved is not None:
@@ -177,15 +184,20 @@ def _write_anew(persona_dir: Path, work_id: str, path: Path, kind: str | None) -
         try:  # the read's own check: a saved text that would read as damaged again is not written, or every read would
             page = check_text(_page_text(work, content).encode("utf-8"), _no_page, _parse_markdown)
         except (BadContentError, ValueError) as exc:
-            raise ValueError(f"damaged, and the saved text makes no sound page; left as it is: {path}") from exc
+            raise ValueError(
+                f"your saved page is damaged, and the saved text does not make a good page. It is left as it is: {path}"
+            ) from exc
         kept = link_aside(path, persona_dir, stamp).relative_to(persona_dir).as_posix()
         write_markdown(persona_dir, work, content=content, keep_backups=False)
-        detail = f"the works page was written anew from the works database; the damaged one is kept at {kept}"
+        detail = f"the works page was damaged and was written again from the works database; the damaged one is kept at {kept}"
     elif kind != "schema":
         kept = move_aside(path, persona_dir, stamp).relative_to(persona_dir).as_posix()
-        detail = f"the works database holds nothing for the damaged works page; it is kept at {kept}"
+        days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
+        detail = f"{path} is damaged and there is nothing to write it anew from; it was moved to {kept} and is kept for {days} days"
     else:
-        raise ValueError(f"header cannot be read and the works database holds nothing for it; left as it is: {path}")
+        raise ValueError(
+            f"the top part of your saved page is damaged, and the works database holds nothing for it. It is left as it is: {path}"
+        )
     logger.warning("%s: %s", path, detail)
     report_anomaly(
         persona_dir,
@@ -200,7 +212,10 @@ def _write_anew(persona_dir: Path, work_id: str, path: Path, kind: str | None) -
         ),
     )
     if saved is None:
-        raise ValueError(detail)
+        raise ValueError(
+            f"your saved page is damaged, and the works database holds nothing for it. The damaged page was moved to "
+            f"{persona_dir / kept} and is kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
+        )
     return _parse_markdown(page)
 
 

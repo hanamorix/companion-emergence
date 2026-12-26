@@ -1349,7 +1349,9 @@ class MemoryStore:
             MemoryStore.fts_integrity_check(conn)
             memories, indexed = MemoryStore.fts_row_counts(conn)
             if memories != indexed or not MemoryStore.fts_is_the_app_s(conn):
-                raise sqlite3.DatabaseError("the new search index does not pass its check")
+                raise sqlite3.DatabaseError(
+                    "the search index is damaged, and the new one the app made does not pass its check"
+                )
 
     @staticmethod
     def fts_rebuild(conn: sqlite3.Connection) -> None:

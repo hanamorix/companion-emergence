@@ -45,8 +45,7 @@ from brain.utils.time import iso_utc, parse_iso_utc
 logger = logging.getLogger(__name__)
 
 # What a dry run says when it skipped the first-tick seeding of interests (a model call that writes interests.json).
-# wording: owner, end of build
-_SEEDING_SKIPPED_NOTE = "No interests are defined, so the first real run would seed some from voice.md. A dry run does not, so none are shown."
+_SEEDING_SKIPPED_NOTE = "No interests are defined yet. A real run would first create some from voice.md. A dry run does not, so none are shown."
 
 # Rows read per keyword, newest first, before the whole-word filter in `_memory_context` keeps three.
 _KEYWORD_SEARCH_LIMIT = 200

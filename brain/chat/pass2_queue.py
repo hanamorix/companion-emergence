@@ -147,7 +147,7 @@ def _read_unlocked(path: Path, persona_dir: Path) -> JsonRead:
     if read.outcome in ("restored", "reset"):
         count_throttled(
             log, "pass2_queue:damaged_file", logging.WARNING,
-            "pass2_queue: the saved queue was damaged and was repaired; any item no copy held is lost",
+            "pass2_queue: the saved list of waiting work was damaged and was repaired; anything no copy held is lost",
         )
     return read
 
@@ -201,7 +201,7 @@ def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
             if items is None:  # the read wrote the file's row
                 warn_throttled(
                     log, "pass2_queue:not_saved",
-                    "pass2_queue: the saved queue cannot be read; the new item is not saved", exc_info=False,
+                    "pass2_queue: the saved list cannot be read; the new item is not saved", exc_info=False,
                 )
                 return
             full = len(items) >= _MAX_QUEUE
@@ -241,7 +241,7 @@ def _pop_by_id_locked(persona_dir: Path, item_id: str) -> None:
     with reporting_io_fault(persona_dir, queue), _lock, file_lock(queue):
         items = _read_for_save_unlocked(persona_dir)
         if items is None:
-            raise OSError("the saved queue cannot be read; the item stays in it")
+            raise OSError("the saved list cannot be read; the item stays in it")
         _save_queue_unlocked(persona_dir, [it for it in items if it.get("id") != item_id])
 
 

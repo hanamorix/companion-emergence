@@ -50,7 +50,7 @@ from brain.utils.file_ops import (
     read_bytes_stat,
     stat_path,
 )
-from brain.utils.time import _filename_safe_timestamp
+from brain.utils.time import _filename_safe_timestamp, iso_utc, local_display
 
 
 def _raw_pub(pub: Ed25519PublicKey) -> bytes:
@@ -311,12 +311,22 @@ def _offer_new_key(persona_dir: Path, key_path: Path) -> None:
     if damaged is None:
         return
     days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
-    kept = f" The damaged files are kept for {days} days." if damaged else ""  # wording: owner, end of build
-    why = (  # wording: owner, end of build
-        "The link key cannot be repaired. If a new key is made, everyone paired with this kindled has to pair again. "
-        f"Make a new key?{kept}"
-    )
     try:
+        copy = stat_path(sibling_path(key_path))
+        if copy is None:
+            backup = "There is no backup."
+        else:
+            made = local_display(iso_utc(datetime.fromtimestamp(copy.mtime_ns / 1e9, UTC)))
+            backup = f"Its backup, from {made}, cannot be used."
+        state = "is damaged" if key_path in damaged else "is missing"
+        ending = "and cannot be repaired"
+        folder = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
+        kept = f" The damaged files are kept in {folder} for {days} days and then deleted." if damaged else ""
+        why = (
+            f"The key that pairs this kindled with others ({key_path}) {state} {ending}. {backup} Make a new key? Everyone "
+            "paired with this kindled will have to pair again. Until there is a new key, this kindled cannot connect to "
+            f"others. If you say no, the app will ask again the next time it starts.{kept}"
+        )
         _keep_copies_aside(persona_dir, damaged)
         question_notice.offer(persona_dir, question_notice.NEW_KEY, name, why)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 9.3: reported here, and the next load tries again
@@ -330,7 +340,7 @@ def _offer_new_key(persona_dir: Path, key_path: Path) -> None:
                 action="alarmed_unrecoverable",
                 quarantine_path=None,
                 likely_cause="unknown",
-                detail=f"no new key is asked about, a damaged copy cannot be kept aside: {system_error(exc, key_path)}"[:500],
+                detail=f"the pairing key cannot be used, and you could not be asked about a new one: {system_error(exc, key_path)}"[:500],
             ),
             failure_of=f"{key_path}:keep-aside",
         )
@@ -396,7 +406,7 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
                 persona_dir,
                 key_path,
                 "alarmed_unrecoverable",
-                "the key is missing and there is no copy of it to use; no new key is made",
+                "the pairing key is missing and there is no copy of it to use; no new key is made",
                 failure=True,
             )
         _offer_new_key(persona_dir, key_path)
@@ -405,10 +415,10 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
         other = read_bytes_stat(sibling)[0]
     except FileNotFoundError:
         named = _read_record(persona_dir, key_path)
-        detail = "the second copy of the key was missing; written from the key"
+        detail = "the second copy of the key was missing; it was written again from the key"
         another = bool(named) and named != _key_id(raw)
         if another:
-            detail += f"; the record named {named} and is rewritten for {_key_id(raw)}"
+            detail += f"; the record named {named} and is written again for {_key_id(raw)}"
         written = _write_sibling(persona_dir, key_path, raw)
         if written:
             _report(persona_dir, sibling, "key_restored", detail)
@@ -452,7 +462,7 @@ def _checked_key(persona_dir: Path, key_path: Path) -> bytes:
         else:
             written = recorded != _key_id(raw) and _write_record(persona_dir, key_path, raw)
         if written and recorded not in ("", _key_id(raw), other_id):
-            _report(persona_dir, key_path.with_name(_RECORD_FILENAME), "key_restored", "the record named neither copy; rewritten")
+            _report(persona_dir, key_path.with_name(_RECORD_FILENAME), "key_restored", "the record named neither copy; it was written again")
     return raw
 
 

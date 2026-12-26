@@ -2023,7 +2023,9 @@ def keep_lines_aside(
             action="kept_aside",
             quarantine_path=kept_as,
             likely_cause="unknown",
-            detail=_short_detail(f"{len(lines)} damaged line(s) kept aside (positions {positions})"),
+            detail=_short_detail(
+                f"{len(lines)} damaged {'line' if len(lines) == 1 else 'lines'} kept aside (positions {positions})"
+            ),
         ),
     )
     logger.warning("%s: %d damaged line(s) kept aside in %s (positions %s)", path, len(lines), kept_as, positions)

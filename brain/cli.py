@@ -56,6 +56,7 @@ from brain.paths import (
     get_home,
     get_log_dir,
     get_persona_dir,
+    kindled_name,
     list_persona_names,
 )
 from brain.persona_config import PersonaConfig
@@ -112,29 +113,40 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
     damaged = reads.damaged
     if not damaged:
         return
-    # wording: owner, end of build
     for found in damaged:
         label = _damaged_label(found, persona_dir)
         if found.state == "lost_changes":
-            print(f"{label}: has lost saved changes (damaged); not repaired.", file=sys.stderr)
+            print(f"{label}: damaged, some saved changes are missing. Not repaired.", file=sys.stderr)
         elif found.state == "damaged_database":
-            print(f"{label}: is damaged; not repaired. The app may be running on it.", file=sys.stderr)
+            print(f"{label}: damaged, not repaired.", file=sys.stderr)
         elif found.state == "unreadable":
-            print(f"{label}: could not be read; not repaired.", file=sys.stderr)
+            print(f"{label}: could not be read. Not repaired.", file=sys.stderr)
         elif found.copy is None:
-            print(f"{label}: damaged and no backup is valid, so the default was used; not repaired.", file=sys.stderr)
+            print(
+                f"{label}: damaged and no backup of it can be used, so the standard content was used. Not repaired.",
+                file=sys.stderr,
+            )
         elif found.copy == "merged":
-            print(f"{label}: damaged, so its good entries were read together with the backups'; not repaired.", file=sys.stderr)
+            print(
+                f"{label}: damaged, so its good entries were read together with those in the backups. Not repaired.",
+                file=sys.stderr,
+            )
         else:
-            print(f"{label}: damaged, so the copy {found.copy} was read; not repaired.", file=sys.stderr)
+            print(f"{label}: damaged, so the copy {found.copy} was read. Not repaired.", file=sys.stderr)
     if not ask or not any(found.repair is not None for found in damaged):
         return
     try:
-        # wording: owner, end of build
         stops = {Path(name).name for name in damage_note.STOPPING_DATABASES}
         stop = any(found.state in DATABASE_STATES and found.path.name in stops for found in damaged)
-        warning = " A yes can stop the app while a database is repaired." if stop else ""
-        answer = _prompt_yes_no(f"Repair the damaged files now?{warning}")
+        warning = " If you say yes, the app stops while a database is repaired, then starts again by itself." if stop else ""
+        paired = any(found.state in DATABASE_STATES and found.path.name in damage_note.PAIR_DATABASES for found in damaged)
+        if paired:
+            warning += " The memories (memories.db) and the links between them (hebbian.db) are always replaced together."
+        answer = _prompt_yes_no(
+            "Repair the damaged files now? Anything that cannot be recovered will be gone for good. Damaged files from "
+            f"{kindled_name(persona_dir)}'s folder are kept in {persona_dir / dev_constants.DAMAGED_FILES_DIRNAME} for "
+            f"{dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days and then deleted.{warning}"
+        )
     except (OSError, ValueError, RuntimeError):  # no terminal to read from (stdin captured, closed or gone): the same as end of input, no
         answer = False
     if not answer:
@@ -142,11 +154,11 @@ def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -
     for found, result in reads.repair():
         label = _damaged_label(found, persona_dir)
         if isinstance(result, OSError):
-            print(f"{label}: could not be repaired ({result}).", file=sys.stderr)  # wording: owner, end of build
+            print(f"{label}: could not be repaired ({result}).", file=sys.stderr)
         elif found.state == "lost_changes" or result is False:  # False: a damaged database whose open was refused
-            print(f"{label}: the repair has been started.", file=sys.stderr)  # wording: owner, end of build
+            print(f"{label}: repair started.", file=sys.stderr)
         else:
-            print(f"{label}: repaired.", file=sys.stderr)  # wording: owner, end of build
+            print(f"{label}: repaired.", file=sys.stderr)
 
 
 def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
@@ -1708,7 +1720,6 @@ def _health_show_handler(args: argparse.Namespace) -> int:
         qpath = t.get("quarantine_path")
         print(f"    {ts_str}  {f}  {action}  (cause: {cause})")
         if qpath:
-            # wording: owner, end of build
             found = Path(qpath)  # a judge folder that could not be moved is set aside beside itself, and goes the same way
             kept = dev_constants.DAMAGED_FILES_DIRNAME in found.parts or found.name.startswith(f"{champion_dir(persona_dir).name}.")
             said = f" (kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days)" if kept else ""
@@ -1739,7 +1750,7 @@ def _health_check_handler(args: argparse.Namespace) -> int:
         print(f"⚠️  {a.file}: {a.action} ({a.kind})")
     for a in unhealable:
         if a.kind == "io_fault":  # not read, or not repaired (an I/O fault, a lock timeout): not known to be damaged beyond repair
-            print(f"❌  {a.file}: could not be read or repaired ({a.detail})")  # wording: owner, end of build
+            print(f"❌  {a.file}: could not be read or repaired ({a.detail})")
         else:
             print(f"❌  {a.file}: {a.kind} — unrecoverable")
 
@@ -3736,7 +3747,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     s_repair = s_actions.add_parser(
         "repair",
-        help="Internal: the repair of a damaged database (the stop that damage causes starts it).",
+        help="Used by the app to repair a damaged database. You do not need to run it.",
     )
     _add_persona_arg(s_repair)
     s_repair.set_defaults(func=_supervisor_repair_handler)

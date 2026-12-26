@@ -422,14 +422,14 @@ def _record_send(persona_dir: Path, row: AuditRow, *, at: str) -> None:
     reported and never raised: the send goes on (#838 B24)."""
     try:
         if not append_audit_row(persona_dir, row):
-            raise OSError("its audit row could not be written")
+            raise OSError("its record could not be written")
         if not update_audit_state(persona_dir, audit_id=row.audit_id, new_state="delivered", at=at):
-            raise OSError("its audit row could not be marked as delivered")
+            raise OSError("its record could not be marked as delivered")
     except Exception as exc:  # noqa: BLE001 - nothing here may stop the send
         logger.warning("initiate audit %s: %s", row.audit_id, exc, exc_info=True)
         # Accepted (#838 6.1): a read that failed under the two writes has its own row (what is wrong with the file) beside
         # this one (what follows). A lasting fault can reach the alarm sooner, which does no harm.
-        report_io_fault(persona_dir, persona_dir / "initiate_audit.jsonl", exc, note="the outreach is sent all the same")
+        report_io_fault(persona_dir, persona_dir / "initiate_audit.jsonl", exc, note="the message is sent all the same")
 
 
 def run_initiate_review_tick(

@@ -97,9 +97,9 @@ def note_exists(persona_dir: Path) -> bool:
 def unseen_words(persona_dir: Path, exc: OSError) -> str:
     """What is said when it cannot be told whether there is a note (spec 8.5): the file, the system's error, and that the app can
     go on once it can be read. No damage and no repair is claimed, and no start by itself is promised."""
-    return (  # wording: owner, end of build
-        f"refused: {note_path(persona_dir)} cannot be looked at ({system_error(exc)}). "
-        "The app can go on once this file can be read again; start it again then."
+    return (
+        f"refused: the app cannot check a file it needs: {note_path(persona_dir)}: {system_error(exc)}. It cannot go on until "
+        "this file can be read. Check the disk and the file's permissions, then try again."
     )
 
 
@@ -109,7 +109,7 @@ def report_unseen(persona_dir: Path, exc: OSError) -> str:
         persona_dir,
         note_path(persona_dir),
         system_error(exc),
-        note="the app can go on once this file can be read again",  # wording: owner, end of build
+        note="the app can go on once this file can be read again",
     )
     return unseen_words(persona_dir, exc)
 
@@ -156,7 +156,7 @@ def set_begun(persona_dir: Path, names: list[str]) -> None:
     with file_lock(note_path(persona_dir)):
         note = read_note(persona_dir)
         if not note:
-            raise OSError(errno.ENOENT, "the damage note is gone", str(note_path(persona_dir)))
+            raise OSError(errno.ENOENT, "the app's record of the damage is gone", str(note_path(persona_dir)))
         write_json(note_path(persona_dir), {**note, "begun": sorted(begun_of(note) | set(names))})
 
 
@@ -226,14 +226,31 @@ def folder_words(persona_dir: Path, folders: list[str]) -> str:
         for name in noted_databases(persona_dir)
         if Path(name).parent.as_posix() in folders or (name in PAIR_DATABASES and dev_constants.CHANGE_LOG_DIRNAME in folders)
     ]
-    return (  # wording: owner, end of build
-        f"{', '.join(str(persona_dir / folder) for folder in folders)} is a link to a place outside the "
-        f"kindled's folder and has to be put back in its place ({', '.join(behind)})."
+    return (
+        f"A link to a folder somewhere else is in the way: {', '.join(str(persona_dir / folder) for folder in folders)}. Put "
+        "the real folder back in place of the link, so that these lie inside this kindled's folder again: "
+        f"{', '.join(behind)}. The app tries again the next time it starts."
     )
 
 
 def unreadable_words(names: list[str]) -> str:
-    return f"{', '.join(names)} cannot be read or fixed."  # wording: owner, end of build
+    return (
+        f"{', '.join(names)} cannot be read or repaired. The app stays stopped. The damaged files stay where they are. The app "
+        "tries again the next time it starts."
+    )
+
+
+def help_words(folders: bool) -> str:
+    """What to try when a database cannot be repaired; ``folders``: a linked folder is in the way."""
+    if folders:
+        return (
+            "If that does not help, reinstall the app. If it still does not, report it on the project's GitHub page, and Hana "
+            "or Roy will help if they can."
+        )
+    return (
+        "Reinstall the app, in case the app itself is at fault. If that does not help, report it on the project's GitHub page, "
+        "and Hana or Roy will help if they can."
+    )
 
 
 def set_cannot_fix(persona_dir: Path, folders: list[str], unreadable: list[str], said_of_them: list[str]) -> None:
@@ -246,13 +263,8 @@ def set_cannot_fix(persona_dir: Path, folders: list[str], unreadable: list[str],
     said = [folder_words(persona_dir, folders)] if folders else []
     if unreadable:
         said.append(unreadable_words(unreadable))
+    said.append(help_words(bool(folders)))
     said += said_of_them
-    said.append(  # wording: owner, end of build
-        "If that does not help, reinstall the app, and if it still does not, file an issue on the project's GitHub page."
-        if folders
-        else "Reinstall the app in case the software is glitched, and if that does not help, file an issue on the project's "
-        "GitHub page so Hana or Roy can help if possible."
-    )
     _change(persona_dir, {"state": _CANNOT_FIX, "words": " ".join(said)})
 
 
@@ -261,7 +273,7 @@ def ask_salvage(persona_dir: Path, words: str) -> None:
     when the note did not take it: a question the user cannot see must not be waited on."""
     _change(persona_dir, {"state": _SALVAGE_QUESTION, "words": words})
     if noted_field(persona_dir, "words") != words:
-        raise OSError(errno.EIO, "the salvage question could not be written", str(note_path(persona_dir)))
+        raise OSError(errno.EIO, "the app could not save its question about the damaged database", str(note_path(persona_dir)))
 
 
 def drop_databases(persona_dir: Path, names: list[str]) -> None:
@@ -281,20 +293,30 @@ def refusal_words(persona_dir: Path) -> str:
     """What a refused open and a start that finds the note say (spec 8.5): that a repair is pending, and of which database; that
     it failed, with what the system said (:func:`set_failed`); or that a question waits. A database that cannot be read or
     fixed says the note's words instead (:func:`set_cannot_fix`)."""
-    names = ", ".join(noted_databases(persona_dir)) or "the note cannot be read"
+    names = ", ".join(noted_databases(persona_dir))
+    stopped = "refused: a database is damaged, cannot be read, is missing or is out of date, so the app has stopped"
+    start = f"{stopped}: {names}."
     try:
         note = read_note(persona_dir)
         if note["state"] == _CANNOT_FIX:
             return f"refused: {note['words']}"
-        if note["state"] == _FAILED:
-            where = f" ({note['failure_file']})" if note["failure_file"] else ""
-            failure = f"{note['failure_error']}{where}"
-            return f"refused: damaged, the repair failed and is being tried again ({names}): {failure}"  # wording: owner
-        if note["state"] == _SALVAGE_QUESTION:
-            return f"refused: damaged, a question is waiting in the app's window ({names})"  # wording: owner, end of build
+        if names and note["state"] == _FAILED:
+            on = f" on {note['failure_file']}" if note["failure_file"] else ""
+            return (
+                f"{start} The repair did not work{on}: {note['failure_error']}. The app stays stopped and tries again by "
+                "itself. If the error says the disk is full or access is denied, fix that. Then run this again."
+            )
+        if names and note["state"] == _SALVAGE_QUESTION:
+            return (
+                f"{start} A question is waiting for your answer in the app's window. Answer it there, then run this again."
+            )
     except (OSError, ValueError, KeyError, TypeError):  # json-io: ok -- #838 spec 8.5: then the plain refusal
         pass
-    return f"refused: damaged, repair pending ({names})"  # wording: owner, end of build
+    if not names:
+        return (
+            f"{stopped}. The app cannot tell which database it is. Open the app and wait for the repair, then run this again."
+        )
+    return f"{start} Open the app. If it asks you about this, answer there. Otherwise wait for the repair, then run this again."
 
 
 def repair_mark(persona_dir: Path) -> object:

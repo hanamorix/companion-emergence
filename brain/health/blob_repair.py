@@ -96,7 +96,7 @@ class BlobDamagedError(Exception):
     """A :class:`CheckedReader` reached the end of a stored blob whose bytes do not hash to its name."""
 
     def __init__(self, checked: BlobCheck) -> None:
-        super().__init__("the stored file's bytes do not match its name")
+        super().__init__("the stored file is damaged: its contents do not match its name")
         self.checked = checked
 
 
@@ -236,9 +236,9 @@ def move_damaged_blob_aside(persona_dir: Path, path: Path, checked: BlobCheck) -
         report_io_fault(persona_dir, path, exc)
         return False
     kept_as = kept.relative_to(persona_dir).as_posix()
-    _report_mismatch(persona_dir, path, "blob_moved_aside", kept_as, "the sha256 of the bytes does not match the name")
+    _report_mismatch(persona_dir, path, "blob_moved_aside", kept_as, "the stored file is damaged: its contents do not match its name")
     if put_back:
-        _report_mismatch(persona_dir, path, "blob_put_back", kept_as, "the stored file is written back from the uploads backup")
+        _report_mismatch(persona_dir, path, "blob_put_back", kept_as, "the damaged stored file was replaced with the copy from the uploads backup")
     return True
 
 
@@ -254,7 +254,7 @@ def put_back_missing_upload(persona_dir: Path, path: Path) -> None:
         report_io_fault(persona_dir, path, exc)
         return
     if _put_back_from_zip(persona_dir, path):
-        detail = "the stored file was missing and is written back from the uploads backup"
+        detail = "the stored file was missing and was put back from the uploads backup"
         _report_mismatch(persona_dir, path, "blob_put_back", None, detail)
 
 

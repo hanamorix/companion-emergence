@@ -235,7 +235,7 @@ def read_candidates(persona_dir: Path) -> list[InitiateCandidate]:
             _report_skipped(
                 persona_dir,
                 queue,
-                f"an entry cannot be used; it is skipped and kept in the queue: "
+                f"an entry cannot be used; it is skipped and kept in the list: "
                 f"{raw.get('candidate_id')!r:.80}: {type(exc).__name__}: {exc}",
             )
             continue
@@ -285,7 +285,7 @@ def remove_candidate(persona_dir: Path, candidate_id: str) -> bool:
     except OSError as exc:  # json-io: ok -- B24: reported; the caller sends nothing
         logger.warning("initiate queue: entry %s was not taken out: %s", candidate_id, exc)
         report_io_fault(
-            persona_dir, queue, exc, note="an entry could not be taken out of the queue; nothing is sent from it now"
+            persona_dir, queue, exc, note="an entry could not be taken out of the waiting list; nothing is sent from it now"
         )
         return False
     return True

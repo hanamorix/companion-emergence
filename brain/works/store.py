@@ -178,7 +178,7 @@ def remake_search_index(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT INTO works_fts(works_fts) VALUES('integrity-check')")
         written = conn.execute("SELECT COUNT(*) FROM works_fts_content").fetchone()[0]
         if written != len(texts) or not fts_is_the_app_s(conn):
-            raise sqlite3.DatabaseError("the new search index does not pass its check")
+            raise sqlite3.DatabaseError("the search index is damaged, and the new one the app made does not pass its check")
 
 
 def _report_remade(db_path: Path, found: str) -> None:
@@ -193,7 +193,7 @@ def _report_remade(db_path: Path, found: str) -> None:
             action="indexes_rebuilt",
             quarantine_path=None,
             likely_cause="unknown",
-            detail=f"the search index was rebuilt ({found})",  # wording: owner, end of build
+            detail=f"the search index was rebuilt ({found})",
         ),
     )
 

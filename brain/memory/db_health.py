@@ -249,7 +249,7 @@ def _report_rebuilt(db_path: Path, result: str) -> None:
             action="reconstructed_from_memories",
             quarantine_path=None,
             likely_cause="unknown",
-            detail=f"the search index was rebuilt from the memories ({result})",  # wording: owner, end of build
+            detail=f"the search index was rebuilt from the memories ({result})",
         ),
     )
 

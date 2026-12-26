@@ -366,7 +366,7 @@ def _why(read: _Read) -> str:
             f"wrong entries: {', '.join(wrong[:5])}" if wrong else "",
             f"missing or wrong parts: {', '.join(missing)}" if missing else "",
             "a part stands under another name" if read.adopted else "",
-            "a key stands twice or a value cannot be written" if not (wrong or missing or read.adopted) else "",
+            "a key is there twice, or a value cannot be written" if not (wrong or missing or read.adopted) else "",
         )
         if text
     )

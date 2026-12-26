@@ -710,8 +710,8 @@ def run_rebuild_step(persona_dir: Path) -> int | None:
         release_lock(persona_dir, fd)
 
 
-# S57: cmd_start's refusal paths keep their existing wording, byte-identical.
-_LOCK_HELD_MSG = "bridge already starting (lockfile held)"
+# S57: every refusal path of cmd_start says the same words.
+_LOCK_HELD_MSG = "the app's background service is already starting, or a repair is running"
 
 
 def _refuse_already_running(persona_dir: Path, out: dict | None) -> int:
@@ -720,7 +720,7 @@ def _refuse_already_running(persona_dir: Path, out: dict | None) -> int:
     if cur is None:  # the record vanished between the caller's check and this read: nothing to name
         print("bridge already running", file=sys.stderr)
         return 2
-    print(f"bridge already running on port {cur.port} (pid {cur.pid})", file=sys.stderr)
+    print(f"the app's background service is already running (port {cur.port}, process {cur.pid})", file=sys.stderr)
     if out is not None and cur.pid is not None and cur.port is not None:
         out["readiness"] = BridgeReadiness(pid=cur.pid, port=cur.port, auth_token=cur.auth_token)
     return 2

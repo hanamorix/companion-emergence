@@ -519,7 +519,9 @@ def _repair(archive: Path, persona_dir: Path, a: _Archive, extra: Sequence[str] 
         keep_lines_aside(archive, persona_dir, a.bad)
     _write_archive(archive, [text for text, _record in a.rows] + list(extra), keep_backups=False, persona_dir=persona_dir)
     if a.error is not None:
-        source = "no valid backup" if a.backup is None else f"{a.from_backup} row(s) from {a.backup.name}"
+        rows = "row" if a.from_backup == 1 else "rows"
+        source = "no valid backup" if a.backup is None else f"{a.from_backup} {rows} from {a.backup.name}"
+        kept = f"{len(a.rows)} {'row' if len(a.rows) == 1 else 'rows'}"
         report_anomaly(
             persona_dir,
             BrainAnomaly(
@@ -529,7 +531,7 @@ def _repair(archive: Path, persona_dir: Path, a: _Archive, extra: Sequence[str] 
                 action="kept_aside",
                 quarantine_path=kept_as,
                 likely_cause="unknown",
-                detail=f"the stream did not decompress; {len(a.rows)} row(s) kept in the merged archive, {source}",
+                detail=f"the compressed file is damaged; {kept} kept in the merged archive, {source}",
             ),
         )
     return ArchiveRepair(a.error is not None, len(a.bad))

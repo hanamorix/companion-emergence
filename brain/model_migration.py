@@ -229,7 +229,10 @@ def _tell_chat_model(persona_dir: Path) -> None:
     is logged and must not hold up the clearing of the keys. The setting is the whole install's although the notice lies
     in one persona's folder."""
     try:
-        words = f"the chat model in use is now {model_for_tier(_CHAT)}. You can change it in the model picker."  # wording: owner, end of build
+        words = (
+            f"{paths.kindled_name(persona_dir)} now chats with {model_for_tier(_CHAT)}. This applies to all kindled. You can "
+            "change it in the model picker."
+        )
         question_notice.add_info(persona_dir, tunables.FILE_NAME, words, repaired=True)
     except Exception:  # noqa: BLE001 - the model is applied; the clearing goes on
         logger.warning("model migration: could not tell the user about the applied chat model", exc_info=True)
