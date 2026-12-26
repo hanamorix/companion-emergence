@@ -182,6 +182,9 @@ def test_a_failing_classifier_never_costs_the_turn(persona_dir, store, hebbian, 
     assert result.content == "fine.</s>" and result.metadata["persistence_ok"] is True
     assert "scaffold" in caplog.text and "in boom" in caplog.text
     assert "fine." not in caplog.text  # an error can quote what it failed on; the reply is private text (#428)
+    # `/health` counts it, so a check that is broken does not look like one that finds nothing (#956)
+    assert _kinds(persona_dir) == {"check_failed": 1}
+    assert "fine." not in (persona_dir / PARSE_FAILURE_LOG).read_text(encoding="utf-8")
 
 
 def test_the_log_line_does_not_say_the_reply_failed_to_parse(persona_dir, store, hebbian, caplog) -> None:

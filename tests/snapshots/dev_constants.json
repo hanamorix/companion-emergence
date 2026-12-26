@@ -1,5 +1,6 @@
 {
   "ARC_STALE_LIVED_HOURS": "72.0",
+  "ARC_TITLE_MAX_CHARS": "60",
   "ATTUNEMENT_ADDRESS_COOLDOWN_HOURS": "6.0",
   "ATTUNEMENT_DAILY_BUDGET_DEFAULT": "150",
   "ATTUNEMENT_MATURITY_FALSIFIED_MAX": "3",
@@ -90,7 +91,6 @@
   "LOST_PASS_COUNT": "2",
   "LOST_THRESHOLD": "0.1",
   "MAX_ARC_MEMBERS": "50",
-  "MEMBER_EMBEDDING_THRESHOLD": "0.6",
   "MEMBER_HEBBIAN_THRESHOLD": "3.0",
   "MEMORIES_DB_BUSY_TIMEOUT_S": "30.0",
   "MONOLOGUE_FAMILY_TYPES": "frozenset({'monologue', 'monologue_emotion', 'monologue_soul_candidate', 'monologue_trace'})",
