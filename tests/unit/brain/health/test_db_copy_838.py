@@ -7,6 +7,7 @@ still in the write-ahead log.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -275,6 +276,47 @@ def test_the_older_copy_never_takes_the_room_of_the_current_one(persona, monkeyp
         assert [_values(_bak(persona, name))[-1] for name in names] == [f"run {run}"] * 3
     older = [_values(_older(persona, name))[-1] for name in names if _older(persona, name).exists()]
     assert older == (["run 2"] * 3 if taken else []) and bool(_rows(persona)) is not taken  # left out means reported
+
+
+@pytest.mark.parametrize("case", ["gives-way", "too-small", "other-reason", "bad-current-copy"])
+def test_a_full_disk_gives_up_the_older_copy_only_when_that_makes_the_current_one(persona, monkeypatch, case):
+    names, pair, unit, real = ["memories.db", "hebbian.db", "known_names.db"], 2, 1_000_000, db_copy.copy_database
+    for name in names:
+        _make(persona / name, "x" * unit)
+    db_copy.copy_databases(persona)
+    db_copy.copy_databases(persona)  # the older copies
+    for name in names:
+        _commit(persona / name, "new")
+        if case == "too-small":  # an older copy whose removal frees next to nothing
+            _older(persona, name).unlink()
+            _make(_older(persona, name), "older")
+    if case == "bad-current-copy":
+        _bak(persona, "hebbian.db").write_bytes(b"not a database " * 400)
+    older = {name: _older(persona, name).read_bytes() for name in names}
+    used = lambda: sum(p.stat().st_size for p in persona.rglob("*") if p.is_file())  # noqa: E731
+    capacity = used() + unit // 2  # an emulated disk with half a database of room left
+    full = OSError(errno.ENOSPC, "disk is full")
+
+    def copy_if_it_fits(source, dest, stop):
+        if Path(source.execute("PRAGMA database_list").fetchone()[2]).stat().st_size > capacity - used():
+            raise OSError(errno.EIO, "read or write fault") if case == "other-reason" else full
+        real(source, dest, stop)
+
+    monkeypatch.setattr(db_copy.shutil, "disk_usage", lambda path: SimpleNamespace(free=capacity - used()))
+    monkeypatch.setattr(db_copy, "copy_database", copy_if_it_fits)
+
+    db_copy.copy_databases(persona)
+
+    gone = names[:pair] if case == "gives-way" else []  # the third database then has the room without giving up its own
+    for name in names:
+        current = _bak(persona, name)
+        if not (case == "bad-current-copy" and name == "hebbian.db"):
+            assert (_values(current)[-1] == "new") is (case == "gives-way"), name
+        assert _older(persona, name).exists() is (name not in gone), name
+        if name not in gone:
+            assert _older(persona, name).read_bytes() == older[name], name
+    assert _rows(persona) != []
+    assert _leftovers(persona) == []
 
 
 @pytest.mark.parametrize("how", ["check", "backup"])
