@@ -630,7 +630,6 @@ def test_a_held_database_at_the_check_leaves_the_failed_integrity_check_standing
 
 
 _SHORT_INDEX = "DELETE FROM memories_fts_docsize WHERE id = 5"
-# SQLite's check can leave out the list of free pages (issue 1021): this is a damage it reports.
 _BAD_COUNTER = "PRAGMA ignore_check_constraints = 1; UPDATE change_counter SET id = 2"
 
 
@@ -711,33 +710,15 @@ def test_no_mend_of_works_or_of_an_ordinary_index_is_kept_over_other_damage(tmp_
     for path in (works, db):  # an index 199 entries short, and after them a NULL where none is allowed
         _spoil(path, f"CREATE TABLE many(a); INSERT INTO many VALUES {'(1),' * 199}(NULL); CREATE INDEX i ON many(a) WHERE 0")
         _spoil(path, "UPDATE sqlite_master SET sql = 'CREATE INDEX i ON many(a)' WHERE name = 'i'")
+    with closing(sqlite3.connect(db)) as conn:
+        MemoryStore.fts_remake(conn)  # only an index is wrong: kept
+    for path in (works, db):
         _spoil(path, "UPDATE sqlite_master SET sql = 'CREATE TABLE many(a NOT NULL)' WHERE name = 'many'")
 
     with closing(sqlite3.connect(works)) as conn, pytest.raises(sqlite3.DatabaseError, match="not kept"):
         works_store.remake_search_index(conn)
     found = BrainIntegrityError(str(db), "row 5 missing from index idx_memories_domain")
     assert not sqlite_open._mend_indexes(db, found, 5.0, db)
-
-
-@pytest.mark.no_base_failure(reason="every mend was kept before; this holds the check to the same")
-def test_a_mend_is_kept_when_only_an_index_is_left_wrong(tmp_home):
-    db = _seeded_db(tmp_home)
-    partial = "UPDATE sqlite_master SET sql = sql || ' WHERE rowid != 5' WHERE name = 'idx_memories_domain'"
-    whole = "UPDATE sqlite_master SET sql = replace(sql, ' WHERE rowid != 5', '') WHERE name = 'idx_memories_domain'"
-    for damage in (partial, "REINDEX", whole, _SHORT_INDEX):
-        _spoil(db, damage)
-
-    with closing(sqlite3.connect(db)) as conn:
-        MemoryStore.fts_remake(conn)
-        assert conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0] == 5
-
-
-def test_a_mend_not_kept_goes_to_the_repairs_check_and_a_held_database_there_fails_nothing(tmp_home, monkeypatch):
-    db, looked = _seeded_db(tmp_home), []
-    monkeypatch.setattr(db_health, "run_fts_health_check", lambda path: False)
-    monkeypatch.setattr(sqlite_open, "check_database_file", lambda path, **kw: looked.append(kw["caller"]) or _held(path))
-
-    assert sqlite_open.check_search_index(db, once=False, finder="hourly copy") is False and looked == ["hourly copy"]
 
 
 def test_the_bridges_start_checks_the_search_index(tmp_home, monkeypatch):

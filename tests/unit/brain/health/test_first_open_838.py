@@ -107,7 +107,7 @@ def test_the_first_open_checks_whatever_the_store_passes(persona, _no_real_stop,
         for _ in range(3):
             _open(persona / name)
 
-    assert checked == ["works.db", "known_names.db"]
+    assert checked == ["works.db", "works.db", "known_names.db"]  # twice: it has no search index to read (#838 B99)
 
 
 def test_damage_found_by_a_first_open_that_asked_for_no_check_stops(persona, _no_real_stop, monkeypatch):
