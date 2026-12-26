@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
@@ -369,12 +370,16 @@ def run_pass(
                 continue
 
             try:
+                weighed = _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id, closing=True)
                 had_loss = _had_something_to_lose(arc, store_for_grief, grave_by_id)
+            except sqlite3.OperationalError:  # can heal: this arc and the rest wait for the next pass, as below (#992)
+                _LOG.warning("narrative_memory: arc_id=%s could not be read; it stays open for now", arc_id, exc_info=True)
+                break
             except Exception:  # noqa: BLE001 - one damaged member must not keep every arc open
                 _LOG.exception("narrative_memory: cannot tell what arc_id=%s lost; it closes without grief", arc_id)
                 had_loss = False
             closed = _replace(
-                _weighed(arc, store=store_for_grief, persona_dir=persona_dir, grave_by_id=grave_by_id),
+                weighed,
                 state="closed",
                 closed_at_iso=_now_iso(),
                 lived_age_at_close=lived_age_now,
@@ -461,14 +466,18 @@ def _had_something_to_lose(arc: Arc, store: Any, grave_by_id: dict[Any, dict] | 
     )
 
 
-def _weighed(arc: Arc, *, store: Any, persona_dir: Path, grave_by_id: dict[Any, dict] | None) -> Arc:
+def _weighed(
+    arc: Arc, *, store: Any, persona_dir: Path, grave_by_id: dict[Any, dict] | None, closing: bool = False
+) -> Arc:
     """The arc with its members' strongest feeling as its weight. When that cannot be read, the arc keeps the weight it
-    has: one damaged member must not fail every pass."""
+    has: one damaged member must not fail every pass. For a closing arc, an error that can heal is raised (#992)."""
     try:
         strongest, dominant = _compute_arc_close_emotion_inputs(
             arc=arc, store=store, persona_dir=persona_dir, grave_by_id=grave_by_id
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if closing and isinstance(exc, sqlite3.OperationalError):
+            raise
         _LOG.exception("narrative_memory: cannot read what arc_id=%s feels; it keeps its weight", arc.id)
         return arc
     return _replace(arc, max_member_emotion_normalised=strongest, dominant_non_grief_emotion=dominant)

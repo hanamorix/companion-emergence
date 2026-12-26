@@ -456,6 +456,47 @@ def test_grief_that_can_never_be_written_does_not_keep_its_arc_open(
     assert _pass(persona, lived=200.0)["closed"] == 1 and _grief(persona) == []
 
 
+def test_an_arc_that_cannot_be_read_while_it_closes_stays_open_until_it_can(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Closed with one of these reads missing, it would count as no loss or as weightless and never be grieved (#992)."""
+    real = MemoryStore.get
+    reads: list[str] = []
+
+    def closing(name: str, failing: int) -> tuple[int, list[str], int]:
+        persona = tmp_path / name
+        persona.mkdir()
+        kept, gone = _memory(persona, love=9.0), _memory(persona, love=9.0)
+        _hold(persona, _arc("lost", kept, gone, age=100.0), _arc("next", kept, gone, age=100.0))
+        _forget(persona, gone)
+
+        def get(self: MemoryStore, memory_id: str, **kwargs: Any) -> Memory | None:
+            reads.append(memory_id)
+            if len(reads) == failing:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(self, memory_id, **kwargs)
+
+        reads.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(MemoryStore, "get", get)
+            _pass(persona, lived=200.0)
+        _pass(persona, lived=200.0)
+        return len(_events(persona, "arc_closed")), [a.id for a in _open(persona)], _grief(persona).count("arc_close")
+
+    assert closing("whole", 0) == (2, [], 2)
+    for failing in range(1, len(reads) + 1):
+        assert closing(f"read-{failing}", failing) == (2, [], 2), f"read {failing} failed"
+
+
+@pytest.mark.no_base_failure(reason="pins what the change leaves alone: a damaged member does not keep its arc open (#992)")
+def test_a_member_that_can_never_be_read_does_not_keep_its_arc_open(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _grieving(persona, "a")
+
+    def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError("not a memory")
+
+    monkeypatch.setattr(MemoryStore, "get", broken)
+    assert _pass(persona, lived=200.0)["closed"] == 1
+
+
 def test_with_the_forgotten_memories_unreadable_nothing_closes(persona: Path) -> None:
     """Whether an arc lost a memory is written there: closed without it, the arc would never grieve (D23, D25)."""
     from brain.forgetting.graveyard import GRAVEYARD_FILENAME
