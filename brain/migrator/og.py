@@ -102,7 +102,7 @@ class OGReader:
         with stops_import(ids_path):
             ids = self._read_json(ids_path)
             if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-                raise ValueError(f"{ids_path} is not a JSON list of ids")
+                raise ValueError(f"{ids_path} is damaged: it should be a list of memory ids and is not")
 
         with stops_import(matrix_path):
             matrix = np.load(matrix_path).astype(float)

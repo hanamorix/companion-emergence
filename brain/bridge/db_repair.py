@@ -235,7 +235,7 @@ def _moved_sides(persona_dir: Path, db: Path) -> tuple[Path | None, list[str]]:
     Not read and named: every other, of a copy so proven or of a folder that is not older than the finding.
 
     Accepted edges (P4):
-    - with a hard link, the two clocks can disagree. A later write by another program that carries a time before the folder's
+    - (issue 1022) with a hard link, the two clocks can disagree. A later write by another program that carries a time before the folder's
       name (a clock set back, a network disk whose clock is behind) is taken for none, and a file whose last write carries a
       later time than the name (the disk's clock ahead) is not proven: its ``-wal`` is not read and the folder is named;
     - a damage note made anew has a later time, so an unproven folder from before it is not named;

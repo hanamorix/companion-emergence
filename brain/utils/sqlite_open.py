@@ -2732,7 +2732,9 @@ def move_database_aside(
             action="kept_aside",
             quarantine_path=at.relative_to(persona_dir).as_posix(),
             likely_cause="unknown",
-            detail=f"database set kept aside ({moved} file(s))",
+            detail=(
+                "1 file of this database was kept aside" if moved == 1 else f"files of this database were kept aside ({moved} files)"
+            ),
         ),
     )
     return kept
