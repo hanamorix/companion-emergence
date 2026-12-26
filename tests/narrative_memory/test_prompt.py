@@ -115,7 +115,7 @@ def test_render_missing_state_file_returns_cold_start(tmp_path: Path):
 
 
 def test_the_current_arc_line_reads_as_approved(tmp_path: Path):
-    """The companion reads this line in every chat; its wording is the owner's (#676 D30: a comma, no em-dash)."""
+    """The companion reads this line in every chat; its wording is the owner's (#676 D30: a comma, no em-dash; #976: clock time is not "lived" time)."""
     now = datetime.now(UTC)
     arc = _arc(
         "a", "the long stair", member_count=8,
@@ -123,5 +123,14 @@ def test_the_current_arc_line_reads_as_approved(tmp_path: Path):
     )
     save_state(tmp_path, ArcsState(open={"a": arc}, last_pass_ts_iso=now.isoformat()))
     assert render_current_arc_block(tmp_path) == (
-        'arcs\n  current: "the long stair", opened 4 lived-days ago, 8 memories, last extended 3 lived-hours ago'
+        'arcs\n  current: "the long stair", opened 4 days ago, 8 memories, last extended 3 hours ago'
     )
+
+
+def test_the_monologue_gets_the_arcs_that_grew_most_recently(tmp_path: Path):
+    """#976: it took the three that were opened first; the arcs block already shows the newest growth first."""
+    from brain.chat.prompt import _collect_narrative_hints
+
+    arcs = {f"arc_{day}": _arc(f"arc_{day}", f"arc {day}", last_extended_iso=f"2026-05-{day}T10:00:00+00:00") for day in (12, 15, 11, 14, 13)}
+    save_state(tmp_path, ArcsState(open=arcs, last_pass_ts_iso="2026-05-19T15:00:00+00:00"))
+    assert _collect_narrative_hints(tmp_path, 3) == ("arc 15", "arc 14", "arc 13")

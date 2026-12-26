@@ -76,7 +76,7 @@ def test_energy_is_the_saved_level_to_one_decimal(store, hebbian, tmp_path):
 
 
 def test_session_hours_default_zero(store, hebbian, tmp_path):
-    """No session_hours kwarg → 0.0 (CLI mode)."""
+    """No session_hours kwarg and no conversation file → 0.0."""
     out = get_body_state(store=store, hebbian=hebbian, persona_dir=tmp_path)
     assert out["session_hours"] == 0.0
 
