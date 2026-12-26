@@ -205,7 +205,7 @@ _COUNT_BY_TWO = f"UPDATE {_COUNTER_TABLE} SET seq = seq + 2"
 _LINKS_TABLE = "hebbian_edges"
 _DECAY = f"UPDATE main.{_LINKS_TABLE} SET weight = MAX(weight - ?, 0.0)"  # noqa: S608 (own names)
 # What a refused open of a rebuildable database found damaged says.
-_PUT_BACK_PENDING = "refused: damaged, put-back pending"  # wording: owner, end of build
+_PUT_BACK_PENDING = "refused: this database is damaged. The app replaces it while it is running."
 # [#838 B18 Q1] Left out of the change log, recorded and counted by nobody: the clustering, which the six-hourly job computes
 # afresh from the embeddings and which nothing reads today. After a restore the memories keep the copy's clustering (replayed
 # memories have none until that job), and memories added back from a damaged file (S68) can carry a newer pass's group number.
@@ -217,9 +217,9 @@ _UNRECORDED_COLUMNS = {"memories": frozenset({"cluster_id", "cluster_model_id"})
 _pair_counters: dict[str, tuple[object, dict[str, int]]] = {}
 # The findings of the compare that say the database lost committed changes (spec 8.6), with what the refused open and the row say.
 _LOST_CHANGES = {
-    "log_ahead": "the database is behind its change log: it lost committed changes",
-    "behind_copy": "the database is behind its newest copy: it was rolled back",
-}  # wording: owner, end of build
+    "log_ahead": "the database is older than the app's own records of it. Changes that were recorded are missing from it.",
+    "behind_copy": "the database is older than the app's own records of it. Its newest backup is newer than it.",
+}
 # Errors that say nothing about what a file holds: a mend or a replay that meets one fails and is made again (spec 8.7 (d)).
 # Any other error of applying a log row says the log cannot be replayed; any other error of a mend leaves the damage standing.
 _NOT_THE_FILES_FAULT = frozenset(
@@ -501,7 +501,7 @@ def look_before_connect(db_path: str | Path, caller: str, dry_refuse: Callable[.
         state = database_file_state(db_path)
         if had_wal and state is not DatabaseFile.PRESENT:
             if dry_refuse is not None:
-                dry_refuse("the database file is missing or empty while its write-ahead log is there")
+                dry_refuse("the database file is missing or empty, but its unsaved-changes file is still there")
             state = _keep_log_aside(db_path, persona_dir, wal)
     except OSError as exc:
         if dry_refuse is None:
@@ -514,7 +514,9 @@ def look_before_connect(db_path: str | Path, caller: str, dry_refuse: Callable[.
             question_notice.note(db_path, persona_dir)  # a dry run: named in its report, nothing written
         raise sqlite3.OperationalError(f"unable to open database file: {exc}") from exc
     if state is DatabaseFile.EMPTIED:
-        exc = BrainIntegrityError(str(db_path), "the database file is missing or empty while a copy of it exists")
+        exc = BrainIntegrityError(
+            str(db_path), "the database file is missing or empty, although a backup copy of it exists"
+        )
         if dry_refuse is not None:
             dry_refuse(exc.detail)
         check_failed(db_path, exc, finder=caller)
@@ -538,7 +540,9 @@ def _keep_log_aside(db_path: Path, persona_dir: Path, wal: Path) -> DatabaseFile
             return state
         state = database_file_state(db_path)
         if state is not DatabaseFile.PRESENT:
-            raise OSError(errno.EIO, "the write-ahead log beside an empty database could not be kept aside", str(wal))
+            raise OSError(
+                errno.EIO, "the unsaved-changes file beside a missing or empty database could not be set aside", str(wal)
+            )
         return state
 
 
@@ -871,7 +875,7 @@ def _report_reindexed(db_path: Path) -> None:
             action="indexes_rebuilt",
             quarantine_path=None,
             likely_cause="unknown",
-            detail="the database's indexes were rebuilt from its tables",  # wording: owner, end of build
+            detail="the database's indexes were damaged and were rebuilt from its tables",
         ),
     )
 
@@ -985,7 +989,7 @@ def _index_beyond_mend(db_path: str | Path) -> BrainIntegrityError:
     whose letter changed case stays reported, and nothing fails from it."""
     from brain.health.anomaly import BrainIntegrityError
 
-    return BrainIntegrityError(str(db_path), "a search index is damaged beyond a mend")
+    return BrainIntegrityError(str(db_path), "the search index of this database is damaged and cannot be mended")
 
 
 def check_search_index_takes_a_write(
@@ -2244,19 +2248,19 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
     try:
         _check_log(log_path, Path(db_path))
     except OSError as exc:  # it cannot even be looked at: a file at the folder's place, or no permission
-        raise ReplayImpossibleError(f"the change log cannot be read: {exc}") from exc
+        raise ReplayImpossibleError(f"the record of changes cannot be read: {exc}") from exc
     try:
         conn.execute(f"ATTACH DATABASE ? AS {_LOG_SCHEMA}", (str(log_path),))
         conn.execute("BEGIN")
         source = f"{_LOG_SCHEMA}.{_quoted(log)}"
         if conn.execute(f"SELECT 1 FROM {_LOG_SCHEMA}.sqlite_master WHERE name = ?", (log,)).fetchone() is None:
-            raise ReplayImpossibleError("the change log holds no record")
+            raise ReplayImpossibleError("the record of changes is empty")
         copy = database_counter(conn)
         rows = conn.execute(f"SELECT seq, op, layout FROM {source} WHERE seq > ? ORDER BY seq", (copy,)).fetchall()
         last = copy
         for seq, op, _ in rows:
             if seq - last > (3 if op == "decay" else 2):  # a decay's row stands for its two numbers (B64)
-                raise ReplayImpossibleError("changes are missing from the change log")
+                raise ReplayImpossibleError("some changes are missing from the record")
             last = seq
         high = _log_high_water(conn, log)
         # A log that never gave out the copy's number was made anew since, and a damaged file that says nothing cannot show
@@ -2265,9 +2269,9 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
         # database lost nothing. The pair is refused together, so what the other one's log holds is not made again either:
         # with the pair record there, only the newer memories and links are offered back.
         if damaged is None and high < copy:
-            raise ReplayImpossibleError("the change log does not reach back to the copy")  # wording: owner, end of build
+            raise ReplayImpossibleError("the record of changes does not go back as far as the backup")
         if max(high, damaged or 0) - last > 1:
-            raise ReplayImpossibleError("the last changes are missing from the change log")
+            raise ReplayImpossibleError("the newest changes are missing from the record")
         layouts = f"{_LOG_SCHEMA}.{_quoted(f'{Path(db_path).stem}_layouts')}"
         used = {layout for _, _, layout in rows}  # the table keeps layouts no row uses any more
         statements = {
@@ -2282,7 +2286,7 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
             conn.execute(f"UPDATE main.{_COUNTER_TABLE} SET seq = ?", (max(last, high),))
     except (KeyError, TypeError, ValueError) as exc:  # a layout or a row that is not what the triggers write
         # not `!r`: a `UnicodeDecodeError` (SQLite's own error text, `DATABASE_FAULTS`) shows the bytes it could not decode there
-        raise ReplayImpossibleError(f"the change log cannot be applied: {type(exc).__name__}: {exc}") from exc
+        raise ReplayImpossibleError(f"the record of changes cannot be applied: {type(exc).__name__}: {exc}") from exc
 
 
 def _check_log(log_path: Path, db_path: Path) -> None:
@@ -2293,19 +2297,19 @@ def _check_log(log_path: Path, db_path: Path) -> None:
 
     found = stat_path(log_path)
     if found is None or found.size == 0:  # an empty file is no log, and a connect would delete the ``-wal`` beside it
-        raise ReplayImpossibleError("the change log is missing")
+        raise ReplayImpossibleError("the record of changes is missing")
     try:
         check_database_file(log_path, caller="replay", mends=db_path)
     except BrainIntegrityError as exc:
         if isinstance(exc.__cause__, sqlite3.Error) and is_lock_error(exc.__cause__):
             raise exc.__cause__ from None
-        raise ReplayImpossibleError(f"the change log cannot be read: {exc.detail}") from exc
+        raise ReplayImpossibleError(f"the record of changes cannot be read: {exc.detail}") from exc
     except integrity_retry.DATABASE_FAULTS as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         cannot_open = isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_CANTOPEN
         if is_lock_error(exc) or (is_not_the_files_fault(exc) and not cannot_open):
             raise
-        raise ReplayImpossibleError(f"the change log cannot be read: {exc}") from exc
+        raise ReplayImpossibleError(f"the record of changes cannot be read: {exc}") from exc
 
 
 def _replay_statements(
@@ -2315,7 +2319,7 @@ def _replay_statements(
     copy does not have the table or a column of it: SQLite reads a quoted name it does not know as a string."""
     there = {row[1] for row in conn.execute(f"PRAGMA main.table_info({_quoted(table)})").fetchall()}
     if not there or not set(columns) <= there or not set(keys) <= there | {"rowid"}:
-        raise ReplayImpossibleError(f"the copy does not have the layout of {table}")
+        raise ReplayImpossibleError(f"the backup does not match the layout of {table}")
     target = f"main.{_quoted(table)}"
     where = " AND ".join(f"{_quoted(key)} IS (SELECT k{i} FROM {source} WHERE seq = :seq)" for i, key in enumerate(keys))
     names = [_quoted(column) for column in columns]
@@ -2344,11 +2348,13 @@ def _apply(conn: sqlite3.Connection, statements: dict[str, str], op: str, seq: i
     if op == "decay":
         amount = conn.execute(statements["amount"], at).fetchone()[0]
         if not _is_decay_amount(amount):
-            raise ReplayImpossibleError(f"the change log holds a decay of {amount!r}")
+            raise ReplayImpossibleError(
+                f"the record of changes holds a step that weakens links by a value the app cannot use: {amount!r}"
+            )
         conn.execute(_DECAY, (amount,))
         return
     if op not in ("insert", "update"):
-        raise ReplayImpossibleError(f"the change log holds an unknown operation: {op!r}")
+        raise ReplayImpossibleError(f"the record of changes holds a step the app does not know: {op!r}")
     # an update is by the OLD key; an insert's key is the new row's
     present = conn.execute(statements["present"], at).fetchone() is not None
     conn.execute(statements["update" if present else "insert"], at)
@@ -3197,13 +3203,13 @@ def _why_unfinished(codes: list[int], errors: Path) -> str | None:
     line for each further refused statement, which the room looked at before the salvage does not count."""
     with errors.open("rb") as said:  # one line per refused statement: read line by line, it can be long
         if any(b"database or disk is full" in line for line in said):
-            return "it ran out of room to write"  # wording: owner, end of build
+            return "it produced too much data"
     for code in codes:
         # SIGPIPE: the other side had ended, and its own code says why
         if code < 0 and -code != getattr(signal, "SIGPIPE", None):
-            return f"it was ended by signal {-code}"  # wording: owner, end of build
+            return "it was stopped"
         if code >= 0xC0000000 and code not in _WINDOWS_NOT_STARTED:
-            return f"it crashed, with code {code:#x}"  # wording: owner, end of build
+            return "it crashed"
     return None
 
 
@@ -3259,7 +3265,7 @@ def _recover_with_program(
     except subprocess.TimeoutExpired:
         logger.warning("salvage: SQLite's program passed its time limit; using Python's reading")
         if stopped is not None:
-            stopped.append("it passed its time limit")  # wording: owner, end of build
+            stopped.append(f"it took longer than {dev_constants.SALVAGE_PROGRAM_TIMEOUT_S / 60:.0f} minutes")
         return False
     except OSError as exc:
         logger.warning("salvage: SQLite's program could not be run (%s); using Python's reading", exc)
@@ -3397,13 +3403,13 @@ class RowTally(NamedTuple):
 
 
 def mended_words(name: str, tally: RowTally) -> str | None:
-    """What the salvage's question and the add-back's answer say of ``tally``; None when there is nothing to say."""
-    if not (tally.replaced or tally.left_out):
-        return None
-    return (  # wording: owner, end of build
-        f"In {name}, entries with a damaged value that was replaced: {len(tally.replaced)}. "
-        f"Entries that could be read and were left out: {len(tally.left_out)}."
-    )
+    """What the salvage's question says of ``tally`` for the database ``name``; None when there is nothing to say."""
+    said = []
+    if tally.replaced:
+        said.append(f"In {name}, a damaged value was replaced in {len(tally.replaced)} entries.")
+    if tally.left_out:
+        said.append(f"{len(tally.left_out)} entries could be read but not kept.")
+    return " ".join(said) or None
 
 
 class CopyRows:

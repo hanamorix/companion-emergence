@@ -105,6 +105,7 @@ from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import database_is_held
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.paths import kindled_name
 from brain.recovery import engine as recovery
 from brain.utils.atomic_write import copy_synced, fsync_dir
 from brain.utils.damaged_files import (
@@ -397,7 +398,7 @@ class _HeldOffer:
     def _cannot_tell(self, name: str, why: str) -> None:
         """The row of a salvage whose unused hourly copy of ``name`` cannot be read or compared (build answer B94), written
         once for each database and reason in this process (B99): a swap that keeps failing comes here at every attempt."""
-        detail = f"it is kept aside, and it cannot be told what the hourly copy holds: {why}"  # wording: owner, end of build
+        detail = f"the hourly copy is kept aside, but the app cannot tell what it holds: {why}"
         if (name, why) not in self._told and _report(self._persona_dir, name, "kept_aside", detail):
             self._told.add((name, why))
 
@@ -669,7 +670,7 @@ def _repair(persona_dir: Path, offer: _HeldOffer) -> bool:
             logger.error("repair of %s failed: %s", persona_dir.name, exc, exc_info=True)
             damage_note.set_failed(persona_dir, exc)
             note = dev_constants.DAMAGE_NOTE_FILENAME
-            detail = f"the repair failed: {exc}"  # wording: owner, end of build
+            detail = f"the repair failed: {exc}"
             _report(persona_dir, note, "repair_retried", detail, failed=True)
             offer.sleep(_delay(failures))
             failures += 1
@@ -730,7 +731,7 @@ def _attempt(persona_dir: Path, offer: _HeldOffer, restored: set[str]) -> bool:
                 without_copy.append(group)
                 logger.error("repair: there is no verified copy of %s of %s: %s", ", ".join(group), persona_dir.name, exc)
                 for name in group:
-                    detail = f"there is no verified copy to restore it from: {exc}"  # wording: owner, end of build
+                    detail = f"there is no good backup to restore from: {exc}"
                     _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
         if folder is not None:
             _left_for_a_folder(persona_dir, group, folder, in_the_way)
@@ -832,13 +833,13 @@ def _nothing_found(persona_dir: Path, no_entries: dict[str, str], aside: _KeptAs
     if no_entries:
         _report_no_entries(persona_dir, no_entries)
     else:
-        detail = "the damage was not found again: nothing was restored"  # wording: owner, end of build
+        detail = "the damage was not found again: nothing was restored"
         _report(persona_dir, dev_constants.DAMAGE_NOTE_FILENAME, "damage_not_found", detail)
 
 
 def _report_no_entries(persona_dir: Path, no_entries: dict[str, str]) -> None:
     for name, what in no_entries.items():
-        detail = f"the damage was not found again: nothing was restored; {what}"  # wording: owner, end of build
+        detail = f"the damage was not found again: nothing was restored; {what}"
         _report(persona_dir, name, "damage_not_found", detail)
 
 
@@ -885,32 +886,70 @@ def _tell_of_no_file(persona_dir: Path, name: str, missing: bool) -> None:
     db = persona_dir / name
     memories = name == PAIR_DATABASES[0]
     found_at = damage_note.noted_field(persona_dir, "found_at")
-    gone = "there is no such file now, and a new, empty one is made"  # wording: owner, end of build
-    now = gone if missing else "the file there now holds no memories"  # wording: owner, end of build
-    if not damage_note.noted_databases(persona_dir):
-        unread = "the app's record of damage could not be read, so it cannot be told what it named"  # wording: owner
-        why = f"{unread}; {now}."
-    elif not memories:
-        why = f"{gone}."
-    else:
-        why = f"this file was named as damaged on {local_display(str(found_at))}; {now}."  # wording: owner, end of build
-    why += (  # wording: owner, end of build
-        " If somebody moved the old file away, you can put it back: make a copy of it and keep that somewhere else; quit the "
-        f"app; move the new {db}, with the files beside it whose names begin with {db.name}-, out of the folder; put the old "
-        "file in its place; start the app again."
+    kindled = kindled_name(persona_dir)
+    unread = not damage_note.noted_databases(persona_dir)
+    record_lost = "The app's record of damage could not be read, so it cannot tell what was damaged."
+    stop = (
+        f"Quit the app and stop {kindled}'s background service (in a terminal: nell supervisor stop --persona "
+        f"{persona_dir.name})."
     )
-    if not memories:
-        why += (  # wording: owner, end of build
-            " This is best done at once: the app may later put its copy of the new file over the one you put back, and that "
-            f"file is then kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
+    put = "Put the old file in its place"
+    wal = _kept_wal(persona_dir, name)
+    day = "" if wal is None else until_words(wal).removeprefix(" until ")
+    if memories:
+        if unread:
+            opening = f"{record_lost} This is about {kindled}'s memory database ({db})."
+        else:
+            opening = f"On {local_display(str(found_at))} {kindled}'s memory database ({db}) was marked as needing repair."
+        if missing:
+            now = f"There is no file there now. The app makes a new, empty one, so {kindled} starts without memories."
+        else:
+            now = f"The file there now holds no memories, so {kindled} starts without them."
+        also = ""
+        if wal is not None:
+            also = f"\nAlso copy {wal} beside it, with the name memories.db-wal. Without it the newest memories of the old "
+            also += "file are missing."
+            if day:
+                also += f" Do this before {day}. After that day the file is deleted."
+        why = "\n".join(
+            [
+                f"{opening} {now}",
+                f"If {kindled} never had a memory, you do not need to do anything.",
+                "If it had memories and you did not move the file, report this on the project's GitHub page.",
+                f"If you moved the old file away and want it back, do this before you talk to {kindled} again:",
+                "1. Copy the old file, and any files you moved with it whose names begin with memories.db-. Keep the copies "
+                "somewhere else.",
+                f"2. {stop}",
+                f"3. Move the new memories.db out of {db.parent}, together with the files beside it whose names begin with "
+                "memories.db-",
+                f"4. {put}, with the name memories.db. Put the files you moved with it beside it.{also}",
+                "5. Start the app.",
+                "The app then uses the old file or repairs it. It may instead put its own copy of the empty database back and "
+                "ask whether to add the old memories. Say Yes to get them. If it does not ask and the old memories are not "
+                "there, it could not read the old file. Your copy from step 1 is then what you have.",
+            ]
         )
-    kept = _kept_wal(persona_dir, name)
-    if kept is not None:
-        what = "memories" if memories else "entries"
-        why += (  # wording: owner, end of build
-            f" The old file lacks its newest {what}: they are in {kept}, which is kept{until_words(kept)}. Put that file back "
-            f"with the old one, in the same folder, under the name {db.name}-wal."
-        )
+    else:
+        also = ""
+        if wal is not None:
+            also = f"\nAlso copy {wal} beside it, with the name {db.name}-wal. Without it the newest entries of the old file "
+            also += "are missing."
+            if day:
+                also += f" Do this before {day}. After that day the file may be deleted."
+        lines = [record_lost] if unread else []
+        lines += [
+            f"There is no file {db} now. The app makes a new, empty one.",
+            "If you moved the old file away and want it back, do this as soon as you can:",
+            f"1. Copy the old file, and any files you moved with it whose names begin with {db.name}-. Keep the copies "
+            "somewhere else.",
+            f"2. {stop}",
+            f"3. Move the new file out, together with the files beside it whose names begin with {db.name}-",
+            f"4. {put}, under the same name. Put the files you moved with it beside it.{also}",
+            "5. Start the app.",
+            "Once the app has made its own copy of the new file, it may put that copy in place of your old one. A file that is "
+            f"replaced like that is kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days and then deleted.",
+        ]
+        why = "\n".join(lines)
     try:
         question_notice.add_info(persona_dir, name, why, repaired=True, found_at=found_at)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the notice does not hold up the start
@@ -949,7 +988,7 @@ def _left_for_a_folder(persona_dir: Path, group: list[str], folder: str, in_the_
     in_the_way.add(folder)
     logger.error("repair: %s of %s is left as it is: %s is a link", ", ".join(group), persona_dir.name, folder)
     for name in group:
-        detail = f"the folder {folder} is a link to a place outside the kindled's folder"  # wording: owner, end of build
+        detail = f"not repaired: the folder {folder} is a link to a place outside the kindled's folder"
         _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
 
 
@@ -974,7 +1013,9 @@ def _salvage(
     work = persona_dir / dev_constants.SALVAGE_DIRNAME
     delete_tree(work)
     try:
-        ready: list[tuple[list[str], dict[str, Path], list[str]]] = []  # (group, temp by name, the question's sentences)
+        # (group, temp by name, the question's sentences on what was read, its added paragraphs)
+        ready: list[tuple[list[str], dict[str, Path], list[str], list[str]]] = []
+        links_gone = False
         unreadable: list[str] = []
         unfinished: list[str] = []  # of every reading, for the question
         of_the_unreadable: list[str] = []
@@ -988,10 +1029,11 @@ def _salvage(
                 _left_for_a_folder(persona_dir, group, folder, in_the_way)
                 continue
             if logs and not is_writable(logs[0].parent):
-                raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
+                raise _cannot_move_logs(logs[0].parent)
             _check_room(persona_dir, databases)
             found: dict[str, Path] = {}
             said: list[str] = []
+            paragraphs: list[str] = []
             lost: list[str] = []
             stopped: list[str] = []
             offered: dict[str, tuple[Path, list[Unconfirmed]]] = {}
@@ -999,13 +1041,20 @@ def _salvage(
                 workdir = work / name  # a folder per database: two can share a file name
                 beside, unread = _moved_sides(persona_dir, db)
                 if unread:
-                    detail = (  # wording: owner, end of build
-                        f"a -wal or -journal moved from beside this database is kept in {', '.join(unread)} and was not read "
-                        "with it, so what only it holds may be missing: the app reads one only where it can tell that it "
-                        "belongs to the file in place"
-                    )
+                    if len(unread) == 1:
+                        detail = (
+                            f"an unsaved-changes file that was moved away from beside this database is kept in {unread[0]} and "
+                            "was not read with it, so what only it holds may be missing. The app reads one only when it can "
+                            "tell that it belongs to the file now in place"
+                        )
+                    else:
+                        detail = (
+                            f"unsaved-changes files that were moved away from beside this database are kept in "
+                            f"{', '.join(unread)} and were not read with it, so what only they hold may be missing"
+                        )
                     _report(persona_dir, name, "kept_aside", detail)
-                temp, words = _read_member(persona_dir, name, workdir, stopped, beside, offered)
+                temp, words, added = _read_member(persona_dir, name, workdir, stopped, beside, offered)
+                paragraphs += added
                 if temp is not None:
                     found[name] = temp
                 elif name == PAIR_DATABASES[1] and (
@@ -1013,7 +1062,11 @@ def _salvage(
                 ):
                     # gone: with neither a change log nor a pair record nothing says that there ever were links (S120)
                     if logs or stat_path(persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME) is not None:
-                        words.insert(0, "The links between memories are gone and start anew.")  # wording: owner, end of build
+                        links_gone = True
+                        paragraphs.append(
+                            f"The links between memories (hebbian.db) are gone. {_links_backup(persona_dir)} If you say yes, "
+                            "they start anew."
+                        )
                 else:
                     lost.append(name)
                 said += words
@@ -1028,7 +1081,7 @@ def _salvage(
                     if not _about_the_data(exc):
                         raise
                     logger.warning("salvage: the rows that nothing confirms cannot be prepared (%s)", exc)
-                    detail = "the rows in it that nothing confirms could not be prepared to be asked about"  # wording: owner, end of build
+                    detail = "the entries the app is unsure of could not be prepared, so you are not asked about them"
                     _report(persona_dir, memories, "kept_aside", detail)
                 # a damaged file that counted only for its offered rows gives nothing when all of those are left out
                 if (
@@ -1041,7 +1094,7 @@ def _salvage(
                 unreadable += lost
                 of_the_unreadable += stopped
                 for name in lost:
-                    detail = "nothing can be read of it"  # wording: owner, end of build
+                    detail = "the database is damaged and there is nothing in it that can be put back"
                     # no throttle: the row above, of the missing copy, has this file's place, and no timer repeats this one
                     _report(persona_dir, name, "database_unfixable", detail)
                 continue
@@ -1049,15 +1102,22 @@ def _salvage(
                 keep_existing_links(*(found[name] for name in group))
                 check_database_file(found[PAIR_DATABASES[1]], caller="salvage")
             if more is not None and more.memories + more.links:
-                said.append(  # wording: owner, end of build
-                    f"After a yes you are asked about {more.memories + more.links} more rows that look like memories or links."
-                )
-                second = (*_second_question(found, more), found, more)
-            ready.append((group, found, said))
+                paragraphs.append(_after_a_yes(found, more))
+                second = (*_second_question(persona_dir, found, more), found, more)
+            ready.append((group, found, said, paragraphs))
         if not ready:
             return unreadable, of_the_unreadable
-        asked = [name for _, found, _ in ready for name in found]
-        words = _findings(persona_dir, ready, unreadable, unfinished, in_the_way)
+        asked = [name for _, found, _, _ in ready for name in found]
+        alone = (
+            links_gone
+            and len(ready) == 1
+            and not (unreadable or in_the_way)
+            and _passes_the_look(persona_dir / PAIR_DATABASES[0])
+        )
+        if alone:
+            words = _links_gone_alone(persona_dir, ready[0][1])
+        else:
+            words = _findings(persona_dir, ready, unreadable, unfinished, in_the_way)
         if _ask_to_salvage(persona_dir, asked, words, offer.sleep) is None:
             return None
         if second is not None:
@@ -1070,7 +1130,7 @@ def _salvage(
         # The kept files are dated from the swap, not from the start of a repair that may have waited for days: the 14 days
         # they are kept (spec 5.3) go by the folder's name.
         stamp = _filename_safe_timestamp(datetime.now(UTC))
-        for group, found, _ in ready:
+        for group, found, _, _ in ready:
             damage_note.set_begun(persona_dir, group)
             if group == list(PAIR_DATABASES):
                 offer.from_copy(found, stamp)
@@ -1129,23 +1189,77 @@ def _with_unconfirmed(
     return _WithOffered(made, added, links, confirmed)
 
 
-def _second_question(found: dict[str, Path], more: _WithOffered) -> tuple[str, bool]:
+def _number(count: int, one: str, many: str) -> str:
+    return f"{count} {one if count == 1 else many}"
+
+
+def _cut_links(found: dict[str, Path], more: _WithOffered) -> int:
+    """How many links go with the offered rows: what a yes puts in beyond the confirmed ones that a no puts in too."""
+    hebbian = PAIR_DATABASES[1]
+    return more.confirmed_links - (row_counts(found[hebbian]).get("hebbian_edges", 0) if hebbian in found else 0)
+
+
+def _after_a_yes(found: dict[str, Path], more: _WithOffered) -> str:
+    """What the first question says of the second one (B87Q)."""
+    total = more.memories + more.links
+    if total == 1:
+        said = "If you say yes, the app then asks about 1 more entry that looks like a memory or a link."
+    else:
+        said = f"If you say yes, the app then asks about {total} more entries that look like memories or links."
+    cut = _cut_links(found, more)
+    if cut:
+        those = "that entry" if total == 1 else "those entries"
+        links = "link between memories belongs" if cut == 1 else "links between memories belong"
+        said += f" {cut} more {links} to {those}."
+    return said
+
+
+def _second_question(persona_dir: Path, found: dict[str, Path], more: _WithOffered) -> tuple[str, bool]:
     """The words of the second question, and whether its no goes on: not when no memory would go in without the offered rows.
     ``found`` is what a no puts in place."""
-    memories, hebbian = PAIR_DATABASES
+    memories = PAIR_DATABASES[0]
     goes_on = bool(row_counts(found[memories])["memories"])
-    cut = more.confirmed_links - (row_counts(found[hebbian]).get("hebbian_edges", 0) if hebbian in found else 0)
-    no = (  # wording: owner, end of build
-        f"No leaves them out, with {cut} links that belong to them, and the repair goes on."
-        if goes_on
-        else "No changes nothing: the app stays stopped and this question stays here."
-    )
-    words = (  # wording: owner, end of build
-        f"{more.memories} rows in the damaged file look like memories, {more.links} like links. The app cannot confirm "
-        "them. Some may be ones that were forgotten or deleted on purpose, or old copies, and the app cannot tell them apart. "
-        f"Put them back? Yes puts them back. {no}"
+    cut = _cut_links(found, more)
+    held = []
+    if more.memories:
+        held.append(_number(more.memories, "entry that looks like a memory", "entries that look like memories"))
+    if more.links:
+        alone = _number(more.links, "entry that looks like a link between memories", "entries that look like links between memories")
+        together = f"{more.links} that look like links between memories"
+        held.append(together if more.memories and more.links > 1 else alone)
+    one = more.memories + more.links == 1
+    it, them = ("it", "it") if one else ("them", "them")
+    belong = ""
+    if cut:
+        belongs = f"1 link that belongs to {it}" if cut == 1 else f"{cut} links that belong to {them}"
+        belong = f", together with {belongs}"
+    if one:
+        unsure = (
+            "The app cannot be sure it is right. It may be one that was forgotten or deleted on purpose, or an old copy, "
+            "and the app cannot tell which. Put it back?"
+        )
+        yes, left = "If you say yes, it is put back", "If you say no, it is left out"
+    else:
+        unsure = (
+            "The app cannot be sure they are right. Some may be ones that were forgotten or deleted on purpose, or old "
+            "copies, and the app cannot tell which. Put them back?"
+        )
+        yes, left = "If you say yes, they are put back", "If you say no, they are left out"
+    if goes_on:
+        no = f"{left}{belong}, and the repair goes on."
+    else:
+        no = "If you say no, nothing is changed and the app stays stopped. This question stays here."
+    words = (
+        f"{kindled_name(persona_dir)}'s memories, or the links between them, are damaged. The damaged files hold "
+        f"{' and '.join(held)}. {unsure} {yes}{belong}. {no}"
     )
     return words, goes_on
+
+
+def _cannot_move_logs(folder: Path) -> PermissionError:
+    return PermissionError(
+        errno.EACCES, f"the change records in {folder} cannot be moved aside, because the app may not write there", str(folder)
+    )
 
 
 def _check_room(persona_dir: Path, databases: list[Path]) -> None:
@@ -1165,7 +1279,7 @@ def _check_room(persona_dir: Path, databases: list[Path]) -> None:
         sizes += [max(live, copy) for live, copy in zip(sizes[::2], sizes[1::2], strict=True)]
     free = shutil.disk_usage(persona_dir).free
     if free < sum(sizes) + (dev_constants.SALVAGE_FILES_AT_ONCE - 1) * max(sizes):
-        raise OSError(errno.ENOSPC, "not enough free space for the salvage", str(persona_dir))
+        raise OSError(errno.ENOSPC, "not enough free space for the recovery", str(persona_dir))
 
 
 def _read_member(
@@ -1175,8 +1289,9 @@ def _read_member(
     stopped: list[str],
     beside: Path | None,
     offered: dict[str, tuple[Path, list[Unconfirmed]]],
-) -> tuple[Path | None, list[str]]:
-    """What can be read of one database, as a temp file (None when nothing can), and the question's sentences about it.
+) -> tuple[Path | None, list[str], list[str]]:
+    """What can be read of one database, as a temp file (None when nothing can), and the question's sentences about it: what
+    was lost of the reading, and the added paragraphs about its copy.
     ``stopped`` gets one sentence for each reading in which SQLite's program did not finish (build answer B58), ``offered``
     the database's reading and its rows that can be offered, when there are any (B87Q); a memories database of which only
     those could be read gives way to its copy. Its
@@ -1191,9 +1306,13 @@ def _read_member(
     copy = database_copy_path(db)
     needs = "memories" if name == PAIR_DATABASES[0] else None
     temp, in_part, words = None, [], []
+    paragraphs: list[str] = []
+    state = database_file_state(db)
+    kept_in = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
+    kept_days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
     tally, of_copy_tally = RowTally.new(), RowTally.new()  # of the reading that is offered, and of the copy's
     rows: list[Unconfirmed] = []
-    if database_file_state(db) is DatabaseFile.PRESENT:
+    if state is DatabaseFile.PRESENT:
         make_dirs(workdir / "live")
         temp = _salvage_one(db, workdir / "live", name, needs, in_part, stopped, tally, beside, rows)
     if rows:
@@ -1202,29 +1321,49 @@ def _read_member(
         make_dirs(workdir / "copy")
         copy_in_part: list[str] = []
         of_copy = _salvage_one(
-            copy, workdir / "copy", f"the hourly copy of {name}", needs, copy_in_part, stopped, of_copy_tally
+            copy, workdir / "copy", name, needs, copy_in_part, stopped, of_copy_tally, of_copy=True
         )
-        made = _copy_time(persona_dir, name, of_copy)
+        made, by_record = _copy_time(persona_dir, name, of_copy)
         if rows and needs and of_copy is not None and not row_counts(temp).get(needs):
             temp = None  # nothing of it is confirmed: the copy is the base, and the rows are asked about beside it
         if temp is None and of_copy is not None:
             temp, in_part, tally = of_copy, copy_in_part, of_copy_tally
-            words.append(  # wording: owner, end of build
-                f"What is offered for {name} comes from the hourly copy and not from the damaged file: everything written "
-                f"after the copy is missing. The copy is {made}."
+            if stat_path(db) is None:
+                said = f"{name} is missing."
+            elif state is not DatabaseFile.PRESENT:
+                said = f"{db} is empty."
+            else:
+                said = f"The app cannot use anything from the damaged {name}."
+            if by_record:
+                offered_from = f"What is offered here comes from its hourly copy of {made}."
+                lacking = "Everything saved after that is missing."
+            else:
+                offered_from = f"What is offered here comes from its hourly copy. The date on that file is {made}."
+                lacking = "What was saved after the copy was made is missing."
+            paragraphs.append(
+                f"{said} {offered_from} The app cannot use that copy for a normal repair. {lacking} The copy is kept in "
+                f"{kept_in} for {kept_days} days."
             )
+            if name == PAIR_DATABASES[0]:
+                paragraphs.append("Memories that were forgotten or merged after that copy was made can come back.")
         else:
-            of_it = "nothing" if of_copy is None else _counted(name, of_copy)
-            words.append(  # wording: owner, end of build
-                f"There is also an hourly copy of {name}, {made}; {of_it} can be read of it. It is kept in "
-                f"{dev_constants.DAMAGED_FILES_DIRNAME}/ for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
+            if by_record:
+                there = f"There is also an hourly copy of {name} from {made}. The app cannot use it for a normal repair."
+            else:
+                there = (
+                    f"There is also an hourly copy of {name}. The app cannot use it for a normal repair. The date on that "
+                    f"file is {made}."
+                )
+            held = (
+                "How much can be read from it cannot be counted." if of_copy is None else _readable_from(name, of_copy)
             )
+            paragraphs.append(f"{there} {held} If you say yes, it is kept in {kept_in} for {kept_days} days.")
     if temp is not None and in_part:
-        words.append(f"{name} could not be read to the end, so some of it may be missing.")  # wording: owner, end of build
+        words.append(f"More may be missing from {name} than is counted here.")
     mended = mended_words(name, tally) if temp is not None else None
     if mended is not None:
-        words.append(mended)
-    return temp, words
+        words.insert(0, mended)
+    return temp, words, paragraphs
 
 
 def _salvage_one(
@@ -1237,69 +1376,133 @@ def _salvage_one(
     tally: RowTally,
     beside: Path | None = None,
     offer: list[Unconfirmed] | None = None,
+    *,
+    of_copy: bool = False,
 ) -> Path | None:
-    """`salvage_database`, with the sentence about a program that did not finish reading ``what``."""
+    """`salvage_database`, with the sentence about a program that did not finish reading the database ``what``, or with
+    ``of_copy`` its hourly copy."""
     why: list[str] = []
     temp = salvage_database(
         source, workdir, needs=needs, in_part=in_part, stopped=why, tally=tally, beside=beside, offer=offer
     )
-    stopped.extend(  # wording: owner, end of build
-        f"SQLite's recovery program did not finish reading {what} ({reason}), so the damaged file may hold more than was read."
-        for reason in why
-    )
+    if of_copy:
+        read, rest = f"the hourly copy of {what}", "The copy may hold more than could be read."
+    else:
+        read, rest = what, "The damaged file may hold more than could be read."
+    stopped.extend(f"The database recovery program did not finish on {read} ({reason}). {rest}" for reason in why)
     return temp
 
 
-def _copy_time(persona_dir: Path, name: str, of_copy: Path | None) -> str:
-    """When the copy of ``name`` was made: the pair record's time when its entry is this copy's by size and counter (read
-    from ``of_copy``, what was read of it), else the date the file itself carries, named as that (spec 8.3, 8.11)."""
+def _copy_time(persona_dir: Path, name: str, of_copy: Path | None) -> tuple[str, bool]:
+    """When the copy of ``name`` was made, as local time, and whether that is the pair record's time: its entry is this copy's
+    by size and counter (read from ``of_copy``, what was read of it). Else it is the date the file itself carries, which a
+    text names as that (spec 8.3, 8.11)."""
     copy = stat_path(database_copy_path(persona_dir / name))
     counter = None if of_copy is None else readable_counter(of_copy)
     if name in PAIR_DATABASES and counter is not None:
         path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
         entry = read_json(path, default=dict, recover=Recovery.HEAL, expect=dict, persona_dir=persona_dir).get(name)
         if isinstance(entry, dict) and (entry.get("size"), entry.get("counter")) == (copy.size, counter):
-            return f"from {local_display(str(entry.get('copied_at')))}"
+            return local_display(str(entry.get("copied_at"))), True
     own = iso_utc(datetime.fromtimestamp(copy.mtime_ns / 1e9, UTC))
-    return f"from {local_display(own)} by the file's own date"  # wording: owner, end of build
+    return local_display(own), False
+
+
+def _readable_from(name: str, temp: Path) -> str:
+    """How much can be read from an hourly copy that is not used."""
+    rows = row_counts(temp)
+    if name == PAIR_DATABASES[0]:
+        count = _number(rows.get("memories", 0), "memory", "memories")
+    elif name == PAIR_DATABASES[1]:
+        count = _number(rows.get("hebbian_edges", 0), "link", "links")
+    else:
+        count = _number(sum(rows.values()), "entry", "entries")
+    return f"{count} can be read from it."
 
 
 def _counted(name: str, temp: Path) -> str:
     """How much a reading holds, as the question says it: of the pair the memories and the links, else each table's rows."""
     rows = row_counts(temp)
     if name == PAIR_DATABASES[0]:
-        return f"{rows.get('memories', 0)} memories"  # wording: owner, end of build
+        return f"{rows.get('memories', 0)} memories"
     if name == PAIR_DATABASES[1]:
-        return f"{rows.get('hebbian_edges', 0)} links"  # wording: owner, end of build
-    return ", ".join(f"{table}: {count}" for table, count in rows.items()) or "no tables with rows"
+        return f"{rows.get('hebbian_edges', 0)} links between them"
+    return f"{name}: " + (", ".join(f"{table} {count}" for table, count in rows.items()) or "no tables with rows")
+
+
+def _links_backup(persona_dir: Path) -> str:
+    """What the question says of the copy of the links that are gone."""
+    hebbian = PAIR_DATABASES[1]
+    if stat_path(database_copy_path(persona_dir / hebbian)) is None:
+        return "There is no backup."
+    return f"Their last backup is from {_copy_time(persona_dir, hebbian, None)[0]}."
+
+
+def _links_gone_alone(persona_dir: Path, found: dict[str, Path]) -> str:
+    """The whole question when only the links between memories are gone and the memories are sound."""
+    memories = PAIR_DATABASES[0]
+    held = _number(row_counts(found[memories]).get("memories", 0), "memory", "memories")
+    return (
+        f"The links between memories (hebbian.db) are gone and there is no backup of them that the app can use for a normal "
+        f"repair. {_links_backup(persona_dir)} {kindled_name(persona_dir)}'s memories can still be read: {held}. Start again "
+        "with these memories and no links? If you say no, nothing is changed and the app stays stopped. This question stays "
+        "here."
+    )
 
 
 def _findings(
     persona_dir: Path,
-    ready: list[tuple[list[str], dict[str, Path], list[str]]],
+    ready: list[tuple[list[str], dict[str, Path], list[str], list[str]]],
     unreadable: list[str],
     unfinished: list[str],
     in_the_way: set[str],
 ) -> str:
     """The question's words: what can be read of each database, what cannot be fixed, and what a yes does."""
-    counts = [f"{name} ({_counted(name, temp)})" for _, found, _ in ready for name, temp in found.items()]
-    words = [  # wording: owner, end of build
-        "A database is damaged and there is no good copy of it. What can be read: " + "; ".join(counts) + ".",
-        *(sentence for _, _, said in ready for sentence in said),
-        *unfinished,
-        "SQLite says that recovered content will always be suspect: rows can be altered, deleted rows can come back and "
-        "the database's own rules can be broken.",
-    ]
+    noted = set(damage_note.noted_databases(persona_dir))
+    damaged_lines, absent, counts = [], False, []
+    for group, found, _, _ in ready:
+        for name in group:
+            db = persona_dir / name
+            if database_file_state(db) is not DatabaseFile.PRESENT:
+                absent = absent or name in found  # gone links have their own paragraph
+            elif name in noted and not _passes_the_look(db):
+                none = "" if stat_path(database_copy_path(db)) is not None else " There is no backup."
+                damaged_lines.append(f"Damaged file: {db}.{none}")
+        if group == list(PAIR_DATABASES):
+            pair = [_counted(name, found[name]) for name in group if name in found]
+            counts.append(" and ".join(pair))
+        else:
+            counts += [_counted(name, temp) for name, temp in found.items()]
+    readable = f"This can still be read: {'; '.join(counts)}."
+    lack = "that the app can use for a normal repair"
+    if absent:
+        words = [f"A database cannot be used and there is no backup of it {lack}. {readable}", *damaged_lines]
+    else:
+        words = [f"A database is damaged and there is no backup of it {lack}.", *damaged_lines, readable]
+    words += [sentence for _, _, said, _ in ready for sentence in said]
+    words += unfinished
+    words += [paragraph for _, _, _, paragraphs in ready for paragraph in paragraphs]
+    words.append(
+        "The makers of the database software (SQLite) say recovered data cannot be fully trusted. Entries may be changed or "
+        "no longer fit together. Deleted entries may come back."
+    )
     if unreadable:
         words.append(damage_note.unreadable_words(unreadable))
     if in_the_way:
         words.append(damage_note.folder_words(persona_dir, sorted(in_the_way)))
-    words.append(
-        "Until you say yes nothing is changed and the app stays stopped. A no changes nothing: the app stays stopped and "
-        "this question stays here. Put what can be read in place of the damaged database? The damaged one is kept for "
-        f"{dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days."
-    )
-    return " ".join(words)
+    if unreadable or in_the_way:
+        words.append(damage_note.help_words(bool(in_the_way)))
+        words.append("Even if you say yes, the app stays stopped until that is solved.")
+    if absent:
+        words.append("Use what can be read in its place? The rest will be missing.")
+    else:
+        words.append(
+            "Use what can be read in place of the damaged database? The rest will be missing. The damaged file is kept in "
+            f"{persona_dir / dev_constants.DAMAGED_FILES_DIRNAME} for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days and "
+            "then deleted."
+        )
+    words.append("If you say no, nothing is changed and the app stays stopped. This question stays here.")
+    return "\n".join(words)
 
 
 def _salvage_answers(persona_dir: Path) -> list[tuple[Path, str]]:
@@ -1329,7 +1532,7 @@ def _ask_to_salvage(
         answer = answers[-1][1] if answers else None  # the last press counts
         if answer == "yes" or (answer == "no" and no_goes_on):
             for name in names if answer == "yes" else ():
-                detail = "the user agreed to the salvage"  # wording: owner, end of build
+                detail = "you agreed to use what can be read in place of the damaged database"
                 _report(persona_dir, name, "salvage_agreed", detail)
             damage_note.set_state(persona_dir, "restoring")  # the answer is taken (spec 8.5)
             return answer
@@ -1361,7 +1564,7 @@ def _swap_salvaged(
             move_database_aside(db, persona_dir, replacement_follows=False, stamp=stamp)
             for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
                 if stat_path(db.with_name(db.name + suffix)) is not None:
-                    raise OSError(f"{db.name}{suffix} could not be moved aside")
+                    raise OSError(f"the file {db.name}{suffix} could not be moved out of the way")
     _swap(persona_dir, list(found), list(found.values()), stamp, aside)
     for copy in copies:  # before the record, which must not match a copy that stays
         delete_file(copy)
@@ -1374,6 +1577,14 @@ def _swap_salvaged(
         for db in databases:
             set_change_log_aside(db, persona_dir, stamp)
         fsync_dir(logs[0].parent)
+        # Accepted edge (#838, P4): a repair killed between the move and here writes no such row.
+        kept = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp
+        detail = (
+            f"the change log was set aside and is kept at {kept} until "
+            f"{until_words(f'{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}/x').removeprefix(' until ')}; the app did not use "
+            "it, so some of the newest memories or links may be only in it"
+        )
+        _report(persona_dir, PAIR_DATABASES[0], "kept_aside", detail)
     now = iso_utc(datetime.now(UTC))
     record = {name: record_entry(persona_dir / name, now) for name in found} if len(found) == len(group) else {}
     write_json(persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME, record)
@@ -1503,7 +1714,9 @@ def _restore(
     if lost is not None and not record:  # copies go back unreplayed only under a record that matches both (B93)
         for temp in temps:
             remove_database_files(temp)
-        raise _NoVerifiedCopyError(f"the record of the pair is lost and the change logs cannot be replayed: {lost}")
+        raise _NoVerifiedCopyError(
+            f"the record that pairs the two backups is lost, and the changes cannot be redone: {lost}"
+        )
     if offer is not None:
         aside = offer.aside
     aside = aside or _KeptAside()
@@ -1519,7 +1732,7 @@ def _restore(
                 remove_database_files(temp)
             raise _FolderInTheWayError(folder)
         if logs and not is_writable(logs[0].parent):  # found now, so that no attempt swaps and then cannot move them
-            raise PermissionError(errno.EACCES, "the change logs cannot be moved aside", str(logs[0].parent))
+            raise _cannot_move_logs(logs[0].parent)
     # The pair's copy time is the record's (spec 8.3); with a lost record, and for another database, the copy file's own time.
     times = {
         name: record.get(name, {}).get("copied_at")
@@ -1539,26 +1752,26 @@ def _restore(
     for name, db in zip(names, databases, strict=True):
         copied = times[name]
         usual: AnomalyAction = "database_restored" if lost is None else "restored_without_replay"
-        detail = f"restored from the copy of {copied}"  # wording: owner, end of build
+        detail = f"restored from the backup of {copied}"
         if name == older:
             where = damage_note.noted_field(persona_dir, "older_kept") or dev_constants.DAMAGED_FILES_DIRNAME
-            replayed = ", with the changes logged after it" if pair and lost is None else ""
-            detail = (  # wording: owner, end of build
+            replayed = ", with the changes recorded after it" if pair and lost is None else ""
+            detail = (
                 f"the database was older than the app's own records of it; the older file is kept at {where}; "
                 f"{detail}{replayed}"
             )
         if lost is not None:
-            detail += f"; the changes made after it could not be replayed: {lost}"  # wording: owner, end of build
+            detail += f"; the changes made after it could not be redone: {lost}"
         elif pair and name != older:  # the older row has said it
-            detail += "; the changes recorded after it were made again"  # wording: owner, end of build
+            detail += "; the changes recorded after it were made again"
         if found is not None:
             detail += _found_words(found)
         if not pair and action is None:  # one of the four without a change log
-            detail += "; what was written after that time is not in it"  # wording: owner, end of build
+            detail += "; what was written after that time is not in it"
             where_kept = aside.last.get(db)  # that of an earlier attempt, when this one kept nothing
             if where_kept is not None and stat_path(where_kept) is not None:
                 kept = where_kept.relative_to(persona_dir).as_posix()
-                detail += f"; the damaged file is kept at {kept}{until_words(kept)}"  # wording: owner, end of build
+                detail += f"; the damaged file is kept at {kept}{until_words(kept)}"
         _report(persona_dir, name, action or usual, detail)
         if name == older:
             _tell_of_older(persona_dir, name, where, copied, lost)  # before the logs go and before the note does
@@ -1600,12 +1813,12 @@ def _found_words(found: recovery.Found) -> str:
     if found.memories or found.links or not found.unsure:
         # SQLite drops a damaged ``-wal`` from the fault on without a word, so the numbers claim no more than what was read.
         # Accepted edge (P4, B77): a memory or link that stood only there, with no record, is lost.
-        words = (  # wording: owner, end of build
-            f"; only the replaced file holds {found.memories} memories and {found.links} links, "
-            "as far as that file could be read"
+        words = (
+            f"; only the replaced file holds {_number(found.memories, 'memory', 'memories')} and "
+            f"{_number(found.links, 'link', 'links')}, as far as that file could be read"
         )
     if found.unsure:
-        words += "; it cannot be told whether unrecorded changes are lost with it"  # wording: owner, end of build
+        words += "; it cannot be told whether changes that were never recorded are lost with the replaced file"
     return words
 
 
@@ -1627,7 +1840,7 @@ def _swap(
     for temp in temps:  # after the last thing that writes them: a replay, a check's mend or the salvage
         for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES[:2]:  # the journal and the -wal hold what the rename would lose
             if stat_path(temp.with_name(temp.name + suffix)) is not None:
-                raise OSError(f"{temp.name}{suffix} was left beside the new file")
+                raise OSError(f"a file was left beside the new file: {temp.name}{suffix}")
     again = aside.already(databases)
     if not again:
         aside.folders.add(f"{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}")
@@ -1649,14 +1862,14 @@ def _swap(
                 on_kept=None if live is None or held else partial(aside.kept, db, live.key),
             )
             if live is not None and not held and kept is None:
-                raise OSError(f"the damaged {db.name} could not be kept aside")
+                raise OSError(f"a copy of the damaged file {db.name} could not be kept")
         where = aside.last.get(db)
         if name == older and where is not None:
             damage_note.set_older_kept(persona_dir, where.relative_to(persona_dir).as_posix())
         for suffix in dev_constants.DATABASE_SIDECAR_SUFFIXES:
             # a sidecar of the damaged file must not meet the new one
             if stat_path(db.with_name(db.name + suffix)) is not None:
-                raise OSError(f"{db.name}{suffix} could not be moved aside")
+                raise OSError(f"the file {db.name}{suffix} could not be moved out of the way")
     for db, temp in zip(databases, temps, strict=True):  # memories first, then hebbian
         key = stat_path(temp).key
         replace_file(temp, db)  # atomic-write: ok -- publishes a checked database over the damaged one by rename
@@ -1672,14 +1885,24 @@ def _tell_of_older(persona_dir: Path, name: str, where: str, copied: str, lost: 
     notice names the folder of the kept files and no day."""
     try:
         until = until_words(where)
-        put_back = (  # wording: owner, end of build
-            "with the changes logged after it" if lost is None else "and the changes made after it could not be put back"
-        )
-        why = (  # wording: owner, end of build
-            f"this file was older than the app's own records of it. The copy made at {local_display(copied)} was put in its "
-            f"place, {put_back}. The older file is kept at {persona_dir / where}{until}. If you put it there on purpose and "
-            "want to go back: quit the app, then put a whole older copy of this kindled's folder into an empty one. The single "
-            "file put back by itself would be replaced again."
+        put_back = f"The app replaced it with the hourly copy of {local_display(copied)}"
+        if lost is None:
+            put_back += " and redid the changes saved since then."
+        else:
+            put_back += ". The changes made after that time could not be redone."
+        if until:
+            kept = f"The older file is kept at {persona_dir / where}{until}, then deleted."
+        else:
+            days = dev_constants.DAMAGED_FILES_MAX_AGE_DAYS
+            kept = f"The older file is kept at {persona_dir / where} for {days} days and then deleted."
+        kindled = kindled_name(persona_dir)
+        why = (
+            f"{persona_dir / name}: This file was older than the app's own records of it. {put_back} {kept}\n"
+            f"If you put the older file there on purpose and want to go back, quit the app and stop {kindled}'s background "
+            f"service (in a terminal: nell supervisor stop --persona {persona_dir.name}). Then move this kindled's folder, "
+            f"{persona_dir}, somewhere safe. Make an empty folder with the same name in the same place. Copy everything that "
+            "is inside a complete older copy of the folder into it. Then start the app. If you put back only the single file, "
+            "the app will replace it again, and may then ask whether to add its memories."
         )
         found_at = damage_note.noted_field(persona_dir, "found_at")
         question_notice.add_info(persona_dir, name, why, repaired=True, found_at=found_at)
@@ -1708,7 +1931,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
     copies = [database_copy_path(db) for db in databases]
     found = [stat_path(copy) for copy in copies]
     if any(one is None for one in found):
-        raise _NoVerifiedCopyError("a copy is missing")
+        raise _NoVerifiedCopyError("a backup is missing")
     record: dict = {}
     if [db.name for db in databases] == list(PAIR_DATABASES):
         path = persona_dir / dev_constants.DB_PAIR_RECORD_FILENAME
@@ -1716,7 +1939,7 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
         for db, one in zip(databases, found, strict=True) if record else ():
             entry = record.get(db.name)
             if not isinstance(entry, dict) or entry.get("size") != one.size:
-                raise _NoVerifiedCopyError("the record of the pair does not match the copies")
+                raise _NoVerifiedCopyError("the two memory backups do not belong together")
     temps = [_temp(db) for db in databases]
     reusable = sum(left.size for temp in temps if (left := stat_path(temp)) is not None)
     if shutil.disk_usage(persona_dir).free + reusable < sum(one.size for one in found):
@@ -1731,21 +1954,21 @@ def _verified_temps(persona_dir: Path, databases: list[Path]) -> tuple[list[Path
                 copy_database(source, fresh)
             replace_file(fresh, temp)  # atomic-write: ok -- over a temp that is there, so that it is never absent in between
             if record and stored_counter(temp) != record[db.name].get("counter"):
-                raise _NoVerifiedCopyError("the record of the pair does not match the copies")
+                raise _NoVerifiedCopyError("the two memory backups do not belong together")
             check_database_file(temp, caller="repair", mends=db)
             if not copy_holds_its_table(temp, db.name):
-                raise _NoVerifiedCopyError(f"the copy of {db.name} does not hold its table")
+                raise _NoVerifiedCopyError(f"the backup of {db.name} does not hold its table")
         except UnicodeDecodeError as exc:  # from reading the counter: SQLite's error text quotes a damaged file's bytes
-            raise _NoVerifiedCopyError(f"the copy of {db.name} is damaged") from exc
+            raise _NoVerifiedCopyError(f"the backup of {db.name} is damaged") from exc
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):
                 raise
-            raise _NoVerifiedCopyError(f"the copy of {db.name} is damaged") from exc
+            raise _NoVerifiedCopyError(f"the backup of {db.name} is damaged") from exc
         except sqlite3.DatabaseError as exc:  # from the copy or from reading the counter
             code = getattr(exc, "sqlite_errorcode", None)
             if code is None or code & 0xFF not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
                 raise
-            raise _NoVerifiedCopyError(f"the copy of {db.name} cannot be read as a database") from exc
+            raise _NoVerifiedCopyError(f"the backup of {db.name} cannot be read as a database") from exc
     return temps, record
 
 
@@ -1771,7 +1994,7 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
     except integrity_retry.DATABASE_FAULTS as exc:  # json-io: ok -- #838 spec 8.7: the layout step, a row or a commit; as above
         if is_not_the_files_fault(exc):
             raise
-        return f"the change log cannot be applied: {exc}"
+        return f"the record of changes cannot be applied: {exc}"
     finally:
         for conn in opened:
             conn.close()  # which rolls back what was not committed
@@ -1781,7 +2004,7 @@ def _replay(databases: list[Path], temps: list[Path]) -> str | None:
         except BrainIntegrityError as exc:
             if not integrity_retry.is_damage(exc):
                 raise
-            return f"{temp.name} failed its check after the replay"
+            return f"{db.name} failed its check after the changes were applied"
     return None
 
 
@@ -1856,12 +2079,12 @@ def _put_back(persona_dir: Path, name: str) -> None:
         move_database_aside(db, persona_dir, replacement_follows=False, stamp=stamp)
         for suffix in ("", *dev_constants.DATABASE_SIDECAR_SUFFIXES):
             if stat_path(db.with_name(db.name + suffix)) is not None:
-                raise OSError(f"{db.name}{suffix} could not be moved aside") from exc
+                raise OSError(f"the file {db.name}{suffix} could not be moved out of the way") from exc
         copy = database_copy_path(db)
         if stat_path(copy) is not None:  # beside the database, so the mover's decision above holds for it too
             move_aside(copy, persona_dir, stamp)  # left in place, it would make the empty path read as damage
         remove_database_files(_temp(db))
-        detail = f"there is no verified copy ({exc}); an empty database is made at the next open"  # wording: owner, end of build
+        detail = f"there is no good backup ({exc}), so an empty one is made the next time it is used"
         _report(persona_dir, name, "rebuildable_rebuilt", detail)
 
 
@@ -1888,7 +2111,7 @@ def _start_the_app(persona_dir: Path, sleep: Callable[[float], None]) -> None:
         if running or _note_there(persona_dir, if_unseen=False):
             return  # someone else started it, or damage was found again and another repair has it
         if code is not None:  # a row of the start, not of a database
-            failed = RuntimeError(f"the start of the app after the repair ended with {code}")
+            failed = RuntimeError(f"after the repair, the start of the app ended with {code}")
             report_io_fault(persona_dir, persona_dir / daemon.LOCKFILE, failed)
         sleep(_delay(failures))
         failures += 1

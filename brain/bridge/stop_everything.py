@@ -102,7 +102,7 @@ def stop_for_damage(persona_dir: Path, databases: list[str], finder: str, *, old
                     action="app_stopped",
                     quarantine_path=None,
                     likely_cause="unknown",
-                    detail="the database is damaged: the app is stopped until it is repaired",  # wording: owner, end of build
+                    detail="the database cannot be used: the app is stopped until it is repaired",
                 ),
             )
     if _stop_is_off(persona_dir):
