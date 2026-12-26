@@ -1,4 +1,5 @@
-; setup.exe: ask, then stop a running brain before any file is copied (#967).
+; setup.exe: ask, then stop a running brain and clear its old Python folder, before any file is
+; copied (#967).
 ;
 ; The brain runs from $INSTDIR\python-runtime, and Windows locks running files, so copying would
 ; stop at an error box. Since 0.0.43 the app stops the brain before it starts this installer. An
@@ -32,5 +33,9 @@
         Quit
       ${EndIf}
     ${EndIf}
+    ; setup.exe only copies over what is there. Files the new version no longer has would stay, the
+    ; old version's package record among them, and the brain would go by the old version. Nothing of
+    ; the user is in this folder: personas and brain updates are under KINDLED_HOME.
+    RMDir /r "$INSTDIR\python-runtime"
   ${EndIf}
 !macroend

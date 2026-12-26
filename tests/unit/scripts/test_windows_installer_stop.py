@@ -38,6 +38,15 @@ def test_it_asks_before_it_stops_and_no_is_the_silent_answer():
     assert "/SD IDNO" in text[ask : ask + 80]
 
 
+def test_the_old_python_folder_is_cleared_after_the_brain_has_stopped():
+    # setup.exe only copies over it. The old version's package record stayed beside the new one,
+    # and an updated brain said it was 0.0.42.
+    lines = [line.strip() for line in HOOKS.read_text(encoding="utf-8").splitlines()]
+    cleared = [i for i, line in enumerate(lines) if line.startswith("RMDir")]
+    assert [lines[i] for i in cleared] == ['RMDir /r "$INSTDIR\\python-runtime"']
+    assert cleared[0] > max(i for i, line in enumerate(lines) if line == "Quit")
+
+
 def _powershell(runtime: Path, *args: str) -> int:
     return subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
