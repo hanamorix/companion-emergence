@@ -368,8 +368,9 @@ def get_residue_context(state: DaemonState, *, now: datetime | None = None) -> s
             continue
         try:
             hours_ago = (now - entry.timestamp).total_seconds() / 3600.0
-            if hours_ago > _RESIDUE_WINDOW_HOURS:
+            if abs(hours_ago) > _RESIDUE_WINDOW_HOURS:  # that far ahead is from a clock that ran ahead: not recent either (#1025)
                 continue
+            hours_ago = max(0.0, hours_ago)
             label = key.replace("last_", "").replace("_", " ")
             summary = _truncate_at_sentence(entry.summary, _CONTEXT_SUMMARY_CHARS)
             lines.append(f'Previous {label} ({hours_ago:.0f}h ago): "{summary}"')

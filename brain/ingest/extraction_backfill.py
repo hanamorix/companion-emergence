@@ -414,7 +414,8 @@ def _newest_user_ts(persona_dir: Path) -> datetime | None:
 
     ``buffer.last_user_turn_ts`` answers the same question (the later of the active files and the archive) by different
     code, so this is a duplicate implementation, left as it is (tracked on #465). The two differ only when a file's rows
-    are out of time order: this takes the largest user ``ts`` of every row, that takes each file's last user row.
+    are out of time order: this takes the largest user ``ts`` of every row, that takes each file's last user row; and when
+    the clock ran ahead: that leaves such a row out (#1025), here the caller's "no later than now" covers it.
     """
     newest = None
     for sid in _session_ids(persona_dir):

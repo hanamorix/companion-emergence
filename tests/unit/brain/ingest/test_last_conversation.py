@@ -37,6 +37,19 @@ def test_an_archived_conversation_with_what_is_left_of_it(tmp_path: Path) -> Non
     assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["one", "two", "three", "four", "five"]
 
 
+def test_an_archived_conversation_that_goes_on_under_a_wrong_clock(tmp_path: Path) -> None:
+    """Its last real message counts, although one from the future comes after it (#1025); with none, the latest from the future,
+    also when the file was archived under the right clock again, or a second wrong clock was less far ahead."""
+    folder = tmp_path / "archived_conversations"
+    folder.mkdir()
+    ahead = [{"speaker": "user", "text": year, "ts": f"{year}-01-01T00:00:00+00:00"} for year in ("2101", "2100")]
+    write_jsonl(folder / "s.jsonl", ahead)
+    assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["2101", "2100"]
+    write_jsonl(folder / "s.jsonl", [_row("user", "real", 1), *ahead])
+    write_jsonl(folder / "other.jsonl", [_row("user", "older", 0)])
+    assert [r["text"] for r in buffer.last_conversation_turns(tmp_path)] == ["real", "2101", "2100"]
+
+
 def test_only_usable_messages(tmp_path: Path) -> None:
     """No summary or image row, and none whose speaker or text is damaged."""
     _active(

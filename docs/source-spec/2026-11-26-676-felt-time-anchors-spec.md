@@ -33,7 +33,7 @@ A new dream's memory is still in the pending queue when felt time first sees the
 
 ### Time order [D10, D12]
 
-Every timestamp is parsed to an aware UTC `datetime` before it is compared or sorted. The one exception is arc events, which are folded and kept in write order, their position in `arcs.log.jsonl` [D18, D27]. Dream and growth rows end in `Z`; soul rows and the tick end in `+00:00`; parsing makes them comparable. A row whose time does not parse, or parses with no timezone, is skipped like a corrupt row. A stored `Anchor.ts` keeps the row's original text [D10].
+Every timestamp is parsed to an aware UTC `datetime` before it is compared or sorted. The one exception is arc events, which are folded and kept in write order, their position in `arcs.log.jsonl` [D18, D27]. Dream and growth rows end in `Z`; soul rows and the tick end in `+00:00`; parsing makes them comparable. A row whose time does not parse, or parses with no timezone, is skipped like a corrupt row. A stored `Anchor.ts` keeps the row's original text [D10]. Amended 2026-12-26 (#1025): a time more than 48 hours after now was saved while the computer's clock ran ahead. Such a row, or a stored anchor with such a time, is never the newest and is not shown; the next tick goes back to the newest real one.
 
 A row restarts the stretch only when its parsed time is strictly after the last tick's parsed time [D12]; which row is each type's anchor is decided separately, by D7. "Newest of each type" is decided by parsed time for dream, growth and soul [D10]; the arc anchor is the last arc event written [D18, D27].
 
