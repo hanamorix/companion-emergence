@@ -138,9 +138,9 @@ class HebbianMatrix:
         change-log row is missing: their file is written before the log (#838 spec
         8.4, build answer B64). So after a commit that SQLite refused, with no
         transaction open any more and the counter higher than when this write
-        began, the write is done, with a line in the log. Raised instead, the
-        heartbeat would not save its time and each tick would take the whole span
-        off again for as long as the log cannot be written.
+        began, the write is done, with a line in the log. Raised instead, each
+        heartbeat tick would end here, before the rest of its work, for as long
+        as the log cannot be written.
 
         Accepted edges [B64]: another writer that gets in between the refusal and
         the look at the counter can make one span of the decay, one strengthening
@@ -256,9 +256,9 @@ class HebbianMatrix:
         One statement in one transaction, and one row in the change log for all
         of it (``decay_links``; #838 spec 8.4, build answer B64).
 
-        Accepted edge [B57]: a tick that ends after the decay and before its
-        time is saved lets the next tick take that span off again, and so at
-        each tick for as long as the time cannot be saved.
+        The heartbeat saves the time it has faded up to before it calls this
+        (#960): a call that fails leaves its span out, and a tick that ends
+        after it does not take the span again.
         """
         with self._write():
             decay_links(self._conn, rate)

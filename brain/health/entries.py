@@ -94,7 +94,8 @@ class Members:
 class Parts:
     """An object with named parts: the top level of a file, or an object inside it. Part names are unique across the file.
     ``unset`` names a part of the top level written as null by a repair (the arcs' "last pass": null forces the replay of the
-    log until a pass has saved again, also after a crash between the repair and that save)."""
+    log until a pass has saved again, also after a crash between the repair and that save; the heartbeat's faded-up-to time:
+    null reads as now, so a backup's older time is not used again)."""
 
     parts: Mapping[str, Value | Items | Members | Parts]
     always: bool = True
@@ -1219,10 +1220,12 @@ def repair(live: bytes | None, backups: Mapping[int, bytes], shape: Shape | Bloc
         if partial_groups:
             merged.entries.append((Entry(at, name, part.salvage(partial_groups)), number))
     data = merger.build(shape, (), merged.entries, merged.unknown, merged.read, number)
-    if isinstance(shape, Parts) and shape.unset is not None:
-        data[shape.unset] = None
+    unset = shape.unset if isinstance(shape, Parts) else None
+    if unset is not None:
+        data[unset] = None
+    # nothing of the live file reads (``number``): all of it comes from that backup and the ones behind it
+    put_back = [(_label(e.path, e.name), n) for e, n in merged.entries] if number else merged.put_back
+    put_back = [(label, n) for label, n in put_back if label != unset]  # written as null, so not put back
     if not number:
-        return Repair(data, merged.put_back, merged.left_out, merged.maybe, merged.newest, merger.consulted)
-    # nothing of the live file reads: all of it comes from that backup and the ones behind it
-    put_back = [(_label(e.path, e.name), n) for e, n in merged.entries]
+        return Repair(data, put_back, merged.left_out, merged.maybe, merged.newest, merger.consulted)
     return Repair(data, put_back, merged.left_out, True, number, merger.consulted)
