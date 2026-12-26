@@ -895,10 +895,57 @@ def test_an_undo_whose_save_fails_returns_an_error_instead_of_raising(tmp_path: 
     _after_the_state_change(monkeypatch, both)
     result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
 
-    assert result == {"error": f"{_CHANGE_STEM}: something could not be read or saved."}
+    assert result == {
+        "error": f"{_CHANGE_STEM}: something could not be read or saved. "
+        "The gap itself could not be reopened, so it still counts as acknowledged."  # the owner's yes on the wording: #956
+    }
     gap = load_or_recover(tmp_path)[0].current_gap
-    assert gap is not None and gap.status == "acknowledged"  # the undo could not be saved
+    assert gap is not None and gap.status == "acknowledged"  # as the text says
     assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_an_undo_that_cannot_read_the_gap_says_it_is_still_acknowledged(tmp_path: Path, monkeypatch) -> None:
+    """An unreadable state file loads as empty, which must not read as "somebody else changed the gap" (#956)."""
+    from brain.health import json_io
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    read_bytes = json_io.read_bytes_stat
+
+    def unreadable(path: Path, *args, **kwargs):
+        if path.name.startswith("self_model_state.json"):
+            raise OSError(5, "Input/output error")
+        return read_bytes(path, *args, **kwargs)
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        monkeypatch.setattr(json_io, "read_bytes_stat", unreadable)
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert result == {
+        "error": f"{_CHANGE_STEM}: something could not be read or saved. "
+        "The gap itself could not be reopened, so it still counts as acknowledged."
+    }
+
+
+@pytest.mark.no_base_failure(reason="main never says the sentence; guards the first version of #985, which said it here too")
+@pytest.mark.parametrize("status", ["acknowledged", "dismissed"])
+def test_a_gap_that_was_not_open_is_not_called_reopened(tmp_path: Path, monkeypatch, status: str) -> None:
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0}, status=status)
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        monkeypatch.setattr("brain.self_model.reconcile.save", full_disk)
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+    assert result == {"error": f"{_CHANGE_STEM}: something could not be read or saved."}
 
 
 def test_a_channel_gone_before_the_fold_with_no_current_gap_is_an_error_too(tmp_path: Path, monkeypatch) -> None:
