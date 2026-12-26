@@ -675,6 +675,7 @@ def test_search_paragraphs_alone_writes_nothing(
     assert not (tmp_path / _LOG).exists()
 
 
+@pytest.mark.reads_source(reason="walks the AST of all of brain/ for the emission helper's callers")
 def test_the_emission_helper_is_called_only_from_the_three_call_sites() -> None:
     """The three sites (plan 1.2-1.3) and nowhere else in `brain/`."""
     callers: set[str] = set()

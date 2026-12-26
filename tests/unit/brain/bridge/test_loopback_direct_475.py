@@ -321,6 +321,7 @@ def _brain_violations() -> list[str]:
     return found
 
 
+@pytest.mark.reads_source(reason="walks the AST of all of brain/ for loopback calls that use the proxy settings")
 def test_no_brain_code_reaches_the_bridge_through_the_environments_proxy_settings():
     assert _brain_violations() == []
 

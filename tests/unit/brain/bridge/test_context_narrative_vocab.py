@@ -58,6 +58,7 @@ def _old_wording_hits(bound: list[str], docs: list[str]) -> list[str]:
 
 
 @pytest.mark.slow(reason='1.2 s of CPU in its call phase on a 4-core dev VM, 1.3 s wall (serial run for #540, J12)')
+@pytest.mark.reads_source(reason="walks the AST of all of brain/ for the prompt formatter's call sites")
 def test_c6_two_call_sites_of_the_print_prompt_formatter_both_pass_user_name() -> None:
     tree = ast.parse((_BRAIN / "bridge" / "provider.py").read_text(encoding="utf-8"))
     calls = [
