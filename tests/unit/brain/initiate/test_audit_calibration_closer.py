@@ -5,6 +5,7 @@ Every row here is written by the real review tick; before #979 the closer looked
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -13,12 +14,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from brain.health.json_io import JsonFileError
 from brain.initiate.adaptive import (
     CalibrationRow,
     build_calibration_block,
     read_recent_calibration_rows,
 )
 from brain.initiate.audit import (
+    append_d_call_row,
     read_recent_audit,
     read_recent_d_calls,
     run_calibration_closer_tick,
@@ -39,9 +42,9 @@ def tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tick:
     def run(*decisions: tuple[int, str], at: datetime = _NOW, decision: str = "send_quiet", raw: str | None = None) -> None:
         items = [{"candidate_index": i, "decision": d, "reason": "because", "confidence": "high"} for i, d in decisions]
         reply = raw if raw is not None else json.dumps({"decisions": items, "tick_note": None})
-        gate = SimpleNamespace(generate=lambda *_a, **_k: reply)
+        gate = SimpleNamespace(generate=lambda *_a, **_k: run.calls.append("gate") or reply)
         monkeypatch.setattr("brain.bridge.model_tier.build_tier_provider", lambda *_a, **_k: gate)
-        monkeypatch.setattr("brain.initiate.review.compose_subject", lambda *_a, **_k: "subject")
+        monkeypatch.setattr("brain.initiate.review.compose_subject", lambda *_a, **_k: run.calls.append("compose") or "subject")
         monkeypatch.setattr("brain.initiate.review.compose_tone", lambda *_a, **_k: "hello")
         monkeypatch.setattr(
             "brain.initiate.review.compose_decision", lambda *_a, **_k: SimpleNamespace(decision=decision, reasoning="r")
@@ -49,6 +52,7 @@ def tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tick:
         monkeypatch.setattr("brain.initiate.review.check_send_allowed", lambda *_a, **_k: (True, None))
         run_initiate_review_tick(tmp_path, provider=gate, voice_template="", now=at)
 
+    run.calls = []  # what was asked of the models
     return run
 
 
@@ -235,3 +239,25 @@ def test_a_track_record_that_cannot_be_kept_stops_no_message(
     tick((1, "promote"))
     assert read_candidates(tmp_path) == []
     assert "track record" in caplog.text
+
+
+@pytest.mark.parametrize(("breaks", "calls"), [("before", []), ("during the gate's answer", ["gate"])])
+def test_a_message_log_that_cannot_be_read_costs_her_no_impulse(
+    tmp_path: Path, tick: Tick, monkeypatch: pytest.MonkeyPatch, breaks: str, calls: list[str]
+) -> None:
+    """What she sent before decides on what she sends now, so without it nothing is written and nothing is asked again."""
+    log = tmp_path / "initiate_audit.jsonl"
+    if breaks == "before":
+        log.mkdir()
+    else:
+        monkeypatch.setattr("brain.initiate.review.append_d_call_row", lambda *_a, **_k: log.mkdir())
+    candidate = _emit(tmp_path, "d1")
+    with contextlib.suppress(JsonFileError):  # the central pass logs it and runs the job again
+        tick((1, "promote"))
+    assert [c.candidate_id for c in read_candidates(tmp_path)] == [candidate]
+    assert tick.calls == calls
+    log.rmdir()
+    monkeypatch.setattr("brain.initiate.review.append_d_call_row", append_d_call_row)
+    tick((1, "promote"))
+    assert read_candidates(tmp_path) == []
+    assert [r.decision for r in read_recent_audit(tmp_path, window_hours=24, now=_NOW)] == ["send_quiet"]

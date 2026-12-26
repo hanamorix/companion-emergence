@@ -124,6 +124,8 @@ def _process_one_candidate(
       cost-cap gate (the daily reflection tick is the rate limiter).
     """
     audit_id = make_audit_id(now)
+    # Read before the first model call and outside the `try`: an unreadable log raises here, so the candidate stays queued.
+    send_history = [] if candidate.kind == "voice_edit_proposal" else _build_send_history(persona_dir, now)
     try:
         if candidate.kind == "voice_edit_proposal":
             proposal = candidate.proposal or {}
@@ -219,7 +221,7 @@ def _process_one_candidate(
             decision_result = compose_decision(
                 provider,
                 rendered_message=tone_rendered,
-                recent_send_history=_build_send_history(persona_dir, now),
+                recent_send_history=send_history,
                 current_local_time=now,
                 voice_edit_acceptance_rate=None,
                 companion_name=companion_name,
@@ -406,6 +408,7 @@ def run_initiate_review_tick(
 
     if not candidates:
         return
+    _build_send_history(persona_dir, now)  # an unreadable log ends the tick here, before the gate's calls are paid for
 
     # --- D-reflection gate ---------------------------------------------------
     from brain.initiate.ambient import build_outbound_recall_block
