@@ -76,7 +76,8 @@ def should_reflect(signal, persona_dir: Path, *, kind: str, now: datetime | None
         last_iso = state.get(kind, {}).get("last_reflection_ts")
         if last_iso is not None:
             elapsed = (now - datetime.fromisoformat(last_iso)).total_seconds()
-        if elapsed is None or elapsed >= _MIN_SECONDS_BETWEEN:
+        # abs: a time that far ahead was written while the clock ran ahead, and holds nothing back (#1002)
+        if elapsed is None or abs(elapsed) >= _MIN_SECONDS_BETWEEN:
             state.setdefault(kind, {})["last_reflection_ts"] = now.isoformat()
             _atomic_write(persona_dir, state)
             return True

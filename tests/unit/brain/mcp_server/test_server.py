@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -59,7 +60,7 @@ def test_run_server_opens_and_closes_stores(tmp_path: Path) -> None:
 
     with (
         patch("brain.mcp_server.register_tools", side_effect=_capture_register),
-        patch("brain.mcp_server.stdio_server", lambda: _FakeStdio()),
+        patch("brain.mcp_server.stdio_server", lambda **_: _FakeStdio()),
         patch("mcp.server.Server.run", _fake_run),
     ):
         run_server(persona)
@@ -105,7 +106,7 @@ def test_run_server_loads_the_persona_vocabulary_before_serving_tools(tmp_path: 
     try:
         with (
             patch("brain.mcp_server.register_tools", side_effect=_capture_register),
-            patch("brain.mcp_server.stdio_server", lambda: _FakeStdio()),
+            patch("brain.mcp_server.stdio_server", lambda **_: _FakeStdio()),
             patch("mcp.server.Server.run", _fake_run),
         ):
             run_server(persona)
@@ -134,7 +135,7 @@ def test_run_server_repairs_a_corrupt_vocabulary_file_through_the_accessor(tmp_p
 
     with (
         patch("brain.mcp_server.register_tools"),
-        patch("brain.mcp_server.stdio_server", lambda: _FakeStdio()),
+        patch("brain.mcp_server.stdio_server", lambda **_: _FakeStdio()),
         patch("mcp.server.Server.run", _fake_run),
     ):
         run_server(persona)
@@ -161,7 +162,7 @@ def test_run_server_still_serves_tools_when_the_vocabulary_load_fails(tmp_path: 
     with (
         patch("brain.emotion.persona_loader.load_persona_vocabulary", side_effect=OSError("unreadable")),
         patch("brain.mcp_server.register_tools", side_effect=lambda *a, **k: served.append(True)),
-        patch("brain.mcp_server.stdio_server", lambda: _FakeStdio()),
+        patch("brain.mcp_server.stdio_server", lambda **_: _FakeStdio()),
         patch("mcp.server.Server.run", _fake_run),
     ):
         run_server(persona)
@@ -206,3 +207,63 @@ def test_main_entry_missing_flag_exits_nonzero() -> None:
     )
     assert proc.returncode != 0
     assert "--persona-dir" in proc.stderr
+
+
+def test_a_tool_call_with_half_an_emoji_is_answered_and_arrives_readable(tmp_path: Path, monkeypatch) -> None:
+    """#1016: the library drops a message whose text holds half an emoji, so the call was never answered."""
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from brain.mcp_server import run_server
+
+    seen: list[str] = []
+
+    def _echo_tool(server, **_kwargs):
+        @server.call_tool(validate_input=False)
+        async def _call(_name: str, arguments: dict):
+            seen.append(arguments["content"])
+            return []
+
+    texts = ["the harbour \ud83d at dusk", "a whole one \U0001f30a", "typed out: \\ud83d", "plain"]
+    client = {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+    messages = [
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": client},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        *(
+            {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "add_memory", "arguments": {"content": text}}}
+            for i, text in enumerate(texts, start=1)
+        ),
+    ]
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    with (
+        open(stdin_read, "rb") as server_in, open(stdin_write, "wb") as client_out,
+        open(stdout_read, "rb") as client_in, open(stdout_write, "wb") as server_out,
+    ):
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=server_in))
+        monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=server_out))
+        monkeypatch.setattr("brain.mcp_server.register_tools", _echo_tool)
+        persona = _seed_persona(tmp_path)
+
+        def _serve() -> None:
+            try:
+                run_server(persona)
+            finally:
+                server_out.close()  # a server that dies ends the reading below instead of leaving it waiting
+
+        server = threading.Thread(target=_serve)
+        server.start()
+        client_out.write(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
+        client_out.flush()
+        waiting = set(range(len(texts) + 1))
+        while waiting:
+            line = client_in.readline()
+            answer = json.loads(line) if line else {"method": "the server is gone"}
+            if "method" in answer:  # the library's notice of a message it dropped: that call gets no answer
+                break
+            waiting.discard(answer["id"])
+        client_out.close()
+        server.join(10)
+    assert waiting == set(), f"no answer to {waiting}"
+    assert sorted(seen) == sorted(["the harbour ? at dusk", *texts[1:]])

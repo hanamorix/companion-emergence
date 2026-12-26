@@ -651,7 +651,7 @@ def _extract_session_snapshot_locked(
         if first_failure_dt.tzinfo is None:
             first_failure_dt = first_failure_dt.replace(tzinfo=UTC)
         elapsed_min = (datetime.now(UTC) - first_failure_dt).total_seconds() / 60.0
-        if elapsed_min < _BACKOFF_WINDOW_MINUTES:
+        if abs(elapsed_min) < _BACKOFF_WINDOW_MINUTES:  # a whole window ahead: the clock ran ahead then (#1007)
             logger.info(
                 "conversation_snapshot_backoff session=%s failures=%d elapsed_min=%.2f",
                 session_id,
