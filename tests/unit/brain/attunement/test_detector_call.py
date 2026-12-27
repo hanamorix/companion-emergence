@@ -260,19 +260,21 @@ _GOOD = {"category": "tone", "canonical_key": "k", "description": "d", "evidence
     [
         pytest.param({"pattern_candidates": None}, "warm", [], ["p1"], id="candidates-null"),
         pytest.param(
-            {"pattern_candidates": ["x", {**_GOOD, "canonical_key": "gone", "evidence": None}, {**_GOOD, "evidence": [3, _QUOTE]}]},
+            {"pattern_candidates": ["x", {**_GOOD, "evidence": [3, _QUOTE]}]},
             "warm", ["k"], ["p1"], id="bad-items",
         ),
         pytest.param(
-            {"pattern_candidates": [
+            {"current_read": {"tone_label": None}, "pattern_candidates": [
+                {**_GOOD, "canonical_key": "gone", "evidence": None},
                 {**_GOOD, "canonical_key": None},
                 {**_GOOD, "description": None},
                 {**_GOOD, "evidence": [{**_QUOTE, "quote": None}]},
                 {**_GOOD, "category": "relational", "evidence": [_QUOTE, _QUOTE]},  # two quotes, one turn
                 _GOOD,
             ]},
-            "warm", ["k"], ["p1"], id="candidates-refused",
+            "unknown", ["k"], ["p1"], id="candidates-refused",
         ),
+        pytest.param({"current_read": None}, "unknown", ["k"], ["p1"], id="read-null"),
         pytest.param({"current_read": {"mood_valence": 10**400}}, "unknown", ["k"], ["p1"], id="mood-too-large"),
         pytest.param(
             {
