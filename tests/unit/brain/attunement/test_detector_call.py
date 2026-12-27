@@ -259,18 +259,29 @@ _GOOD = {"category": "tone", "canonical_key": "k", "description": "d", "evidence
     ("part", "tone", "keys", "addressed"),
     [
         pytest.param({"pattern_candidates": None}, "warm", [], ["p1"], id="candidates-null"),
-        pytest.param({"pattern_candidates": ["x", _GOOD]}, "warm", ["k"], ["p1"], id="candidate-no-object"),
-        pytest.param({"pattern_candidates": [{**_GOOD, "evidence": None}, _GOOD]}, "warm", ["k"], ["p1"], id="evidence-null"),
-        pytest.param({"pattern_candidates": [{**_GOOD, "evidence": [3, _QUOTE]}]}, "warm", ["k"], ["p1"], id="evidence-item"),
-        pytest.param({"pattern_candidates": [{**_GOOD, "canonical_key": None}]}, "warm", [], ["p1"], id="key-null"),
-        pytest.param({"pattern_candidates": [{**_GOOD, "description": None}]}, "warm", [], ["p1"], id="description-null"),
-        pytest.param({"addressed_pattern_ids": None}, "warm", ["k"], [], id="addressed-null"),
-        pytest.param({"current_read": None}, "unknown", ["k"], ["p1"], id="read-null"),
-        pytest.param({"current_read": {"mood_valence": 10**400}}, "unknown", ["k"], ["p1"], id="mood-too-large"),
-        pytest.param({"pattern_candidates": [{**_GOOD, "evidence": [{**_QUOTE, "quote": None}]}, _GOOD]}, "warm", ["k"], ["p1"], id="quote-null"),
         pytest.param(
-            {"current_read": dict.fromkeys(["tone_label", "tone_justification", "cadence_label", "cadence_justification", "predicted_arc_shape"]), "addressed_pattern_ids": None},
-            "unknown", ["k"], [], id="read-fields-null",
+            {"pattern_candidates": ["x", {**_GOOD, "canonical_key": "gone", "evidence": None}, {**_GOOD, "evidence": [3, _QUOTE]}]},
+            "warm", ["k"], ["p1"], id="bad-items",
+        ),
+        pytest.param(
+            {"pattern_candidates": [
+                {**_GOOD, "canonical_key": None},
+                {**_GOOD, "description": None},
+                {**_GOOD, "evidence": [{**_QUOTE, "quote": None}]},
+                {**_GOOD, "category": "relational", "evidence": [_QUOTE, _QUOTE]},  # two quotes, one turn
+                _GOOD,
+            ]},
+            "warm", ["k"], ["p1"], id="candidates-refused",
+        ),
+        pytest.param({"current_read": {"mood_valence": 10**400}}, "unknown", ["k"], ["p1"], id="mood-too-large"),
+        pytest.param(
+            {
+                "current_read": {"tone_label": "warm"} | dict.fromkeys(
+                    ["tone_justification", "cadence_label", "cadence_justification", "predicted_arc_shape", "mood_valence", "mood_intensity"]
+                ),
+                "addressed_pattern_ids": None,
+            },
+            "warm", ["k"], [], id="nulls",
         ),
     ],
 )

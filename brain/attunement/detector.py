@@ -167,8 +167,8 @@ def _parse_output(raw: str, source_turn_id: str, persona_dir: Path | None = None
             tone_justification=str(cr.get("tone_justification") or ""),
             cadence_label=str(cr.get("cadence_label") or "unknown"),
             cadence_justification=str(cr.get("cadence_justification") or ""),
-            mood_valence=float(cr.get("mood_valence", 0.0)),
-            mood_intensity=float(cr.get("mood_intensity", 0.0)),
+            mood_valence=float(cr.get("mood_valence") or 0.0),
+            mood_intensity=float(cr.get("mood_intensity") or 0.0),
             predicted_arc_shape=str(cr.get("predicted_arc_shape") or ""),
             schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
         )
