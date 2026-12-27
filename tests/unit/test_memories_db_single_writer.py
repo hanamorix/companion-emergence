@@ -88,7 +88,7 @@ OPENERS: dict[str, str] = {
 # (file, innermost function; a method is Class.method) -> why this read of a memories.db is allowed outside the store.
 READER_EXCEPTIONS: dict[tuple[str, str], str] = {
     ("brain/memory/embedding_matrix.py", "EmbeddingMatrix._load_from_db"): (
-        "SELECT id, embedding only, into the in-process embedding matrix (plus PRAGMA busy_timeout)."
+        "SELECT id, embedding only, into the in-process embedding matrix (plus PRAGMA busy_timeout); also patterns.db."
     ),
     ("brain/recovery/source_reader.py", "_ro_connect"): (
         "read-only (mode=ro URI) read of a SOURCE persona's memories.db that must not be altered."

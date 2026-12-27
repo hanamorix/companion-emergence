@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,8 @@ from brain.attunement import same
 from brain.attunement.schemas import Evidence, PatternCandidate, pattern_id
 from brain.attunement.store import (
     BufferTurn,
-    checked_ids,
+    _append_pattern,
+    job_rows,
     merge_into_learned,
     read_learned_patterns,
 )
@@ -42,6 +44,9 @@ class Fakes:
             raise self.reply
         return self.reply
 
+    def model_id(self) -> str:
+        return "fake-model"
+
     def provider(self) -> Fakes:
         if not self.ready:
             raise embeddings.EmbeddingNotReadyError("not built")
@@ -51,7 +56,7 @@ class Fakes:
 @pytest.fixture
 def fakes(monkeypatch: pytest.MonkeyPatch) -> Fakes:
     fake = Fakes()
-    monkeypatch.setattr(same, "_VECTORS", {})
+    monkeypatch.setattr(same, "_FAILED", set())
     monkeypatch.setattr(embeddings, "get_ready_embedding_provider", fake.provider)
     monkeypatch.setattr(model_tier, "build_tier_provider", lambda *_: fake)
     return fake
@@ -71,6 +76,10 @@ def _id(key: str, category: str = "tone") -> str:
 
 def _counts(persona_dir: Path) -> dict[str, int]:
     return {p.canonical_key.split(":")[1]: p.evidence_count for p in read_learned_patterns(persona_dir)}
+
+
+def _checked(persona_dir: Path) -> set[str]:
+    return {row["id"] for row in job_rows(persona_dir, "fake-model") if row["checked"]}
 
 
 def _answers(*numbers: int) -> str:
@@ -99,19 +108,22 @@ def test_the_reply(tmp_path: Path, fakes: Fakes, reply, ready, judged_same, chec
 
     with contextlib.suppress(cli_throttle.ThrottleDeferred, embeddings.EmbeddingNotReadyError):
         _run(tmp_path)
-    assert (_id("b") in checked_ids(tmp_path)) is checked
+    assert (_id("b") in _checked(tmp_path)) is checked
     assert _counts(tmp_path) == ({"a": 2} if judged_same else {"a": 1, "b": 1})
 
 
 def test_closest_and_cap(tmp_path: Path, fakes: Fakes) -> None:
     _store(tmp_path, _cand("far", "strolls"), _cand("near", "walks"))
     _store(tmp_path, *(_cand(f"c{n}", "walks") for n in range(10)), _cand("other", "walks", "cadence"))
+    # A later wording of "near" (as the move of an old file leaves it): the first description is what is compared.
+    near = read_learned_patterns(tmp_path)[1]
+    _append_pattern(tmp_path, replace(near, description="Bob naps"))
 
     assert _run(tmp_path)
     assert re.findall(r"PAIR (\d+)", fakes.prompts[0]) == [str(n) for n in range(1, 9)]
     assert "PAIR 1 (tone):\nNEW: c9: Bob walks\nOLD: near: Bob walks" in fakes.prompts[0]
     # The other category had nothing to compare with; the two beyond the cap wait.
-    assert checked_ids(tmp_path) == {_id("other", "cadence"), *(_id(f"c{n}") for n in range(2, 10))}
+    assert _checked(tmp_path) == {_id("other", "cadence"), *(_id(f"c{n}") for n in range(2, 10))}
 
 
 def test_the_gated_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,7 +154,7 @@ def test_stop_between_embeddings(tmp_path: Path, fakes: Fakes, monkeypatch: pyte
     _store(tmp_path, _cand("a", "walks"), _cand("b", "cooks"), _cand("c", "naps"))
 
     assert not same.check_stored(tmp_path, should_pause=lambda: len(fakes.embedded) == 2)
-    assert len(fakes.embedded) == 2 and not checked_ids(tmp_path)
+    assert len(fakes.embedded) == 2 and not _checked(tmp_path)
     assert _run(tmp_path)
     assert len(fakes.embedded) == len(set(fakes.embedded)) == 3  # only the rest
 
@@ -150,7 +162,7 @@ def test_stop_between_embeddings(tmp_path: Path, fakes: Fakes, monkeypatch: pyte
     monkeypatch.setattr(cli_throttle, "shutdown_requested", lambda: True)  # a closing app embeds nothing
     with pytest.raises(cli_throttle.ShutdownDeferred):
         _run(tmp_path)
-    assert len(fakes.embedded) == 3 and _id("d") not in checked_ids(tmp_path)
+    assert len(fakes.embedded) == 3 and _id("d") not in _checked(tmp_path)
 
 
 def test_stored_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,14 +181,18 @@ def test_stored_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatc
         patch.setattr(cli_throttle, "background_slot", denied)
         with pytest.raises(cli_throttle.ThrottleDeferred):
             _run(tmp_path)
-    assert not fakes.prompts and _id("d") not in checked_ids(tmp_path)
+    assert not fakes.prompts and _id("d") not in _checked(tmp_path)
 
     assert _run(tmp_path)
     # Newest first, each against the closest earlier one: "d" goes into "a", not into "c".
     assert fakes.prompts[0].startswith("PAIR 1 (tone):\nNEW: d: Bob walks\nOLD: a: Bob walks\n\nPAIR 2")
     assert _counts(tmp_path) == {"a": 2, "b": 1, "c": 1, "e": 1}
-    assert checked_ids(tmp_path) == {_id("a"), _id("b"), _id("c")}
+    assert _checked(tmp_path) == {_id("a"), _id("b"), _id("c")}
 
     assert _run(tmp_path)
     assert len(fakes.prompts) == 1  # checked ids are not sent again
     assert len(fakes.embedded) == len(set(fakes.embedded)) == 5  # once each, the failed one too
+
+    same._FAILED.clear()  # a restart: the vectors are in the rows, only the failed one is tried again
+    assert _run(tmp_path)
+    assert fakes.embedded[5:] == ["e: Bob sings"]

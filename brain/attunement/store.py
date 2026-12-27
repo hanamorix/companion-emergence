@@ -378,10 +378,25 @@ def mark_addressed(
             _save(conn, updated)
 
 
-def checked_ids(persona_dir: Path) -> set[str]:
-    """The ids the same-pattern job has dealt with (#854)."""
+def job_rows(persona_dir: Path, model_id: str) -> list[sqlite3.Row]:
+    """What the same-pattern job needs of the active patterns, in the order their ids first appeared (#854).
+    ``checked``: the job has dealt with it. ``embedded``: it has a vector of ``model_id``."""
     with patterns_db(persona_dir) as conn:
-        return {row["id"] for row in conn.execute("SELECT id FROM patterns WHERE checked")}
+        return conn.execute(
+            "SELECT id, category, canonical_key, first_description, checked, embedding_model_id IS ? AS embedded "
+            "FROM patterns WHERE active ORDER BY rowid",
+            (model_id,),
+        ).fetchall()
+
+
+def save_vector(persona_dir: Path, row: sqlite3.Row, model_id: str, vector: bytes) -> None:
+    """Store the vector made from ``row``'s text, unless that text is no longer the stored one."""
+    with patterns_db(persona_dir, write=True) as conn:
+        conn.execute(
+            "UPDATE patterns SET embedding = ?, embedding_model_id = ? "
+            "WHERE id = ? AND canonical_key = ? AND first_description = ?",
+            (vector, model_id, row["id"], row["canonical_key"], row["first_description"]),
+        )
 
 
 def mark_checked(persona_dir: Path, ids: Iterable[str]) -> None:
