@@ -103,7 +103,7 @@ _REJECTIONS_FILE = "attunement_rejections.jsonl"
 # copied-in pattern files.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS patterns (
-    id                  TEXT PRIMARY KEY,
+    id                  TEXT PRIMARY KEY NOT NULL,
     category            TEXT NOT NULL,
     canonical_key       TEXT NOT NULL,
     description         TEXT NOT NULL,
@@ -454,7 +454,7 @@ def _old_records(path: Path) -> list[tuple[LearnedPattern, str]]:
             pattern = from_known_fields(LearnedPattern, whole_texts(row))
             quotes[pattern.id] = _add_quotes(quotes.get(pattern.id, []), pattern.examples)
         except (TypeError, ValueError, RecursionError) as exc:
-            log.warning("attunement: pattern %s of the old file is left out: %s", row.get("id"), type(exc).__name__)
+            log.warning("attunement: a record of pattern %s of the old file is left out: %s", row.get("id"), type(exc).__name__)
             continue
         if isinstance(pattern.description, str):  # a null one cannot be stored as the first description
             first.setdefault(pattern.id, pattern.description)
