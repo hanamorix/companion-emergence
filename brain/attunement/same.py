@@ -63,8 +63,6 @@ def _embed(persona_dir: Path, provider: embeddings.EmbeddingProvider, should_pau
 
 def _ask(persona_dir: Path, pairs: list[tuple[sqlite3.Row, sqlite3.Row]]) -> dict[str, str]:
     """One call over ``pairs``: {new id: old id} of those judged the same. Whatever cannot be read is "new"."""
-    if not pairs:
-        return {}
     from brain.bridge.model_tier import TIER_BACKGROUND_CLASSIFIER, build_tier_provider
 
     user = "\n\n".join(
