@@ -92,6 +92,11 @@ def open_read(path: str | Path):
     return retry_transient(open, path, "rb", attempts=dev_constants.FILE_READ_ATTEMPTS, windows_only=True)
 
 
+def make_dirs(folder: str | Path) -> None:
+    """Make ``folder`` and its missing parents, with the default mode; one already there is not an error."""
+    os.makedirs(folder, exist_ok=True)
+
+
 def replace_file(src: str | Path, dst: str | Path) -> None:
     """``os.replace`` (a file, or a folder where the system allows it) with the transient-failure retry."""
     retry_transient(os.replace, src, dst)

@@ -81,7 +81,8 @@ OPENERS: dict[str, str] = {
     "brain/works/location.py": "works.db: the one-time merge of an old data/works.db into it, and that old file's retirement (#606).",
     "brain/memory/known_names.py": "known_names.db, a separate small file (read-only URIs plus its own writer).",
     "brain/initiate/resonance.py": "memory_activation_baseline.db, the resonance tick's own file.",
-    "brain/health/walker.py": "works.db integrity check only; the other databases go through their stores.",
+    "brain/health/walker.py": "integrity checks of works.db and patterns.db; the other databases go through their stores.",
+    "brain/attunement/store.py": "attunement/patterns.db (learned patterns, through open_store_connection).",
 }
 
 # (file, innermost function; a method is Class.method) -> why this read of a memories.db is allowed outside the store.

@@ -1,15 +1,15 @@
 """Persistence + grounding gate for the attunement subsystem."""
 from __future__ import annotations
 
-import functools
+import json
 import logging
 import re
+import sqlite3
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Concatenate
 
 from brain import dev_constants
 from brain.attunement.schemas import (
@@ -18,9 +18,12 @@ from brain.attunement.schemas import (
     PatternCandidate,
     pattern_id,
 )
-from brain.health.json_io import Recovery, append_jsonl, read_json, read_jsonl, write_json
+from brain.health.anomaly import BrainIntegrityError
+from brain.health.json_io import Recovery, append_jsonl, read_json, write_json
 from brain.state_compat import from_known_fields
 from brain.utils.file_lock import file_lock
+from brain.utils.file_ops import make_dirs
+from brain.utils.sqlite_open import open_store_connection
 
 log = logging.getLogger(__name__)
 
@@ -85,13 +88,52 @@ def _normalise(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFC", text)).strip().casefold()
 
 
-_LEARNED_PATTERNS_FILE = "learned_patterns.jsonl"
+_LEARNED_PATTERNS_FILE = "learned_patterns.jsonl"  # the file of before the database (#854)
+_PATTERNS_DB_FILE = "patterns.db"
 _REJECTIONS_FILE = "attunement_rejections.jsonl"
-_EXAMPLES_CAP = 5
+
+# `embedding`, `embedding_model_id` and `checked` belong to the same-pattern job; `imported_files` holds the hashes of
+# copied-in pattern files.
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS patterns (
+    id                  TEXT PRIMARY KEY,
+    category            TEXT NOT NULL,
+    canonical_key       TEXT NOT NULL,
+    description         TEXT NOT NULL,
+    evidence_count      INTEGER NOT NULL,
+    maturity            TEXT NOT NULL,
+    first_seen_at       TEXT NOT NULL,
+    last_confirmed_at   TEXT NOT NULL,
+    last_addressed_at   TEXT,
+    crystallised_at     TEXT,
+    falsified_at        TEXT,
+    examples            TEXT NOT NULL,
+    schema_version      TEXT NOT NULL,
+    merged_into         TEXT,
+    first_description   TEXT NOT NULL,
+    checked             INTEGER NOT NULL DEFAULT 0,
+    embedding           BLOB,
+    embedding_model_id  TEXT,
+    active              INTEGER GENERATED ALWAYS AS (merged_into IS NULL) VIRTUAL
+);
+CREATE TABLE IF NOT EXISTS imported_files (sha256 TEXT PRIMARY KEY);
+"""
+
+_COLUMNS = tuple(f.name for f in fields(LearnedPattern))
+# An upsert, never REPLACE: the row keeps its place, `first_description`, `checked` and its vector.
+_UPSERT = (
+    f"INSERT INTO patterns ({', '.join(_COLUMNS)}, first_description) "
+    f"VALUES ({', '.join(f':{c}' for c in _COLUMNS)}, :description) "
+    f"ON CONFLICT(id) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in _COLUMNS if c != 'id')}"
+)
 
 
 def _learned_patterns_path(persona_dir: Path) -> Path:
     return _attunement_dir(persona_dir) / _LEARNED_PATTERNS_FILE
+
+
+def patterns_db_path(persona_dir: Path) -> Path:
+    return _attunement_dir(persona_dir) / _PATTERNS_DB_FILE
 
 
 def _rejections_path(persona_dir: Path) -> Path:
@@ -115,54 +157,74 @@ def _log_rejection(persona_dir: Path, candidate: PatternCandidate, reason: str) 
     append_jsonl(_rejections_path(persona_dir), entry)
 
 
-def read_learned_patterns(persona_dir: Path, *, include_absorbed: bool = False) -> list[LearnedPattern]:
-    """Return all learned patterns, in the order their ids first appear. Last entry per id wins (append-only file).
+def _setup_patterns_db(conn: sqlite3.Connection) -> None:
+    conn.row_factory = sqlite3.Row
+    conn.executescript(_SCHEMA)
+    conn.commit()
 
-    Patterns merged into another are left out unless a writer that must redirect to the survivor asks."""
-    path = _learned_patterns_path(persona_dir)
+
+@contextmanager
+def patterns_db(persona_dir: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    """A fresh connection to the patterns database for one call, integrity-checked, committed on a normal exit.
+
+    ``write`` takes the write lock before the first read (``BEGIN IMMEDIATE``), so a read-then-write is one transaction.
+    Never held across a model call. A database that cannot be used raises ``OSError``, what callers of the old pattern
+    file handle."""
+    path = patterns_db_path(persona_dir)
+    try:
+        make_dirs(path.parent)
+        conn = open_store_connection(path, caller="attunement", integrity_check=True, setup=_setup_patterns_db)
+        with closing(conn), conn:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+    except (sqlite3.Error, BrainIntegrityError) as exc:
+        raise OSError(f"patterns database: {exc}") from exc
+
+
+def _select(conn: sqlite3.Connection, where: str = "") -> dict[str, LearnedPattern]:
+    """The stored patterns by id, in the order the ids first appeared; no vectors are read."""
     by_id: dict[str, LearnedPattern] = {}
-    # RAISE: this result feeds read-modify-append-supersede (evidence, contradiction, addressed), so a failed
-    # read must not look like "no patterns" and then supersede the real record.
-    for row in read_jsonl(path, recover=Recovery.RAISE):
+    for row in conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM patterns {where} ORDER BY rowid"):
         try:
-            pattern = from_known_fields(LearnedPattern, row)
+            by_id[row["id"]] = from_known_fields(LearnedPattern, {**dict(row), "examples": json.loads(row["examples"])})
         except (TypeError, ValueError):
-            continue
-        by_id[pattern.id] = pattern
-    return [p for p in by_id.values() if include_absorbed or p.merged_into is None]
+            continue  # a category or maturity this version does not know
+    return by_id
+
+
+def _save(conn: sqlite3.Connection, pattern: LearnedPattern) -> None:
+    conn.execute(_UPSERT, {**asdict(pattern), "examples": json.dumps(pattern.examples)})
+
+
+def _add_quotes(old: list[str], new: Iterable[str]) -> list[str]:
+    """``old`` then ``new``, without a quote twice. No cap."""
+    return list(dict.fromkeys([*old, *new]))
+
+
+def read_learned_patterns(persona_dir: Path) -> list[LearnedPattern]:
+    """Return the learned patterns, in the order their ids first appear; those merged into another are left out."""
+    with patterns_db(persona_dir) as conn:
+        return list(_select(conn, "WHERE active").values())
 
 
 @contextmanager
 def learned_patterns_lock(persona_dir: Path) -> Iterator[None]:
-    """Hold the lock every read-then-append writer of ``learned_patterns.jsonl`` takes across its whole read..append
-    (`merge_into_learned`, `merge_patterns`, `apply_contradiction`, `mark_addressed`, `check_crystallisations`): pass 2 runs on its own thread,
-    beside the start-up backfill, and an append between another writer's read and append would be superseded by it. The
-    shared ``file_lock`` on the file itself (the same lock a plain append takes, so the append inside uses ``lock="held"``);
-    not re-entrant. Never held across a model call (the detector runs before the writers are called)."""
+    """The lock of the old ``learned_patterns.jsonl``, for moving that file into the database (#854)."""
     with file_lock(_learned_patterns_path(persona_dir)):
         yield
 
 
-def holds_learned_patterns_lock[**P, R](fn: Callable[Concatenate[Path, P], R]) -> Callable[Concatenate[Path, P], R]:
-    """Decorator for a writer whose first argument is the persona dir: the whole call runs under `learned_patterns_lock`."""
-
-    @functools.wraps(fn)
-    def wrapper(persona_dir: Path, *args: P.args, **kwargs: P.kwargs) -> R:
-        with learned_patterns_lock(persona_dir):
-            return fn(persona_dir, *args, **kwargs)
-
-    return wrapper
-
-
 def _append_pattern(persona_dir: Path, *patterns: LearnedPattern) -> None:
-    """Append pattern rows in one write. The caller holds `learned_patterns_lock` (every caller reads first, then
-    appends)."""
-    append_jsonl(_learned_patterns_path(persona_dir), [asdict(p) for p in patterns], lock="held")
+    """Store these patterns as they are (insert, or update by id). For the tests."""
+    with patterns_db(persona_dir, write=True) as conn:
+        for pattern in patterns:
+            _save(conn, pattern)
 
 
 def _follow_merged(by_id: dict[str, LearnedPattern], pid: str) -> LearnedPattern:
     """The pattern ``pid`` (present in ``by_id``) stands for: ``merged_into`` followed, stopping at a loop or at a
-    target that is not in the file."""
+    target that is not stored."""
     seen = {pid}
     while (target := by_id[pid].merged_into) in by_id and target not in seen:
         seen.add(target)
@@ -178,27 +240,22 @@ def _maturity_for_count(count: int) -> str:
     return "immature"
 
 
-@holds_learned_patterns_lock
 def merge_into_learned(
     persona_dir: Path,
     candidates: list[PatternCandidate],
     buffer_slice: list[BufferTurn],
     *,
     now_iso: str | None = None,
-    same_as: Mapping[str, str] | None = None,
 ) -> None:
-    """Merge a batch of candidates into the learned-patterns file.
-
-    ``same_as`` (#854) maps a candidate's ``pattern_id`` to the stored pattern it was judged the same as: the
-    candidate counts as one more sighting of that one, and nothing is stored under its own key.
+    """Merge a batch of candidates into the learned patterns.
 
     Each candidate is validated via validate_grounded() first; ungrounded
     candidates are dropped + logged to attunement_rejections.jsonl with full
     payload (auditable hallucination rate per spec §13 Risk 1).
 
     Matching canonical_key increments evidence_count and advances maturity
-    per spec §6 thresholds (<3 immature, 3-9 forming, >=10 known). Examples
-    list capped at _EXAMPLES_CAP most-recent entries.
+    per spec §6 thresholds (<3 immature, 3-9 forming, >=10 known). A quote
+    that is not identical with a stored one is added.
 
     Confirmation clears any prior falsified_at — a pattern can recover from
     sustained contradiction via fresh evidence.
@@ -210,52 +267,53 @@ def merge_into_learned(
     # happening are tiny, the consequence if it happens are small." See
     # #240 (emotion-system untangle) for the durable fix.
     now = now_iso or _now_iso()
-    existing = {p.id: p for p in read_learned_patterns(persona_dir, include_absorbed=True)}
 
-    for candidate in candidates:
-        if not validate_grounded(candidate, buffer_slice):
-            _log_rejection(persona_dir, candidate, "evidence_quote_not_in_turn")
-            continue
+    with patterns_db(persona_dir, write=True) as conn:
+        existing = _select(conn)
+        for candidate in candidates:
+            if not validate_grounded(candidate, buffer_slice):
+                _log_rejection(persona_dir, candidate, "evidence_quote_not_in_turn")
+                continue
 
-        pid = pattern_id(candidate.category, candidate.canonical_key)
-        target = pid if pid in existing else (same_as or {}).get(pid)
-        if target in existing:
-            prev = _follow_merged(existing, target)
-            new_count = prev.evidence_count + 1
-            new_examples = (prev.examples + [ev.quote for ev in candidate.evidence])[-_EXAMPLES_CAP:]
-            updated = replace(
-                prev,
-                # the latest description for the same key; kept when the sighting is redirected from another key
-                description=candidate.description if prev.id == pid else prev.description,
-                evidence_count=new_count,
-                maturity=_maturity_for_count(new_count),
-                last_confirmed_at=now,
-                falsified_at=None,  # confirmation clears any prior falsified state
-                examples=new_examples,
-                schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
-            )
-        else:
-            updated = LearnedPattern(
-                id=pid,
-                category=candidate.category,
-                canonical_key=candidate.canonical_key,
-                description=candidate.description,
-                evidence_count=1,
-                maturity="immature",
-                first_seen_at=now,
-                last_confirmed_at=now,
-                last_addressed_at=None,
-                crystallised_at=None,
-                falsified_at=None,
-                examples=[ev.quote for ev in candidate.evidence][-_EXAMPLES_CAP:],
-                schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
-            )
+            pid = pattern_id(candidate.category, candidate.canonical_key)
+            quotes = [ev.quote for ev in candidate.evidence]
+            if pid in existing:
+                prev = _follow_merged(existing, pid)
+                new_count = prev.evidence_count + 1
+                updated = replace(
+                    prev,
+                    # the latest description for the same key; a merged key's survivor keeps its own
+                    description=candidate.description if prev.id == pid else prev.description,
+                    evidence_count=new_count,
+                    maturity=_maturity_for_count(new_count),
+                    last_confirmed_at=now,
+                    falsified_at=None,  # confirmation clears any prior falsified state
+                    examples=_add_quotes(prev.examples, quotes),
+                    schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+                )
+            elif conn.execute("SELECT 1 FROM patterns WHERE id = ?", (pid,)).fetchone():
+                continue  # a row this version cannot read (a newer one wrote it): its counts are not overwritten
+            else:
+                updated = LearnedPattern(
+                    id=pid,
+                    category=candidate.category,
+                    canonical_key=candidate.canonical_key,
+                    description=candidate.description,
+                    evidence_count=1,
+                    maturity="immature",
+                    first_seen_at=now,
+                    last_confirmed_at=now,
+                    last_addressed_at=None,
+                    crystallised_at=None,
+                    falsified_at=None,
+                    examples=_add_quotes([], quotes),
+                    schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+                )
 
-        _append_pattern(persona_dir, updated)
-        existing[updated.id] = updated
+            _save(conn, updated)
+            existing[updated.id] = updated
 
 
-@holds_learned_patterns_lock
 def apply_contradiction(
     persona_dir: Path, pattern_id_value: str, *, now_iso: str | None = None
 ) -> None:
@@ -268,35 +326,34 @@ def apply_contradiction(
     recover its maturity per count — contradiction is not permanent erasure.
     """
     now = now_iso or _now_iso()
-    by_id = {p.id: p for p in read_learned_patterns(persona_dir)}
-    prev = by_id.get(pattern_id_value)
-    if prev is None:
-        return
+    with patterns_db(persona_dir, write=True) as conn:
+        prev = _select(conn, "WHERE active").get(pattern_id_value)
+        if prev is None:
+            return
 
-    new_count = max(0, prev.evidence_count - 1)
-    new_maturity = (
-        "falsified"
-        if new_count < dev_constants.ATTUNEMENT_MATURITY_FALSIFIED_MAX
-        else _maturity_for_count(new_count)
-    )
-    # Only stamp falsified_at on the transition into falsified; keep existing
-    # timestamp if already falsified (to preserve the original falsification time).
-    if new_maturity == "falsified" and prev.maturity != "falsified":
-        new_falsified_at: str | None = now
-    else:
-        new_falsified_at = prev.falsified_at
+        new_count = max(0, prev.evidence_count - 1)
+        new_maturity = (
+            "falsified"
+            if new_count < dev_constants.ATTUNEMENT_MATURITY_FALSIFIED_MAX
+            else _maturity_for_count(new_count)
+        )
+        # Only stamp falsified_at on the transition into falsified; keep existing
+        # timestamp if already falsified (to preserve the original falsification time).
+        if new_maturity == "falsified" and prev.maturity != "falsified":
+            new_falsified_at: str | None = now
+        else:
+            new_falsified_at = prev.falsified_at
 
-    updated = replace(
-        prev,
-        evidence_count=new_count,
-        maturity=new_maturity,
-        falsified_at=new_falsified_at,
-        schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
-    )
-    _append_pattern(persona_dir, updated)
+        updated = replace(
+            prev,
+            evidence_count=new_count,
+            maturity=new_maturity,
+            falsified_at=new_falsified_at,
+            schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+        )
+        _save(conn, updated)
 
 
-@holds_learned_patterns_lock
 def mark_addressed(
     persona_dir: Path, pattern_ids: list[str], *, now_iso: str | None = None
 ) -> None:
@@ -308,41 +365,58 @@ def mark_addressed(
     if not pattern_ids:
         return
     now = now_iso or _now_iso()
-    by_id = {p.id: p for p in read_learned_patterns(persona_dir, include_absorbed=True)}
-    for pid in pattern_ids:
-        if pid not in by_id:
-            continue
-        updated = replace(
-            _follow_merged(by_id, pid), last_addressed_at=now, schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION
-        )
-        _append_pattern(persona_dir, updated)
+    with patterns_db(persona_dir, write=True) as conn:
+        by_id = _select(conn)
+        for pid in pattern_ids:
+            if pid not in by_id:
+                continue
+            updated = replace(
+                _follow_merged(by_id, pid),
+                last_addressed_at=now,
+                schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+            )
+            _save(conn, updated)
 
 
-@holds_learned_patterns_lock
+def checked_ids(persona_dir: Path) -> set[str]:
+    """The ids the same-pattern job has dealt with (#854)."""
+    with patterns_db(persona_dir) as conn:
+        return {row["id"] for row in conn.execute("SELECT id FROM patterns WHERE checked")}
+
+
+def mark_checked(persona_dir: Path, ids: Iterable[str]) -> None:
+    with patterns_db(persona_dir, write=True) as conn:
+        conn.executemany("UPDATE patterns SET checked = 1 WHERE id = ?", [(i,) for i in ids])
+
+
 def merge_patterns(persona_dir: Path, first_id: str, second_id: str) -> bool:
-    """Merge two stored patterns judged the same (#854); the one that appears earlier in the file survives.
+    """Merge two stored patterns judged the same (#854); the one that appeared first survives.
 
     False, with nothing written, when the two are one pattern by now or either is missing."""
-    by_id = {p.id: p for p in read_learned_patterns(persona_dir, include_absorbed=True)}
-    ends = {_follow_merged(by_id, i).id for i in (first_id, second_id) if i in by_id}
-    pair = [p for p in by_id.values() if p.id in ends and p.merged_into is None]
-    if len(pair) != 2:
-        return False
-    survivor, absorbed = pair
-    count = survivor.evidence_count + absorbed.evidence_count
-    merged = replace(
-        survivor,
-        evidence_count=count,
-        maturity=_maturity_for_count(count),
-        first_seen_at=min(survivor.first_seen_at, absorbed.first_seen_at),
-        last_confirmed_at=max(survivor.last_confirmed_at, absorbed.last_confirmed_at),
-        last_addressed_at=max(filter(None, (survivor.last_addressed_at, absorbed.last_addressed_at)), default=None),
-        crystallised_at=min(filter(None, (survivor.crystallised_at, absorbed.crystallised_at)), default=None),
-        falsified_at=None,
-        examples=(survivor.examples + absorbed.examples)[-_EXAMPLES_CAP:],
-        schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
-    )
-    _append_pattern(persona_dir, replace(absorbed, merged_into=survivor.id), merged)
+    with patterns_db(persona_dir, write=True) as conn:
+        by_id = _select(conn)
+        ends = {_follow_merged(by_id, i).id for i in (first_id, second_id) if i in by_id}
+        pair = [p for p in by_id.values() if p.id in ends and p.merged_into is None]
+        if len(pair) != 2:
+            return False
+        survivor, absorbed = pair
+        count = survivor.evidence_count + absorbed.evidence_count
+        merged = replace(
+            survivor,
+            evidence_count=count,
+            maturity=_maturity_for_count(count),
+            first_seen_at=min(survivor.first_seen_at, absorbed.first_seen_at),
+            last_confirmed_at=max(survivor.last_confirmed_at, absorbed.last_confirmed_at),
+            last_addressed_at=max(
+                filter(None, (survivor.last_addressed_at, absorbed.last_addressed_at)), default=None
+            ),
+            crystallised_at=min(filter(None, (survivor.crystallised_at, absorbed.crystallised_at)), default=None),
+            falsified_at=None,
+            examples=_add_quotes(survivor.examples, absorbed.examples),
+            schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+        )
+        _save(conn, replace(absorbed, merged_into=survivor.id))
+        _save(conn, merged)
     return True
 
 

@@ -46,8 +46,7 @@ class LearnedPattern:
     falsified_at: str | None
     examples: list[str]
     schema_version: str
-    # The id of the pattern this one was merged into (#854); such a row is left out of the normal read. Accepted:
-    # an older app version does not know the field and shows these again, their counts already in the survivor.
+    # The id of the pattern this one was merged into (#854); such a row is left out of the normal read.
     merged_into: str | None = None
 
     def __post_init__(self) -> None:

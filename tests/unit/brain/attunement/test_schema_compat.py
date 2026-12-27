@@ -1,33 +1,27 @@
-"""Forward/backward schema-compat for learned_patterns across versions."""
-import json
+"""Forward-compat of the learned patterns across versions."""
 from pathlib import Path
 
-from brain.attunement.store import read_learned_patterns
+from brain.attunement.schemas import Evidence, PatternCandidate, pattern_id
+from brain.attunement.store import (
+    BufferTurn,
+    merge_into_learned,
+    patterns_db,
+    read_learned_patterns,
+)
 
 
-def test_reads_alpha1_tone_cadence_file(tmp_path: Path):
-    """A v0.0.29 reader reads an alpha.1 (tone/cadence) learned_patterns file cleanly."""
-    d = tmp_path / "attunement"
-    d.mkdir(parents=True)
-    (d / "learned_patterns.jsonl").write_text(json.dumps({
-        "id": "abc", "category": "tone", "canonical_key": "warm", "description": "warm",
-        "evidence_count": 4, "maturity": "forming", "first_seen_at": "x", "last_confirmed_at": "x",
-        "last_addressed_at": None, "crystallised_at": None, "falsified_at": None,
-        "examples": ["hi"], "schema_version": "0.0.28-alpha.1",
-    }) + "\n")
-    patterns = read_learned_patterns(tmp_path)
-    assert len(patterns) == 1 and patterns[0].category == "tone"
+def test_unknown_category_row_skipped_and_not_overwritten(tmp_path: Path):
+    """A row with a category this reader doesn't know is skipped, and a sighting of its id leaves its counts."""
+    pid = pattern_id("tone", "warm")
+    turns = [BufferTurn(id="t1", content="hi")]
+    cand = PatternCandidate("tone", "warm", "warm", [Evidence("hi", "t1")])
+    merge_into_learned(tmp_path, [cand], turns)
+    with patterns_db(tmp_path, write=True) as conn:
+        conn.execute("UPDATE patterns SET category = 'future_category', evidence_count = 7 WHERE id = ?", (pid,))
 
-
-def test_unknown_category_row_skipped_not_raised(tmp_path: Path):
-    """A row with a category this reader doesn't know is skipped, file stays valid."""
-    d = tmp_path / "attunement"
-    d.mkdir(parents=True)
-    (d / "learned_patterns.jsonl").write_text(json.dumps({
-        "id": "z", "category": "future_category", "canonical_key": "k", "description": "d",
-        "evidence_count": 1, "maturity": "immature", "first_seen_at": "x", "last_confirmed_at": "x",
-        "last_addressed_at": None, "crystallised_at": None, "falsified_at": None,
-        "examples": [], "schema_version": "9.9.9",
-    }) + "\n")
-    # read_learned_patterns swallows the ValueError from LearnedPattern.__post_init__
     assert read_learned_patterns(tmp_path) == []
+    merge_into_learned(tmp_path, [cand], turns)
+    with patterns_db(tmp_path) as conn:
+        assert [tuple(r) for r in conn.execute("SELECT category, evidence_count FROM patterns")] == [
+            ("future_category", 7)
+        ]

@@ -62,9 +62,9 @@ def test_learned_pattern(tmp_path):
                         last_confirmed_at="2026-09-20T00:00:00Z", last_addressed_at=None,
                         crystallised_at=None, falsified_at=None, examples=["e"],
                         schema_version="0.0.29")
-    path = store._learned_patterns_path(tmp_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**asdict(lp), **FUTURE}) + "\n", encoding="utf-8")
+    store._append_pattern(tmp_path, lp)
+    with store.patterns_db(tmp_path, write=True) as conn:  # a newer brain added a column
+        conn.execute("ALTER TABLE patterns ADD COLUMN _future_field TEXT DEFAULT 'written by a newer brain'")
     assert store.read_learned_patterns(tmp_path) == [lp]
 
 

@@ -39,10 +39,6 @@ def _pd(tmp: Path) -> Path:
 
 
 RAISERS = {
-    "attunement.store.read_learned_patterns": (
-        "attunement/learned_patterns.jsonl",
-        lambda pd: __import__("brain.attunement.store", fromlist=["x"]).read_learned_patterns(pd),
-    ),
     "behavioral.log.read_behavioral_log": (
         "behavior.jsonl",
         lambda pd: __import__("brain.behavioral.log", fromlist=["x"]).read_behavioral_log(pd / "behavior.jsonl"),

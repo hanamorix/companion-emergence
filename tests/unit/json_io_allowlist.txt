@@ -1,6 +1,7 @@
 # Allowlist for tests/unit/test_no_direct_json_io.py: today's unmigrated direct JSON file I/O in brain/.
 # path::kind::count   # tag. Format and rules: see that test's docstring. Migration PRs delete or lower entries; nothing is added.
 
+brain/attunement/store.py::not-file-io::2   # not-file: sqlite-or-wire
 brain/bridge/chat.py::not-file-io::1   # not-file: model-reply
 brain/bridge/persona_state.py::read::1   # held: felt-time audit first (Roy 2026-10-14)
 brain/bridge/provider.py::not-file-io::17   # not-file: subprocess

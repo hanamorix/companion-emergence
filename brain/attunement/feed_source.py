@@ -23,7 +23,7 @@ def build_attunement_entries(persona_dir: Path) -> list:
 
     Reads:
     - attunement/backfill_state.json  → one attunement_backfill entry when complete
-    - attunement/learned_patterns.jsonl → one attunement_crystal entry per
+    - attunement/patterns.db → one attunement_crystal entry per
       pattern whose crystallised_at is set (first-cross only; subsequent
       confirmations don't change crystallised_at so they stay silent)
 
