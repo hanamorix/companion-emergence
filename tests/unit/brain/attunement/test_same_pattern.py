@@ -148,6 +148,20 @@ def test_the_gated_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyP
     assert job.run() is JobOutcome.COMPLETED and len(fakes.prompts) == 1  # judged "new": not sent again
 
 
+def test_stop_between_embeddings(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatch) -> None:
+    _store(tmp_path, _cand("a", "walks"), _cand("b", "cooks"), _cand("c", "naps"))
+
+    assert not same.check_stored(tmp_path, should_pause=lambda: len(fakes.embedded) == 2)
+    assert len(fakes.embedded) == 2 and not _checked(tmp_path)
+    assert _run(tmp_path)
+    assert len(fakes.embedded) == len(set(fakes.embedded)) == 3  # only the rest
+
+    # A closing app: the check before storing embeds nothing and leaves the candidate unchecked.
+    monkeypatch.setattr(cli_throttle, "shutdown_requested", lambda: True)
+    assert same.check_candidates(tmp_path, [_cand("d", "strolls")]) == {}
+    assert len(fakes.embedded) == 3 and _id("d") not in _checked(tmp_path)
+
+
 def test_stored_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatch) -> None:
     _store(tmp_path, _cand("a", "walks"), _cand("b", "cooks"), _cand("c", "strolls"), _cand("d", "walks"))
     _store(tmp_path, _cand("e", "sings"))

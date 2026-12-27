@@ -46,6 +46,8 @@ def _vectors(provider: embeddings.EmbeddingProvider, notes: Iterable[_Note]) -> 
         key = (note.id, note.text)
         if key not in _VECTORS:
             cli_throttle.wait_for_no_reply_in_flight()
+            if cli_throttle.shutdown_requested():  # a closing app does not wait for vectors
+                raise cli_throttle.ShutdownDeferred("stopping: no more patterns are embedded")
             try:
                 _VECTORS[key] = provider.embed(note.text)
             except Exception:  # noqa: BLE001
@@ -159,6 +161,7 @@ def check_stored(persona_dir: Path, *, should_pause: Callable[[], bool]) -> bool
     standing = [_note(p.id, p) for p in read_learned_patterns(persona_dir)]
     checked = _checked(persona_dir)
     paused = False
+    provider = embeddings.get_ready_embedding_provider()
 
     def walk():
         nonlocal paused
@@ -169,9 +172,15 @@ def check_stored(persona_dir: Path, *, should_pause: Callable[[], bool]) -> bool
             if should_pause():
                 paused = True
                 return
-            yield note, [o for o in standing[:i] if o.category == note.category]
+            pool = [o for o in standing[:i] if o.category == note.category]
+            for other in (note, *pool):  # embedded here, so a pause or a stop is seen between two embeddings
+                if (other.id, other.text) not in _VECTORS and should_pause():
+                    paused = True
+                    return
+                _vectors(provider, [other])
+            yield note, pool
 
-    pairs, below = _collect(embeddings.get_ready_embedding_provider(), walk())
+    pairs, below = _collect(provider, walk())
     _save_checked(persona_dir, below)
     if paused:
         return False
