@@ -5,9 +5,9 @@ import functools
 import logging
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Concatenate
 
@@ -115,8 +115,10 @@ def _log_rejection(persona_dir: Path, candidate: PatternCandidate, reason: str) 
     append_jsonl(_rejections_path(persona_dir), entry)
 
 
-def read_learned_patterns(persona_dir: Path) -> list[LearnedPattern]:
-    """Return all learned patterns. Last entry per id wins (append-only file)."""
+def read_learned_patterns(persona_dir: Path, *, include_absorbed: bool = False) -> list[LearnedPattern]:
+    """Return all learned patterns, in the order their ids first appear. Last entry per id wins (append-only file).
+
+    Patterns merged into another are left out unless a writer that must redirect to the survivor asks."""
     path = _learned_patterns_path(persona_dir)
     by_id: dict[str, LearnedPattern] = {}
     # RAISE: this result feeds read-modify-append-supersede (evidence, contradiction, addressed), so a failed
@@ -127,13 +129,13 @@ def read_learned_patterns(persona_dir: Path) -> list[LearnedPattern]:
         except (TypeError, ValueError):
             continue
         by_id[pattern.id] = pattern
-    return list(by_id.values())
+    return [p for p in by_id.values() if include_absorbed or p.merged_into is None]
 
 
 @contextmanager
 def learned_patterns_lock(persona_dir: Path) -> Iterator[None]:
     """Hold the lock every read-then-append writer of ``learned_patterns.jsonl`` takes across its whole read..append
-    (`merge_into_learned`, `apply_contradiction`, `mark_addressed`, `check_crystallisations`): pass 2 runs on its own thread,
+    (`merge_into_learned`, `merge_patterns`, `apply_contradiction`, `mark_addressed`, `check_crystallisations`): pass 2 runs on its own thread,
     beside the start-up backfill, and an append between another writer's read and append would be superseded by it. The
     shared ``file_lock`` on the file itself (the same lock a plain append takes, so the append inside uses ``lock="held"``);
     not re-entrant. Never held across a model call (the detector runs before the writers are called)."""
@@ -152,9 +154,20 @@ def holds_learned_patterns_lock[**P, R](fn: Callable[Concatenate[Path, P], R]) -
     return wrapper
 
 
-def _append_pattern(persona_dir: Path, pattern: LearnedPattern) -> None:
-    """Append one pattern row. The caller holds `learned_patterns_lock` (every caller reads first, then appends)."""
-    append_jsonl(_learned_patterns_path(persona_dir), asdict(pattern), lock="held")
+def _append_pattern(persona_dir: Path, *patterns: LearnedPattern) -> None:
+    """Append pattern rows in one write. The caller holds `learned_patterns_lock` (every caller reads first, then
+    appends)."""
+    append_jsonl(_learned_patterns_path(persona_dir), [asdict(p) for p in patterns], lock="held")
+
+
+def _follow_merged(by_id: dict[str, LearnedPattern], pid: str) -> LearnedPattern:
+    """The pattern ``pid`` (present in ``by_id``) stands for: ``merged_into`` followed, stopping at a loop or at a
+    target that is not in the file."""
+    seen = {pid}
+    while (target := by_id[pid].merged_into) in by_id and target not in seen:
+        seen.add(target)
+        pid = target
+    return by_id[pid]
 
 
 def _maturity_for_count(count: int) -> str:
@@ -172,8 +185,12 @@ def merge_into_learned(
     buffer_slice: list[BufferTurn],
     *,
     now_iso: str | None = None,
+    same_as: Mapping[str, str] | None = None,
 ) -> None:
     """Merge a batch of candidates into the learned-patterns file.
+
+    ``same_as`` (#854) maps a candidate's ``pattern_id`` to the stored pattern it was judged the same as: the
+    candidate counts as one more sighting of that one, and nothing is stored under its own key.
 
     Each candidate is validated via validate_grounded() first; ungrounded
     candidates are dropped + logged to attunement_rejections.jsonl with full
@@ -193,7 +210,7 @@ def merge_into_learned(
     # happening are tiny, the consequence if it happens are small." See
     # #240 (emotion-system untangle) for the durable fix.
     now = now_iso or _now_iso()
-    existing = {p.id: p for p in read_learned_patterns(persona_dir)}
+    existing = {p.id: p for p in read_learned_patterns(persona_dir, include_absorbed=True)}
 
     for candidate in candidates:
         if not validate_grounded(candidate, buffer_slice):
@@ -201,21 +218,18 @@ def merge_into_learned(
             continue
 
         pid = pattern_id(candidate.category, candidate.canonical_key)
-        if pid in existing:
-            prev = existing[pid]
+        target = pid if pid in existing else (same_as or {}).get(pid)
+        if target in existing:
+            prev = _follow_merged(existing, target)
             new_count = prev.evidence_count + 1
             new_examples = (prev.examples + [ev.quote for ev in candidate.evidence])[-_EXAMPLES_CAP:]
-            updated = LearnedPattern(
-                id=pid,
-                category=prev.category,
-                canonical_key=prev.canonical_key,
-                description=candidate.description,  # take latest description
+            updated = replace(
+                prev,
+                # the latest description for the same key; kept when the sighting is redirected from another key
+                description=candidate.description if prev.id == pid else prev.description,
                 evidence_count=new_count,
                 maturity=_maturity_for_count(new_count),
-                first_seen_at=prev.first_seen_at,
                 last_confirmed_at=now,
-                last_addressed_at=prev.last_addressed_at,
-                crystallised_at=prev.crystallised_at,
                 falsified_at=None,  # confirmation clears any prior falsified state
                 examples=new_examples,
                 schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
@@ -233,12 +247,12 @@ def merge_into_learned(
                 last_addressed_at=None,
                 crystallised_at=None,
                 falsified_at=None,
-                examples=[ev.quote for ev in candidate.evidence],
+                examples=[ev.quote for ev in candidate.evidence][-_EXAMPLES_CAP:],
                 schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
             )
 
         _append_pattern(persona_dir, updated)
-        existing[pid] = updated
+        existing[updated.id] = updated
 
 
 @holds_learned_patterns_lock
@@ -272,19 +286,11 @@ def apply_contradiction(
     else:
         new_falsified_at = prev.falsified_at
 
-    updated = LearnedPattern(
-        id=prev.id,
-        category=prev.category,
-        canonical_key=prev.canonical_key,
-        description=prev.description,
+    updated = replace(
+        prev,
         evidence_count=new_count,
         maturity=new_maturity,
-        first_seen_at=prev.first_seen_at,
-        last_confirmed_at=prev.last_confirmed_at,
-        last_addressed_at=prev.last_addressed_at,
-        crystallised_at=prev.crystallised_at,
         falsified_at=new_falsified_at,
-        examples=prev.examples,
         schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
     )
     _append_pattern(persona_dir, updated)
@@ -302,37 +308,52 @@ def mark_addressed(
     if not pattern_ids:
         return
     now = now_iso or _now_iso()
-    by_id = {p.id: p for p in read_learned_patterns(persona_dir)}
+    by_id = {p.id: p for p in read_learned_patterns(persona_dir, include_absorbed=True)}
     for pid in pattern_ids:
-        prev = by_id.get(pid)
-        if prev is None:
+        if pid not in by_id:
             continue
-        updated = LearnedPattern(
-            id=prev.id,
-            category=prev.category,
-            canonical_key=prev.canonical_key,
-            description=prev.description,
-            evidence_count=prev.evidence_count,
-            maturity=prev.maturity,
-            first_seen_at=prev.first_seen_at,
-            last_confirmed_at=prev.last_confirmed_at,
-            last_addressed_at=now,
-            crystallised_at=prev.crystallised_at,
-            falsified_at=prev.falsified_at,
-            examples=prev.examples,
-            schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+        updated = replace(
+            _follow_merged(by_id, pid), last_addressed_at=now, schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION
         )
         _append_pattern(persona_dir, updated)
+
+
+@holds_learned_patterns_lock
+def merge_patterns(persona_dir: Path, first_id: str, second_id: str) -> bool:
+    """Merge two stored patterns judged the same (#854); the one that appears earlier in the file survives.
+
+    False, with nothing written, when the two are one pattern by now or either is missing."""
+    by_id = {p.id: p for p in read_learned_patterns(persona_dir, include_absorbed=True)}
+    ends = {_follow_merged(by_id, i).id for i in (first_id, second_id) if i in by_id}
+    pair = [p for p in by_id.values() if p.id in ends and p.merged_into is None]
+    if len(pair) != 2:
+        return False
+    survivor, absorbed = pair
+    count = survivor.evidence_count + absorbed.evidence_count
+    merged = replace(
+        survivor,
+        evidence_count=count,
+        maturity=_maturity_for_count(count),
+        first_seen_at=min(survivor.first_seen_at, absorbed.first_seen_at),
+        last_confirmed_at=max(survivor.last_confirmed_at, absorbed.last_confirmed_at),
+        last_addressed_at=max(filter(None, (survivor.last_addressed_at, absorbed.last_addressed_at)), default=None),
+        crystallised_at=min(filter(None, (survivor.crystallised_at, absorbed.crystallised_at)), default=None),
+        falsified_at=None,
+        examples=(survivor.examples + absorbed.examples)[-_EXAMPLES_CAP:],
+        schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+    )
+    _append_pattern(persona_dir, replace(absorbed, merged_into=survivor.id), merged)
+    return True
 
 
 def validate_grounded(
     candidate: PatternCandidate, buffer_slice: list[BufferTurn]
 ) -> bool:
     """Every Evidence quote must be a normalised-substring of its named turn.
-    Relational additionally requires >=2 evidence entries. Load-bearing
+    Relational additionally requires evidence from >=2 turns. Load-bearing
     hallucination control; the strictest gate falls on the most inferential category.
     """
-    if candidate.category == "relational" and len(candidate.evidence) < 2:
+    if candidate.category == "relational" and len({e.turn_id for e in candidate.evidence}) < 2:
         return False
     if not candidate.evidence:
         return False

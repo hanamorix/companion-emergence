@@ -42,7 +42,7 @@ def _seed(persona_dir: Path) -> str:
     return pattern.id
 
 
-@pytest.mark.parametrize("writer", ["merge", "mark_addressed", "apply_contradiction", "crystallise"])
+@pytest.mark.parametrize("writer", ["merge", "mark_addressed", "apply_contradiction", "crystallise", "merge_patterns"])
 def test_each_read_then_append_writer_waits_for_the_lock_before_it_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
 ) -> None:
@@ -50,9 +50,9 @@ def test_each_read_then_append_writer_waits_for_the_lock_before_it_reads(
     read_started = threading.Event()
     real_read = store.read_learned_patterns
 
-    def spy(persona_dir):  # noqa: ANN001, ANN202
+    def spy(persona_dir, **kwargs):  # noqa: ANN001, ANN003, ANN202
         read_started.set()
-        return real_read(persona_dir)
+        return real_read(persona_dir, **kwargs)
 
     monkeypatch.setattr(store, "read_learned_patterns", spy)
     monkeypatch.setattr(crystallise, "read_learned_patterns", spy)
@@ -62,6 +62,7 @@ def test_each_read_then_append_writer_waits_for_the_lock_before_it_reads(
         "mark_addressed": lambda: mark_addressed(tmp_path, [pid], now_iso=NOW),
         "apply_contradiction": lambda: store.apply_contradiction(tmp_path, pid, now_iso=NOW),
         "crystallise": lambda: crystallise.check_crystallisations(tmp_path, now_iso=NOW),
+        "merge_patterns": lambda: store.merge_patterns(tmp_path, pid, pid),
     }
     done = threading.Event()
 
