@@ -255,7 +255,7 @@ def merge_into_learned(
 
     Matching canonical_key increments evidence_count and advances maturity
     per spec §6 thresholds (<3 immature, 3-9 forming, >=10 known). A quote
-    that is not identical with a stored one is added.
+    that is not identical with a stored one is added; the stored description stays.
 
     Confirmation clears any prior falsified_at — a pattern can recover from
     sustained contradiction via fresh evidence.
@@ -282,8 +282,6 @@ def merge_into_learned(
                 new_count = prev.evidence_count + 1
                 updated = replace(
                     prev,
-                    # the latest description for the same key; a merged key's survivor keeps its own
-                    description=candidate.description if prev.id == pid else prev.description,
                     evidence_count=new_count,
                     maturity=_maturity_for_count(new_count),
                     last_confirmed_at=now,

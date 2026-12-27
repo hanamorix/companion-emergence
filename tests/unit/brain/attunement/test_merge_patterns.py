@@ -49,7 +49,7 @@ def test_a_repeat_writes_no_copy_and_no_quote_twice(tmp_path: Path) -> None:
     merge_into_learned(tmp_path, [_cand("a", "says", *more, description="newer")], TURNS)
 
     (pattern,) = read_learned_patterns(tmp_path)
-    assert (pattern.evidence_count, pattern.description) == (2, "newer")
+    assert (pattern.evidence_count, pattern.description) == (2, "desc a")  # the entry's own stays
     assert pattern.examples == ["Bob", "says", *more]  # each once, no cap
     assert _rows(tmp_path, "first_description") == [("desc a",)]
 
